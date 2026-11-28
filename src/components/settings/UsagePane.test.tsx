@@ -132,6 +132,16 @@ describe("managed Claude Code pricing note", () => {
   });
 });
 
+describe("US-only inference note", () => {
+  it("says US-only inference is billed at 1.1x and which paths don't include it yet", async () => {
+    render(<UsagePane />);
+    const note = await screen.findByTestId("usage-geo-note");
+    expect(note.textContent).toBe(
+      "US-only inference is billed at 1.1× on Claude 4.6 and later. Talk, API stages and one-shot AI calls include it; Claude Code stages and sessions don't yet.",
+    );
+  });
+});
+
 describe("periodRange", () => {
   it("spans whole local days for presets and custom ranges", () => {
     const now = new Date(2026, 8, 19, 15, 30); // local Sep 19 15:30

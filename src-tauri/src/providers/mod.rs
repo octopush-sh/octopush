@@ -236,6 +236,12 @@ pub struct LlmResponse {
     /// usage-not-reported path (the `usage_unreported` stage flag, `unpriced`
     /// in the ledger), never as $0.
     pub usage_unreported: bool,
+    /// Where the request ran, from `usage.inference_geo` (`"us"` for US-only
+    /// inference, `"global"`), when the provider reported it (Anthropic's
+    /// Messages API). Every API cost path prices it through
+    /// `token_engine::request_cost_for_geo`; a value Octopush doesn't know
+    /// leaves the request unpriced.
+    pub inference_geo: Option<String>,
 }
 
 /// A provider's reported rate-limit headroom, normalized across providers.
