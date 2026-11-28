@@ -258,7 +258,9 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
               <p data-tour="open-it-suggested" className="m-0 text-[12px] leading-relaxed text-octo-warning">
                 {report?.changed && report.changed.length > 0
                   ? `Changed since you chose it in Octopush, so it needs your yes again. Read what changed before you run it.`
-                  : `Suggested by the repo's ${RUN_FILE}, not chosen in Octopush yet. Read the line before you run it.`}
+                  : report?.chosenUnresolved
+                    ? `You chose it in Octopush, but Octopush can't resolve everything it runs, so it asks for your yes every time. Read every script below before you run it.`
+                    : `Suggested by the repo's ${RUN_FILE}, not chosen in Octopush yet. Read the line before you run it.`}
               </p>
             )}
             {recipeOrigin(recipe, report) === "suggested" && report?.changed && report.changed.length > 0 && (

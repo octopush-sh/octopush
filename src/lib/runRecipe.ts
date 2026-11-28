@@ -48,6 +48,8 @@ export interface RecipeReport {
   suggested: RunRecipe | null;
   /** For a suggestion chosen here before: what changed since, `- ` / `+ ` lines. */
   changed?: string[];
+  /** Chosen here, but what it runs can't be fully resolved: it asks every time. */
+  chosenUnresolved?: boolean;
   /** Why `.octopush/run.json` couldn't be read, when it couldn't. */
   savedError: string | null;
   inferred: RunRecipe[];

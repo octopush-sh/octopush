@@ -231,6 +231,30 @@ describe("OpenItDialog", () => {
     expect(startRunRecipe).not.toHaveBeenCalled();
   });
 
+  it("asks every time for a chosen recipe it can't resolve, and shows every script", async () => {
+    const suggested: RunRecipe = {
+      kind: "web-dev",
+      label: "Dev server",
+      command: "npm run dev",
+      cwd: ".",
+      port: "workspace",
+      evidence: [],
+      alsoRuns: [
+        "dev: npm run ${X:-serve}",
+        "lint: eslint .",
+        "serve: vite",
+        'can\'t follow "dev": it runs a shell expansion ($)',
+        "so every script of package.json is listed above and checked",
+      ],
+      runsProjectCode: true,
+    };
+    await mount(report({ inferred: [], suggested, chosenUnresolved: true }));
+    expect(screen.getByText(/You chose it in Octopush, but Octopush can't resolve everything it runs/)).toBeInTheDocument();
+    for (const line of suggested.alsoRuns!) expect(screen.getByText(line)).toBeInTheDocument();
+    expect(screen.getByText("It runs project code, so what it does is up to that code.")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox")).toBeInTheDocument();
+  });
+
   it("keeps the choice unsaved when asked, and says so plainly when nothing can run", async () => {
     startRunRecipe.mockResolvedValue({ outcome: "ran", ok: false, stopped: false, output: "boom" });
     await mount(report({ inferred: [cli] }));
