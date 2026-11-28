@@ -40,9 +40,20 @@ export function mcpSkillsOf(status: McpServerStatus[], off: string[]): McpSkillI
 /** An MCP skill row's tooltip: where it comes from and what Talk does with
  *  it so far (it lists it; loading it is not built yet). */
 export function mcpSkillTitle(s: McpSkillInfo): string {
-  return `${s.server}:${s.name} · served by ${s.server} over MCP · listed only, Talk can't load MCP skills yet${
+  return `${s.server}:${s.label} · served by ${s.server} over MCP · listed only, Talk can't load MCP skills yet${
     s.description ? `\n${s.description}` : ""
   }`;
+}
+
+const SKILLS_TITLE = "Skills this conversation can run: write /name in a message, or pick one here";
+
+/** The `skills · N` count's tooltip: what the workspace's own skills do,
+ *  and how many of the count only MCP servers list (Talk can't load those
+ *  yet). */
+export function skillsCountTitle(own: number, mcp: number): string {
+  if (mcp === 0) return SKILLS_TITLE;
+  const listed = `${mcp} listed by MCP servers, not loadable yet`;
+  return own > 0 ? `${SKILLS_TITLE} · ${listed}` : `Skills: ${listed}`;
 }
 
 /** The workspace tools an agent may use; null is the full set. */
@@ -178,7 +189,7 @@ export function CompanionCatalogCounts({
           label="skills"
           count={skillCount}
           tourId={tourId("companion-can-use-skills")}
-          title="Skills this conversation can run: write /name in a message, or pick one here"
+          title={skillsCountTitle(skills.length, mcpSkills.length)}
           menuLabel="Skills"
         >
           {(close) => (
@@ -211,14 +222,14 @@ export function CompanionCatalogCounts({
               )}
               {mcpSkills.map((s) => (
                 <div
-                  key={`mcp:${s.server}:${s.name}`}
+                  key={`mcp:${s.server}:${s.uri}`}
                   role="menuitem"
                   tabIndex={0}
                   aria-disabled
                   title={mcpSkillTitle(s)}
                   className="flex w-full flex-col gap-0.5 px-3 py-2 font-mono text-[11px] text-octo-sage focus-visible:bg-[var(--brass-ghost)] focus-visible:outline-none"
                 >
-                  <NameLine name={`${s.server}:${s.name}`} source="mcp" />
+                  <NameLine name={`${s.server}:${s.label}`} source="mcp" />
                   {s.description && <span className="truncate font-sans text-[10px] text-octo-mute">{s.description}</span>}
                 </div>
               ))}

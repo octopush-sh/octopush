@@ -15,8 +15,9 @@ use std::path::Path;
 /// Emitted after Settings saves the MCP config (`save_mcp_config`).
 pub const CONFIG_CHANGED_EVENT: &str = "mcp://config-changed";
 /// Emitted when what the registry knows about a server may have changed:
-/// Settings' Reconnect, or a turn's discovery starting (or failing to start)
-/// servers.
+/// Settings' Reconnect, a turn's discovery starting (or failing to start)
+/// servers, or a background skill listing changing what a server lists
+/// (`McpRegistry::on_status_change`, wired in the app's setup).
 pub const STATUS_CHANGED_EVENT: &str = "mcp://status-changed";
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,13 +38,13 @@ pub enum McpServerState {
 pub struct McpServerStatus {
     pub name: String,
     pub state: McpServerState,
-    /// How many tools it offers, when connected (`None` while a call holds
-    /// the connection: the status never waits on one).
+    /// How many tools it offers, when connected. Read from the registry's
+    /// entry, so the status never waits on a call or a skills page.
     pub tools: Option<usize>,
     /// The first line of why it failed, when it did.
     pub reason: Option<String>,
-    /// The skills it lists over the skills extension, by name (empty when
-    /// it doesn't serve any, or isn't connected).
+    /// The skills it lists over the skills extension, by label (empty when
+    /// it serves none, isn't connected, or its first listing hasn't ended).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<McpSkillInfo>,
 }
@@ -54,7 +55,8 @@ impl McpRegistry {
     /// that conversation nothing. In [`sort_tools`] order, so the tool list
     /// of every turn and every sub-agent is the same bytes while the config
     /// is unchanged. A server's skill list whose `ttlMs` passed is read
-    /// again here, so the Companion shows a current one after the turn.
+    /// again in the background from here; the discovery never waits for a
+    /// listing, nor for a call in flight.
     pub fn list_tools_except(&self, worktree: &Path, off: &HashSet<String>) -> Vec<McpToolInfo> {
         let mut out = Vec::new();
         for (name, cfg) in self.sorted_configs(worktree) {
@@ -63,9 +65,8 @@ impl McpRegistry {
             }
             match self.ensure(&name, &cfg) {
                 Ok((conn, _)) => {
-                    let mut conn = conn.lock();
-                    conn.refresh_skills(&name);
-                    out.extend(conn.tools.clone());
+                    self.refresh_skills_if_due(&name, &conn);
+                    out.extend(self.tools_of(&name, &conn));
                 }
                 Err(e) => tracing::warn!(server = %name, error = %e, "MCP server unavailable; skipping"),
             }
@@ -97,7 +98,7 @@ impl McpRegistry {
                 continue;
             };
             match self.ensure(name, cfg) {
-                Ok((conn, _)) => out.extend(conn.lock().tools.clone()),
+                Ok((conn, _)) => out.extend(self.tools_of(name, &conn)),
                 Err(e) => missing.push((name.clone(), e.trim().lines().next().unwrap_or("").trim().to_string())),
             }
         }
@@ -120,15 +121,15 @@ impl McpRegistry {
         names.sort();
         // A connection or failure counts only for the config on disk now: one
         // left from an edited entry is replaced on the next use.
-        // The skill list has its own lock, held only to read or replace it.
+        // Both come from the entry, never the connection's lock; the skill
+        // list has its own, held only to read or replace it.
         let live: HashMap<&str, (Option<usize>, Vec<McpSkillInfo>)> = {
             let conns = self.conns.lock();
             names
                 .iter()
                 .filter_map(|n| {
                     let e = conns.get(n.as_str()).filter(|e| e.cfg == cfgs[*n])?;
-                    let skills = e.skills.lock().as_ref().map(|l| l.skills.clone()).unwrap_or_default();
-                    Some((n.as_str(), (e.conn.try_lock().map(|c| c.tools.len()), skills)))
+                    Some((n.as_str(), (Some(e.tools.len()), e.skills.skills())))
                 })
                 .collect()
         };
@@ -162,6 +163,7 @@ impl McpRegistry {
 mod tests {
     use super::*;
     use crate::mcp::McpServerConfig;
+    use std::sync::Arc;
 
     // Answers the handshake with two tools; never answers a call.
     const TWO_TOOLS: &str = r#"#!/usr/bin/env bash
@@ -221,57 +223,70 @@ done
         assert_eq!(of(&reg.status(wt.path()), "docs-server").state, McpServerState::Idle);
     }
 
-    // Speaks the newer revision and serves skills over two pages (the first
-    // with `ttlMs: TTL`). Logs each `initialize` line and each listing.
+    // Answers `2024-11-05`, declares the skills extension and serves two
+    // skills over two pages, in the spec's entry shape. `TTL` is spliced into
+    // the first page's result, and `HANG` runs before its answer (`continue`
+    // leaves it unanswered). Logs each `initialize` line, each listing, each
+    // cancellation and each call.
     const SKILLS_SERVER: &str = r#"#!/usr/bin/env bash
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
       printf '%s\n' "$line" >> "$LOG"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"serverInfo":{"name":"docs","version":"0"}}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"serverInfo":{"name":"docs","version":"0"}}}\n' "$id" ;;
     *'"method":"tools/list"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"search","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      echo called >> "$LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"found it"}]}}\n' "$id" ;;
+    *'"method":"notifications/cancelled"'*)
+      echo cancelled >> "$LOG" ;;
     *'"method":"skills/list"'*'"cursor":"p2"'*)
       echo listed >> "$LOG"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"skills":[{"name":"onboarding","description":"Walk a new hire through the repo"}]}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"skills":[{"uri":"skill://onboarding/SKILL.md","frontmatter":{"name":"onboarding","description":"Walk a new hire through the repo"},"resources":[{"uri":"skill://onboarding/SKILL.md","digest":"sha256:0","size":10}]}]}}\n' "$id" ;;
     *'"method":"skills/list"'*)
       echo listed >> "$LOG"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"skills":[{"name":"release-notes","description":"Write the notes for a tag"}],"nextCursor":"p2"TTL}}\n' "$id" ;;
+      HANG
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"skills":[{"uri":"skill://release-notes/SKILL.md","frontmatter":{"name":"release-notes","description":"Write the notes for a tag"},"resources":"dynamic"}],"nextCursor":"p2"TTL}}\n' "$id" ;;
   esac
 done
 "#;
 
-    // Declares skills but answers the newer offer the way `answer` says:
-    // `refuse` with a JSON-RPC error (then 2024-11-05 is accepted), `old`
-    // with 2024-11-05 straight away. Logs each `initialize` and listing.
+    fn skills_server(ttl: &str, hang: &str) -> String {
+        SKILLS_SERVER.replace("TTL", ttl).replace("HANG", hang)
+    }
+
+    // Serves no skills. `refuse`: an `initialize` that declares the skills
+    // extension gets a JSON-RPC error, the plain one an answer; `plain`:
+    // every `initialize` is answered. Logs each `initialize` and listing.
     fn legacy_server(answer: &str) -> String {
         let first = match answer {
-            "refuse" => r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unsupported protocol version"}}\n' "$id""#,
-            _ => OLD_INIT,
+            "refuse" => r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid params"}}\n' "$id""#,
+            _ => PLAIN_INIT,
         };
         format!(
             r#"#!/usr/bin/env bash
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*'2026-07-28'*)
+    *'"method":"initialize"'*'io.modelcontextprotocol/skills'*)
       printf '%s\n' "$line" >> "$LOG"
       {first} ;;
     *'"method":"initialize"'*)
       printf '%s\n' "$line" >> "$LOG"
-      {OLD_INIT} ;;
+      {PLAIN_INIT} ;;
     *'"method":"tools/list"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[]}}}}\n' "$id" ;;
     *'"method":"skills/list"'*)
       echo listed >> "$LOG"
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"skills":[{{"name":"never"}}]}}}}\n' "$id" ;;
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"skills":[]}}}}\n' "$id" ;;
   esac
 done
 "#
         )
     }
-    const OLD_INIT: &str = r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}},"serverInfo":{"name":"old","version":"0"}}}\n' "$id""#;
+    const PLAIN_INIT: &str = r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"old","version":"0"}}}\n' "$id""#;
 
     /// `script` as the worktree's only server, `docs`, logging to the
     /// returned path.
@@ -295,32 +310,69 @@ done
         std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_string).collect()
     }
 
+    /// How many lines of `log` are `word`.
+    fn count(log: &Path, word: &str) -> usize {
+        log_of(log).iter().filter(|l| *l == word).count()
+    }
+
+    /// The `initialize` requests `log` recorded.
+    fn offers(log: &Path) -> Vec<String> {
+        log_of(log).into_iter().filter(|l| l.contains(r#""method":"initialize""#)).collect()
+    }
+
+    /// Wait, up to 10 seconds, until `done` holds.
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
-    fn a_server_on_the_newer_revision_lists_its_skills_in_the_status() {
+    fn a_server_that_declares_skills_lists_them_in_the_background_once_it_started() {
         let wt = tempfile::tempdir().unwrap();
-        let log = one_server(wt.path(), &SKILLS_SERVER.replace("TTL", ""));
+        let log = one_server(wt.path(), &skills_server("", ""));
         let reg = McpRegistry::trusting_projects();
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = Arc::clone(&told);
+        reg.on_status_change(move || {
+            t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
         // Idle: nothing started, no skills.
         assert!(of(&reg.status(wt.path()), "docs").skills.is_empty());
 
         let tools = reg.list_tools_except(wt.path(), &HashSet::new());
         assert_eq!(tools.len(), 1, "skills never become tools");
+        wait_until("both pages", || of(&reg.status(wt.path()), "docs").skills.len() == 2);
         let status = reg.status(wt.path());
         let docs = of(&status, "docs");
-        let listed: Vec<(&str, &str, &str)> =
-            docs.skills.iter().map(|s| (s.server.as_str(), s.name.as_str(), s.description.as_str())).collect();
+        assert_eq!(docs.tools, Some(1));
+        let listed: Vec<(&str, &str, &str, &str)> = docs
+            .skills
+            .iter()
+            .map(|s| (s.server.as_str(), s.label.as_str(), s.uri.as_str(), s.description.as_str()))
+            .collect();
         assert_eq!(
             listed,
-            [("docs", "onboarding", "Walk a new hire through the repo"), ("docs", "release-notes", "Write the notes for a tag")]
+            [
+                ("docs", "onboarding", "skill://onboarding/SKILL.md", "Walk a new hire through the repo"),
+                ("docs", "release-notes", "skill://release-notes/SKILL.md", "Write the notes for a tag"),
+            ]
         );
-        let lines = log_of(&log);
-        assert_eq!(lines.len(), 3, "one initialize, both pages: {lines:?}");
-        assert!(lines[0].contains(r#""protocolVersion":"2026-07-28""#), "{}", lines[0]);
-        assert!(lines[0].contains("io.modelcontextprotocol/skills"), "the client declares the extension: {}", lines[0]);
+        wait_until("the app to be told", || told.load(std::sync::atomic::Ordering::SeqCst) == 1);
+        // One offer: 2024-11-05, declaring the extension.
+        let sent = offers(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains(r#""protocolVersion":"2024-11-05""#), "{}", sent[0]);
+        assert!(sent[0].contains(r#""extensions":{"io.modelcontextprotocol/skills":{}}"#), "{}", sent[0]);
+        assert_eq!(count(&log, "listed"), 2);
 
         // No TTL: the list holds for the connection's life.
         reg.list_tools_except(wt.path(), &HashSet::new());
-        assert_eq!(log_of(&log).iter().filter(|l| *l == "listed").count(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(count(&log, "listed"), 2);
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1, "told once: nothing changed since");
         // A server off in the conversation is never started for it.
         reg.reset_server("docs");
         reg.list_tools_except(wt.path(), &["docs".to_string()].into());
@@ -328,40 +380,70 @@ done
     }
 
     #[test]
-    fn a_list_past_its_ttl_is_read_again_at_the_next_discovery() {
+    fn a_list_past_its_ttl_is_read_again_in_the_background_at_the_next_discovery() {
         let wt = tempfile::tempdir().unwrap();
-        let log = one_server(wt.path(), &SKILLS_SERVER.replace("TTL", r#","ttlMs":0"#));
+        let log = one_server(wt.path(), &skills_server(r#","ttlMs":0"#, ""));
         let reg = McpRegistry::trusting_projects();
-        let listings = || log_of(&log).iter().filter(|l| *l == "listed").count();
         reg.list_tools_except(wt.path(), &HashSet::new());
-        // Listed at the start, then again by the discovery (TTL 0 has passed).
-        assert_eq!(listings(), 4);
+        wait_until("the first listing", || of(&reg.status(wt.path()), "docs").skills.len() == 2);
+        assert_eq!(count(&log, "listed"), 2);
+        // A TTL of 0 has passed: each discovery starts one more listing.
         reg.list_tools_except(wt.path(), &HashSet::new());
-        assert_eq!(listings(), 6);
-        assert_eq!(of(&reg.status(wt.path()), "docs").skills.len(), 2);
+        wait_until("the second listing", || count(&log, "listed") == 4);
+        reg.list_tools_except(wt.path(), &HashSet::new());
+        wait_until("the third listing", || count(&log, "listed") == 6);
+        wait_until("its skills", || of(&reg.status(wt.path()), "docs").skills.len() == 2);
     }
 
     #[test]
-    fn a_server_that_refuses_the_newer_revision_gets_2024_11_05_and_no_skills_call() {
-        for answer in ["refuse", "old"] {
+    fn a_listing_that_hangs_holds_neither_the_start_nor_the_discovery() {
+        let wt = tempfile::tempdir().unwrap();
+        let log = one_server(wt.path(), &skills_server("", "continue"));
+        let reg = McpRegistry::trusting_projects().with_skills_page_timeout(std::time::Duration::from_secs(2));
+
+        let tools = reg.list_tools_except(wt.path(), &HashSet::new());
+        assert_eq!(tools.iter().map(|t| t.namespaced.as_str()).collect::<Vec<_>>(), ["mcp__docs__search"]);
+        // Back before the page's two seconds were up, and started.
+        assert_eq!(count(&log, "cancelled"), 0, "the discovery didn't wait for the listing");
+        let status = reg.status(wt.path());
+        assert_eq!(of(&status, "docs").state, McpServerState::Connected);
+        assert_eq!(of(&status, "docs").tools, Some(1));
+        assert!(of(&status, "docs").skills.is_empty());
+
+        // The page times out and is cancelled; the server keeps running.
+        wait_until("the cancellation", || count(&log, "cancelled") == 1);
+        let out = reg.call(wt.path(), "mcp__docs__search", &serde_json::json!({})).unwrap();
+        assert!(out.contains("found it"), "{out}");
+        assert_eq!(of(&reg.status(wt.path()), "docs").state, McpServerState::Connected);
+        assert!(of(&reg.status(wt.path()), "docs").skills.is_empty());
+        // A first listing that failed isn't tried again on this connection.
+        reg.list_tools_except(wt.path(), &HashSet::new());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(count(&log, "listed"), 1);
+    }
+
+    #[test]
+    fn a_server_that_refuses_the_declaration_or_declares_nothing_is_never_asked_for_skills() {
+        for answer in ["refuse", "plain"] {
             let wt = tempfile::tempdir().unwrap();
             let log = one_server(wt.path(), &legacy_server(answer));
             let reg = McpRegistry::trusting_projects();
             reg.list_tools_except(wt.path(), &HashSet::new());
+            std::thread::sleep(std::time::Duration::from_millis(300));
             let status = reg.status(wt.path());
             assert_eq!(of(&status, "docs").state, McpServerState::Connected, "{answer}");
             assert!(of(&status, "docs").skills.is_empty(), "{answer}");
-            let lines = log_of(&log);
-            assert!(!lines.iter().any(|l| l == "listed"), "{answer}: skills/list was never sent: {lines:?}");
-            let offers: Vec<bool> = lines.iter().map(|l| l.contains(r#""protocolVersion":"2024-11-05""#)).collect();
+            assert_eq!(count(&log, "listed"), 0, "{answer}: skills/list was never sent");
+            let sent = offers(&log);
+            assert!(sent.iter().all(|l| l.contains(r#""protocolVersion":"2024-11-05""#)), "{answer}: {sent:?}");
+            assert!(sent[0].contains("io.modelcontextprotocol/skills"), "{answer}: {sent:?}");
             match answer {
-                // Offered the newer one, then 2024-11-05 with no extension.
+                // Asked again with what every server got before.
                 "refuse" => {
-                    assert_eq!(offers, [false, true], "{lines:?}");
-                    assert!(lines[1].contains(r#""capabilities":{}"#), "{}", lines[1]);
+                    assert_eq!(sent.len(), 2, "{sent:?}");
+                    assert!(sent[1].contains(r#""capabilities":{}"#), "{}", sent[1]);
                 }
-                // Answered with its own revision: no second offer.
-                _ => assert_eq!(offers, [false], "{lines:?}"),
+                _ => assert_eq!(sent.len(), 1, "{sent:?}"),
             }
         }
     }
