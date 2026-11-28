@@ -32024,11 +32024,16 @@ mod inference_geo_tests {
             assert_eq!(geo_multiplier(id, Some("global")), Some(1.0), "{id}");
             assert_eq!(geo_multiplier(id, None), Some(1.0), "{id}");
         }
+        // A Claude id newer than the pricing table is 4.6 or later too: once
+        // the catalog prices it, its US-only rows re-price at 1.1×.
+        assert_eq!(geo_multiplier("claude-opus-9", Some("us")), Some(1.1));
+        assert_eq!(geo_multiplier("anthropic/claude-sonnet-9.1", Some("us")), Some(1.1));
         // Earlier models don't support `inference_geo` and always cost the
         // standard price.
         for id in [
             "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-sonnet-4-5", "claude-sonnet-4",
-            "claude-haiku-4-5", "claude-3-5-haiku", "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5", "claude-3-5-haiku", "claude-sonnet-4-5-20250929", "claude-3-7-sonnet", "claude-2-1",
+            "claude-instant-1-2",
         ] {
             assert_eq!(geo_multiplier(id, Some("us")), Some(1.0), "{id}");
             assert_eq!(geo_multiplier(id, Some("eu")), Some(1.0), "{id}");
@@ -32042,7 +32047,7 @@ mod inference_geo_tests {
         assert_eq!(geo_multiplier("claude-opus-5-5", Some("US")), None, "values match exactly");
         assert_eq!(prices_at_geo("claude-opus-5-5", Some(base), Some("eu")), None);
         assert_eq!(request_cost_at_geo("claude-opus-5-5", base, Some("eu"), 1_000, 100, 0, 0), None);
-        // "us" on a model Octopush can't place: whether 1.1× applies is unknown.
+        // "us" on a model that isn't Claude: whether 1.1× applies is unknown.
         assert_eq!(geo_multiplier("my-gateway-alias", Some("us")), None);
         assert_eq!(geo_multiplier("my-gateway-alias", Some("global")), Some(1.0));
         // No base price stays no price.
@@ -32149,6 +32154,70 @@ mod inference_geo_tests {
         assert_eq!((c.unpriced_calls, c.spent_usd), (2, 0.0));
     }
 
+    /// Put `id` in this test's catalog at $6 / $30 (cache read $0.60, write
+    /// $7.50), as Refresh pricing or Settings › Models would.
+    fn price_in_catalog(id: &str) {
+        let mut list = crate::provider_router::default_providers_list();
+        let anthropic = list.iter_mut().find(|p| p.name == "anthropic").unwrap();
+        let mut m = anthropic.models.iter().find(|m| m.id == "claude-opus-5-5").unwrap().clone();
+        m.id = id.into();
+        m.input_cost_per_m = 6.0;
+        m.output_cost_per_m = 30.0;
+        m.cache_read_cost_per_m = 0.60;
+        m.cache_creation_cost_per_m = 7.50;
+        anthropic.models.push(m);
+        crate::provider_router::write_providers(&list).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_unpriced_model_at_us_keeps_its_geo_and_re_prices_at_1_1x_once_priced() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let (db, _tmp) = test_db();
+        let db = Arc::new(Mutex::new(db));
+        let engine = TokenEngine::new(Arc::clone(&db));
+        let model = "claude-opus-9";
+        assert!(crate::token_engine::prices_for(model).is_none(), "not priced yet");
+        let ev = || TokenEvent {
+            id: None,
+            session_id: "ws-1".into(),
+            timestamp: String::new(),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            model: model.into(),
+            cost_usd: 0.0,
+        };
+        // A director round, and a sub-agent's unpriced requests (an aggregate).
+        engine.record_request_in_thread(ev(), "talk", Some("t-1"), Some("director"), Some("us")).unwrap();
+        engine.record_in_thread_at_geo(ev(), "talk", Some("t-1"), Some("subagent:x"), Some("us")).unwrap();
+        // The same, globally routed: the standard price once priced.
+        engine.record_request_in_thread(ev(), "talk", Some("t-2"), Some("director"), None).unwrap();
+        let rows = |t: &str| -> Vec<(f64, String, Option<String>)> {
+            let d = db.lock();
+            let mut stmt = d
+                .conn_ref()
+                .prepare("SELECT cost_usd, cost_basis, inference_geo FROM spend_events WHERE thread_id = ?1 ORDER BY id")
+                .unwrap();
+            let rows = stmt.query_map([t], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let unpriced_us = (0.0, "unpriced".to_string(), Some("us".to_string()));
+        assert_eq!(rows("t-1"), vec![unpriced_us.clone(), unpriced_us]);
+        assert_eq!(rows("t-2"), vec![(0.0, "unpriced".to_string(), None)]);
+        // Nothing to price it with yet: the startup re-price leaves them.
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+
+        price_in_catalog(model);
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 3);
+        let standard = (1_000.0 * 6.0 + 100.0 * 30.0) / 1e6;
+        let t1 = rows("t-1");
+        assert!(t1.iter().all(|(c, b, _)| near(*c, standard * 1.1) && b == "computed"), "{t1:?}");
+        let t2 = rows("t-2");
+        assert!(near(t2[0].0, standard) && t2[0].1 == "computed", "{t2:?}");
+    }
+
     #[test]
     #[serial_test::serial(pricing_catalog)]
     fn a_title_reply_at_us_bills_1_1x_and_an_unknown_geo_bills_nothing() {
@@ -32211,10 +32280,11 @@ mod inference_geo_tests {
         let mut all = AgenticResult::default();
         add_request_usage(&mut all, "claude-opus-5-5", &resp(Some("us")));
         assert_eq!(all.stage_usage(), (1_000, 100, 2_000, 0));
-        // An unpriced MODEL stays flagged by its model, as before.
+        // A model with no price is unpriced too, with the geo it reported.
         let mut unknown = AgenticResult::default();
-        add_request_usage(&mut unknown, "mystery-model-9", &resp(Some("eu")));
-        assert_eq!((unknown.cost_usd, unknown.unpriced.requests), (0.0, 0));
+        add_request_usage(&mut unknown, "claude-opus-9", &resp(Some("us")));
+        assert_eq!((unknown.cost_usd, unknown.unpriced.requests), (0.0, 1));
+        assert_eq!(unknown.unpriced.inference_geo.as_deref(), Some("us"));
     }
 
     struct Notices(Mutex<Vec<String>>);
@@ -32232,13 +32302,13 @@ mod inference_geo_tests {
         use crate::orchestrator::runner::unpriced_meta;
         let sink = Notices(Mutex::new(Vec::new()));
         let emitter = crate::orchestrator::live::LiveEmitter::new(&sink, "r", "s");
-        let clean = unpriced_meta(&AgenticResult::default(), &emitter);
+        let clean = unpriced_meta(&AgenticResult::default(), "claude-opus-5-5", &emitter);
         assert!(!clean.usage_unreported && sink.0.lock().is_empty());
 
         let mut r = AgenticResult::default();
         r.unpriced.add(1_000, 100, 0, 0, Some("eu"));
         r.unpriced.add(1_000, 100, 0, 0, Some("eu"));
-        let cli = unpriced_meta(&r, &emitter);
+        let cli = unpriced_meta(&r, "claude-opus-5-5", &emitter);
         assert!(cli.usage_unreported, "the whole stage is flagged");
         assert!(cli.usage_unreported_journaled, "with its own reason, not Codex's line");
         assert_eq!(
@@ -32248,10 +32318,18 @@ mod inference_geo_tests {
         // A peer consultation alone flags it too.
         let mut peer = AgenticResult::default();
         peer.peer_unpriced.add(10, 5, 0, 0, None);
-        assert!(unpriced_meta(&peer, &emitter).usage_unreported);
+        assert!(unpriced_meta(&peer, "claude-opus-5-5", &emitter).usage_unreported);
         assert_eq!(
             sink.0.lock().last().map(String::as_str),
             Some("Part of this stage's cost is unknown: 1 request ran in an inference geography Octopush can't price yet.")
+        );
+        // A stage model with no price flags the stage the same way, naming it.
+        let mut unpriced_model = AgenticResult::default();
+        unpriced_model.unpriced.add(1_000, 100, 0, 0, Some("us"));
+        assert!(unpriced_meta(&unpriced_model, "claude-opus-9", &emitter).usage_unreported);
+        assert_eq!(
+            sink.0.lock().last().map(String::as_str),
+            Some("Part of this stage's cost is unknown: 1 request ran on claude-opus-9, which has no price yet.")
         );
     }
 

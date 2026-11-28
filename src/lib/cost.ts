@@ -105,15 +105,16 @@ export function unpricedTitle(models: string[]): string {
  * Tooltip for a stage with usage whose cost is unknown: Codex stopped before
  * reporting its usage, a stopped Claude stage streamed usage Octopush can't
  * price (a subagent model or fast mode with no price), or an API stage's
- * request came back from an inference geography Octopush can't price (#1259).
+ * request came back with no price: its model had none, or its inference
+ * geography can't be priced (#1259).
  */
 export const USAGE_UNREPORTED_TITLE =
-  "Codex stopped before reporting usage, a stopped stage streamed usage with no price (a subagent model or fast mode), or an API stage's request ran in an inference geography Octopush can't price yet, so part of this stage's cost is unknown — that part is not counted as spend or as savings.";
+  "Codex stopped before reporting usage, a stopped stage streamed usage with no price (a subagent model or fast mode), or an API stage's request had no price (its model had none, or it ran in an inference geography Octopush can't price yet), so part of this stage's cost is unknown — that part is not counted as spend or as savings.";
 
 /** The run-level tooltip for `n` stages with usage not reported. */
 export function usageUnreportedTitle(n: number): string {
   if (n === 1) return USAGE_UNREPORTED_TITLE;
-  return `Codex stopped before reporting usage, a stopped stage streamed usage with no price (a subagent model or fast mode), or an API stage's request ran in an inference geography Octopush can't price yet, in ${n} stages, so part of their cost is unknown — that part is not counted as spend or as savings.`;
+  return `Codex stopped before reporting usage, a stopped stage streamed usage with no price (a subagent model or fast mode), or an API stage's request had no price (its model had none, or it ran in an inference geography Octopush can't price yet), in ${n} stages, so part of their cost is unknown — that part is not counted as spend or as savings.`;
 }
 
 /**

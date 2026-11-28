@@ -112,10 +112,11 @@ pub struct AgenticResult {
     /// long-prompt threshold pays its own tier and a US-only one its geo's
     /// multiplier. Excludes `peer_cost_usd` and `unpriced`.
     pub cost_usd: f64,
-    /// The loop's requests that came back with no price (an `inference_geo`
-    /// Octopush doesn't know): their tokens are in the counts above, their
-    /// cost in no figure. A DIRECT stage with any is flagged "usage not
-    /// reported"; a sub-agent's get their own unpriced ledger row.
+    /// The loop's requests that came back with no price (a model with none,
+    /// or an `inference_geo` Octopush can't price): their tokens are in the
+    /// counts above, their cost in no figure. A DIRECT stage with any is
+    /// flagged "usage not reported"; a sub-agent's get their own unpriced
+    /// ledger row, with their geo.
     pub unpriced: crate::token_engine::UnpricedRequests,
     pub tool_calls: Vec<ToolCallLog>,
     /// False when the loop exhausted `max_iterations` without a final answer.
@@ -1389,8 +1390,9 @@ pub async fn run_agentic_loop_billed(
 
 /// Add one provider response's usage to `out`, and its cost at `model`'s
 /// rate priced as ONE request (its own prompt size picks the tier, its
-/// inference geo the multiplier). A request with no price (a geo Octopush
-/// doesn't know) goes to `out.unpriced` instead, never at the standard rate.
+/// inference geo the multiplier). A request with no price (a model with
+/// none, or a geo Octopush can't price) goes to `out.unpriced` instead, with
+/// its geo, never at the standard rate.
 pub(crate) fn add_request_usage(out: &mut AgenticResult, model: &str, resp: &LlmResponse) {
     out.input_tokens += resp.input_tokens;
     out.output_tokens += resp.output_tokens;

@@ -513,7 +513,7 @@ impl AgentRunner for ApiRunner {
                 // priced at each PEER model's rate. Requests with no price
                 // flag the stage instead.
                 let cost = r.cost_usd + r.peer_cost_usd;
-                let cli = unpriced_meta(&r, &emitter);
+                let cli = unpriced_meta(&r, &stage.agent_model, &emitter);
                 let usage = r.stage_usage();
                 // Escape valve: the stage called `ask_director`. This is neither
                 // a success nor a failure — it's a block. Carry the questions up
@@ -631,7 +631,7 @@ impl AgentRunner for ApiRunner {
                 let LoopFailure { error, partial: r } = *f;
                 let usage = r.stage_usage();
                 Ok(StageOutcome {
-                    cli: unpriced_meta(&r, &emitter),
+                    cli: unpriced_meta(&r, &stage.agent_model, &emitter),
                     artifact: StageArtifact {
                         kind: ArtifactKind::Note,
                         text: String::new(),
@@ -659,20 +659,25 @@ impl AgentRunner for ApiRunner {
     }
 }
 
-/// The journal line of an API stage whose requests include `n` with no
-/// price; `geo` is the first unknown `inference_geo` among them, when known.
-pub(crate) fn unpriced_requests_notice(n: u32, geo: Option<&str>) -> String {
+/// The journal line of an API stage on `model` whose requests include `n`
+/// with no price: the model has none (`model_priced` false), or else their
+/// inference geography can't be priced (`geo`, the first they reported).
+pub(crate) fn unpriced_requests_notice(n: u32, model: &str, model_priced: bool, geo: Option<&str>) -> String {
     let what = if n == 1 { "1 request".to_string() } else { format!("{n} requests") };
+    if !model_priced {
+        return format!("Part of this stage's cost is unknown: {what} ran on {model}, which has no price yet.");
+    }
     let geo = geo.map(|g| format!(" (\"{g}\")")).unwrap_or_default();
     format!("Part of this stage's cost is unknown: {what} ran in an inference geography Octopush can't price yet{geo}.")
 }
 
-/// The stage facts an API stage hands the drive: flagged "usage not
-/// reported" (the existing stage flag, for the whole stage) when any of its
-/// requests came back with no price, with the reason in the journal. Never
-/// billed at the standard rate.
+/// The stage facts an API stage on `model` hands the drive: flagged "usage
+/// not reported" (the existing stage flag, for the whole stage) when any of
+/// its requests came back with no price, with the reason in the journal.
+/// Never billed at the standard rate.
 pub(crate) fn unpriced_meta(
     r: &crate::orchestrator::agentic::AgenticResult,
+    model: &str,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
 ) -> crate::orchestrator::types::CliOutcomeMeta {
     let mut cli = crate::orchestrator::types::CliOutcomeMeta::default();
@@ -680,7 +685,10 @@ pub(crate) fn unpriced_meta(
     if n > 0 {
         cli.usage_unreported = true;
         cli.usage_unreported_journaled = true;
-        emitter.notice(&unpriced_requests_notice(n, r.unpriced.inference_geo.as_deref()));
+        // The stage's own requests decide the reason; a peer consultation's
+        // model is priced (it is in the catalog), so only its geo can fail.
+        let model_priced = r.unpriced.requests == 0 || crate::token_engine::is_priced(model);
+        emitter.notice(&unpriced_requests_notice(n, model, model_priced, r.unpriced.inference_geo.as_deref()));
     }
     cli
 }

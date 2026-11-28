@@ -736,15 +736,17 @@ pub fn usage_inference_geo(usage: &serde_json::Value) -> Option<String> {
 
 /// Whether `model` is Claude 4.6 or later (`Some(true)`), an earlier Claude
 /// model (`Some(false)`: no `inference_geo`, always the standard price), or
-/// a model this table can't place (`None`).
+/// a model this table can't place (`None`: not a Claude id).
+///
+/// Every Claude model before 4.6 is listed, so any other Claude id is 4.6 or
+/// later: a model newer than the pricing table, whose US-only requests
+/// re-price at 1.1× once the catalog has its price.
 fn geo_priced_generation(model: &str) -> Option<bool> {
     match normalize_model_id(model).as_str() {
-        "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5" | "claude-mythos-5-2" | "claude-opus-5-5"
-        | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-sonnet-5-5"
-        | "claude-sonnet-5" | "claude-sonnet-4-6" | "claude-haiku-5-5" => Some(true),
         "claude-opus-4-5" | "claude-opus-4-1" | "claude-opus-4" | "claude-sonnet-4-5" | "claude-sonnet-4"
         | "claude-haiku-4-5" => Some(false),
-        id if id.starts_with("claude-3") => Some(false),
+        id if id.starts_with("claude-3") || id.starts_with("claude-2") || id.starts_with("claude-instant") => Some(false),
+        id if id.starts_with("claude-") => Some(true),
         _ => None,
     }
 }
@@ -753,7 +755,7 @@ fn geo_priced_generation(model: &str) -> Option<bool> {
 /// column of `model`: 1.1 for `"us"` on Claude 4.6 and later, 1.0 for
 /// `"global"`, for no reported geo and for an earlier Claude model (which
 /// always costs the standard price). `None` when the price is unknown: a geo
-/// value Octopush doesn't know, or `"us"` on a model it can't place. That
+/// value Octopush doesn't know, or `"us"` on a model that isn't Claude. That
 /// request is unpriced, never billed at the standard rate.
 pub fn geo_multiplier(model: &str, geo: Option<&str>) -> Option<f64> {
     match geo {
@@ -801,11 +803,11 @@ pub fn request_cost_at_geo(
 }
 
 /// [`request_cost_for`] for a request that ran at `geo` (an API response's
-/// `inference_geo`). A model with no price gives `Some(0.0)`, as
-/// `request_cost_for` does: its spend is flagged by its model. `None` means
-/// the model is priced but this request isn't (see [`geo_multiplier`]): the
-/// caller counts it as unpriced ([`UnpricedRequests`]), never at the
-/// standard rate.
+/// `inference_geo`). `None` means the request has no price: its model has
+/// none, or its geo can't be priced (see [`geo_multiplier`]). The caller
+/// counts it as unpriced ([`UnpricedRequests`]) and keeps its geo, so a later
+/// re-price applies the right multiplier; never the standard rate, and never
+/// a $0 that reads as free.
 pub fn request_cost_for_geo(
     model: &str,
     geo: Option<&str>,
@@ -814,14 +816,11 @@ pub fn request_cost_for_geo(
     cache_read: u64,
     cache_creation: u64,
 ) -> Option<f64> {
-    match prices_for(model) {
-        Some(p) => request_cost_at_geo(model, p, geo, input, output, cache_read, cache_creation),
-        None => Some(0.0),
-    }
+    request_cost_at_geo(model, prices_for(model)?, geo, input, output, cache_read, cache_creation)
 }
 
-/// Requests of a priced model that came back with no price (an
-/// `inference_geo` Octopush doesn't know). Their tokens stay in the caller's
+/// Requests that came back with no price: their model had none, or their
+/// `inference_geo` can't be priced. Their tokens stay in the caller's
 /// totals; their cost is in no figure, and the caller flags the spend
 /// instead of billing it at the standard rate.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -831,8 +830,9 @@ pub struct UnpricedRequests {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
-    /// The first unknown geo among them, kept on their ledger row so the
-    /// re-pricer leaves it unpriced.
+    /// The first geo they reported, kept on their ledger row so the
+    /// re-pricer applies its multiplier once the model has a price, or
+    /// leaves an unknown geo unpriced.
     pub inference_geo: Option<String>,
 }
 

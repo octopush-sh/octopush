@@ -60,6 +60,6 @@ describe("usageUnreportedNote / usageUnreportedTitle", () => {
     expect(usageUnreportedTitle(1)).toBe(USAGE_UNREPORTED_TITLE);
     expect(usageUnreportedTitle(2)).toMatch(/^Codex stopped before reporting usage, a stopped stage streamed usage with no price .* in 2 stages, so part of their cost is unknown/);
     expect(USAGE_UNREPORTED_TITLE).toContain("a subagent model or fast mode");
-    expect(USAGE_UNREPORTED_TITLE).toContain("an API stage's request ran in an inference geography Octopush can't price yet");
+    expect(USAGE_UNREPORTED_TITLE).toContain("an API stage's request had no price (its model had none, or it ran in an inference geography Octopush can't price yet)");
   });
 });
