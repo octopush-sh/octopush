@@ -648,6 +648,7 @@ pub fn parse_responses_response(response: Value, model: &str, provider: &str, ap
         rate_limit: None,
         raw_content,
         usage_unreported: false,
+        inference_geo: None,
     }
 }
 
@@ -822,5 +823,7 @@ pub fn parse_response(response: Value) -> LlmResponse {
         // OpenAI-compat returns no verbatim content-block array to replay.
         raw_content: vec![],
         usage_unreported: false,
+        // OpenAI reports no inference geography.
+        inference_geo: None,
     }
 }
