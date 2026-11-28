@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { deriveChatTitle, deriveChatMeta, shortUrl, ticketKey } from "./chatTitle";
 import type { ChatMessage } from "./types";
 
@@ -138,18 +138,18 @@ describe("deriveChatMeta", () => {
   const local = (d: number, h: number, m = 0, mo = 4) => new Date(2026, mo, d, h, m);
   const now = local(18, 15);
   const at = (d: Date) => [msg("user", "hi", d.toISOString())];
-  const clock = (d: Date) =>
-    d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }).toUpperCase();
 
   it("returns NEW when there are no messages", () => {
     expect(deriveChatMeta([], now)).toBe("NEW");
   });
 
-  it("returns the clock time for messages from today, not JUST NOW", () => {
+  // Literal strings on purpose: the meta line is UI copy, English and 24-hour
+  // on every system locale, like the thread's turn times.
+  it("returns the 24-hour clock time for messages from today, not JUST NOW", () => {
     const tenSecondsAgo = new Date(now.getTime() - 10_000);
-    expect(deriveChatMeta(at(tenSecondsAgo), now)).toBe(clock(tenSecondsAgo));
-    expect(deriveChatMeta(at(tenSecondsAgo), now)).not.toBe("JUST NOW");
-    expect(deriveChatMeta(at(local(18, 9, 5)), now)).toBe(clock(local(18, 9, 5)));
+    expect(deriveChatMeta(at(tenSecondsAgo), now)).toBe("14:59");
+    expect(deriveChatMeta(at(local(18, 9, 5)), now)).toBe("09:05");
+    expect(deriveChatMeta(at(local(18, 0, 5)), now)).toBe("00:05");
   });
 
   it("tells apart two rows active minutes apart today", () => {
@@ -167,10 +167,30 @@ describe("deriveChatMeta", () => {
     expect(deriveChatMeta(at(local(15, 15)), now)).toBe("3D AGO");
   });
 
-  it("falls back to a locale date older than a week", () => {
-    const out = deriveChatMeta(at(local(15, 15, 0, 3)), now);
-    // Format depends on Intl locale, but should not contain "AGO".
-    expect(out).not.toContain("AGO");
-    expect(out.length).toBeGreaterThan(0);
+  it("falls back to a short English date older than a week", () => {
+    expect(deriveChatMeta(at(local(15, 15, 0, 3)), now)).toBe("APR 15");
+  });
+
+  it("stays English and 24-hour when the system locale isn't", () => {
+    const real = Date.prototype.toLocaleTimeString;
+    const realDate = Date.prototype.toLocaleDateString;
+    // Simulate an en-US 12-hour default, then a Spanish (Colombia) one: any
+    // call that leaves the locale or the hour cycle to the system gets it.
+    for (const sys of ["en-US", "es-CO"]) {
+      const spy = vi.spyOn(Date.prototype, "toLocaleTimeString").mockImplementation(function (this: Date, locale, opts) {
+        const cycle = opts?.hourCycle || opts?.hour12 !== undefined ? {} : { hour12: true };
+        return real.call(this, locale ?? sys, { ...cycle, ...opts });
+      });
+      const spyDate = vi.spyOn(Date.prototype, "toLocaleDateString").mockImplementation(function (this: Date, locale, opts) {
+        return realDate.call(this, locale ?? sys, opts);
+      });
+      try {
+        expect(deriveChatMeta(at(local(18, 15, 0)), now)).toBe("15:00");
+        expect(deriveChatMeta(at(local(26, 15, 0, 3)), now)).toBe("APR 26");
+      } finally {
+        spy.mockRestore();
+        spyDate.mockRestore();
+      }
+    }
   });
 });
