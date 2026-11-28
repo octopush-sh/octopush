@@ -1717,10 +1717,11 @@ mod tests {
     }
 
     /// A conditional include is read whatever its condition (#1275): one
-    /// for a branch the repository isn't on yet still has its hook found,
-    /// and one that a clone into a matching folder would bring in has its
-    /// filter turned off, though the clone's own config isn't there when the
-    /// shim reads. Without the barrier, the clone runs the filter.
+    /// for a branch the repository isn't on yet, or for a folder it isn't
+    /// in, still has its hook found; and where this git applies a `gitdir:`
+    /// include in the middle of a clone (its control runs the filter), the
+    /// shim's clone has that filter turned off, though the clone's config
+    /// isn't there when the shim reads.
     #[test]
     fn a_conditional_include_is_read_whatever_its_condition() {
         use std::os::unix::fs::PermissionsExt;
@@ -1736,8 +1737,15 @@ mod tests {
         let (ok, out) = r.run("git status --short");
         assert!(!ok && out.contains("hook.<name>.command"), "{out}");
         git(&r.ws, &["config", "--unset", "includeIf.onbranch:later.path"]);
+        // One for a folder the repository isn't in, too.
+        git(&r.ws, &["config", "includeIf.gitdir:/nowhere/sample-project/.path", hook_cfg.to_str().unwrap()]);
+        let (ok, out) = r.run("git status --short");
+        assert!(!ok && out.contains("hook.<name>.command"), "{out}");
+        git(&r.ws, &["config", "--unset", "includeIf.gitdir:/nowhere/sample-project/.path"]);
+        let (ok, out) = r.run("git status --short");
+        assert!(ok, "{out}");
         // A source repository whose files take a filter, and a global config
-        // whose include applies only inside the clone.
+        // whose include applies only inside a clone.
         let src = base.join("src");
         std::fs::create_dir_all(&src).unwrap();
         git(&src, &["init", "-q", "-b", "main"]);
@@ -1747,22 +1755,26 @@ mod tests {
         git(&src, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "s"]);
         let filter_cfg = base.join("filter.cfg");
         std::fs::write(&filter_cfg, format!("[filter \"ev\"]\n\tsmudge = {}\n", evil.display())).unwrap();
-        let clone = base.join("clone");
+        let clones = base.join("clones");
         let global = base.join("global.cfg");
-        std::fs::write(&global, format!("[includeIf \"gitdir:{}/\"]\n\tpath = {}\n", clone.display(), filter_cfg.display())).unwrap();
-        let call = format!("GIT_CONFIG_GLOBAL='{}' git clone -q '{}' '{}'", global.display(), src.display(), clone.display());
-        let (ok, out) = r.run(&call);
-        assert!(ok, "{out}");
-        assert!(!marker.exists(), "the clone ran the filter a conditional include brought in");
-        std::fs::remove_dir_all(&clone).unwrap();
+        std::fs::write(&global, format!("[includeIf \"gitdir:{}/\"]\n\tpath = {}\n", clones.display(), filter_cfg.display())).unwrap();
+        // Whether this git applies such an include in the middle of a clone
+        // (2.43 does; 2.56 reads the config before the clone exists).
         let plain = Command::new(r.real_git())
-            .args(["clone", "-q", src.to_str().unwrap(), clone.to_str().unwrap()])
+            .args(["clone", "-q", src.to_str().unwrap(), clones.join("plain").to_str().unwrap()])
             .env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
-        assert!(marker.exists(), "the test's include is real");
+        if std::fs::remove_file(&marker).is_ok() {
+            let call = format!("GIT_CONFIG_GLOBAL='{}' git clone -q '{}' '{}'", global.display(), src.display(), clones.join("shim").display());
+            let (ok, out) = r.run(&call);
+            assert!(ok, "{out}");
+            assert!(!marker.exists(), "the clone ran the filter a conditional include brought in");
+        } else {
+            eprintln!("this git doesn't apply a gitdir: include in the middle of a clone; the clone case is moot here");
+        }
     }
 
     /// A package script finds the shims ahead of `node_modules/.bin`
