@@ -33,6 +33,15 @@ describe("HunkRail", () => {
     expect(accept).not.toHaveClass("text-octo-brass");
     expect(accept.style.background).toBe("");
   });
+  it("sets every hunk action in the toolbar's mono caps, not the button default (#1228)", () => {
+    const { getByRole, unmount } = render(<HunkRail {...base} onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} />);
+    for (const name of [/why this change/i, /reject hunk/i, /accept hunk/i]) {
+      expect(getByRole("button", { name })).toHaveClass("font-mono", "uppercase");
+    }
+    unmount();
+    const turn = render(<HunkRail {...base} revertOnly onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} />);
+    expect(turn.getByRole("button", { name: /revert hunk/i })).toHaveClass("font-mono", "uppercase");
+  });
   it("focused adds the bright rule data attr", () => {
     const { container } = render(<HunkRail {...base} focused onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} />);
     expect(container.querySelector('[data-focused="true"]')).toBeTruthy();

@@ -19,6 +19,11 @@ interface Props {
   onComment?: () => void;
 }
 
+/** The hunk actions speak the toolbar's voice (#1228): mono caps, like
+ *  Accept all and mark viewed. Set on each button, since the browser's own
+ *  button style resets the rail's `uppercase`. */
+const ACTION = "font-mono text-[10px] uppercase tracking-[0.12em]";
+
 export function HunkRail({
   range,
   additions,
@@ -64,7 +69,7 @@ export function HunkRail({
             <button
               onClick={onWhy}
               aria-label="Why this change?"
-              className="rounded px-1.5 py-0.5 text-octo-mute transition-colors hover:text-octo-sage focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={`${ACTION} rounded px-1.5 py-0.5 text-octo-mute transition-colors hover:text-octo-sage focus-visible:ring-1 focus-visible:ring-octo-brass`}
             >
               <HelpCircle size={11} className="inline" /> Why?
             </button>
@@ -73,7 +78,7 @@ export function HunkRail({
                 onClick={onReject}
                 aria-label="Revert hunk"
                 title="Revert this hunk in the working tree (x), if it still applies"
-                className="rounded px-1.5 py-0.5 text-octo-sage transition-colors hover:text-octo-rouge focus-visible:ring-1 focus-visible:ring-octo-brass"
+                className={`${ACTION} rounded px-1.5 py-0.5 text-octo-sage transition-colors hover:text-octo-rouge focus-visible:ring-1 focus-visible:ring-octo-brass`}
               >
                 <XCircle size={11} className="inline" /> Revert
               </button>
@@ -94,7 +99,7 @@ export function HunkRail({
             <button
               onClick={onReject}
               aria-label="Reject hunk"
-              className="rounded px-1.5 py-0.5 text-octo-sage transition-colors hover:text-octo-rouge focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={`${ACTION} rounded px-1.5 py-0.5 text-octo-sage transition-colors hover:text-octo-rouge focus-visible:ring-1 focus-visible:ring-octo-brass`}
             >
               <XCircle size={11} className="inline" /> Reject
             </button>
@@ -103,7 +108,7 @@ export function HunkRail({
             <button
               onClick={onAccept}
               aria-label="Accept hunk"
-              className="rounded border border-octo-border-strong px-2 py-0.5 text-octo-sage transition-colors hover:border-[var(--brass-dim)] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={`${ACTION} rounded border border-octo-border-strong px-2 py-0.5 text-octo-sage transition-colors hover:border-[var(--brass-dim)] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:ring-1 focus-visible:ring-octo-brass`}
             >
               <CheckCircle size={11} className="inline" /> Accept
             </button>
