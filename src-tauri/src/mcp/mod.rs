@@ -34,7 +34,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStderr, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 pub mod content;
 mod failure;
@@ -47,6 +48,9 @@ pub mod scope;
 pub mod approval;
 // What the user trusts to run without a card in Edit freely (#1243).
 pub mod trust;
+// The skills extension: the handshake's offer and the skills a server
+// lists (#1263).
+pub mod skills;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct McpServerConfig {
@@ -720,7 +724,7 @@ pub fn is_mcp_tool(name: &str) -> bool {
 }
 
 /// The server process, behind its own lock so it can be killed while a
-/// request holds the connection lock (a hung `read_line` inside `request`
+/// request holds the connection lock (a hung read inside `request`
 /// would otherwise keep the process alive for as long as the server likes).
 type ChildHandle = Arc<Mutex<Child>>;
 
@@ -743,6 +747,12 @@ struct Connection {
     reader: BufReader<ChildStdout>,
     next_id: i64,
     tools: Vec<McpToolInfo>,
+    /// Its `initialize` result declared the skills extension: its skills are
+    /// listed in the background once it is cached (`list_skills_later`).
+    serves_skills: bool,
+    /// The start of a line read before a bounded read gave up waiting for
+    /// its end (`next_line`); the next read carries on from it.
+    partial: Vec<u8>,
     /// Stderr drained by a background thread; included in "closed the connection"
     /// errors so bridge tools (e.g. mcp-remote) can surface auth/network failures.
     stderr_log: Arc<Mutex<StderrLog>>,
@@ -752,6 +762,16 @@ impl Connection {
     /// Send a JSON-RPC request and block until the matching-id response,
     /// skipping any interleaved notifications.
     fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.request_until(method, params, None)?
+            .ok_or_else(|| RpcError::Transport("no answer from the server".into()))
+    }
+
+    /// [`Self::request`], giving up at `deadline` when there is one:
+    /// `Ok(None)` then, after telling the server to drop the request
+    /// (`notifications/cancelled`, as the spec's timeouts ask). The
+    /// connection stays usable: a late answer has an id nobody waits for,
+    /// and the next request skips it.
+    fn request_until(&mut self, method: &str, params: Value, deadline: Option<Instant>) -> Result<Option<Value>, RpcError> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -761,12 +781,14 @@ impl Connection {
         // mcp-remote print auth URLs and status to stdout before the handshake).
         let mut stdout_lines: Vec<String> = Vec::new();
         loop {
-            let mut buf = String::new();
-            let n = self
-                .reader
-                .read_line(&mut buf)
+            let read = self
+                .next_line(deadline)
                 .map_err(|e| RpcError::Transport(format!("couldn't read from the server: {e}")))?;
-            if n == 0 {
+            let Some(buf) = read else {
+                let _ = self.notify("notifications/cancelled", json!({ "requestId": id, "reason": "timed out" }));
+                return Ok(None);
+            };
+            if buf.is_empty() {
                 let stderr = self.stderr_log.lock().text();
                 let stderr = stderr.trim();
                 let stdout = stdout_lines.join("\n");
@@ -792,7 +814,7 @@ impl Connection {
                 if let Some(err) = msg.get("error") {
                     return Err(RpcError::Server(err.to_string()));
                 }
-                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                return Ok(Some(msg.get("result").cloned().unwrap_or(Value::Null)));
             }
             // A server→client REQUEST (has both id and method, e.g.
             // sampling/createMessage, roots/list) — reply method-not-found so
@@ -806,6 +828,35 @@ impl Connection {
                         "error": { "code": -32601, "message": "method not supported" }
                     }));
                 }
+            }
+        }
+    }
+
+    /// The next line from the server, newline included; `""` once it closed
+    /// its stdout. With a `deadline`, `None` when no whole line came by then:
+    /// what came of it so far is kept for the next read (`partial`).
+    fn next_line(&mut self, deadline: Option<Instant>) -> std::io::Result<Option<String>> {
+        loop {
+            if let Some(deadline) = deadline {
+                if self.reader.buffer().is_empty() && !readable_by(self.reader.get_ref(), deadline)? {
+                    return Ok(None);
+                }
+            }
+            let available = match self.reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let line_end = available.iter().position(|&b| b == b'\n');
+            let taken = line_end.map_or(available.len(), |i| i + 1);
+            let closed = available.is_empty();
+            self.partial.extend_from_slice(&available[..taken]);
+            self.reader.consume(taken);
+            if closed || line_end.is_some() {
+                let line = std::mem::take(&mut self.partial);
+                return String::from_utf8(line)
+                    .map(Some)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
             }
         }
     }
@@ -852,6 +903,35 @@ fn kill_and_reap(child: &ChildHandle) {
     let _ = c.wait();
 }
 
+/// Wait until `fd` can be read without blocking (data, or the other end
+/// closed) or `deadline` passes: false then.
+#[cfg(unix)]
+fn readable_by(fd: &impl std::os::fd::AsRawFd, deadline: Instant) -> std::io::Result<bool> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid `pollfd` that outlives the call, and a count of 1.
+        let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+        match n {
+            0 => return Ok(false),
+            n if n > 0 => return Ok(true),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Elsewhere a bounded read blocks like any other (the app ships on macOS).
+#[cfg(not(unix))]
+fn readable_by<T>(_fd: &T, _deadline: Instant) -> std::io::Result<bool> {
+    Ok(true)
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         kill_and_reap(&self.child);
@@ -867,6 +947,13 @@ struct Entry {
     /// The config the process was started with: the entry serves only
     /// callers asking for that same config (`cached`).
     cfg: McpServerConfig,
+    /// Its tools, as its start listed them, readable without the
+    /// connection's lock: discovery and the status read never wait behind a
+    /// call or a skills page in flight.
+    tools: Arc<Vec<McpToolInfo>>,
+    /// The skills it lists, when it declares the skills extension, behind
+    /// their own lock: the status read never waits on the connection.
+    skills: Arc<skills::SkillSlot>,
 }
 
 /// A server that failed to start, remembered with the config that failed.
@@ -973,7 +1060,16 @@ pub struct McpRegistry {
     /// Which of a project's own servers the user approved (#1245). Read
     /// without holding any of the locks above.
     approvals: Arc<dyn approval::ProjectApprovals>,
+    /// How long one `skills/list` page may take (`skills::PAGE_TIMEOUT`;
+    /// shorter in tests).
+    skills_page_timeout: Duration,
+    /// Told when a background skill listing changed what a server lists
+    /// (the app emits `mcp://status-changed`, so the Companion re-reads).
+    on_status_change: Mutex<Option<StatusListener>>,
 }
+
+/// What [`McpRegistry::on_status_change`] calls.
+type StatusListener = Arc<dyn Fn() + Send + Sync>;
 
 /// How long one MCP `tools/call` may take on the wire before the caller
 /// gives up and stops the server (`call_bounded`).
@@ -1058,7 +1154,22 @@ impl McpRegistry {
             resets: Mutex::new(HashMap::new()),
             secrets: store,
             approvals: Arc::new(approval::NoApprovals),
+            skills_page_timeout: skills::PAGE_TIMEOUT,
+            on_status_change: Mutex::new(None),
         }
+    }
+
+    /// Call `listener` whenever a background skill listing changes what a
+    /// server lists. One listener; a second call replaces the first.
+    pub fn on_status_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *self.on_status_change.lock() = Some(Arc::new(listener));
+    }
+
+    /// Tests: a `skills/list` page gives up after `timeout`.
+    #[cfg(test)]
+    pub fn with_skills_page_timeout(mut self, timeout: Duration) -> Self {
+        self.skills_page_timeout = timeout;
+        self
     }
 
     /// Start a project's own servers once the user approved them, as
@@ -1310,16 +1421,21 @@ impl McpRegistry {
             reader: BufReader::new(stdout),
             next_id: 1,
             tools: Vec::new(),
+            serves_skills: false,
+            partial: Vec::new(),
             stderr_log,
         };
-        conn.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "octopush", "version": env!("CARGO_PKG_VERSION") }
-            }),
-        )?;
+        // `2024-11-05` as always, now declaring the skills extension. A
+        // server that refuses that offer with an error is asked again on the
+        // same connection with the request every server got before.
+        let init = match conn.request("initialize", skills::initialize_params(true)) {
+            Err(RpcError::Server(e)) => {
+                tracing::info!(server = %name, error = %e, "MCP server refused the skills extension in initialize; offering it nothing");
+                conn.request("initialize", skills::initialize_params(false))?
+            }
+            other => other?,
+        };
+        conn.serves_skills = skills::declares_skills(&init);
         conn.notify("notifications/initialized", json!({}))?;
         let result = conn.request("tools/list", json!({}))?;
         let tools = result
@@ -1414,6 +1530,9 @@ impl McpRegistry {
         match started {
             Ok(conn) => {
                 let child = Arc::clone(&conn.child);
+                let serves_skills = conn.serves_skills;
+                let tools = Arc::new(conn.tools.clone());
+                let skills = Arc::new(skills::SkillSlot::default());
                 let arc = Arc::new(Mutex::new(conn));
                 let mut conns = self.conns.lock();
                 if self.reset_count(name) != resets {
@@ -1424,10 +1543,20 @@ impl McpRegistry {
                     drop(arc);
                     return Err("it was restarted while starting; try again".into());
                 }
-                let stale =
-                    conns.insert(name.to_string(), Entry { conn: Arc::clone(&arc), child: Arc::clone(&child), cfg: cfg.clone() });
+                let entry = Entry {
+                    conn: Arc::clone(&arc),
+                    child: Arc::clone(&child),
+                    cfg: cfg.clone(),
+                    tools,
+                    skills: Arc::clone(&skills),
+                };
+                let stale = conns.insert(name.to_string(), entry);
                 drop(conns);
                 drop(stale);
+                // Never part of the start: a listing that hangs can't fail it.
+                if serves_skills {
+                    self.list_skills_later(name, &arc, &skills);
+                }
                 Ok((arc, child))
             }
             Err(e) => {
@@ -1442,6 +1571,80 @@ impl McpRegistry {
         }
     }
 
+    /// Read `name`'s skills (every `skills/list` page) on a thread of its
+    /// own, unless a listing of them already runs. It holds the connection
+    /// for one page at a time, each bounded by the page timeout and all of
+    /// them, from the first page on, by `skills::LIST_TIMEOUT`, and lets go
+    /// of it between pages. It keeps no hold on the connection either: a
+    /// server stopped meanwhile ends the listing at its next page. A listing
+    /// that fails leaves no skills (`SkillSlot::finish`).
+    fn list_skills_later(&self, name: &str, conn: &Arc<Mutex<Connection>>, slot: &Arc<skills::SkillSlot>) {
+        if !slot.begin() {
+            return;
+        }
+        let name = name.to_string();
+        let weak: Weak<Mutex<Connection>> = Arc::downgrade(conn);
+        let slot = Arc::clone(slot);
+        let page_timeout = self.skills_page_timeout;
+        let listener = self.on_status_change.lock().clone();
+        let work_slot = Arc::clone(&slot);
+        let work_name = name.clone();
+        let spawned = std::thread::Builder::new().name("mcp-skills".into()).spawn(move || {
+            let mut end: Option<Instant> = None;
+            let outcome = skills::list_all(&work_name, |params| {
+                let conn = weak.upgrade().ok_or_else(|| "the server stopped".to_string())?;
+                let mut conn = conn.lock();
+                // Counted from when the page holds the connection: waiting
+                // behind a call doesn't use up its time.
+                let now = Instant::now();
+                let end = *end.get_or_insert(now + skills::LIST_TIMEOUT);
+                if now >= end {
+                    return Err("the listing ran out of time".to_string());
+                }
+                match conn.request_until("skills/list", params, Some((now + page_timeout).min(end))) {
+                    Ok(Some(page)) => Ok(page),
+                    Ok(None) => Err("a skills/list page didn't answer in time".to_string()),
+                    Err(e) => Err(String::from(e)),
+                }
+            });
+            if work_slot.finish(&work_name, outcome) {
+                if let Some(listener) = listener {
+                    listener();
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            slot.finish(&name, Err::<skills::SkillList, _>(format!("couldn't start the listing: {e}")));
+        }
+    }
+
+    /// `conn`'s tools, from its registry entry when it is still the cached
+    /// one, so the read never waits on its lock (a call, or a skills page,
+    /// may hold it). A connection no longer cached is asked itself.
+    fn tools_of(&self, name: &str, conn: &Arc<Mutex<Connection>>) -> Vec<McpToolInfo> {
+        let cached =
+            self.conns.lock().get(name).filter(|e| Arc::ptr_eq(&e.conn, conn)).map(|e| Arc::clone(&e.tools));
+        match cached {
+            Some(tools) => tools.to_vec(),
+            None => conn.lock().tools.clone(),
+        }
+    }
+
+    /// At a turn's discovery: when `name`'s cached connection is `conn` and
+    /// its skill list's `ttlMs` has passed, read it again in the background
+    /// (`list_skills_later`). The discovery never waits for it.
+    fn refresh_skills_if_due(&self, name: &str, conn: &Arc<Mutex<Connection>>) {
+        let slot = self
+            .conns
+            .lock()
+            .get(name)
+            .filter(|e| Arc::ptr_eq(&e.conn, conn) && e.skills.due(Instant::now()))
+            .map(|e| Arc::clone(&e.skills));
+        if let Some(slot) = slot {
+            self.list_skills_later(name, conn, &slot);
+        }
+    }
+
     /// All tools across configured + reachable servers for a worktree, in
     /// [`sort_tools`] order. Unreachable servers are skipped with a warning
     /// (never fatal).
@@ -1449,7 +1652,7 @@ impl McpRegistry {
         let mut out = Vec::new();
         for (name, cfg) in self.sorted_configs(worktree) {
             match self.ensure(&name, &cfg) {
-                Ok((conn, _)) => out.extend(conn.lock().tools.clone()),
+                Ok((conn, _)) => out.extend(self.tools_of(&name, &conn)),
                 Err(e) => {
                     tracing::warn!(server = %name, error = %e, "MCP server unavailable; skipping")
                 }

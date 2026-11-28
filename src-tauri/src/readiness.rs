@@ -9,7 +9,7 @@
 //! its exit code is read.
 
 use crate::agent_adapter::{
-    claude_recommended_fixes, codex_security_notice, parse_claude_version, parse_codex_version, version_below, ClaudeCliVersion, ClaudeLoginProbe,
+    claude_recommended_fixes, codex_update_notice, parse_claude_version, parse_codex_version, version_below, ClaudeCliVersion, ClaudeLoginProbe,
     RecommendedFix, CLAUDE_LOGIN_END_SINCE, CLAUDE_RECOMMENDED_FIXES, TESTED_CLAUDE_FLOOR,
 };
 use serde::Serialize;
@@ -690,8 +690,8 @@ pub fn wants_codex(db: &crate::db::Db) -> bool {
 /// `codex` on the login-shell PATH (`found`), what `codex login status`
 /// said (`login`; `None` when not asked): its exit code only, and the
 /// version `codex --version` printed (`None`: unknown, which never warns).
-/// A version below the newest [`crate::agent_adapter::CODEX_SECURITY_FIXES`]
-/// row warns.
+/// A version below the newest [`crate::agent_adapter::CODEX_RECOMMENDED_FIXES`]
+/// row warns, naming every row it lacks.
 pub fn codex_check(found: bool, login: Option<Probe>, version: Option<&str>) -> ReadinessCheck {
     const ID: &str = "codex";
     const LABEL: &str = "Codex CLI";
@@ -710,7 +710,7 @@ pub fn codex_check(found: bool, login: Option<Probe>, version: Option<&str>) -> 
         }
     };
     let value = format!("{state} · {}", version.unwrap_or("version unknown"));
-    match version.and_then(codex_security_notice) {
+    match version.and_then(codex_update_notice) {
         Some(note) => warn(&value, &format!("{note}."), INSTALL_CODEX),
         None => ReadinessCheck::ok(ID, LABEL, value),
     }
@@ -1500,9 +1500,9 @@ mod tests {
     #[test]
     fn codex_found_signed_in_signed_out_missing_and_timeout() {
         // The automatic pass never asks: found is all it knows.
-        let found = codex_check(true, None, Some("0.170.0"));
+        let found = codex_check(true, None, Some("0.172.0"));
         assert_eq!((found.id.as_str(), found.label.as_str()), ("codex", "Codex CLI"));
-        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.170.0", None));
+        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.172.0", None));
 
         let missing = codex_check(false, None, None);
         assert_eq!((missing.status, missing.value.as_str()), (CheckStatus::Warn, "Not found"));
@@ -1513,8 +1513,8 @@ mod tests {
         let ask = |script: &str| run_status_probe_terminating(sh(script), CHECK_TIMEOUT, CODEX_TERM_GRACE, OnQuit::Kill);
         let printed = ask("echo 'Logged in using ChatGPT'; exit 0");
         assert_eq!(printed, Probe::Exited { success: true, output: String::new() });
-        let signed_in = codex_check(true, Some(printed), Some("0.171.0"));
-        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.171.0", None));
+        let signed_in = codex_check(true, Some(printed), Some("0.172.0"));
+        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.172.0", None));
 
         // Signing in comes before the version.
         let signed_out = codex_check(true, Some(ask("echo 'Not logged in' >&2; exit 1")), Some("0.169.0"));
@@ -1530,18 +1530,27 @@ mod tests {
     }
 
     #[test]
-    fn codex_below_the_sandbox_fix_warns_and_an_unknown_version_never_does() {
+    fn codex_below_a_recommended_fix_warns_and_an_unknown_version_never_does() {
         let old = codex_check(true, Some(Probe::Exited { success: true, output: String::new() }), Some("0.169.0"));
         assert_eq!((old.status, old.value.as_str()), (CheckStatus::Warn, "Signed in · 0.169.0"));
         assert_eq!(
             old.fix.as_deref(),
-            Some("Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions.")
+            Some(
+                "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
+                 0.172.0 names which OpenAI spend limit stopped a stage."
+            )
         );
         assert_eq!(old.command.as_deref(), Some(INSTALL_CODEX));
         // The automatic pass (no login probe) warns too.
         assert_eq!(codex_check(true, None, Some("0.169.0")).status, CheckStatus::Warn);
 
-        let at_fix = codex_check(true, None, Some("0.170.0"));
+        // Past the sandbox fix, 0.172.0 is still recommended.
+        let past_sandbox = codex_check(true, None, Some("0.171.0"));
+        assert_eq!((past_sandbox.status, past_sandbox.value.as_str()), (CheckStatus::Warn, "Found · 0.171.0"));
+        assert_eq!(past_sandbox.fix.as_deref(), Some("Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage."));
+        assert_eq!(past_sandbox.command.as_deref(), Some(INSTALL_CODEX));
+
+        let at_fix = codex_check(true, None, Some("0.172.0"));
         assert_eq!((at_fix.status, at_fix.fix), (CheckStatus::Ok, None));
 
         let unknown = codex_check(true, Some(Probe::Exited { success: true, output: String::new() }), None);

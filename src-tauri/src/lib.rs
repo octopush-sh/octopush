@@ -586,6 +586,16 @@ pub fn run() {
             let state = app.state::<AppState>();
             restore_active_sessions(app.handle().clone(), &state);
 
+            // A background skill listing that changes what an MCP server
+            // lists (#1263): the Companion re-reads the servers' status.
+            {
+                let handle = app.handle().clone();
+                state.chat.mcp.on_status_change(move || {
+                    use tauri::Emitter;
+                    let _ = handle.emit(crate::mcp::scope::STATUS_CHANGED_EVENT, ());
+                });
+            }
+
             // RUN spend from Claude Code transcripts: one pass now, then a
             // slow poll so the ledger (budgets, Companion, rail) stays current
             // even while the Usage page is closed.

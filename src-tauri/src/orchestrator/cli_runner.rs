@@ -2540,6 +2540,73 @@ impl CliDialect {
     }
 }
 
+// ─── OpenAI spend limit (a Codex stage stopped by the account's limit) ─────
+//
+// Since Codex 0.172.0, a Responses error coded `api_key_spend_limit_exceeded`,
+// `project_spend_limit_exceeded` or `organization_spend_limit_exceeded` is a
+// spend-limit error that Codex never retries. `codex exec --json` carries
+// only its message, once on `error` and again on `turn.failed`, so the
+// message is the one field that names the limit. Only those exact messages
+// match; any other error keeps the generic handling.
+
+/// Which OpenAI API spend limit stopped a Codex stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendLimit {
+    ApiKey,
+    Project,
+    Organization,
+}
+
+impl SpendLimit {
+    const ALL: [SpendLimit; 3] = [SpendLimit::ApiKey, SpendLimit::Project, SpendLimit::Organization];
+
+    /// The message Codex 0.172.0 streams for this limit.
+    pub const fn codex_message(self) -> &'static str {
+        match self {
+            SpendLimit::ApiKey => "Your API key has reached its spend limit.",
+            SpendLimit::Project => "Your API project has reached its spend limit.",
+            SpendLimit::Organization => "Your API organization has reached its spend limit.",
+        }
+    }
+
+    /// What the limit belongs to, in the halt's words.
+    const fn owner(self) -> &'static str {
+        match self {
+            SpendLimit::ApiKey => "this API key",
+            SpendLimit::Project => "this key's project",
+            SpendLimit::Organization => "this key's organization",
+        }
+    }
+}
+
+/// The marker line in the error of a Codex stage an OpenAI spend limit
+/// stopped. The drive never escalates such a stage ([`is_spend_limit`]).
+pub const SPEND_LIMIT_MARKER: &str = "(spend_limit)";
+
+/// True when a stage error is an OpenAI spend limit (see
+/// [`build_codex_outcome`]): the drive must not escalate it, since a retry
+/// on the same account meets the same limit.
+pub fn is_spend_limit(error: &str) -> bool {
+    error.lines().any(|l| l.trim() == SPEND_LIMIT_MARKER)
+}
+
+/// The spend limit a Codex error message names: exactly one of
+/// [`SpendLimit::codex_message`], optionally followed by the ` (<details>)`
+/// that `codex exec --json` appends when the error carries details. Anything
+/// else, including a quota or rate-limit error, is `None`. Pure.
+pub(crate) fn codex_spend_limit(message: &str) -> Option<SpendLimit> {
+    let m = message.trim();
+    SpendLimit::ALL.into_iter().find(|l| {
+        m.strip_prefix(l.codex_message())
+            .is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
+    })
+}
+
+/// The halt's first line for a spend limit, which the journal repeats.
+pub fn spend_limit_message(limit: SpendLimit) -> String {
+    format!("OpenAI spend limit reached for {}. Raise it in your OpenAI account, then retry.", limit.owner())
+}
+
 /// What a Codex stream has told us so far. Codex has no single terminal
 /// `result` event — the outcome is assembled from the accumulated stream:
 /// the LAST assistant message is the artifact, `turn.failed`/`error` mark
@@ -2548,6 +2615,9 @@ impl CliDialect {
 pub(crate) struct CodexAccum {
     pub final_message: Option<String>,
     pub error: Option<String>,
+    /// The OpenAI spend limit `error` names, when it names one
+    /// ([`codex_spend_limit`]); set and cleared with it.
+    pub spend_limit: Option<SpendLimit>,
     pub session_id: Option<String>,
     /// A `turn.started` with no `turn.completed` after it: Codex reports a
     /// turn's usage only on `turn.completed`, so this turn's tokens are unknown.
@@ -2616,7 +2686,17 @@ pub(crate) fn codex_fold_event(accum: &mut CodexAccum, v: &Value) -> Vec<Value> 
                     .and_then(Value::as_str)
                     .unwrap_or("codex reported an error");
                 accum.error = Some(msg.to_string());
-                entries.push(json!({ "kind": "notice", "text": format!("codex error — {msg}") }));
+                match codex_spend_limit(msg) {
+                    // Codex sends the limit on `error` and again on
+                    // `turn.failed`: the journal names it once.
+                    Some(limit) => {
+                        if accum.spend_limit.is_none() {
+                            entries.push(json!({ "kind": "notice", "text": spend_limit_message(limit) }));
+                        }
+                        accum.spend_limit = Some(limit);
+                    }
+                    None => entries.push(json!({ "kind": "notice", "text": format!("codex error — {msg}") })),
+                }
             }
             "item.started" | "item.updated" | "item.completed" => {
                 accum.activity = true;
@@ -2638,6 +2718,7 @@ pub(crate) fn codex_fold_event(accum: &mut CodexAccum, v: &Value) -> Vec<Value> 
                                         // sticky error must not outrank the
                                         // eventual real answer.
                                         accum.error = None;
+                                        accum.spend_limit = None;
                                         entries.push(json!({ "kind": "text", "text": text.trim() }));
                                     }
                                 }
@@ -2800,10 +2881,14 @@ pub(crate) fn build_codex_outcome(
     );
     let failed = accum.error.is_some() || (!exit_success && accum.final_message.is_none());
     if failed {
-        let mut error = accum
-            .error
-            .clone()
-            .unwrap_or_else(|| "codex exited with an error".to_string());
+        let mut error = match (accum.spend_limit, accum.error.as_deref()) {
+            // The limit in plain words first, then the marker the drive reads
+            // and Codex's own message.
+            (Some(limit), Some(said)) => {
+                format!("{}\n{SPEND_LIMIT_MARKER}\ncodex error — {said}", spend_limit_message(limit))
+            }
+            _ => accum.error.clone().unwrap_or_else(|| "codex exited with an error".to_string()),
+        };
         if let Some(m) = accum.final_message.as_deref().filter(|m| !m.trim().is_empty()) {
             error.push_str(&format!("\n— last message —\n{m}"));
         }
@@ -4433,8 +4518,13 @@ pub fn codex_resume_skip_reason(exec_resume_supported: bool, baseline_known: boo
 ///   (exit 1, no JSONL, `thread/resume failed: no rollout found …` on
 ///   stderr), an argument error, or a `turn.failed` on the first request
 ///   (e.g. the resumed history no longer fits the context window).
-/// A failure after an assistant message is the stage's own outcome. Pure.
+/// A failure after an assistant message is the stage's own outcome, and so
+/// is an OpenAI spend limit: it belongs to the account, not the session, so a
+/// fresh run would meet it too. Pure.
 pub(crate) fn codex_resume_failure(requested: &str, accum: &CodexAccum, failed: bool, stderr: &str) -> Option<String> {
+    if accum.spend_limit.is_some() {
+        return None;
+    }
     if let Some(got) = accum.session_id.as_deref().filter(|got| *got != requested) {
         return Some(format!("Codex answered with session {got}, not {requested}"));
     }
