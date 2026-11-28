@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { WhatsNewModal, parseInline } from "./WhatsNewModal";
+import { PAGER_DOTS, WhatsNewModal, pagerWindow, parseInline } from "./WhatsNewModal";
 import { TourOverlay, placeBubble } from "./TourOverlay";
 import { useWhatsNewStore } from "../stores/whatsNewStore";
 import { useTourStore } from "../stores/tourStore";
@@ -107,6 +107,38 @@ describe("WhatsNewModal", () => {
     expect(brass).toHaveLength(1);
     expect(brass[0]).toBe(dots[1]);
     expect(dots[1].getAttribute("title")).toBe("Title b");
+  });
+
+  it("an upgrade with many tips shows a window of dots and a count, not one dot per tip", () => {
+    render(<WhatsNewModal />);
+    const many = Array.from({ length: 72 }, (_, i) => tip(`t${i}`));
+    act(() => useWhatsNewStore.getState().open(many));
+    expect(document.querySelectorAll("[data-dot]")).toHaveLength(PAGER_DOTS);
+    expect(screen.getByTestId("whats-new-count")).toHaveTextContent("1 / 72");
+    act(() => useWhatsNewStore.getState().goTo(40));
+    expect(document.querySelectorAll("[data-dot]")).toHaveLength(PAGER_DOTS);
+    const brass = document.querySelectorAll("[data-dot].bg-octo-brass");
+    expect(brass).toHaveLength(1);
+    expect(brass[0].getAttribute("title")).toBe("Title t40");
+    expect(screen.getByTestId("whats-new-count")).toHaveTextContent("41 / 72");
+  });
+
+  it("a short run keeps one dot per tip and no count", () => {
+    render(<WhatsNewModal />);
+    act(() => useWhatsNewStore.getState().open([tip("a"), tip("b"), tip("c")]));
+    expect(document.querySelectorAll("[data-dot]")).toHaveLength(3);
+    expect(screen.queryByTestId("whats-new-count")).toBeNull();
+  });
+});
+
+describe("pagerWindow", () => {
+  it("draws every dot when they fit", () => {
+    expect(pagerWindow(5, 2)).toEqual([0, 1, 2, 3, 4]);
+  });
+  it("keeps the current page inside a window pinned at the ends", () => {
+    expect(pagerWindow(72, 0)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(pagerWindow(72, 40)).toEqual([36, 37, 38, 39, 40, 41, 42, 43, 44]);
+    expect(pagerWindow(72, 71)).toEqual([63, 64, 65, 66, 67, 68, 69, 70, 71]);
   });
 
   it("Show me appears only with steps, runs the tour, then returns at the next tip", async () => {
