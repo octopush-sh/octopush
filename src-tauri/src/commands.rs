@@ -2556,6 +2556,29 @@ pub async fn list_background_processes(
     Ok(state.chat.list_procs(&app, &thread_id).await)
 }
 
+/// A workspace's background processes (#1160), every conversation's: the
+/// live process panel's list. Updates arrive as `chat://background-processes`.
+#[tauri::command]
+pub async fn list_workspace_background_processes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Vec<crate::talk_procs::ProcView>> {
+    Ok(state.chat.list_workspace_procs(&app, &workspace_id).await)
+}
+
+/// What a background process printed, raw and as kept, and the cursor after
+/// it (#1160). New output arrives as `chat://background-output`.
+#[tauri::command]
+pub async fn read_background_output(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    id: String,
+) -> AppResult<crate::talk_procs::RawOutput> {
+    state.chat.read_proc_output(&app, &thread_id, &id).await
+}
+
 /// Stop one of a conversation's background processes, with its process
 /// group, from the live process panel (#1160).
 #[tauri::command]
