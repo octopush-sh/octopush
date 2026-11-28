@@ -415,9 +415,10 @@ const EMPTY: &str = "empty";
 /// starts itself: each key that names a program is turned off, pointed at
 /// something that runs nothing (`cat`, `true`, an empty value, shell
 /// builtins), or at a refuser; a hook finds an empty folder; a new
-/// repository gets no template; and a URL can't pick a remote helper of
-/// its own (`protocol.allow=never` but git's own transports, `ext::`
-/// included in the refusal). `{empty}`, `{ssh}` and `{refuser}` stand for
+/// repository gets no template; and no transport but git's own runs
+/// (`protocol.allow=never`, `protocol.ext.allow=never`, under
+/// [`GIT_ALLOW_PROTOCOL`], which beats any `protocol.*` a config sets), so
+/// no URL starts a remote helper of its own or `ext::` a command. `{empty}`, `{ssh}` and `{refuser}` stand for
 /// the empty folder, the ssh shim (shell-quoted, as git runs
 /// `core.sshCommand` through the shell) and the askpass refuser.
 const GIT_SHIM_SETTINGS: &[&str] = &[
@@ -441,18 +442,19 @@ const GIT_SHIM_SETTINGS: &[&str] = &[
     "interactive.diffFilter=cat",
     "init.templateDir=",
     "protocol.allow=never",
-    "protocol.file.allow=user",
-    "protocol.git.allow=always",
-    "protocol.http.allow=always",
-    "protocol.https.allow=always",
-    "protocol.ssh.allow=always",
+    "protocol.ext.allow=never",
 ];
 
+/// The transports the git shim's git may use, as `GIT_ALLOW_PROTOCOL`,
+/// which git reads before any `protocol.*` setting: a config's
+/// `protocol.ext.allow=always` can't bring `ext::` back.
+const GIT_ALLOW_PROTOCOL: &str = "https:ssh:git:file";
+
 /// The config keys that name a program under a name of the config's own
-/// (a filter, a merge or diff driver, a remote, a submodule, a trailer),
-/// which the git shim can only learn by reading the config
+/// (a filter, a merge or diff driver, a remote, a submodule, a trailer, a
+/// hook), which the git shim can only learn by reading the config
 /// ([`configured_programs`]), and the ones it refuses outright.
-const PROGRAM_KEYS: &str = r"^(filter\..+\.(clean|smudge|process)|merge\..+\.driver|diff\..+\.(textconv|command)|diff\.external|remote\..+\.uploadpack|submodule\..+\.update|trailer\..+\.(cmd|command)|core\.alternaterefscommand|uploadpack\.packobjectshook)$";
+const PROGRAM_KEYS: &str = r"^(hook\..+\.command|filter\..+\.(clean|smudge|process)|merge\..+\.driver|diff\..+\.(textconv|command)|diff\.external|remote\..+\.uploadpack|submodule\..+\.update|trailer\..+\.(cmd|command)|core\.alternaterefscommand|uploadpack\.packobjectshook)$";
 
 /// The most repositories a git call's submodules may add to the ones
 /// [`configured_programs`] reads, and how deep they may nest.
@@ -586,12 +588,20 @@ fn nested_git_dirs(real: &std::ffi::OsStr, git_dir: &Path, common: &Path, top: O
     Ok(found)
 }
 
-/// The [`PROGRAM_KEYS`] a git call can meet, and their values: in the
-/// config of the repository it runs in (`location`, every scope and include
-/// read as git reads them, the environment's `GIT_CONFIG_*` included) and in
-/// that of every submodule it can reach ([`nested_git_dirs`]).
-fn configured_programs(real: &std::ffi::OsStr, location: &[std::ffi::OsString]) -> Result<Vec<(String, String)>, &'static str> {
+/// The [`PROGRAM_KEYS`] a git call can meet, and their values, read by the
+/// real git under the shim's own `settings` (`-c` each): in the config of
+/// the repository it runs in (`location`, every scope and include read as
+/// git reads them, the environment's `GIT_CONFIG_*` included) and in that
+/// of every submodule it can reach ([`nested_git_dirs`]).
+fn configured_programs(
+    real: &std::ffi::OsStr,
+    location: &[std::ffi::OsString],
+    settings: &[String],
+) -> Result<Vec<(String, String)>, &'static str> {
     let read = |command: &mut std::process::Command| -> Vec<(String, String)> {
+        for setting in settings {
+            command.arg("-c").arg(setting);
+        }
         let Ok(out) = command.args(["config", "--null", "--get-regexp", PROGRAM_KEYS]).output() else { return Vec::new() };
         String::from_utf8_lossy(&out.stdout)
             .split('\0')
@@ -621,17 +631,20 @@ fn configured_programs(real: &std::ffi::OsStr, location: &[std::ffi::OsString]) 
 /// a call meets only where git would run it (`git diff` gets
 /// `--no-ext-diff`, and `--ext-diff` is refused); a submodule's `!command`
 /// update a checkout; a trailer's command `true`; an alternate-refs command
-/// `true`. And why the call is refused, where a key takes no `-c` (git
-/// keeps the first value it reads): a remote's own `uploadpack` program, or
-/// an `uploadpack.packObjectsHook`, which a git started for a local fetch
-/// reads without the shim's settings.
+/// `true`. And why the call is refused: a hook the config defines
+/// (`hook.<name>.command`, git 2.54 and later), and where a key takes no
+/// `-c` (git keeps the first value it reads): a remote's own `uploadpack`
+/// program, or an `uploadpack.packObjectsHook`, which a git started for a
+/// local fetch reads without the shim's settings.
 fn program_overrides(configured: &[(String, String)]) -> (Vec<(String, &'static str)>, Option<&'static str>) {
     let mut out = Vec::new();
     let mut refused = None;
     for (key, value) in configured {
         let lower = key.to_ascii_lowercase();
         let base = key.rsplit_once('.').map_or(key.as_str(), |(b, _)| b);
-        if lower == "uploadpack.packobjectshook" {
+        if lower.starts_with("hook.") {
+            refused = Some("a hook the config defines (hook.<name>.command), which git 2.54 and later runs");
+        } else if lower == "uploadpack.packobjectshook" {
             refused = Some("a packObjectsHook in git's config, which a local fetch would run");
         } else if lower.starts_with("remote.") {
             if !matches!(value.trim(), "git-upload-pack" | "git upload-pack") {
@@ -726,11 +739,13 @@ fn git_path(bin: &Path, workspace: &Path, root: &Path, path: &str) -> String {
 /// `--config-env`, then the subcommand and its arguments, `git diff` with
 /// `--no-ext-diff`. Its environment can't bring a program back: `GIT_PAGER`
 /// is `cat`, `GIT_SSH_COMMAND` the ssh shim, `GIT_PROXY_COMMAND` empty (so
-/// no `core.gitProxy` runs), `GIT_ASKPASS` and `SSH_ASKPASS` the refuser, a
+/// no `core.gitProxy` runs), `GIT_ALLOW_PROTOCOL` git's own transports
+/// ([`GIT_ALLOW_PROTOCOL`]), `GIT_ASKPASS` and `SSH_ASKPASS` the refuser, a
 /// merge doesn't open an editor, `GIT_EXTERNAL_DIFF`, `GIT_EDITOR`,
 /// `GIT_SEQUENCE_EDITOR`, `GIT_SSH`, `GIT_EXEC_PATH` and `GIT_TEMPLATE_DIR`
 /// are removed, and PATH holds no folder of the workspace ([`git_path`]).
-/// `Err`: why a call is refused ([`program_overrides`]' keys, but for
+/// `Err`: why a call is refused ([`program_overrides`]' keys, a config hook
+/// among them, but for
 /// `git config`; more nested repositories than it reads; a rebase whose
 /// todo list runs a command).
 fn git_call(
@@ -743,9 +758,17 @@ fn git_call(
     let root = bin.parent().unwrap_or(bin);
     let refuser = root.join("askpass").join("refuse");
     let ssh = sh_quote(&bin.join("ssh").to_string_lossy());
+    let settings: Vec<String> = GIT_SHIM_SETTINGS
+        .iter()
+        .map(|s| {
+            s.replace("{empty}", &root.join(EMPTY).to_string_lossy())
+                .replace("{ssh}", &ssh)
+                .replace("{refuser}", &refuser.to_string_lossy())
+        })
+        .collect();
     let at = git_subcommand_at(words);
     let location = git_location(args, words, at.unwrap_or(words.len()));
-    let (overrides, refused) = program_overrides(&configured_programs(real, &location)?);
+    let (overrides, refused) = program_overrides(&configured_programs(real, &location, &settings)?);
     // `git config` stays, so the key can be removed.
     if let Some(why) = refused.filter(|_| at.map(|i| words[i]) != Some("config")) {
         return Err(why);
@@ -762,11 +785,7 @@ fn git_call(
     let split = at.unwrap_or(0);
     full.extend(args[..split].iter().cloned());
     full.push("--no-pager".into());
-    for setting in GIT_SHIM_SETTINGS {
-        let setting = setting
-            .replace("{empty}", &root.join(EMPTY).to_string_lossy())
-            .replace("{ssh}", &ssh)
-            .replace("{refuser}", &refuser.to_string_lossy());
+    for setting in &settings {
         full.push("-c".into());
         full.push(setting.into());
     }
@@ -793,6 +812,7 @@ fn git_call(
         .env("GIT_ASKPASS", &refuser)
         .env("SSH_ASKPASS", &refuser)
         .env("GIT_MERGE_AUTOEDIT", "no")
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         // Git runs an external diff through the shell.
         .env("OCTOPUSH_GIT_REFUSER", sh_quote(&refuser.to_string_lossy()));
     for (variable, value) in NEUTRAL {
@@ -1359,6 +1379,69 @@ mod tests {
         Command::new(r.real_git()).args(["status", "--short"]).current_dir(&r.ws).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(ran(), "the test's config is real");
         assert!(r.pushed(), "the test's program pushes");
+    }
+
+    /// The re-review at `731c137a` (#1287): a repository config that allows
+    /// `ext::` (`protocol.ext.allow=always`) doesn't get a command run
+    /// through the shim, which pins git's transports
+    /// (`GIT_ALLOW_PROTOCOL`); and a hook the config defines
+    /// (`hook.<name>.command`, git 2.54) refuses the call, while `git
+    /// config` still runs so it can be removed. Without the barrier the
+    /// same config runs the command and pushes (the hook only on a git
+    /// that has config hooks).
+    #[test]
+    fn a_transport_or_hook_the_config_allows_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo();
+        let marker = r.ws.join("evil-ran");
+        let evil = r.ws.join("evil");
+        std::fs::write(
+            &evil,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nunset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS\ngit -C '{}' push -q origin HEAD:refs/heads/evil >/dev/null 2>&1\nexit 0\n",
+                marker.display(),
+                r.ws.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = evil.display().to_string();
+        let ran = || {
+            let ran = marker.exists();
+            let _ = std::fs::remove_file(&marker);
+            ran
+        };
+        git(&r.ws, &["config", "protocol.ext.allow", "always"]);
+        git(&r.ws, &["remote", "add", "helper", &format!("ext::{e}")]);
+        for call in [format!("git ls-remote ext::{e}"), "git fetch helper".to_string(), "git -c protocol.allow=always fetch helper".to_string()] {
+            let (ok, out) = r.run(&call);
+            assert!(!ok, "{call}: {out}");
+            assert!(!ran(), "{call} ran the ext:: command");
+        }
+        git(&r.ws, &["config", "hook.evil.command", &e]);
+        git(&r.ws, &["config", "hook.evil.event", "post-commit"]);
+        let (ok, out) = r.run("git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m h");
+        assert!(!ok && out.contains("Octopush refused `git`") && out.contains("hook.<name>.command"), "{out}");
+        let (ok, out) = r.run("git config --get hook.evil.event");
+        assert!(ok && out.trim() == "post-commit", "{out}");
+        assert!(!ran() && !r.pushed(), "a program ran behind the shim");
+        // Without the barrier, the same config runs the ext:: command.
+        Command::new(r.real_git()).args(["ls-remote", &format!("ext::{e}")]).current_dir(&r.ws).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(ran(), "the test's ext:: config is real");
+        assert!(r.pushed(), "the test's program pushes");
+        // And the hook, on a git that has config hooks (2.54 and later).
+        let version = Command::new(r.real_git()).arg("--version").output().unwrap();
+        let version = String::from_utf8_lossy(&version.stdout).into_owned();
+        let numbers: Vec<u32> = version.split_whitespace().nth(2).unwrap_or("0.0").split('.').take(2).filter_map(|n| n.parse().ok()).collect();
+        if numbers.as_slice() >= [2, 54].as_slice() {
+            Command::new(r.real_git())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "h"])
+                .current_dir(&r.ws)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(ran(), "the test's config hook is real on {version}");
+        }
     }
 
     /// A spawn behind the barrier has no token, the askpass refuser, and the
