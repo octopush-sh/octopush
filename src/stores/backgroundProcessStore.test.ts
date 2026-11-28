@@ -127,6 +127,22 @@ describe("backgroundProcessStore", () => {
     expect(state().errorByProc["t-1/proc-1"]).toBe("It is still running: it didn't end when told to stop.");
   });
 
+  it("a stop's returned view replaces the row at once, and a list read before it doesn't bring it back", async () => {
+    useBackgroundProcessStore.setState({ byThread: { "t-1": [proc(), proc({ id: "proc-2" })] } });
+    // A list load starts while the process still runs, and answers after the stop.
+    let listed: (v: BackgroundProcess[]) => void = () => {};
+    vi.mocked(ipc.listWorkspaceBackgroundProcesses).mockReturnValueOnce(new Promise((r) => (listed = r)));
+    const loading = state().loadWorkspace("w-1");
+    vi.mocked(ipc.stopBackgroundProcess).mockResolvedValueOnce(proc({ running: false, stopped: true, endedAt: 2_000 }));
+    await state().stop("t-1", "proc-1");
+    expect(state().byThread["t-1"].map((p) => [p.id, processStatus(p)])).toEqual([["proc-1", "stopped"], ["proc-2", "running"]]);
+
+    listed([proc(), proc({ id: "proc-2" })]);
+    await loading;
+    expect(state().byThread["t-1"].map((p) => [p.id, processStatus(p)])).toEqual([["proc-1", "stopped"], ["proc-2", "running"]]);
+    expect(listedProcesses(state().byThread["t-1"], { nowSecs: 2_000 + ENDED_SHOWN_SECS + 1 }).map((p) => p.id)).toEqual(["proc-2"]);
+  });
+
   it("an output view reads what was kept, then each new chunk once, by its byte cursor", async () => {
     let read: (v: { text: string; total: number }) => void = () => {};
     vi.mocked(ipc.readBackgroundOutput).mockReturnValueOnce(new Promise((r) => (read = r)));
@@ -174,10 +190,10 @@ describe("backgroundProcessStore", () => {
 
   it("a mode switch's stops leave one notice per workspace, until dismissed", () => {
     handlers[BACKGROUND_STOPPED_EVENT]({
-      payload: { workspaceId: "w-1", threadId: "t-1", ids: ["proc-1"], notice: "Switching to Ask first stopped proc-1: it started before." },
+      payload: { workspaceId: "w-1", threadId: "t-1", ids: ["proc-1"], notice: "Switching to Ask first stopped background process proc-1, which the agent can start again if you ask." },
     });
     const first = state().noticeByWs["w-1"];
-    expect(first.text).toBe("Switching to Ask first stopped proc-1: it started before.");
+    expect(first.text).toBe("Switching to Ask first stopped background process proc-1, which the agent can start again if you ask.");
     handlers[BACKGROUND_STOPPED_EVENT]({ payload: { workspaceId: "w-1", threadId: "t-1", ids: ["proc-1"], notice: first.text } });
     expect(state().noticeByWs["w-1"].n).not.toBe(first.n);
     state().dismissNotice("w-1");
