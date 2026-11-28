@@ -329,6 +329,11 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
                 </ul>
               </div>
             )}
+            {recipe.usesPackageManager && (
+              <p data-tour="open-it-global-config" className="m-0 text-[11px] leading-relaxed text-octo-mute">
+                Your own global package manager settings (~/.npmrc and the like) apply too. Octopush doesn't read them.
+              </p>
+            )}
             {recipe.setup && (
               <p className="m-0 text-[12px] text-octo-warning">
                 It installs dependencies first: <span className="font-mono text-[11px]">{recipe.setup}</span>

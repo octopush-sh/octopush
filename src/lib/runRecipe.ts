@@ -31,6 +31,8 @@ export interface RunRecipe {
   runsProjectCode?: boolean;
   /** The package manager's settings its line reads, secrets redacted. */
   reads?: string[];
+  /** It reaches a package manager: the user's own global settings apply too, unread. */
+  usesPackageManager?: boolean;
 }
 
 /** The mode, sandbox and ship-nothing posture a recipe would run under. */

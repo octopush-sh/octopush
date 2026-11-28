@@ -218,6 +218,7 @@ describe("OpenItDialog", () => {
       alsoRuns: ["predev: node scripts/check.js", "dev: vite", "runs scripts/check.js"],
       runsProjectCode: true,
       reads: [".npmrc: 1a2b3c4d5e6f7a8b", ".npmrc | //registry.example/:_authToken=[redacted]"],
+      usesPackageManager: true,
     };
     const changed = ['- runs the "predev" script: tsc -b', '+ runs the "predev" script: node scripts/check.js'];
     await mount(report({ inferred: [], suggested, changed }));
@@ -227,6 +228,8 @@ describe("OpenItDialog", () => {
     expect(screen.getByText("It runs project code, so what it does is up to that code.")).toBeInTheDocument();
     expect(screen.getByText("runs scripts/check.js")).toBeInTheDocument();
     expect(screen.getByText(".npmrc | //registry.example/:_authToken=[redacted]")).toBeInTheDocument();
+    // A stated limit: the user's own global settings apply, unread.
+    expect(screen.getByText(/Your own global package manager settings \(~\/.npmrc and the like\) apply too/)).toBeInTheDocument();
     expect(screen.queryByText(/safe/i)).toBeNull();
     expect(startRunRecipe).not.toHaveBeenCalled();
   });
