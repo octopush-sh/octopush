@@ -6,7 +6,7 @@ import { pushToast } from "../components/Toasts";
 import { useUpdaterStore, type UpdaterPhase } from "../stores/updaterStore";
 import { useTourStore } from "../stores/tourStore";
 import { useWhatsNewPrefs, useWhatsNewStore } from "../stores/whatsNewStore";
-import { decideLaunch, tipsForVersion, type VersionTips } from "./whatsNew";
+import { decideLaunch, tipsForVersion, wantsDigest, type VersionTips } from "./whatsNew";
 import { releasedTips, unreleasedTips } from "./whatsNewBundle";
 
 /** Mirrors UpdateNotifier's visibility rule: the corner update alert is up. */
@@ -90,7 +90,8 @@ export async function runLaunchCheck(deps: LaunchDeps = {}): Promise<"opened" | 
       return "silent";
     }
   }
-  useWhatsNewStore.getState().open(tips);
+  // A long gap opens on the digest page instead of the first of dozens of tips.
+  useWhatsNewStore.getState().open(tips, 0, { digest: wantsDigest(tips), since: prefs.lastSeenVersion });
   if (markSeen) useWhatsNewPrefs.getState().setLastSeenVersion(markSeen);
   return "opened";
 }

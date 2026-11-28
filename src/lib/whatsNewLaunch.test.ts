@@ -55,6 +55,24 @@ describe("runLaunchCheck", () => {
     expect(useWhatsNewPrefs.getState().lastSeenVersion).toBe("0.4.90");
   });
 
+  it("a long gap opens on the digest, with the version last seen; 12 tips or fewer don't", async () => {
+    const versions = (n: number) =>
+      buildTips(Object.fromEntries(Array.from({ length: n }, (_, i) => [`/whats-new/0.4.${105 + i}/t${i}.md`, cs(`T${i}`)])));
+    useWhatsNewPrefs.setState({ lastSeenVersion: "0.4.104" });
+    await runLaunchCheck({ version: async () => "0.4.200", tips: () => versions(13), canOpen: () => true });
+    let s = useWhatsNewStore.getState();
+    expect(s.tips).toHaveLength(13);
+    expect(s.onDigest).toBe(true);
+    expect(s.since).toBe("0.4.104");
+
+    useWhatsNewStore.getState().close();
+    useWhatsNewPrefs.setState({ lastSeenVersion: "0.4.104" });
+    await runLaunchCheck({ version: async () => "0.4.200", tips: () => versions(12), canOpen: () => true });
+    s = useWhatsNewStore.getState();
+    expect(s.tips).toHaveLength(12);
+    expect(s.onDigest).toBe(false);
+  });
+
   it("upgrade with no tips in range: silent, still marks seen", async () => {
     useWhatsNewPrefs.setState({ lastSeenVersion: "0.4.90" });
     const r = await runLaunchCheck({ version: async () => "0.4.91", tips, canOpen: () => true });
