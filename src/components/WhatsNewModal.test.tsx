@@ -129,17 +129,6 @@ describe("WhatsNewModal", () => {
     expect(document.querySelectorAll("[data-dot]")).toHaveLength(3);
     expect(screen.queryByTestId("whats-new-count")).toBeNull();
   });
-});
-
-describe("pagerWindow", () => {
-  it("draws every dot when they fit", () => {
-    expect(pagerWindow(5, 2)).toEqual([0, 1, 2, 3, 4]);
-  });
-  it("keeps the current page inside a window pinned at the ends", () => {
-    expect(pagerWindow(72, 0)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(pagerWindow(72, 40)).toEqual([36, 37, 38, 39, 40, 41, 42, 43, 44]);
-    expect(pagerWindow(72, 71)).toEqual([63, 64, 65, 66, 67, 68, 69, 70, 71]);
-  });
 
   it("Show me appears only with steps, runs the tour, then returns at the next tip", async () => {
     const target = document.createElement("button");
@@ -231,5 +220,18 @@ describe("placeBubble", () => {
   it("clamps horizontally inside the viewport", () => {
     expect(placeBubble({ top: 100, left: 980, width: 20, height: 20 }, size, vp).left).toBe(1000 - 300 - 12);
     expect(placeBubble({ top: 100, left: 0, width: 20, height: 20 }, size, vp).left).toBe(12);
+  });
+});
+
+describe("pagerWindow", () => {
+  it("draws every dot when they fit", () => {
+    expect(pagerWindow(5, 2)).toEqual([0, 1, 2, 3, 4]);
+    expect(pagerWindow(9, 8)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+  it("keeps the current page inside a window pinned at the ends", () => {
+    expect(pagerWindow(72, 0)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(pagerWindow(72, 40)).toEqual([36, 37, 38, 39, 40, 41, 42, 43, 44]);
+    expect(pagerWindow(72, 71)).toEqual([63, 64, 65, 66, 67, 68, 69, 70, 71]);
+    expect(pagerWindow(10, 9)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
   });
 });
