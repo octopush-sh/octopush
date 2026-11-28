@@ -516,6 +516,9 @@ impl Db {
             &self.conn,
             "ALTER TABLE projects ADD COLUMN skill_shell_off INTEGER NOT NULL DEFAULT 0",
         )?;
+        // "Add provenance trailers to commits Octopush makes" (#1262): NULL =
+        // off (the default), else the trailer format, `Assisted-by: {model} ({tool})`.
+        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN provenance_trailer_format TEXT")?;
         // Which issue tracker a project reads (#1127): NULL = the default
         // (Jira where it is configured), else `jira` / `epiku` / `none`; and
         // the Epiku project it reads, NULL = the one in Settings.
@@ -2804,6 +2807,31 @@ impl Db {
             Some(ws) => self.get_project_skill_shell_off(&ws.project_id),
             None => Ok(false),
         }
+    }
+
+    /// The provenance trailer format of the project `workspace_id` belongs to
+    /// (#1262); `None` = the setting is off, also for an unknown workspace.
+    pub fn workspace_provenance_trailer_format(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let Some(ws) = self.get_workspace(workspace_id)? else { return Ok(None) };
+        let format: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT provenance_trailer_format FROM projects WHERE id = ?1",
+                params![ws.project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(format.flatten().filter(|f| !f.trim().is_empty()))
+    }
+
+    /// Turn provenance trailers on with `format`, or off with `None`.
+    pub fn set_project_provenance_trailer_format(&self, id: &str, format: Option<&str>) -> AppResult<()> {
+        let format = format.map(str::trim).filter(|f| !f.is_empty());
+        self.conn.execute(
+            "UPDATE projects SET provenance_trailer_format = ?1 WHERE id = ?2",
+            params![format, id],
+        )?;
+        Ok(())
     }
 
     pub fn update_project(&self, id: &str, name: Option<&str>, tint: Option<&str>) -> AppResult<()> {
