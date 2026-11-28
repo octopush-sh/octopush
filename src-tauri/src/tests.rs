@@ -6522,7 +6522,8 @@ mod orchestrator_tests {
     /// by the real `api_stage_booking` from its requests' geos.
     struct GeoBookedRunner {
         geo: Option<&'static str>,
-        /// A priced `ask_stage` consultation ($0.02, 10 in / 5 out).
+        /// A priced `ask_stage` consultation of a peer on `claude-haiku-5-5`
+        /// ($0.02, 10 in / 5 out).
         peer: bool,
     }
     #[async_trait::async_trait]
@@ -6537,7 +6538,14 @@ mod orchestrator_tests {
             };
             crate::orchestrator::agentic::add_request_usage(&mut r, &stage.agent_model, &resp);
             if self.peer {
-                crate::orchestrator::agentic::add_peer_usage(&mut r, Some(0.02), 10, 5, self.geo);
+                crate::orchestrator::agentic::add_peer_consultation(
+                    &mut r,
+                    Some("claude-haiku-5-5"),
+                    Some(0.02),
+                    10,
+                    5,
+                    self.geo,
+                );
             }
             struct Quiet;
             impl crate::orchestrator::events::EventSink for Quiet {
@@ -6547,6 +6555,7 @@ mod orchestrator_tests {
             let (cli, usage) = crate::orchestrator::runner::api_stage_booking(&r, &stage.agent_model, &emitter);
             Ok(StageOutcome {
                 cli,
+                peer_spend: r.peer_spend.clone(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: "done".into(), payload: None, refs_worktree: false },
                 input_tokens: usage.0,
                 output_tokens: usage.1,
@@ -6615,6 +6624,16 @@ mod orchestrator_tests {
             if peer {
                 let p = after.iter().find(|r| r.3 == 10).expect("the consultation's row");
                 assert!((p.0 - 0.02).abs() < 1e-12 && p.1 == "computed", "the peer's cost stays: {p:?}");
+                assert_eq!(p.2.as_deref(), geo, "at the geo its answer ran at");
+                let model: String = db
+                    .lock()
+                    .conn_ref()
+                    .query_row("SELECT model FROM spend_events WHERE source_id = ?1 AND input_tokens = 10", [&stage.id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(model, "claude-haiku-5-5", "booked at the peer's model, not the stage's");
+                assert_eq!(after.len(), 2, "no stage-model row is left for the consultation: {after:?}");
             }
             // Next case starts from a catalog without the model.
             crate::provider_router::write_providers(&crate::provider_router::default_providers_list()).unwrap();
@@ -14949,18 +14968,46 @@ mod live_tests {
     fn peer_spend_merges_consultations_per_peer_model() {
         use crate::orchestrator::types::PeerSpend;
         let mut list = Vec::new();
-        PeerSpend::add(&mut list, "peer-a", 100, 10, 0.5);
-        PeerSpend::add(&mut list, "peer-b", 7, 3, 0.0);
-        PeerSpend::add(&mut list, "peer-a", 50, 5, 0.25);
+        PeerSpend::add(&mut list, "peer-a", None, 100, 10, 0.5);
+        PeerSpend::add(&mut list, "peer-b", None, 7, 3, 0.0);
+        PeerSpend::add(&mut list, "peer-a", None, 50, 5, 0.25);
+        // Another geo on the same model is its own entry (its own ledger row).
+        PeerSpend::add(&mut list, "peer-a", Some("us"), 10, 1, 0.1);
         // A consultation that burned nothing (an error before the call) adds nothing.
-        PeerSpend::add(&mut list, "peer-c", 0, 0, 0.0);
+        PeerSpend::add(&mut list, "peer-c", None, 0, 0, 0.0);
+        let spend = |model: &str, geo: Option<&str>, input_tokens, output_tokens, cost_usd| PeerSpend {
+            model: model.into(),
+            inference_geo: geo.map(str::to_string),
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        };
         assert_eq!(
             list,
             vec![
-                PeerSpend { model: "peer-a".into(), input_tokens: 150, output_tokens: 15, cost_usd: 0.75 },
-                PeerSpend { model: "peer-b".into(), input_tokens: 7, output_tokens: 3, cost_usd: 0.0 },
+                spend("peer-a", None, 150, 15, 0.75),
+                spend("peer-b", None, 7, 3, 0.0),
+                spend("peer-a", Some("us"), 10, 1, 0.1),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_priced_consultation_is_kept_per_peer_model() {
+        use crate::orchestrator::agentic::{add_peer_consultation, AgenticResult};
+        let mut out = AgenticResult::default();
+        add_peer_consultation(&mut out, Some("peer-a"), Some(0.02), 30, 10, Some("us"));
+        // No price (an unknown geo or model): counted and left to
+        // `peer_unpriced`, never a peer row that a re-price could misread.
+        add_peer_consultation(&mut out, Some("peer-b"), None, 40, 20, Some("eu"));
+        // No peer at that step: nothing to book.
+        add_peer_consultation(&mut out, None, Some(0.0), 0, 0, None);
+        assert_eq!((out.peer_input_tokens, out.peer_output_tokens), (70, 30));
+        assert_eq!(out.peer_unpriced.requests, 1);
+        assert_eq!(out.peer_spend.len(), 1, "{:?}", out.peer_spend);
+        let p = &out.peer_spend[0];
+        assert_eq!((p.model.as_str(), p.inference_geo.as_deref(), p.input_tokens, p.output_tokens), ("peer-a", Some("us"), 30, 10));
+        assert!((p.cost_usd - 0.02).abs() < 1e-12);
     }
 
     #[tokio::test]
@@ -18575,6 +18622,7 @@ mod usage_report_tests {
         // a model with no price yet: 300/100 at $0. The totals hold both.
         let peers = [crate::orchestrator::types::PeerSpend {
             model: "mystery-peer-9".into(),
+            inference_geo: None,
             input_tokens: 300,
             output_tokens: 100,
             cost_usd: 0.0,
@@ -18631,6 +18679,7 @@ mod usage_report_tests {
         // All of the stage's $0.1 is the peer's; its own 1,000/500 had no price.
         let peers = [crate::orchestrator::types::PeerSpend {
             model: "claude-opus-5".into(),
+            inference_geo: Some("us".into()),
             input_tokens: 300,
             output_tokens: 100,
             cost_usd: 0.1,
@@ -18646,6 +18695,12 @@ mod usage_report_tests {
         let peer = rep.by_model.iter().find(|m| m.model == "claude-opus-5").expect("peer row");
         assert!((peer.usage.cost_usd - 0.1).abs() < 1e-9);
         assert_eq!(peer.unpriced_calls, 0);
+        // The peer row carries the geo its answers ran at.
+        let geo: Option<String> = db
+            .conn_ref()
+            .query_row("SELECT inference_geo FROM spend_events WHERE model = 'claude-opus-5'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(geo.as_deref(), Some("us"));
     }
 
     #[test]

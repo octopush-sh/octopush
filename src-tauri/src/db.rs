@@ -8158,10 +8158,15 @@ impl Db {
                 computed_cost_usd: Some(peer.cost_usd),
                 cost_usd: peer.cost_usd,
                 cost_basis: crate::token_engine::ledger_cost_basis(&peer.model, peer.cost_usd, tokens).into(),
-                idempotency_key: Some(format!("direct:{stage_id}:{ts_utc}:ask_stage:{}", peer.model)),
+                idempotency_key: Some(match &peer.inference_geo {
+                    Some(geo) => format!("direct:{stage_id}:{ts_utc}:ask_stage:{}:{geo}", peer.model),
+                    None => format!("direct:{stage_id}:{ts_utc}:ask_stage:{}", peer.model),
+                }),
                 thread_id: None,
                 origin: None,
                 speed: None,
+                // The geo the peer's answers ran at, already in their cost.
+                inference_geo: peer.inference_geo.clone(),
             })?;
         }
         // The stage model's own share: the totals less what the peers spent.

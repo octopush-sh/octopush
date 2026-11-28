@@ -415,32 +415,47 @@ pub struct CliOutcomeMeta {
     pub unpriced_rows: Vec<crate::token_engine::UnpricedRequests>,
 }
 
-/// What a stage's `ask_stage` consultations spent on one PEER model (API
-/// substrate). Already part of the stage's totals; the ledger books it on its
-/// own row at the peer's model, so a later re-price uses that model's rate,
-/// not the stage model's. The answers are uncached, so there is no cache split.
+/// What a stage's `ask_stage` consultations spent on one PEER model at one
+/// inference geo (API substrate). Already part of the stage's totals; the
+/// ledger books it on its own row at the peer's model and geo, so a later
+/// re-price uses that model's rate, not the stage model's. The answers are
+/// uncached, so there is no cache split.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerSpend {
     pub model: String,
+    pub inference_geo: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
 }
 
 impl PeerSpend {
-    /// Add one consultation to `list`, merged into the entry for `model`.
-    /// One that burned nothing adds nothing.
-    pub fn add(list: &mut Vec<PeerSpend>, model: &str, input_tokens: u64, output_tokens: u64, cost_usd: f64) {
+    /// Add one consultation to `list`, merged into the entry for `model` at
+    /// `geo`. One that burned nothing adds nothing.
+    pub fn add(
+        list: &mut Vec<PeerSpend>,
+        model: &str,
+        geo: Option<&str>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) {
         if input_tokens == 0 && output_tokens == 0 && cost_usd == 0.0 {
             return;
         }
-        match list.iter_mut().find(|p| p.model == model) {
+        match list.iter_mut().find(|p| p.model == model && p.inference_geo.as_deref() == geo) {
             Some(p) => {
                 p.input_tokens += input_tokens;
                 p.output_tokens += output_tokens;
                 p.cost_usd += cost_usd;
             }
-            None => list.push(PeerSpend { model: model.to_string(), input_tokens, output_tokens, cost_usd }),
+            None => list.push(PeerSpend {
+                model: model.to_string(),
+                inference_geo: geo.map(str::to_string),
+                input_tokens,
+                output_tokens,
+                cost_usd,
+            }),
         }
     }
 }

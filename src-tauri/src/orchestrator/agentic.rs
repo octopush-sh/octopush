@@ -151,12 +151,10 @@ pub struct AgenticResult {
     /// stage-model pricing stays correct).
     pub peer_input_tokens: u64,
     pub peer_output_tokens: u64,
-<<<<<<< HEAD
-    /// The same peer spend per peer model, so the ledger books each on its
-    /// own row at its own model.
+    /// The priced part of that peer spend per peer model and geo, so the
+    /// ledger books each on its own row at its own model. Consultations with
+    /// no price are in `peer_unpriced` instead.
     pub peer_spend: Vec<crate::orchestrator::types::PeerSpend>,
-||||||| 4b374619
-=======
     /// `ask_stage` consultations that came back with no price: their tokens
     /// are in the peer counts, their cost isn't in `peer_cost_usd`.
     pub peer_unpriced: crate::token_engine::UnpricedRequests,
@@ -200,7 +198,6 @@ impl AgenticResult {
             all.3.saturating_sub(u.cache_creation_tokens),
         )
     }
->>>>>>> origin/main
 }
 
 /// A loop that errored after real rounds: the error, and the result as it
@@ -471,16 +468,8 @@ async fn answer_ask_stage(
     client: &reqwest::Client,
     cancel: &AtomicBool,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
-<<<<<<< HEAD
-) -> (String, bool, f64, u64, u64) {
-    let step = ask_stage_step(u);
-||||||| 4b374619
-) -> (String, bool, f64, u64, u64) {
-    let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
-=======
 ) -> (String, bool, Option<f64>, u64, u64, Option<String>) {
-    let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
->>>>>>> origin/main
+    let step = ask_stage_step(u);
     let question = u.input.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
     let Some(peer) = peer_at(peers, u) else {
         let roster = peers.iter().map(|p| (p.position + 1).to_string()).collect::<Vec<_>>().join(", ");
@@ -1195,20 +1184,8 @@ pub async fn run_agentic_loop_billed(
                 let (answer, ok, cost, itok, otok, peer_geo) =
                     answer_ask_stage(peers, u, client, cancel, emitter).await;
                 emitter.tool_result(ok, &crate::orchestrator::live::summarize(&answer));
-<<<<<<< HEAD
-                out.peer_cost_usd += cost;
-                out.peer_input_tokens += itok;
-                out.peer_output_tokens += otok;
-                if let Some(peer) = peer_at(peers, u) {
-                    crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, &peer.model, itok, otok, cost);
-                }
-||||||| 4b374619
-                out.peer_cost_usd += cost;
-                out.peer_input_tokens += itok;
-                out.peer_output_tokens += otok;
-=======
-                add_peer_usage(&mut out, cost, itok, otok, peer_geo.as_deref());
->>>>>>> origin/main
+                let peer_model = peer_at(peers, u).map(|p| p.model.as_str());
+                add_peer_consultation(&mut out, peer_model, cost, itok, otok, peer_geo.as_deref());
                 out.tool_calls.push(ToolCallLog {
                     name: u.name.clone(),
                     input: u.input.clone(),
@@ -1471,6 +1448,24 @@ pub(crate) fn add_peer_usage(out: &mut AgenticResult, cost: Option<f64>, input: 
     }
     out.peer_input_tokens += input;
     out.peer_output_tokens += output;
+}
+
+/// [`add_peer_usage`] for a consultation of the peer on `model`, also kept
+/// per peer model in `peer_spend` when priced, so the ledger books it at the
+/// peer's model. One with no price stays only in `peer_unpriced`
+/// (`runner::api_stage_booking` books it unpriced).
+pub(crate) fn add_peer_consultation(
+    out: &mut AgenticResult,
+    model: Option<&str>,
+    cost: Option<f64>,
+    input: u64,
+    output: u64,
+    geo: Option<&str>,
+) {
+    add_peer_usage(out, cost, input, output, geo);
+    if let (Some(model), Some(cost)) = (model, cost) {
+        crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, model, geo, input, output, cost);
+    }
 }
 
 /// The conversation plus the model's final answer as an assistant turn, so

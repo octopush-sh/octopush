@@ -520,14 +520,8 @@ impl AgentRunner for ApiRunner {
                 // decision; the spend it burned asking is preserved for the meter.
                 if let Some(ask) = r.blocked.clone() {
                     return Ok(StageOutcome {
-<<<<<<< HEAD
-                        cli: Default::default(),
-                        peer_spend: r.peer_spend.clone(),
-||||||| 4b374619
-                        cli: Default::default(),
-=======
                         cli,
->>>>>>> origin/main
+                        peer_spend: r.peer_spend.clone(),
                         artifact: StageArtifact {
                             kind: ArtifactKind::Note,
                             text: String::new(),
@@ -559,14 +553,8 @@ impl AgentRunner for ApiRunner {
                 if !r.finished {
                     let cancelled = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
                     return Ok(StageOutcome {
-<<<<<<< HEAD
-                        cli: Default::default(),
-                        peer_spend: r.peer_spend.clone(),
-||||||| 4b374619
-                        cli: Default::default(),
-=======
                         cli,
->>>>>>> origin/main
+                        peer_spend: r.peer_spend.clone(),
                         artifact: StageArtifact {
                             kind: ArtifactKind::Note,
                             text: String::new(),
@@ -616,14 +604,8 @@ impl AgentRunner for ApiRunner {
                     r.text.clone()
                 };
                 Ok(StageOutcome {
-<<<<<<< HEAD
-                    cli: Default::default(),
-                    peer_spend: r.peer_spend.clone(),
-||||||| 4b374619
-                    cli: Default::default(),
-=======
                     cli,
->>>>>>> origin/main
+                    peer_spend: r.peer_spend.clone(),
                     artifact: StageArtifact {
                         kind,
                         text,
@@ -651,14 +633,8 @@ impl AgentRunner for ApiRunner {
                 let LoopFailure { error, partial: r } = *f;
                 let (cli, usage) = api_stage_booking(&r, &stage.agent_model, &emitter);
                 Ok(StageOutcome {
-<<<<<<< HEAD
-                    cli: Default::default(),
-                    peer_spend: r.peer_spend.clone(),
-||||||| 4b374619
-                    cli: Default::default(),
-=======
                     cli,
->>>>>>> origin/main
+                    peer_spend: r.peer_spend.clone(),
                     artifact: StageArtifact {
                         kind: ArtifactKind::Note,
                         text: String::new(),
