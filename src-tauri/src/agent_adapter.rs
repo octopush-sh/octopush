@@ -320,12 +320,16 @@ pub fn claude_recommended_fixes(version: &str, table: &[(&str, &str, Recommended
         .collect()
 }
 
-/// Codex CLI releases that fix a sandbox or permission escape, oldest first:
-/// (version, why it matters in one line). Codex writer stages run in Codex's
-/// own `workspace-write` sandbox, so the Readiness card's Codex row warns
-/// below the newest. Codex has no tested floor; this list is all it gets.
-pub const CODEX_SECURITY_FIXES: &[(&str, &str)] = &[
+/// Codex CLI releases worth updating to, oldest first: (version, why it
+/// matters in one line). 0.170.0 fixes a sandbox escape (Codex writer stages
+/// run in Codex's own `workspace-write` sandbox); 0.172.0 names the OpenAI
+/// spend limit that stopped a stage, which `cli_runner::codex_spend_limit`
+/// reads to stop the stage once. The Readiness card's Codex row warns below
+/// the newest and names every row missing. Codex has no tested floor; this
+/// list is all it gets.
+pub const CODEX_RECOMMENDED_FIXES: &[(&str, &str)] = &[
     ("0.170.0", "fixes permission updates and child threads losing sandbox restrictions"),
+    ("0.172.0", "names which OpenAI spend limit stopped a stage"),
 ];
 
 /// Models a Claude Code CLI stage can only launch on a new enough CLI:
@@ -511,17 +515,24 @@ pub fn parse_codex_version(output: &str) -> Option<String> {
     })
 }
 
-/// The newest of `fixes` the known `version` is below: (version, reason).
-/// `None` when it has them all, or the version doesn't parse.
-pub fn missing_security_fix<'a>(version: &str, fixes: &[(&'a str, &'a str)]) -> Option<(&'a str, &'a str)> {
-    fixes.iter().filter(|(fix, _)| version_below(version, fix)).max_by_key(|(fix, _)| version_key(fix)).copied()
+/// Every row of `fixes` the known `version` is below, oldest first; empty
+/// when it has them all, or the version doesn't parse.
+pub fn missing_fixes<'a>(version: &str, fixes: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut missing: Vec<_> = fixes.iter().filter(|(fix, _)| version_below(version, fix)).copied().collect();
+    missing.sort_by_key(|(fix, _)| version_key(fix));
+    missing
 }
 
-/// "Update Codex: 0.170.0 fixes …" when the known Codex `version` lacks a
-/// [`CODEX_SECURITY_FIXES`] row; `None` otherwise. Never blocks a run.
-pub fn codex_security_notice(version: &str) -> Option<String> {
-    let (fix, reason) = missing_security_fix(version, CODEX_SECURITY_FIXES)?;
-    Some(format!("Update Codex: {fix} {reason}"))
+/// "Update Codex: 0.172.0 names …" when the known Codex `version` lacks a
+/// [`CODEX_RECOMMENDED_FIXES`] row, every missing row oldest first and
+/// joined by "; "; `None` otherwise. Never blocks a run.
+pub fn codex_update_notice(version: &str) -> Option<String> {
+    let missing = missing_fixes(version, CODEX_RECOMMENDED_FIXES);
+    if missing.is_empty() {
+        return None;
+    }
+    let rows: Vec<String> = missing.iter().map(|(fix, reason)| format!("{fix} {reason}")).collect();
+    Some(format!("Update Codex: {}", rows.join("; ")))
 }
 
 /// True when `version` is strictly older than `floor`. Unparseable input on
@@ -1912,26 +1923,38 @@ mod tests {
     }
 
     #[test]
-    fn codex_security_notice_below_at_and_above_the_fix() {
-        assert!(!CODEX_SECURITY_FIXES.is_empty());
-        let keys: Vec<_> = CODEX_SECURITY_FIXES.iter().map(|(v, _)| version_key(v)).collect();
-        assert!(keys.iter().all(Option::is_some) && keys.windows(2).all(|w| w[0] < w[1]), "{CODEX_SECURITY_FIXES:?}");
-        for (v, reason) in CODEX_SECURITY_FIXES {
-            assert!(!reason.trim().is_empty() && !reason.ends_with('.'), "{v}: one line, no full stop");
+    fn codex_update_notice_below_at_and_above_each_fix() {
+        assert!(!CODEX_RECOMMENDED_FIXES.is_empty());
+        let keys: Vec<_> = CODEX_RECOMMENDED_FIXES.iter().map(|(v, _)| version_key(v)).collect();
+        assert!(keys.iter().all(Option::is_some) && keys.windows(2).all(|w| w[0] < w[1]), "{CODEX_RECOMMENDED_FIXES:?}");
+        for (v, reason) in CODEX_RECOMMENDED_FIXES {
+            assert!(!reason.trim().is_empty() && !reason.ends_with('.') && !reason.contains(';'), "{v}: one line, no full stop");
         }
+        // Below both: the sandbox fix is still named, then the spend limit.
         assert_eq!(
-            codex_security_notice("0.169.0").as_deref(),
-            Some("Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions")
+            codex_update_notice("0.169.0").as_deref(),
+            Some(
+                "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
+                 0.172.0 names which OpenAI spend limit stopped a stage"
+            )
         );
-        assert!(codex_security_notice("0.9.99").is_some());
-        assert_eq!(codex_security_notice("0.170.0"), None);
-        assert_eq!(codex_security_notice("0.171.3"), None);
-        assert_eq!(codex_security_notice("1.0.0"), None);
-        assert_eq!(codex_security_notice("version unknown"), None, "an unparseable version never warns");
-        // The newest missing fix wins.
+        for v in ["0.170.0", "0.171.3"] {
+            assert_eq!(
+                codex_update_notice(v).as_deref(),
+                Some("Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage"),
+                "{v}"
+            );
+        }
+        assert!(codex_update_notice("0.9.99").is_some());
+        assert_eq!(codex_update_notice("0.172.0"), None);
+        assert_eq!(codex_update_notice("0.173.1"), None);
+        assert_eq!(codex_update_notice("1.0.0"), None);
+        assert_eq!(codex_update_notice("version unknown"), None, "an unparseable version never warns");
+        // Every missing fix, oldest first.
         let fixes = [("0.1.0", "a"), ("0.3.0", "c"), ("0.2.0", "b")];
-        assert_eq!(missing_security_fix("0.0.9", &fixes), Some(("0.3.0", "c")));
-        assert_eq!(missing_security_fix("0.3.0", &fixes), None);
+        assert_eq!(missing_fixes("0.0.9", &fixes), [("0.1.0", "a"), ("0.2.0", "b"), ("0.3.0", "c")]);
+        assert_eq!(missing_fixes("0.2.0", &fixes), [("0.3.0", "c")]);
+        assert!(missing_fixes("0.3.0", &fixes).is_empty());
     }
 
     #[test]
