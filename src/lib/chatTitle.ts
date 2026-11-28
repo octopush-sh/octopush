@@ -1,5 +1,6 @@
 import type { ChatMessage } from "./types";
 import { parseSentContext, typedText } from "./sentContext";
+import { CLOCK, TURN_LOCALE } from "./turnTime";
 
 /** Soft cap for inline-displayed titles in the Companion history list. */
 const TITLE_MAX_LEN = 60;
@@ -104,7 +105,7 @@ export function deriveChatTitle(messages: ChatMessage[]): string {
  * Format a relative timestamp for the meta line under a chat title.
  * The input is the most recent message's `createdAt` (ISO string from the
  * backend). Returns short shapes like `14:32`, `YESTERDAY`, `3D AGO`, or a
- * localized date when older than a week.
+ * short date (`NOV 26`) when older than a week.
  */
 export function deriveChatMeta(messages: ChatMessage[], now: Date = new Date()): string {
   const last = messages[messages.length - 1];
@@ -116,7 +117,8 @@ export function deriveChatMeta(messages: ChatMessage[], now: Date = new Date()):
  *  list's meta line: the clock time today (`14:32`), then `YESTERDAY`,
  *  `3D AGO`, a date. Today's rows carry a precise time rather than a
  *  relative bucket (`JUST NOW`, `5M AGO`) so rows active in the same stretch
- *  still read apart. */
+ *  still read apart. English and 24-hour whatever the system locale, the
+ *  same clock as the thread's `turnTime` (`lib/turnTime.ts`) (`15:00`, never `03:00 PM`). */
 export function formatRelTime(iso: string, now: Date = new Date()): string {
   const then = new Date(iso);
   if (Number.isNaN(then.getTime())) return "";
@@ -126,16 +128,10 @@ export function formatRelTime(iso: string, now: Date = new Date()): string {
   const dayStart = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const diffDay = Math.max(0, Math.round((dayStart(now) - dayStart(then)) / 86_400_000));
 
-  if (diffDay === 0) {
-    return then
-      .toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-      .toUpperCase();
-  }
+  if (diffDay === 0) return then.toLocaleTimeString(TURN_LOCALE, CLOCK);
   if (diffDay === 1) return "YESTERDAY";
   if (diffDay < 7) return `${diffDay}D AGO`;
 
-  // Older than a week — fall back to a short locale-aware date.
-  return then
-    .toLocaleDateString(undefined, { month: "short", day: "numeric" })
-    .toUpperCase();
+  // Older than a week — a short English date.
+  return then.toLocaleDateString(TURN_LOCALE, { month: "short", day: "numeric" }).toUpperCase();
 }
