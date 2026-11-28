@@ -118,6 +118,21 @@ function Clip({ src, title }: { src: string; title: string }) {
   );
 }
 
+/** The pager shows at most this many dots. An upgrade across many versions
+ *  can bring dozens of tips, and one dot each ran out of the modal and pushed
+ *  the buttons off its edge; past this, a sliding window of dots plus an
+ *  "n / total" count keeps the footer one line wide. */
+export const PAGER_DOTS = 9;
+
+/** Indexes of the dots to draw: all of them when they fit, otherwise a
+ *  window of `PAGER_DOTS` that keeps the current page in it, centred while it
+ *  can be and pinned to either end near the first and last pages. */
+export function pagerWindow(total: number, index: number): number[] {
+  const n = Math.min(total, PAGER_DOTS);
+  const start = Math.max(0, Math.min(index - Math.floor(n / 2), total - n));
+  return Array.from({ length: n }, (_, k) => start + k);
+}
+
 export function WhatsNewModal() {
   const phase = useWhatsNewStore((s) => s.phase);
   const tips = useWhatsNewStore((s) => s.tips);
@@ -186,13 +201,20 @@ export function WhatsNewModal() {
 
         <div className="flex items-center gap-2 px-6 pb-5 pt-3">
           {tips.length > 1 && (
-            <StageDots
-              tone="pager"
-              stages={tips.map((t, i) => ({
-                status: i < index ? "seen" : i === index ? "current" : "upcoming",
-                title: t.title,
-              }))}
-            />
+            <div className="flex min-w-0 items-center gap-2">
+              <StageDots
+                tone="pager"
+                stages={pagerWindow(tips.length, index).map((i) => ({
+                  status: i < index ? "seen" : i === index ? "current" : "upcoming",
+                  title: tips[i].title,
+                }))}
+              />
+              {tips.length > PAGER_DOTS && (
+                <span className="octo-tabular shrink-0 font-mono text-[10px] tracking-[0.1em] text-octo-mute" data-testid="whats-new-count">
+                  {index + 1} / {tips.length}
+                </span>
+              )}
+            </div>
           )}
           <span className="ml-auto" />
           {!first && (
@@ -200,7 +222,7 @@ export function WhatsNewModal() {
               type="button"
               onClick={back}
               title="Previous tip (←)"
-              className="rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className="shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
             >
               Back
             </button>
@@ -210,7 +232,7 @@ export function WhatsNewModal() {
               type="button"
               onClick={() => void showMe()}
               title="Walk through it on the real app"
-              className="rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className="shrink-0 whitespace-nowrap rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
             >
               Show me
             </button>
@@ -220,7 +242,7 @@ export function WhatsNewModal() {
             autoFocus
             onClick={last ? close : next}
             title={last ? "Close" : "Next tip (→)"}
-            className="rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-ivory transition-colors hover:border-octo-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            className="shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-ivory transition-colors hover:border-octo-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
           >
             {last ? "Done" : "Next"}
           </button>

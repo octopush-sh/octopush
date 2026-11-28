@@ -6405,6 +6405,61 @@ mod orchestrator_tests {
         assert!(artifact.refs_worktree);
     }
 
+    /// A Codex stage stopped by an OpenAI spend limit: the constructed
+    /// `codex/0.172.0` stream through the real fold and outcome.
+    struct CodexSpendLimitRunner {
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for CodexSpendLimitRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{build_codex_outcome, codex_fold_event, CliUsage, CodexAccum};
+            *self.calls.lock() += 1;
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/codex/0.172.0/stream-json/spend-limit.jsonl");
+            let mut accum = CodexAccum::default();
+            for line in std::fs::read_to_string(path).unwrap().lines().filter(|l| !l.trim().is_empty()) {
+                codex_fold_event(&mut accum, &serde_json::from_str(line).unwrap());
+            }
+            Ok(build_codex_outcome(&accum, CliUsage::default(), false, ArtifactKind::Diff, &stage.agent_model, ""))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_codex_spend_limit_halts_once_and_never_escalates() {
+        // A Codex stage with a model escalation: the limit is the account's,
+        // so the run stops after one attempt for the director to decide.
+        let (db, run) = esc_run_on("cli", "gpt-5.5", None, Some("gpt-5.5-pro"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(CodexSpendLimitRunner { calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation, no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        let err = stage.error.as_deref().unwrap();
+        assert!(crate::orchestrator::cli_runner::is_spend_limit(err), "{err}");
+        assert!(
+            err.starts_with("OpenAI spend limit reached for this API key. Raise it in your OpenAI account, then retry."),
+            "{err}"
+        );
+        assert!(!orch.try_escalate(&run, &stage).unwrap(), "asked again, it still refuses");
+
+        // The same stage failing on anything else still escalates.
+        let (db, run) = esc_run_on("cli", "gpt-5.5", None, Some("gpt-5.5-pro"), None);
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        db.lock().fail_run_stage(&stage.id, "Quota exceeded. Check your plan and billing details.").unwrap();
+        assert!(orch_for(&db).try_escalate(&run, &stage).unwrap());
+    }
+
     /// A Codex stage that stalled before any `turn.completed`, through the
     /// real stopped-stage path: `map` is the usage it streamed (none).
     struct CodexStalledRunner;
@@ -13795,7 +13850,7 @@ mod cli_dialect_tests {
         let usage = crate::orchestrator::cli_runner::CliUsage::default();
         // Final message → Done, with the verdict sentinel still parsed.
         let ok = build_codex_outcome(
-            &CodexAccum { final_message: Some("findings\nVERDICT: PASS".into()), error: None, session_id: Some("th".into()), turn_open: false, activity: true },
+            &CodexAccum { final_message: Some("findings\nVERDICT: PASS".into()), error: None, session_id: Some("th".into()), turn_open: false, activity: true, ..Default::default() },
             usage.clone(), true, ArtifactKind::Review, "gpt-5", "",
         );
         assert!(matches!(ok.status, StageStatus::Done));
@@ -13805,7 +13860,7 @@ mod cli_dialect_tests {
 
         // turn.failed → Failed, last message preserved as context.
         let failed = build_codex_outcome(
-            &CodexAccum { final_message: Some("partial".into()), error: Some("rate limited".into()), session_id: None, turn_open: false, activity: true },
+            &CodexAccum { final_message: Some("partial".into()), error: Some("rate limited".into()), session_id: None, turn_open: false, activity: true, ..Default::default() },
             usage.clone(), true, ArtifactKind::Diff, "gpt-5", "",
         );
         assert!(matches!(failed.status, StageStatus::Failed));
