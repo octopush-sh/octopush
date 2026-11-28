@@ -23,6 +23,7 @@ import { Listbox } from "../controls/Listbox";
 import { IconButton } from "../controls/IconButton";
 import { pushToast } from "../Toasts";
 import { formatUsd, modelCostCell } from "../../lib/cost";
+import { prefersReducedMotion } from "../../lib/motion";
 import {
   PaneHeader, SectionLabel, Segments, Stat, Row, formatTokens, formatRelative, usd, useChartColors,
   type ChartColors,
@@ -152,7 +153,7 @@ function bucketLabel(bucket: string, kind: "hour" | "day"): string {
   return Number.isNaN(d.getTime()) ? bucket : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-export function UsagePane() {
+export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
   const { budgets, spend, loadAll: loadBudgets, refreshAllSpend } = useBudgetsStore();
   const chart = useChartColors();
 
@@ -170,6 +171,14 @@ export function UsagePane() {
   // the filter bar says the ledger is being read.
   const [reportKey, setReportKey] = useState<string | null>(null);
   const filterKey = `${period}|${custom.from}|${custom.to}|${mode}`;
+  // Opened at Budgets (Talk's "Raise the cap"): bring the section into view,
+  // again once the ledger above it has laid out.
+  const budgetsRef = useRef<HTMLDivElement>(null);
+  const reportShown = report !== null;
+  useEffect(() => {
+    if (focus !== "budgets") return;
+    budgetsRef.current?.scrollIntoView?.({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  }, [focus, reportShown]);
   // A failed read belongs to the filter it was asked for: after a switch
   // the new read is on its way, and the old filter's error is not its answer.
   const [error, setError] = useState<{ key: string; message: string } | null>(null);
@@ -646,8 +655,8 @@ export function UsagePane() {
       {/* ── Claude plan headroom (only once a Claude-plan stage reported) ── */}
       <ClaudePlanCard />
 
-      {/* ── Budgets ── */}
-      <div className="mt-8">
+      {/* ── Budgets ── (Talk's "Raise the cap" opens Settings here) */}
+      <div ref={budgetsRef} className="mt-8 scroll-mt-4">
         <BudgetsSection budgets={budgets} spend={spend} onRefresh={refreshAllSpend} />
       </div>
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Maximize2 } from "lucide-react";
-import type { Budget, BudgetPeriod, BudgetScope, SpendSnapshot, ThreadCost } from "../lib/types";
+import type { Budget, ThreadCost } from "../lib/types";
+import { meterCaps, spendKey, stillStanding, type CachedSpend, type CapStanding } from "../lib/budgetCaps";
 import { ipc } from "../lib/ipc";
 import { useChatStore } from "../stores/chatStore";
 import { useMissionLogbook } from "../hooks/useMissionLogbook";
@@ -20,8 +21,10 @@ interface Props {
   toolCalls: number;
   /** Active workspace id — for workspace-level spend lookups */
   workspaceId?: string;
+  /** The workspace's project — its project budget covers this conversation. */
+  projectId?: string;
   budgets?: Budget[];
-  spend?: Record<string, SpendSnapshot>;
+  spend?: Record<string, CachedSpend>;
   /** The workspace's worktree: whose instruction files the "follows" row and
    *  whose MCP servers the "can use" row list. */
   worktreePath?: string;
@@ -80,6 +83,7 @@ export function CompanionContext({
   unstaged,
   toolCalls,
   workspaceId,
+  projectId,
   budgets = [],
   spend = {},
   worktreePath,
@@ -93,7 +97,8 @@ export function CompanionContext({
 
   const cost = useThreadCost(workspaceId ?? "");
   const logbook = useMissionLogbook(workspaceId ?? "");
-  const spendingRows = buildSpendingRows(budgets, spend, workspaceId ?? "");
+  const recordedCap = useChatStore((s) => (workspaceId ? s.budgetCapByWs[workspaceId] ?? null : null));
+  const spendingRows = buildSpendingRows(budgets, spend, workspaceId ?? "", projectId ?? "", recordedCap);
   const lines = costLines(cost);
   const logbookHasWork = !!logbook.row && (logbook.row.hoursSecs > 0 || logbook.row.costUsd > 0);
 
@@ -236,52 +241,37 @@ function useThreadCost(workspaceId: string): ThreadCost | null {
 interface SpendRowData {
   key: string;
   label: string;
+  /** Whose cap: `global`, `project` or `workspace`. */
+  scope: string;
   costUsd: number;
   limitUsd: number;
   period: string;
 }
 
-function buildSpendingRows(
+/** One row per period with a cap covering this conversation: the cap that
+ *  blocks Talk when one is reached (the scope the line beside the Composer
+ *  names, #1309), else the narrowest. A refusal the backend reported shows
+ *  its cap until the figures here catch up. */
+export function buildSpendingRows(
   budgets: Budget[],
-  spend: Record<string, SpendSnapshot>,
+  spend: Record<string, CachedSpend>,
   workspaceId: string,
+  projectId = "",
+  recorded: CapStanding | null = null,
 ): SpendRowData[] {
-  const rows: SpendRowData[] = [];
-  const seen = new Set<string>();
-
-  // Priority: workspace > global for each period
-  const scopes: Array<{ scope: BudgetScope; scopeId: string }> = [];
-  if (workspaceId) {
-    scopes.push({ scope: "workspace", scopeId: workspaceId });
-  }
-  scopes.push({ scope: "global", scopeId: "" });
-
-  for (const period of ["daily", "monthly"] as BudgetPeriod[]) {
-    // Find the most specific budget for this period
-    for (const { scope, scopeId } of scopes) {
-      const budget = budgets.find(
-        (b) => b.scopeType === scope && b.scopeId === scopeId && b.period === period,
-      );
-      if (!budget) continue; // try next scope
-
-      const key = `${scope}:${scopeId}:${period}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-
-      const snap = spend[key];
-      const periodLabel = period === "daily" ? "today" : "this month";
-      rows.push({
-        key,
-        label: `budget · ${periodLabel}`,
-        costUsd: snap?.costUsd ?? 0,
-        limitUsd: budget.limitUsd,
-        period,
-      });
-      break; // only most specific for this period
-    }
-  }
-
-  return rows;
+  const caps = meterCaps(budgets, spend, { workspaceId, projectId });
+  const standing = recorded ? stillStanding(recorded, budgets) : null;
+  return caps.map((c) => {
+    const cap = standing && standing.period === c.period && c.spentUsd < c.limitUsd ? standing : c;
+    return {
+      key: spendKey(cap.scope, cap.scopeId, cap.period),
+      label: `budget · ${cap.period === "daily" ? "today" : "this month"}`,
+      scope: cap.scope,
+      costUsd: cap.spentUsd,
+      limitUsd: cap.limitUsd,
+      period: cap.period,
+    };
+  });
 }
 
 function SpendRow({ row, onClick }: { row: SpendRowData; onClick?: () => void }) {
@@ -295,7 +285,10 @@ function SpendRow({ row, onClick }: { row: SpendRowData; onClick?: () => void })
   const body = (
     <>
       <div className="flex items-baseline justify-between">
-        <span className="text-octo-sage">{row.label}</span>
+        <span className="text-octo-sage">
+          <span>{row.label}</span>
+          <span className="text-octo-mute"> · {row.scope}</span>
+        </span>
         <span className="octo-tabular font-mono text-[10px] text-octo-ivory">
           {formatUsd(row.costUsd)} / {formatUsd(row.limitUsd)}
         </span>

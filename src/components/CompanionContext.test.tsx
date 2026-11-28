@@ -251,4 +251,55 @@ describe("CompanionContext — budgets, capabilities, rows", () => {
     expect(screen.getByText(/\$0\.50 \/ \$2\.00/)).toBeInTheDocument();
     expect(screen.queryByText(/\$50\.00/)).toBeNull();
   });
+
+  // #1309: the meter names the cap Talk's budget line names.
+  it("a reached global cap shows the global scope, not the workspace cap with room", async () => {
+    const budgets: Budget[] = [
+      { scopeType: "global", scopeId: "", period: "daily", limitUsd: 0.1, updatedAt: "" },
+      { scopeType: "workspace", scopeId: "ws-1", period: "daily", limitUsd: 0.1, updatedAt: "" },
+    ];
+    const spend: Record<string, SpendSnapshot> = {
+      "global::daily": { costUsd: 0.12, tokens: 1 },
+      "workspace:ws-1:daily": { costUsd: 0, tokens: 0 },
+    };
+    await act(async () => {
+      render(<CompanionContext {...baseProps} workspaceId="ws-1" budgets={budgets} spend={spend} />);
+    });
+    expect(screen.getByText("$0.12 / $0.10")).toBeInTheDocument();
+    expect(screen.getByText("· global")).toBeInTheDocument();
+    expect(screen.queryByText("$0.00 / $0.10")).toBeNull();
+  });
+
+  it("shows its own project's cap and never another project's", async () => {
+    const budgets: Budget[] = [
+      { scopeType: "project", scopeId: "p-a", period: "daily", limitUsd: 0.1, updatedAt: "" },
+      { scopeType: "project", scopeId: "p-b", period: "monthly", limitUsd: 5, updatedAt: "" },
+    ];
+    const spend: Record<string, SpendSnapshot> = {
+      "project:p-a:daily": { costUsd: 0.5, tokens: 1 },
+      "project:p-b:monthly": { costUsd: 1, tokens: 1 },
+    };
+    await act(async () => {
+      render(<CompanionContext {...baseProps} workspaceId="ws-1" projectId="p-b" budgets={budgets} spend={spend} />);
+    });
+    expect(screen.queryByText("budget · today")).toBeNull();
+    expect(screen.getByText("budget · this month")).toBeInTheDocument();
+    expect(screen.getByText("· project")).toBeInTheDocument();
+    expect(screen.getByText("$1.00 / $5.00")).toBeInTheDocument();
+  });
+
+  it("a figure read before midnight reads as nothing spent today", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 10, 28, 9, 0));
+      const budgets: Budget[] = [{ scopeType: "global", scopeId: "", period: "daily", limitUsd: 0.1, updatedAt: "" }];
+      const spend = { "global::daily": { costUsd: 0.12, tokens: 1, asOf: new Date(2026, 10, 27, 23, 50).getTime() } };
+      await act(async () => {
+        render(<CompanionContext {...baseProps} budgets={budgets} spend={spend} />);
+      });
+      expect(screen.getByText("$0.00 / $0.10")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

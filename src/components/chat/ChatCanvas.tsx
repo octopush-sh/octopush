@@ -10,7 +10,7 @@ import { turnEnds } from "../../lib/turnChanges";
 import { tourId } from "../../lib/tour/ids";
 import { useTourStore } from "../../stores/tourStore";
 import type { ChatMessage as StoredMessage } from "../../lib/types";
-import { useBudgetsStore, BUDGET_CAP_MSG } from "../../stores/budgetsStore";
+import { BUDGET_CAP_MSG } from "../../stores/budgetsStore";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import {
   ACTION_LABEL,
@@ -88,8 +88,10 @@ export function ChatCanvas({
   const model = useChatStore((s) => s.model);
   const loadHistory = useChatStore((s) => s.loadHistory);
   const clearError = useChatStore((s) => s.clearError);
-  const enableOverride = useBudgetsStore((s) => s.enableOverride);
+  // A budget refusal is named beside the Composer, never in the canvas: a new
+  // conversation keeps its empty state and the Player shows no error.
   const isBudgetError = error === BUDGET_CAP_MSG;
+  const canvasError = isBudgetError ? null : error;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   // True while the user is pinned near the bottom. Autoscroll only follows then,
@@ -272,7 +274,7 @@ export function ChatCanvas({
     [pendingApprovals, activeThreadId],
   );
 
-  const isEmpty = messages.length === 0 && !streaming && !error;
+  const isEmpty = messages.length === 0 && !streaming && !canvasError;
   const showJump = !atBottom && !isEmpty;
 
   // Player visibility with a linger: OctoStatus stays mounted ~640ms after
@@ -455,17 +457,10 @@ export function ChatCanvas({
             </div>
           )}
 
-          {error && isBudgetError ? (
-            <BudgetErrorBlock
-              onOverride={() => {
-                enableOverride();
-                clearError(workspaceId);
-              }}
-            />
-          ) : error ? (
+          {canvasError ? (
             <ErrorBlock
-              error={error}
-              kind={bannerErrorKind(error)}
+              error={canvasError}
+              kind={bannerErrorKind(canvasError)}
               kept={null}
               onRetry={null}
               onConfigureApiKey={
@@ -496,7 +491,7 @@ export function ChatCanvas({
       <OctoStatus
         workspaceId={workspaceId}
         streaming={streaming}
-        hasError={Boolean(error)}
+        hasError={Boolean(canvasError)}
         wasStopped={stopRequested}
         streamBuffer={streamBuffer}
         liveTools={liveTools}
@@ -852,32 +847,3 @@ function ErrorBlock({
   );
 }
 
-function BudgetErrorBlock({ onOverride }: { onOverride: () => void }) {
-  return (
-    <div
-      className="mx-auto max-w-lg rounded-md p-4"
-      style={{
-        borderLeft: "1px solid var(--color-octo-rouge)",
-        background: "var(--rouge-ghost)",
-      }}
-    >
-      <div className="flex items-start gap-2">
-        <AlertTriangle size={14} className="mt-0.5 shrink-0 text-octo-rouge" />
-        <div className="min-w-0 flex-1">
-          <div className="font-serif text-[14px] text-octo-rouge">
-            Budget cap reached.
-          </div>
-          <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">
-            Sending is blocked to stay within your configured budget.
-          </div>
-          <button
-            onClick={onOverride}
-            className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-sage transition-colors hover:text-octo-brass"
-          >
-            Override for this turn
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}

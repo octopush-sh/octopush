@@ -1,19 +1,31 @@
 import { create } from "zustand";
 import { ipc } from "../lib/ipc";
-import type { Budget, BudgetPeriod, BudgetScope, SpendSnapshot } from "../lib/types";
+import type { Budget, BudgetPeriod, BudgetScope } from "../lib/types";
+import {
+  capsCovering,
+  isStale,
+  reachedCap as reachedCapOf,
+  spendKey,
+  type CachedSpend,
+  type CapStanding,
+  type CapTarget,
+} from "../lib/budgetCaps";
 
-export const BUDGET_CAP_MSG = "Budget cap reached — click Override to send this turn anyway.";
+/** `chatStore.errorByWs`'s marker for a send a budget cap refused. The cap
+ *  itself is in `chatStore.budgetCapByWs`; Talk shows it beside the Composer,
+ *  never as this text. */
+export const BUDGET_CAP_MSG = "Budget cap reached.";
 
 interface BudgetsStore {
   budgets: Budget[];
-  /** Cached spend per scope key. Key: `${scopeType}:${scopeId}:${period}`. */
-  spend: Record<string, SpendSnapshot>;
+  /** Cached spend per scope key, with when it was read. Key: `${scopeType}:${scopeId}:${period}`. */
+  spend: Record<string, CachedSpend>;
   /**
    * Thresholds already toasted this session so we don't repeat.
    * Key: `${scopeType}:${scopeId}:${period}:${thresholdPct}`.
    */
   notifiedThresholds: Set<string>;
-  /** Per-turn override — set when the user clicks "Override for this turn". */
+  /** Per-turn override — set when the user chooses "Send this turn anyway". */
   overrideActive: boolean;
 
   loadAll(): Promise<void>;
@@ -21,15 +33,15 @@ interface BudgetsStore {
   clearBudget(scope: BudgetScope, scopeId: string, period: BudgetPeriod): Promise<void>;
   refreshSpend(scope: BudgetScope, scopeId: string, period: BudgetPeriod): Promise<void>;
   refreshAllSpend(): Promise<void>;
-  /** Check if any budget (global, project, or workspace) is at or over limit. */
+  /** The cap that blocks a send for this workspace and project, if one is
+   *  reached (`lib/budgetCaps.ts`). A figure read before a day or month
+   *  rollover never counts as reached, and is re-read in the background. */
+  reachedCap(target: CapTarget): CapStanding | null;
+  /** Whether any cap covering this scope (and global) is reached. */
   isOverBudget(scope: BudgetScope, scopeId: string): boolean;
   /** Returns true if override was active (consuming it), false otherwise. */
   consumeOverride(): boolean;
   enableOverride(): void;
-}
-
-function spendKey(scope: BudgetScope, scopeId: string, period: BudgetPeriod): string {
-  return `${scope}:${scopeId}:${period}`;
 }
 
 export const useBudgetsStore = create<BudgetsStore>((set, get) => ({
@@ -73,7 +85,7 @@ export const useBudgetsStore = create<BudgetsStore>((set, get) => ({
           );
         }
         return {
-          spend: { ...s.spend, [key]: snap },
+          spend: { ...s.spend, [key]: { ...snap, asOf: Date.now() } },
           notifiedThresholds,
         };
       });
@@ -104,29 +116,22 @@ export const useBudgetsStore = create<BudgetsStore>((set, get) => ({
     await Promise.allSettled(promises);
   },
 
-  isOverBudget(scope, scopeId) {
+  reachedCap(target) {
     const { budgets, spend } = get();
+    const now = new Date();
+    // A figure from before the rollover says nothing about today: it never
+    // blocks, and the fresh one is fetched so the meter catches up.
+    const stale = capsCovering(budgets, spend, target, now).some((c) =>
+      isStale(spend[spendKey(c.scope, c.scopeId, c.period)], c.period, now),
+    );
+    if (stale) void get().refreshAllSpend();
+    return reachedCapOf(budgets, spend, target, now);
+  },
 
-    const check = (s: BudgetScope, id: string): boolean => {
-      return (["daily", "monthly"] as BudgetPeriod[]).some((period) => {
-        const budget = budgets.find(
-          (b) => b.scopeType === s && b.scopeId === id && b.period === period,
-        );
-        if (!budget || budget.limitUsd <= 0) return false;
-        const key = spendKey(s, id, period);
-        const snap = spend[key];
-        if (!snap) return false;
-        return snap.costUsd >= budget.limitUsd;
-      });
-    };
-
-    // Global always checked
-    if (check("global", "")) return true;
-    // For workspace scope, also check workspace-level budget
-    if (scope === "workspace" && check("workspace", scopeId)) return true;
-    // For project scope
-    if (scope === "project" && check("project", scopeId)) return true;
-    return false;
+  isOverBudget(scope, scopeId) {
+    const target: CapTarget =
+      scope === "workspace" ? { workspaceId: scopeId } : scope === "project" ? { projectId: scopeId } : {};
+    return get().reachedCap(target) !== null;
   },
 
   consumeOverride() {
