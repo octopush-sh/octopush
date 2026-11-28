@@ -108,9 +108,16 @@ pub struct AgenticResult {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     /// The loop's own spend at `model`'s rate, priced request by request
-    /// (`token_engine::request_cost_for`) so a request over a long-prompt
-    /// threshold pays its own tier. Excludes `peer_cost_usd`.
+    /// (`token_engine::request_cost_for_geo`) so a request over a
+    /// long-prompt threshold pays its own tier and a US-only one its geo's
+    /// multiplier. Excludes `peer_cost_usd` and `unpriced`.
     pub cost_usd: f64,
+    /// The loop's requests that came back with no price (a model with none,
+    /// or an `inference_geo` Octopush can't price): their tokens are in the
+    /// counts above, their cost in no figure. A DIRECT stage with any is
+    /// flagged "usage not reported"; a sub-agent's get their own unpriced
+    /// ledger row, with their geo.
+    pub unpriced: crate::token_engine::UnpricedRequests,
     pub tool_calls: Vec<ToolCallLog>,
     /// False when the loop exhausted `max_iterations` without a final answer.
     /// Callers must not treat an unfinished result as a successful stage.
@@ -144,9 +151,56 @@ pub struct AgenticResult {
     /// stage-model pricing stays correct).
     pub peer_input_tokens: u64,
     pub peer_output_tokens: u64,
+<<<<<<< HEAD
     /// The same peer spend per peer model, so the ledger books each on its
     /// own row at its own model.
     pub peer_spend: Vec<crate::orchestrator::types::PeerSpend>,
+||||||| 4b374619
+=======
+    /// `ask_stage` consultations that came back with no price: their tokens
+    /// are in the peer counts, their cost isn't in `peer_cost_usd`.
+    pub peer_unpriced: crate::token_engine::UnpricedRequests,
+    /// The loop's own provider responses.
+    pub requests: u32,
+    /// The `inference_geo` its first response reported.
+    pub inference_geo: Option<String>,
+    /// A later response reported another geo than the first.
+    pub mixed_geo: bool,
+}
+
+impl AgenticResult {
+    /// Every request of the run that has no price: its own and its peer
+    /// consultations'.
+    pub fn unpriced_requests(&self) -> u32 {
+        self.unpriced.requests + self.peer_unpriced.requests
+    }
+
+    /// Every token of the run (input, output, cache read, cache write; peer
+    /// consultations in the first two).
+    pub fn all_usage(&self) -> (u64, u64, u64, u64) {
+        (
+            self.input_tokens + self.peer_input_tokens,
+            self.output_tokens + self.peer_output_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+        )
+    }
+
+    /// The priced requests' tokens: the stage's own and its consultations',
+    /// less those with no price. A DIRECT stage whose cost can't be known in
+    /// full keeps only these, so the savings baseline never counts the
+    /// unknown part as saved (`runner::api_stage_booking`).
+    pub fn priced_usage(&self) -> (u64, u64, u64, u64) {
+        let all = self.all_usage();
+        let u = self.unpriced.merged(&self.peer_unpriced);
+        (
+            all.0.saturating_sub(u.input_tokens),
+            all.1.saturating_sub(u.output_tokens),
+            all.2.saturating_sub(u.cache_read_tokens),
+            all.3.saturating_sub(u.cache_creation_tokens),
+        )
+    }
+>>>>>>> origin/main
 }
 
 /// A loop that errored after real rounds: the error, and the result as it
@@ -417,25 +471,34 @@ async fn answer_ask_stage(
     client: &reqwest::Client,
     cancel: &AtomicBool,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
+<<<<<<< HEAD
 ) -> (String, bool, f64, u64, u64) {
     let step = ask_stage_step(u);
+||||||| 4b374619
+) -> (String, bool, f64, u64, u64) {
+    let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
+=======
+) -> (String, bool, Option<f64>, u64, u64, Option<String>) {
+    let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
+>>>>>>> origin/main
     let question = u.input.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
     let Some(peer) = peer_at(peers, u) else {
         let roster = peers.iter().map(|p| (p.position + 1).to_string()).collect::<Vec<_>>().join(", ");
         return (
             format!("ERROR: no completed stage at step {step} — available steps: {roster}"),
             false,
-            0.0,
+            Some(0.0),
             0,
             0,
+            None,
         );
     };
     if question.is_empty() {
-        return ("ERROR: ask_stage needs a non-empty question".into(), false, 0.0, 0, 0);
+        return ("ERROR: ask_stage needs a non-empty question".into(), false, Some(0.0), 0, 0, None);
     }
     let (provider, api_base, api_key) = match crate::chat_engine::resolve_provider(&peer.model) {
         Ok(t) => t,
-        Err(e) => return (format!("ERROR: could not reach that stage's model: {e}"), false, 0.0, 0, 0),
+        Err(e) => return (format!("ERROR: could not reach that stage's model: {e}"), false, Some(0.0), 0, 0, None),
     };
     let system = format!(
         "You are the {} stage of an automated development pipeline. You already completed your \
@@ -479,8 +542,10 @@ async fn answer_ask_stage(
     .await
     {
         Ok(resp) => {
-            let cost = crate::token_engine::request_cost_for(
+            // `None`: the peer's answer came back with no price (its geo).
+            let cost = crate::token_engine::request_cost_for_geo(
                 &peer.model,
+                resp.inference_geo.as_deref(),
                 resp.input_tokens,
                 resp.output_tokens,
                 resp.cache_read_tokens,
@@ -488,9 +553,9 @@ async fn answer_ask_stage(
             );
             let text = resp.text.trim().to_string();
             let answer = if text.is_empty() { "(the stage had no answer)".to_string() } else { text };
-            (answer, true, cost, resp.input_tokens, resp.output_tokens)
+            (answer, true, cost, resp.input_tokens, resp.output_tokens, resp.inference_geo)
         }
-        Err(e) => (format!("ERROR: the stage could not answer: {e}"), false, 0.0, 0, 0),
+        Err(e) => (format!("ERROR: the stage could not answer: {e}"), false, Some(0.0), 0, 0, None),
     }
 }
 
@@ -1127,15 +1192,23 @@ pub async fn run_agentic_loop_billed(
             // stage carries on.
             if u.name == ASK_STAGE_TOOL {
                 emitter.tool(&u.name, &crate::orchestrator::live::tool_hint(&u.input));
-                let (answer, ok, cost, itok, otok) =
+                let (answer, ok, cost, itok, otok, peer_geo) =
                     answer_ask_stage(peers, u, client, cancel, emitter).await;
                 emitter.tool_result(ok, &crate::orchestrator::live::summarize(&answer));
+<<<<<<< HEAD
                 out.peer_cost_usd += cost;
                 out.peer_input_tokens += itok;
                 out.peer_output_tokens += otok;
                 if let Some(peer) = peer_at(peers, u) {
                     crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, &peer.model, itok, otok, cost);
                 }
+||||||| 4b374619
+                out.peer_cost_usd += cost;
+                out.peer_input_tokens += itok;
+                out.peer_output_tokens += otok;
+=======
+                add_peer_usage(&mut out, cost, itok, otok, peer_geo.as_deref());
+>>>>>>> origin/main
                 out.tool_calls.push(ToolCallLog {
                     name: u.name.clone(),
                     input: u.input.clone(),
@@ -1365,19 +1438,39 @@ pub async fn run_agentic_loop_billed(
 }
 
 /// Add one provider response's usage to `out`, and its cost at `model`'s
-/// rate priced as ONE request (its own prompt size picks the tier).
-fn add_request_usage(out: &mut AgenticResult, model: &str, resp: &LlmResponse) {
+/// rate priced as ONE request (its own prompt size picks the tier, its
+/// inference geo the multiplier). A request with no price (a model with
+/// none, or a geo Octopush can't price) goes to `out.unpriced` instead, with
+/// its geo, never at the standard rate.
+pub(crate) fn add_request_usage(out: &mut AgenticResult, model: &str, resp: &LlmResponse) {
+    if out.requests == 0 {
+        out.inference_geo = resp.inference_geo.clone();
+    } else if out.inference_geo != resp.inference_geo {
+        out.mixed_geo = true;
+    }
+    out.requests += 1;
     out.input_tokens += resp.input_tokens;
     out.output_tokens += resp.output_tokens;
     out.cache_read_tokens += resp.cache_read_tokens;
     out.cache_creation_tokens += resp.cache_creation_tokens;
-    out.cost_usd += crate::token_engine::request_cost_for(
-        model,
-        resp.input_tokens,
-        resp.output_tokens,
-        resp.cache_read_tokens,
-        resp.cache_creation_tokens,
-    );
+    let geo = resp.inference_geo.as_deref();
+    let (i, o, cr, cc) = (resp.input_tokens, resp.output_tokens, resp.cache_read_tokens, resp.cache_creation_tokens);
+    match crate::token_engine::request_cost_for_geo(model, geo, i, o, cr, cc) {
+        Some(cost) => out.cost_usd += cost,
+        None => out.unpriced.add(i, o, cr, cc, geo),
+    }
+}
+
+/// Add one `ask_stage` consultation to `out`: its tokens, and its cost at the
+/// PEER model's rate (`None`: the answer, which ran at `geo`, came back with
+/// no price, counted in `peer_unpriced` instead of at the standard rate).
+pub(crate) fn add_peer_usage(out: &mut AgenticResult, cost: Option<f64>, input: u64, output: u64, geo: Option<&str>) {
+    match cost {
+        Some(cost) => out.peer_cost_usd += cost,
+        None => out.peer_unpriced.add(input, output, 0, 0, geo),
+    }
+    out.peer_input_tokens += input;
+    out.peer_output_tokens += output;
 }
 
 /// The conversation plus the model's final answer as an assistant turn, so

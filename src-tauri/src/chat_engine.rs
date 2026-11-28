@@ -2583,7 +2583,10 @@ pub struct MessageUpdatedEvent {
 /// old way — overstated some turns and understated the cache-write ones);
 /// `last_context` is the last prompt's full size, what the context meter
 /// should show (the uncached `input` alone is the small tail of the prompt
-/// the cache did not cover).
+/// the cache did not cover). `unpriced` counts rounds that came back with no
+/// price (a model with none, or an `inference_geo` Octopush can't price):
+/// their cost is in no figure, so the turn shows none
+/// ([`shown_cost`](Self::shown_cost)).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TurnUsage {
     pub input: u64,
@@ -2592,6 +2595,7 @@ pub struct TurnUsage {
     pub cache_creation: u64,
     pub cost: f64,
     pub last_context: u64,
+    pub unpriced: u32,
 }
 
 impl TurnUsage {
@@ -2600,18 +2604,30 @@ impl TurnUsage {
         self.output += r.output_tokens;
         self.cache_read += r.cache_read_tokens;
         self.cache_creation += r.cache_creation_tokens;
-        // One provider response = one request: per-request price tiers apply.
-        self.cost += token_engine::request_cost_for(
+        // One provider response = one request: per-request price tiers and
+        // its inference geo (US-only at 1.1×) apply.
+        match token_engine::request_cost_for_geo(
             model,
+            r.inference_geo.as_deref(),
             r.input_tokens,
             r.output_tokens,
             r.cache_read_tokens,
             r.cache_creation_tokens,
-        );
+        ) {
+            Some(cost) => self.cost += cost,
+            None => self.unpriced += 1,
+        }
         let ctx = r.input_tokens + r.cache_read_tokens + r.cache_creation_tokens;
         if ctx > 0 {
             self.last_context = ctx;
         }
+    }
+
+    /// The cost the turn's row shows: `None` when a round had no price, so
+    /// a partial figure never reads as the turn's cost (the ledger counts
+    /// that round as unpriced).
+    pub fn shown_cost(&self) -> Option<f64> {
+        (self.unpriced == 0).then_some(self.cost)
     }
 }
 
@@ -4561,7 +4577,7 @@ impl ChatEngine {
                 cache_creation_tokens: response.cache_creation_tokens,
                 model: model.to_string(),
                 cost_usd: 0.0,
-            }, "talk", Some(thread_id), Some(DIRECTOR_ORIGIN)) {
+            }, "talk", Some(thread_id), Some(DIRECTOR_ORIGIN), response.inference_geo.as_deref()) {
                 tracing::warn!(error = %e, "failed to record chat token event");
             }
         }
@@ -4589,9 +4605,14 @@ impl ChatEngine {
     /// Companion's conversation cost splits director from crew. An escalated
     /// sub-agent bills every attempt at its own model's price, so each
     /// attempt is its own ledger row. The row takes the attempt's own cost,
-    /// priced per request by the agentic loop (Haiku 5.5's long tier); a $0
-    /// attempt is priced (or marked unpriced) by the ledger. A failed
-    /// attempt bills the rounds it ran before the error.
+    /// priced per request by the agentic loop (Haiku 5.5's long tier, the
+    /// inference geo); a $0 attempt is priced (or marked unpriced) by the
+    /// ledger. An attempt's requests that came back with no price (a model
+    /// with none, or an `inference_geo` Octopush can't price) get their own
+    /// $0 row, marked unpriced and carrying their geo, so the priced row
+    /// keeps its real cost, the rest never reads as free, and a later
+    /// re-price applies the geo's multiplier. A failed attempt bills the
+    /// rounds it ran before the error.
     fn record_subagent_spend(&self, workspace_id: &str, thread_id: &str, call_id: &str, o: &AgentOutcome) {
         let origin = subagent_origin(call_id);
         for a in o.billed_attempts() {
@@ -4599,18 +4620,42 @@ impl ChatEngine {
                 continue;
             }
             let engine = token_engine::TokenEngine::new(std::sync::Arc::clone(&self.db));
-            if let Err(e) = engine.record_in_thread(token_engine::TokenEvent {
+            let event = |input: u64, output: u64, cache_read: u64, cache_creation: u64, cost_usd: f64| token_engine::TokenEvent {
                 id: None,
                 session_id: workspace_id.to_string(),
                 timestamp: String::new(),
-                input_tokens: a.input_tokens,
-                output_tokens: a.output_tokens,
-                cache_read_tokens: a.cache_read_tokens,
-                cache_creation_tokens: a.cache_creation_tokens,
+                input_tokens: input,
+                output_tokens: output,
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: cache_creation,
                 model: a.model.clone(),
-                cost_usd: a.cost_usd,
-            }, "talk", Some(thread_id), Some(&origin)) {
-                tracing::warn!(error = %e, "failed to record sub-agent token event");
+                cost_usd,
+            };
+            let u = &a.unpriced;
+            let priced = event(
+                a.input_tokens.saturating_sub(u.input_tokens),
+                a.output_tokens.saturating_sub(u.output_tokens),
+                a.cache_read_tokens.saturating_sub(u.cache_read_tokens),
+                a.cache_creation_tokens.saturating_sub(u.cache_creation_tokens),
+                a.cost_usd,
+            );
+            let priced_tokens = priced.input_tokens + priced.output_tokens + priced.cache_read_tokens + priced.cache_creation_tokens;
+            if priced_tokens > 0 || u.requests == 0 {
+                if let Err(e) = engine.record_in_thread(priced, "talk", Some(thread_id), Some(&origin)) {
+                    tracing::warn!(error = %e, "failed to record sub-agent token event");
+                }
+            }
+            if u.requests > 0 && u.tokens() > 0 {
+                let unpriced = event(u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_creation_tokens, 0.0);
+                if let Err(e) = engine.record_in_thread_at_geo(
+                    unpriced,
+                    "talk",
+                    Some(thread_id),
+                    Some(&origin),
+                    u.inference_geo.as_deref(),
+                ) {
+                    tracing::warn!(error = %e, "failed to record a sub-agent's unpriced requests");
+                }
             }
         }
     }
@@ -4856,7 +4901,7 @@ impl ChatEngine {
                 Some(model),
                 Some(usage.input as i64),
                 Some(usage.output as i64),
-                Some(usage.cost),
+                usage.shown_cost(),
             )?;
             if let Err(e) = db.set_chat_message_usage(
                 id,
@@ -4877,7 +4922,7 @@ impl ChatEngine {
             model: Some(model.to_string()),
             input_tokens: Some(usage.input as i64),
             output_tokens: Some(usage.output as i64),
-            cost_usd: Some(usage.cost),
+            cost_usd: usage.shown_cost(),
             created_at: now,
             cache_read_tokens: Some(usage.cache_read as i64),
             cache_creation_tokens: Some(usage.cache_creation as i64),
@@ -7245,6 +7290,209 @@ mod continuation_tests {
     }
 
     #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn turn_usage_prices_us_only_rounds_at_1_1x_and_shows_no_cost_with_an_unpriced_round() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let r = |geo: Option<&str>| crate::providers::LlmResponse {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            inference_geo: geo.map(str::to_string),
+            ..Default::default()
+        };
+        let standard = (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        let mut u = TurnUsage::default();
+        u.add("claude-opus-5-5", &r(Some("us")));
+        u.add("claude-opus-5-5", &r(Some("global")));
+        u.add("claude-opus-5-5", &r(None));
+        assert!((u.cost - standard * 3.1).abs() < 1e-12, "{}", u.cost);
+        assert_eq!((u.unpriced, u.shown_cost()), (0, Some(u.cost)));
+        // A round at a geo Octopush can't price: its tokens count, its cost
+        // is in no figure, and the turn shows none rather than a partial one.
+        u.add("claude-opus-5-5", &r(Some("eu")));
+        assert_eq!((u.input, u.unpriced), (4_000, 1));
+        assert!((u.cost - standard * 3.1).abs() < 1e-12, "{}", u.cost);
+        assert_eq!(u.shown_cost(), None);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_director_round_is_recorded_at_its_geo() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = ChatEngine::new(Arc::clone(&db), None);
+        let r = |geo: Option<&str>| crate::providers::LlmResponse {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            inference_geo: geo.map(str::to_string),
+            ..Default::default()
+        };
+        let standard = (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        engine.record_usage("ws-1", "t-1", "claude-opus-5-5", &r(Some("us")));
+        engine.record_usage("ws-1", "t-1", "claude-opus-5-5", &r(None));
+        let c = db.lock().thread_cost("t-1", None).unwrap();
+        assert!((c.spent_usd - standard * 2.1).abs() < 1e-12, "{}", c.spent_usd);
+        engine.record_usage("ws-1", "t-2", "claude-opus-5-5", &r(Some("eu")));
+        let c = db.lock().thread_cost("t-2", None).unwrap();
+        assert_eq!((c.calls, c.unpriced_calls, c.spent_usd), (1, 1, 0.0), "unpriced, never the standard rate");
+    }
+
+    /// One tool round at `first` geo, then an answer at `second`.
+    struct GeoRounds {
+        geos: [Option<&'static str>; 2],
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for GeoRounds {
+        async fn complete(
+            &self,
+            _b: &str,
+            _k: Option<&str>,
+            _req: &crate::providers::LlmRequest,
+            _c: &reqwest::Client,
+        ) -> AppResult<crate::providers::LlmResponse> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let geo = self.geos[n.min(1)].map(str::to_string);
+            if n == 0 {
+                return Ok(crate::providers::LlmResponse {
+                    text: "reading".into(),
+                    tool_uses: vec![crate::providers::LlmToolUse {
+                        id: "t0".into(),
+                        name: "list_files".into(),
+                        input: serde_json::json!({"path": "."}),
+                        input_error: None,
+                    }],
+                    stop_reason: crate::providers::LlmStopReason::ToolUse,
+                    input_tokens: 10_000,
+                    output_tokens: 100,
+                    inference_geo: geo,
+                    ..Default::default()
+                });
+            }
+            Ok(crate::providers::LlmResponse {
+                text: "Found two files.".into(),
+                stop_reason: crate::providers::LlmStopReason::EndTurn,
+                input_tokens: 12_000,
+                output_tokens: 50,
+                inference_geo: geo,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn a_subagents_unpriced_requests_get_their_own_unpriced_ledger_row() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = ChatEngine::new(Arc::clone(&db), None);
+        let model = "claude-opus-5-5";
+        let spec = SubagentSpec {
+            call_id: "call-1".into(),
+            call: crate::chat_agents::parse_agent_call(&serde_json::json!({"description": "Map", "prompt": "List the files."})).unwrap(),
+            workspace_id: "ws-1".into(),
+            thread_id: "t-1".into(),
+            workspace_path: dir.path().to_string_lossy().into_owned(),
+            default_model: model.into(),
+            max_iterations: None,
+            max_tokens: 4096,
+            sandbox_roots: None,
+            definition: None,
+            policy_auto: false,
+            resume: None,
+            plan: None,
+            spend_limit: None,
+        };
+        let run = |geos: [Option<&'static str>; 2]| {
+            let provider = GeoRounds { geos, calls: std::sync::atomic::AtomicUsize::new(0) };
+            let spec = spec.clone();
+            async move {
+                let cancel = Arc::new(AtomicBool::new(false));
+                crate::chat_agents::run_subagent_core(
+                    &provider, "http://x", None, &reqwest::Client::new(), model, &spec, &cancel, &NoSink, None, None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let us_round = (10_000.0 * 4.0 + 100.0 * 20.0) / 1e6 * 1.1;
+
+        // A US-only round, then an answer at a geo Octopush can't price.
+        let o = run([Some("us"), Some("eu")]).await;
+        assert!(o.ok, "{}", o.report);
+        assert!((o.cost_usd - us_round).abs() < 1e-12, "{}", o.cost_usd);
+        assert_eq!((o.unpriced.requests, o.unpriced.input_tokens, o.input_tokens), (1, 12_000, 22_000));
+        engine.record_subagent_spend("ws-1", "t-1", "call-1", &o);
+        let c = db.lock().thread_cost("t-1", None).unwrap();
+        assert_eq!((c.calls, c.unpriced_calls), (2, 1), "the priced part and the unpriced part, one row each");
+        assert!((c.subagents_usd - us_round).abs() < 1e-12, "{}", c.subagents_usd);
+
+        // Every request unpriced: one $0 unpriced row, never free, never
+        // re-priced at the standard rate.
+        let o = run([Some("eu"), Some("eu")]).await;
+        assert_eq!((o.cost_usd, o.unpriced.requests), (0.0, 2));
+        engine.record_subagent_spend("ws-1", "t-2", "call-2", &o);
+        crate::commands::reprice_ledger(&db).unwrap();
+        let c = db.lock().thread_cost("t-2", None).unwrap();
+        assert_eq!((c.calls, c.unpriced_calls, c.subagents_usd), (1, 1, 0.0));
+
+        // An escalated sub-agent keeps each attempt's unpriced part.
+        let first = run([Some("eu"), Some("us")]).await;
+        let second = run([Some("us"), Some("us")]).await;
+        let merged = crate::chat_agents::merge_escalated(first, second);
+        assert_eq!(merged.unpriced.requests, 1);
+        assert_eq!(merged.billed_attempts().iter().map(|a| a.unpriced.requests).collect::<Vec<_>>(), vec![1, 0]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn a_subagent_on_an_unpriced_model_records_an_unpriced_row_with_its_geo() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = ChatEngine::new(Arc::clone(&db), None);
+        let model = "claude-opus-9";
+        let spec = SubagentSpec {
+            call_id: "call-1".into(),
+            call: crate::chat_agents::parse_agent_call(&serde_json::json!({"description": "Map", "prompt": "List the files."})).unwrap(),
+            workspace_id: "ws-1".into(),
+            thread_id: "t-1".into(),
+            workspace_path: dir.path().to_string_lossy().into_owned(),
+            default_model: model.into(),
+            max_iterations: None,
+            max_tokens: 4096,
+            sandbox_roots: None,
+            definition: None,
+            policy_auto: false,
+            resume: None,
+            plan: None,
+            spend_limit: None,
+        };
+        let provider = GeoRounds { geos: [Some("us"), Some("us")], calls: std::sync::atomic::AtomicUsize::new(0) };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let o = crate::chat_agents::run_subagent_core(
+            &provider, "http://x", None, &reqwest::Client::new(), model, &spec, &cancel, &NoSink, None, None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((o.cost_usd, o.unpriced.requests, o.unpriced.inference_geo.as_deref()), (0.0, 2, Some("us")));
+        engine.record_subagent_spend("ws-1", "t-1", "call-1", &o);
+        let row: (f64, String, Option<String>, i64) = db
+            .lock()
+            .conn_ref()
+            .query_row(
+                "SELECT cost_usd, cost_basis, inference_geo, input_tokens FROM spend_events WHERE thread_id = 't-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (0.0, "unpriced".to_string(), Some("us".to_string()), 22_000), "one unpriced row, never free");
+    }
+
+    #[test]
     fn cap_gate_answers_by_call_id_and_stop_resolves_a_whole_thread() {
         let gate = CapGate::default();
         let ev = |call: &str, thread: &str| SubagentCapEvent {
@@ -7289,7 +7537,7 @@ mod continuation_tests {
         let long = (20_000.0 * 0.50 + 120_000.0 * 0.05 + 2_000.0 * 2.50) / 1e6;
         let haiku = AgentAttempt {
             model: "claude-haiku-5-5".into(), input_tokens: 30_000, output_tokens: 3_000,
-            cache_read_tokens: 150_000, cache_creation_tokens: 0, cost_usd: short + long,
+            cache_read_tokens: 150_000, cache_creation_tokens: 0, cost_usd: short + long, ..Default::default()
         };
         // Escalated to a second model; each attempt keeps its own figure.
         let opus = AgentAttempt { model: "opus".into(), input_tokens: 200, output_tokens: 20, cost_usd: 0.20, ..Default::default() };

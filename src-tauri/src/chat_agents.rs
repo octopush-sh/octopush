@@ -237,6 +237,11 @@ pub struct AgentOutcome {
     /// outcome's own figures are that attempt).
     pub attempts: Vec<AgentAttempt>,
     pub cost_usd: f64,
+    /// Requests with no price (an `inference_geo` Octopush doesn't know):
+    /// their tokens are in the counts above, their cost in no figure. The
+    /// ledger gives them their own unpriced row.
+    #[serde(skip)]
+    pub unpriced: crate::token_engine::UnpricedRequests,
     pub duration_ms: u64,
     pub tool_calls: usize,
     /// The run was given more turns (or an answer) from the crew journal
@@ -268,6 +273,9 @@ pub struct AgentAttempt {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cost_usd: f64,
+    /// The attempt's requests with no price ([`AgentOutcome::unpriced`]).
+    #[serde(skip)]
+    pub unpriced: crate::token_engine::UnpricedRequests,
 }
 
 impl AgentAttempt {
@@ -279,6 +287,7 @@ impl AgentAttempt {
             cache_read_tokens: o.cache_read_tokens,
             cache_creation_tokens: o.cache_creation_tokens,
             cost_usd: o.cost_usd,
+            unpriced: o.unpriced.clone(),
         }
     }
 }
@@ -777,6 +786,7 @@ pub fn merge_escalated(first: AgentOutcome, second: AgentOutcome) -> AgentOutcom
         cache_read_tokens: first.cache_read_tokens + second.cache_read_tokens,
         cache_creation_tokens: first.cache_creation_tokens + second.cache_creation_tokens,
         cost_usd: first.cost_usd + second.cost_usd,
+        unpriced: first.unpriced.merged(&second.unpriced),
         duration_ms: first.duration_ms + second.duration_ms,
         tool_calls: first.tool_calls + second.tool_calls,
         attempts,
@@ -1330,6 +1340,7 @@ pub async fn run_subagent_core(
         cache_read_tokens: out.cache_read_tokens,
         cache_creation_tokens: out.cache_creation_tokens,
         cost_usd: out.cost_usd,
+        unpriced: out.unpriced.clone(),
         duration_ms: started.elapsed().as_millis() as u64,
         tool_calls: out.tool_calls.len(),
         continued: spec.resume.is_some(),
@@ -1717,6 +1728,7 @@ pub fn merge_continued(first: AgentOutcome, second: AgentOutcome) -> AgentOutcom
             cache_read_tokens: first.cache_read_tokens + second.cache_read_tokens,
             cache_creation_tokens: first.cache_creation_tokens + second.cache_creation_tokens,
             cost_usd: first.cost_usd + second.cost_usd,
+            unpriced: first.unpriced.merged(&second.unpriced),
             duration_ms: first.duration_ms + second.duration_ms,
             tool_calls: first.tool_calls + second.tool_calls,
             attempts,
@@ -1731,6 +1743,7 @@ pub fn merge_continued(first: AgentOutcome, second: AgentOutcome) -> AgentOutcom
         cache_read_tokens: first.cache_read_tokens + second.cache_read_tokens,
         cache_creation_tokens: first.cache_creation_tokens + second.cache_creation_tokens,
         cost_usd: first.cost_usd + second.cost_usd,
+        unpriced: first.unpriced.merged(&second.unpriced),
         duration_ms: first.duration_ms + second.duration_ms,
         tool_calls: first.tool_calls + second.tool_calls,
         attempts,

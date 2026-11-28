@@ -18,6 +18,7 @@ import type {
 import { GatewaySection } from "./GatewaySection";
 import { ClaudePlanCard } from "./ClaudePlanCard";
 import { ManagedPricingNote } from "./ManagedPricingNote";
+import { US_ONLY_INFERENCE_NOTE } from "../../lib/cost";
 import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
 import { IconButton } from "../controls/IconButton";
@@ -472,7 +473,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           {report.unpricedCalls > 0 && (
             <p className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[11px] text-octo-mute">
               <span>
-                {report.unpricedCalls === 1 ? "1 call" : `${report.unpricedCalls} calls`} carried tokens but no price — a model the catalog did not know, or had no price for, when it ran. They are left out of the totals and of any savings, not counted as free.
+                {report.unpricedCalls === 1 ? "1 call" : `${report.unpricedCalls} calls`} carried tokens but no price — a model the catalog did not know, or had no price for, when it ran, or an inference geography Octopush can't price yet. They are left out of the totals and of any savings, not counted as free.
               </span>
               <button
                 type="button"
@@ -487,6 +488,10 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           )}
 
           <ManagedPricingNote pricing={managedPricing} />
+
+          <p data-testid="usage-geo-note" className="mt-2 text-[11px] leading-[1.55] text-octo-mute">
+            {US_ONLY_INFERENCE_NOTE}
+          </p>
 
           {/* ── By mode ── */}
           <div className={SECTION}>

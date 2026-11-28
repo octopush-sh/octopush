@@ -914,6 +914,11 @@ impl Db {
         // when an attempt starts), so the ledger labels each attempt's row by
         // what that attempt did, not by an earlier one.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN attempt_usage_unreported INTEGER NOT NULL DEFAULT 0")?;
+        // #1259: an API stage attempt's inference geography, copied onto its
+        // DIRECT ledger row so the re-pricer applies the geo's multiplier
+        // (`runner::api_stage_booking`). NULL on older rows, CLI stages and
+        // stages whose provider reported no geo.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN inference_geo TEXT")?;
         // #682: the token totals the stage's CLI session had reported by the end
         // of its last attempt (JSON `{"session": id, "usage": SessionUsage}`,
         // Codex only) — the baseline a `codex exec resume` subtracts, since a
@@ -1167,6 +1172,11 @@ impl Db {
         // `usage.speed` of a single-request row (`'fast'` in fast mode, priced
         // at the fast rate). NULL on older rows and on aggregated ones.
         add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN speed TEXT")?;
+        // `usage.inference_geo` of an API row (`'us'` for US-only inference,
+        // priced at its multiplier; a value Octopush doesn't know leaves the
+        // row unpriced). NULL on older rows and rows without a reported geo,
+        // which price at the standard rate as before.
+        add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN inference_geo TEXT")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_spend_thread ON spend_events(thread_id, ts_utc);",
         )?;
@@ -1806,8 +1816,8 @@ impl Db {
                  model_raw, model, input_tokens, output_tokens,
                  cache_read_tokens, cache_creation_tokens,
                  provider_cost_usd, computed_cost_usd, cost_usd, cost_basis, idempotency_key,
-                 mission_id, thread_id, origin, speed)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                 mission_id, thread_id, origin, speed, inference_geo)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 ev.ts_utc,
                 ev.surface,
@@ -1830,6 +1840,7 @@ impl Db {
                 ev.thread_id,
                 ev.origin,
                 ev.speed,
+                ev.inference_geo,
             ],
         )?;
         Ok(n > 0)
@@ -1971,7 +1982,8 @@ impl Db {
                     "UPDATE spend_events
                      SET model_raw = ?2, model = ?3, input_tokens = ?4, output_tokens = ?5,
                          cache_read_tokens = ?6, cache_creation_tokens = ?7,
-                         computed_cost_usd = ?8, cost_usd = ?9, cost_basis = ?10, speed = ?11
+                         computed_cost_usd = ?8, cost_usd = ?9, cost_basis = ?10, speed = ?11,
+                         inference_geo = ?12
                      WHERE id = ?1",
                     params![
                         id,
@@ -1985,6 +1997,7 @@ impl Db {
                         ev.cost_usd,
                         ev.cost_basis,
                         ev.speed,
+                        ev.inference_geo,
                     ],
                 )?;
                 Ok(false)
@@ -2069,12 +2082,14 @@ impl Db {
         thread_id: Option<&str>,
         origin: Option<&str>,
     ) -> AppResult<()> {
-        self.record_token_spend_with_basis(ev, surface, thread_id, origin, "computed")
+        self.record_token_spend_with_basis(ev, surface, thread_id, origin, "computed", None)
     }
 
     /// Record with the `cost_basis` the caller resolved before taking the DB
     /// lock (`'computed'` or `'unpriced'`, see `token_engine::basis_for`) —
-    /// the DB layer never loads the pricing catalog itself.
+    /// the DB layer never loads the pricing catalog itself. `inference_geo`
+    /// is where the event's requests ran, when the provider said
+    /// (`spend_events.inference_geo`).
     pub fn record_token_spend_with_basis(
         &self,
         ev: &TokenEvent,
@@ -2082,6 +2097,7 @@ impl Db {
         thread_id: Option<&str>,
         origin: Option<&str>,
         cost_basis: &str,
+        inference_geo: Option<&str>,
     ) -> AppResult<()> {
         // A workspace id names the workspace; a workspace TERMINAL id (the
         // RUN-mode PTY hook scans under it) resolves to its workspace, so
@@ -2140,6 +2156,7 @@ impl Db {
             thread_id: thread_id.map(str::to_string),
             origin: origin.map(str::to_string),
             speed: None,
+            inference_geo: inference_geo.map(str::to_string),
         })
     }
 
@@ -5652,9 +5669,13 @@ impl Db {
     /// before the ledger told unknown from free; a one-time pass, gated by
     /// the caller with an `app_meta` flag, so free local rows are not
     /// rescanned on every launch).
+    ///
+    /// Each row's `inference_geo` decides its multiplier in `plan_reprice`:
+    /// a geo it can't price (an unknown value, or a DIRECT row's
+    /// `token_engine::GEO_MIXED`) keeps the row unpriced.
     pub fn reprice_candidates(&self, include_legacy: bool) -> AppResult<Vec<RepriceCandidate>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed
+            "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
              FROM spend_events
              WHERE cost_usd = 0
                AND (cost_basis = 'unpriced' OR (?1 AND cost_basis = 'computed'))
@@ -5672,7 +5693,7 @@ impl Db {
         let mut out = Vec::new();
         for pat in like_patterns {
             let mut stmt = self.conn.prepare(
-                "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed
+                "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
                  FROM spend_events
                  WHERE cost_basis = 'computed' AND provider_cost_usd IS NULL AND cost_usd > 0
                    AND model LIKE ?1",
@@ -7793,6 +7814,14 @@ impl Db {
         Ok(())
     }
 
+    /// Record an API stage attempt's inference geography (`None` clears an
+    /// earlier attempt's). Set before the attempt's completion is recorded,
+    /// so its DIRECT spend row carries it (`record_direct_spend`).
+    pub fn set_run_stage_inference_geo(&self, stage_id: &str, geo: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET inference_geo = ?2 WHERE id = ?1", params![stage_id, geo])?;
+        Ok(())
+    }
+
     /// The run's stages that ran on another model than they asked for:
     /// stage id → the model that ran.
     pub fn ran_models(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, String>> {
@@ -7861,13 +7890,15 @@ impl Db {
         // Stamp started_at the first time it goes running. A (re)start also
         // forgets the last attempt's context reading (#895): the new attempt's
         // first message brings its own, and the last attempt's unreported
-        // usage (#860): the sticky `usage_unreported` keeps it.
+        // usage (#860): the sticky `usage_unreported` keeps it. And its
+        // inference geo (#1259), which the new attempt sets again.
         self.conn.execute(
             "UPDATE run_stages SET status = ?2,
                 started_at = COALESCE(started_at, CASE WHEN ?2 = 'running' THEN ?3 ELSE started_at END),
                 context_tokens = CASE WHEN ?2 = 'running' THEN NULL ELSE context_tokens END,
                 context_window = CASE WHEN ?2 = 'running' THEN NULL ELSE context_window END,
-                attempt_usage_unreported = CASE WHEN ?2 = 'running' THEN 0 ELSE attempt_usage_unreported END
+                attempt_usage_unreported = CASE WHEN ?2 = 'running' THEN 0 ELSE attempt_usage_unreported END,
+                inference_geo = CASE WHEN ?2 = 'running' THEN NULL ELSE inference_geo END
              WHERE id = ?1",
             params![stage_id, status, now],
         )?;
@@ -8088,19 +8119,21 @@ impl Db {
         cost_usd: f64,
         peer_spend: &[crate::orchestrator::types::PeerSpend],
     ) -> AppResult<()> {
-        let attr: Option<(String, Option<String>, String, Option<String>, bool)> = self
+        type Attr = (String, Option<String>, String, Option<String>, bool, Option<String>);
+        let attr: Option<Attr> = self
             .conn
             .query_row(
-                "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id, s.attempt_usage_unreported != 0
+                "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id,
+                        s.attempt_usage_unreported != 0, s.inference_geo
                  FROM run_stages s
                  JOIN runs r ON r.id = s.run_id
                  LEFT JOIN workspaces w ON w.id = r.workspace_id
                  WHERE s.id = ?1",
                 params![stage_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .optional()?;
-        let Some((workspace_id, project_id, model, mission_id, usage_unreported)) = attr else {
+        let Some((workspace_id, project_id, model, mission_id, usage_unreported, inference_geo)) = attr else {
             return Ok(()); // stage vanished — nothing to attribute
         };
         // Logbook: a stage that burned spend is active DIRECT work on the mission.
@@ -8175,7 +8208,62 @@ impl Db {
             origin: None,
             // A stage aggregates many requests.
             speed: None,
+            // An API stage's geo (`set_run_stage_inference_geo`): the
+            // re-pricer applies it, and one it can't price keeps the row
+            // unpriced.
+            inference_geo,
         })
+    }
+
+    /// An API stage attempt's requests with no price that its own figures
+    /// leave out (`runner::api_stage_booking`): each part is its own $0
+    /// `'unpriced'` DIRECT row on the stage's model, carrying its geo, so the
+    /// re-pricer bills it at that geo once the model has a price, or leaves
+    /// a geo it can't price unpriced. Attributed like the stage's own row.
+    pub fn record_direct_unpriced(&self, stage_id: &str, rows: &[crate::token_engine::UnpricedRequests]) -> AppResult<()> {
+        let attr: Option<(String, Option<String>, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id
+                 FROM run_stages s
+                 JOIN runs r ON r.id = s.run_id
+                 LEFT JOIN workspaces w ON w.id = r.workspace_id
+                 WHERE s.id = ?1",
+                params![stage_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((workspace_id, project_id, model, mission_id)) = attr else {
+            return Ok(());
+        };
+        let now = Utc::now().to_rfc3339();
+        for (i, u) in rows.iter().enumerate().filter(|(_, u)| u.tokens() > 0) {
+            self.insert_spend_event(&SpendEvent {
+                ts_utc: now.clone(),
+                surface: "direct".into(),
+                project_id: project_id.clone(),
+                workspace_id: Some(workspace_id.clone()),
+                mission_id: mission_id.clone(),
+                source_id: Some(stage_id.to_string()),
+                attempt: 1,
+                model_raw: model.clone(),
+                model: model.clone(),
+                input_tokens: u.input_tokens as i64,
+                output_tokens: u.output_tokens as i64,
+                cache_read_tokens: u.cache_read_tokens as i64,
+                cache_creation_tokens: u.cache_creation_tokens as i64,
+                provider_cost_usd: None,
+                computed_cost_usd: Some(0.0),
+                cost_usd: 0.0,
+                cost_basis: "unpriced".into(),
+                idempotency_key: Some(format!("direct-unpriced:{stage_id}:{now}:{i}")),
+                thread_id: None,
+                origin: None,
+                speed: None,
+                inference_geo: u.inference_geo.clone(),
+            })?;
+        }
+        Ok(())
     }
 
     pub fn fail_run_stage(&self, stage_id: &str, error: &str) -> AppResult<()> {
@@ -8227,7 +8315,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, refused_calls = 0,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0,
                  context_tokens = NULL, context_window = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2
              WHERE id = ?1",
@@ -9201,6 +9289,9 @@ pub struct RepriceCandidate {
     pub cache_creation_tokens: i64,
     /// `usage.speed` (`"fast"` re-prices at the fast rate, or stays unpriced).
     pub speed: Option<String>,
+    /// `usage.inference_geo` (`"us"` re-prices at 1.1×; a geo Octopush
+    /// doesn't know stays unpriced).
+    pub inference_geo: Option<String>,
 }
 
 impl RepriceCandidate {
@@ -9215,6 +9306,7 @@ impl RepriceCandidate {
             cache_read_tokens: r.get(6)?,
             cache_creation_tokens: r.get(7)?,
             speed: r.get(8)?,
+            inference_geo: r.get(9)?,
         })
     }
 
@@ -9247,8 +9339,10 @@ impl RepricePlan {
 
 /// Plan a re-price without touching the DB: resolve each distinct model
 /// once with `price` (callers resolve OUTSIDE the DB lock), apply
-/// per-request tiers to single-request rows and the fast-mode rate to fast
-/// rows (a fast row on a model without one stays unpriced).
+/// per-request tiers to single-request rows, the fast-mode rate to fast
+/// rows (a fast row on a model without one stays unpriced) and the
+/// inference-geo multiplier to rows that carry a geo (US-only at 1.1×; a geo
+/// Octopush doesn't know stays unpriced).
 pub fn plan_reprice(
     rows: &[RepriceCandidate],
     price: &dyn Fn(&str) -> Option<crate::token_engine::ModelPrices>,
@@ -9258,7 +9352,11 @@ pub fn plan_reprice(
     let mut plan = RepricePlan::default();
     for r in rows {
         let base = *book.entry(r.model.as_str()).or_insert_with(|| price(&r.model));
-        let prices = crate::token_engine::prices_at_speed(&r.model, base, r.speed.as_deref());
+        let prices = crate::token_engine::prices_at_geo(
+            &r.model,
+            crate::token_engine::prices_at_speed(&r.model, base, r.speed.as_deref()),
+            r.inference_geo.as_deref(),
+        );
         let Some(p) = prices else {
             plan.unpriced.push(r.id);
             continue;
@@ -9798,6 +9896,12 @@ pub struct SpendEvent {
     /// The request's `usage.speed` (`"fast"` for a fast-mode turn); NULL
     /// when it wasn't reported or the row aggregates several requests.
     pub speed: Option<String>,
+    /// Where the row's requests ran (`usage.inference_geo`: `"us"`,
+    /// `"global"`, or one Octopush can't price); NULL when the provider didn't
+    /// say. A DIRECT row takes its API stage's geo
+    /// (`runner::api_stage_booking`), `"mixed"` when its requests reported
+    /// different ones on a model with no price.
+    pub inference_geo: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
