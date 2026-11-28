@@ -675,62 +675,76 @@ pub(crate) fn unpriced_requests_notice(n: u32, model: &str, geo: Option<&str>) -
 }
 
 /// How an API stage on `model` is booked: the stage facts the drive
-/// persists, and the tokens its row keeps.
+/// persists, and the tokens its own figures keep.
 ///
-/// - Every request priced, or unpriced only because `model` has no price yet
-///   at one geo whose multiplier is known (`"global"`, none, `"us"` on
-///   Claude): every token stays and the row keeps that geo, so once the
-///   model has a price the re-pricer bills it at the geo's multiplier, as it
-///   bills any stage on a model priced late.
-/// - Anything else (a geo Octopush can't price, on the stage's requests or a
-///   consultation's; different geos on a model with no price): the stage is
-///   flagged "usage not reported" as a whole, with the reason in the
-///   journal, and keeps only its priced tokens ([`AgenticResult::stage_usage`]).
-///   When nothing was priced, its $0 row keeps a geo the re-pricer can't
-///   price, so it is never billed at the standard rate.
+/// Its requests fall in three parts: priced (with their cost); its own
+/// requests unpriced only because `model` has no price yet, at one geo whose
+/// multiplier is known (`"global"`, none, `"us"` on Claude), which a later
+/// price re-prices; and requests no price can ever cover as booked (a geo
+/// Octopush can't price, its own or a consultation's, or different geos on
+/// a model with no price).
 ///
-/// [`AgenticResult::stage_usage`]: crate::orchestrator::agentic::AgenticResult::stage_usage
+/// - All priced: nothing flagged; the row keeps the stage's geo.
+/// - Only the re-priceable part, nothing priced: as before #1259, not
+///   flagged, every token on the stage's row at $0 with its geo, so the
+///   re-pricer bills it at the geo's multiplier once the model is priced.
+/// - Anything else: the stage is flagged "usage not reported" as a whole,
+///   with the reason in the journal, and keeps only its priced part (a priced
+///   consultation's cost and tokens). Each unpriced part becomes its own $0
+///   unpriced DIRECT row (`CliOutcomeMeta::unpriced_rows`): the stage's own
+///   tokens with their geo, re-priced once the model has a price, and the
+///   rest with a geo the re-pricer can't price, so neither is ever billed at
+///   the standard rate or read as free.
 pub(crate) fn api_stage_booking(
     r: &crate::orchestrator::agentic::AgenticResult,
     model: &str,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
 ) -> (crate::orchestrator::types::CliOutcomeMeta, (u64, u64, u64, u64)) {
-    use crate::token_engine::{geo_multiplier, GEO_MIXED};
+    use crate::token_engine::{geo_multiplier, UnpricedRequests, GEO_MIXED};
     let mut cli = crate::orchestrator::types::CliOutcomeMeta::default();
     let geo = if r.mixed_geo { Some(GEO_MIXED.to_string()) } else { r.inference_geo.clone() };
-    let priceable = |g: Option<&str>| geo_multiplier(model, g).is_some();
-    let n = r.unpriced_requests();
-    let model_priced = crate::token_engine::is_priced(model);
-    if n == 0 {
+    if r.unpriced_requests() == 0 {
         // Priced in full. Requests at different geos already carry their own
         // multipliers; the row keeps no single geo then.
         cli.inference_geo = if r.mixed_geo { None } else { geo };
         return (cli, r.all_usage());
     }
-    if !model_priced && r.peer_unpriced.requests == 0 && priceable(geo.as_deref()) {
+    let model_priced = crate::token_engine::is_priced(model);
+    // The stage's own unpriced requests: re-priceable when only the model
+    // lacks a price and one known geo covers them all.
+    let own = &r.unpriced;
+    let own_repriceable = own.requests > 0 && !model_priced && geo_multiplier(model, geo.as_deref()).is_some();
+    let (repriceable, mut lost) = if own_repriceable {
+        (Some(UnpricedRequests { inference_geo: geo.clone(), ..own.clone() }), UnpricedRequests::default())
+    } else if model_priced {
+        // Unpriced on a priced model: their geo can't be priced.
+        (None, own.clone())
+    } else {
+        (None, UnpricedRequests { inference_geo: geo.clone(), ..own.clone() })
+    };
+    lost = lost.merged(&r.peer_unpriced);
+    let priced = r.priced_usage();
+    let priced_tokens = priced.0 + priced.1 + priced.2 + priced.3;
+    let priced_cost = r.cost_usd + r.peer_cost_usd;
+    if lost.requests == 0 && priced_tokens == 0 && priced_cost == 0.0 {
         cli.inference_geo = geo;
         return (cli, r.all_usage());
     }
     cli.usage_unreported = true;
     cli.usage_unreported_journaled = true;
-    // The geo that can't be priced: on a priced model, the stage's own
-    // unpriced requests'; on one with none, the stage's geo (unknown, or
-    // mixed); else a consultation's.
-    let own = if model_priced {
-        r.unpriced.inference_geo.clone()
-    } else if !priceable(geo.as_deref()) {
-        geo
-    } else {
-        None
-    };
-    let unknown = own.or_else(|| r.peer_unpriced.inference_geo.clone());
-    emitter.notice(&unpriced_requests_notice(n, model, unknown.as_deref()));
-    let usage = r.stage_usage();
-    if usage == r.all_usage() {
-        // Nothing priced: the $0 row must never be re-priced as a whole.
-        cli.inference_geo = Some(unknown.unwrap_or_else(|| GEO_MIXED.to_string()));
+    let n = r.unpriced_requests();
+    let why = (lost.requests > 0).then(|| lost.inference_geo.clone().unwrap_or_else(|| GEO_MIXED.to_string()));
+    emitter.notice(&unpriced_requests_notice(n, model, why.as_deref()));
+    if lost.requests > 0 && lost.inference_geo.is_none() {
+        // No geo to tell why (a consultation whose model had no price): one
+        // the re-pricer can't price, never the stage model's rate.
+        lost.inference_geo = Some(GEO_MIXED.to_string());
     }
-    (cli, usage)
+    cli.unpriced_rows = repriceable.into_iter().chain((lost.requests > 0).then_some(lost)).collect();
+    // The stage's own row holds only the priced part; a free one ($0 with
+    // tokens) must not be re-priced at the stage model's rate either.
+    cli.inference_geo = (priced_cost == 0.0).then(|| GEO_MIXED.to_string());
+    (cli, priced)
 }
 
 #[cfg(test)]

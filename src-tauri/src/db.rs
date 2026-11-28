@@ -8144,6 +8144,57 @@ impl Db {
         })
     }
 
+    /// An API stage attempt's requests with no price that its own figures
+    /// leave out (`runner::api_stage_booking`): each part is its own $0
+    /// `'unpriced'` DIRECT row on the stage's model, carrying its geo, so the
+    /// re-pricer bills it at that geo once the model has a price, or leaves
+    /// a geo it can't price unpriced. Attributed like the stage's own row.
+    pub fn record_direct_unpriced(&self, stage_id: &str, rows: &[crate::token_engine::UnpricedRequests]) -> AppResult<()> {
+        let attr: Option<(String, Option<String>, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id
+                 FROM run_stages s
+                 JOIN runs r ON r.id = s.run_id
+                 LEFT JOIN workspaces w ON w.id = r.workspace_id
+                 WHERE s.id = ?1",
+                params![stage_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((workspace_id, project_id, model, mission_id)) = attr else {
+            return Ok(());
+        };
+        let now = Utc::now().to_rfc3339();
+        for (i, u) in rows.iter().enumerate().filter(|(_, u)| u.tokens() > 0) {
+            self.insert_spend_event(&SpendEvent {
+                ts_utc: now.clone(),
+                surface: "direct".into(),
+                project_id: project_id.clone(),
+                workspace_id: Some(workspace_id.clone()),
+                mission_id: mission_id.clone(),
+                source_id: Some(stage_id.to_string()),
+                attempt: 1,
+                model_raw: model.clone(),
+                model: model.clone(),
+                input_tokens: u.input_tokens as i64,
+                output_tokens: u.output_tokens as i64,
+                cache_read_tokens: u.cache_read_tokens as i64,
+                cache_creation_tokens: u.cache_creation_tokens as i64,
+                provider_cost_usd: None,
+                computed_cost_usd: Some(0.0),
+                cost_usd: 0.0,
+                cost_basis: "unpriced".into(),
+                idempotency_key: Some(format!("direct-unpriced:{stage_id}:{now}:{i}")),
+                thread_id: None,
+                origin: None,
+                speed: None,
+                inference_geo: u.inference_geo.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn fail_run_stage(&self, stage_id: &str, error: &str) -> AppResult<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(

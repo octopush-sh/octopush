@@ -1432,6 +1432,11 @@ impl Orchestrator {
         // An API stage's inference geography, for its DIRECT row (the
         // re-pricer applies it). `None` clears an earlier attempt's.
         self.db.lock().set_run_stage_inference_geo(&stage.id, outcome.cli.inference_geo.as_deref())?;
+        // An API stage's requests with no price that its figures leave out:
+        // each its own $0 unpriced DIRECT row, carrying its geo.
+        if !outcome.cli.unpriced_rows.is_empty() {
+            self.db.lock().record_direct_unpriced(&stage.id, &outcome.cli.unpriced_rows)?;
+        }
         // The tool calls Claude Code refused (journaled by the runner): the
         // stage reads "N tool calls refused". `0` clears an earlier attempt's.
         self.db.lock().set_run_stage_refused_calls(

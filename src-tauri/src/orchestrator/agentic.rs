@@ -180,21 +180,19 @@ impl AgenticResult {
         )
     }
 
-    /// The tokens a DIRECT stage whose cost can't be known keeps: only the
-    /// priced requests' when any was priced, so the savings baseline never
-    /// counts the unknown part as saved; every token when none was, so the
-    /// $0 reads as unpriced rather than free. A stopped Claude Code stage's
-    /// streamed estimate keeps its usage the same way.
-    pub fn stage_usage(&self) -> (u64, u64, u64, u64) {
+    /// The priced requests' tokens: the stage's own and its consultations',
+    /// less those with no price. A DIRECT stage whose cost can't be known in
+    /// full keeps only these, so the savings baseline never counts the
+    /// unknown part as saved (`runner::api_stage_booking`).
+    pub fn priced_usage(&self) -> (u64, u64, u64, u64) {
         let all = self.all_usage();
         let u = self.unpriced.merged(&self.peer_unpriced);
-        let priced = (
+        (
             all.0.saturating_sub(u.input_tokens),
             all.1.saturating_sub(u.output_tokens),
             all.2.saturating_sub(u.cache_read_tokens),
             all.3.saturating_sub(u.cache_creation_tokens),
-        );
-        if priced.0 + priced.1 + priced.2 + priced.3 > 0 { priced } else { all }
+        )
     }
 }
 
