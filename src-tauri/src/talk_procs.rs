@@ -46,6 +46,9 @@ pub const READ_MAX_BYTES: usize = crate::chat_history::COMMAND_SHOWN_BYTES;
 const START_PEEK: Duration = Duration::from_millis(1500);
 /// How long a stop waits for a process to end after it is asked to.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How much of a process's latest output is kept to read a URL split
+/// across two chunks, in characters.
+const PORT_TAIL_CHARS: usize = 256;
 
 /// The variables the launcher reads a command's argv from.
 const ARGC_ENV: &str = "OCTOPUSH_PROC_ARGC";
@@ -231,6 +234,10 @@ impl ProcRecord {
             exit_code: self.exit_code,
             stopped: self.stopped,
             lost: self.lost,
+            thread_id: self.thread_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            ended_at: self.ended_at,
+            port: None,
         }
     }
 }
@@ -248,6 +255,14 @@ pub struct ProcView {
     pub exit_code: Option<i32>,
     pub stopped: bool,
     pub lost: bool,
+    /// The conversation that started it, and its workspace.
+    pub thread_id: String,
+    pub workspace_id: String,
+    /// Unix seconds, once it ended.
+    pub ended_at: Option<i64>,
+    /// The local port it serves, while it runs: one it printed as a local
+    /// URL (`http://localhost:5173`) that answers a connection.
+    pub port: Option<u16>,
 }
 
 /// A process's most recent output, with an absolute cursor: `total` counts
@@ -296,6 +311,52 @@ struct Entry {
     /// Loaded after a restart: its output from before then may be missing,
     /// and a promoted one has no stream to say when it ends.
     restored: bool,
+    /// What its output says about the port it serves.
+    port: PortSeen,
+}
+
+impl Entry {
+    fn new(record: ProcRecord, restored: bool) -> Self {
+        Self { record, out: OutputRing::new(RING_BYTES), restored, port: PortSeen::default() }
+    }
+
+    fn view(&self) -> ProcView {
+        let port = self.port.serving.filter(|_| self.record.running());
+        ProcView { port, ..self.record.view() }
+    }
+}
+
+/// The port a process prints as a local URL: the last one it printed, and
+/// whether it answered a connection.
+#[derive(Default)]
+struct PortSeen {
+    /// The last local URL's port in its output.
+    printed: Option<u16>,
+    /// That port, once it answered.
+    serving: Option<u16>,
+    /// The end of its output so far, so a URL split across two chunks is read.
+    tail: String,
+}
+
+/// The port of the last local URL in `text` (`http://localhost:5173`,
+/// `https://127.0.0.1:8443/`, `http://0.0.0.0:3000`, `http://[::1]:8080`),
+/// its terminal colours removed first. Pure.
+pub(crate) fn local_url_port(text: &str) -> Option<u16> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bhttps?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})\b").expect("valid local-URL regex")
+    });
+    let plain = crate::talk_shell::clean_output(text);
+    re.captures_iter(&plain).filter_map(|c| c[1].parse::<u16>().ok()).filter(|p| *p > 0).last()
+}
+
+/// Whether something answers a connection on local `port`, IPv4 or IPv6,
+/// within a moment.
+fn port_answers(port: u16) -> bool {
+    let wait = Duration::from_millis(200);
+    [std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))]
+        .iter()
+        .any(|addr| std::net::TcpStream::connect_timeout(addr, wait).is_ok())
 }
 
 #[derive(Default)]
@@ -412,6 +473,9 @@ pub struct PromoteSpec {
 /// What a promoted command's stream calls besides the registry: the panel's
 /// output and its end. `on_exit` answers whether the user stopped it.
 pub struct LiveHooks {
+    /// Called once it is registered, before its stream starts: its end can
+    /// only come after.
+    pub on_start: Box<dyn FnOnce(&ProcView) + Send>,
     pub on_chunk: Box<dyn FnMut(&str) + Send>,
     pub on_exit: Box<dyn FnOnce(&crate::talk_shell::LiveExit) -> bool + Send>,
 }
@@ -419,6 +483,30 @@ pub struct LiveHooks {
 /// Told about every change to a conversation's processes: its workspace,
 /// its id and its list.
 pub type Notify = Arc<dyn Fn(&str, &str, Vec<ProcView>) + Send + Sync>;
+
+/// A chunk of a process's output, for the panel's view of it: raw (its
+/// terminal colours kept), with the byte cursors before and after it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputChunk {
+    pub workspace_id: String,
+    pub thread_id: String,
+    pub id: String,
+    pub chunk: String,
+    pub start: u64,
+    pub total: u64,
+}
+
+/// Told about every chunk of output.
+pub type OutputNotify = Arc<dyn Fn(OutputChunk) + Send + Sync>;
+
+/// A process's kept output, raw, and the cursor after it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawOutput {
+    pub text: String,
+    pub total: u64,
+}
 
 /// Where the records and the launcher live: `None` keeps nothing on disk
 /// and starts nothing.
@@ -520,6 +608,7 @@ pub struct TalkProcs {
     store: Mutex<ProcStore>,
     state: Mutex<State>,
     notify: Mutex<Option<Notify>>,
+    output_notify: Mutex<Option<OutputNotify>>,
     /// Held while the records load, once.
     loaded: Mutex<bool>,
     /// Held across a snapshot and its write, so the last write is the latest.
@@ -543,6 +632,7 @@ impl TalkProcs {
             store: Mutex::new(ProcStore::default()),
             state: Mutex::new(State::default()),
             notify: Mutex::new(None),
+            output_notify: Mutex::new(None),
             loaded: Mutex::new(false),
             persisting: Mutex::new(()),
             gate: Mutex::new(()),
@@ -562,6 +652,14 @@ impl TalkProcs {
     /// Tell `notify` about every change; the first one set stays.
     pub fn set_notify(&self, notify: Notify) {
         let mut slot = self.notify.lock();
+        if slot.is_none() {
+            *slot = Some(notify);
+        }
+    }
+
+    /// Tell `notify` about every chunk of output; the first one set stays.
+    pub fn set_output_notify(&self, notify: OutputNotify) {
+        let mut slot = self.output_notify.lock();
         if slot.is_none() {
             *slot = Some(notify);
         }
@@ -636,7 +734,7 @@ impl TalkProcs {
                 }
                 let list = st.threads.entry(record.thread_id.clone()).or_default();
                 if list.iter().all(|e| e.record.id != record.id) {
-                    list.push(Entry { record, out: OutputRing::new(RING_BYTES), restored: true });
+                    list.push(Entry::new(record, true));
                 }
             }
             for list in st.threads.values_mut() {
@@ -672,7 +770,7 @@ impl TalkProcs {
     }
 
     fn views(&self, thread_id: &str) -> Vec<ProcView> {
-        self.state.lock().threads.get(thread_id).map(|l| l.iter().map(|e| e.record.view()).collect()).unwrap_or_default()
+        self.state.lock().threads.get(thread_id).map(|l| l.iter().map(Entry::view).collect()).unwrap_or_default()
     }
 
     fn record(&self, thread_id: &str, id: &str) -> Option<ProcRecord> {
@@ -753,18 +851,104 @@ impl TalkProcs {
             let st = self.state.lock();
             let list = st.threads.get(thread_id);
             let ws = workspace.map(str::to_string).or_else(|| list.and_then(|l| l.first()).map(|e| e.record.workspace_id.clone()));
-            (ws, list.map(|l| l.iter().map(|e| e.record.view()).collect()).unwrap_or_default())
+            (ws, list.map(|l| l.iter().map(Entry::view).collect()).unwrap_or_default())
         };
         if let Some(ws) = workspace_id {
             notify(&ws, thread_id, views);
         }
     }
 
+    /// Keep a chunk of output, tell the panel's view of it, and look in it
+    /// for the local URL the process serves.
     fn append(&self, thread_id: &str, id: &str, bytes: &[u8]) {
-        let mut st = self.state.lock();
-        if let Some(e) = st.threads.get_mut(thread_id).and_then(|l| l.iter_mut().find(|e| e.record.id == id)) {
+        let (chunk, probe) = {
+            let mut st = self.state.lock();
+            let Some(e) = st.threads.get_mut(thread_id).and_then(|l| l.iter_mut().find(|e| e.record.id == id)) else { return };
+            let start = e.out.total;
             e.out.push(bytes);
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let scanned = format!("{}{text}", e.port.tail);
+            let keep = scanned.char_indices().rev().nth(PORT_TAIL_CHARS - 1).map_or(0, |(i, _)| i);
+            e.port.tail = scanned[keep..].to_string();
+            let printed = local_url_port(&scanned).filter(|p| Some(*p) != e.port.printed);
+            if printed.is_some() {
+                e.port.printed = printed;
+            }
+            let chunk = OutputChunk {
+                workspace_id: e.record.workspace_id.clone(),
+                thread_id: thread_id.to_string(),
+                id: id.to_string(),
+                chunk: text,
+                start,
+                total: e.out.total,
+            };
+            (chunk, printed)
+        };
+        if let Some(notify) = self.output_notify.lock().clone() {
+            notify(chunk);
         }
+        if let Some(port) = probe {
+            self.confirm_port(thread_id, id, port);
+        }
+    }
+
+    /// The port a process printed serves once something answers on it; the
+    /// panel is told.
+    fn confirm_port(&self, thread_id: &str, id: &str, port: u16) {
+        if !port_answers(port) {
+            return;
+        }
+        let changed = {
+            let mut st = self.state.lock();
+            match st.threads.get_mut(thread_id).and_then(|l| l.iter_mut().find(|e| e.record.id == id)) {
+                Some(e) if e.port.printed == Some(port) && e.port.serving != Some(port) => {
+                    e.port.serving = Some(port);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.tell(thread_id, None);
+        }
+    }
+
+    /// A port printed but not answering yet is tried again, for every
+    /// running process of these conversations.
+    fn recheck_ports(&self, thread_ids: &[String]) {
+        let pending: Vec<(String, String, u16)> = {
+            let st = self.state.lock();
+            thread_ids
+                .iter()
+                .filter_map(|t| st.threads.get(t))
+                .flatten()
+                .filter(|e| e.record.running() && e.port.serving.is_none())
+                .filter_map(|e| e.port.printed.map(|p| (e.record.thread_id.clone(), e.record.id.clone(), p)))
+                .collect()
+        };
+        for (thread, id, port) in pending {
+            self.confirm_port(&thread, &id, port);
+        }
+    }
+
+    /// The processes of these conversations, oldest first in each: the
+    /// panel's list for a workspace.
+    pub fn list_many(self: &Arc<Self>, thread_ids: &[String]) -> Vec<ProcView> {
+        self.load();
+        for thread in thread_ids {
+            self.refresh_restored(thread);
+        }
+        self.recheck_ports(thread_ids);
+        thread_ids.iter().flat_map(|t| self.views(t)).collect()
+    }
+
+    /// What `id` printed, as kept, raw: the panel's view of it.
+    pub fn raw_output(self: &Arc<Self>, thread_id: &str, id: &str) -> Result<RawOutput, String> {
+        self.load();
+        let st = self.state.lock();
+        let list = st.threads.get(thread_id).map(Vec::as_slice).unwrap_or_default();
+        let e = list.iter().find(|e| e.record.id == id).ok_or_else(|| unknown(id, list))?;
+        Ok(RawOutput { text: String::from_utf8_lossy(&e.out.since(0).0).into_owned(), total: e.out.total })
     }
 
     /// Record that a process ended (`code` when known; `stopped` when it was
@@ -907,7 +1091,7 @@ impl TalkProcs {
                 pgid_started: None,
                 starting: true,
             };
-            list.push(Entry { record: record.clone(), out: OutputRing::new(RING_BYTES), restored: false });
+            list.push(Entry::new(record.clone(), false));
             record
         };
         let (thread, id) = (record.thread_id.as_str(), record.id.as_str());
@@ -964,7 +1148,7 @@ impl TalkProcs {
         let st = self.state.lock();
         let e = st.threads.get(thread).and_then(|l| l.iter().find(|e| e.record.id == id));
         let (view, output, cursor) = match e {
-            Some(e) => (e.record.view(), clean(&e.out.since(0).0), e.out.total),
+            Some(e) => (e.view(), clean(&e.out.since(0).0), e.out.total),
             None => (record.view(), String::new(), 0),
         };
         Ok(Started { view, output, cursor })
@@ -1005,12 +1189,13 @@ impl TalkProcs {
                 pgid_started: job.and_then(|(_, started)| started),
                 starting: false,
             };
-            list.push(Entry { record: record.clone(), out: OutputRing::new(RING_BYTES), restored: false });
+            list.push(Entry::new(record.clone(), false));
             record
         };
         let this = Arc::clone(self);
         let (thread, id) = (record.thread_id.clone(), record.id.clone());
-        let LiveHooks { mut on_chunk, on_exit } = hooks;
+        let LiveHooks { on_start, mut on_chunk, on_exit } = hooks;
+        on_start(&record.view());
         let spawned = std::thread::Builder::new().name(format!("talk-promoted-{id}")).spawn(move || {
             // Ended here, under the registry's lock, before the shell takes
             // another command: a stop never signals what comes after it.
@@ -1246,7 +1431,7 @@ impl TalkProcs {
         let mut out = OutputRing::new(RING_BYTES);
         out.push(output);
         *self.loaded.lock() = true;
-        self.state.lock().threads.entry(record.thread_id.clone()).or_default().push(Entry { record, out, restored: false });
+        self.state.lock().threads.entry(record.thread_id.clone()).or_default().push(Entry { record, out, restored: false, port: PortSeen::default() });
     }
 }
 
@@ -1420,6 +1605,22 @@ pub fn stopped_at_timeout(output: &str, timeout_secs: u64, why: &str) -> String 
         true => note,
         false => format!("{output}\n{note}"),
     }
+}
+
+/// The panel's one line when a stricter posture stopped `ids` (#1160). Pure.
+pub fn stopped_notice(ids: &[String], now: Posture) -> String {
+    let named = match ids {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let (them, it) = if ids.len() == 1 { ("it", "it") } else { ("them", "they") };
+    let cause = if now.ships_nothing || now.sandboxed {
+        "The workspace's mission changed".to_string()
+    } else {
+        format!("Switching to {}", now.mode.label())
+    };
+    format!("{cause} stopped {named}: {it} started before. Ask the agent to start {them} again if needed.")
 }
 
 /// `stop`'s result. Pure.
@@ -1765,6 +1966,47 @@ mod tests {
         assert!(stopped_at_timeout("", 5, "x").starts_with("(command was still running after 5s"));
     }
 
+    /// The port a process serves is the last local URL it printed, its
+    /// colours removed; another host's URL isn't one (#1160).
+    #[test]
+    fn the_port_is_the_last_local_url_printed() {
+        assert_eq!(local_url_port("  \x1b[32m➜\x1b[39m  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m"), Some(5173));
+        assert_eq!(local_url_port("ready on http://127.0.0.1:40020 and https://0.0.0.0:8443/x"), Some(8443));
+        assert_eq!(local_url_port("listening on http://[::1]:8080"), Some(8080));
+        assert_eq!(local_url_port("docs at https://example.com:8443 and http://localhost.evil:3000"), None);
+        assert_eq!(local_url_port("http://localhost:0 or http://localhost:99999"), None);
+        assert_eq!(local_url_port("no url here"), None);
+    }
+
+    /// A stricter posture's stops leave the panel one line that says what
+    /// stopped and why (#1160).
+    #[test]
+    fn the_stop_notice_names_what_stopped_and_why() {
+        let ask = Posture { mode: Mode::Ask, ships_nothing: false, sandboxed: false };
+        assert_eq!(
+            stopped_notice(&["proc-1".to_string()], ask),
+            "Switching to Ask first stopped proc-1: it started before. Ask the agent to start it again if needed."
+        );
+        let ids: Vec<String> = ["proc-1", "proc-2", "proc-4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            stopped_notice(&ids, Posture { mode: Mode::Plan, ..ask }),
+            "Switching to Plan only stopped proc-1, proc-2 and proc-4: they started before. Ask the agent to start them again if needed."
+        );
+        assert!(stopped_notice(&ids, Posture { mode: Mode::Edit, ships_nothing: true, sandboxed: false }).starts_with("The workspace's mission changed stopped"));
+    }
+
+    /// The panel's view: its conversation and workspace, and its port only
+    /// while it runs (#1160).
+    #[test]
+    fn a_view_carries_its_conversation_and_its_port_while_it_runs() {
+        let mut entry = Entry::new(record(1, ProcKind::Background), false);
+        entry.port.serving = Some(5173);
+        let view = entry.view();
+        assert_eq!((view.thread_id.as_str(), view.workspace_id.as_str(), view.port), ("t-1", "w-1", Some(5173)));
+        entry.record.ended_at = Some(9);
+        assert_eq!((entry.view().port, entry.view().ended_at), (None, Some(9)));
+    }
+
     /// A promoted record names its job by group and start time; only that
     /// job, with that start time, is its own (#1160).
     #[test]
@@ -1944,6 +2186,49 @@ pub(crate) mod e2e {
         assert!(procs.list("t-a").is_empty());
     }
 
+    /// A process that prints a local URL serves that port once it answers;
+    /// the panel reads what it printed, raw, and each new chunk arrives with
+    /// its byte cursors (#1160).
+    #[test]
+    #[serial]
+    fn the_panel_reads_its_output_and_its_port() {
+        let d = boot();
+        let procs = procs_on(&d);
+        let chunks: Arc<parking_lot::Mutex<Vec<OutputChunk>>> = Default::default();
+        let seen = Arc::clone(&chunks);
+        procs.set_output_notify(Arc::new(move |c| seen.lock().push(c)));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let command = format!("printf '\\033[36mready on http://localhost:{port}/\\033[0m\\n'; sleep 300");
+        let started = procs.start(spec("t-o", &command, "/tmp")).unwrap();
+        read_until(&procs, "t-o", &started.view.id, None, "ready on");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let listed = loop {
+            let listed = procs.list_many(&["t-o".to_string(), "t-none".to_string()]);
+            if listed[0].port.is_some() || Instant::now() > deadline {
+                break listed;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].port, Some(port), "{listed:?}");
+        let raw = procs.raw_output("t-o", &started.view.id).unwrap();
+        assert!(raw.text.contains("\x1b[36mready on"), "raw, its colours kept: {:?}", raw.text);
+        let chunks = chunks.lock().clone();
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].start, 0);
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].total, pair[1].start, "cursors run on");
+        }
+        assert_eq!(chunks.last().unwrap().total, raw.total);
+        assert!(chunks.iter().all(|c| c.thread_id == "t-o" && c.workspace_id == "w-1" && c.id == started.view.id));
+        assert!(procs.raw_output("t-o", "proc-9").is_err());
+        assert!(procs.stop("t-o", &started.view.id).unwrap().stopped);
+        assert_eq!(procs.list_many(&["t-o".to_string()])[0].port, None, "an ended process serves nothing");
+        drop(listener);
+        procs.close_thread("t-o");
+    }
+
     /// In a mission that ships nothing a background command starts behind
     /// the process barrier (#1275): the shims first on its PATH, no token,
     /// and a push refused by the git shim.
@@ -2060,6 +2345,7 @@ pub(crate) mod e2e {
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&exited);
         let hooks = LiveHooks {
+            on_start: Box::new(|_| {}),
             on_chunk: Box::new(|_| {}),
             on_exit: Box::new(move |_| {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);

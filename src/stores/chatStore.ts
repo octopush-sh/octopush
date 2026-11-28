@@ -147,6 +147,11 @@ export interface LiveProcess {
   workspaceId: string;
   /** The thread whose shell runs this process — targets interactive stdin/resize. */
   threadId: string;
+  /** Who started it (#1160): a `$` command of yours, or the agent's command
+   *  moved here at its timeout. */
+  origin: "you" | "agent";
+  /** The agent's process id (`proc-<n>`), for one it started. */
+  procId?: string;
 }
 
 /** Buffered live-process output, kept so the pinned terminal can render even if
@@ -1176,6 +1181,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     threadId: string;
     callId: string;
     command: string;
+    origin?: "you" | "agent";
+    procId?: string | null;
   }>("chat://shell-live-start", (ev) => {
     const p = ev.payload;
     if (!p.threadId) return;
@@ -1187,6 +1194,8 @@ export const useChatStore = create<ChatState>((set, get) => {
           command: p.command,
           workspaceId: p.workspaceId,
           threadId: p.threadId,
+          origin: p.origin === "agent" ? "agent" : "you",
+          ...(p.procId ? { procId: p.procId } : {}),
         },
       },
     }));

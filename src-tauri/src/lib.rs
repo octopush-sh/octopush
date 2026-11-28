@@ -285,6 +285,8 @@ pub fn run() {
             commands::run_shell_command,
             commands::stop_shell_command,
             commands::list_background_processes,
+            commands::list_workspace_background_processes,
+            commands::read_background_output,
             commands::stop_background_process,
             commands::respond_approval,
             commands::send_shell_input,
