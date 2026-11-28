@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Server, ShieldCheck } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { McpServerStatus, McpTrust } from "../lib/types";
 import { useChatStore } from "../stores/chatStore";
 import { trustFor, useMcpScopeStore } from "../stores/mcpScopeStore";
-import { CompanionCatalogCounts, useTalkCatalog } from "./CompanionCatalog";
+import { CompanionCatalogCounts, mcpSkillsOf, useTalkCatalog } from "./CompanionCatalog";
 
 // Stable empties so the selectors never hand React a fresh array per render.
 const NO_STATUS: McpServerStatus[] = [];
@@ -96,6 +96,7 @@ function useMcpScope(worktreePath: string | undefined, workspaceId: string) {
 export function CompanionMcpScope({ worktreePath, workspaceId }: { worktreePath?: string; workspaceId?: string }) {
   const { threadId, status, trust, off, loaded } = useMcpScope(worktreePath, workspaceId ?? "");
   const catalog = useTalkCatalog(worktreePath, workspaceId ?? "");
+  const mcpSkills = useMemo(() => mcpSkillsOf(status, off), [status, off]);
   if (status.length === 0 && catalog.skills.length === 0 && catalog.agents.length === 0) return null;
   return (
     <div
@@ -148,7 +149,7 @@ export function CompanionMcpScope({ worktreePath, workspaceId }: { worktreePath?
           </button>
         );
       })}
-      <CompanionCatalogCounts catalog={catalog} workspaceId={workspaceId} />
+      <CompanionCatalogCounts catalog={catalog} workspaceId={workspaceId} mcpSkills={mcpSkills} />
     </div>
   );
 }

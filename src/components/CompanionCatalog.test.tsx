@@ -6,16 +6,17 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, act, fireEvent, within } from "@testing-library/react";
-import type { McpServerStatus, SkillMeta } from "../lib/types";
+import type { McpServerStatus, McpSkillInfo, SkillMeta } from "../lib/types";
 import type { SubagentTypeMeta } from "../lib/ipc";
 
 const listMcpServerStatus = vi.fn();
 const listSkills = vi.fn();
 const listSubagentTypes = vi.fn();
+const getThreadMcpDisabled = vi.fn();
 vi.mock("../lib/ipc", () => ({
   ipc: {
     listMcpServerStatus: (...a: unknown[]) => listMcpServerStatus(...a),
-    getThreadMcpDisabled: () => Promise.resolve([]),
+    getThreadMcpDisabled: (...a: unknown[]) => getThreadMcpDisabled(...a),
     setThreadMcpServer: () => Promise.resolve([]),
     onMcpChanged: () => Promise.resolve(() => {}),
     listSkills: (...a: unknown[]) => listSkills(...a),
@@ -26,7 +27,21 @@ vi.mock("../lib/ipc", () => ({
 import { useChatStore } from "../stores/chatStore";
 import { useMcpScopeStore } from "../stores/mcpScopeStore";
 import { CompanionMcpScope } from "./CompanionMcpScope";
-import { agentModelLabel, agentToolsLabel, sourceLabel } from "./CompanionCatalog";
+import {
+  agentModelLabel,
+  agentToolsLabel,
+  mcpSkillTitle,
+  mcpSkillsOf,
+  skillsCountTitle,
+  sourceLabel,
+} from "./CompanionCatalog";
+
+/** A skill `server` lists, at `skill://<path>/SKILL.md`, named after the
+ *  path's last segment and labelled `label` (its name by default). */
+function mcpSkill(server: string, path: string, description = "", label?: string): McpSkillInfo {
+  const name = path.split("/").pop() ?? path;
+  return { server, name, label: label ?? name, uri: `skill://${path}/SKILL.md`, description };
+}
 
 const docs: McpServerStatus = { name: "docs-server", state: "connected", tools: 12, reason: null };
 const skills: SkillMeta[] = [
@@ -52,6 +67,7 @@ beforeEach(() => {
   listMcpServerStatus.mockReset().mockResolvedValue([docs]);
   listSkills.mockReset().mockResolvedValue(skills);
   listSubagentTypes.mockReset().mockResolvedValue(agents);
+  getThreadMcpDisabled.mockReset().mockResolvedValue([]);
   useMcpScopeStore.setState({ statusByPath: {}, offByThread: {} });
   useChatStore.setState({ activeThreadByWs: { ws: "t-1" }, streamingByWs: {}, draftInsertByWs: {} });
 });
@@ -70,6 +86,31 @@ describe("labels", () => {
     expect(agentToolsLabel([])).toBe("no tools");
     expect(agentToolsLabel(["read_file", "grep"])).toBe("read_file, grep");
   });
+
+  it("gathers MCP skills from the servers on in the conversation and says where each comes from", () => {
+    const a = mcpSkill("a", "x", "Does x");
+    const b = mcpSkill("b", "y");
+    const status: McpServerStatus[] = [
+      { name: "a", state: "connected", tools: 1, reason: null, skills: [a] },
+      { name: "b", state: "connected", tools: 1, reason: null, skills: [b] },
+      { name: "c", state: "idle", tools: null, reason: null },
+    ];
+    expect(mcpSkillsOf(status, [])).toEqual([a, b]);
+    expect(mcpSkillsOf(status, ["a"])).toEqual([b]);
+    expect(mcpSkillTitle(a)).toBe("a:x · served by a over MCP · listed only, Talk can't load MCP skills yet\nDoes x");
+    expect(mcpSkillTitle(b)).toBe("b:y · served by b over MCP · listed only, Talk can't load MCP skills yet");
+    // Two skills of one server that share a name show by their path.
+    expect(mcpSkillTitle(mcpSkill("a", "acme/billing/refunds", "", "acme/billing/refunds"))).toMatch(
+      /^a:acme\/billing\/refunds · /,
+    );
+  });
+
+  it("the skills count says how many only MCP servers list, and that Talk can't load them yet", () => {
+    const own = "Skills this conversation can run: write /name in a message, or pick one here";
+    expect(skillsCountTitle(2, 0)).toBe(own);
+    expect(skillsCountTitle(2, 3)).toBe(`${own} · 3 listed by MCP servers, not loadable yet`);
+    expect(skillsCountTitle(0, 1)).toBe("Skills: 1 listed by MCP servers, not loadable yet");
+  });
 });
 
 describe("skills and agents counts", () => {
@@ -80,6 +121,7 @@ describe("skills and agents counts", () => {
     const s = count(/^skills · 2$/);
     const a = count(/^agents · 3$/);
     expect(s).toHaveAttribute("data-tour", "companion-can-use-skills");
+    expect(s).toHaveAttribute("title", skillsCountTitle(2, 0));
     expect(a).toHaveAttribute("data-tour", "companion-can-use-agents");
     expect(s).toHaveClass("font-mono", "text-octo-mute");
     // The number changes on every rescan: tabular figures keep it from jittering.
@@ -123,6 +165,86 @@ describe("skills and agents counts", () => {
     });
     expect(useChatStore.getState().draftInsertByWs["ws"]).toBe("/release-notes ");
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("lists an MCP server's skills as server:skill after the workspace's own, and a click changes nothing", async () => {
+    const vendor: McpServerStatus = {
+      name: "vendor",
+      state: "connected",
+      tools: 3,
+      reason: null,
+      skills: [
+        mcpSkill("vendor", "release-notes", "The vendor's release checklist"),
+        mcpSkill("vendor", "triage"),
+      ],
+    };
+    listMcpServerStatus.mockResolvedValue([docs, vendor]);
+    await mount();
+    // The count says which of its skills Talk can't load yet.
+    expect(count(/^skills · 4$/)).toHaveAttribute(
+      "title",
+      "Skills this conversation can run: write /name in a message, or pick one here · 2 listed by MCP servers, not loadable yet",
+    );
+    await act(async () => {
+      fireEvent.click(count(/^skills · 4$/));
+    });
+    const menu = screen.getByRole("menu", { name: "Skills" });
+    const rows = within(menu).getAllByRole("menuitem");
+    expect(rows).toHaveLength(4);
+    // Same name as a project skill: both stay, the MCP one under its server.
+    expect(rows[0]).toHaveTextContent("/release-notes");
+    expect(rows[2]).toHaveTextContent("vendor:release-notes");
+    expect(rows[2]).toHaveTextContent("mcp");
+    expect(rows[2]).toHaveTextContent("The vendor's release checklist");
+    expect(rows[2]).toHaveAttribute("aria-disabled", "true");
+    expect(rows[2].getAttribute("title")).toContain("served by vendor over MCP");
+    expect(rows[3]).toHaveTextContent("vendor:triage");
+    expect(within(menu).getByTestId("mcp-skills-header")).toHaveTextContent("from mcp servers · listed only");
+    await act(async () => {
+      fireEvent.click(rows[2]);
+    });
+    expect(useChatStore.getState().draftInsertByWs["ws"]).toBeUndefined();
+  });
+
+  it("leaves out the skills of a server turned off in the conversation", async () => {
+    const vendor: McpServerStatus = {
+      name: "vendor",
+      state: "connected",
+      tools: 1,
+      reason: null,
+      skills: [mcpSkill("vendor", "triage")],
+    };
+    listMcpServerStatus.mockResolvedValue([docs, vendor]);
+    getThreadMcpDisabled.mockResolvedValue(["vendor"]);
+    await mount();
+    expect(count(/^skills · 2$/)).toBeInTheDocument();
+  });
+
+  it("counts MCP skills alone, without the click-to-add header, and shows same-named ones by path", async () => {
+    listSkills.mockResolvedValue([]);
+    listMcpServerStatus.mockResolvedValue([
+      {
+        ...docs,
+        skills: [
+          mcpSkill("docs-server", "acme/billing/refunds", "", "acme/billing/refunds"),
+          mcpSkill("docs-server", "acme/support/refunds", "", "acme/support/refunds"),
+          mcpSkill("docs-server", "search-tips", "How to search the docs"),
+        ],
+      },
+    ]);
+    await mount();
+    expect(count(/^skills · 3$/)).toHaveAttribute("title", "Skills: 3 listed by MCP servers, not loadable yet");
+    await act(async () => {
+      fireEvent.click(count(/^skills · 3$/));
+    });
+    const menu = screen.getByRole("menu", { name: "Skills" });
+    expect(within(menu).queryByText("skills · click one to add it")).toBeNull();
+    const rows = within(menu).getAllByRole("menuitem");
+    expect(rows.map((r) => r.querySelector(".text-octo-ivory")?.textContent)).toEqual([
+      "docs-server:acme/billing/refunds",
+      "docs-server:acme/support/refunds",
+      "docs-server:search-tips",
+    ]);
   });
 
   it("the agents popover shows each agent's source, tier or model and tools, and changes nothing", async () => {
