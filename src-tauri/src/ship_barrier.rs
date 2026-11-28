@@ -1297,6 +1297,19 @@ mod tests {
         std::fs::write(r.ws.join("f.txt"), "one\n").unwrap();
         let (ok, out) = r.run("git add f.txt && git -c user.name=t -c user.email=t@example.com commit -q -m f");
         assert!(ok, "{out}");
+        let in_ws = |args: &[&str]| git(&r.ws, args);
+        // A nested repository, which `git status` looks into, with a filter
+        // of its own; set up with plain git while the config is clean.
+        let inner = r.ws.join("inner");
+        in_ws(&["init", "-q", "-b", "main", "inner"]);
+        std::fs::write(inner.join(".gitattributes"), "* filter=nested\n").unwrap();
+        std::fs::write(inner.join("a.txt"), "x\n").unwrap();
+        git(&inner, &["add", "."]);
+        git(&inner, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "in"]);
+        git(&inner, &["config", "filter.nested.clean", &e]);
+        in_ws(&["add", "inner"]);
+        in_ws(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "inner"]);
+        assert!(!ran() && !r.pushed(), "the setup ran a program");
         // Given on the command line: refused before git runs.
         for call in [
             format!("git -c diff.external={e} diff"),
@@ -1315,7 +1328,6 @@ mod tests {
         assert!(!ran() && !r.pushed(), "a refused call ran its program");
         // In the repository's config, a hook, a filter: they never run.
         std::fs::write(r.ws.join("f.txt"), "two\n").unwrap();
-        let in_ws = |args: &[&str]| git(&r.ws, args);
         in_ws(&["config", "core.fsmonitor", &e]);
         in_ws(&["config", "diff.external", &e]);
         in_ws(&["config", "filter.ev.clean", &e]);
@@ -1336,17 +1348,7 @@ mod tests {
             assert!(ok, "{call}: {out}");
             assert!(!ran(), "{call} ran a program the config names");
         }
-        // A nested repository, which `git status` looks into, with a filter
-        // of its own.
-        let inner = r.ws.join("inner");
-        std::fs::create_dir_all(&inner).unwrap();
-        in_ws(&["init", "-q", "-b", "main", "inner"]);
-        std::fs::write(inner.join(".gitattributes"), "* filter=nested\n").unwrap();
-        std::fs::write(inner.join("a.txt"), "x\n").unwrap();
-        git(&inner, &["add", "."]);
-        git(&inner, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "in"]);
-        git(&inner, &["config", "filter.nested.clean", &e]);
-        in_ws(&["add", "inner"]);
+        // The nested repository's file changes, so its filter would run.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::write(inner.join("a.txt"), "y\n").unwrap();
         let (ok, out) = r.run("git status --short");
