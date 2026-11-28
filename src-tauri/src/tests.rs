@@ -259,6 +259,7 @@ mod db_tests {
             thread_id: None,
             origin: None,
             speed: None,
+            inference_geo: None,
         };
         db.insert_spend_event(&mk("k1")).unwrap();
         db.insert_spend_event(&mk("k1")).unwrap(); // dup key → ignored
@@ -18241,6 +18242,7 @@ mod usage_report_tests {
             thread_id: None,
             origin: None,
             speed: None,
+            inference_geo: None,
         }
     }
 
@@ -19099,6 +19101,7 @@ mod transcript_tests {
             thread_id: None,
             origin: None,
             speed: None,
+            inference_geo: None,
         };
         db.insert_spend_event(&mk("2026-09-30T10:00:00+00:00", "cc:req_1")).unwrap();
         db.set_spend_provider_msg_id("cc:req_1", "msg_1").unwrap();
@@ -20461,6 +20464,7 @@ mod unpriced_ledger_tests {
             thread_id: None,
             origin: origin.map(str::to_string),
             speed: None,
+            inference_geo: None,
         }
     }
 
@@ -20623,6 +20627,7 @@ mod unpriced_ledger_tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             speed: None,
+            inference_geo: None,
         };
         let rows = vec![row(1, "run", None), row(2, "talk", Some("director")), row(3, "talk", Some("subagent:x")), row(4, "direct", None)];
         let plan = plan_reprice(&rows, &crate::token_engine::builtin_prices);
@@ -20647,6 +20652,7 @@ mod unpriced_ledger_tests {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             speed: speed.map(str::to_string),
+            inference_geo: None,
         };
         let rows = vec![
             row(1, "claude-opus-5", Some("fast")),
@@ -20672,7 +20678,7 @@ mod unpriced_ledger_tests {
         let engine = TokenEngine::new(Arc::clone(&db));
         let mut e = ev("claude-haiku-5-5", 20_000, 1_000, 0.0);
         e.cache_read_tokens = 90_000;
-        engine.record_request_in_thread(e.clone(), "talk", Some("t-9"), Some("director")).unwrap();
+        engine.record_request_in_thread(e.clone(), "talk", Some("t-9"), Some("director"), None).unwrap();
         // The same tokens as an aggregate (a sub-agent attempt) keep the base tier.
         engine.record_in_thread(e, "talk", Some("t-9"), Some("subagent:x")).unwrap();
         let c = db.lock().thread_cost("t-9", None).unwrap();
@@ -20707,6 +20713,7 @@ mod unpriced_ledger_tests {
             thread_id: None,
             origin: None,
             speed: None,
+            inference_geo: None,
         };
         db.insert_spend_event(&mk("mystery", "a")).unwrap();
         db.insert_spend_event(&mk("local-free", "b")).unwrap();
@@ -31662,6 +31669,7 @@ mod crew_report_tests {
             thread_id: None,
             origin: None,
             speed: None,
+            inference_geo: None,
         })
         .unwrap();
     }
@@ -31895,13 +31903,13 @@ mod chat_title_tests {
             model: model.into(),
             cost_usd: cost,
         };
-        record_title_spend(&engine, "t-1", ev("claude-haiku-5-5", 0.0005)).unwrap();
+        record_title_spend(&engine, "t-1", ev("claude-haiku-5-5", 0.0005), None).unwrap();
         let c = db.lock().thread_cost("t-1", None).unwrap();
         assert_eq!(c.calls, 1);
         assert!((c.spent_usd - 0.0005).abs() < 1e-12, "{}", c.spent_usd);
         assert_eq!(c.subagents_usd, 0.0);
         // The row carries the origin (read back through an unpriced row).
-        record_title_spend(&engine, "t-1", ev("mystery-title-model", 0.0)).unwrap();
+        record_title_spend(&engine, "t-1", ev("mystery-title-model", 0.0), None).unwrap();
         let rows = db.lock().reprice_candidates(false).unwrap();
         let row = rows.iter().find(|r| r.model == "mystery-title-model").unwrap();
         assert_eq!((row.surface.as_str(), row.origin.as_deref()), ("talk", Some(TITLE_ORIGIN)));
@@ -31929,5 +31937,386 @@ mod chat_title_tests {
         let c = db.lock().thread_cost("t-2", None).unwrap();
         assert_eq!(c.calls, 1);
         assert!((c.spent_usd - title.cost_usd).abs() < 1e-12, "{} vs {}", c.spent_usd, title.cost_usd);
+    }
+}
+
+#[cfg(test)]
+mod inference_geo_tests {
+    //! #1259: US-only inference (`usage.inference_geo: "us"`) at 1.1× on
+    //! Claude 4.6 and later, and an unknown geo unpriced on every API path —
+    //! never billed at the standard rate.
+    use crate::db::{plan_reprice, Db, RepriceCandidate};
+    use crate::token_engine::{
+        builtin_prices, geo_multiplier, prices_at_geo, prices_at_speed, request_cost_at_geo, request_prices,
+        usage_inference_geo, TokenEngine, TokenEvent, UnpricedRequests,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use tempfile::NamedTempFile;
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    fn test_db() -> (Db, NamedTempFile) {
+        let tmp = NamedTempFile::new().unwrap();
+        (Db::open(tmp.path()).unwrap(), tmp)
+    }
+
+    #[test]
+    fn opus_5_5_costs_1_1x_at_us_and_the_standard_price_at_global_or_with_no_geo() {
+        let base = builtin_prices("claude-opus-5-5").unwrap();
+        let us = prices_at_geo("claude-opus-5-5", Some(base), Some("us")).unwrap();
+        // $4 / $20 / $0.20 / $5 (5-minute write) / $8 (1-hour write) × 1.1.
+        assert!(near(us.input_per_m, 4.4) && near(us.output_per_m, 22.0), "{us:?}");
+        assert!(near(us.cache_read_per_m, 0.22) && near(us.cache_creation_per_m, 5.5), "{us:?}");
+        assert!(near(us.cache_creation_1h_per_m, 8.8), "{us:?}");
+        assert_eq!(prices_at_geo("claude-opus-5-5", Some(base), Some("global")), Some(base));
+        assert_eq!(prices_at_geo("claude-opus-5-5", Some(base), None), Some(base));
+        // One request: 10K in, 1K out, 50K cache reads.
+        let standard = (10_000.0 * 4.0 + 1_000.0 * 20.0 + 50_000.0 * 0.20) / 1e6;
+        let at = |geo| request_cost_at_geo("claude-opus-5-5", base, geo, 10_000, 1_000, 50_000, 0).unwrap();
+        assert!(near(at(Some("us")), standard * 1.1), "{}", at(Some("us")));
+        assert!(near(at(Some("global")), standard));
+        assert!(near(at(None), standard));
+        // Dated, Bedrock and gateway spellings are the same model.
+        for id in ["claude-opus-5-5-20261001", "us.anthropic.claude-opus-5-5-v1:0", "anthropic/claude-opus-5.5"] {
+            assert_eq!(geo_multiplier(id, Some("us")), Some(1.1), "{id}");
+        }
+    }
+
+    #[test]
+    fn haiku_5_5_over_100k_pays_its_long_tier_times_1_1_at_us() {
+        let base = builtin_prices("claude-haiku-5-5").unwrap();
+        // 20K in + 90K cache reads = a 110K prompt: the long tier
+        // (0.50 / 0.05 / 2.50), then 1.1× (0.55 / 0.055 / 2.75).
+        let long = request_prices("claude-haiku-5-5", base, 110_000);
+        let us = prices_at_geo("claude-haiku-5-5", Some(long), Some("us")).unwrap();
+        assert!(near(us.input_per_m, 0.55) && near(us.cache_read_per_m, 0.055) && near(us.output_per_m, 2.75), "{us:?}");
+        assert!(near(us.cache_creation_per_m, 0.6875), "{us:?}");
+        let c = request_cost_at_geo("claude-haiku-5-5", base, Some("us"), 20_000, 1_000, 90_000, 0).unwrap();
+        assert!(near(c, (20_000.0 * 0.55 + 1_000.0 * 2.75 + 90_000.0 * 0.055) / 1e6), "{c}");
+        // Under the threshold: the short tier × 1.1.
+        let c = request_cost_at_geo("claude-haiku-5-5", base, Some("us"), 20_000, 1_000, 0, 0).unwrap();
+        assert!(near(c, (20_000.0 * 0.11 + 1_000.0 * 0.55) / 1e6), "{c}");
+    }
+
+    #[test]
+    fn fast_fable_5_2_at_us_stacks_both_multipliers() {
+        let base = builtin_prices("claude-fable-5-2");
+        // Fast mode $16 / $80, then 1.1×: $17.60 / $88.
+        let p = prices_at_geo("claude-fable-5-2", prices_at_speed("claude-fable-5-2", base, Some("fast")), Some("us")).unwrap();
+        assert!(near(p.input_per_m, 17.6) && near(p.output_per_m, 88.0), "{p:?}");
+        assert!(near(p.cache_read_per_m, 0.44) && near(p.cache_creation_per_m, 22.0), "{p:?}");
+        // Fast mode on a model without a fast rate stays unpriced at any geo.
+        let opus = builtin_prices("claude-opus-5-5");
+        assert_eq!(prices_at_geo("claude-opus-5-5", prices_at_speed("claude-opus-5-5", opus, Some("fast")), Some("us")), None);
+    }
+
+    #[test]
+    fn the_multiplier_covers_claude_4_6_and_later_only() {
+        for id in [
+            "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-mythos-5-2", "claude-opus-5-5",
+            "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-5-5",
+            "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5",
+        ] {
+            assert_eq!(geo_multiplier(id, Some("us")), Some(1.1), "{id}");
+            assert_eq!(geo_multiplier(id, Some("global")), Some(1.0), "{id}");
+            assert_eq!(geo_multiplier(id, None), Some(1.0), "{id}");
+        }
+        // Earlier models don't support `inference_geo` and always cost the
+        // standard price.
+        for id in [
+            "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-sonnet-4-5", "claude-sonnet-4",
+            "claude-haiku-4-5", "claude-3-5-haiku", "claude-sonnet-4-5-20250929",
+        ] {
+            assert_eq!(geo_multiplier(id, Some("us")), Some(1.0), "{id}");
+            assert_eq!(geo_multiplier(id, Some("eu")), Some(1.0), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_geo_is_unpriced_never_the_standard_rate() {
+        let base = builtin_prices("claude-opus-5-5").unwrap();
+        assert_eq!(geo_multiplier("claude-opus-5-5", Some("eu")), None);
+        assert_eq!(geo_multiplier("claude-opus-5-5", Some("US")), None, "values match exactly");
+        assert_eq!(prices_at_geo("claude-opus-5-5", Some(base), Some("eu")), None);
+        assert_eq!(request_cost_at_geo("claude-opus-5-5", base, Some("eu"), 1_000, 100, 0, 0), None);
+        // "us" on a model Octopush can't place: whether 1.1× applies is unknown.
+        assert_eq!(geo_multiplier("my-gateway-alias", Some("us")), None);
+        assert_eq!(geo_multiplier("my-gateway-alias", Some("global")), Some(1.0));
+        // No base price stays no price.
+        assert_eq!(prices_at_geo("claude-mystery", None, Some("us")), None);
+    }
+
+    #[test]
+    fn usage_inference_geo_reads_the_reported_value() {
+        assert_eq!(usage_inference_geo(&serde_json::json!({ "inference_geo": "us" })).as_deref(), Some("us"));
+        assert_eq!(usage_inference_geo(&serde_json::json!({ "inference_geo": "" })), None);
+        assert_eq!(usage_inference_geo(&serde_json::json!({ "input_tokens": 1 })), None);
+    }
+
+    #[test]
+    fn an_anthropic_response_carries_its_inference_geo() {
+        let resp = crate::providers::anthropic::parse_response(serde_json::json!({
+            "content": [{ "type": "text", "text": "hi" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 25, "output_tokens": 150, "inference_geo": "us" }
+        }));
+        assert_eq!(resp.inference_geo.as_deref(), Some("us"));
+        assert_eq!((resp.input_tokens, resp.output_tokens), (25, 150));
+        let resp = crate::providers::anthropic::parse_response(serde_json::json!({
+            "content": [], "stop_reason": "end_turn", "usage": { "input_tokens": 1, "output_tokens": 1 }
+        }));
+        assert_eq!(resp.inference_geo, None);
+    }
+
+    #[test]
+    fn unpriced_requests_add_and_merge() {
+        let mut a = UnpricedRequests::default();
+        a.add(100, 10, 1_000, 5, Some("eu"));
+        a.add(1, 1, 0, 0, Some("ap"));
+        assert_eq!((a.requests, a.tokens(), a.inference_geo.as_deref()), (2, 1_117, Some("eu")));
+        let mut b = UnpricedRequests::default();
+        b.add(2, 2, 0, 0, Some("ap"));
+        let m = UnpricedRequests::default().merged(&b).merged(&a);
+        assert_eq!((m.requests, m.input_tokens, m.inference_geo.as_deref()), (3, 103, Some("ap")));
+    }
+
+    #[test]
+    fn the_re_pricer_applies_a_rows_geo_and_leaves_an_unknown_one_unpriced() {
+        let row = |id: i64, geo: Option<&str>| RepriceCandidate {
+            id,
+            model: "claude-opus-5-5".into(),
+            surface: "talk".into(),
+            origin: Some("director".into()),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            speed: None,
+            inference_geo: geo.map(str::to_string),
+        };
+        let plan = plan_reprice(&[row(1, Some("us")), row(2, Some("global")), row(3, None), row(4, Some("eu"))], &builtin_prices);
+        let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c).unwrap();
+        let standard = (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        assert!(near(cost(1), standard * 1.1), "{plan:?}");
+        assert!(near(cost(2), standard) && near(cost(3), standard), "{plan:?}");
+        assert_eq!(plan.unpriced, vec![4]);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_director_row_at_us_costs_1_1x_and_an_unknown_geo_stays_unpriced_through_a_re_price() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let (db, _tmp) = test_db();
+        let db = Arc::new(Mutex::new(db));
+        let engine = TokenEngine::new(Arc::clone(&db));
+        let ev = || TokenEvent {
+            id: None,
+            session_id: "ws-1".into(),
+            timestamp: String::new(),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            model: "claude-opus-5-5".into(),
+            cost_usd: 0.0,
+        };
+        let standard = (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        engine.record_request_in_thread(ev(), "talk", Some("t-us"), Some("director"), Some("us")).unwrap();
+        let c = db.lock().thread_cost("t-us", None).unwrap();
+        assert!(near(c.spent_usd, standard * 1.1), "{}", c.spent_usd);
+
+        engine.record_request_in_thread(ev(), "talk", Some("t-eu"), Some("director"), Some("eu")).unwrap();
+        // Even a cost the caller computed is dropped: it could only be the standard rate.
+        let mut carried = ev();
+        carried.cost_usd = standard;
+        engine.record_request_in_thread(carried, "talk", Some("t-eu"), Some("director"), Some("eu")).unwrap();
+        let c = db.lock().thread_cost("t-eu", None).unwrap();
+        assert_eq!((c.calls, c.unpriced_calls, c.spent_usd), (2, 2, 0.0));
+        let geo: Vec<Option<String>> = {
+            let d = db.lock();
+            let mut stmt = d.conn_ref().prepare("SELECT inference_geo FROM spend_events WHERE thread_id = 't-eu'").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(geo, vec![Some("eu".to_string()), Some("eu".to_string())]);
+        // The startup re-price leaves them unpriced: the model has a price,
+        // the geo doesn't.
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+        let c = db.lock().thread_cost("t-eu", None).unwrap();
+        assert_eq!((c.unpriced_calls, c.spent_usd), (2, 0.0));
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_title_reply_at_us_bills_1_1x_and_an_unknown_geo_bills_nothing() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let (db, _tmp) = test_db();
+        let db = Arc::new(Mutex::new(db));
+        let engine = TokenEngine::new(Arc::clone(&db));
+        let resp = |geo: Option<&str>| crate::providers::LlmResponse {
+            text: "A title".into(),
+            input_tokens: 400,
+            output_tokens: 12,
+            inference_geo: geo.map(str::to_string),
+            ..Default::default()
+        };
+        let standard = (400.0 * 0.10 + 12.0 * 0.50) / 1e6;
+        let t = crate::commands::bill_title_reply(&engine, "t-1", "ws-1", "claude-haiku-5-5".into(), resp(Some("us")));
+        assert!(near(t.cost_usd, standard * 1.1), "{}", t.cost_usd);
+        let c = db.lock().thread_cost("t-1", None).unwrap();
+        assert!(near(c.spent_usd, t.cost_usd), "the ledger row matches what the call returned");
+        let t = crate::commands::bill_title_reply(&engine, "t-2", "ws-1", "claude-haiku-5-5".into(), resp(Some("eu")));
+        assert_eq!(t.cost_usd, 0.0);
+        let c = db.lock().thread_cost("t-2", None).unwrap();
+        assert_eq!((c.calls, c.unpriced_calls), (1, 1));
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_api_loop_prices_us_at_1_1x_and_counts_an_unknown_geo_as_unpriced() {
+        use crate::orchestrator::agentic::{add_peer_usage, add_request_usage, AgenticResult};
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let resp = |geo: Option<&str>| crate::providers::LlmResponse {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cache_read_tokens: 2_000,
+            inference_geo: geo.map(str::to_string),
+            ..Default::default()
+        };
+        let standard = (1_000.0 * 4.0 + 100.0 * 20.0 + 2_000.0 * 0.20) / 1e6;
+        let mut out = AgenticResult::default();
+        add_request_usage(&mut out, "claude-opus-5-5", &resp(Some("us")));
+        add_request_usage(&mut out, "claude-opus-5-5", &resp(None));
+        add_request_usage(&mut out, "claude-opus-5-5", &resp(Some("eu")));
+        assert!(near(out.cost_usd, standard * 2.1), "{}", out.cost_usd);
+        assert_eq!((out.input_tokens, out.cache_read_tokens), (3_000, 6_000), "every request's tokens count");
+        assert_eq!((out.unpriced.requests, out.unpriced.input_tokens), (1, 1_000));
+        assert_eq!(out.unpriced.inference_geo.as_deref(), Some("eu"));
+        // A peer consultation with no price is counted, not billed.
+        add_peer_usage(&mut out, Some(0.01), 10, 5);
+        add_peer_usage(&mut out, None, 10, 5);
+        assert!(near(out.peer_cost_usd, 0.01));
+        assert_eq!((out.peer_unpriced.requests, out.peer_input_tokens, out.unpriced_requests()), (1, 20, 2));
+        // The stage keeps the priced requests' tokens only: 2 of 3 own
+        // requests, and the priced consultation.
+        assert_eq!(out.stage_usage(), (2_000 + 10, 200 + 5, 4_000, 0));
+        // Nothing priced: every token stays, so the $0 reads unpriced, not free.
+        let mut none = AgenticResult::default();
+        add_request_usage(&mut none, "claude-opus-5-5", &resp(Some("eu")));
+        assert_eq!((none.cost_usd, none.stage_usage()), (0.0, (1_000, 100, 2_000, 0)));
+        // Nothing unpriced: every token, as before.
+        let mut all = AgenticResult::default();
+        add_request_usage(&mut all, "claude-opus-5-5", &resp(Some("us")));
+        assert_eq!(all.stage_usage(), (1_000, 100, 2_000, 0));
+        // An unpriced MODEL stays flagged by its model, as before.
+        let mut unknown = AgenticResult::default();
+        add_request_usage(&mut unknown, "mystery-model-9", &resp(Some("eu")));
+        assert_eq!((unknown.cost_usd, unknown.unpriced.requests), (0.0, 0));
+    }
+
+    struct Notices(Mutex<Vec<String>>);
+    impl crate::orchestrator::events::EventSink for Notices {
+        fn emit(&self, _event: &str, payload: serde_json::Value) {
+            if let Some(t) = payload["entry"]["text"].as_str() {
+                self.0.lock().push(t.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn an_api_stage_with_unpriced_requests_is_flagged_usage_not_reported_and_says_why() {
+        use crate::orchestrator::agentic::AgenticResult;
+        use crate::orchestrator::runner::unpriced_meta;
+        let sink = Notices(Mutex::new(Vec::new()));
+        let emitter = crate::orchestrator::live::LiveEmitter::new(&sink, "r", "s");
+        let clean = unpriced_meta(&AgenticResult::default(), &emitter);
+        assert!(!clean.usage_unreported && sink.0.lock().is_empty());
+
+        let mut r = AgenticResult::default();
+        r.unpriced.add(1_000, 100, 0, 0, Some("eu"));
+        r.unpriced.add(1_000, 100, 0, 0, Some("eu"));
+        let cli = unpriced_meta(&r, &emitter);
+        assert!(cli.usage_unreported, "the whole stage is flagged");
+        assert!(cli.usage_unreported_journaled, "with its own reason, not Codex's line");
+        assert_eq!(
+            sink.0.lock().as_slice(),
+            ["Part of this stage's cost is unknown: 2 requests ran in an inference geography Octopush can't price yet (\"eu\")."]
+        );
+        // A peer consultation alone flags it too.
+        let mut peer = AgenticResult::default();
+        peer.peer_unpriced.add(10, 5, 0, 0, None);
+        assert!(unpriced_meta(&peer, &emitter).usage_unreported);
+        assert_eq!(
+            sink.0.lock().last().map(String::as_str),
+            Some("Part of this stage's cost is unknown: 1 request ran in an inference geography Octopush can't price yet.")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_flagged_direct_stages_zero_dollar_row_is_never_re_priced_at_the_stage_models_rate() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let (db, _tmp) = test_db();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref().execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now]).unwrap();
+        db.conn_ref()
+            .execute("INSERT INTO workspaces (id,project_id,name,branch,created_at,last_active) VALUES ('w1','p1','W','main',?1,?1)", [&now])
+            .unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "plan", "claude-opus-5-5", "api", false, None, 0, None, 25).unwrap();
+        db.insert_pipeline_stage(&pid, 1, "implement", "claude-opus-5-5", "api", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let st = db.list_run_stages(&run).unwrap();
+        // Every request of stage 0 came back at a geo Octopush can't price.
+        db.set_run_stage_usage_unreported(&st[0].id).unwrap();
+        db.complete_run_stage(&st[0].id, "done", 2_000, 200, 0, 0, 0.0, None).unwrap();
+        // Stage 1's model had no price when it ran (a legacy unpriced row).
+        db.complete_run_stage(&st[1].id, "done", 2_000, 200, 0, 0, 0.0, None).unwrap();
+        db.conn_ref().execute("UPDATE spend_events SET cost_basis = 'unpriced' WHERE source_id = ?1", [&st[1].id]).unwrap();
+        let source = |id: i64| -> String {
+            db.conn_ref().query_row("SELECT source_id FROM spend_events WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        let ids: Vec<String> = db.reprice_candidates(false).unwrap().into_iter().map(|c| source(c.id)).collect();
+        assert_eq!(ids, vec![st[1].id.clone()], "only the unflagged stage's row is re-priced");
+    }
+
+    #[test]
+    fn migrate_adds_the_inference_geo_column_and_older_rows_price_as_before() {
+        // A ledger from before #1259 has no `inference_geo`. Opening it adds
+        // the column, nullable; its rows read as no geo and price at the
+        // standard rate, as they did.
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let db = Db::open(tmp.path()).unwrap();
+            db.conn_ref().execute_batch("ALTER TABLE spend_events DROP COLUMN inference_geo;").unwrap();
+            db.conn_ref()
+                .execute(
+                    "INSERT INTO spend_events (ts_utc, surface, source_id, attempt, model_raw, model, input_tokens, output_tokens,
+                         cache_read_tokens, cache_creation_tokens, computed_cost_usd, cost_usd, cost_basis, thread_id, origin)
+                     VALUES ('2026-11-01T00:00:00Z', 'talk', 'ws-1', 1, 'claude-opus-5-5', 'claude-opus-5-5', 1000, 100, 0, 0,
+                         0, 0, 'unpriced', 't-old', 'director')",
+                    [],
+                )
+                .unwrap();
+        }
+        let db = Db::open(tmp.path()).unwrap();
+        let notnull: i64 = db
+            .conn_ref()
+            .query_row("SELECT \"notnull\" FROM pragma_table_info('spend_events') WHERE name = 'inference_geo'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notnull, 0, "the column is nullable");
+        let rows = db.reprice_candidates(false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].inference_geo, None, "an older row has no geo");
+        let plan = plan_reprice(&rows, &builtin_prices);
+        assert_eq!(plan.priced.len(), 1);
+        assert!(near(plan.priced[0].1, (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6), "{plan:?}");
+        // Opening it again changes nothing.
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.reprice_candidates(false).unwrap().len(), 1);
     }
 }

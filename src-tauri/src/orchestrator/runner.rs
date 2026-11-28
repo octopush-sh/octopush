@@ -508,27 +508,30 @@ impl AgentRunner for ApiRunner {
         match result {
             Ok(r) => {
                 // Own spend at the stage model's rate, priced request by
-                // request (each request's own long-prompt tier), plus any
-                // `ask_stage` peer consultations already priced at each PEER
-                // model's rate.
+                // request (each request's own long-prompt tier and inference
+                // geo), plus any `ask_stage` peer consultations already
+                // priced at each PEER model's rate. Requests with no price
+                // flag the stage instead.
                 let cost = r.cost_usd + r.peer_cost_usd;
+                let cli = unpriced_meta(&r, &emitter);
+                let usage = r.stage_usage();
                 // Escape valve: the stage called `ask_director`. This is neither
                 // a success nor a failure — it's a block. Carry the questions up
                 // so the drive parks the stage as an `awaiting_checkpoint`
                 // decision; the spend it burned asking is preserved for the meter.
                 if let Some(ask) = r.blocked.clone() {
                     return Ok(StageOutcome {
-                        cli: Default::default(),
+                        cli,
                         artifact: StageArtifact {
                             kind: ArtifactKind::Note,
                             text: String::new(),
                             payload: None,
                             refs_worktree: false,
                         },
-                        input_tokens: r.input_tokens + r.peer_input_tokens,
-                        output_tokens: r.output_tokens + r.peer_output_tokens,
-                        cache_read_tokens: r.cache_read_tokens,
-                        cache_creation_tokens: r.cache_creation_tokens,
+                        input_tokens: usage.0,
+                        output_tokens: usage.1,
+                        cache_read_tokens: usage.2,
+                        cache_creation_tokens: usage.3,
                         cost_usd: cost,
                         status: StageStatus::AwaitingCheckpoint,
                         tool_calls: r.tool_calls,
@@ -550,17 +553,17 @@ impl AgentRunner for ApiRunner {
                 if !r.finished {
                     let cancelled = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
                     return Ok(StageOutcome {
-                        cli: Default::default(),
+                        cli,
                         artifact: StageArtifact {
                             kind: ArtifactKind::Note,
                             text: String::new(),
                             payload: None,
                             refs_worktree: false,
                         },
-                        input_tokens: r.input_tokens + r.peer_input_tokens,
-                        output_tokens: r.output_tokens + r.peer_output_tokens,
-                        cache_read_tokens: r.cache_read_tokens,
-                        cache_creation_tokens: r.cache_creation_tokens,
+                        input_tokens: usage.0,
+                        output_tokens: usage.1,
+                        cache_read_tokens: usage.2,
+                        cache_creation_tokens: usage.3,
                         cost_usd: cost,
                         status: StageStatus::Failed,
                         tool_calls: r.tool_calls,
@@ -600,17 +603,17 @@ impl AgentRunner for ApiRunner {
                     r.text.clone()
                 };
                 Ok(StageOutcome {
-                    cli: Default::default(),
+                    cli,
                     artifact: StageArtifact {
                         kind,
                         text,
                         payload: None,
                         refs_worktree,
                     },
-                    input_tokens: r.input_tokens + r.peer_input_tokens,
-                    output_tokens: r.output_tokens + r.peer_output_tokens,
-                    cache_read_tokens: r.cache_read_tokens,
-                    cache_creation_tokens: r.cache_creation_tokens,
+                    input_tokens: usage.0,
+                    output_tokens: usage.1,
+                    cache_read_tokens: usage.2,
+                    cache_creation_tokens: usage.3,
                     cost_usd: cost,
                     status: StageStatus::Done,
                     tool_calls: r.tool_calls,
@@ -626,18 +629,19 @@ impl AgentRunner for ApiRunner {
             // conversation so a Resume continues instead of re-paying.
             Err(f) => {
                 let LoopFailure { error, partial: r } = *f;
+                let usage = r.stage_usage();
                 Ok(StageOutcome {
-                    cli: Default::default(),
+                    cli: unpriced_meta(&r, &emitter),
                     artifact: StageArtifact {
                         kind: ArtifactKind::Note,
                         text: String::new(),
                         payload: None,
                         refs_worktree: false,
                     },
-                    input_tokens: r.input_tokens + r.peer_input_tokens,
-                    output_tokens: r.output_tokens + r.peer_output_tokens,
-                    cache_read_tokens: r.cache_read_tokens,
-                    cache_creation_tokens: r.cache_creation_tokens,
+                    input_tokens: usage.0,
+                    output_tokens: usage.1,
+                    cache_read_tokens: usage.2,
+                    cache_creation_tokens: usage.3,
                     cost_usd: r.cost_usd + r.peer_cost_usd,
                     status: StageStatus::Failed,
                     tool_calls: r.tool_calls,
@@ -653,6 +657,32 @@ impl AgentRunner for ApiRunner {
             }
         }
     }
+}
+
+/// The journal line of an API stage whose requests include `n` with no
+/// price; `geo` is the first unknown `inference_geo` among them, when known.
+pub(crate) fn unpriced_requests_notice(n: u32, geo: Option<&str>) -> String {
+    let what = if n == 1 { "1 request".to_string() } else { format!("{n} requests") };
+    let geo = geo.map(|g| format!(" (\"{g}\")")).unwrap_or_default();
+    format!("Part of this stage's cost is unknown: {what} ran in an inference geography Octopush can't price yet{geo}.")
+}
+
+/// The stage facts an API stage hands the drive: flagged "usage not
+/// reported" (the existing stage flag, for the whole stage) when any of its
+/// requests came back with no price, with the reason in the journal. Never
+/// billed at the standard rate.
+pub(crate) fn unpriced_meta(
+    r: &crate::orchestrator::agentic::AgenticResult,
+    emitter: &crate::orchestrator::live::LiveEmitter<'_>,
+) -> crate::orchestrator::types::CliOutcomeMeta {
+    let mut cli = crate::orchestrator::types::CliOutcomeMeta::default();
+    let n = r.unpriced_requests();
+    if n > 0 {
+        cli.usage_unreported = true;
+        cli.usage_unreported_journaled = true;
+        emitter.notice(&unpriced_requests_notice(n, r.unpriced.inference_geo.as_deref()));
+    }
+    cli
 }
 
 #[cfg(test)]

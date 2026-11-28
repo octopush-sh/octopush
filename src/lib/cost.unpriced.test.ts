@@ -32,6 +32,8 @@ describe("modelCostCell", () => {
     const c = modelCostCell({ model: "custom-model", costUsd: 2, unpricedCalls: 1 }, usd);
     expect(c.text).toBe("$2.00");
     expect(c.title).toMatch(/^1 call unpriced/);
+    expect(c.title).toContain("custom-model");
+    expect(c.title).toContain("an inference geography Octopush can't price yet");
   });
 });
 
@@ -56,7 +58,8 @@ describe("usageUnreportedNote / usageUnreportedTitle", () => {
     expect(usageUnreportedNote(1)).toBe("1 stage usage not reported");
     expect(usageUnreportedNote(2)).toBe("2 stages usage not reported");
     expect(usageUnreportedTitle(1)).toBe(USAGE_UNREPORTED_TITLE);
-    expect(usageUnreportedTitle(2)).toMatch(/^Codex stopped before reporting usage, or a stopped stage streamed usage with no price .* in 2 stages, so part of their cost is unknown/);
+    expect(usageUnreportedTitle(2)).toMatch(/^Codex stopped before reporting usage, a stopped stage streamed usage with no price .* in 2 stages, so part of their cost is unknown/);
     expect(USAGE_UNREPORTED_TITLE).toContain("a subagent model or fast mode");
+    expect(USAGE_UNREPORTED_TITLE).toContain("an API stage's request ran in an inference geography Octopush can't price yet");
   });
 });

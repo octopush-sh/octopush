@@ -103,17 +103,26 @@ export function unpricedTitle(models: string[]): string {
 
 /**
  * Tooltip for a stage with usage whose cost is unknown: Codex stopped before
- * reporting its usage, or a stopped Claude stage streamed usage Octopush
- * can't price (a subagent model or fast mode with no price).
+ * reporting its usage, a stopped Claude stage streamed usage Octopush can't
+ * price (a subagent model or fast mode with no price), or an API stage's
+ * request came back from an inference geography Octopush can't price (#1259).
  */
 export const USAGE_UNREPORTED_TITLE =
-  "Codex stopped before reporting usage, or a stopped stage streamed usage with no price (a subagent model or fast mode), so part of this stage's cost is unknown — that part is not counted as spend or as savings.";
+  "Codex stopped before reporting usage, a stopped stage streamed usage with no price (a subagent model or fast mode), or an API stage's request ran in an inference geography Octopush can't price yet, so part of this stage's cost is unknown — that part is not counted as spend or as savings.";
 
 /** The run-level tooltip for `n` stages with usage not reported. */
 export function usageUnreportedTitle(n: number): string {
   if (n === 1) return USAGE_UNREPORTED_TITLE;
-  return `Codex stopped before reporting usage, or a stopped stage streamed usage with no price (a subagent model or fast mode), in ${n} stages, so part of their cost is unknown — that part is not counted as spend or as savings.`;
+  return `Codex stopped before reporting usage, a stopped stage streamed usage with no price (a subagent model or fast mode), or an API stage's request ran in an inference geography Octopush can't price yet, in ${n} stages, so part of their cost is unknown — that part is not counted as spend or as savings.`;
 }
+
+/**
+ * Settings › Usage: how US-only inference (`usage.inference_geo: "us"`) is
+ * priced, and where it isn't yet. True whether or not this Mac's workspace
+ * keeps inference in the US (#1259).
+ */
+export const US_ONLY_INFERENCE_NOTE =
+  "US-only inference is billed at 1.1× on Claude 4.6 and later. Talk, API stages and one-shot AI calls include it; Claude Code stages and sessions don't yet.";
 
 /** The ledger strip's note that part of the spend is unknown. "" when none is. */
 export function usageUnreportedNote(n: number): string {
@@ -134,7 +143,13 @@ export function modelCostCell(
   if (unpricedCalls <= 0) return { text: fmt(m.costUsd), unpriced: false, title: undefined };
   const calls = unpricedCalls === 1 ? "1 call" : `${unpricedCalls} calls`;
   if (m.costUsd === 0) return { text: "unpriced", unpriced: true, title: unpricedTitle([m.model]) };
-  return { text: fmt(m.costUsd), unpriced: true, title: `${calls} unpriced — ${unpricedTitle([m.model])}` };
+  // Part of a priced model's calls: its price was missing when they ran, or
+  // they ran in an inference geography Octopush can't price yet.
+  return {
+    text: fmt(m.costUsd),
+    unpriced: true,
+    title: `${calls} unpriced — no price for ${m.model} when they ran, or an inference geography Octopush can't price yet. They are not counted as spend or as savings.`,
+  };
 }
 
 /**

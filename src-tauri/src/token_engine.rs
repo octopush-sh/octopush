@@ -705,6 +705,167 @@ pub fn prices_at_speed(model: &str, base: Option<ModelPrices>, speed: Option<&st
     }
 }
 
+// ─── Inference geography ──────────────────────────────────────────────
+//
+// A Claude API response says where it ran in `usage.inference_geo`
+// (https://platform.claude.com/docs/en/manage-claude/data-residency, checked
+// 2026-11-28; the requestable values are "us" and "global"). The pricing page
+// (https://platform.claude.com/docs/en/about-claude/pricing, "Data residency
+// pricing", checked 2026-11-28): "For Claude 4.6 and later models,
+// specifying US-only inference through the `inference_geo` parameter incurs
+// a 1.1x multiplier on all token pricing categories, including input
+// tokens, output tokens, cache writes, and cache reads"; on Haiku 5.5 it
+// also applies to the >100K-prompt prices, fast-mode pricing stacks with it,
+// global routing uses standard pricing, and earlier models "always use
+// standard pricing". Octopush never sets the parameter, but a workspace's
+// `default_inference_geo` can make "us" the default.
+
+/// `usage.inference_geo` of a request that ran only in the US.
+pub const GEO_US: &str = "us";
+/// `usage.inference_geo` of a globally routed request (the default).
+pub const GEO_GLOBAL: &str = "global";
+
+/// `usage.inference_geo`, when the provider reported one.
+pub fn usage_inference_geo(usage: &serde_json::Value) -> Option<String> {
+    usage
+        .get("inference_geo")
+        .and_then(|g| g.as_str())
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+}
+
+/// Whether `model` is Claude 4.6 or later (`Some(true)`), an earlier Claude
+/// model (`Some(false)`: no `inference_geo`, always the standard price), or
+/// a model this table can't place (`None`).
+fn geo_priced_generation(model: &str) -> Option<bool> {
+    match normalize_model_id(model).as_str() {
+        "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5" | "claude-mythos-5-2" | "claude-opus-5-5"
+        | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-sonnet-5-5"
+        | "claude-sonnet-5" | "claude-sonnet-4-6" | "claude-haiku-5-5" => Some(true),
+        "claude-opus-4-5" | "claude-opus-4-1" | "claude-opus-4" | "claude-sonnet-4-5" | "claude-sonnet-4"
+        | "claude-haiku-4-5" => Some(false),
+        id if id.starts_with("claude-3") => Some(false),
+        _ => None,
+    }
+}
+
+/// The multiplier a request's inference geography puts on every price
+/// column of `model`: 1.1 for `"us"` on Claude 4.6 and later, 1.0 for
+/// `"global"`, for no reported geo and for an earlier Claude model (which
+/// always costs the standard price). `None` when the price is unknown: a geo
+/// value Octopush doesn't know, or `"us"` on a model it can't place. That
+/// request is unpriced, never billed at the standard rate.
+pub fn geo_multiplier(model: &str, geo: Option<&str>) -> Option<f64> {
+    match geo {
+        None | Some(GEO_GLOBAL) => Some(1.0),
+        Some(geo) => match geo_priced_generation(model) {
+            Some(false) => Some(1.0),
+            Some(true) if geo == GEO_US => Some(1.1),
+            _ => None,
+        },
+    }
+}
+
+/// The prices of a request that ran at `geo`, on top of `base` (already
+/// fast-mode and per-request-tier prices, when those apply; the multipliers
+/// stack). `None` means unpriced.
+pub fn prices_at_geo(model: &str, base: Option<ModelPrices>, geo: Option<&str>) -> Option<ModelPrices> {
+    let base = base?;
+    let k = geo_multiplier(model, geo)?;
+    if k == 1.0 {
+        return Some(base);
+    }
+    Some(ModelPrices {
+        input_per_m: base.input_per_m * k,
+        output_per_m: base.output_per_m * k,
+        cache_read_per_m: base.cache_read_per_m * k,
+        cache_creation_per_m: base.cache_creation_per_m * k,
+        cache_creation_1h_per_m: base.cache_creation_1h_per_m * k,
+    })
+}
+
+/// Cost of ONE provider request that ran at `geo`, priced on `base` with its
+/// per-request tier ([`request_prices`]) and [`prices_at_geo`]. `None` when
+/// the geo makes it unpriced.
+pub fn request_cost_at_geo(
+    model: &str,
+    base: ModelPrices,
+    geo: Option<&str>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+) -> Option<f64> {
+    let tiered = request_prices(model, base, input + cache_read + cache_creation);
+    prices_at_geo(model, Some(tiered), geo).map(|p| p.cost(input, output, cache_read, cache_creation))
+}
+
+/// [`request_cost_for`] for a request that ran at `geo` (an API response's
+/// `inference_geo`). A model with no price gives `Some(0.0)`, as
+/// `request_cost_for` does: its spend is flagged by its model. `None` means
+/// the model is priced but this request isn't (see [`geo_multiplier`]): the
+/// caller counts it as unpriced ([`UnpricedRequests`]), never at the
+/// standard rate.
+pub fn request_cost_for_geo(
+    model: &str,
+    geo: Option<&str>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+) -> Option<f64> {
+    match prices_for(model) {
+        Some(p) => request_cost_at_geo(model, p, geo, input, output, cache_read, cache_creation),
+        None => Some(0.0),
+    }
+}
+
+/// Requests of a priced model that came back with no price (an
+/// `inference_geo` Octopush doesn't know). Their tokens stay in the caller's
+/// totals; their cost is in no figure, and the caller flags the spend
+/// instead of billing it at the standard rate.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnpricedRequests {
+    pub requests: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    /// The first unknown geo among them, kept on their ledger row so the
+    /// re-pricer leaves it unpriced.
+    pub inference_geo: Option<String>,
+}
+
+impl UnpricedRequests {
+    /// Count one more unpriced request.
+    pub fn add(&mut self, input: u64, output: u64, cache_read: u64, cache_creation: u64, geo: Option<&str>) {
+        self.requests += 1;
+        self.input_tokens += input;
+        self.output_tokens += output;
+        self.cache_read_tokens += cache_read;
+        self.cache_creation_tokens += cache_creation;
+        if self.inference_geo.is_none() {
+            self.inference_geo = geo.map(str::to_string);
+        }
+    }
+
+    /// Both sets of requests (an escalated or continued sub-agent's runs).
+    pub fn merged(&self, other: &Self) -> Self {
+        Self {
+            requests: self.requests + other.requests,
+            input_tokens: self.input_tokens + other.input_tokens,
+            output_tokens: self.output_tokens + other.output_tokens,
+            cache_read_tokens: self.cache_read_tokens + other.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens + other.cache_creation_tokens,
+            inference_geo: self.inference_geo.clone().or_else(|| other.inference_geo.clone()),
+        }
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
+    }
+}
+
 /// The ledger `cost_basis` of a computed row, from whether its model had a
 /// price: `'unpriced'` when it carries tokens at $0 with no price — so the
 /// Usage page can flag it and savings leave it out — else `'computed'`.
@@ -801,20 +962,39 @@ impl TokenEngine {
         thread_id: Option<&str>,
         origin: Option<&str>,
     ) -> AppResult<()> {
-        self.record_priced(event, surface, thread_id, origin, false)
+        self.record_priced(event, surface, thread_id, origin, false, None)
+    }
+
+    /// [`record_in_thread`](Self::record_in_thread) for an event whose every
+    /// request ran at `geo`: a geo Octopush can't price
+    /// ([`geo_multiplier`] `None`) records the row unpriced at $0, whatever
+    /// cost the event carried, and keeps the geo on the row so the re-pricer
+    /// leaves it unpriced. A sub-agent's unpriced requests take this path.
+    pub fn record_in_thread_at_geo(
+        &self,
+        event: TokenEvent,
+        surface: &str,
+        thread_id: Option<&str>,
+        origin: Option<&str>,
+        geo: Option<&str>,
+    ) -> AppResult<()> {
+        self.record_priced(event, surface, thread_id, origin, false, geo)
     }
 
     /// [`record_in_thread`](Self::record_in_thread) for an event that is ONE
-    /// provider request: a $0 event is priced with per-request tiers (Haiku
-    /// 5.5's >100K-prompt tier).
+    /// provider request, which ran at `geo` (its `usage.inference_geo`): a $0
+    /// event is priced with per-request tiers (Haiku 5.5's >100K-prompt tier)
+    /// and the geo's multiplier (US-only inference at 1.1×). A geo Octopush
+    /// can't price records the row unpriced, never at the standard rate.
     pub fn record_request_in_thread(
         &self,
         event: TokenEvent,
         surface: &str,
         thread_id: Option<&str>,
         origin: Option<&str>,
+        geo: Option<&str>,
     ) -> AppResult<()> {
-        self.record_priced(event, surface, thread_id, origin, true)
+        self.record_priced(event, surface, thread_id, origin, true, geo)
     }
 
     fn record_priced(
@@ -824,14 +1004,19 @@ impl TokenEngine {
         thread_id: Option<&str>,
         origin: Option<&str>,
         single_request: bool,
+        geo: Option<&str>,
     ) -> AppResult<()> {
         let tokens = (event.input_tokens + event.output_tokens + event.cache_read_tokens + event.cache_creation_tokens) as i64;
         // Resolve the price ONCE, before the DB lock (single pricing
         // authority, catalog-first, cache-aware); its absence is what marks
         // the row unpriced.
         let mut priced = true;
-        if event.cost_usd == 0.0 && tokens > 0 {
-            match prices_for(&event.model) {
+        if tokens > 0 && geo_multiplier(&event.model, geo).is_none() {
+            // Any cost the event carried could only be the standard rate.
+            event.cost_usd = 0.0;
+            priced = false;
+        } else if event.cost_usd == 0.0 && tokens > 0 {
+            match prices_at_geo(&event.model, prices_for(&event.model), geo) {
                 Some(p) => {
                     let (i, o, cr, cc) = (event.input_tokens, event.output_tokens, event.cache_read_tokens, event.cache_creation_tokens);
                     event.cost_usd = if single_request {
@@ -848,7 +1033,7 @@ impl TokenEngine {
             event.timestamp = Utc::now().to_rfc3339();
         }
         let db = self.db.lock();
-        db.record_token_spend_with_basis(&event, surface, thread_id, origin, basis)?;
+        db.record_token_spend_with_basis(&event, surface, thread_id, origin, basis, geo)?;
         db.increment_session_tokens(
             &event.session_id,
             event.input_tokens,
