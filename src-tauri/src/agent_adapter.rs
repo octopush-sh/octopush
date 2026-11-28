@@ -996,6 +996,24 @@ pub fn read_managed_model_pricing() -> Option<ModelPricing> {
     managed_model_pricing(mdm.as_ref(), files.as_ref())
 }
 
+/// Whether a managed Claude Code source on this Mac keeps Octopush's hooks
+/// from running: `allowManagedHooksOnly` or `disableAllHooks` set in the
+/// configuration profile or a managed settings file. A Claude Code stage of a
+/// mission that ships nothing is refused then (`ship_guard`), since its guard
+/// hook wouldn't run.
+pub fn managed_hooks_restricted() -> bool {
+    let mdm = read_managed_preferences(Path::new(MANAGED_PREFERENCES_PLIST));
+    let files = merge_managed_files(&read_managed_settings_files(Path::new(MANAGED_SETTINGS_DIR)));
+    hooks_restricted(mdm.as_ref(), files.as_ref())
+}
+
+/// [`managed_hooks_restricted`] for these sources. Pure.
+pub fn hooks_restricted(mdm: Option<&serde_json::Value>, files: Option<&serde_json::Value>) -> bool {
+    [mdm, files].into_iter().flatten().any(|source| {
+        ["allowManagedHooksOnly", "disableAllHooks"].iter().any(|key| source.get(key) == Some(&serde_json::Value::Bool(true)))
+    })
+}
+
 // ─── Claude Code hooks (Run-mode attention, #287) ─────────────────
 //
 // In a worktree Octopush created, `Notification` (`permission_prompt`,

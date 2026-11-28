@@ -73,6 +73,17 @@ struct PtyForegroundEvent {
     command: Option<String>,
 }
 
+/// Event payload for `pty://restarted` — emitted when a terminal of a
+/// workspace whose mission ships nothing, running from before the posture
+/// changed, was replaced by a fresh shell behind the process barrier
+/// (#1275). `cwd` is where the new shell starts.
+#[derive(Serialize, Clone)]
+struct PtyRestartedEvent {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    cwd: String,
+}
+
 /// Event payload for `pty://reattached` — emitted once when a PTY is
 /// reattached to a surviving daemon session (i.e., after an Octopush restart).
 #[derive(Serialize, Clone)]
@@ -129,7 +140,14 @@ pub struct PtyManager {
     pub(crate) client: Arc<DaemonClient>,
     /// Track which session ids this manager has spawned.
     active: HashMap<String, ()>,
+    /// Each terminal's reader generation: a reader thread whose generation
+    /// is no longer the current one belongs to a shell that was replaced
+    /// ([`Self::restart_or_attach`]), so its exit is not the terminal's.
+    generations: Generations,
 }
+
+/// The current reader generation of each terminal ([`PtyManager::generations`]).
+type Generations = Arc<parking_lot::Mutex<HashMap<String, u64>>>;
 
 impl PtyManager {
     /// Create a new manager.  The `client` is shared so that the spawner and
@@ -138,7 +156,40 @@ impl PtyManager {
         Self {
             client,
             active: HashMap::new(),
+            generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// A new reader generation for `id`: every reader started before it is
+    /// stale from now on.
+    fn next_generation(&self, id: &str) -> u64 {
+        let mut all = self.generations.lock();
+        let generation = all.entry(id.to_string()).or_insert(0);
+        *generation += 1;
+        *generation
+    }
+
+    /// [`Self::spawn_or_attach`] for a terminal of a workspace whose mission
+    /// ships nothing (its `opts.env` names the barrier,
+    /// `ship_barrier::terminal_bin`), unless the daemon runs it from before
+    /// the posture changed (#1275): then nothing is typed into it, it is
+    /// removed, and a fresh shell starts behind the barrier where the OS says
+    /// the old one sat (`ship_barrier::unheld_cwd`), attached here, and
+    /// `pty://restarted` tells the pane. The old reader's exit is not
+    /// forwarded.
+    pub fn restart_or_attach(&mut self, app: AppHandle, opts: SpawnOptions) -> AppResult<SpawnMode> {
+        let here = crate::ship_barrier::unheld_cwd(&self.client, &opts.id, &opts.env, &opts.cwd)
+            .map_err(crate::error::AppError::Other)?;
+        let Some(here) = here else { return self.spawn_or_attach(app, opts) };
+        let id = opts.id.clone();
+        let generation = self.next_generation(&id);
+        self.client.remove(&id)?;
+        let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
+        let rx = self.client.attach(&id, 0)?;
+        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
+        self.active.insert(id.clone(), ());
+        let _ = app.emit("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
+        Ok(SpawnMode::Spawned { pid })
     }
 
     /// Spawn a new PTY session via the daemon and start an attach thread that
@@ -163,7 +214,8 @@ impl PtyManager {
         // Attach: get an event receiver for live output.
         let rx = client.attach(&id, 0)?;
 
-        start_reader_thread(app, id.clone(), rx, opts.on_output, false);
+        let generation = self.next_generation(&id);
+        start_reader_thread(app, id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
 
         self.active.insert(id, ());
         Ok(())
@@ -196,7 +248,8 @@ impl PtyManager {
             // Reattach: the daemon already owns this PTY.
             tracing::info!(session_id = %id, "reattaching to surviving daemon PTY");
             let rx = client.attach(&id, 0)?;
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, true);
+            let generation = self.next_generation(&id);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, true, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
         } else {
             // Spawn fresh.
@@ -209,7 +262,8 @@ impl PtyManager {
                 opts.cols,
             )?;
             let rx = client.attach(&id, 0)?;
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false);
+            let generation = self.next_generation(&id);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
             SpawnMode::Spawned { pid }
         };
 
@@ -270,7 +324,11 @@ fn start_reader_thread(
     rx: std::sync::mpsc::Receiver<TermEvent>,
     on_output: Option<OutputHook>,
     is_reattach: bool,
+    generations: Generations,
+    generation: u64,
 ) {
+    // A reader whose shell was replaced: its exit isn't the terminal's.
+    let replaced = move |id: &str| generations.lock().get(id).copied() != Some(generation);
     let thread_name = format!("pty-attach-{id}");
     std::thread::Builder::new()
         .name(thread_name)
@@ -311,6 +369,7 @@ fn start_reader_thread(
                             hook(&id, seq, &bytes);
                         }
                     }
+                    Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
                     Ok(TermEvent::Exit { code }) => {
                         let _ = app.emit(
                             "pty://exit",
@@ -321,6 +380,7 @@ fn start_reader_thread(
                         );
                         break;
                     }
+                    Ok(TermEvent::Error { .. }) if replaced(&id) => break,
                     Ok(TermEvent::Error { message }) => {
                         tracing::warn!(
                             session_id = %id,

@@ -46,6 +46,7 @@ pub mod session_recap;
 pub mod secret_scan;
 pub mod settings;
 pub mod ship_barrier;
+pub mod ship_guard;
 pub mod skills;
 mod state;
 pub mod sync;
@@ -560,6 +561,15 @@ pub fn run() {
             commands::billing_checkout_url,
         ])
         .setup(|app| {
+            // A mission that comes to ship nothing reaches the terminals
+            // already open (#1275): checked every few seconds.
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new().name("ship-nothing-terminals".into()).spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    crate::commands::restart_unheld_terminals(&handle);
+                });
+            }
             // Windows/Linux cold start: files arrive in argv. (macOS delivers
             // them as `RunEvent::Opened` below instead.)
             {

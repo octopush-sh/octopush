@@ -4339,7 +4339,9 @@ fn spawn_terminal_session(
         }
     });
 
-    state.pty.lock().spawn_or_attach(
+    // Behind the barrier, one the daemon runs from before the posture
+    // changed is restarted rather than reattached (#1275).
+    state.pty.lock().restart_or_attach(
         app,
         SpawnOptions {
             id: id.clone(),
@@ -4352,6 +4354,124 @@ fn spawn_terminal_session(
             on_output: Some(scanner_hook),
         },
     )
+}
+
+/// Restart every Run and setup terminal, and every Run session, of a
+/// workspace whose mission ships nothing that the PTY daemon runs from
+/// before the posture changed (#1275), as the Talk shell is: nothing is
+/// typed into the old shell, a fresh one starts behind the barrier where the
+/// OS says the old one sat (`PtyManager::restart_or_attach`), and the pane
+/// says so. Called every few seconds (`lib.rs`), so a mission that comes to
+/// ship nothing, in the app or through `octopush-mcp`, reaches terminals
+/// already open, attached or not. A terminal whose barrier can't be set up
+/// is stopped rather than left running outside it. Talk's own shells and
+/// background commands keep their own rules.
+pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    let Ok(live) = state.pty.lock().list_live_sessions() else { return };
+    let talk = |id: &str| id.starts_with("talk-") || id.starts_with("talkproc-");
+    for t in live.into_iter().filter(|t| t.running && !talk(&t.id)) {
+        let ws = state.db.lock().workspace_for_terminal(&t.id).ok().flatten();
+        let outcome = match ws {
+            Some(ws) => restart_terminal_if_unheld(app, state.inner(), &t, &ws),
+            None => {
+                let session = state.db.lock().get_session(&t.id).ok().flatten();
+                match session {
+                    Some(session) => restart_session_if_unheld(app, state.inner(), &t, &session),
+                    None => continue,
+                }
+            }
+        };
+        if let Err(e) = outcome {
+            tracing::warn!(terminal = %t.id, error = %e, "a terminal opened before its mission came to ship nothing wasn't restarted");
+        }
+    }
+}
+
+/// The barrier environment a live terminal of workspace `ws` must be
+/// restarted with, or `None` when it needn't be: the mission delivers, or
+/// its shell started behind the barrier. Stops the terminal and errs when
+/// the barrier can't be set up.
+fn unheld_barrier(
+    state: &AppState,
+    t: &crate::pty_client::TerminalInfo,
+    barrier: Result<std::collections::HashMap<String, String>, String>,
+) -> AppResult<Option<std::collections::HashMap<String, String>>> {
+    let env = match barrier {
+        Ok(env) => env,
+        Err(why) => {
+            state.pty.lock().kill(&t.id)?;
+            return Err(AppError::Other(crate::ship_barrier::terminal_refusal(&why)));
+        }
+    };
+    let Some(bin) = crate::ship_barrier::terminal_bin(&env) else { return Ok(None) };
+    if t.pid.is_some_and(|pid| crate::ship_barrier::started_behind(pid, bin)) {
+        return Ok(None);
+    }
+    Ok(Some(env))
+}
+
+/// [`restart_unheld_terminals`] for a Run or setup terminal of workspace
+/// `ws`: spawned again through [`spawn_terminal_session`] with the user's
+/// login shell, so a setup terminal's script isn't run a second time.
+fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<()> {
+    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
+        return Ok(());
+    }
+    if unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+        return Ok(());
+    }
+    let (label, cwd) = {
+        let db = state.db.lock();
+        let label = db.list_terminals(ws)?.into_iter().find(|r| r.id == t.id).map(|r| r.label).unwrap_or_default();
+        let cwd = db.get_workspace(ws)?.and_then(|w| w.worktree_path).unwrap_or_else(|| t.cwd.clone());
+        (label, cwd)
+    };
+    spawn_terminal_session(app.clone(), state, t.id.clone(), cwd, label, std::collections::HashMap::new(), None)?;
+    Ok(())
+}
+
+/// [`restart_unheld_terminals`] for a Run session opened on a workspace's
+/// worktree, with the environment `create_session` gives one.
+fn restart_session_if_unheld(
+    app: &AppHandle,
+    state: &AppState,
+    t: &crate::pty_client::TerminalInfo,
+    session: &Session,
+) -> AppResult<()> {
+    let ws = state.db.lock().workspace_by_path(&session.project_root).ok().flatten().map(|(id, _)| id);
+    let Some(ws) = ws else { return Ok(()) };
+    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
+        return Ok(());
+    }
+    let Some(barrier) = unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
+        return Ok(());
+    };
+    let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
+    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root) {
+        guard.set_ports(block);
+    }
+    let mut env = run_terminal_env(&guard, &session.agent.model);
+    env.extend(barrier);
+    let db_for_hook = std::sync::Arc::clone(&state.db);
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
+        crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook)).scan_and_record(sid, seq, bytes);
+    });
+    state.pty.lock().restart_or_attach(
+        app.clone(),
+        crate::pty_manager::SpawnOptions {
+            id: session.id.clone(),
+            session_name: session.name.clone(),
+            cwd: session.project_root.clone(),
+            env,
+            rows: 24,
+            cols: 80,
+            shell: None,
+            on_output: Some(scanner_hook),
+        },
+    )?;
+    Ok(())
 }
 
 /// List all PTY sessions currently known to the daemon.

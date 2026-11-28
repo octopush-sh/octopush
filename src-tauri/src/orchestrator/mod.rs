@@ -1309,7 +1309,9 @@ impl Orchestrator {
                             registry: Arc::clone(registry),
                             servers: mcp_servers,
                             pinned: Arc::new(self.db.lock().get_stage_mcp_pinned(&stage.id)?),
-                            read_only: stage_read_only || git_isolation == "readonly",
+                            // A mission that ships nothing offers only read-only
+                            // MCP tools too (#1275), as Talk calls only those.
+                            read_only: stage_read_only || git_isolation == "readonly" || ships_nothing,
                         }),
                         None => None,
                     },
@@ -2024,8 +2026,9 @@ impl Orchestrator {
     }
 
     async fn drive_inner(&self, run_id: &str, mut skip_budget_once: bool) -> AppResult<RunStatus> {
-        // No crew drives in a mission that ships nothing (#1239), whatever
-        // started the drive.
+        // In a mission that ships nothing a crew drives only when every
+        // stage can (#1275: no Codex stage, no action role), whatever started
+        // the drive.
         crate::orchestrator::launch::refuse_in_ship_nothing(&self.db, run_id)?;
         let run0 = self
             .db

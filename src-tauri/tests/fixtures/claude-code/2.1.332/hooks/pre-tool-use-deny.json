@@ -1,0 +1,7 @@
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "Not run: this mission runs everything locally and ships nothing, so no command that changes something elsewhere (git push). Note it in your findings instead."
+  }
+}

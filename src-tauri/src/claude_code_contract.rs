@@ -2725,3 +2725,34 @@ fn mcp_contract_breaks_are_reported_clearly() {
     let err = try_require(&cfg_fx, &cfg["mcpServers"]["octopush"], "command").unwrap_err();
     assert!(err.contains(&cfg_fx) && err.contains("`command`"), "{err}");
 }
+
+const SHIP_GUARD_VERSION: &str = "2.1.332";
+
+/// The ship-nothing guard's hook contract (#1275; synthetic, see the 2.1.332
+/// README): the payload a `PreToolUse` hook reads, the refusal
+/// `octopush-mcp guard` prints for a push and for an MCP tool, nothing for a
+/// test run, and the `--settings` value that registers the hook.
+#[test]
+fn pre_tool_use_guard_matches_its_fixtures() {
+    let rec = synthesized(SHIP_GUARD_VERSION);
+    let push = rec.json("hooks/pre-tool-use-bash-push.json");
+    let fx = rec.label("hooks/pre-tool-use-bash-push.json");
+    for key in ["session_id", "cwd", "hook_event_name", "tool_name", "tool_input", "tool_use_id"] {
+        require(&fx, &push, key);
+    }
+    assert_eq!(push["hook_event_name"], "PreToolUse", "[{fx}]");
+    let reply: Value = serde_json::from_str(&crate::ship_guard::reply_for(&push.to_string()).expect("refused")).unwrap();
+    assert_eq!(reply, rec.json("hooks/pre-tool-use-deny.json"), "[{}]", rec.label("hooks/pre-tool-use-deny.json"));
+    let test = rec.json("hooks/pre-tool-use-bash-test.json");
+    assert_eq!(crate::ship_guard::reply_for(&test.to_string()), None, "[{}]", rec.label("hooks/pre-tool-use-bash-test.json"));
+    let mcp = rec.json("hooks/pre-tool-use-mcp.json");
+    let reply: Value = serde_json::from_str(&crate::ship_guard::reply_for(&mcp.to_string()).expect("refused")).unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecisionReason"], crate::ship_guard::MCP_REFUSED);
+    // The settings a guarded stage starts with.
+    let mut args = build_cli_args("claude-sonnet-5-5", "sys", 10, false);
+    let command = crate::ship_guard::hook_command(Path::new("/Applications/Octopush.app/Contents/MacOS/octopush-mcp"));
+    assert!(crate::ship_guard::guard_args(&command, &mut args));
+    let at = args.iter().position(|a| a == "--settings").expect("--settings");
+    let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
+    assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
+}

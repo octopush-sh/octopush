@@ -660,7 +660,7 @@ fn shell_process(pid: u32) -> ShellProcess {
 /// The working directory of `pid`, from the kernel (`proc_pidinfo` with
 /// `PROC_PIDVNODEPATHINFO`).
 #[cfg(target_os = "macos")]
-fn process_cwd(pid: u32) -> Option<String> {
+pub(crate) fn process_cwd(pid: u32) -> Option<String> {
     let pid = libc::c_int::try_from(pid).ok()?;
     // SAFETY: a plain C struct, valid zeroed; `proc_pidinfo` writes at most
     // `size` bytes into it, which is its size, and fails on a bad pid.
@@ -753,7 +753,7 @@ fn stat_job_group(stat: &str) -> Option<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_cwd(pid: u32) -> Option<String> {
+pub(crate) fn process_cwd(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.to_str().map(str::to_string)
 }
 
@@ -774,7 +774,7 @@ fn stat_busy(stat: &str) -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_cwd(_pid: u32) -> Option<String> {
+pub(crate) fn process_cwd(_pid: u32) -> Option<String> {
     None
 }
 

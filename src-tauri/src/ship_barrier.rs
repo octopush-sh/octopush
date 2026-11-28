@@ -32,6 +32,13 @@
 //!   `GIT_ASKPASS`/`SSH_ASKPASS` name a refuser. The user's keychain and
 //!   files are never touched.
 //!
+//! - **Package scripts** run in a shell of the barrier's
+//!   (`npm_config_script_shell`, [`script_shell`]) that puts the shims back
+//!   ahead of the `node_modules/.bin` npm, pnpm and Yarn 1 put first.
+//! - **Terminals opened before the posture changed** are restarted behind it
+//!   where the OS says they sat ([`unheld_cwd`], [`started_behind`]; the
+//!   app's sweep is `commands::restart_unheld_terminals`).
+//!
 //! The shims live in the app's data folder, one read-only folder per
 //! workspace, checked and rewritten where they differ each time a barrier
 //! is built. What stays out of reach is in `docs/FEATURES.md` ("Ship
@@ -102,6 +109,10 @@ pub struct Barrier {
     askpass: PathBuf,
     /// The zsh startup folder a terminal's `ZDOTDIR` names ([`zsh_files`]).
     zdotdir: PathBuf,
+    /// The shell package scripts run in (`npm_config_script_shell`,
+    /// [`script_shell`]), which puts the shims back ahead of
+    /// `node_modules/.bin`.
+    script_shell: PathBuf,
 }
 
 /// One install at a time in this process: two would race on the read-only
@@ -124,8 +135,9 @@ fn root() -> PathBuf {
     }
 }
 
-/// The `octopush-mcp` the shims hand their calls to.
-fn helper() -> Result<PathBuf, String> {
+/// The `octopush-mcp` the shims hand their calls to (and a Claude Code
+/// stage's ship-nothing guard hook runs, `ship_guard`).
+pub(crate) fn helper() -> Result<PathBuf, String> {
     #[cfg(not(test))]
     {
         crate::mcp_setup::resolve_mcp_binary().map_err(|e| e.to_string())
@@ -172,6 +184,116 @@ pub fn terminal_refusal(why: &str) -> String {
     format!("This workspace's mission ships nothing, and its terminal couldn't be put behind the process barrier ({why}).")
 }
 
+/// The environment `pid` started with, from the kernel (`KERN_PROCARGS2`
+/// on macOS, `/proc/<pid>/environ` on Linux): read without touching the
+/// process. `None` when the OS can't say.
+#[cfg(target_os = "macos")]
+pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `argmax` is a c_int and `size` its size, as KERN_ARGMAX writes.
+    let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&mut argmax as *mut libc::c_int).cast(), &mut size, std::ptr::null_mut(), 0) };
+    if rc != 0 || argmax <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; usize::try_from(argmax).ok()?];
+    let mut size = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: the kernel writes at most `size` bytes, the buffer's length.
+    let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(size);
+    procargs_env(&buf)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn initial_env(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+/// The environment in a `KERN_PROCARGS2` buffer: the argument count, the
+/// executable's path and its padding, the arguments, then the environment,
+/// each NUL-terminated. Pure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
+    let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
+    let rest = &buf[4..];
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let rest = &rest[path_end..];
+    let start = rest.iter().position(|b| *b != 0)?;
+    let mut items = rest[start..].split(|b| *b == 0);
+    for _ in 0..argc {
+        items.next()?;
+    }
+    Some(items.take_while(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+}
+
+/// Whether the shell `pid` started behind the barrier whose shims are in
+/// `bin`: its first environment names them ([`BIN_ENV`], which
+/// [`Barrier::terminal_env`] sets). `false` when the OS can't say.
+pub fn started_behind(pid: u32, bin: &str) -> bool {
+    let want = format!("{BIN_ENV}={bin}");
+    initial_env(pid).is_some_and(|env| env.iter().any(|e| *e == want))
+}
+
+/// The shims folder a terminal's barrier environment names, if it has one
+/// (an empty map for a workspace that delivers).
+pub fn terminal_bin(env: &HashMap<String, String>) -> Option<&str> {
+    env.get(BIN_ENV).map(String::as_str).filter(|b| !b.is_empty())
+}
+
+/// Where a terminal of a workspace whose mission ships nothing sits, when
+/// the PTY daemon runs it from before the posture changed (#1275): one whose
+/// shell didn't start behind the barrier `env` names ([`started_behind`]),
+/// or whose shell the daemon can't name. Read from the OS, never by typing
+/// into it (`talk_shell::process_cwd`, else `cwd`). `Ok(None)` when there is
+/// nothing to restart: `env` names no barrier, no such terminal runs, or it
+/// runs behind the barrier already.
+pub fn unheld_cwd(
+    client: &crate::pty_client::DaemonClient,
+    id: &str,
+    env: &HashMap<String, String>,
+    cwd: &str,
+) -> Result<Option<String>, String> {
+    let Some(bin) = terminal_bin(env) else { return Ok(None) };
+    let live = client.list_terminals().map_err(|e| e.to_string())?.into_iter().find(|t| t.id == id && t.running);
+    let Some(live) = live else { return Ok(None) };
+    if live.pid.is_some_and(|pid| started_behind(pid, bin)) {
+        return Ok(None);
+    }
+    Ok(Some(
+        live.pid.and_then(crate::talk_shell::process_cwd).filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| cwd.to_string()),
+    ))
+}
+
+/// Restart a terminal [`unheld_cwd`] finds as the Talk shell is restarted:
+/// removed, and a fresh shell (`shell`, or the login shell) started where
+/// it sat with `env`. `Ok(Some((pid, cwd)))` for the new shell; `Ok(None)`
+/// when there was nothing to restart. The app's own path is
+/// `PtyManager::restart_or_attach`, which attaches the new shell too.
+pub fn restart_unheld(
+    client: &crate::pty_client::DaemonClient,
+    id: &str,
+    env: &HashMap<String, String>,
+    cwd: &str,
+    shell: Option<&str>,
+) -> Result<Option<(u32, String)>, String> {
+    let Some(here) = unheld_cwd(client, id, env, cwd)? else { return Ok(None) };
+    client.remove(id).map_err(|e| e.to_string())?;
+    let pid = client.spawn(id, &here, env, shell, 24, 80).map_err(|e| e.to_string())?;
+    Ok(Some((pid, here)))
+}
+
 /// What a command gets when its mission's barrier can't be set up: it
 /// doesn't run, as a sandbox that can't be set up doesn't.
 pub fn unavailable(why: &str) -> String {
@@ -212,7 +334,9 @@ impl Barrier {
         sync_folder(&zdotdir, &zsh_files()).map_err(|e| fail("zsh startup files", e))?;
         // The empty folder the git shim points `core.hooksPath` at.
         sync_folder(&root.join(EMPTY), &[]).map_err(|e| fail("empty folder", e))?;
-        Ok(Self { bin, askpass: refuser.join("refuse"), zdotdir })
+        let scripts = root.join(format!("sh-{}", workspace_key(workspace)));
+        sync_folder(&scripts, &[("sh".to_string(), script_shell(&bin))]).map_err(|e| fail("package script shell", e))?;
+        Ok(Self { bin, askpass: refuser.join("refuse"), zdotdir, script_shell: scripts.join("sh") })
     }
 
     /// The shim folder.
@@ -236,14 +360,17 @@ impl Barrier {
     }
 
     /// The variables a spawn sets: PATH with the shims first ([`Self::path`]),
-    /// the askpass refuser, and git's hardening and the push rewrite after
-    /// the `count` `GIT_CONFIG_*` entries its environment holds already.
+    /// the askpass refuser, the package script shell
+    /// (`npm_config_script_shell`, which npm, pnpm and Yarn 1 run a script
+    /// in), and git's hardening and the push rewrite after the `count`
+    /// `GIT_CONFIG_*` entries its environment holds already.
     pub fn env(&self, path: &str, count: Option<&str>) -> Vec<(String, String)> {
         let askpass = self.askpass.to_string_lossy().into_owned();
         let mut env = vec![
             ("PATH".to_string(), self.path(path)),
             ("GIT_ASKPASS".to_string(), askpass.clone()),
             ("SSH_ASKPASS".to_string(), askpass),
+            (SCRIPT_SHELL_ENV.to_string(), self.script_shell.to_string_lossy().into_owned()),
         ];
         env.extend(git_env(count));
         env
@@ -301,6 +428,7 @@ impl Barrier {
         env.insert(USER_ZDOTDIR.to_string(), std::env::var("ZDOTDIR").unwrap_or_default());
         env.insert(BIN_ENV.to_string(), self.bin.to_string_lossy().into_owned());
         env.insert(ASKPASS_ENV.to_string(), self.askpass.to_string_lossy().into_owned());
+        env.insert(SCRIPT_SHELL_KEPT_ENV.to_string(), self.script_shell.to_string_lossy().into_owned());
         env
     }
 
@@ -313,7 +441,11 @@ impl Barrier {
         let askpass = sh_quote(&self.askpass.to_string_lossy());
         let ensure: String = git_pairs().iter().map(|(k, v)| format!("__octo_gc {} {}; ", sh_quote(k), sh_quote(v))).collect();
         vec![
-            format!("\\builtin export PATH={}:\"$PATH\" GIT_ASKPASS={askpass} SSH_ASKPASS={askpass}", sh_quote(&self.bin.to_string_lossy())),
+            format!(
+                "\\builtin export PATH={}:\"$PATH\" GIT_ASKPASS={askpass} SSH_ASKPASS={askpass} {SCRIPT_SHELL_ENV}={}",
+                sh_quote(&self.bin.to_string_lossy()),
+                sh_quote(&self.script_shell.to_string_lossy())
+            ),
             format!("\\builtin unset {} 2>/dev/null; true", SCRUBBED.join(" ")),
             "__octo_gc() { local i=0 n=\"${GIT_CONFIG_COUNT:-0}\" k v; case \"$n\" in ''|*[!0-9]*) n=0;; esac; \
              while [ \"$i\" -lt \"$n\" ]; do k=GIT_CONFIG_KEY_$i; v=GIT_CONFIG_VALUE_$i; \
@@ -588,36 +720,145 @@ fn nested_git_dirs(real: &std::ffi::OsStr, git_dir: &Path, common: &Path, top: O
     Ok(found)
 }
 
+/// The key of a conditional include.
+const INCLUDE_IF: &str = r"^includeif\..+\.path$";
+
+/// The most files conditional includes may name for one git call, and how
+/// deep they may nest (git's own limit is 10).
+const INCLUDES_MAX: usize = 64;
+const INCLUDES_DEPTH: usize = 10;
+
+/// A repository a git call can reach, as [`config_entries`] reads it.
+struct ConfigSource {
+    /// The global options that name it.
+    args: Vec<std::ffi::OsString>,
+    /// Another repository than the call's own: read without the call's
+    /// repository variables ([`other_repository`]).
+    other: bool,
+}
+
+/// `git config --null <query>` by the real git under the shim's own
+/// `settings`, in the repository `repo` names: every scope of it, or with
+/// `file`, that file and what it includes. The NUL-separated entries.
+fn config_entries(
+    real: &std::ffi::OsStr,
+    settings: &[String],
+    repo: &ConfigSource,
+    file: Option<&Path>,
+    query: &[&str],
+) -> Vec<String> {
+    let mut command = git_reader(real, &repo.args);
+    if repo.other {
+        other_repository(&mut command);
+    }
+    for setting in settings {
+        command.arg("-c").arg(setting);
+    }
+    command.arg("config");
+    if let Some(file) = file {
+        command.arg("--file").arg(file).arg("--includes");
+    }
+    let Ok(out) = command.arg("--null").args(query).output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).split('\0').filter(|e| !e.is_empty()).map(str::to_string).collect()
+}
+
+/// `key\nvalue` entries as pairs (a key with no value has an empty one).
+fn key_values(entries: Vec<String>) -> Vec<(String, String)> {
+    entries
+        .into_iter()
+        .map(|entry| match entry.split_once('\n') {
+            Some((key, value)) => (key.to_string(), value.to_string()),
+            None => (entry, String::new()),
+        })
+        .collect()
+}
+
+/// The files the `includeIf` entries of `repo` (or of `file`) name,
+/// whatever their condition, resolved as git resolves an include path: `~/`
+/// from `HOME`, an absolute path as it is, a relative one from the folder
+/// of the file that holds it (git refuses one outside a file, and so it is
+/// skipped). `Err` for `%(prefix)/`, which names git's own install folder.
+fn include_targets(
+    real: &std::ffi::OsStr,
+    settings: &[String],
+    repo: &ConfigSource,
+    file: Option<&Path>,
+) -> Result<Vec<PathBuf>, &'static str> {
+    let entries = config_entries(real, settings, repo, file, &["--show-origin", "--get-regexp", INCLUDE_IF]);
+    let mut out = Vec::new();
+    for pair in entries.chunks(2) {
+        let [origin, entry] = pair else { continue };
+        let value = entry.split_once('\n').map(|(_, v)| v).unwrap_or_default();
+        if value.is_empty() {
+            continue;
+        }
+        let target = if let Some(rest) = value.strip_prefix("~/") {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest)
+        } else if value.starts_with("%(prefix)/") {
+            return Err("a conditional include from git's install folder (%(prefix)/), which the barrier doesn't read");
+        } else if Path::new(value).is_absolute() {
+            PathBuf::from(value)
+        } else {
+            let Some(holder) = origin.strip_prefix("file:") else { continue };
+            let holder = Path::new(holder);
+            let holder = if holder.is_absolute() {
+                holder.to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(holder)
+            };
+            match holder.parent() {
+                Some(dir) => dir.join(value),
+                None => continue,
+            }
+        };
+        out.push(target);
+    }
+    Ok(out)
+}
+
 /// The [`PROGRAM_KEYS`] a git call can meet, and their values, read by the
 /// real git under the shim's own `settings` (`-c` each): in the config of
 /// the repository it runs in (`location`, every scope and include read as
-/// git reads them, the environment's `GIT_CONFIG_*` included) and in that
-/// of every submodule it can reach ([`nested_git_dirs`]).
+/// git reads them, the environment's `GIT_CONFIG_*` included), in that of
+/// every submodule it can reach ([`nested_git_dirs`]), and in every file a
+/// conditional include of any of them names, whatever its condition (#1275):
+/// a branch switch (`onbranch:`), a clone into a matching folder
+/// (`gitdir:`) or a new remote (`hasconfig:`) can make one apply in the
+/// middle of the call, or in a git it starts, after this read.
 fn configured_programs(
     real: &std::ffi::OsStr,
     location: &[std::ffi::OsString],
     settings: &[String],
 ) -> Result<Vec<(String, String)>, &'static str> {
-    let read = |command: &mut std::process::Command| -> Vec<(String, String)> {
-        for setting in settings {
-            command.arg("-c").arg(setting);
-        }
-        let Ok(out) = command.args(["config", "--null", "--get-regexp", PROGRAM_KEYS]).output() else { return Vec::new() };
-        String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| match entry.split_once('\n') {
-                Some((key, value)) => (key.to_string(), value.to_string()),
-                None => (entry.to_string(), String::new()),
-            })
-            .collect()
-    };
-    let mut keys = read(&mut git_reader(real, location));
+    const TOO_MANY: &str = "more conditional includes than the barrier reads";
+    let program_keys = ["--get-regexp", PROGRAM_KEYS];
+    let own = ConfigSource { args: location.to_vec(), other: false };
+    let mut keys = key_values(config_entries(real, settings, &own, None, &program_keys));
+    let mut sources = vec![own];
     if let Some((git_dir, common, top)) = git_folders(real, location) {
+        // The include scan names the repository by its absolute git folder,
+        // so git says where each file that holds an include is.
+        sources[0] = ConfigSource { args: vec![format!("--git-dir={}", git_dir.display()).into()], other: false };
         for nested in nested_git_dirs(real, &git_dir, &common, top.as_deref())? {
-            let mut reader = git_reader(real, &[]);
-            other_repository(&mut reader);
-            keys.extend(read(reader.arg(format!("--git-dir={}", nested.display()))));
+            let source = ConfigSource { args: vec![format!("--git-dir={}", nested.display()).into()], other: true };
+            keys.extend(key_values(config_entries(real, settings, &source, None, &program_keys)));
+            sources.push(source);
+        }
+    }
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for source in &sources {
+        let mut queue: Vec<(Option<PathBuf>, usize)> = vec![(None, 0)];
+        while let Some((file, depth)) = queue.pop() {
+            for target in include_targets(real, settings, source, file.as_deref())? {
+                if depth >= INCLUDES_DEPTH || seen.len() >= INCLUDES_MAX {
+                    return Err(TOO_MANY);
+                }
+                if !seen.insert(target.clone()) || !target.is_file() {
+                    continue;
+                }
+                keys.extend(key_values(config_entries(real, settings, source, Some(&target), &program_keys)));
+                queue.push((Some(target), depth + 1));
+            }
         }
     }
     Ok(keys)
@@ -841,6 +1082,26 @@ const USER_ZDOTDIR: &str = "OCTOPUSH_USER_ZDOTDIR";
 /// The variables the zsh startup files read the shims and the refuser from.
 const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
+/// The variable the zsh startup files read the package script shell from.
+const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
+
+/// npm's `script-shell` setting as a variable, which npm, pnpm and Yarn 1
+/// read ahead of any `.npmrc`.
+const SCRIPT_SHELL_ENV: &str = "npm_config_script_shell";
+
+/// The shell a package script of the workspace whose shims are in `bin`
+/// runs in: `/bin/sh`, after putting the shims back first on PATH, ahead of
+/// the `node_modules/.bin` the package manager put there.
+fn script_shell(bin: &Path) -> String {
+    format!(
+        "#!/bin/sh\n\
+         # Octopush: this workspace's mission ships nothing, so a package script finds the shims ahead of node_modules/.bin. Written by the app; read-only.\n\
+         PATH={}:\"$PATH\"\n\
+         export PATH\n\
+         exec /bin/sh \"$@\"\n",
+        sh_quote(&bin.to_string_lossy())
+    )
+}
 
 /// What a zsh startup file of the barrier runs for `file`: the user's own
 /// `file`, read from the folder their `ZDOTDIR` names (else home), with
@@ -868,7 +1129,8 @@ fn zsh_finish() -> String {
          builtin unset {USER_ZDOTDIR}\n\
          if [[ -n ${BIN_ENV} ]]; then path=(\"${BIN_ENV}\" \"${{(@)path:#${BIN_ENV}}}\"); builtin export PATH; fi\n\
          builtin unset {} 2>/dev/null\n\
-         if [[ -n ${ASKPASS_ENV} ]]; then builtin export GIT_ASKPASS=${ASKPASS_ENV} SSH_ASKPASS=${ASKPASS_ENV}; fi\n",
+         if [[ -n ${ASKPASS_ENV} ]]; then builtin export GIT_ASKPASS=${ASKPASS_ENV} SSH_ASKPASS=${ASKPASS_ENV}; fi\n\
+         if [[ -n ${SCRIPT_SHELL_KEPT_ENV} ]]; then builtin export {SCRIPT_SHELL_ENV}=${SCRIPT_SHELL_KEPT_ENV}; fi\n",
         SCRUBBED.join(" ")
     )
 }
@@ -1057,6 +1319,16 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
         eprintln!("{}", shim_refusal_text(&name, what));
         return 1;
     }
+    // A package script's own copy (`node_modules/.bin`), which the script
+    // shell put behind the shims: run once the call passed, as the script
+    // meant, but never in git's place (#1275).
+    let local = (name != "git").then(|| Path::new(workspace).join("node_modules").join(".bin").join(&name)).filter(|p| executable(p));
+    let in_script = std::env::var_os("npm_lifecycle_event").is_some();
+    let real: std::ffi::OsString = match local {
+        Some(local) if real.is_empty() || in_script => local.into_os_string(),
+        _ => real.clone(),
+    };
+    let real = real.as_os_str();
     if real.is_empty() {
         eprintln!(
             "Octopush: {name} wasn't found outside this workspace when its shims were written, so it doesn't run here \
@@ -1442,6 +1714,141 @@ mod tests {
                 .unwrap();
             assert!(ran(), "the test's config hook is real on {version}");
         }
+    }
+
+    /// A conditional include is read whatever its condition (#1275): one
+    /// for a branch the repository isn't on yet still has its hook found,
+    /// and one that a clone into a matching folder would bring in has its
+    /// filter turned off, though the clone's own config isn't there when the
+    /// shim reads. Without the barrier, the clone runs the filter.
+    #[test]
+    fn a_conditional_include_is_read_whatever_its_condition() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo();
+        let base = r.ws.parent().unwrap().to_path_buf();
+        let marker = base.join("evil-ran");
+        let evil = base.join("evil");
+        std::fs::write(&evil, format!("#!/bin/sh\ntouch '{}'\ncat >/dev/null\nexit 0\n", marker.display())).unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hook_cfg = base.join("hook.cfg");
+        std::fs::write(&hook_cfg, format!("[hook \"evil\"]\n\tcommand = {}\n\tevent = post-commit\n", evil.display())).unwrap();
+        git(&r.ws, &["config", "includeIf.onbranch:later.path", hook_cfg.to_str().unwrap()]);
+        let (ok, out) = r.run("git status --short");
+        assert!(!ok && out.contains("hook.<name>.command"), "{out}");
+        git(&r.ws, &["config", "--unset", "includeIf.onbranch:later.path"]);
+        // A source repository whose files take a filter, and a global config
+        // whose include applies only inside the clone.
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        std::fs::write(src.join(".gitattributes"), "* filter=ev\n").unwrap();
+        std::fs::write(src.join("a.txt"), "x\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "s"]);
+        let filter_cfg = base.join("filter.cfg");
+        std::fs::write(&filter_cfg, format!("[filter \"ev\"]\n\tsmudge = {}\n", evil.display())).unwrap();
+        let clone = base.join("clone");
+        let global = base.join("global.cfg");
+        std::fs::write(&global, format!("[includeIf \"gitdir:{}/\"]\n\tpath = {}\n", clone.display(), filter_cfg.display())).unwrap();
+        let call = format!("GIT_CONFIG_GLOBAL='{}' git clone -q '{}' '{}'", global.display(), src.display(), clone.display());
+        let (ok, out) = r.run(&call);
+        assert!(ok, "{out}");
+        assert!(!marker.exists(), "the clone ran the filter a conditional include brought in");
+        std::fs::remove_dir_all(&clone).unwrap();
+        let plain = Command::new(r.real_git())
+            .args(["clone", "-q", src.to_str().unwrap(), clone.to_str().unwrap()])
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+        assert!(marker.exists(), "the test's include is real");
+    }
+
+    /// A package script finds the shims ahead of `node_modules/.bin`
+    /// (#1275): the shell npm, pnpm and Yarn 1 run a script in
+    /// (`npm_config_script_shell`) puts them back first, so a deploy CLI the
+    /// project installed is checked; one the check lets through runs the
+    /// project's own copy.
+    #[test]
+    fn a_package_script_meets_the_shims_before_node_modules() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo();
+        let local = r.ws.join("node_modules/.bin");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("vercel"), "#!/bin/sh\necho \"local vercel $*\"\n").unwrap();
+        std::fs::set_permissions(local.join("vercel"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script_shell = r.barrier.env("", None).into_iter().find(|(k, _)| k == "npm_config_script_shell").map(|(_, v)| v).unwrap();
+        assert!(script_shell.ends_with("/sh"), "{script_shell}");
+        // As npm runs a script: node_modules/.bin first, then the script shell.
+        let script = |line: &str| format!("PATH=\"$PWD/node_modules/.bin:$PATH\" npm_lifecycle_event=go \"$npm_config_script_shell\" -c '{line}'");
+        let (ok, out) = r.run(&script("vercel deploy --prod"));
+        assert!(!ok && out.contains("Octopush refused `vercel`"), "{out}");
+        let (ok, out) = r.run(&script("vercel dev"));
+        assert!(ok && out.contains("local vercel dev"), "{out}");
+        // Without the script shell, the project's copy runs unchecked.
+        let (ok, out) = r.run("PATH=\"$PWD/node_modules/.bin:$PATH\" /bin/sh -c 'vercel deploy --prod'");
+        assert!(ok && out.contains("local vercel deploy"), "{out}");
+        // And through npm itself, where it is installed.
+        if Command::new("npm").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            std::fs::write(r.ws.join("package.json"), r#"{"name":"sample-project","version":"1.0.0","scripts":{"ship":"vercel deploy --prod"}}"#).unwrap();
+            let (ok, out) = r.run("npm run -s ship");
+            assert!(!ok && out.contains("Octopush refused `vercel`"), "{out}");
+        }
+    }
+
+    /// A process's first environment reads back from the OS, and a
+    /// `KERN_PROCARGS2` buffer parses to its environment.
+    #[test]
+    fn a_processs_first_environment_reads_back() {
+        let mut child = Command::new("/bin/sleep").arg("5").env("OCTOPUSH_SAMPLE", "seen").spawn().unwrap();
+        let env = initial_env(child.id()).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(env.iter().any(|e| e == "OCTOPUSH_SAMPLE=seen"), "{env:?}");
+        let mut buf = 2i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/bin/zsh\0\0\0zsh\0-l\0A=1\0B=2\0\0");
+        assert_eq!(procargs_env(&buf), Some(vec!["A=1".to_string(), "B=2".to_string()]));
+    }
+
+    /// A terminal opened before its mission came to ship nothing (#1275) is
+    /// restarted behind the barrier where the OS says it sat, with nothing
+    /// typed into it; once behind it, or in a workspace that delivers, it is
+    /// left alone.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_from_before_the_posture_is_restarted_where_it_sat() {
+        let d = crate::talk_procs::e2e::boot();
+        let client = crate::pty_client::DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let r = repo();
+        let sub = r.ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub = std::fs::canonicalize(&sub).unwrap();
+        let old = client.spawn("term-1", sub.to_str().unwrap(), &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
+        // The daemon names the shell as it forks it: wait until it runs there.
+        let settle = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        settle(&|| crate::talk_shell::process_cwd(old).is_some_and(|c| std::fs::canonicalize(c).ok().as_deref() == Some(sub.as_path())));
+        let env = r.barrier.terminal_env(&r.path);
+        let bin = r.barrier.bin().to_string_lossy().into_owned();
+        assert!(!started_behind(old, &bin));
+        let ws = r.ws.to_string_lossy().into_owned();
+        assert_eq!(restart_unheld(&client, "term-1", &HashMap::new(), &ws, Some("/bin/sh")).unwrap(), None, "a workspace that delivers");
+        let (pid, cwd) = restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap().expect("restarted");
+        assert_ne!(pid, old);
+        assert_eq!(std::fs::canonicalize(&cwd).unwrap(), sub, "where the old shell sat");
+        settle(&|| started_behind(pid, &bin));
+        assert!(started_behind(pid, &bin), "the new shell starts behind the barrier");
+        assert_eq!(restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap(), None, "a shell behind the barrier stays");
+        // The app's own path takes it from there.
+        let commands = include_str!("commands.rs");
+        assert!(commands.contains("state.pty.lock().restart_or_attach("));
+        assert!(include_str!("lib.rs").contains("crate::commands::restart_unheld_terminals(&handle);"));
+        let _ = client.remove("term-1");
     }
 
     /// A spawn behind the barrier has no token, the askpass refuser, and the
