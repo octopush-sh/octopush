@@ -69,7 +69,7 @@ pub(crate) fn escalation_changes_tier_on(stage: &RunStageRow, claude_cli_below_f
         .is_some_and(|m| m != stage.agent_model);
     let target_model = stage.escalate_model.as_deref().unwrap_or(stage.agent_model.as_str());
     // An old Claude Code drops `--effort`; Codex gets its effort on any
-    // version (its version only drives the Readiness sandbox-fix note).
+    // version (its version only drives the Readiness update note).
     let below_floor = claude_cli_below_floor
         && cli_runner::dialect_for_model(target_model) == cli_runner::CliDialect::Claude;
     let effort_reaches = cli_runner::effort_applies(&stage.substrate, target_model)
@@ -953,6 +953,15 @@ impl Orchestrator {
             .error
             .as_deref()
             .is_some_and(crate::orchestrator::cli_runner::is_plan_limit)
+        {
+            return Ok(false);
+        }
+        // An OpenAI spend limit: the director raises it, then retries or
+        // re-runs on another model; an automatic retry meets the same limit.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_spend_limit)
         {
             return Ok(false);
         }
