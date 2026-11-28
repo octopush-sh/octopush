@@ -154,6 +154,12 @@ pub struct AgenticResult {
     /// `ask_stage` consultations that came back with no price: their tokens
     /// are in the peer counts, their cost isn't in `peer_cost_usd`.
     pub peer_unpriced: crate::token_engine::UnpricedRequests,
+    /// The loop's own provider responses.
+    pub requests: u32,
+    /// The `inference_geo` its first response reported.
+    pub inference_geo: Option<String>,
+    /// A later response reported another geo than the first.
+    pub mixed_geo: bool,
 }
 
 impl AgenticResult {
@@ -163,19 +169,24 @@ impl AgenticResult {
         self.unpriced.requests + self.peer_unpriced.requests
     }
 
-    /// The tokens a DIRECT stage keeps (input, output, cache read, cache
-    /// write; peer consultations in the first two): only the priced
-    /// requests' when any was priced, so the savings baseline never counts
-    /// the unknown part as saved; every token when none was, so the $0 reads
-    /// as unpriced rather than free. A stopped Claude Code stage's streamed
-    /// estimate keeps its usage the same way.
-    pub fn stage_usage(&self) -> (u64, u64, u64, u64) {
-        let all = (
+    /// Every token of the run (input, output, cache read, cache write; peer
+    /// consultations in the first two).
+    pub fn all_usage(&self) -> (u64, u64, u64, u64) {
+        (
             self.input_tokens + self.peer_input_tokens,
             self.output_tokens + self.peer_output_tokens,
             self.cache_read_tokens,
             self.cache_creation_tokens,
-        );
+        )
+    }
+
+    /// The tokens a DIRECT stage whose cost can't be known keeps: only the
+    /// priced requests' when any was priced, so the savings baseline never
+    /// counts the unknown part as saved; every token when none was, so the
+    /// $0 reads as unpriced rather than free. A stopped Claude Code stage's
+    /// streamed estimate keeps its usage the same way.
+    pub fn stage_usage(&self) -> (u64, u64, u64, u64) {
+        let all = self.all_usage();
         let u = self.unpriced.merged(&self.peer_unpriced);
         let priced = (
             all.0.saturating_sub(u.input_tokens),
@@ -444,7 +455,7 @@ async fn answer_ask_stage(
     client: &reqwest::Client,
     cancel: &AtomicBool,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
-) -> (String, bool, Option<f64>, u64, u64) {
+) -> (String, bool, Option<f64>, u64, u64, Option<String>) {
     let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
     let question = u.input.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
     let Some(peer) = peers.iter().find(|p| p.position + 1 == step) else {
@@ -455,14 +466,15 @@ async fn answer_ask_stage(
             Some(0.0),
             0,
             0,
+            None,
         );
     };
     if question.is_empty() {
-        return ("ERROR: ask_stage needs a non-empty question".into(), false, Some(0.0), 0, 0);
+        return ("ERROR: ask_stage needs a non-empty question".into(), false, Some(0.0), 0, 0, None);
     }
     let (provider, api_base, api_key) = match crate::chat_engine::resolve_provider(&peer.model) {
         Ok(t) => t,
-        Err(e) => return (format!("ERROR: could not reach that stage's model: {e}"), false, Some(0.0), 0, 0),
+        Err(e) => return (format!("ERROR: could not reach that stage's model: {e}"), false, Some(0.0), 0, 0, None),
     };
     let system = format!(
         "You are the {} stage of an automated development pipeline. You already completed your \
@@ -517,9 +529,9 @@ async fn answer_ask_stage(
             );
             let text = resp.text.trim().to_string();
             let answer = if text.is_empty() { "(the stage had no answer)".to_string() } else { text };
-            (answer, true, cost, resp.input_tokens, resp.output_tokens)
+            (answer, true, cost, resp.input_tokens, resp.output_tokens, resp.inference_geo)
         }
-        Err(e) => (format!("ERROR: the stage could not answer: {e}"), false, Some(0.0), 0, 0),
+        Err(e) => (format!("ERROR: the stage could not answer: {e}"), false, Some(0.0), 0, 0, None),
     }
 }
 
@@ -1156,10 +1168,10 @@ pub async fn run_agentic_loop_billed(
             // stage carries on.
             if u.name == ASK_STAGE_TOOL {
                 emitter.tool(&u.name, &crate::orchestrator::live::tool_hint(&u.input));
-                let (answer, ok, cost, itok, otok) =
+                let (answer, ok, cost, itok, otok, peer_geo) =
                     answer_ask_stage(peers, u, client, cancel, emitter).await;
                 emitter.tool_result(ok, &crate::orchestrator::live::summarize(&answer));
-                add_peer_usage(&mut out, cost, itok, otok);
+                add_peer_usage(&mut out, cost, itok, otok, peer_geo.as_deref());
                 out.tool_calls.push(ToolCallLog {
                     name: u.name.clone(),
                     input: u.input.clone(),
@@ -1394,6 +1406,12 @@ pub async fn run_agentic_loop_billed(
 /// none, or a geo Octopush can't price) goes to `out.unpriced` instead, with
 /// its geo, never at the standard rate.
 pub(crate) fn add_request_usage(out: &mut AgenticResult, model: &str, resp: &LlmResponse) {
+    if out.requests == 0 {
+        out.inference_geo = resp.inference_geo.clone();
+    } else if out.inference_geo != resp.inference_geo {
+        out.mixed_geo = true;
+    }
+    out.requests += 1;
     out.input_tokens += resp.input_tokens;
     out.output_tokens += resp.output_tokens;
     out.cache_read_tokens += resp.cache_read_tokens;
@@ -1407,12 +1425,12 @@ pub(crate) fn add_request_usage(out: &mut AgenticResult, model: &str, resp: &Llm
 }
 
 /// Add one `ask_stage` consultation to `out`: its tokens, and its cost at the
-/// PEER model's rate (`None`: the answer came back with no price, counted
-/// in `peer_unpriced` instead of at the standard rate).
-pub(crate) fn add_peer_usage(out: &mut AgenticResult, cost: Option<f64>, input: u64, output: u64) {
+/// PEER model's rate (`None`: the answer, which ran at `geo`, came back with
+/// no price, counted in `peer_unpriced` instead of at the standard rate).
+pub(crate) fn add_peer_usage(out: &mut AgenticResult, cost: Option<f64>, input: u64, output: u64, geo: Option<&str>) {
     match cost {
         Some(cost) => out.peer_cost_usd += cost,
-        None => out.peer_unpriced.add(input, output, 0, 0, None),
+        None => out.peer_unpriced.add(input, output, 0, 0, geo),
     }
     out.peer_input_tokens += input;
     out.peer_output_tokens += output;

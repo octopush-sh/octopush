@@ -401,6 +401,12 @@ pub struct CliOutcomeMeta {
     /// collapsed. The runner journals each; the drive records the total so
     /// the stage reads "N tool calls refused".
     pub refused_calls: Vec<crate::orchestrator::cli_runner::RefusedCall>,
+    /// An API stage's inference geography, for its ledger row
+    /// (`runner::api_stage_booking`): the geo every request reported, so the
+    /// re-pricer applies its multiplier once a model with no price gets one,
+    /// or a geo it can't price, so a row whose cost can't be known stays
+    /// unpriced. `None` for CLI stages and when no geo was reported.
+    pub inference_geo: Option<String>,
 }
 
 /// What a runner returns for one stage.

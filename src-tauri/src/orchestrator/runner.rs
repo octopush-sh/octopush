@@ -513,8 +513,7 @@ impl AgentRunner for ApiRunner {
                 // priced at each PEER model's rate. Requests with no price
                 // flag the stage instead.
                 let cost = r.cost_usd + r.peer_cost_usd;
-                let cli = unpriced_meta(&r, &stage.agent_model, &emitter);
-                let usage = r.stage_usage();
+                let (cli, usage) = api_stage_booking(&r, &stage.agent_model, &emitter);
                 // Escape valve: the stage called `ask_director`. This is neither
                 // a success nor a failure — it's a block. Carry the questions up
                 // so the drive parks the stage as an `awaiting_checkpoint`
@@ -629,9 +628,9 @@ impl AgentRunner for ApiRunner {
             // conversation so a Resume continues instead of re-paying.
             Err(f) => {
                 let LoopFailure { error, partial: r } = *f;
-                let usage = r.stage_usage();
+                let (cli, usage) = api_stage_booking(&r, &stage.agent_model, &emitter);
                 Ok(StageOutcome {
-                    cli: unpriced_meta(&r, &stage.agent_model, &emitter),
+                    cli,
                     artifact: StageArtifact {
                         kind: ArtifactKind::Note,
                         text: String::new(),
@@ -660,37 +659,78 @@ impl AgentRunner for ApiRunner {
 }
 
 /// The journal line of an API stage on `model` whose requests include `n`
-/// with no price: the model has none (`model_priced` false), or else their
-/// inference geography can't be priced (`geo`, the first they reported).
-pub(crate) fn unpriced_requests_notice(n: u32, model: &str, model_priced: bool, geo: Option<&str>) -> String {
+/// with no price. `geo` is the first one that can't be priced
+/// ([`GEO_MIXED`](crate::token_engine::GEO_MIXED) when they reported
+/// different ones on a model with no price); with none, the model has no
+/// price.
+pub(crate) fn unpriced_requests_notice(n: u32, model: &str, geo: Option<&str>) -> String {
     let what = if n == 1 { "1 request".to_string() } else { format!("{n} requests") };
-    if !model_priced {
-        return format!("Part of this stage's cost is unknown: {what} ran on {model}, which has no price yet.");
+    match geo {
+        None => format!("Part of this stage's cost is unknown: {what} ran on {model}, which has no price yet."),
+        Some(g) if g == crate::token_engine::GEO_MIXED => format!(
+            "Part of this stage's cost is unknown: {what} ran on {model}, which has no price yet, in more than one inference geography."
+        ),
+        Some(g) => format!("Part of this stage's cost is unknown: {what} ran in an inference geography Octopush can't price yet (\"{g}\")."),
     }
-    let geo = geo.map(|g| format!(" (\"{g}\")")).unwrap_or_default();
-    format!("Part of this stage's cost is unknown: {what} ran in an inference geography Octopush can't price yet{geo}.")
 }
 
-/// The stage facts an API stage on `model` hands the drive: flagged "usage
-/// not reported" (the existing stage flag, for the whole stage) when any of
-/// its requests came back with no price, with the reason in the journal.
-/// Never billed at the standard rate.
-pub(crate) fn unpriced_meta(
+/// How an API stage on `model` is booked: the stage facts the drive
+/// persists, and the tokens its row keeps.
+///
+/// - Every request priced, or unpriced only because `model` has no price yet
+///   at one geo whose multiplier is known (`"global"`, none, `"us"` on
+///   Claude): every token stays and the row keeps that geo, so once the
+///   model has a price the re-pricer bills it at the geo's multiplier, as it
+///   bills any stage on a model priced late.
+/// - Anything else (a geo Octopush can't price, on the stage's requests or a
+///   consultation's; different geos on a model with no price): the stage is
+///   flagged "usage not reported" as a whole, with the reason in the
+///   journal, and keeps only its priced tokens ([`AgenticResult::stage_usage`]).
+///   When nothing was priced, its $0 row keeps a geo the re-pricer can't
+///   price, so it is never billed at the standard rate.
+///
+/// [`AgenticResult::stage_usage`]: crate::orchestrator::agentic::AgenticResult::stage_usage
+pub(crate) fn api_stage_booking(
     r: &crate::orchestrator::agentic::AgenticResult,
     model: &str,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
-) -> crate::orchestrator::types::CliOutcomeMeta {
+) -> (crate::orchestrator::types::CliOutcomeMeta, (u64, u64, u64, u64)) {
+    use crate::token_engine::{geo_multiplier, GEO_MIXED};
     let mut cli = crate::orchestrator::types::CliOutcomeMeta::default();
+    let geo = if r.mixed_geo { Some(GEO_MIXED.to_string()) } else { r.inference_geo.clone() };
+    let priceable = |g: Option<&str>| geo_multiplier(model, g).is_some();
     let n = r.unpriced_requests();
-    if n > 0 {
-        cli.usage_unreported = true;
-        cli.usage_unreported_journaled = true;
-        // The stage's own requests decide the reason; a peer consultation's
-        // model is priced (it is in the catalog), so only its geo can fail.
-        let model_priced = r.unpriced.requests == 0 || crate::token_engine::is_priced(model);
-        emitter.notice(&unpriced_requests_notice(n, model, model_priced, r.unpriced.inference_geo.as_deref()));
+    let model_priced = crate::token_engine::is_priced(model);
+    if n == 0 {
+        // Priced in full. Requests at different geos already carry their own
+        // multipliers; the row keeps no single geo then.
+        cli.inference_geo = if r.mixed_geo { None } else { geo };
+        return (cli, r.all_usage());
     }
-    cli
+    if !model_priced && r.peer_unpriced.requests == 0 && priceable(geo.as_deref()) {
+        cli.inference_geo = geo;
+        return (cli, r.all_usage());
+    }
+    cli.usage_unreported = true;
+    cli.usage_unreported_journaled = true;
+    // The geo that can't be priced: on a priced model, the stage's own
+    // unpriced requests'; on one with none, the stage's geo (unknown, or
+    // mixed); else a consultation's.
+    let own = if model_priced {
+        r.unpriced.inference_geo.clone()
+    } else if !priceable(geo.as_deref()) {
+        geo
+    } else {
+        None
+    };
+    let unknown = own.or_else(|| r.peer_unpriced.inference_geo.clone());
+    emitter.notice(&unpriced_requests_notice(n, model, unknown.as_deref()));
+    let usage = r.stage_usage();
+    if usage == r.all_usage() {
+        // Nothing priced: the $0 row must never be re-priced as a whole.
+        cli.inference_geo = Some(unknown.unwrap_or_else(|| GEO_MIXED.to_string()));
+    }
+    (cli, usage)
 }
 
 #[cfg(test)]

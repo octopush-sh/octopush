@@ -1429,6 +1429,9 @@ impl Orchestrator {
         // so the spend ledger attributes and prices it to what ran. `None`
         // clears an earlier attempt's.
         self.db.lock().set_run_stage_ran_model(&stage.id, outcome.cli.ran_model.as_deref())?;
+        // An API stage's inference geography, for its DIRECT row (the
+        // re-pricer applies it). `None` clears an earlier attempt's.
+        self.db.lock().set_run_stage_inference_geo(&stage.id, outcome.cli.inference_geo.as_deref())?;
         // The tool calls Claude Code refused (journaled by the runner): the
         // stage reads "N tool calls refused". `0` clears an earlier attempt's.
         self.db.lock().set_run_stage_refused_calls(

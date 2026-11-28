@@ -914,6 +914,11 @@ impl Db {
         // when an attempt starts), so the ledger labels each attempt's row by
         // what that attempt did, not by an earlier one.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN attempt_usage_unreported INTEGER NOT NULL DEFAULT 0")?;
+        // #1259: an API stage attempt's inference geography, copied onto its
+        // DIRECT ledger row so the re-pricer applies the geo's multiplier
+        // (`runner::api_stage_booking`). NULL on older rows, CLI stages and
+        // stages whose provider reported no geo.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN inference_geo TEXT")?;
         // #682: the token totals the stage's CLI session had reported by the end
         // of its last attempt (JSON `{"session": id, "usage": SessionUsage}`,
         // Codex only) — the baseline a `codex exec resume` subtracts, since a
@@ -5665,20 +5670,16 @@ impl Db {
     /// the caller with an `app_meta` flag, so free local rows are not
     /// rescanned on every launch).
     ///
-    /// A DIRECT row of a stage flagged `usage_unreported` is left out: its
-    /// $0 means part of the stage's usage had no price (an unpriced sub-agent
-    /// model, an `inference_geo` Octopush doesn't know), not that the stage's
-    /// model lacked one, so pricing its tokens at that model's rate would
-    /// bill them at the standard rate.
+    /// Each row's `inference_geo` decides its multiplier in `plan_reprice`:
+    /// a geo it can't price (an unknown value, or a DIRECT row's
+    /// `token_engine::GEO_MIXED`) keeps the row unpriced.
     pub fn reprice_candidates(&self, include_legacy: bool) -> AppResult<Vec<RepriceCandidate>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
              FROM spend_events
              WHERE cost_usd = 0
                AND (cost_basis = 'unpriced' OR (?1 AND cost_basis = 'computed'))
-               AND (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) > 0
-               AND NOT (surface = 'direct' AND EXISTS (
-                   SELECT 1 FROM run_stages s WHERE s.id = spend_events.source_id AND s.usage_unreported != 0))",
+               AND (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) > 0",
         )?;
         let rows = stmt.query_map(params![include_legacy], RepriceCandidate::from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -7813,6 +7814,14 @@ impl Db {
         Ok(())
     }
 
+    /// Record an API stage attempt's inference geography (`None` clears an
+    /// earlier attempt's). Set before the attempt's completion is recorded,
+    /// so its DIRECT spend row carries it (`record_direct_spend`).
+    pub fn set_run_stage_inference_geo(&self, stage_id: &str, geo: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET inference_geo = ?2 WHERE id = ?1", params![stage_id, geo])?;
+        Ok(())
+    }
+
     /// The run's stages that ran on another model than they asked for:
     /// stage id → the model that ran.
     pub fn ran_models(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, String>> {
@@ -7881,13 +7890,15 @@ impl Db {
         // Stamp started_at the first time it goes running. A (re)start also
         // forgets the last attempt's context reading (#895): the new attempt's
         // first message brings its own, and the last attempt's unreported
-        // usage (#860): the sticky `usage_unreported` keeps it.
+        // usage (#860): the sticky `usage_unreported` keeps it. And its
+        // inference geo (#1259), which the new attempt sets again.
         self.conn.execute(
             "UPDATE run_stages SET status = ?2,
                 started_at = COALESCE(started_at, CASE WHEN ?2 = 'running' THEN ?3 ELSE started_at END),
                 context_tokens = CASE WHEN ?2 = 'running' THEN NULL ELSE context_tokens END,
                 context_window = CASE WHEN ?2 = 'running' THEN NULL ELSE context_window END,
-                attempt_usage_unreported = CASE WHEN ?2 = 'running' THEN 0 ELSE attempt_usage_unreported END
+                attempt_usage_unreported = CASE WHEN ?2 = 'running' THEN 0 ELSE attempt_usage_unreported END,
+                inference_geo = CASE WHEN ?2 = 'running' THEN NULL ELSE inference_geo END
              WHERE id = ?1",
             params![stage_id, status, now],
         )?;
@@ -8073,19 +8084,21 @@ impl Db {
         cache_creation_tokens: i64,
         cost_usd: f64,
     ) -> AppResult<()> {
-        let attr: Option<(String, Option<String>, String, Option<String>, bool)> = self
+        type Attr = (String, Option<String>, String, Option<String>, bool, Option<String>);
+        let attr: Option<Attr> = self
             .conn
             .query_row(
-                "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id, s.attempt_usage_unreported != 0
+                "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id,
+                        s.attempt_usage_unreported != 0, s.inference_geo
                  FROM run_stages s
                  JOIN runs r ON r.id = s.run_id
                  LEFT JOIN workspaces w ON w.id = r.workspace_id
                  WHERE s.id = ?1",
                 params![stage_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .optional()?;
-        let Some((workspace_id, project_id, model, mission_id, usage_unreported)) = attr else {
+        let Some((workspace_id, project_id, model, mission_id, usage_unreported, inference_geo)) = attr else {
             return Ok(()); // stage vanished — nothing to attribute
         };
         // Logbook: a stage that burned spend is active DIRECT work on the mission.
@@ -8124,7 +8137,10 @@ impl Db {
             origin: None,
             // A stage aggregates many requests.
             speed: None,
-            inference_geo: None,
+            // An API stage's geo (`set_run_stage_inference_geo`): the
+            // re-pricer applies it, and one it can't price keeps the row
+            // unpriced.
+            inference_geo,
         })
     }
 
@@ -8177,7 +8193,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, refused_calls = 0,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0,
                  context_tokens = NULL, context_window = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2
              WHERE id = ?1",
@@ -9759,8 +9775,10 @@ pub struct SpendEvent {
     /// when it wasn't reported or the row aggregates several requests.
     pub speed: Option<String>,
     /// Where the row's requests ran (`usage.inference_geo`: `"us"`,
-    /// `"global"`); NULL when the provider didn't say, and on rows that
-    /// aggregate requests (DIRECT stages).
+    /// `"global"`, or one Octopush can't price); NULL when the provider didn't
+    /// say. A DIRECT row takes its API stage's geo
+    /// (`runner::api_stage_booking`), `"mixed"` when its requests reported
+    /// different ones on a model with no price.
     pub inference_geo: Option<String>,
 }
 

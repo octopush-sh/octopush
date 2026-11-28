@@ -724,6 +724,10 @@ pub fn prices_at_speed(model: &str, base: Option<ModelPrices>, speed: Option<&st
 pub const GEO_US: &str = "us";
 /// `usage.inference_geo` of a globally routed request (the default).
 pub const GEO_GLOBAL: &str = "global";
+/// Stored as a DIRECT row's geo when the stage's requests reported different
+/// geos: one aggregate row can't take one multiplier, so the re-pricer, which
+/// knows no such geo, leaves it unpriced.
+pub const GEO_MIXED: &str = "mixed";
 
 /// `usage.inference_geo`, when the provider reported one.
 pub fn usage_inference_geo(usage: &serde_json::Value) -> Option<String> {
