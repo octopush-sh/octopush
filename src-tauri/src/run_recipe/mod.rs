@@ -474,6 +474,10 @@ pub struct ScriptRun {
     /// Project package-manager settings that can change what its calls run
     /// or where ([`pm_config`]): the file that has them. The recipe fails closed.
     pub pm_config: Option<String>,
+    /// When [`every`](Self::every): each `package.json` the workspace scan
+    /// found, by its path from the root, so its folder's files are all
+    /// fingerprinted ([`scope_dirs`]).
+    pub packages: Vec<String>,
 }
 
 impl ScriptRun {
@@ -967,6 +971,7 @@ pub fn recipe_run(root: &Path, recipe: &Recipe) -> ScriptRun {
         let (packages, cut) = workspace_packages(root);
         run.every = true;
         run.scan_cut = cut;
+        run.packages = packages.iter().map(|(path, _)| path.clone()).collect();
         for (path, pkg) in packages.iter().filter(|(path, _)| *path != own) {
             let Some(scripts) = pkg.get("scripts").and_then(Value::as_object) else { continue };
             for (name, body) in scripts {
@@ -1810,15 +1815,80 @@ const MAX_CONFIG_LINES: usize = 200;
 /// A file's digest for a snapshot: the start of its SHA-256, `missing`, or
 /// `a link, not read`.
 fn file_digest(path: &Path) -> String {
-    use sha2::{Digest, Sha256};
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => match std::fs::read(path) {
-            Ok(bytes) => Sha256::digest(&bytes).iter().take(8).map(|b| format!("{b:02x}")).collect(),
+            Ok(bytes) => short_digest(&bytes),
             Err(_) => "unreadable".to_string(),
         },
         Ok(_) => "a link, not read".to_string(),
         Err(_) => "missing".to_string(),
     }
+}
+
+/// The start of the SHA-256 of `bytes`, as hex. Pure.
+fn short_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `package.json` fields that say what `npm install` and the like
+/// install: a change to one is a dependency change.
+const DEPENDENCY_KEYS: &[&str] = &[
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "bundleDependencies",
+    "bundledDependencies",
+    "overrides",
+    "resolutions",
+    "pnpm",
+];
+
+/// Every folder whose files decide what `recipe`'s package-manager calls
+/// do, as (folder, its path from the root with a trailing `/`): each folder
+/// from the root down to the recipe's ([`config_dirs`]), then, when it
+/// fails closed, the folder of every other `package.json` it shows
+/// ([`ScriptRun::packages`]). Pure but for joining paths.
+pub fn scope_dirs(root: &Path, recipe: &Recipe, run: &ScriptRun) -> Vec<(PathBuf, String)> {
+    let mut dirs = config_dirs(root, recipe);
+    for path in &run.packages {
+        let at = path.strip_suffix("package.json").unwrap_or(path.as_str()).to_string();
+        if !dirs.iter().any(|(_, a)| *a == at) {
+            dirs.push((root.join(&at), at));
+        }
+    }
+    dirs
+}
+
+/// A `package.json` as lines a confirmation is bound to: a digest of its
+/// whole content (any byte changed is a change), then, to show what
+/// changed, a digest of each field (a dependency field as
+/// `package.json devDependencies: dependencies as of 1a2b…`) and each
+/// script's body. Nothing for a folder without one. Reads, runs nothing.
+fn package_lines(dir: &Path, at: &str) -> Vec<String> {
+    let path = dir.join("package.json");
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("{at}package.json: {}", file_digest(&path))];
+    let Some(pkg) = package_in(dir) else { return lines };
+    let Some(fields) = pkg.as_object() else { return lines };
+    for (key, value) in fields {
+        if key == "scripts" {
+            continue;
+        }
+        let digest = short_digest(value.to_string().as_bytes());
+        lines.push(if DEPENDENCY_KEYS.contains(&key.as_str()) {
+            format!("{at}package.json {key}{DEPENDENCIES}{digest}")
+        } else {
+            format!("{at}package.json field \"{key}\": {digest}")
+        });
+    }
+    if let Some(scripts) = fields.get("scripts").and_then(Value::as_object) {
+        lines.extend(scripts.iter().map(|(name, body)| format!("{at}package.json \"{name}\": {}", body.as_str().unwrap_or("(not text)"))));
+    }
+    lines
 }
 
 /// A settings line as it may be shown and kept: a value under a name that
@@ -1860,18 +1930,20 @@ pub fn reaches_package_manager(root: &Path, recipe: &Recipe) -> bool {
 }
 
 /// The package manager's settings `recipe` reads, as lines, in every folder
-/// from the workspace root down to its own ([`config_dirs`]), each line led
+/// from the workspace root down to its own, and every other package's
+/// folder it shows when it fails closed ([`scope_dirs`]), each line led
 /// by the folder's path: `packageManager` and the `workspaces` field, each
 /// lockfile with a digest of its content (`package-lock.json: dependencies
 /// as of 1a2b…`), then each settings file with its digest and its lines
 /// (secrets redacted, [`config_line`]). None for a recipe that reaches no
 /// package manager. The user's global settings aren't read.
 pub fn recipe_reads(root: &Path, recipe: &Recipe) -> Vec<String> {
-    if !reaches_package_manager(root, recipe) {
+    let run = recipe_run(root, recipe);
+    if !uses_package_manager(recipe) && run.scripts.is_empty() {
         return Vec::new();
     }
     let mut lines = Vec::new();
-    for (dir, at) in config_dirs(root, recipe) {
+    for (dir, at) in scope_dirs(root, recipe, &run) {
         let pkg = package_in(&dir);
         if let Some(pm) = pkg.as_ref().and_then(|p| p.get("packageManager")).and_then(Value::as_str) {
             lines.push(format!("{at}packageManager: {pm}"));
@@ -1900,8 +1972,9 @@ pub fn recipe_reads(root: &Path, recipe: &Recipe) -> Vec<String> {
 
 /// Everything that decides what a recipe does, one line each: its own
 /// fields, every package script it reaches (followed through the scripts
-/// they call), each project file it runs with its digest, its folder's
-/// `package.json` scripts, and the package manager's settings
+/// they call), each project file it runs with its digest, every
+/// `package.json` in scope by its whole content ([`package_lines`]), and
+/// the package manager's settings
 /// ([`recipe_reads`]: `packageManager`, the lockfile, `.npmrc`,
 /// `.yarnrc.yml`, `.pnpmfile.cjs`…). What a confirmation is bound to: any
 /// change here, a script body edited or an `.npmrc` added, is a change of
@@ -1929,18 +2002,12 @@ pub fn execution_lines(root: &Path, recipe: &Recipe) -> Vec<String> {
     if run.too_deep {
         lines.push(format!("scripts nest deeper than {MAX_SCRIPT_DEPTH} levels"));
     }
-    // Every script body of the package (and the workspace root's), followed
-    // or not: any edit anywhere is a change of what may run.
-    let mut packages = vec![(dir.clone(), "")];
-    if recipe.cwd != "." {
-        packages.push((root.to_path_buf(), "workspace root "));
-    }
-    for (at, prefix) in packages {
-        if let Some(scripts) = package_in(&at).as_ref().and_then(|p| p.get("scripts")).and_then(Value::as_object) {
-            lines.extend(
-                scripts.iter().map(|(name, body)| format!("{prefix}package.json \"{name}\": {}", body.as_str().unwrap_or("(not text)"))),
-            );
-        }
+    // The whole content of every package.json in scope, from the root down
+    // to its folder and every one shown when it fails closed, with each
+    // field and script body to show what changed: a dependency added, a
+    // script edited off the chain, any byte, is a change of what may run.
+    for (at_dir, at) in scope_dirs(root, recipe, &run) {
+        lines.extend(package_lines(&at_dir, &at));
     }
     lines.extend(recipe_reads(root, recipe));
     lines
@@ -2067,11 +2134,17 @@ pub fn report(
             } else {
                 if let Some(k) = &kept {
                     changed = changed_lines(&k.lines, &now.lines);
-                    // A lockfile that changed says so first, in words.
-                    let locks: Vec<String> = changed
-                        .iter()
-                        .filter_map(|l| l.strip_prefix("+ ").and_then(|l| l.split_once(DEPENDENCIES)).map(|(path, _)| path.to_string()))
-                        .collect();
+                    // A lockfile or a dependency field that changed says so
+                    // first, in words.
+                    let mut locks: Vec<String> = Vec::new();
+                    for line in &changed {
+                        let line = line.strip_prefix("+ ").or_else(|| line.strip_prefix("- ")).unwrap_or(line.as_str());
+                        if let Some((path, _)) = line.split_once(DEPENDENCIES) {
+                            if !locks.iter().any(|l| l == path) {
+                                locks.push(path.to_string());
+                            }
+                        }
+                    }
                     if !locks.is_empty() {
                         changed.insert(0, format!("dependencies changed ({})", locks.join(", ")));
                     }
@@ -3027,5 +3100,44 @@ mod tests {
             std::fs::write(ws.path().join(lock), "b").unwrap();
             assert_ne!(fingerprint(ws.path(), &chosen), before, "{lock}");
         }
+    }
+
+    #[test]
+    fn a_dependency_added_to_package_json_drops_the_confirmation() {
+        let pkg = r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg), (RUN_FILE, r#"{"version":1,"kind":"web-dev","command":"npm run dev","port":"workspace"}"#)]);
+        let root = ws.path();
+        let chosen = load_saved(root).unwrap().unwrap();
+        let kept = serde_json::to_string(&confirmation(root, &chosen)).unwrap();
+        assert!(report(root, "w-dep", None, None, Some(kept.as_str())).saved.is_some());
+        // A dependency added, the scripts untouched: `npm install` would install it.
+        std::fs::write(root.join("package.json"), r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6","left-pad":"1"}}"#).unwrap();
+        let r = report(root, "w-dep", None, None, Some(kept.as_str()));
+        assert!(r.saved.is_none() && r.suggested.is_some());
+        assert_eq!(r.changed.first().map(String::as_str), Some("dependencies changed (package.json devDependencies)"), "{:?}", r.changed);
+        assert!(r.changed.iter().any(|l| l.starts_with("- package.json devDependencies: dependencies as of ")), "{:?}", r.changed);
+        assert!(r.changed.iter().any(|l| l.starts_with("+ package.json: ")), "{:?}", r.changed);
+        // Any byte counts: another field, or only whitespace.
+        for text in [r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"},"config":{"port":"1"}}"#.to_string(), format!("{pkg}\n")] {
+            std::fs::write(root.join("package.json"), &text).unwrap();
+            assert!(report(root, "w-dep", None, None, Some(kept.as_str())).saved.is_none(), "{text}");
+        }
+        std::fs::write(root.join("package.json"), pkg).unwrap();
+        assert!(report(root, "w-dep", None, None, Some(kept.as_str())).saved.is_some(), "put back, it is chosen again");
+        // A recipe in a folder answers to every package.json up to the root.
+        let ws = tree(&[("package.json", r#"{"devDependencies":{"vite":"6"}}"#), ("apps/web/package.json", pkg)]);
+        let mut web = Recipe::new(RecipeKind::WebDev, "x", "apps/web").command("npm run dev");
+        web.port = Some(WORKSPACE_PORT);
+        let before = fingerprint(ws.path(), &web);
+        std::fs::write(ws.path().join("package.json"), r#"{"devDependencies":{"vite":"6","left-pad":"1"}}"#).unwrap();
+        assert_ne!(fingerprint(ws.path(), &web), before);
+        // One that fails closed answers to every package.json it shows.
+        let ws = tree(&[("package.json", pkg), (".npmrc", "workspace=api\n"), ("packages/api/package.json", r#"{"dependencies":{"a":"1"}}"#)]);
+        let mut own = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev");
+        own.port = Some(WORKSPACE_PORT);
+        assert_eq!(recipe_run(ws.path(), &own).packages, ["package.json", "packages/api/package.json"]);
+        let before = fingerprint(ws.path(), &own);
+        std::fs::write(ws.path().join("packages/api/package.json"), r#"{"dependencies":{"a":"2"}}"#).unwrap();
+        assert_ne!(fingerprint(ws.path(), &own), before);
     }
 }
