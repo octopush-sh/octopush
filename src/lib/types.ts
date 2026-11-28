@@ -430,6 +430,23 @@ export interface McpServerStatus {
   state: "connected" | "idle" | "failed";
   tools: number | null;
   reason: string | null;
+  /** The skills it lists over MCP's skills extension, by label (absent
+   *  when it serves none, isn't connected, or its first listing hasn't
+   *  ended). */
+  skills?: McpSkillInfo[];
+}
+
+/** A skill an MCP server lists (`skills/list`), shown as `server:label`. */
+export interface McpSkillInfo {
+  server: string;
+  /** Its `frontmatter.name`. */
+  name: string;
+  /** Its name, or its skill path (`acme/billing/refunds`) when another
+   *  skill of the same server has that name. */
+  label: string;
+  /** Its `SKILL.md` URI: with the server, the skill's identity. */
+  uri: string;
+  description: string;
 }
 
 /** A server a worktree's own `.claude/mcp.json` defines (#1245), as its
