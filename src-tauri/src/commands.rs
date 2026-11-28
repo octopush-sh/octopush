@@ -3880,6 +3880,8 @@ pub async fn update_run_stage(
     max_iterations: Option<i64>,
     loop_mode: Option<String>,
 ) -> AppResult<()> {
+    // A model that runs on Codex in a mission that ships nothing (#1275).
+    crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;
     state.db.lock().update_run_stage(
         &run_id,
         &stage_id,

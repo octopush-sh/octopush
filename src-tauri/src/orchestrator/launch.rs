@@ -158,3 +158,24 @@ pub(crate) fn refuse_in_ship_nothing(db: &Mutex<Db>, run_id: &str) -> AppResult<
     }
     Ok(())
 }
+
+/// An edit that gives stage `stage_id` of run `run_id` the model
+/// `agent_model` (the director's hot edit, a re-run's patch) is refused in a
+/// mission that ships nothing when the stage then couldn't run there
+/// ([`ship_nothing_stage_refusal`]: a model that runs on Codex), with that
+/// reason (#1275). The stage is checked again right before it launches.
+pub(crate) fn refuse_edit_in_ship_nothing(db: &Mutex<Db>, run_id: &str, stage_id: &str, agent_model: Option<&str>) -> AppResult<()> {
+    let Some(model) = agent_model else { return Ok(()) };
+    let db = db.lock();
+    let Some(run) = db.get_run(run_id)? else { return Ok(()) };
+    if !crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&run.workspace_id)) {
+        return Ok(());
+    }
+    let Some(mut stage) = db.list_run_stages(run_id)?.into_iter().find(|s| s.id == stage_id) else { return Ok(()) };
+    stage.agent_model = model.to_string();
+    let role = db.get_role(&stage.role);
+    match ship_nothing_stage_refusal(&stage, &role) {
+        Some(why) => Err(AppError::Other(why)),
+        None => Ok(()),
+    }
+}

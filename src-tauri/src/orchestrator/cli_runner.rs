@@ -3736,6 +3736,11 @@ impl CliRunner {
         // or not at all. Codex stages are refused before the drive.
         let guarded = ctx.ships_nothing && dialect == CliDialect::Claude;
         if guarded {
+            // The guard fails closed only where Claude Code blocks a call
+            // whose hook fails (`onFailure: "block"`).
+            if let Some(why) = crate::ship_guard::version_refusal(cli_version.as_ref().and_then(|v| v.version.as_deref())) {
+                return Ok(failed_stage(&format!("{SHIP_GUARD_UNAVAILABLE} ({why}).")));
+            }
             let ready = tokio::task::spawn_blocking(|| -> Result<std::path::PathBuf, String> {
                 if crate::agent_adapter::managed_hooks_restricted() {
                     return Err("a managed Claude Code policy on this Mac allows only managed hooks, or turns hooks off".into());

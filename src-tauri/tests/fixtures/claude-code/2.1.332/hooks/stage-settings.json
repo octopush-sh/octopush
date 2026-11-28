@@ -9,7 +9,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "'/Applications/Octopush.app/Contents/MacOS/octopush-mcp' guard"
+            "command": "'/Applications/Octopush.app/Contents/MacOS/octopush-mcp' guard",
+            "onFailure": "block",
+            "timeout": 60
           }
         ]
       }

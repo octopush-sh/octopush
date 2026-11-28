@@ -295,6 +295,15 @@ pub fn mcp_skip_reason(api: bool, headless: bool, routine: bool) -> Option<&'sta
 }
 
 /// Drives runs: one stage at a time, pausing at checkpoints.
+/// How often a batch launched outside the ship-nothing posture checks
+/// whether its workspace's mission came to ship nothing (#1275).
+const POSTURE_WATCH_SECS: u64 = 2;
+
+/// The journal line of a stage stopped because its workspace's mission came
+/// to ship nothing while it ran (#1275).
+pub const POSTURE_TIGHTENED: &str = "stopped: this workspace's mission now ships nothing, and this stage started \
+     without its checks; the run is paused, and its next drive meets them";
+
 pub struct Orchestrator {
     db: Arc<Mutex<Db>>,
     events: Arc<dyn EventSink>,
@@ -1264,6 +1273,15 @@ impl Orchestrator {
             // A mission that ships nothing (#1238): its CLI stages start
             // behind the process barrier.
             let ships_nothing = mission.as_ref().is_some_and(|m| crate::mission::ships_nothing(&m.intent, &m.git_isolation));
+            // Every stage is checked again right before it launches (#1275):
+            // the drive's own check ran when it started, and a pending stage
+            // can be edited since (a model that runs on Codex).
+            if ships_nothing {
+                let role = self.db.lock().get_role(&stage.role);
+                if let Some(why) = crate::orchestrator::launch::ship_nothing_stage_refusal(stage, &role) {
+                    return Err(AppError::Other(why));
+                }
+            }
             let git_isolation = mission
                 .as_ref()
                 .map(|m| m.git_isolation.clone())
@@ -2208,12 +2226,26 @@ impl Orchestrator {
             // run currently has in flight.
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.cancels.lock().insert(run_id.to_string(), Arc::clone(&cancel));
+            // A batch launched outside the ship-nothing posture is stopped if
+            // the workspace's mission comes to ship nothing while it runs
+            // (#1275): its stages carry none of the posture's gates, so the
+            // run pauses for recovery and its next drive meets them.
+            let tightened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watch = self.watch_posture(&run.workspace_id, &cancel, &tightened);
             let results = futures_util::future::join_all(
                 batch
                     .iter()
                     .map(|s| self.run_stage_once(&run, s, Arc::clone(&cancel), spend_limit)),
             )
             .await;
+            if let Some(watch) = watch {
+                watch.abort();
+            }
+            if tightened.load(std::sync::atomic::Ordering::Relaxed) {
+                for s in &batch {
+                    self.journal_notice(run_id, &s.id, POSTURE_TIGHTENED);
+                }
+            }
             self.cancels.lock().remove(run_id);
             self.emit_run_update(run_id);
 
@@ -2975,6 +3007,9 @@ impl Orchestrator {
                 "this run is executing in the background — stop it first".into(),
             ));
         }
+        // A re-run that would put the stage on Codex in a mission that ships
+        // nothing (#1275).
+        crate::orchestrator::launch::refuse_edit_in_ship_nothing(&self.db, run_id, stage_id, patch.and_then(|p| p.agent_model.as_deref()))?;
         let guard =
             self.claim_active(run_id, "this run is executing — stop the current stage first")?;
         let result = self.prepare_rerun_locked(run_id, stage_id, patch);
@@ -3136,6 +3171,38 @@ impl Orchestrator {
     /// Signal the run's in-flight stages (if any) to stop. Each substrate
     /// halts at its next cancel check; the stages land as failed in the
     /// existing halt-recovery flow. No-op when nothing is in flight.
+    /// While a batch launched outside the ship-nothing posture runs, check
+    /// every [`POSTURE_WATCH_SECS`] whether workspace `workspace_id`'s
+    /// mission has come to ship nothing (#1275); if it has, raise the batch's
+    /// `cancel` flag, as Stop does, and `tightened`. `None` when the batch
+    /// launched in the posture already. The caller aborts the task once the
+    /// batch is done. Runs in the app and in the detached worker alike.
+    fn watch_posture(
+        &self,
+        workspace_id: &str,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        tightened: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let ships = |db: &Mutex<Db>, ws: &str| crate::permissions::mission_ships_nothing(&db.lock().active_mission_for_workspace(ws));
+        if ships(&self.db, workspace_id) {
+            return None;
+        }
+        let (db, ws, cancel, tightened) = (Arc::clone(&self.db), workspace_id.to_string(), Arc::clone(cancel), Arc::clone(tightened));
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(POSTURE_WATCH_SECS)).await;
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if ships(&db, &ws) {
+                    tightened.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+        }))
+    }
+
     pub fn stop_current_stage(&self, run_id: &str) -> AppResult<()> {
         if let Some(flag) = self.cancels.lock().get(run_id) {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);

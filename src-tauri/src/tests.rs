@@ -5803,6 +5803,134 @@ mod orchestrator_tests {
         assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
     }
 
+    /// A runner that, while the first stage runs, edits the next pending
+    /// stage onto a Codex model at the database (as a hot edit landing
+    /// mid-run would), and counts the stages it was asked to run.
+    struct SwitchingRunner {
+        db: Arc<Mutex<Db>>,
+        run_id: String,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for SwitchingRunner {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            self.ran.lock().push(stage.role.clone());
+            if stage.position == 0 {
+                let next = self.db.lock().list_run_stages(&self.run_id).unwrap()[1].id.clone();
+                self.db.lock().update_run_stage(&self.run_id, &next, None, None, Some("gpt-5-codex"), None, None).unwrap();
+            }
+            MockRunner.run(stage, input, ctx).await
+        }
+    }
+
+    /// Each stage is checked again right before it launches (#1275): a
+    /// pending stage switched onto Codex mid-run fails with the reason and
+    /// never reaches its runner, and the run pauses.
+    #[tokio::test]
+    async fn a_stage_switched_onto_codex_mid_run_doesnt_launch() {
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let runner = SwitchingRunner { db: Arc::clone(&db), run_id: run_id.clone(), ran: Arc::clone(&ran) };
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let stages = db.lock().list_run_stages(&run_id).unwrap();
+        assert_eq!(stages[1].status, "failed");
+        assert!(stages[1].error.as_deref().unwrap_or_default().contains("runs on Codex"), "{:?}", stages[1].error);
+        assert_eq!(*ran.lock(), vec!["plan".to_string()], "the Codex stage never reached its runner");
+    }
+
+    /// In a mission that ships nothing an edit that would put a stage on
+    /// Codex is refused (#1275), the director's hot edit and a re-run's
+    /// patch alike; other edits, and the same edit elsewhere, go through.
+    #[tokio::test]
+    async fn an_edit_onto_codex_is_refused_in_a_mission_that_ships_nothing() {
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let pending = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let done = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
+        assert_eq!(orch.run_to_pause(&done).await.unwrap(), RunStatus::Completed);
+        let stage_of = |run: &str| db.lock().list_run_stages(run).unwrap()[0].id.clone();
+        let edit = |model: &str| crate::orchestrator::launch::refuse_edit_in_ship_nothing(&db, &pending, &stage_of(&pending), Some(model));
+        assert!(edit("gpt-5-codex").is_ok(), "a mission that delivers");
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        assert!(edit("gpt-5-codex").unwrap_err().to_string().contains("runs on Codex"));
+        assert!(edit("claude-opus-5").is_ok());
+        assert!(crate::orchestrator::launch::refuse_edit_in_ship_nothing(&db, &pending, &stage_of(&pending), None).is_ok());
+        let patch = crate::orchestrator::types::StageRerunPatch {
+            checkpoint: None,
+            instructions: None,
+            agent_model: Some("gpt-5-codex".into()),
+            max_iterations: None,
+            loop_mode: None,
+        };
+        let err = orch.prepare_rerun(&done, &stage_of(&done), Some(&patch)).unwrap_err().to_string();
+        assert!(err.contains("runs on Codex"), "{err}");
+        let commands = include_str!("commands.rs");
+        assert!(commands.contains("crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;"));
+    }
+
+    /// A stage launched before its workspace's mission came to ship nothing
+    /// is stopped once it does (#1275): the run pauses for recovery and the
+    /// journal says why.
+    #[tokio::test]
+    async fn a_stage_running_when_the_posture_tightens_is_stopped() {
+        /// Runs until its cancel flag is raised (up to 30 s).
+        struct PatientRunner {
+            captured: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRunner for PatientRunner {
+            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                *self.captured.lock() = Some(Arc::clone(&ctx.cancel));
+                for _ in 0..3000 {
+                    if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let mut out = MockRunner.run(stage, input, ctx).await?;
+                out.status = StageStatus::Failed;
+                out.error = Some(crate::orchestrator::runner::unfinished_stage_error(true, 25));
+                Ok(out)
+            }
+        }
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Stoppable", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(PatientRunner { captured: Arc::clone(&captured) })));
+        let drive = tokio::spawn({
+            let orch = Arc::clone(&orch);
+            let rid = run_id.clone();
+            async move { orch.run_to_pause(&rid).await }
+        });
+        let flag = loop {
+            if let Some(f) = captured.lock().clone() {
+                break f;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(15), drive).await.expect("the stage was stopped").unwrap().unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+        let stage = db.lock().list_run_stages(&run_id).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        let journal = db.lock().list_stage_log(&stage.id).unwrap().join("\n");
+        assert!(journal.contains("now ships nothing"), "{journal}");
+    }
+
     #[tokio::test]
     async fn stop_current_stage_without_inflight_stage_is_a_noop() {
         let (db, _ws) = db_with_workspace();

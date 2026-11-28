@@ -2748,11 +2748,23 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let mcp = rec.json("hooks/pre-tool-use-mcp.json");
     let reply: Value = serde_json::from_str(&crate::ship_guard::reply_for(&mcp.to_string()).expect("refused")).unwrap();
     assert_eq!(reply["hookSpecificOutput"]["permissionDecisionReason"], crate::ship_guard::MCP_REFUSED);
-    // The settings a guarded stage starts with.
+    // A Monitor command is a command; a Monitor WebSocket and a tool that
+    // reaches beyond the machine are refused.
+    let reason = |rel: &str| -> Value {
+        let call = rec.json(rel);
+        let reply: Value = serde_json::from_str(&crate::ship_guard::reply_for(&call.to_string()).unwrap_or_else(|| panic!("[{}] not refused", rec.label(rel)))).unwrap();
+        assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny", "[{}]", rec.label(rel));
+        reply["hookSpecificOutput"]["permissionDecisionReason"].clone()
+    };
+    assert_eq!(reason("hooks/pre-tool-use-monitor-command.json"), rec.json("hooks/pre-tool-use-deny.json")["hookSpecificOutput"]["permissionDecisionReason"]);
+    assert_eq!(reason("hooks/pre-tool-use-monitor-ws.json"), crate::ship_guard::SOCKET_REFUSED);
+    assert_eq!(reason("hooks/pre-tool-use-remote-trigger.json"), crate::ship_guard::TOOL_REFUSED);
+    // The settings a guarded stage starts with: the hook fails closed.
     let mut args = build_cli_args("claude-sonnet-5-5", "sys", 10, false);
     let command = crate::ship_guard::hook_command(Path::new("/Applications/Octopush.app/Contents/MacOS/octopush-mcp"));
     assert!(crate::ship_guard::guard_args(&command, &mut args));
     let at = args.iter().position(|a| a == "--settings").expect("--settings");
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
+    assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
 }

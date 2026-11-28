@@ -359,8 +359,17 @@ impl Barrier {
         }
     }
 
+    /// `GIT_SSH_COMMAND` behind the barrier: the ssh shim, shell-quoted (git
+    /// runs it through the shell), so even a git named by its full path
+    /// reaches another machine only for a fetch: a push's `git-receive-pack`
+    /// is refused, whatever the remote's `pushurl` or `core.sshCommand`
+    /// says (the variable outranks both).
+    pub fn ssh_command(&self) -> String {
+        sh_quote(&self.bin.join("ssh").to_string_lossy())
+    }
+
     /// The variables a spawn sets: PATH with the shims first ([`Self::path`]),
-    /// the askpass refuser, the package script shell
+    /// `GIT_SSH_COMMAND` ([`Self::ssh_command`]), the askpass refuser, the package script shell
     /// (`npm_config_script_shell`, which npm, pnpm and Yarn 1 run a script
     /// in), and git's hardening and the push rewrite after the `count`
     /// `GIT_CONFIG_*` entries its environment holds already.
@@ -371,6 +380,7 @@ impl Barrier {
             ("GIT_ASKPASS".to_string(), askpass.clone()),
             ("SSH_ASKPASS".to_string(), askpass),
             (SCRIPT_SHELL_ENV.to_string(), self.script_shell.to_string_lossy().into_owned()),
+            ("GIT_SSH_COMMAND".to_string(), self.ssh_command()),
         ];
         env.extend(git_env(count));
         env
@@ -429,6 +439,7 @@ impl Barrier {
         env.insert(BIN_ENV.to_string(), self.bin.to_string_lossy().into_owned());
         env.insert(ASKPASS_ENV.to_string(), self.askpass.to_string_lossy().into_owned());
         env.insert(SCRIPT_SHELL_KEPT_ENV.to_string(), self.script_shell.to_string_lossy().into_owned());
+        env.insert(SSH_KEPT_ENV.to_string(), self.ssh_command());
         env
     }
 
@@ -442,9 +453,10 @@ impl Barrier {
         let ensure: String = git_pairs().iter().map(|(k, v)| format!("__octo_gc {} {}; ", sh_quote(k), sh_quote(v))).collect();
         vec![
             format!(
-                "\\builtin export PATH={}:\"$PATH\" GIT_ASKPASS={askpass} SSH_ASKPASS={askpass} {SCRIPT_SHELL_ENV}={}",
+                "\\builtin export PATH={}:\"$PATH\" GIT_ASKPASS={askpass} SSH_ASKPASS={askpass} {SCRIPT_SHELL_ENV}={} GIT_SSH_COMMAND={}",
                 sh_quote(&self.bin.to_string_lossy()),
-                sh_quote(&self.script_shell.to_string_lossy())
+                sh_quote(&self.script_shell.to_string_lossy()),
+                sh_quote(&self.ssh_command())
             ),
             format!("\\builtin unset {} 2>/dev/null; true", SCRUBBED.join(" ")),
             "__octo_gc() { local i=0 n=\"${GIT_CONFIG_COUNT:-0}\" k v; case \"$n\" in ''|*[!0-9]*) n=0;; esac; \
@@ -1084,6 +1096,8 @@ const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
 /// The variable the zsh startup files read the package script shell from.
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
+/// The variable the zsh startup files read `GIT_SSH_COMMAND` from.
+const SSH_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SSH";
 
 /// npm's `script-shell` setting as a variable, which npm, pnpm and Yarn 1
 /// read ahead of any `.npmrc`.
@@ -1130,7 +1144,8 @@ fn zsh_finish() -> String {
          if [[ -n ${BIN_ENV} ]]; then path=(\"${BIN_ENV}\" \"${{(@)path:#${BIN_ENV}}}\"); builtin export PATH; fi\n\
          builtin unset {} 2>/dev/null\n\
          if [[ -n ${ASKPASS_ENV} ]]; then builtin export GIT_ASKPASS=${ASKPASS_ENV} SSH_ASKPASS=${ASKPASS_ENV}; fi\n\
-         if [[ -n ${SCRIPT_SHELL_KEPT_ENV} ]]; then builtin export {SCRIPT_SHELL_ENV}=${SCRIPT_SHELL_KEPT_ENV}; fi\n",
+         if [[ -n ${SCRIPT_SHELL_KEPT_ENV} ]]; then builtin export {SCRIPT_SHELL_ENV}=${SCRIPT_SHELL_KEPT_ENV}; fi\n\
+         if [[ -n ${SSH_KEPT_ENV} ]]; then builtin export GIT_SSH_COMMAND=${SSH_KEPT_ENV}; fi\n",
         SCRUBBED.join(" ")
     )
 }
@@ -1861,6 +1876,70 @@ mod tests {
         assert!(commands.contains("state.pty.lock().restart_or_attach("));
         assert!(include_str!("lib.rs").contains("crate::commands::restart_unheld_terminals(&handle);"));
         let _ = client.remove("term-1");
+    }
+
+    /// A git named by its full path pushes neither over ssh nor with a saved
+    /// credential (#1275 review): `GIT_SSH_COMMAND` names the ssh shim in
+    /// every barrier environment, which outranks a remote's ssh `pushurl`
+    /// host and the config's `core.sshCommand`, and the shim refuses
+    /// `git-receive-pack`; over https the empty credential helper keeps a
+    /// saved credential away, and the token is gone. Without the barrier
+    /// the config's ssh command runs and the helper hands its password out.
+    #[test]
+    fn a_git_by_full_path_pushes_neither_over_ssh_nor_with_a_saved_credential() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo();
+        let real = r.real_git();
+        let executable = |path: &Path, body: String| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let ssh_ran = r.ws.join("ssh-ran");
+        let fake_ssh = r.ws.join("fake-ssh");
+        executable(&fake_ssh, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ssh_ran.display()));
+        git(&r.ws, &["config", "remote.origin.pushurl", "ssh://git@ssh.example.invalid/sample/project.git"]);
+        git(&r.ws, &["config", "core.sshCommand", fake_ssh.to_str().unwrap()]);
+        let (ok, out) = r.run(&format!("'{}' push origin main", real.display()));
+        assert!(!ok && out.contains("Octopush refused `ssh`"), "{out}");
+        assert!(!ssh_ran.exists() && !r.pushed(), "{out}");
+        let (_, out) = r.run("printf %s \"$GIT_SSH_COMMAND\"");
+        assert_eq!(out, r.barrier.ssh_command());
+        // Without the barrier, the config's ssh command runs.
+        Command::new(&real)
+            .args(["push", "origin", "main"])
+            .current_dir(&r.ws)
+            .env_remove("GIT_SSH_COMMAND")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(ssh_ran.exists(), "the test's ssh config is real");
+        // Over https: a helper the repository's config names, holding a
+        // password, isn't asked, and no token is in the environment.
+        let helper_ran = r.ws.join("helper-ran");
+        let helper = r.ws.join("helper");
+        executable(&helper, format!("#!/bin/sh\ntouch '{}'\necho username=sample-user\necho password=ghp_saved_token\n", helper_ran.display()));
+        git(&r.ws, &["config", "credential.helper", &format!("!{}", helper.display())]);
+        let fill = "printf 'protocol=https\\nhost=example.com\\n\\n' |";
+        let (_, out) = r.run(&format!("{fill} GIT_TERMINAL_PROMPT=0 '{}' credential fill", real.display()));
+        assert!(!out.contains("ghp_saved_token") && !helper_ran.exists(), "{out}");
+        let (_, out) = r.run("printf '%s|%s' \"${GITHUB_TOKEN-unset}\" \"${GH_TOKEN-unset}\"");
+        assert_eq!(out, "unset|unset");
+        let mut plain = Command::new(&real);
+        plain
+            .args(["credential", "fill"])
+            .current_dir(&r.ws)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = plain.spawn().unwrap();
+        {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(b"protocol=https\nhost=example.com\n\n").unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ghp_saved_token"), "the test's helper is real");
     }
 
     /// A spawn behind the barrier has no token, the askpass refuser, and the
