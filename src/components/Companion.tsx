@@ -229,6 +229,7 @@ export function Companion({
             <CompanionContext
               {...contextProps}
               workspaceId={workspaceId ?? undefined}
+              projectId={workspace?.projectId ?? project?.id ?? undefined}
               worktreePath={workspace?.worktreePath ?? undefined}
               onOpenLogbook={onOpenLogbook}
             />

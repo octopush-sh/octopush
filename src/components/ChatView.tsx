@@ -12,6 +12,8 @@ interface Props {
    *  its keys only then. */
   active?: boolean;
   onOpenSettings?: () => void;
+  /** Open Settings › Budgets (the Composer's budget line). */
+  onOpenBudgets?: () => void;
   /** Open a file (relative or absolute) in the in-app editor. When provided,
    *  WRITE tool cards show an "Open in editor" button, and bare file paths
    *  rendered in chat messages become clickable links. */
@@ -31,6 +33,7 @@ export function ChatView({
   workspacePath,
   active = true,
   onOpenSettings,
+  onOpenBudgets,
   onOpenInEditor,
   onRunInTerminal,
 }: Props) {
@@ -48,7 +51,7 @@ export function ChatView({
       />
       <LiveProcessPanel workspaceId={workspaceId} />
       <div className="shrink-0 border-t border-octo-hairline bg-octo-panel">
-        <Composer workspaceId={workspaceId} workspacePath={workspacePath} />
+        <Composer workspaceId={workspaceId} workspacePath={workspacePath} onOpenBudgets={onOpenBudgets} />
       </div>
     </div>
   );

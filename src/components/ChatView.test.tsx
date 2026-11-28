@@ -74,6 +74,7 @@ function resetStore() {
     streamSinceByWs: {},
     streamBufferByWs: {},
     errorByWs: {},
+    budgetCapByWs: {},
     liveToolsByWs: {},
     threadsByWs: {},
     activeThreadByWs: {},
@@ -964,39 +965,104 @@ describe("ChatView — budget error and override", () => {
     resetStore();
   });
 
-  it("shows BudgetErrorBlock with Override button when error is budget cap message", () => {
-    useChatStore.setState({
-      errorByWs: { "ws-1": BUDGET_CAP_MSG },
-    });
-    render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
-    expect(screen.getByText(/Budget cap reached/i)).toBeTruthy();
-    expect(screen.getByText(/Override for this turn/i)).toBeTruthy();
+  const textarea = () => screen.getByPlaceholderText(/Ask anything/i) as HTMLTextAreaElement;
+  const daily = (scopeType: "global" | "project" | "workspace", scopeId: string, limitUsd = 0.1) => ({
+    scopeType, scopeId, period: "daily" as const, limitUsd, updatedAt: "",
   });
 
-  it("Override button enables override and clears error", async () => {
-    useChatStore.setState({
-      errorByWs: { "ws-1": BUDGET_CAP_MSG },
+  it("a reached cap is a quiet line beside the Composer naming its scope, not an alarm in the empty canvas (#1309)", async () => {
+    // The global cap is spent; the workspace's own cap has room. The line
+    // names the global one, and the new conversation keeps its empty state.
+    useBudgetsStore.setState({
+      budgets: [daily("global", ""), daily("workspace", "ws-1")],
+      spend: {
+        "global::daily": { costUsd: 0.12, tokens: 1 },
+        "workspace:ws-1:daily": { costUsd: 0, tokens: 0 },
+      },
+    });
+    useChatStore.setState({ errorByWs: { "ws-1": BUDGET_CAP_MSG } });
+    render(<ChatView workspaceId="ws-1" workspacePath="/tmp" onOpenBudgets={() => {}} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Today's global cap of $0.10 is spent.");
+    expect(screen.getByRole("button", { name: "Raise the cap" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Send this turn anyway" })).toBeTruthy();
+    expect(screen.queryByText(/Budget cap reached/i)).toBeNull();
+    expect(screen.queryByText(/The turn ended on an error/i)).toBeNull();
+    expect(screen.getByText(/Ask anything — Octopush will read files/i)).toBeTruthy();
+  });
+
+  it("a cap that isn't reached never blocks", async () => {
+    useBudgetsStore.setState({
+      budgets: [daily("global", "")],
+      spend: { "global::daily": { costUsd: 0, tokens: 0 } },
     });
     render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(false);
+  });
 
-    const overrideBtn = screen.getByText(/Override for this turn/i);
+  it("a refusal no longer blocks once its cap is raised, or the day rolls over", async () => {
+    const { periodKey } = await import("../lib/budgetCaps");
+    const refused = (key: string) => ({
+      "ws-1": { scope: "global" as const, scopeId: "", period: "daily" as const, spentUsd: 0.12, limitUsd: 0.1, periodKey: key },
+    });
+    // Refused today at $0.10; the cap was raised to $1.00 since.
+    useBudgetsStore.setState({
+      budgets: [daily("global", "", 1)],
+      spend: { "global::daily": { costUsd: 0.12, tokens: 1 } },
+    });
+    useChatStore.setState({ errorByWs: { "ws-1": BUDGET_CAP_MSG }, budgetCapByWs: refused(periodKey("daily", new Date())) });
+    const { unmount } = render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(false);
+    unmount();
+
+    // Refused yesterday at the same $0.10 cap; nothing spent today yet.
+    useBudgetsStore.setState({ budgets: [daily("global", "")], spend: {} });
+    useChatStore.setState({ errorByWs: { "ws-1": BUDGET_CAP_MSG }, budgetCapByWs: refused("1999-01-01") });
+    render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("Send this turn anyway sends the draft past the cap; Raise the cap opens Settings › Budgets", async () => {
+    useBudgetsStore.setState({
+      budgets: [daily("global", "")],
+      spend: { "global::daily": { costUsd: 0.12, tokens: 1 } },
+    });
+    useChatStore.setState({ activeThreadByWs: { "ws-1": "t1" } });
+    const onOpenBudgets = vi.fn();
+    render(<ChatView workspaceId="ws-1" workspacePath="/tmp" onOpenBudgets={onOpenBudgets} />);
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.change(textarea(), { target: { value: "one more" } });
+    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Raise the cap" }));
+    expect(onOpenBudgets).toHaveBeenCalledTimes(1);
+
     await act(async () => {
-      fireEvent.click(overrideBtn);
+      fireEvent.click(screen.getByRole("button", { name: "Send this turn anyway" }));
     });
-
-    // Error is cleared
-    expect(useChatStore.getState().errorByWs["ws-1"]).toBeNull();
-    // Override is armed
-    expect(useBudgetsStore.getState().overrideActive).toBe(true);
+    await waitFor(() =>
+      expect(ipcMock.sendChatMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ userMessage: "one more", overrideBudget: true }),
+      ),
+    );
+    expect(useBudgetsStore.getState().overrideActive).toBe(false);
   });
 
-  it("does NOT show BudgetErrorBlock for generic errors", () => {
+  it("a generic error keeps its card in the canvas and no budget line", () => {
     useChatStore.setState({
       errorByWs: { "ws-1": "Something else went wrong" },
     });
     render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
     expect(screen.queryByText(/Budget cap reached/i)).toBeNull();
-    expect(screen.queryByText(/Override for this turn/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send this turn anyway" })).toBeNull();
     expect(screen.getByText(/The turn ended on an error/i)).toBeTruthy();
   });
 

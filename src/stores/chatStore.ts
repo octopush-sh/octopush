@@ -3,9 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { ipc, type LiveEntry, type Effort as ReasoningEffort } from "../lib/ipc";
 import { isAgentToolName, CHAT_AGENT_LOG_EVENT } from "../lib/agentTools";
 import type { ApprovalAnswer, ChatMessage, ChatStreamEvent, ChatThread, Attachment } from "../lib/types";
-import { useWorkspaceStore } from "./workspaceStore";
+import { useWorkspaceStore, findWorkspaceProjectId } from "./workspaceStore";
 import { useBudgetsStore, BUDGET_CAP_MSG } from "./budgetsStore";
 import { isBudgetExceeded } from "../lib/budgetError";
+import { capFromBackend, type CapStanding, type CapTarget } from "../lib/budgetCaps";
 import { useAttentionStore } from "./attentionStore";
 import { focus } from "../lib/focus";
 import { notifyApprovalWaiting } from "../lib/approvalNotifications";
@@ -410,25 +411,43 @@ export function _resetAutoTitlesForTests(): void {
   titling.clear();
 }
 
-/** The per-turn budget decision. `blocked` → the workspace/global cap is hit and
- *  no override was available (refuse the turn). `overrode` → the cap was hit but a
- *  per-turn override was consumed, so the turn proceeds AND the backend gate must
- *  be skipped for it. Consumes the override when present, so call exactly once per
- *  turn and thread `overrode` all the way to the IPC. Shared by send / regenerate /
- *  editAndResend so they can decide BEFORE truncating (a blocked action must not
- *  delete rows it can't re-run). */
-function budgetGate(workspaceId: string): { blocked: boolean; overrode: boolean } {
-  const { isOverBudget, consumeOverride } = useBudgetsStore.getState();
-  const clientOver = isOverBudget("workspace", workspaceId) || isOverBudget("global", "");
-  // Always consume any active override: it's the user's conscious "spend anyway
-  // for this turn", and it must bypass the BACKEND gate too (which additionally
-  // enforces project-scope budgets the client doesn't track — otherwise clicking
-  // Override on a project-budget block would loop, since the client never sees
-  // itself as over). A no-op when no override is set.
+/** Whose budget caps cover a Talk turn in this workspace: the workspace and
+ *  its own project (plus global, always). */
+function capTarget(workspaceId: string): CapTarget {
+  return { workspaceId, projectId: findWorkspaceProjectId(useWorkspaceStore.getState(), workspaceId) };
+}
+
+/** The per-turn budget decision. `cap` → a cap covering this workspace (global,
+ *  its project, itself) is reached and no override was available: refuse the
+ *  turn and name that cap. `overrode` → an override was consumed, so the turn
+ *  proceeds AND the backend gate must be skipped for it. Consumes the override
+ *  when present, so call exactly once per turn and thread `overrode` all the way
+ *  to the IPC. Shared by send / regenerate / editAndResend so they can decide
+ *  BEFORE truncating (a blocked action must not delete rows it can't re-run). */
+function budgetGate(workspaceId: string): { cap: CapStanding | null; overrode: boolean } {
+  const { reachedCap, consumeOverride } = useBudgetsStore.getState();
+  const reached = reachedCap(capTarget(workspaceId));
+  // Always consume any active override: it's the user's conscious "send this
+  // turn anyway", and it must bypass the BACKEND gate too (the authority, which
+  // reads spend fresh; otherwise an override on a block the client's cached
+  // figures don't show would loop). A no-op when no override is set.
   const overrode = consumeOverride();
-  // The client fast-path only blocks on what it can see (workspace/global);
-  // anything it misses is caught by the backend gate on the send.
-  return { blocked: clientOver && !overrode, overrode };
+  // A cap that isn't reached never blocks; one the cached figures miss is
+  // caught by the backend gate on the send.
+  return { cap: overrode ? null : reached, overrode };
+}
+
+/** The state a budget refusal leaves: the marker in `errorByWs` and the cap
+ *  that refused, which Talk names beside the Composer. */
+function budgetRefusal(
+  s: Pick<ChatState, "errorByWs" | "budgetCapByWs">,
+  workspaceId: string,
+  cap: CapStanding | null,
+): Pick<ChatState, "errorByWs" | "budgetCapByWs"> {
+  return {
+    errorByWs: { ...s.errorByWs, [workspaceId]: BUDGET_CAP_MSG },
+    budgetCapByWs: { ...s.budgetCapByWs, [workspaceId]: cap },
+  };
 }
 
 /** Whether an event for `threadId` should apply to the workspace's currently
@@ -516,6 +535,10 @@ interface ChatState {
   streamBufferByWs: Record<string, string>;
   /** Last error per workspace. */
   errorByWs: Record<string, string | null>;
+  /** The budget cap that refused the workspace's last send (the client gate's
+   *  or the backend's), until a turn dispatches. Talk shows it beside the
+   *  Composer while it still stands (`lib/budgetCaps.ts` `blockingCap`). */
+  budgetCapByWs: Record<string, CapStanding | null>;
   /** Tools currently executing per workspace (live "running" cards). */
   liveToolsByWs: Record<string, LiveTool[]>;
   /** True between the user pressing Stop and the next turn starting — lets
@@ -1394,6 +1417,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     streamBufferByWs: {},
     stopRequestedByThread: {},
     errorByWs: {},
+    budgetCapByWs: {},
     liveToolsByWs: {},
     threadsByWs: {},
     activeThreadByWs: {},
@@ -1493,10 +1517,9 @@ export const useChatStore = create<ChatState>((set, get) => {
     send: async (workspaceId, workspacePath, content, systemPrompt, sendOpts) => {
       // ── Budget hard-stop (client fast-path; the backend gate is authoritative) ──
       const gate = budgetGate(workspaceId);
-      if (gate.blocked) {
-        set((s) => ({
-          errorByWs: { ...s.errorByWs, [workspaceId]: BUDGET_CAP_MSG },
-        }));
+      if (gate.cap) {
+        const cap = gate.cap;
+        set((s) => budgetRefusal(s, workspaceId, cap));
         sendOpts?.onRefused?.();
         return false;
       }
@@ -1569,6 +1592,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         streamBufferByWs: { ...s.streamBufferByWs, [workspaceId]: "" },
         stopRequestedByThread: { ...s.stopRequestedByThread, [threadId]: false },
         errorByWs: { ...s.errorByWs, [workspaceId]: null },
+        budgetCapByWs: { ...s.budgetCapByWs, [workspaceId]: null },
         liveToolsByWs: { ...s.liveToolsByWs, [workspaceId]: EMPTY_LIVE_TOOLS },
       }));
       const attachments = opts.attachments ?? EMPTY_ATTACHMENTS;
@@ -1593,10 +1617,17 @@ export const useChatStore = create<ChatState>((set, get) => {
           contextBlocks,
         });
       } catch (e) {
-        // A backend budget block (e.g. a project cap the client doesn't track, or
-        // a direct-IPC bypass) surfaces as the same cap message + override
-        // affordance as the client gate.
-        const errText = isBudgetExceeded(e) ? BUDGET_CAP_MSG : String(e);
+        // A backend budget block (spend the client's cached figures hadn't
+        // caught up with, or a direct-IPC bypass) surfaces like the client
+        // gate's: the cap it names, beside the Composer. The figures are
+        // re-read so the Companion's meter shows the same cap.
+        const exceeded = isBudgetExceeded(e);
+        const errText = exceeded ? BUDGET_CAP_MSG : String(e);
+        if (exceeded) {
+          const cap = capFromBackend(exceeded, capTarget(workspaceId));
+          set((s) => ({ budgetCapByWs: { ...s.budgetCapByWs, [workspaceId]: cap } }));
+          void useBudgetsStore.getState().refreshAllSpend();
+        }
         if (isRefusal(e)) opts.onRefused?.();
         set((s) => ({
           ...(wasRunning ? {} : streamingPatch(s, workspaceId, withoutThread(s.streamingThreadsByWs[workspaceId], threadId))),
@@ -1640,8 +1671,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       // Budget gate BEFORE truncating — a blocked action must never delete the
       // rows it can't re-run.
       const gate = budgetGate(workspaceId);
-      if (gate.blocked) {
-        set((s) => ({ errorByWs: { ...s.errorByWs, [workspaceId]: BUDGET_CAP_MSG } }));
+      if (gate.cap) {
+        const cap = gate.cap;
+        set((s) => budgetRefusal(s, workspaceId, cap));
         return;
       }
       try {
@@ -1698,8 +1730,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       const msgs = get().messagesByWs[workspaceId] ?? EMPTY_MESSAGES;
       if (!msgs.some((m) => m.role === "user")) return;
       const gate = budgetGate(workspaceId);
-      if (gate.blocked) {
-        set((s) => ({ errorByWs: { ...s.errorByWs, [workspaceId]: BUDGET_CAP_MSG } }));
+      if (gate.cap) {
+        const cap = gate.cap;
+        set((s) => budgetRefusal(s, workspaceId, cap));
         return;
       }
       await get().runTurn(workspaceId, workspacePath, threadId, {
