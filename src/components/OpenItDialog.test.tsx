@@ -244,7 +244,7 @@ describe("OpenItDialog", () => {
         "lint: eslint .",
         "serve: vite",
         'can\'t follow "dev": it runs a shell expansion ($)',
-        "so every script of package.json is listed above and checked",
+        "so every script of every package.json in the workspace is listed above and checked",
       ],
       runsProjectCode: true,
     };

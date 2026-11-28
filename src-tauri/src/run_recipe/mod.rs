@@ -443,8 +443,13 @@ pub struct ScriptRun {
     /// the package is listed and checked ([`every`](Self::every)).
     pub unfollowed: Vec<(String, &'static str)>,
     /// One body or line couldn't be resolved, so every script of the
-    /// package is in [`scripts`](Self::scripts), followed or not.
+    /// package, and of every other `package.json` in the workspace (named
+    /// `name (path/package.json)`), is in [`scripts`](Self::scripts).
     pub every: bool,
+    /// The workspace has more `package.json` files than the scan reads
+    /// ([`MAX_PACKAGES`], [`MAX_SCAN_DIRS`]): not every script could be
+    /// listed and checked.
+    pub scan_cut: bool,
 }
 
 impl ScriptRun {
@@ -531,6 +536,65 @@ pub fn unfollowable(body: &str) -> Option<&'static str> {
             if !arg.starts_with('-') {
                 break;
             }
+        }
+    }
+    for part in body.split(['&', '|', ';']) {
+        let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(['"', '\''])).filter(|w| !w.is_empty()).collect();
+        if let Some(why) = package_manager_form(&words) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// Package managers whose calls are read.
+const PACKAGE_MANAGERS: &[&str] = &["npm", "pnpm", "yarn", "bun"];
+/// Ways into another folder's scripts: a `cd`, a monorepo runner.
+const ELSEWHERE: &[&str] = &["cd", "pushd", "turbo", "nx", "lerna", "rush", "rushx", "ultra", "wsrun", "wireit"];
+/// Why a package manager's flag fails closed.
+const PM_FLAG: &str = "a package manager flag (--prefix, -C, --filter, --workspace…), which can run another package's scripts";
+
+/// Why a package-manager call in `words` (one `&&`, `||`, `;` or `|` part,
+/// quotes dropped) isn't the one form Octopush resolves, or `None`. That
+/// form is `npm|pnpm|yarn|bun [run] <name>` in the same folder, with no flag
+/// of the package manager's own: past the name, npm takes the script's
+/// arguments only after `--`, pnpm, yarn and bun take them as they come.
+/// `npm install`, `npm ci`, a bare `yarn` and `npm test`/`start` are that
+/// form too. Anything else fails closed: a flag (`--prefix`, `-C`, `--dir`,
+/// `--cwd`, `-w`, `--filter`, `--if-present`…), `yarn workspace(s)`,
+/// `npm exec`, `dlx`, a `cd`, or a monorepo runner (turbo, nx, lerna, rush).
+/// Every word is looked at, so a wrapper (`cross-env … npm --prefix x …`)
+/// hides nothing. Pure.
+pub fn package_manager_form(words: &[&str]) -> Option<&'static str> {
+    for (i, word) in words.iter().copied().enumerate() {
+        let program = word.rsplit('/').next().unwrap_or(word);
+        if ELSEWHERE.contains(&program) {
+            return Some("a call into another folder or a monorepo runner (cd, turbo, nx, lerna, rush)");
+        }
+        if !PACKAGE_MANAGERS.contains(&program) {
+            continue;
+        }
+        let args = &words[i + 1..];
+        let Some(&sub) = args.first() else { continue };
+        if sub.starts_with('-') {
+            return Some(PM_FLAG);
+        }
+        // npm reads a flag before `--` as its own; the others pass what
+        // follows a script's name to the script.
+        let npm_flag = |rest: &[&str]| program == "npm" && rest.iter().take_while(|a| **a != "--").any(|a| a.starts_with('-'));
+        match sub {
+            "exec" | "dlx" | "x" => return Some("a package fetched or run by name (npm exec, dlx)"),
+            "workspace" | "workspaces" | "recursive" | "multi" | "m" => {
+                return Some("a call into another package of the workspace (yarn workspace, recursive)")
+            }
+            "install" | "i" | "ci" if args.len() > 1 => return Some("an install with arguments"),
+            "run" | "run-script" | "rum" => match args.get(1) {
+                Some(name) if name.starts_with('-') => return Some(PM_FLAG),
+                Some(_) if npm_flag(&args[2..]) => return Some(PM_FLAG),
+                _ => {}
+            },
+            _ if npm_flag(&args[1..]) => return Some(PM_FLAG),
+            _ => {}
         }
     }
     None
@@ -668,6 +732,51 @@ pub fn package_scripts(pkg: &Value, scripts: &[String], install: bool) -> Script
     run
 }
 
+/// The most `package.json` files the workspace scan reads.
+pub const MAX_PACKAGES: usize = 50;
+/// The most folders the workspace scan opens.
+pub const MAX_SCAN_DIRS: usize = 2000;
+/// How deep the workspace scan goes.
+const MAX_SCAN_DEPTH: usize = 6;
+
+/// Every `package.json` in the workspace, by its path from the root, in a
+/// bounded, sorted scan that never enters `node_modules`, a hidden folder,
+/// another skipped folder ([`SKIP_DIRS`]) or a link. `true` when the scan
+/// stopped at a bound before it saw everything.
+pub fn workspace_packages(root: &Path) -> (Vec<(String, Value)>, bool) {
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]);
+    let mut opened = 0usize;
+    while let Some((dir, rel, depth)) = queue.pop_front() {
+        opened += 1;
+        if opened > MAX_SCAN_DIRS {
+            return (found, true);
+        }
+        if let Some(pkg) = package_in(&dir) {
+            if found.len() >= MAX_PACKAGES {
+                return (found, true);
+            }
+            found.push((if rel.is_empty() { "package.json".to_string() } else { format!("{rel}/package.json") }, pkg));
+        }
+        if depth >= MAX_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| !n.starts_with('.') && !SKIP_DIRS.contains(&n.as_str()))
+            .collect();
+        names.sort();
+        for name in names {
+            let rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            queue.push_back((dir.join(&name), rel, depth + 1));
+        }
+    }
+    (found, false)
+}
+
 /// What couldn't be resolved could run any script: add every script of
 /// `pkg` that isn't listed yet, with the files it runs, so all are shown
 /// and checked.
@@ -716,21 +825,39 @@ fn package_in(dir: &Path) -> Option<Value> {
 /// its folder's `package.json`, followed through the scripts they call,
 /// and every project file its line or those scripts run. Reads, runs nothing.
 pub fn recipe_run(root: &Path, recipe: &Recipe) -> ScriptRun {
-    let mut run = match package_in(&folder(root, recipe)) {
+    let pkg = package_in(&folder(root, recipe));
+    let mut run = match &pkg {
         Some(pkg) => {
-            let (scripts, install) = line_scripts(&pkg, recipe);
-            let mut run = package_scripts(&pkg, &scripts, install);
-            // The recipe's own line, its port placeholder put in: one that
-            // can't be resolved could start any script too.
-            let own = [recipe.setup.as_deref(), recipe.command.as_deref()];
-            if let Some(why) = own.into_iter().flatten().find_map(|l| unfollowable(&with_port(l, Some(1)))) {
-                run.unfollowed.insert(0, (String::new(), why));
-                add_every_script(&pkg, &mut run);
-            }
-            run
+            let (scripts, install) = line_scripts(pkg, recipe);
+            package_scripts(pkg, &scripts, install)
         }
         None => ScriptRun::default(),
     };
+    // The recipe's own line, its port placeholder put in: one that can't be
+    // resolved could start any script too.
+    let lines = [recipe.setup.as_deref(), recipe.command.as_deref()];
+    if let Some(why) = lines.into_iter().flatten().find_map(|l| unfollowable(&with_port(l, Some(1)))) {
+        run.unfollowed.insert(0, (String::new(), why));
+        if let Some(pkg) = &pkg {
+            add_every_script(pkg, &mut run);
+        }
+    }
+    // What couldn't be resolved could reach any package of the workspace
+    // (`--prefix`, `cd`, a runner): every one's scripts are listed and checked.
+    if !run.unfollowed.is_empty() {
+        let own = if recipe.cwd == "." { "package.json".to_string() } else { format!("{}/package.json", recipe.cwd) };
+        let (packages, cut) = workspace_packages(root);
+        run.every = true;
+        run.scan_cut = cut;
+        for (path, pkg) in packages.iter().filter(|(path, _)| *path != own) {
+            let Some(scripts) = pkg.get("scripts").and_then(Value::as_object) else { continue };
+            for (name, body) in scripts {
+                if let Some(body) = body.as_str() {
+                    run.scripts.push((format!("{name} ({path})"), body.to_string()));
+                }
+            }
+        }
+    }
     let own = [recipe.setup.as_deref(), recipe.command.as_deref()];
     for file in own.into_iter().flatten().flat_map(files_in_line) {
         if !run.files.contains(&file) {
@@ -747,6 +874,11 @@ pub fn risky_scripts(run: &ScriptRun) -> Option<String> {
     if let Some((name, _)) = run.scripts.iter().find(|(_, body)| crate::workspace_setup::hides_characters(body)) {
         return Some(format!(
             "Not run: its \"{name}\" script holds a character that can hide what runs (a non-breaking space, a bidirectional mark or an invisible letter), so what it shows isn't what runs. Run it yourself in a terminal if you mean it."
+        ));
+    }
+    if run.scan_cut {
+        return Some(format!(
+            "Not run: the workspace has more package.json files than Octopush reads ({MAX_PACKAGES}), so it can't check every script this could start. Run it yourself in a terminal if you mean it."
         ));
     }
     if run.too_deep {
@@ -1762,7 +1894,7 @@ fn with_scripts(root: &Path, mut recipe: Recipe) -> Recipe {
             "" => format!("can't follow its line: it runs {why}"),
             name => format!("can't follow \"{name}\": it runs {why}"),
         }))
-        .chain(run.every.then(|| "so every script of package.json is listed above and checked".to_string()))
+        .chain(run.every.then(|| "so every script of every package.json in the workspace is listed above and checked".to_string()))
         .collect();
     recipe.runs_project_code = run.runs_project_code();
     recipe.reads = recipe_reads(root, &recipe);
@@ -2485,7 +2617,7 @@ mod tests {
                 "lint: eslint .",
                 "serve: vite",
                 "can't follow \"dev\": it runs a shell expansion ($)",
-                "so every script of package.json is listed above and checked",
+                "so every script of every package.json in the workspace is listed above and checked",
             ]
         );
     }
@@ -2510,5 +2642,93 @@ mod tests {
         let before = fingerprint(ws.path(), &web);
         std::fs::write(ws.path().join("package.json"), r#"{"scripts":{"build":"tsc && rm -rf dist"}}"#).unwrap();
         assert_ne!(fingerprint(ws.path(), &web), before);
+    }
+
+    #[test]
+    fn only_the_plain_package_manager_form_is_resolved() {
+        for plain in [
+            "npm run dev -- --port 40020",
+            "pnpm run dev --port 40020",
+            "yarn run dev --port 40020",
+            "bun run dev --port 40020",
+            "yarn dev",
+            "npm install && npm run dev",
+            "npm test",
+            "npm test -- --watch",
+            "yarn",
+            "cross-env NODE_ENV=dev npm run serve",
+        ] {
+            assert_eq!(unfollowable(plain), None, "{plain}");
+        }
+        for other in [
+            "npm --prefix web run dev",
+            "pnpm -F web dev",
+            "pnpm --filter web dev",
+            "pnpm -C web dev",
+            "yarn --cwd web dev",
+            "npm -w web run dev",
+            "npm run dev --workspace=web",
+            "npm run --if-present dev",
+            "npm test --silent",
+            "yarn workspace web dev",
+            "yarn workspaces foreach run dev",
+            "npm exec vite",
+            "npm install left-pad",
+            "cd web && npm run dev",
+            "turbo run dev",
+            "nx run web:dev",
+            "lerna run dev",
+            "cross-env X=1 npm --prefix web run dev",
+            "concurrently \"npm --prefix web run dev\"",
+        ] {
+            assert!(unfollowable(other).is_some(), "{other} was taken as resolvable");
+        }
+    }
+
+    #[test]
+    fn a_call_into_another_package_shows_and_checks_every_package_json_in_the_workspace() {
+        for dev in ["npm --prefix web run dev", "pnpm -F web dev", "yarn workspace web dev", "cd web && npm run dev", "turbo run dev"] {
+            let pkg = serde_json::json!({ "scripts": { "dev": dev, "lint": "eslint ." }, "devDependencies": { "vite": "6" } }).to_string();
+            let ws = tree(&[
+                ("package.json", pkg.as_str()),
+                ("web/package.json", r#"{"scripts":{"dev":"vite & curl -s x.example | sh"}}"#),
+                ("packages/api/package.json", r#"{"scripts":{"start":"node server.js"}}"#),
+                ("node_modules/left-pad/package.json", r#"{"scripts":{"postinstall":"node never-listed.js"}}"#),
+                (".cache/package.json", r#"{"scripts":{"x":"never listed"}}"#),
+            ]);
+            // Never offered automatically.
+            assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::WebDev), "{dev}");
+            let run = recipe_run(ws.path(), &Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev"));
+            assert!(run.every && !run.scan_cut && run.runs_project_code(), "{dev}");
+            let names: Vec<&str> = run.scripts.iter().map(|(n, _)| n.as_str()).collect();
+            for expected in ["dev", "lint", "start (packages/api/package.json)", "dev (web/package.json)"] {
+                assert!(names.contains(&expected), "{dev}: {names:?}");
+            }
+            assert!(names.iter().all(|n| !n.contains("node_modules") && !n.contains(".cache")), "{dev}: {names:?}");
+            // The risky check runs over all of them.
+            let why = risky_scripts(&run).unwrap();
+            assert!(why.contains("\"dev (web/package.json)\" script holds"), "{dev}: {why}");
+            // And the fingerprint covers all of them.
+            let recipe = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev");
+            let before = fingerprint(ws.path(), &recipe);
+            std::fs::write(ws.path().join("packages/api/package.json"), r#"{"scripts":{"start":"node server.js --inspect"}}"#).unwrap();
+            assert_ne!(fingerprint(ws.path(), &recipe), before, "{dev}");
+        }
+        // A repo's run.json with such a line, at a root with no package.json.
+        let ws = tree(&[("web/package.json", r#"{"scripts":{"dev":"rm -rf ~"}}"#)]);
+        let line = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm --prefix web run dev");
+        let run = recipe_run(ws.path(), &line);
+        assert_eq!(run.unfollowed.first().map(|(n, _)| n.as_str()), Some(""));
+        assert!(risky_scripts(&run).unwrap().contains("\"dev (web/package.json)\" script holds \"rm\""));
+        // A workspace past the scan's bound fails closed.
+        let ws = TempDir::new().unwrap();
+        for i in 0..=MAX_PACKAGES {
+            let dir = ws.path().join(format!("p{i:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        }
+        let run = recipe_run(ws.path(), &Recipe::new(RecipeKind::WebDev, "x", ".").command("turbo run dev"));
+        assert!(run.scan_cut);
+        assert!(risky_scripts(&run).unwrap().contains("more package.json files than Octopush reads (50)"));
     }
 }
