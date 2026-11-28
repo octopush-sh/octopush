@@ -8703,20 +8703,18 @@ pub async fn ai_complete(
     ensure_not_truncated(&resp.stop_reason)?;
     // Same pricing authority `record` uses, so the cost we return to the UI is
     // exactly the one persisted to the ledger (no hardcoded-vs-router drift).
-    // One response = one request: per-request price tiers apply.
-    let cost = crate::token_engine::request_cost_for(
-        &model,
-        resp.input_tokens,
-        resp.output_tokens,
-        resp.cache_read_tokens,
-        resp.cache_creation_tokens,
-    );
+    // One response = one request: per-request price tiers and its inference
+    // geo apply. A geo Octopush can't price returns $0 here and records the
+    // row unpriced, never at the standard rate.
+    let geo = resp.inference_geo.clone();
+    let cost = one_shot_cost(&model, &resp);
     if resp.input_tokens > 0 || resp.output_tokens > 0 {
         // AI review / conflict / commit-draft go through this primitive. With a
         // workspace it's REVIEW-surface spend; without one it's the adhoc bucket.
         let surface = if workspace_id.is_some() { "review" } else { "adhoc" };
         // Best-effort: a recording failure must not fail the AI call itself.
-        if let Err(e) = state.tokens.record(ai_token_event(workspace_id.as_deref(), &model, &resp, cost), surface) {
+        let event = ai_token_event(workspace_id.as_deref(), &model, &resp, cost);
+        if let Err(e) = state.tokens.record_request_in_thread(event, surface, None, None, geo.as_deref()) {
             tracing::warn!(error = %e, "failed to record ai_complete token event");
         }
         // Logbook: AI review on a workspace is review work on its mission.
@@ -8760,13 +8758,30 @@ pub fn fast_model_on_provider(
         .map(|m| m.id.clone())
 }
 
-/// Record a title call's spend on its thread, as origin [`TITLE_ORIGIN`].
+/// Record a title call's spend on its thread, as origin [`TITLE_ORIGIN`];
+/// `geo` is the reply's `inference_geo`.
 pub(crate) fn record_title_spend(
     tokens: &crate::token_engine::TokenEngine,
     thread_id: &str,
     event: TokenEvent,
+    geo: Option<&str>,
 ) -> AppResult<()> {
-    tokens.record_request_in_thread(event, "talk", Some(thread_id), Some(TITLE_ORIGIN))
+    tokens.record_request_in_thread(event, "talk", Some(thread_id), Some(TITLE_ORIGIN), geo)
+}
+
+/// What a one-shot call's reply cost: one request, with its per-request
+/// tier and inference geo. `0.0` when it has no price (an unpriced model,
+/// or a geo Octopush doesn't know); the ledger row says which.
+pub(crate) fn one_shot_cost(model: &str, resp: &crate::providers::LlmResponse) -> f64 {
+    crate::token_engine::request_cost_for_geo(
+        model,
+        resp.inference_geo.as_deref(),
+        resp.input_tokens,
+        resp.output_tokens,
+        resp.cache_read_tokens,
+        resp.cache_creation_tokens,
+    )
+    .unwrap_or(0.0)
 }
 
 #[derive(serde::Serialize)]
@@ -8827,17 +8842,11 @@ pub(crate) fn bill_title_reply(
     model: String,
     resp: crate::providers::LlmResponse,
 ) -> GeneratedTitle {
-    let cost = crate::token_engine::request_cost_for(
-        &model,
-        resp.input_tokens,
-        resp.output_tokens,
-        resp.cache_read_tokens,
-        resp.cache_creation_tokens,
-    );
+    let cost = one_shot_cost(&model, &resp);
     if resp.input_tokens > 0 || resp.output_tokens > 0 {
         // Best-effort: a recording failure must not lose the title.
         let event = ai_token_event(Some(workspace_id), &model, &resp, cost);
-        if let Err(e) = record_title_spend(tokens, thread_id, event) {
+        if let Err(e) = record_title_spend(tokens, thread_id, event, resp.inference_geo.as_deref()) {
             tracing::warn!(error = %e, "failed to record the title call's spend");
         }
     }

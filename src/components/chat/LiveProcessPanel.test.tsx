@@ -210,10 +210,10 @@ describe("LiveProcessPanel", () => {
     await mount();
     act(() =>
       handlers[BACKGROUND_STOPPED_EVENT]({
-        payload: { workspaceId: "w-1", threadId: "t-1", ids: ["proc-1"], notice: "Switching to Ask first stopped proc-1: it started before." },
+        payload: { workspaceId: "w-1", threadId: "t-1", ids: ["proc-1"], notice: "Switching to Ask first stopped background process proc-1, which the agent can start again if you ask." },
       }),
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Switching to Ask first stopped proc-1: it started before.");
+    expect(screen.getByRole("status")).toHaveTextContent("Switching to Ask first stopped background process proc-1, which the agent can start again if you ask.");
     fireEvent.click(screen.getByRole("button", { name: "Dismiss this notice" }));
     expect(screen.queryByRole("status")).toBeNull();
     expect(document.querySelector('[data-tour="talk-process-panel"]')).toBeNull();

@@ -652,5 +652,8 @@ pub fn parse_response(response: Value) -> LlmResponse {
         rate_limit: None,
         raw_content,
         usage_unreported: false,
+        // A stream's `message_start` and `message_delta` usage are merged
+        // into this one object first, so streamed answers carry it too.
+        inference_geo: usage.and_then(crate::token_engine::usage_inference_geo),
     }
 }

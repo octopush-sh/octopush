@@ -18,11 +18,13 @@ import type {
 import { GatewaySection } from "./GatewaySection";
 import { ClaudePlanCard } from "./ClaudePlanCard";
 import { ManagedPricingNote } from "./ManagedPricingNote";
+import { US_ONLY_INFERENCE_NOTE } from "../../lib/cost";
 import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
 import { IconButton } from "../controls/IconButton";
 import { pushToast } from "../Toasts";
 import { formatUsd, modelCostCell } from "../../lib/cost";
+import { prefersReducedMotion } from "../../lib/motion";
 import {
   PaneHeader, SectionLabel, Segments, Stat, Row, formatTokens, formatRelative, usd, useChartColors,
   type ChartColors,
@@ -152,7 +154,7 @@ function bucketLabel(bucket: string, kind: "hour" | "day"): string {
   return Number.isNaN(d.getTime()) ? bucket : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-export function UsagePane() {
+export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
   const { budgets, spend, loadAll: loadBudgets, refreshAllSpend } = useBudgetsStore();
   const chart = useChartColors();
 
@@ -170,6 +172,14 @@ export function UsagePane() {
   // the filter bar says the ledger is being read.
   const [reportKey, setReportKey] = useState<string | null>(null);
   const filterKey = `${period}|${custom.from}|${custom.to}|${mode}`;
+  // Opened at Budgets (Talk's "Raise the cap"): bring the section into view,
+  // again once the ledger above it has laid out.
+  const budgetsRef = useRef<HTMLDivElement>(null);
+  const reportShown = report !== null;
+  useEffect(() => {
+    if (focus !== "budgets") return;
+    budgetsRef.current?.scrollIntoView?.({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  }, [focus, reportShown]);
   // A failed read belongs to the filter it was asked for: after a switch
   // the new read is on its way, and the old filter's error is not its answer.
   const [error, setError] = useState<{ key: string; message: string } | null>(null);
@@ -463,7 +473,7 @@ export function UsagePane() {
           {report.unpricedCalls > 0 && (
             <p className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[11px] text-octo-mute">
               <span>
-                {report.unpricedCalls === 1 ? "1 call" : `${report.unpricedCalls} calls`} carried tokens but no price — a model the catalog did not know, or had no price for, when it ran. They are left out of the totals and of any savings, not counted as free.
+                {report.unpricedCalls === 1 ? "1 call" : `${report.unpricedCalls} calls`} carried tokens but no price — a model the catalog did not know, or had no price for, when it ran, or an inference geography Octopush can't price yet. They are left out of the totals and of any savings, not counted as free.
               </span>
               <button
                 type="button"
@@ -478,6 +488,10 @@ export function UsagePane() {
           )}
 
           <ManagedPricingNote pricing={managedPricing} />
+
+          <p data-testid="usage-geo-note" className="mt-2 text-[11px] leading-[1.55] text-octo-mute">
+            {US_ONLY_INFERENCE_NOTE}
+          </p>
 
           {/* ── By mode ── */}
           <div className={SECTION}>
@@ -646,8 +660,8 @@ export function UsagePane() {
       {/* ── Claude plan headroom (only once a Claude-plan stage reported) ── */}
       <ClaudePlanCard />
 
-      {/* ── Budgets ── */}
-      <div className="mt-8">
+      {/* ── Budgets ── (Talk's "Raise the cap" opens Settings here) */}
+      <div ref={budgetsRef} className="mt-8 scroll-mt-4">
         <BudgetsSection budgets={budgets} spend={spend} onRefresh={refreshAllSpend} />
       </div>
 

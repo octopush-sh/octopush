@@ -25,11 +25,13 @@ import { usePerfStore } from "../stores/perfStore";
 interface Props {
   open: boolean;
   initialTab?: SettingsTab;
+  /** A section to bring into view on open (Talk's "Raise the cap" → Budgets). */
+  focus?: "budgets" | null;
   onClose: () => void;
   onIssueTrackerConfigSaved?: () => void;
 }
 
-export function Settings({ open, initialTab = "general", onClose, onIssueTrackerConfigSaved }: Props) {
+export function Settings({ open, initialTab = "general", focus = null, onClose, onIssueTrackerConfigSaved }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
 
   // When (re)opened, jump to the requested tab.
@@ -92,7 +94,7 @@ export function Settings({ open, initialTab = "general", onClose, onIssueTracker
             {tab === "models" && <ModelsPane />}
             {tab === "routines" && <RoutinesPane />}
             {tab === "appearance" && <AppearancePane />}
-            {tab === "usage" && <UsagePane />}
+            {tab === "usage" && <UsagePane focus={tab === initialTab ? focus : null} />}
             {tab === "shortcuts" && <ShortcutsPane />}
             {tab === "privacy" && <PrivacyPane />}
             {tab === "integrations" && <IntegrationsPane onConfigSaved={onIssueTrackerConfigSaved} />}

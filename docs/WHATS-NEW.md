@@ -142,6 +142,7 @@ Current anchors:
 | `talk-ask-first-approval` | Talk: an Ask first card waiting on you, a file change with its diff or a command that may write (only while one waits; never focused by itself) | `chat/ApprovalCard.tsx` |
 | `talk-approval-trust` | Talk: an MCP approval card's lasting answers, "Always allow this tool" and "Trust <server>" (only in Edit freely, on a tool not marked destructive, while the card waits) | `chat/ApprovalCard.tsx` |
 | `talk-composer-input` | Talk composer: the draft textarea | `chat/Composer.tsx` |
+| `talk-budget-cap` | Talk composer: the budget line above the box (only while a cap covering the conversation is reached): the cap's scope and amount, "Raise the cap", "Send this turn anyway" | `chat/BudgetCapLine.tsx` via `chat/Composer.tsx` |
 | `talk-permission-mode` | Talk composer bar: the permission-mode chip (Plan only · Ask first · Edit freely; a lock while a read-only mission forces Plan only) | `chat/PermissionModeControl.tsx` |
 | `talk-empty-starters` | Talk, in a conversation with no messages yet: the row of starters ("Review what changed" · "Ask about a file" · "Explain this workspace"), each filling the draft without sending | `chat/ChatCanvas.tsx` |
 | `talk-context-chip` | Talk composer, above the draft: the first context chip (a file, line range, folder, Run session or diff the draft's `@` tokens name; only while there is one) | `chat/ContextChips.tsx` |
@@ -217,6 +218,7 @@ Current anchors:
 | `direct-secret-hold` | Direct run bar, on an Action stage held by the secret guard: "Held before Pull request: possible secret · …" | `RunControlBar.tsx` |
 | `settings-appearance-legacy` | Settings › Appearance: the Legacy theme group (Dark, Midnight, Solarized Dark; only when the theme list has any) | `settings/AppearancePane.tsx` |
 | `about-whats-new` | Settings › About: "What's in this version" | `settings/AboutPane.tsx` |
+| `whats-new-digest` · `whats-new-digest-fixes` · `whats-new-digest-walk` · `whats-new-digest-changelog` | What's new dialog, only on the digest page of an upgrade with more than 12 tips: the list of feature and improvement titles · "and 21 fixes" (only with a fix) · "Walk through them" · "Read the changelog" (the dialog steps aside while a tour runs and no surface opens it, so no step points at these yet) | `WhatsNewModal.tsx` |
 | `palette-input` | Command palette input | `CommandPalette.tsx` |
 | `palette-models` | Command palette: the Models group | `CommandPalette.tsx` |
 | `palette-models-more` | Command palette, Models group: "Show all models" (only with no query and more than three models) | `CommandPalette.tsx` |

@@ -587,3 +587,18 @@ export function findWorkspaceName(
   }
   return null;
 }
+
+/** The project a workspace belongs to, from the active project's list or any
+ *  loaded project's: the scope a project budget covers it by (#1309). */
+export function findWorkspaceProjectId(
+  s: { workspaces: { id: string; projectId: string }[]; workspacesByProjectId: Record<string, { id: string; projectId: string }[]> },
+  workspaceId: string,
+): string | null {
+  const own = s.workspaces.find((w) => w.id === workspaceId);
+  if (own) return own.projectId;
+  for (const list of Object.values(s.workspacesByProjectId)) {
+    const ws = list.find((w) => w.id === workspaceId);
+    if (ws) return ws.projectId;
+  }
+  return null;
+}

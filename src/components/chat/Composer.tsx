@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { clsx } from "clsx";
 import { useChatStore } from "../../stores/chatStore";
 import { useBudgetsStore, BUDGET_CAP_MSG } from "../../stores/budgetsStore";
+import { useWorkspaceStore, findWorkspaceProjectId } from "../../stores/workspaceStore";
+import { blockingCap, type CapStanding } from "../../lib/budgetCaps";
 import { useProvidersStore } from "../../stores/providersStore";
 import { estimateNextTurnTokens, estimatePerMessageCost } from "../../lib/cost";
 import { ipc } from "../../lib/ipc";
@@ -47,12 +49,16 @@ import { applySkillMention, findActiveSkillMention } from "../../lib/skillMentio
 import { SkillHighlights } from "./SkillHighlights";
 import { FadeSwap } from "../primitives/FadeSwap";
 import { SecretGuardDialog } from "../SecretGuardDialog";
+import { Reveal } from "../primitives/Reveal";
+import { BudgetCapLine } from "./BudgetCapLine";
 import { Paperclip, TerminalSquare, HelpCircle } from "lucide-react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 interface Props {
   workspaceId: string;
   workspacePath: string;
+  /** Open Settings › Budgets (the budget line's "Raise the cap"). */
+  onOpenBudgets?: () => void;
 }
 
 const NO_SYMBOLS: SymbolRow[] = [];
@@ -66,7 +72,7 @@ const NO_SYMBOLS: SymbolRow[] = [];
  * autosizing textarea, Enter-to-send, ⌘K focus, arrow-key prompt history,
  * budget-cap gating. The covering tests live in ChatView.test.tsx.
  */
-export function Composer({ workspaceId, workspacePath }: Props) {
+export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const streaming = useChatStore((s) => s.getStreaming(workspaceId));
   const error = useChatStore((s) => s.getError(workspaceId));
   const messages = useChatStore((s) => s.getMessages(workspaceId));
@@ -86,6 +92,11 @@ export function Composer({ workspaceId, workspacePath }: Props) {
   const addAttachment = useChatStore((s) => s.addAttachment);
   const removeAttachment = useChatStore((s) => s.removeAttachment);
   const overrideActive = useBudgetsStore((s) => s.overrideActive);
+  const enableOverride = useBudgetsStore((s) => s.enableOverride);
+  const budgets = useBudgetsStore((s) => s.budgets);
+  const spend = useBudgetsStore((s) => s.spend);
+  const recordedCap = useChatStore((s) => s.budgetCapByWs[workspaceId] ?? null);
+  const projectId = useWorkspaceStore((s) => findWorkspaceProjectId(s, workspaceId));
   const threadId = useChatStore((s) => s.getActiveThread(workspaceId));
   const cycleMode = usePermissionModeStore((s) => s.cycle);
 
@@ -860,12 +871,29 @@ export function Composer({ workspaceId, workspacePath }: Props) {
     }
   }
 
-  const isBudgetError = error === BUDGET_CAP_MSG;
+  // The cap that blocks Talk here (#1309): one the cached figures show
+  // reached, or the last refusal's while it still stands (no rollover since,
+  // not raised or removed). The same cap the Companion's meter shows. A
+  // backend refusal naming a cap Talk can't read blocks until the next turn.
+  const cap = blockingCap(budgets, spend, { workspaceId, projectId }, recordedCap);
+  const capBlocks = cap !== null || (error === BUDGET_CAP_MSG && recordedCap === null);
+  // The line keeps its words while it folds away.
+  const shownCapRef = useRef<CapStanding | null>(null);
+  if (cap) shownCapRef.current = cap;
   const canSend =
     !streaming &&
     !expanding &&
     (input.trim().length > 0 || attachments.length > 0) &&
-    (!isBudgetError || overrideActive);
+    (!capBlocks || overrideActive);
+
+  /** "Send this turn anyway": the next turn skips the cap; a draft waiting
+   *  in the box goes now. */
+  function sendAnyway() {
+    enableOverride();
+    const hasDraft = inputRef.current.trim().length > 0 || attachments.length > 0;
+    if (hasDraft && !streaming) handleSend();
+    else textareaRef.current?.focus();
+  }
 
   // The TALK shell's cwd badge — shown once the user has `cd`'d away from the
   // workspace root. The label is computed once in the backend (single source);
@@ -896,6 +924,16 @@ export function Composer({ workspaceId, workspacePath }: Props) {
         if (threadId) void cycleMode(threadId);
       }}
     >
+      {/* A reached budget cap: one quiet line above the box, not an alarm
+          in the canvas. */}
+      <Reveal open={capBlocks}>
+        <BudgetCapLine
+          cap={cap ?? (capBlocks ? null : shownCapRef.current)}
+          armed={overrideActive}
+          onRaise={onOpenBudgets}
+          onSendAnyway={sendAnyway}
+        />
+      </Reveal>
       <div
         onDrop={handleDrop}
         onDragOver={(e) => e.preventDefault()}

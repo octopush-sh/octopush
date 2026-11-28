@@ -903,6 +903,7 @@ impl TranscriptIngestor {
                     thread_id: None,
                     origin: None,
                     speed: u.speed.clone(),
+                    inference_geo: None,
                 };
                 let new_row = db.upsert_spend_event_by_key(&ev)?;
                 if let Some(msg) = &u.message_id {
