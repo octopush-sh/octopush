@@ -109,7 +109,7 @@ async function mount(r: RecipeReport) {
   runRecipes.mockResolvedValue(r);
   const onClose = vi.fn();
   render(<OpenItDialog workspaceId={WS} onClose={onClose} />);
-  await screen.findByRole("heading", { name: r.saved?.label ?? r.inferred[0].label });
+  await screen.findByRole("heading", { name: r.saved?.label ?? r.inferred[0]?.label ?? r.suggested?.label });
   return { onClose };
 }
 
@@ -204,6 +204,30 @@ describe("OpenItDialog", () => {
     expect(screen.getByText("start:all: vite")).toBeInTheDocument();
     // It can be chosen here, which is what makes it saved.
     expect(screen.getByRole("checkbox")).toBeChecked();
+    expect(startRunRecipe).not.toHaveBeenCalled();
+  });
+
+  it("shows what changed since it was chosen, what project code it runs and the settings it reads", async () => {
+    const suggested: RunRecipe = {
+      kind: "web-dev",
+      label: "Vite dev server (yours)",
+      command: "npm run dev",
+      cwd: ".",
+      port: "workspace",
+      evidence: [],
+      alsoRuns: ["predev: node scripts/check.js", "dev: vite", "runs scripts/check.js"],
+      runsProjectCode: true,
+      reads: [".npmrc: 1a2b3c4d5e6f7a8b", ".npmrc | //registry.example/:_authToken=[redacted]"],
+    };
+    const changed = ['- runs the "predev" script: tsc -b', '+ runs the "predev" script: node scripts/check.js'];
+    await mount(report({ inferred: [], suggested, changed }));
+    expect(screen.getByText(/Changed since you chose it in Octopush, so it needs your yes again/)).toBeInTheDocument();
+    for (const line of changed) expect(screen.getByText(line)).toBeInTheDocument();
+    expect(screen.getByText('+ runs the "predev" script: node scripts/check.js').className).toContain("text-octo-verdigris");
+    expect(screen.getByText("It runs project code, so what it does is up to that code.")).toBeInTheDocument();
+    expect(screen.getByText("runs scripts/check.js")).toBeInTheDocument();
+    expect(screen.getByText(".npmrc | //registry.example/:_authToken=[redacted]")).toBeInTheDocument();
+    expect(screen.queryByText(/safe/i)).toBeNull();
     expect(startRunRecipe).not.toHaveBeenCalled();
   });
 

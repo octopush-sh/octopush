@@ -23,9 +23,14 @@ export interface RunRecipe {
   setup?: string;
   /** What it was inferred from, one short line each. */
   evidence: string[];
-  /** The package scripts its line runs, `name: body` (the script it names
-   *  and its `pre`/`post` and install hooks), which the line doesn't show. */
+  /** What its line runs that the line doesn't show: each package script it
+   *  reaches, `name: body` (followed through the scripts they call, with
+   *  `pre`/`post` and install hooks), and each project file, `runs <file>`. */
   alsoRuns?: string[];
+  /** It runs a project file: what it does is up to that code. */
+  runsProjectCode?: boolean;
+  /** The package manager's settings its line reads, secrets redacted. */
+  reads?: string[];
 }
 
 /** The mode, sandbox and ship-nothing posture a recipe would run under. */
@@ -41,6 +46,8 @@ export interface RecipeReport {
   saved: RunRecipe | null;
   /** The repo's own `.octopush/run.json`, never chosen here (or changed since). */
   suggested: RunRecipe | null;
+  /** For a suggestion chosen here before: what changed since, `- ` / `+ ` lines. */
+  changed?: string[];
   /** Why `.octopush/run.json` couldn't be read, when it couldn't. */
   savedError: string | null;
   inferred: RunRecipe[];

@@ -8189,9 +8189,10 @@ pub async fn run_recipes(
 }
 
 /// The user chose a recipe in "Open it": save it as the workspace's
-/// `.octopush/run.json`, and keep its fingerprint in the app's database, so
-/// only this choice, unchanged, reads as saved (a `run.json` the repo
-/// carries, or one changed since, is a suggestion).
+/// `.octopush/run.json`, and keep its confirmation in the app's database, so
+/// only this choice, with nothing it runs changed, reads as saved (a
+/// `run.json` the repo carries, or one whose scripts or settings changed
+/// since, is a suggestion).
 #[tauri::command]
 pub async fn save_run_recipe(
     state: State<'_, AppState>,
@@ -8200,7 +8201,17 @@ pub async fn save_run_recipe(
 ) -> AppResult<()> {
     let root = recipe_folder(&state.db.lock(), &workspace_id)?;
     crate::run_recipe::save(&root, &recipe).map_err(AppError::Other)?;
-    state.db.lock().meta_set(&crate::run_recipe::confirmed_key(&workspace_id), &crate::run_recipe::fingerprint(&recipe))
+    // Bound to everything that decides what it runs (its scripts, followed,
+    // the files they run, the package manager's settings), kept with the
+    // lines themselves so a later change can be shown.
+    let kept = {
+        let (root, recipe) = (root.clone(), recipe.clone());
+        tokio::task::spawn_blocking(move || crate::run_recipe::confirmation(&root, &recipe))
+            .await
+            .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))?
+    };
+    let kept = serde_json::to_string(&kept).map_err(|e| AppError::Other(e.to_string()))?;
+    state.db.lock().meta_set(&crate::run_recipe::confirmed_key(&workspace_id), &kept)
 }
 
 /// Run a recipe the user confirmed: a static site on the preview server, a

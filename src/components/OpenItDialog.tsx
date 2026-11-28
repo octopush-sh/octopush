@@ -244,6 +244,7 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
                   </span>
                   <span className="shrink-0 font-mono text-[10px] text-octo-mute">
                     {originWord(recipeOrigin(r, report)) ?? kindWord(r.kind)}
+                    {r.runsProjectCode && " · runs project code"}
                   </span>
                 </button>
               </li>
@@ -255,7 +256,29 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
           <div key={`${recipe.kind}:${chosen}`} className="octo-fade-in mt-4 flex flex-col gap-3">
             {recipeOrigin(recipe, report) === "suggested" && (
               <p data-tour="open-it-suggested" className="m-0 text-[12px] leading-relaxed text-octo-warning">
-                Suggested by the repo's {RUN_FILE}, not chosen in Octopush yet. Read the line before you run it.
+                {report?.changed && report.changed.length > 0
+                  ? `Changed since you chose it in Octopush, so it needs your yes again. Read what changed before you run it.`
+                  : `Suggested by the repo's ${RUN_FILE}, not chosen in Octopush yet. Read the line before you run it.`}
+              </p>
+            )}
+            {recipeOrigin(recipe, report) === "suggested" && report?.changed && report.changed.length > 0 && (
+              <div>
+                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">What changed since you chose it</p>
+                <ul data-tour="open-it-changed" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
+                  {report.changed.map((line) => (
+                    <li
+                      key={line}
+                      className={`break-all font-mono text-[11px] ${line.startsWith("+ ") ? "text-octo-verdigris" : "text-octo-rouge"}`}
+                    >
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {recipe.runsProjectCode && (
+              <p data-tour="open-it-project-code" className="m-0 text-[12px] leading-relaxed text-octo-warning">
+                It runs project code, so what it does is up to that code.
               </p>
             )}
             <p className="m-0 text-[12px] leading-relaxed text-octo-sage">{recipePromise(recipe, port)}</p>
@@ -282,10 +305,22 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
             )}
             {recipe.alsoRuns && recipe.alsoRuns.length > 0 && (
               <div>
-                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Package scripts it runs</p>
+                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Also runs</p>
                 <ul data-tour="open-it-also-runs" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.alsoRuns.map((line) => (
                     <li key={line} className="break-all font-mono text-[11px] text-octo-ivory">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {recipe.reads && recipe.reads.length > 0 && (
+              <div>
+                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Package manager settings it reads</p>
+                <ul data-tour="open-it-reads" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
+                  {recipe.reads.map((line) => (
+                    <li key={line} className="break-all font-mono text-[11px] text-octo-sage">
                       {line}
                     </li>
                   ))}

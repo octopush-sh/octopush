@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use super::{command_line, folder, gate, preview, recipe_scripts, risky_scripts, NamedPort, Recipe, RecipeKind, RecipePort};
+use super::{command_line, folder, gate, preview, recipe_run, risky_scripts, NamedPort, Recipe, RecipeKind, RecipePort};
 use crate::db::Db;
 use crate::talk_procs::{Posture, PostureSource, StartSpec};
 use crate::workspace_ports::PortBlock;
@@ -276,7 +276,7 @@ pub fn serve_static(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, recipe
 /// agent's gate lets it through. The folder, canonical. Pure but for reads.
 pub fn preflight(ctx: &Context, recipe: &Recipe, command: &str, background: bool) -> Result<PathBuf, String> {
     let cwd = confined_folder(&ctx.root, recipe)?;
-    if let Some(why) = risky_scripts(&recipe_scripts(&ctx.root, recipe)) {
+    if let Some(why) = risky_scripts(&recipe_run(&ctx.root, recipe)) {
         return Err(why);
     }
     gate(command, background, &ctx.posture, ctx.mission_roots.as_deref())?;

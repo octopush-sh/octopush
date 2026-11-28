@@ -122,14 +122,19 @@ fn percent_encode(segment: &str) -> String {
 
 /// Whether a file or folder name says it holds secrets or credentials: an
 /// env file, a private key, a certificate or keystore (the secret guard's
-/// names), or a credentials file or an SSH key's name (Talk's). Pure.
+/// names), or a credentials file or an SSH key's name (Talk's). Read
+/// through `name_fold::fold`, the folding a case-insensitive volume, Talk's
+/// guard and the sandbox use, so `SERVER.PEM`, `Deploy.Key`, `STORE.JKS`
+/// and a `.key` spelled with the Kelvin sign all match. Pure.
 pub fn secret_name(name: &str) -> bool {
-    crate::secret_scan::is_sensitive_name(name) || crate::talk_guard::credential_file_name(name)
+    let folded = crate::name_fold::fold(name);
+    crate::secret_scan::is_sensitive_name(&folded) || crate::talk_guard::credential_file_name(&folded)
 }
 
-/// Whether a path segment is never served: hidden, or [`secret_name`].
+/// Whether a path segment is never served: hidden, or [`secret_name`], by
+/// the same folding.
 fn withheld(segment: &str) -> bool {
-    segment.starts_with('.') || secret_name(segment)
+    segment.starts_with('.') || crate::name_fold::fold(segment).starts_with('.') || secret_name(segment)
 }
 
 /// A request target's path, without its query or fragment.
@@ -648,6 +653,11 @@ mod tests {
             assert_eq!(segs(secret), Err(Refusal::Hidden), "{secret}");
         }
         assert_eq!(segs("/keys.html"), Ok(vec!["keys.html".to_string()]));
+        // Every name and extension through the shared folding: any case, and
+        // characters that fold to ASCII (the Kelvin sign is `k`, the long s is `s`).
+        for secret in ["/SERVER.PEM", "/Deploy.Key", "/STORE.JKS", "/x.Pfx", "/ID_RSA", "/Id_Ed25519.pub", "/CREDENTIALS", "/x.%E2%84%AAey", "/%C5%BFerver.pem", "/.ENV"] {
+            assert_eq!(segs(secret), Err(Refusal::Hidden), "{secret}");
+        }
         assert_eq!(segs("/"), Ok(vec![]));
         assert_eq!(segs("/./a//b/?q=1#top"), Ok(vec!["a".to_string(), "b".to_string()]));
         assert_eq!(segs("/caf%C3%A9.html"), Ok(vec!["café.html".to_string()]));
@@ -669,6 +679,12 @@ mod tests {
         assert_eq!(r("/peek/config"), Err(Refusal::Hidden));
         // A harmless name that links to a key resolves to the key's name: refused.
         assert_eq!(r("/avatar.png"), Err(Refusal::Hidden));
+        // On disk too, whatever the case the file was written in.
+        write(&root.join("certs/Backup.KEY"), "key");
+        write(&root.join("certs/trust.JKS"), "key");
+        std::os::unix::fs::symlink(root.join("certs/trust.JKS"), root.join("chart.png")).unwrap();
+        assert_eq!(confined(root, &root.join("certs/Backup.KEY")), Err(Refusal::Hidden));
+        assert_eq!(r("/chart.png"), Err(Refusal::Hidden));
         assert_eq!(r("/missing.html"), Err(Refusal::NotFound));
     }
 
