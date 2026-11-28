@@ -15026,10 +15026,13 @@ mod live_tests {
         add_peer_consultation(&mut out, Some("peer-b"), None, 40, 20, Some("eu"));
         add_peer_consultation(&mut out, Some("peer-b"), None, 2, 1, Some("eu"));
         add_peer_consultation(&mut out, Some("peer-b"), None, 5, 5, None);
+        // An answer with no price that reported no tokens is still a request
+        // on its peer's model, so the journal never puts it on the stage's.
+        add_peer_consultation(&mut out, Some("peer-c"), None, 0, 0, None);
         // No peer at that step: nothing to book.
         add_peer_consultation(&mut out, None, Some(0.0), 0, 0, None);
         assert_eq!((out.peer_input_tokens, out.peer_output_tokens), (77, 36));
-        assert_eq!(out.peer_unpriced.requests, 3);
+        assert_eq!(out.peer_unpriced.requests, 4);
         assert_eq!(out.peer_spend.len(), 1, "{:?}", out.peer_spend);
         let p = &out.peer_spend[0];
         assert_eq!((p.model.as_str(), p.inference_geo.as_deref(), p.input_tokens, p.output_tokens), ("peer-a", Some("us"), 30, 10));
@@ -15039,7 +15042,7 @@ mod live_tests {
             .iter()
             .map(|p| (p.model.as_str(), p.unpriced.inference_geo.as_deref(), p.unpriced.requests, p.unpriced.input_tokens, p.unpriced.output_tokens))
             .collect();
-        assert_eq!(unpriced, vec![("peer-b", Some("eu"), 2, 42, 21), ("peer-b", None, 1, 5, 5)]);
+        assert_eq!(unpriced, vec![("peer-b", Some("eu"), 2, 42, 21), ("peer-b", None, 1, 5, 5), ("peer-c", None, 1, 0, 0)]);
     }
 
     #[tokio::test]
@@ -32940,6 +32943,152 @@ mod inference_geo_tests {
         assert_eq!(on(&r, "claude-opus-9"), unpriced("claude-opus-9", Some("eu"), 300, 100), "an unknown geo stays unpriced");
         let peer = on(&rows(&st[3]), "mystery-peer-9");
         assert!(near(peer.1, (300.0 * 1.0 + 100.0 * 2.0) / 1e6) && peer.2 == "computed", "{peer:?}");
+    }
+
+    /// #1313 adds rows and reinterprets none. A stage booked before it (one
+    /// `direct` row on the stage's model with a priced consultation folded
+    /// in, and a `direct-unpriced` row on the stage's model holding an
+    /// unpriced answer at its geo) keeps both rows as stored when a later
+    /// attempt books its answers on the peers' models: no key collides,
+    /// Usage reads every row, and the re-pricer prices each row at the model
+    /// it was booked on. Nothing can tell which tokens of an old row were a
+    /// consultation's, so nothing moves them.
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn rows_booked_before_peer_rows_still_read_as_stored() {
+        use crate::orchestrator::types::{PeerSpend, PeerUnpriced};
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let (db, _tmp) = test_db();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref().execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now]).unwrap();
+        db.conn_ref()
+            .execute("INSERT INTO workspaces (id,project_id,name,branch,created_at,last_active) VALUES ('w1','p1','W','main',?1,?1)", [&now])
+            .unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "api", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let stage: String = db.list_run_stages(&run).unwrap().remove(0).id;
+
+        // The old shape, as the release before #1313 wrote it.
+        let ts = "2026-11-01T00:00:00+00:00";
+        let old_direct = format!("direct:{stage}:{ts}");
+        let old_unpriced = format!("direct-unpriced:{stage}:{ts}:0");
+        let old = |key: &str, input: i64, output: i64, cost: f64, basis: &str, geo: Option<&str>| crate::db::SpendEvent {
+            ts_utc: ts.into(),
+            surface: "direct".into(),
+            project_id: Some("p1".into()),
+            workspace_id: Some("w1".into()),
+            mission_id: None,
+            source_id: Some(stage.clone()),
+            attempt: 1,
+            model_raw: "claude-opus-5-5".into(),
+            model: "claude-opus-5-5".into(),
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            provider_cost_usd: None,
+            computed_cost_usd: Some(cost),
+            cost_usd: cost,
+            cost_basis: basis.into(),
+            idempotency_key: Some(key.into()),
+            thread_id: None,
+            origin: None,
+            speed: None,
+            inference_geo: geo.map(str::to_string),
+        };
+        db.insert_spend_event(&old(old_direct.as_str(), 1_300, 200, 0.05, "computed", None)).unwrap();
+        db.insert_spend_event(&old(old_unpriced.as_str(), 300, 100, 0.0, "unpriced", Some("us"))).unwrap();
+
+        // A later attempt, booked the new way: a priced answer on
+        // claude-haiku-5-5 and an unpriced one on claude-opus-9 at "us".
+        let answer = UnpricedRequests {
+            requests: 1,
+            input_tokens: 300,
+            output_tokens: 100,
+            inference_geo: Some("us".into()),
+            ..Default::default()
+        };
+        db.record_direct_peer_unpriced(&stage, &[PeerUnpriced { model: "claude-opus-9".into(), unpriced: answer }]).unwrap();
+        let peers = [PeerSpend {
+            model: "claude-haiku-5-5".into(),
+            inference_geo: None,
+            input_tokens: 200,
+            output_tokens: 50,
+            cost_usd: 0.01,
+        }];
+        db.complete_run_stage_with_peers(&stage, "done", 1_200, 150, 0, 0, 0.05, None, &peers).unwrap();
+
+        type Row = (String, String, f64, String, Option<String>, i64, i64);
+        let rows = || -> Vec<Row> {
+            let mut stmt = db
+                .conn_ref()
+                .prepare(
+                    "SELECT idempotency_key, model, cost_usd, cost_basis, inference_geo, input_tokens, output_tokens
+                     FROM spend_events WHERE source_id = ?1 ORDER BY id",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([&stage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let r = rows();
+        assert_eq!(r.len(), 5, "two old rows and three new ones: {r:?}");
+        let keys: std::collections::HashSet<&str> = r.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(keys.len(), 5, "no new key collides with an old one: {r:?}");
+        // The old rows, exactly as stored.
+        let us = Some("us".to_string());
+        let old_direct_row: Row =
+            (old_direct.clone(), "claude-opus-5-5".to_string(), 0.05, "computed".to_string(), None, 1_300, 200);
+        assert_eq!(r[0], old_direct_row);
+        let old_unpriced_row: Row =
+            (old_unpriced.clone(), "claude-opus-5-5".to_string(), 0.0, "unpriced".to_string(), us.clone(), 300, 100);
+        assert_eq!(r[1], old_unpriced_row);
+        // The new ones: each answer on its peer's model, the stage's own share
+        // on the stage's.
+        let on = |model: &str| r.iter().skip(2).find(|x| x.1 == model).cloned().unwrap_or_else(|| panic!("no {model} row: {r:?}"));
+        let opus9 = on("claude-opus-9");
+        assert_eq!((opus9.2, opus9.3.as_str(), opus9.4.clone(), opus9.5, opus9.6), (0.0, "unpriced", us.clone(), 300, 100));
+        let haiku = on("claude-haiku-5-5");
+        assert!(near(haiku.2, 0.01) && haiku.3 == "computed" && (haiku.5, haiku.6) == (200, 50), "{haiku:?}");
+        let own = on("claude-opus-5-5");
+        assert!(near(own.2, 0.04) && own.3 == "computed" && (own.5, own.6) == (1_000, 100), "{own:?}");
+
+        // Usage reads old and new rows alike.
+        let rep = db
+            .usage_report("2000-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00", Some("direct"), 0)
+            .unwrap();
+        let model = |m: &str| rep.by_model.iter().find(|x| x.model == m).cloned().unwrap_or_else(|| panic!("no {m}: {:?}", rep.by_model));
+        let stage_model = model("claude-opus-5-5");
+        assert_eq!((stage_model.usage.input_tokens, stage_model.usage.output_tokens), (2_600, 400));
+        assert!(near(stage_model.usage.cost_usd, 0.09), "{stage_model:?}");
+        assert_eq!(stage_model.unpriced_calls, 1, "the old unpriced row still reads unpriced, never free");
+        assert_eq!((model("claude-opus-9").usage.input_tokens, model("claude-opus-9").unpriced_calls), (300, 1));
+        assert!(near(model("claude-haiku-5-5").usage.cost_usd, 0.01));
+
+        // Prices arrive: each unpriced row is billed at its own model and
+        // geo, the old one where it was booked.
+        let price = |m: &str| -> Option<crate::token_engine::ModelPrices> {
+            let p = |i: f64, o: f64| crate::token_engine::ModelPrices {
+                input_per_m: i,
+                output_per_m: o,
+                cache_read_per_m: 0.0,
+                cache_creation_per_m: 0.0,
+                cache_creation_1h_per_m: 0.0,
+            };
+            match m {
+                "claude-opus-9" => Some(p(10.0, 50.0)),
+                "claude-opus-5-5" => Some(p(4.0, 20.0)),
+                _ => None,
+            }
+        };
+        assert_eq!(db.reprice_unpriced(&price).unwrap(), 2);
+        let r = rows();
+        assert!(near(r[1].2, (300.0 * 4.0 + 100.0 * 20.0) / 1e6 * 1.1) && r[1].3 == "computed", "{r:?}");
+        let opus9 = r.iter().find(|x| x.1 == "claude-opus-9").unwrap();
+        assert!(near(opus9.2, (300.0 * 10.0 + 100.0 * 50.0) / 1e6 * 1.1) && opus9.3 == "computed", "{r:?}");
+        assert_eq!(r[0], old_direct_row, "a priced row is left alone");
     }
 
     #[test]

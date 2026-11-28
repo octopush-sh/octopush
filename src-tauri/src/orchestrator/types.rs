@@ -432,11 +432,10 @@ pub struct PeerUnpriced {
 
 impl PeerUnpriced {
     /// Add one answer to `list`, merged into the entry for `model` at `geo`.
-    /// One that burned nothing adds nothing.
+    /// One that reported no tokens still counts as a request, as it does in
+    /// `AgenticResult::peer_unpriced`, so the journal names the peer's model
+    /// for it, never the stage's; the ledger writes no row without tokens.
     pub fn add(list: &mut Vec<PeerUnpriced>, model: &str, geo: Option<&str>, input_tokens: u64, output_tokens: u64) {
-        if input_tokens == 0 && output_tokens == 0 {
-            return;
-        }
         let i = match list.iter().position(|p| p.model == model && p.unpriced.inference_geo.as_deref() == geo) {
             Some(i) => i,
             None => {
