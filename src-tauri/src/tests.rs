@@ -21730,6 +21730,7 @@ mod commit_message_shell_tests {
         std::fs::write(dir.path().join("f.txt"), "x").unwrap();
         git(dir.path(), &["add", "f.txt"]);
         let ws = dir.path().to_string_lossy().to_string();
+        // No final newline, as Review sends it: the trailer must not join the subject.
         commit_with_trailers_in_login_shell("/bin/sh", &ws, "Add f", false, &["Assisted-by: m (t)".into()]).unwrap();
         assert_eq!(head_message(dir.path()), "Add f\n\nAssisted-by: m (t)");
     }

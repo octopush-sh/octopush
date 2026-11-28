@@ -7011,6 +7011,14 @@ pub(crate) fn commit_with_trailers_in_login_shell(
         .prefix("octopush-commit-msg-")
         .tempfile()
         .map_err(|e| AppError::Other(format!("couldn't write the commit message: {e}")))?;
+    // `git interpret-trailers` copies the text before the trailer block as
+    // is, so a last line without its newline would run into the first
+    // trailer; `git commit -F` strips the extra newline again.
+    let message = if trailers.is_empty() || message.ends_with('\n') {
+        std::borrow::Cow::Borrowed(message)
+    } else {
+        std::borrow::Cow::Owned(format!("{message}\n"))
+    };
     std::io::Write::write_all(&mut msg_file, message.as_bytes())
         .map_err(|e| AppError::Other(format!("couldn't write the commit message: {e}")))?;
     let names: Vec<String> = (0..trailers.len()).map(|i| format!("{TRAILER_ENV_PREFIX}{i}")).collect();
