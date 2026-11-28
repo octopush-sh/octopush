@@ -1,0 +1,208 @@
+/**
+ * "Open it" (#1310): the dialog shows the inferred recipe and its evidence,
+ * runs it only on the user's yes, and opens web kinds in the browser.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
+import type { RecipeOutcome, RecipeReport, RunRecipe } from "../lib/runRecipe";
+
+const runRecipes = vi.fn();
+const saveRunRecipe = vi.fn();
+const startRunRecipe = vi.fn();
+const listWorkspaceBackgroundProcesses = vi.fn();
+const recipePortAnswers = vi.fn();
+const openFileInSystem = vi.fn();
+const stopRunRecipe = vi.fn();
+const stopStaticPreview = vi.fn();
+const stopBackgroundProcess = vi.fn();
+
+vi.mock("../lib/ipc", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/ipc")>();
+  return {
+    ...actual,
+    ipc: {
+      ...actual.ipc,
+      runRecipes: (...a: unknown[]) => runRecipes(...a),
+      saveRunRecipe: (...a: unknown[]) => saveRunRecipe(...a),
+      startRunRecipe: (...a: unknown[]) => startRunRecipe(...a),
+      listWorkspaceBackgroundProcesses: (...a: unknown[]) => listWorkspaceBackgroundProcesses(...a),
+      recipePortAnswers: (...a: unknown[]) => recipePortAnswers(...a),
+      openFileInSystem: (...a: unknown[]) => openFileInSystem(...a),
+      stopRunRecipe: (...a: unknown[]) => stopRunRecipe(...a),
+      stopStaticPreview: (...a: unknown[]) => stopStaticPreview(...a),
+      stopBackgroundProcess: (...a: unknown[]) => stopBackgroundProcess(...a),
+    },
+  };
+});
+
+import { OpenItDialog, OpenItHost, POLL_MS } from "./OpenItDialog";
+import { useChatStore } from "../stores/chatStore";
+import { useRunRecipeStore } from "../stores/runRecipeStore";
+
+const WS = "ws-1";
+
+const vite: RunRecipe = {
+  kind: "web-dev",
+  label: "Vite dev server",
+  command: "npm run dev -- --port $OCTOPUSH_PORT",
+  cwd: ".",
+  port: "workspace",
+  setup: "npm install",
+  evidence: ['package.json at the workspace root has a "dev" script: vite', "it depends on vite"],
+};
+const page: RunRecipe = {
+  kind: "static",
+  label: "Static page: index.html",
+  target: "index.html",
+  cwd: ".",
+  port: "workspace",
+  evidence: ["index.html at the workspace root"],
+};
+const cli: RunRecipe = { kind: "cli", label: "Rust CLI: greet", command: "cargo run --quiet -- --help", cwd: ".", evidence: [] };
+
+const report = (over: Partial<RecipeReport> = {}): RecipeReport => ({
+  saved: null,
+  savedError: null,
+  inferred: [vite],
+  ports: { base: 40020, count: 10 },
+  preview: null,
+  posture: { mode: "Ask first", sandboxed: true, shipsNothing: false },
+  ...over,
+});
+
+const proc = (over: object = {}) => ({
+  id: "proc-1",
+  kind: "background",
+  command: "npm run dev -- --port 40020",
+  cwd: "/ws",
+  startedAt: 1,
+  running: true,
+  exitCode: null,
+  stopped: false,
+  lost: false,
+  threadId: "t-1",
+  workspaceId: WS,
+  endedAt: null,
+  port: null,
+  ...over,
+});
+
+beforeEach(() => {
+  for (const f of [runRecipes, saveRunRecipe, startRunRecipe, listWorkspaceBackgroundProcesses, recipePortAnswers, openFileInSystem, stopRunRecipe, stopStaticPreview, stopBackgroundProcess]) {
+    f.mockReset();
+  }
+  saveRunRecipe.mockResolvedValue(undefined);
+  openFileInSystem.mockResolvedValue(undefined);
+  recipePortAnswers.mockResolvedValue(false);
+  listWorkspaceBackgroundProcesses.mockResolvedValue([]);
+  stopRunRecipe.mockResolvedValue(true);
+  useChatStore.setState({ activeThreadByWs: { [WS]: "t-1" } });
+  useRunRecipeStore.setState({ openFor: null });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+async function mount(r: RecipeReport) {
+  runRecipes.mockResolvedValue(r);
+  const onClose = vi.fn();
+  render(<OpenItDialog workspaceId={WS} onClose={onClose} />);
+  await screen.findByRole("heading", { name: r.saved?.label ?? r.inferred[0].label });
+  return { onClose };
+}
+
+describe("OpenItDialog", () => {
+  it("shows the recipe, the line it runs, its evidence and its posture before anything runs", async () => {
+    await mount(report());
+    expect(runRecipes).toHaveBeenCalledWith(WS, "t-1");
+    expect(screen.getByText("npm install && npm run dev -- --port 40020")).toBeInTheDocument();
+    expect(screen.getByText(/in the workspace root · Ask first · sandboxed/)).toBeInTheDocument();
+    expect(screen.getByText('package.json at the workspace root has a "dev" script: vite')).toBeInTheDocument();
+    expect(screen.getByText(/It installs dependencies first/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start it and open it" })).toBeInTheDocument();
+    expect(startRunRecipe).not.toHaveBeenCalled();
+  });
+
+  it("starts a dev server on confirm, saves the choice, and opens it once it answers", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const started: RecipeOutcome = { outcome: "started", threadId: "t-1", procId: "proc-1", port: 40020, running: true, exitCode: null, output: "" };
+    startRunRecipe.mockResolvedValue(started);
+    await mount(report());
+    fireEvent.click(screen.getByRole("button", { name: "Start it and open it" }));
+    await waitFor(() => expect(startRunRecipe).toHaveBeenCalledWith(WS, "t-1", vite));
+    expect(saveRunRecipe).toHaveBeenCalledWith(WS, vite);
+    expect(await screen.findByText(/Waiting for it to answer on port 40020/)).toBeInTheDocument();
+    // Not up yet: no URL, nothing answers.
+    listWorkspaceBackgroundProcesses.mockResolvedValue([proc()]);
+    await act(() => vi.advanceTimersByTimeAsync(POLL_MS));
+    expect(openFileInSystem).not.toHaveBeenCalled();
+    // It printed its URL and answers there.
+    listWorkspaceBackgroundProcesses.mockResolvedValue([proc({ port: 40020 })]);
+    await act(() => vi.advanceTimersByTimeAsync(POLL_MS));
+    await waitFor(() => expect(openFileInSystem).toHaveBeenCalledWith("http://localhost:40020/"));
+    expect(screen.getByRole("button", { name: "Open http://localhost:40020/ again" })).toBeInTheDocument();
+  });
+
+  it("serves a static page and opens its URL", async () => {
+    startRunRecipe.mockResolvedValue({ outcome: "serving", url: "http://127.0.0.1:40020/", port: 40020 });
+    await mount(report({ inferred: [page] }));
+    expect(screen.getByText(/index.html in the workspace root · 127.0.0.1:40020/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Serve it and open it" }));
+    // A static page runs no command, so it needs no conversation.
+    await waitFor(() => expect(startRunRecipe).toHaveBeenCalledWith(WS, null, page));
+    await waitFor(() => expect(openFileInSystem).toHaveBeenCalledWith("http://127.0.0.1:40020/"));
+    stopStaticPreview.mockResolvedValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "Stop serving" }));
+    await waitFor(() => expect(stopStaticPreview).toHaveBeenCalledWith(WS));
+  });
+
+  it("says why a recipe was refused, and runs nothing else", async () => {
+    startRunRecipe.mockResolvedValue({ outcome: "refused", message: "Not started: this conversation is in Plan only mode, which starts no background process." });
+    await mount(report());
+    fireEvent.click(screen.getByRole("button", { name: "Start it and open it" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Plan only");
+    expect(openFileInSystem).not.toHaveBeenCalled();
+  });
+
+  it("runs a CLI once and shows what it printed; a saved recipe isn't saved again", async () => {
+    const saved = { ...cli, evidence: ["Saved in .octopush/run.json"] };
+    startRunRecipe.mockResolvedValue({ outcome: "ran", ok: true, stopped: false, output: "Usage: greet [NAME]" });
+    await mount(report({ saved, inferred: [cli, vite] }));
+    // The saved recipe comes first, marked, and the other is one click away.
+    expect(screen.getByRole("button", { name: /Rust CLI: greet/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: /Vite dev server/ })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Run it" }));
+    expect(await screen.findByText("Usage: greet [NAME]")).toBeInTheDocument();
+    expect(screen.getByText("It ran and exited 0.")).toBeInTheDocument();
+    expect(saveRunRecipe).not.toHaveBeenCalled();
+  });
+
+  it("keeps the choice unsaved when asked, and says so plainly when nothing can run", async () => {
+    startRunRecipe.mockResolvedValue({ outcome: "ran", ok: false, stopped: false, output: "boom" });
+    await mount(report({ inferred: [cli] }));
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Run it" }));
+    expect(await screen.findByText("It failed.")).toBeInTheDocument();
+    expect(saveRunRecipe).not.toHaveBeenCalled();
+  });
+
+  it("offers nothing to run for an unknown workspace", async () => {
+    const unknown: RunRecipe = { kind: "unknown", label: "Nothing Octopush can run yet", cwd: ".", evidence: ["No HTML page, package.json scripts…"] };
+    await mount(report({ inferred: [unknown] }));
+    expect(screen.getByText("Octopush can't tell how to run this workspace yet.")).toBeInTheDocument();
+    expect(screen.getByText("No HTML page, package.json scripts…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /open it|run it/i })).toBeNull();
+  });
+
+  it("mounts from the store and closes through it", async () => {
+    runRecipes.mockResolvedValue(report());
+    render(<OpenItHost />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => useRunRecipeStore.getState().open(WS));
+    expect(await screen.findByRole("heading", { name: "Vite dev server" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(useRunRecipeStore.getState().openFor).toBeNull();
+  });
+});

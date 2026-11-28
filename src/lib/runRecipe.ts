@@ -1,0 +1,180 @@
+// Run recipes (#1310, slice A): how Octopush would let you see what a
+// workspace builds. The backend infers them (`src-tauri/src/run_recipe`);
+// this file holds their wire types and the pure copy the "Open it" dialog
+// shows, so the dialog renders the line that will run, not a paraphrase.
+
+export type RecipeKind = "static" | "web-dev" | "cli" | "tests" | "unknown";
+
+/** `"workspace"`: the workspace's own port (#1219); else a fixed one. */
+export type RecipePort = number | "workspace";
+
+/** One way to see what a workspace builds (`run_recipe::Recipe`). */
+export interface RunRecipe {
+  kind: RecipeKind;
+  label: string;
+  /** What it runs (web-dev, cli, tests); may name `$OCTOPUSH_PORT`. */
+  command?: string;
+  /** The page a static site opens on, relative to `cwd`. */
+  target?: string;
+  /** Its folder, relative to the workspace root (`.` for the root). */
+  cwd: string;
+  port?: RecipePort;
+  /** An install step that runs first, only with the user's yes. */
+  setup?: string;
+  /** What it was inferred from, one short line each. */
+  evidence: string[];
+}
+
+/** The mode, sandbox and ship-nothing posture a recipe would run under. */
+export interface RecipePosture {
+  mode: string;
+  sandboxed: boolean;
+  shipsNothing: boolean;
+}
+
+/** What `run_recipes` reads for the dialog. */
+export interface RecipeReport {
+  saved: RunRecipe | null;
+  /** Why `.octopush/run.json` couldn't be read, when it couldn't. */
+  savedError: string | null;
+  inferred: RunRecipe[];
+  ports: { base: number; count: number } | null;
+  /** A static preview the workspace serves now. */
+  preview: { url: string; port: number } | null;
+  posture: RecipePosture | null;
+}
+
+/** How `start_run_recipe` came out. */
+export type RecipeOutcome =
+  | { outcome: "serving"; url: string; port: number }
+  | {
+      outcome: "started";
+      threadId: string;
+      procId: string;
+      port: number;
+      running: boolean;
+      exitCode: number | null;
+      output: string;
+    }
+  | { outcome: "ran"; ok: boolean; stopped: boolean; output: string }
+  | { outcome: "refused"; message: string };
+
+export const RUN_FILE = ".octopush/run.json";
+
+/** Whether two recipes run the same thing (evidence and label aside). */
+export function sameRecipe(a: RunRecipe, b: RunRecipe): boolean {
+  return (
+    a.kind === b.kind &&
+    (a.command ?? "") === (b.command ?? "") &&
+    (a.target ?? "") === (b.target ?? "") &&
+    a.cwd === b.cwd &&
+    (a.setup ?? "") === (b.setup ?? "") &&
+    (a.port ?? null) === (b.port ?? null)
+  );
+}
+
+/** The recipes the dialog offers, the saved one first and never twice.
+ *  `unknown` is offered only when there is nothing else. */
+export function recipeChoices(report: RecipeReport): RunRecipe[] {
+  const known = report.inferred.filter((r) => r.kind !== "unknown");
+  const inferred = report.saved ? known.filter((r) => !sameRecipe(r, report.saved!)) : known;
+  const all = report.saved ? [report.saved, ...inferred] : inferred;
+  if (all.length > 0) return all;
+  return report.inferred.filter((r) => r.kind === "unknown").slice(0, 1);
+}
+
+/** `$OCTOPUSH_PORT` and `${OCTOPUSH_PORT}` replaced by `port`, as the
+ *  backend does before it checks and runs the line (`run_recipe::with_port`). */
+export function withPort(text: string, port: number | null): string {
+  if (port == null) return text;
+  return text.replace(/\$\{OCTOPUSH_PORT\}|\$OCTOPUSH_PORT(?![A-Za-z0-9_])/g, String(port));
+}
+
+/** The port a recipe gets: its fixed one, else the workspace's first. */
+export function recipePort(recipe: RunRecipe, ports: RecipeReport["ports"]): number | null {
+  if (typeof recipe.port === "number") return recipe.port;
+  return ports?.base ?? null;
+}
+
+/** The exact line a recipe runs, as `run_recipe::command_line` builds it:
+ *  its setup first, then its command, with the port in place; a CLI or a
+ *  test run starts with `cd <folder>` (a dev server starts in its folder).
+ *  `null` for a static site, which runs nothing. */
+export function shownCommand(recipe: RunRecipe, port: number | null): string | null {
+  const command = recipe.command?.trim();
+  if (!command || recipe.kind === "static" || recipe.kind === "unknown") return null;
+  const setup = recipe.setup?.trim();
+  let line = setup ? `${setup} && ${command}` : command;
+  if (recipe.kind !== "web-dev" && recipe.cwd !== ".") line = `cd ${recipe.cwd} && ${line}`;
+  return withPort(line, port);
+}
+
+/** Where a recipe runs or what it serves, in a few words. */
+export function recipePlace(recipe: RunRecipe): string {
+  const folder = recipe.cwd === "." ? "the workspace root" : recipe.cwd;
+  if (recipe.kind === "static") return `${recipe.target ?? "index.html"} in ${folder}`;
+  return `in ${folder}`;
+}
+
+/** The confirm button's upright-serif phrase, per kind. */
+export function ctaFor(kind: RecipeKind): string {
+  switch (kind) {
+    case "static":
+      return "Serve it and open it";
+    case "web-dev":
+      return "Start it and open it";
+    case "cli":
+      return "Run it";
+    case "tests":
+      return "Run the tests";
+    default:
+      return "Nothing to run";
+  }
+}
+
+/** The kind as the dialog's mono meta names it. */
+export function kindWord(kind: RecipeKind): string {
+  switch (kind) {
+    case "static":
+      return "static page";
+    case "web-dev":
+      return "dev server";
+    case "cli":
+      return "command line";
+    case "tests":
+      return "tests";
+    default:
+      return "unknown";
+  }
+}
+
+/** What running it means, in one sentence, before the yes. */
+export function recipePromise(recipe: RunRecipe, port: number | null): string {
+  const on = port != null ? ` on 127.0.0.1:${port}` : "";
+  switch (recipe.kind) {
+    case "static":
+      return `Octopush serves the folder read-only${on} and opens the page in your browser. Nothing runs.`;
+    case "web-dev":
+      return `It starts in the background in this workspace's conversation, gets port ${port ?? "?"} as OCTOPUSH_PORT and PORT, and opens in your browser once it answers. Stop it here or from Talk's process panel.`;
+    case "cli":
+      return "It runs once and its output shows here.";
+    case "tests":
+      return "The tests run once and their output shows here.";
+    default:
+      return "Octopush can't tell how to run this workspace yet.";
+  }
+}
+
+/** The posture line under the command: `Ask first · sandboxed · ships nothing`. */
+export function postureLine(posture: RecipePosture | null): string | null {
+  if (!posture) return null;
+  const parts = [posture.mode];
+  if (posture.sandboxed) parts.push("sandboxed");
+  if (posture.shipsNothing) parts.push("ships nothing");
+  return parts.join(" · ");
+}
+
+/** The URL a dev server is opened at. */
+export function localUrl(port: number): string {
+  return `http://localhost:${port}/`;
+}

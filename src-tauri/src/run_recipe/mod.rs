@@ -1,0 +1,1362 @@
+//! Run recipes (#1310, slice A): what a workspace builds, and how to see it.
+//!
+//! [`infer`] reads a workspace tree and names zero or more recipes, each with
+//! a kind, a command or a target, the folder it runs in, the port it is
+//! expected on and the evidence it came from. It only reads files (a
+//! `package.json`, a `Cargo.toml`, a `pyproject.toml`, a shebang line), never
+//! runs anything, and is conservative: no script whose text does more than
+//! start a server, and no install step folded into a command. An install is a
+//! recipe's separate `setup`, shown before it runs and run only with the
+//! user's yes.
+//!
+//! A chosen recipe is kept as `.octopush/run.json` ([`RUN_FILE`], the small
+//! [`RunFile`] schema), which Run mode reads as the default ([`load_saved`]).
+//!
+//! Nothing here has an execution path of its own ([`exec`]): a static site
+//! is served by the in-process, read-only [`preview`] server on loopback; a
+//! dev server starts through the background-command path of #1160
+//! (`talk_procs::TalkProcs::start`); a CLI or a test run goes through the
+//! normal command path (`chat_engine::run_confined`). Every command first
+//! meets [`gate`]: the conversation's mode, the mission's sandbox and
+//! ship-nothing rules, the secret guard and the command check.
+
+pub mod exec;
+pub mod preview;
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::permissions::{Decision, PolicyCtx, ToolCall};
+use crate::talk_procs::Posture;
+
+/// Where a workspace keeps its chosen recipe, relative to its root.
+pub const RUN_FILE: &str = ".octopush/run.json";
+/// The schema version [`RunFile`] writes and reads.
+pub const SCHEMA_VERSION: u32 = 1;
+/// What a command names the port it gets as (#1219). Replaced by the number
+/// before the command is checked and run ([`with_port`]), so the checks read
+/// a plain command.
+pub const PORT_PLACEHOLDER: &str = "$OCTOPUSH_PORT";
+/// The evidence a saved recipe carries.
+pub const SAVED_EVIDENCE: &str = "Saved in .octopush/run.json";
+
+/// The longest command or setup line a recipe may hold.
+const MAX_COMMAND: usize = 1000;
+/// Files larger than this aren't read for inference.
+const MAX_READ: u64 = 1024 * 1024;
+/// The most folders one level down that inference looks at.
+const MAX_SUBDIRS: usize = 40;
+/// The most recipes inference names.
+const MAX_RECIPES: usize = 12;
+/// Folders inference never looks into.
+const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "coverage", "venv", "__pycache__"];
+
+/// What a workspace builds, as far as Octopush can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecipeKind {
+    /// An HTML page with no build tooling, served by the preview server.
+    Static,
+    /// A web app's `dev` or `start` script, run in the background on the
+    /// workspace's port.
+    WebDev,
+    /// A command-line program, run once with `--help`.
+    Cli,
+    /// The project's test runner.
+    Tests,
+    /// Nothing Octopush knows how to run.
+    Unknown,
+}
+
+impl RecipeKind {
+    /// Where it sorts among a workspace's recipes: what can be looked at first.
+    fn rank(self) -> u8 {
+        match self {
+            RecipeKind::WebDev => 0,
+            RecipeKind::Static => 1,
+            RecipeKind::Cli => 2,
+            RecipeKind::Tests => 3,
+            RecipeKind::Unknown => 4,
+        }
+    }
+
+    /// Whether it runs a command (rather than serving files or nothing).
+    pub fn runs_command(self) -> bool {
+        matches!(self, RecipeKind::WebDev | RecipeKind::Cli | RecipeKind::Tests)
+    }
+}
+
+/// A named port: today only the workspace's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NamedPort {
+    /// `OCTOPUSH_PORT`: the first port of the workspace's block (#1219).
+    Workspace,
+}
+
+/// The port a recipe serves on: `"workspace"`, or a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RecipePort {
+    Fixed(u16),
+    Named(NamedPort),
+}
+
+/// The workspace's own port.
+pub const WORKSPACE_PORT: RecipePort = RecipePort::Named(NamedPort::Workspace);
+
+/// One way to see what a workspace builds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recipe {
+    pub kind: RecipeKind,
+    /// What it is, in a few words ("Vite dev server").
+    #[serde(default)]
+    pub label: String,
+    /// What it runs (web-dev, cli, tests). May name [`PORT_PLACEHOLDER`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The page a static site opens on, relative to `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The folder it runs in or serves, relative to the workspace root.
+    #[serde(default = "dot")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<RecipePort>,
+    /// An install step that runs first, only with the user's yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    /// What it was inferred from, one short line each.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+fn dot() -> String {
+    ".".to_string()
+}
+
+impl Recipe {
+    fn new(kind: RecipeKind, label: impl Into<String>, cwd: &str) -> Self {
+        Recipe { kind, label: label.into(), command: None, target: None, cwd: cwd.to_string(), port: None, setup: None, evidence: Vec::new() }
+    }
+
+    fn command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
+    fn because(mut self, why: impl Into<String>) -> Self {
+        self.evidence.push(why.into());
+        self
+    }
+
+    /// What a workspace gets when nothing can be inferred.
+    pub fn unknown() -> Self {
+        Recipe::new(RecipeKind::Unknown, "Nothing Octopush can run yet", ".").because(
+            "No HTML page, package.json scripts, Cargo.toml, pyproject.toml, setup.py, main.go or script with a shebang \
+             at the workspace root or one folder down",
+        )
+    }
+}
+
+// ─── Reading the tree ───────────────────────────────────────────────
+
+/// A file's text when it is a plain file (never a link) under [`MAX_READ`].
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_READ {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Whether `path` is a plain file, not a link.
+fn is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Whether `path` is a plain folder, not a link.
+fn is_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// A name a recipe may carry into a command or a URL unquoted: letters,
+/// digits, `.`, `_` and `-`, not starting with `.` or `-`. Pure.
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('.')
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// A relative path made of [`safe_name`]s, `/`-separated. Pure.
+fn safe_relative(path: &str) -> bool {
+    !path.is_empty() && path.split('/').all(safe_name)
+}
+
+/// `rel` joined with `name`, as a recipe's `cwd`. Pure.
+fn join_rel(rel: &str, name: &str) -> String {
+    match (rel, name) {
+        (".", "") => ".".to_string(),
+        (".", n) => n.to_string(),
+        (r, "") => r.to_string(),
+        (r, n) => format!("{r}/{n}"),
+    }
+}
+
+/// A place as evidence names it: "at the workspace root", "in site". Pure.
+fn place(rel: &str) -> String {
+    if rel == "." {
+        "at the workspace root".to_string()
+    } else {
+        format!("in {rel}")
+    }
+}
+
+/// The folders one level down that inference may look at, by name.
+fn subdirs(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| safe_name(n) && !SKIP_DIRS.contains(&n.as_str()))
+        .collect();
+    names.sort();
+    names.truncate(MAX_SUBDIRS);
+    names
+}
+
+/// The recipes `root` holds: its own, and, when it names nothing to look at
+/// (no web app, page or program), those of the folders one level down. A
+/// workspace with none gets [`Recipe::unknown`]. Reads, never runs.
+pub fn infer(root: &Path) -> Vec<Recipe> {
+    let mut found = infer_dir(root, ".");
+    if !found.iter().any(|r| matches!(r.kind, RecipeKind::WebDev | RecipeKind::Static | RecipeKind::Cli)) {
+        for name in subdirs(root) {
+            found.extend(infer_dir(&root.join(&name), &name));
+        }
+    }
+    found.sort_by_key(|r| r.kind.rank());
+    found.truncate(MAX_RECIPES);
+    if found.is_empty() {
+        found.push(Recipe::unknown());
+    }
+    found
+}
+
+/// The recipes one folder holds (`rel` from the workspace root).
+fn infer_dir(dir: &Path, rel: &str) -> Vec<Recipe> {
+    let mut out = Vec::new();
+    let pkg = read_small(&dir.join("package.json")).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object);
+    let cargo = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok());
+    let pyproject = read_small(&dir.join("pyproject.toml")).and_then(|t| t.parse::<toml::Table>().ok());
+    if let Some(pkg) = &pkg {
+        let pm = NodeRunner::of(dir, pkg);
+        out.extend(node_web(dir, rel, pkg, pm));
+        out.extend(node_bin(dir, rel, pkg, pm));
+        out.extend(node_tests(rel, pkg, pm));
+    }
+    if !out.iter().any(|r| r.kind == RecipeKind::WebDev) {
+        out.extend(static_site(dir, rel, pkg.as_ref()));
+    }
+    if let Some(cargo) = &cargo {
+        out.extend(cargo_recipes(dir, rel, cargo));
+    }
+    out.extend(python_recipes(dir, rel, pyproject.as_ref()));
+    out.extend(go_recipes(dir, rel));
+    let manifest = pkg.is_some()
+        || cargo.is_some()
+        || pyproject.is_some()
+        || ["setup.py", "go.mod", "main.go", "index.html"].iter().any(|f| is_file(&dir.join(f)));
+    if !manifest {
+        out.extend(lone_script(dir, rel));
+    }
+    out
+}
+
+// ─── Node ───────────────────────────────────────────────────────────
+
+/// A web framework or server a `package.json` can name: its package, the
+/// label of its dev server, the programs its scripts start it with, and
+/// whether those take `--port`.
+struct Framework {
+    package: &'static str,
+    label: &'static str,
+    programs: &'static [&'static str],
+    takes_port: bool,
+}
+
+/// Most specific first: SvelteKit, Astro and Nuxt depend on Vite too.
+const FRAMEWORKS: &[Framework] = &[
+    Framework { package: "next", label: "Next.js dev server", programs: &["next"], takes_port: true },
+    Framework { package: "nuxt", label: "Nuxt dev server", programs: &["nuxt", "nuxi"], takes_port: true },
+    Framework { package: "astro", label: "Astro dev server", programs: &["astro"], takes_port: true },
+    Framework { package: "@sveltejs/kit", label: "SvelteKit dev server", programs: &["vite"], takes_port: true },
+    Framework { package: "@remix-run/dev", label: "Remix dev server", programs: &["remix"], takes_port: false },
+    Framework { package: "vitepress", label: "VitePress dev server", programs: &["vitepress"], takes_port: true },
+    Framework { package: "@docusaurus/core", label: "Docusaurus dev server", programs: &["docusaurus"], takes_port: true },
+    Framework { package: "gatsby", label: "Gatsby dev server", programs: &["gatsby"], takes_port: true },
+    Framework { package: "@angular/cli", label: "Angular dev server", programs: &["ng"], takes_port: true },
+    Framework { package: "@vue/cli-service", label: "Vue CLI dev server", programs: &["vue-cli-service"], takes_port: true },
+    Framework { package: "react-scripts", label: "Create React App dev server", programs: &["react-scripts"], takes_port: false },
+    Framework { package: "parcel", label: "Parcel dev server", programs: &["parcel"], takes_port: true },
+    Framework { package: "webpack-dev-server", label: "webpack dev server", programs: &["webpack", "webpack-dev-server"], takes_port: true },
+    Framework { package: "@11ty/eleventy", label: "Eleventy dev server", programs: &["eleventy"], takes_port: false },
+    Framework { package: "vite", label: "Vite dev server", programs: &["vite"], takes_port: true },
+    Framework { package: "express", label: "Express server", programs: &[], takes_port: false },
+    Framework { package: "fastify", label: "Fastify server", programs: &[], takes_port: false },
+    Framework { package: "koa", label: "Koa server", programs: &[], takes_port: false },
+    Framework { package: "hono", label: "Hono server", programs: &[], takes_port: false },
+];
+
+/// Words in a script that do more than start a server or run tests: a
+/// script holding one is never proposed. Lowercase.
+const RISKY: &[&str] = &[
+    "rm ", "rm\t", "rimraf", "git push", "git reset", "git clean", "git checkout", "publish", "deploy", "release",
+    "sudo ", "curl ", "wget ", "| sh", "|sh", "| bash", "|bash", "migrate", "seed", "drop ", "kill",
+];
+
+/// The risky word `script` holds, if any. Pure.
+fn risky(script: &str) -> Option<&'static str> {
+    let lower = script.to_ascii_lowercase();
+    RISKY.iter().find(|w| lower.contains(*w)).copied()
+}
+
+/// The package manager a Node project uses, by its lockfile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeRunner {
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+}
+
+impl NodeRunner {
+    fn of(dir: &Path, pkg: &Value) -> Self {
+        let declared = pkg.get("packageManager").and_then(Value::as_str).unwrap_or("");
+        if is_file(&dir.join("pnpm-lock.yaml")) || declared.starts_with("pnpm@") {
+            NodeRunner::Pnpm
+        } else if is_file(&dir.join("yarn.lock")) || declared.starts_with("yarn@") {
+            NodeRunner::Yarn
+        } else if is_file(&dir.join("bun.lockb")) || is_file(&dir.join("bun.lock")) || declared.starts_with("bun@") {
+            NodeRunner::Bun
+        } else {
+            NodeRunner::Npm
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            NodeRunner::Npm => "npm",
+            NodeRunner::Pnpm => "pnpm",
+            NodeRunner::Yarn => "yarn",
+            NodeRunner::Bun => "bun",
+        }
+    }
+
+    /// Run `script`, passing `args` to it. Pure.
+    fn run(self, script: &str, args: &str) -> String {
+        match (self, args.is_empty()) {
+            (_, true) => format!("{} run {script}", self.name()),
+            (NodeRunner::Npm, false) => format!("npm run {script} -- {args}"),
+            (_, false) => format!("{} run {script} {args}", self.name()),
+        }
+    }
+
+    /// The project's test script. `bun test` is Bun's own runner, so Bun
+    /// runs the script by name.
+    fn test(self) -> String {
+        match self {
+            NodeRunner::Bun => "bun run test".to_string(),
+            _ => format!("{} test", self.name()),
+        }
+    }
+}
+
+/// The names of a package's dependencies and dev dependencies.
+fn node_deps(pkg: &Value) -> Vec<&str> {
+    ["dependencies", "devDependencies"]
+        .iter()
+        .filter_map(|k| pkg.get(*k).and_then(Value::as_object))
+        .flat_map(|m| m.keys().map(String::as_str))
+        .collect()
+}
+
+fn node_script<'a>(pkg: &'a Value, name: &str) -> Option<&'a str> {
+    pkg.get("scripts").and_then(|s| s.get(name)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// An install first, when the project has dependencies and none are installed.
+fn node_setup(dir: &Path, pkg: &Value, pm: NodeRunner, mut recipe: Recipe) -> Recipe {
+    if !node_deps(pkg).is_empty() && !dir.join("node_modules").exists() {
+        recipe.setup = Some(format!("{} install", pm.name()));
+        recipe.evidence.push(format!("node_modules is missing, so it installs the dependencies first ({} install)", pm.name()));
+    }
+    recipe
+}
+
+/// Whether a `package.json` builds or serves something: a dev, start,
+/// build, serve or preview script, or a framework it depends on.
+fn node_tooling(pkg: &Value) -> bool {
+    ["dev", "start", "build", "serve", "preview"].iter().any(|s| node_script(pkg, s).is_some())
+        || node_deps(pkg).iter().any(|d| FRAMEWORKS.iter().any(|f| f.package == *d))
+}
+
+/// A web app's dev server: the `dev` script, else `start`, when the
+/// project names a framework or server and the script does nothing risky.
+fn node_web(dir: &Path, rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe> {
+    let (name, script) = ["dev", "start"].iter().find_map(|n| node_script(pkg, n).map(|s| (*n, s)))?;
+    if risky(script).is_some() {
+        return None;
+    }
+    let deps = node_deps(pkg);
+    let program = script.split_whitespace().next().unwrap_or("");
+    let framework = FRAMEWORKS
+        .iter()
+        .find(|f| deps.contains(&f.package))
+        .or_else(|| FRAMEWORKS.iter().find(|f| f.programs.contains(&program)))?;
+    // `--port` reaches the server only when the script is that one program.
+    let single = !script.contains(['&', '|', ';', '`', '$', '>', '<']);
+    let flag = framework.takes_port && single && framework.programs.contains(&program);
+    let args = if flag { format!("--port {PORT_PLACEHOLDER}") } else { String::new() };
+    let mut recipe = Recipe::new(RecipeKind::WebDev, framework.label, rel)
+        .command(pm.run(name, &args))
+        .because(format!("package.json {} has a \"{name}\" script: {script}", place(rel)))
+        .because(format!("it depends on {}", framework.package));
+    recipe.port = Some(WORKSPACE_PORT);
+    recipe.evidence.push(if flag {
+        "it gets the workspace's port with --port, and PORT is set too".to_string()
+    } else {
+        "it gets the workspace's port as PORT".to_string()
+    });
+    Some(node_setup(dir, pkg, pm, recipe))
+}
+
+/// A package's `bin`: the entry named after the package, else the first.
+fn node_bin(dir: &Path, rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe> {
+    let own = pkg.get("name").and_then(Value::as_str).unwrap_or("");
+    let (bin, path) = match pkg.get("bin")? {
+        Value::String(p) => (own.rsplit('/').next().unwrap_or(own).to_string(), p.clone()),
+        Value::Object(m) => {
+            let (k, v) = m.iter().find(|(k, _)| k.as_str() == own).or_else(|| m.iter().next())?;
+            (k.clone(), v.as_str()?.to_string())
+        }
+        _ => return None,
+    };
+    let path = path.trim_start_matches("./").to_string();
+    let js = [".js", ".mjs", ".cjs"].iter().any(|e| path.ends_with(e));
+    if !js || !safe_relative(&path) || !is_file(&dir.join(&path)) {
+        return None;
+    }
+    let label = if bin.is_empty() { format!("Node CLI: {path}") } else { format!("Node CLI: {bin}") };
+    let recipe = Recipe::new(RecipeKind::Cli, label, rel)
+        .command(format!("node {path} --help"))
+        .because(format!("package.json {} names a bin: {path}", place(rel)))
+        .because("it runs once with --help, a safe first look");
+    Some(node_setup(dir, pkg, pm, recipe))
+}
+
+/// The `test` script, unless it is npm's placeholder or does something risky.
+fn node_tests(rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe> {
+    let script = node_script(pkg, "test")?;
+    if script.contains("no test specified") || risky(script).is_some() {
+        return None;
+    }
+    Some(
+        Recipe::new(RecipeKind::Tests, "JavaScript tests", rel)
+            .command(pm.test())
+            .because(format!("package.json {} has a \"test\" script: {script}", place(rel))),
+    )
+}
+
+// ─── Static ─────────────────────────────────────────────────────────
+
+/// An HTML page with no build tooling: `index.html` in the folder, else in
+/// `public`, `site`, `docs` or `www` when the folder is no project of
+/// another kind, else the folder's one `.html` file.
+fn static_site(dir: &Path, rel: &str, pkg: Option<&Value>) -> Option<Recipe> {
+    if pkg.is_some_and(node_tooling) {
+        return None;
+    }
+    let make = |sub: &str, entry: &str, why: String| {
+        let cwd = join_rel(rel, sub);
+        let mut recipe = Recipe::new(RecipeKind::Static, format!("Static page: {}", join_rel(&cwd, entry)), &cwd).because(why);
+        recipe.target = Some(entry.to_string());
+        recipe.port = Some(WORKSPACE_PORT);
+        recipe.evidence.push(if pkg.is_some() {
+            "package.json has no dev, start or build script, so there is nothing to build".to_string()
+        } else {
+            "no package.json, so there is nothing to build".to_string()
+        });
+        recipe.evidence.push("Octopush serves it read-only on 127.0.0.1, on the workspace's port".to_string());
+        recipe
+    };
+    if is_file(&dir.join("index.html")) {
+        return Some(make("", "index.html", format!("index.html {}", place(rel))));
+    }
+    let other_project = ["Cargo.toml", "pyproject.toml", "setup.py", "go.mod"].iter().any(|f| is_file(&dir.join(f)));
+    if !other_project {
+        for sub in ["public", "site", "docs", "www"] {
+            if is_dir(&dir.join(sub)) && is_file(&dir.join(sub).join("index.html")) {
+                return Some(make(sub, "index.html", format!("index.html in {}", join_rel(rel, sub))));
+            }
+        }
+    }
+    let pages: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| safe_name(n) && (n.ends_with(".html") || n.ends_with(".htm")))
+        .take(2)
+        .collect();
+    match pages.as_slice() {
+        [page] => Some(make("", page, format!("{page} {}, the folder's only page", place(rel)))),
+        _ => None,
+    }
+}
+
+// ─── Rust ───────────────────────────────────────────────────────────
+
+/// A package's binaries (`[[bin]]`, `src/main.rs`, `src/bin/*.rs`), run with
+/// `--help`, and its tests.
+fn cargo_recipes(dir: &Path, rel: &str, cargo: &toml::Table) -> Vec<Recipe> {
+    let mut out = Vec::new();
+    let package = cargo.get("package").and_then(toml::Value::as_table);
+    let name = package.and_then(|p| p.get("name")).and_then(toml::Value::as_str).unwrap_or("");
+    let mut bins: Vec<String> = cargo
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .map(|a| a.iter().filter_map(|b| b.get("name").and_then(toml::Value::as_str).map(str::to_string)).collect())
+        .unwrap_or_default();
+    if package.is_some() && is_file(&dir.join("src/main.rs")) && !name.is_empty() && !bins.iter().any(|b| b == name) {
+        bins.push(name.to_string());
+    }
+    if package.is_some() && bins.is_empty() {
+        if let Ok(entries) = std::fs::read_dir(dir.join("src/bin")) {
+            let mut found: Vec<String> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".rs")).map(str::to_string))
+                .collect();
+            found.sort();
+            bins.extend(found);
+        }
+    }
+    bins.retain(|b| safe_name(b));
+    if let Some(bin) = bins.iter().find(|b| b.as_str() == name).or_else(|| bins.first()) {
+        let command = if bins.len() == 1 {
+            "cargo run --quiet -- --help".to_string()
+        } else {
+            format!("cargo run --quiet --bin {bin} -- --help")
+        };
+        out.push(
+            Recipe::new(RecipeKind::Cli, format!("Rust CLI: {bin}"), rel)
+                .command(command)
+                .because(format!("Cargo.toml {} builds a binary: {bin}", place(rel)))
+                .because("it runs once with --help, a safe first look"),
+        );
+    }
+    if package.is_some() || cargo.contains_key("workspace") {
+        out.push(
+            Recipe::new(RecipeKind::Tests, "Rust tests", rel)
+                .command("cargo test")
+                .because(format!("Cargo.toml {}", place(rel))),
+        );
+    }
+    out
+}
+
+// ─── Python ─────────────────────────────────────────────────────────
+
+/// How a Python project runs its tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PyRunner {
+    Uv,
+    Poetry,
+    /// A `.venv` of the project's own, made on first run.
+    Venv,
+}
+
+/// The name of the first `console_scripts` entry point in `text` (a
+/// setup.py or setup.cfg). Pure.
+fn console_script(text: &str) -> Option<String> {
+    let at = text.find("console_scripts")?;
+    let pattern = regex::Regex::new(r"([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z0-9_.]+:[A-Za-z0-9_.]+").ok()?;
+    pattern.captures(&text[at..]).map(|c| c[1].to_string())
+}
+
+/// A pyproject's `[project.scripts]` (or Poetry's) first entry.
+fn pyproject_script(py: &toml::Table) -> Option<String> {
+    let project = py.get("project").and_then(|p| p.get("scripts")).and_then(toml::Value::as_table);
+    let poetry = py.get("tool").and_then(|t| t.get("poetry")).and_then(|p| p.get("scripts")).and_then(toml::Value::as_table);
+    project.or(poetry).and_then(|t| t.keys().next().cloned())
+}
+
+/// A Python project's console script, run with `--help`, and its pytest tests.
+fn python_recipes(dir: &Path, rel: &str, pyproject: Option<&toml::Table>) -> Vec<Recipe> {
+    let mut out = Vec::new();
+    let setup_py = read_small(&dir.join("setup.py"));
+    let setup_cfg = read_small(&dir.join("setup.cfg"));
+    if pyproject.is_none() && setup_py.is_none() && setup_cfg.is_none() && !is_file(&dir.join("pytest.ini")) {
+        return out;
+    }
+    let poetry = pyproject.is_some_and(|p| p.get("tool").and_then(|t| t.get("poetry")).is_some());
+    let runner = if is_file(&dir.join("uv.lock")) {
+        PyRunner::Uv
+    } else if poetry || is_file(&dir.join("poetry.lock")) {
+        PyRunner::Poetry
+    } else {
+        PyRunner::Venv
+    };
+    let venv = is_dir(&dir.join(".venv"));
+    let script = pyproject
+        .and_then(pyproject_script)
+        .or_else(|| setup_py.as_deref().and_then(console_script))
+        .or_else(|| setup_cfg.as_deref().and_then(console_script))
+        .filter(|s| safe_name(s));
+    if let Some(name) = script {
+        let source = if pyproject.is_some_and(|p| pyproject_script(p).is_some()) { "pyproject.toml" } else { "setup.py or setup.cfg" };
+        let mut recipe = Recipe::new(RecipeKind::Cli, format!("Python CLI: {name}"), rel)
+            .because(format!("{source} {} names a console script: {name}", place(rel)))
+            .because("it runs once with --help, a safe first look");
+        match runner {
+            PyRunner::Uv => {
+                recipe.command = Some(format!("uv run {name} --help"));
+                if !venv {
+                    recipe.setup = Some("uv sync".to_string());
+                    recipe.evidence.push("uv.lock, and no .venv yet, so it installs the project first (uv sync)".to_string());
+                }
+            }
+            PyRunner::Poetry => {
+                recipe.command = Some(format!("poetry run {name} --help"));
+                recipe.setup = Some("poetry install".to_string());
+                recipe.evidence.push("a Poetry project, so it installs the project first (poetry install)".to_string());
+            }
+            PyRunner::Venv => {
+                recipe.command = Some(format!(".venv/bin/{name} --help"));
+                if !is_file(&dir.join(".venv/bin").join(&name)) {
+                    recipe.setup = Some("python3 -m venv .venv && .venv/bin/python -m pip install -e .".to_string());
+                    recipe.evidence.push("it installs the project into its own .venv first".to_string());
+                }
+            }
+        }
+        out.push(recipe);
+    }
+    let marked = is_file(&dir.join("pytest.ini"))
+        || is_file(&dir.join("conftest.py"))
+        || pyproject.is_some_and(|p| p.get("tool").and_then(|t| t.get("pytest")).is_some())
+        || setup_cfg.as_deref().is_some_and(|t| t.contains("[tool:pytest]"))
+        || has_python_tests(&dir.join("tests"));
+    if marked {
+        let command = match runner {
+            PyRunner::Uv => "uv run pytest",
+            PyRunner::Poetry => "poetry run pytest",
+            PyRunner::Venv if venv => ".venv/bin/python -m pytest",
+            PyRunner::Venv => "python3 -m pytest",
+        };
+        out.push(Recipe::new(RecipeKind::Tests, "Python tests (pytest)", rel).command(command).because(format!("pytest tests {}", place(rel))));
+    }
+    out
+}
+
+/// Whether `dir` holds a `test_*.py` or `*_test.py` file.
+fn has_python_tests(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+        })
+    })
+}
+
+// ─── Go ─────────────────────────────────────────────────────────────
+
+/// A `main.go` (`package main`), run with `--help`, and the module's tests.
+fn go_recipes(dir: &Path, rel: &str) -> Vec<Recipe> {
+    let mut out = Vec::new();
+    let module = is_file(&dir.join("go.mod"));
+    let main = read_small(&dir.join("main.go")).is_some_and(|t| t.lines().any(|l| l.trim() == "package main"));
+    if main {
+        let command = if module { "go run . --help" } else { "go run main.go --help" };
+        out.push(
+            Recipe::new(RecipeKind::Cli, "Go program", rel)
+                .command(command)
+                .because(format!("main.go {} is package main", place(rel)))
+                .because("it runs once with --help, a safe first look"),
+        );
+    }
+    if module && go_tests_in(dir, 2) {
+        out.push(Recipe::new(RecipeKind::Tests, "Go tests", rel).command("go test ./...").because(format!("go.mod and _test.go files {}", place(rel))));
+    }
+    out
+}
+
+/// Whether `dir`, or a plain folder within `depth` levels, holds a `_test.go`.
+fn go_tests_in(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.filter_map(Result::ok).take(500).any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        match e.file_type() {
+            Ok(t) if t.is_file() => name.ends_with("_test.go"),
+            Ok(t) if t.is_dir() && depth > 0 && safe_name(&name) && !SKIP_DIRS.contains(&name.as_str()) => go_tests_in(&e.path(), depth - 1),
+            _ => false,
+        }
+    })
+}
+
+// ─── A lone script ──────────────────────────────────────────────────
+
+/// Interpreters a shebang may name, and what runs the script with them.
+const INTERPRETERS: &[(&str, &str)] = &[
+    ("python3", "python3"),
+    ("python", "python3"),
+    ("bash", "bash"),
+    ("sh", "sh"),
+    ("zsh", "zsh"),
+    ("node", "node"),
+    ("ruby", "ruby"),
+    ("perl", "perl"),
+    ("bun", "bun"),
+];
+
+/// What a shebang line runs a script with: its program (past `env` and its
+/// flags), when it is a known interpreter. Pure.
+fn shebang_interpreter(line: &str) -> Option<&'static str> {
+    let rest = line.strip_prefix("#!")?.trim();
+    let mut words = rest.split_whitespace();
+    let mut program = words.next()?.rsplit('/').next()?;
+    if program == "env" {
+        program = words.find(|w| !w.starts_with('-'))?;
+    }
+    INTERPRETERS.iter().find(|(name, _)| *name == program).map(|(_, run)| *run)
+}
+
+/// The folder's one script with a shebang, run with `--help`.
+fn lone_script(dir: &Path, rel: &str) -> Option<Recipe> {
+    let mut scripts: Vec<(String, &'static str, String)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.filter_map(Result::ok).take(200) {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        if !safe_name(&name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(text) = read_small(&entry.path()) else { continue };
+        let first = text.lines().next().unwrap_or("");
+        if let Some(run) = shebang_interpreter(first) {
+            scripts.push((name, run, first.to_string()));
+        }
+        if scripts.len() > 1 {
+            return None;
+        }
+    }
+    let (name, run, line) = scripts.pop()?;
+    Some(
+        Recipe::new(RecipeKind::Cli, format!("Script: {name}"), rel)
+            .command(format!("{run} {name} --help"))
+            .because(format!("{name} {} is the folder's only script with a shebang: {line}", place(rel)))
+            .because("it runs once with --help, a safe first look"),
+    )
+}
+
+// ─── Saved recipe ───────────────────────────────────────────────────
+
+/// `.octopush/run.json`: the recipe a workspace runs by default.
+///
+/// ```json
+/// {
+///   "version": 1,
+///   "kind": "web-dev",
+///   "label": "Vite dev server",
+///   "command": "npm run dev -- --port $OCTOPUSH_PORT",
+///   "cwd": ".",
+///   "port": "workspace",
+///   "setup": "npm install"
+/// }
+/// ```
+///
+/// `kind` is `static`, `web-dev`, `cli` or `tests`. A static site names its
+/// page in `target` (relative to `cwd`) instead of a `command`. `cwd` is
+/// relative to the workspace root. `port` is `"workspace"` (the workspace's
+/// `OCTOPUSH_PORT`) or a number. `setup` runs first, only with the user's
+/// yes. Fields this version doesn't know are ignored; a newer `version` isn't read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunFile {
+    pub version: u32,
+    pub kind: RecipeKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default = "dot")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<RecipePort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+}
+
+impl RunFile {
+    pub fn of(recipe: &Recipe) -> Self {
+        RunFile {
+            version: SCHEMA_VERSION,
+            kind: recipe.kind,
+            label: recipe.label.clone(),
+            command: recipe.command.clone(),
+            target: recipe.target.clone(),
+            cwd: recipe.cwd.clone(),
+            port: recipe.port,
+            setup: recipe.setup.clone(),
+        }
+    }
+
+    pub fn recipe(self) -> Recipe {
+        Recipe {
+            kind: self.kind,
+            label: self.label,
+            command: self.command,
+            target: self.target,
+            cwd: self.cwd,
+            port: self.port,
+            setup: self.setup,
+            evidence: vec![SAVED_EVIDENCE.to_string()],
+        }
+    }
+}
+
+/// A command or setup line a recipe may hold: one line, no control
+/// character, within [`MAX_COMMAND`]. Pure.
+fn valid_line(line: &str) -> bool {
+    !line.trim().is_empty() && line.len() <= MAX_COMMAND && !line.chars().any(char::is_control)
+}
+
+/// Why `recipe` can't be saved or run, or `Ok`. Its folder is `.` or a
+/// relative path of plain names (no `..`, nothing hidden), a static site
+/// names an HTML page the same way, and a command is one plain line. Pure.
+pub fn validate(recipe: &Recipe) -> Result<(), String> {
+    if recipe.cwd != "." && !safe_relative(&recipe.cwd) {
+        return Err("The recipe's folder must be inside the workspace: a relative path of plain names, with no .. and nothing hidden.".to_string());
+    }
+    let one_line = |field: &Option<String>| field.as_deref().is_none_or(valid_line);
+    if !one_line(&recipe.setup) {
+        return Err(format!("The recipe's setup must be one line of at most {MAX_COMMAND} characters."));
+    }
+    match recipe.kind {
+        RecipeKind::Unknown => Err("There is nothing to run: Octopush couldn't tell what this workspace builds.".to_string()),
+        RecipeKind::Static => {
+            let target = recipe.target.as_deref().unwrap_or("");
+            if !safe_relative(target) || !(target.ends_with(".html") || target.ends_with(".htm")) {
+                return Err("A static recipe names its page as a relative .html path inside its folder.".to_string());
+            }
+            if recipe.setup.is_some() {
+                return Err("A static recipe has no setup: it serves files as they are.".to_string());
+            }
+            Ok(())
+        }
+        RecipeKind::WebDev | RecipeKind::Cli | RecipeKind::Tests => {
+            if recipe.command.as_deref().is_none_or(|c| !valid_line(c)) {
+                return Err(format!("The recipe's command must be one line of at most {MAX_COMMAND} characters."));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The workspace's saved recipe: `None` when there is no `.octopush/run.json`,
+/// an error when it can't be read or is invalid. Only a plain file is read,
+/// never a link.
+pub fn load_saved(root: &Path) -> Result<Option<Recipe>, String> {
+    if std::fs::symlink_metadata(root.join(".octopush")).is_ok_and(|m| !m.file_type().is_dir()) {
+        return Err(".octopush in this workspace is not a plain folder, so it isn't read.".to_string());
+    }
+    let path = root.join(RUN_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{RUN_FILE} can't be read: {e}")),
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!("{RUN_FILE} is not a plain file, so it isn't read."));
+    }
+    if meta.len() > 64 * 1024 {
+        return Err(format!("{RUN_FILE} is larger than 64 KB, so it isn't read."));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{RUN_FILE} can't be read: {e}"))?;
+    let raw: Value = serde_json::from_str(&text).map_err(|e| format!("{RUN_FILE} isn't valid JSON: {e}"))?;
+    let version = raw.get("version").and_then(Value::as_u64).unwrap_or(0);
+    if version != u64::from(SCHEMA_VERSION) {
+        return Err(format!("{RUN_FILE} has version {version}; this Octopush reads version {SCHEMA_VERSION}."));
+    }
+    let file: RunFile = serde_json::from_value(raw).map_err(|e| format!("{RUN_FILE} doesn't hold a recipe: {e}"))?;
+    let recipe = file.recipe();
+    validate(&recipe).map_err(|e| format!("{RUN_FILE}: {e}"))?;
+    Ok(Some(recipe))
+}
+
+/// Save `recipe` as the workspace's `.octopush/run.json`, written whole
+/// (a temporary file, then a rename). Neither `.octopush` nor the file may
+/// be a link.
+pub fn save(root: &Path, recipe: &Recipe) -> Result<(), String> {
+    validate(recipe)?;
+    let dir = root.join(".octopush");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if !m.file_type().is_dir() => return Err(".octopush in this workspace is not a plain folder, so nothing is written there.".to_string()),
+        Ok(_) => {}
+        Err(_) => std::fs::create_dir(&dir).map_err(|e| format!("Couldn't make .octopush: {e}"))?,
+    }
+    let path = root.join(RUN_FILE);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(format!("{RUN_FILE} is not a plain file, so it isn't replaced."));
+    }
+    let mut text = serde_json::to_string_pretty(&RunFile::of(recipe)).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let tmp = dir.join(format!(".run.json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("Couldn't write {RUN_FILE}: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Couldn't write {RUN_FILE}: {e}")
+    })
+}
+
+// ─── Running ────────────────────────────────────────────────────────
+
+/// `text` with [`PORT_PLACEHOLDER`] (and `${OCTOPUSH_PORT}`) replaced by
+/// `port`; a longer name that starts the same is left alone. Pure.
+pub fn with_port(text: &str, port: Option<u16>) -> String {
+    let Some(port) = port else { return text.to_string() };
+    let number = port.to_string();
+    let text = text.replace("${OCTOPUSH_PORT}", &number);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(PORT_PLACEHOLDER) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + PORT_PLACEHOLDER.len()..];
+        if after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            out.push_str(PORT_PLACEHOLDER);
+        } else {
+            out.push_str(&number);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The line a recipe runs: its setup first when it has one, then its
+/// command, with its port in place. `in_folder` starts it with `cd <cwd>`
+/// for a path that runs it from the workspace root. Pure.
+pub fn command_line(recipe: &Recipe, port: Option<u16>, in_folder: bool) -> Option<String> {
+    let command = recipe.command.as_deref().map(str::trim).filter(|c| !c.is_empty())?;
+    let mut line = match recipe.setup.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(setup) => format!("{setup} && {command}"),
+        None => command.to_string(),
+    };
+    if in_folder && recipe.cwd != "." {
+        line = format!("cd {} && {line}", recipe.cwd);
+    }
+    Some(with_port(&line, port))
+}
+
+/// The folder `recipe` runs in or serves.
+pub fn folder(root: &Path, recipe: &Recipe) -> PathBuf {
+    if recipe.cwd == "." {
+        root.to_path_buf()
+    } else {
+        root.join(&recipe.cwd)
+    }
+}
+
+/// What a recipe's command never does.
+const NO_SHIPPING: &str = "Not run: this command would commit, push or open a pull request, and a run recipe never does.";
+
+/// What a recipe's command meets before it runs, as an agent's
+/// `run_command` does: the conversation's mode (`permissions::decide`, with
+/// `keep_running` for a dev server, so Plan only refuses it and Ask first
+/// holds it), the mission's sandbox and ship-nothing rules, then the secret
+/// guard and the command check. Where the agent would get a card, a recipe
+/// is refused instead, except for Ask first's own card: the dialog already
+/// showed the command, and the user's yes there is the yes Ask first asks
+/// for. The command's paths are checked by `exec`, on a blocking thread.
+/// Pure.
+pub fn gate(command: &str, background: bool, posture: &Posture, mission_roots: Option<&[String]>) -> Result<(), String> {
+    let input = serde_json::json!({ "command": command, "keep_running": background });
+    let read_only = std::collections::HashSet::new();
+    let exec_roots = crate::permissions::exec_roots(posture.mode, mission_roots);
+    let ctx = PolicyCtx {
+        exec_roots: exec_roots.as_deref(),
+        mcp_read_only: &read_only,
+        delegate_writes: false,
+        forced: crate::permissions::forced(mission_roots),
+        ships_nothing: posture.ships_nothing,
+    };
+    if let Decision::Deny { message } = crate::permissions::decide(posture.mode, &ToolCall { name: "run_command", input: &input }, &ctx) {
+        return Err(message);
+    }
+    if crate::secret_scan::shell_plan(command).is_some() {
+        return Err(NO_SHIPPING.to_string());
+    }
+    if let Some(reason) = crate::chat_engine::dangerous_command(command) {
+        return Err(format!(
+            "Not run: the command check flags it ({reason}). A run recipe never starts a command the check flags; run it yourself in a terminal if you mean it."
+        ));
+    }
+    Ok(())
+}
+
+/// The mode, sandbox and ship-nothing posture a recipe runs under, as the
+/// dialog shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostureView {
+    pub mode: String,
+    pub sandboxed: bool,
+    pub ships_nothing: bool,
+}
+
+impl PostureView {
+    pub fn of(posture: &Posture) -> Self {
+        PostureView { mode: posture.mode.label().to_string(), sandboxed: posture.sandboxed, ships_nothing: posture.ships_nothing }
+    }
+}
+
+/// A preview being served, as the dialog shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewView {
+    pub url: String,
+    pub port: u16,
+}
+
+/// What the "Open it" dialog reads: the saved recipe (or why it can't be
+/// read), the inferred ones, the workspace's ports, a preview it serves now,
+/// and the conversation's posture.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub saved: Option<Recipe>,
+    pub saved_error: Option<String>,
+    pub inferred: Vec<Recipe>,
+    pub ports: Option<crate::workspace_ports::PortBlock>,
+    pub preview: Option<PreviewView>,
+    pub posture: Option<PostureView>,
+}
+
+/// The [`Report`] for the workspace at `root`. Reads files, runs nothing.
+pub fn report(root: &Path, workspace_id: &str, ports: Option<crate::workspace_ports::PortBlock>, posture: Option<Posture>) -> Report {
+    let (saved, saved_error) = match load_saved(root) {
+        Ok(saved) => (saved, None),
+        Err(e) => (None, Some(e)),
+    };
+    Report {
+        saved,
+        saved_error,
+        inferred: infer(root),
+        ports,
+        preview: preview::serving(workspace_id).map(|s| PreviewView { url: s.url, port: s.port }),
+        posture: posture.as_ref().map(PostureView::of),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::Mode;
+    use tempfile::TempDir;
+
+    fn tree(files: &[(&str, &str)]) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        for (path, text) in files {
+            let at = dir.path().join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+        dir
+    }
+
+    fn kinds(recipes: &[Recipe]) -> Vec<RecipeKind> {
+        recipes.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn a_lone_index_html_is_a_static_site() {
+        let ws = tree(&[("index.html", "<h1>hi</h1>"), ("style.css", "h1{}")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Static]);
+        let r = &found[0];
+        assert_eq!((r.cwd.as_str(), r.target.as_deref(), r.port), (".", Some("index.html"), Some(WORKSPACE_PORT)));
+        assert!(r.command.is_none() && r.setup.is_none());
+        assert!(r.evidence.iter().any(|e| e.contains("index.html at the workspace root")), "{:?}", r.evidence);
+        assert!(r.evidence.iter().any(|e| e.contains("no package.json")), "{:?}", r.evidence);
+    }
+
+    #[test]
+    fn a_page_one_folder_down_or_a_lone_page_is_found_too() {
+        let ws = tree(&[("landing/index.html", "<p>x</p>"), ("README.md", "# x")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Static]);
+        assert_eq!((found[0].cwd.as_str(), found[0].target.as_deref()), ("landing", Some("index.html")));
+        let ws = tree(&[("site/index.html", "<p>x</p>")]);
+        assert_eq!(infer(ws.path())[0].cwd, "site");
+        let ws = tree(&[("coffee.html", "<p>x</p>")]);
+        assert_eq!(infer(ws.path())[0].target.as_deref(), Some("coffee.html"));
+    }
+
+    #[test]
+    fn a_vite_app_runs_its_dev_script_on_the_workspace_port() {
+        let pkg = r#"{"name":"site","scripts":{"dev":"vite","build":"vite build"},"devDependencies":{"vite":"^6.0.0"}}"#;
+        let ws = tree(&[("package.json", pkg), ("index.html", "<div id=app></div>")]);
+        let found = infer(ws.path());
+        // Vite's index.html is its entry, not a static site.
+        assert_eq!(kinds(&found), [RecipeKind::WebDev]);
+        let r = &found[0];
+        assert_eq!(r.label, "Vite dev server");
+        assert_eq!(r.command.as_deref(), Some("npm run dev -- --port $OCTOPUSH_PORT"));
+        assert_eq!(r.port, Some(WORKSPACE_PORT));
+        // No node_modules: the install is a separate step, shown and asked.
+        assert_eq!(r.setup.as_deref(), Some("npm install"));
+        assert!(r.evidence.iter().any(|e| e.contains("\"dev\" script: vite")), "{:?}", r.evidence);
+        assert_eq!(command_line(r, Some(40020), false).as_deref(), Some("npm install && npm run dev -- --port 40020"));
+
+        let ws = tree(&[("package.json", pkg), ("pnpm-lock.yaml", ""), ("node_modules/.keep", "")]);
+        let found = infer(ws.path());
+        let r = &found[0];
+        assert_eq!(r.command.as_deref(), Some("pnpm run dev --port $OCTOPUSH_PORT"));
+        assert!(r.setup.is_none());
+    }
+
+    #[test]
+    fn a_next_app_runs_next_dev_and_its_tests_are_offered_after() {
+        let pkg = r#"{"scripts":{"dev":"next dev","build":"next build","start":"next start","test":"vitest run"},
+                     "dependencies":{"next":"16.0.0","react":"19.0.0","vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg), ("node_modules/.keep", ""), ("app/page.tsx", "export default 1")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::WebDev, RecipeKind::Tests]);
+        assert_eq!(found[0].label, "Next.js dev server");
+        assert_eq!(found[0].command.as_deref(), Some("npm run dev -- --port $OCTOPUSH_PORT"));
+        assert!(found[0].setup.is_none());
+        assert_eq!(found[1].command.as_deref(), Some("npm test"));
+    }
+
+    #[test]
+    fn a_script_that_does_more_than_serve_is_never_proposed() {
+        let pkg = r#"{"scripts":{"dev":"rm -rf dist && vite","test":"echo \"Error: no test specified\" && exit 1"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg)]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Unknown]);
+        let pkg = r#"{"scripts":{"dev":"vite && npm publish"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg)]);
+        assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::WebDev));
+        // A start script with no framework or server named isn't guessed at.
+        let ws = tree(&[("package.json", r#"{"scripts":{"start":"node index.js"}}"#)]);
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Unknown]);
+    }
+
+    #[test]
+    fn a_script_that_chains_gets_the_port_as_an_env_only() {
+        let pkg = r#"{"scripts":{"dev":"tsc -w & vite"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg), ("node_modules/.keep", "")]);
+        let found = infer(ws.path());
+        let r = &found[0];
+        assert_eq!(r.command.as_deref(), Some("npm run dev"));
+        assert!(r.evidence.iter().any(|e| e.contains("as PORT")), "{:?}", r.evidence);
+        let pkg = r#"{"scripts":{"start":"node server.js"},"dependencies":{"express":"5"}}"#;
+        let ws = tree(&[("package.json", pkg), ("yarn.lock", "")]);
+        let found = infer(ws.path());
+        let r = &found[0];
+        assert_eq!((r.label.as_str(), r.command.as_deref()), ("Express server", Some("yarn run start")));
+        assert_eq!(r.setup.as_deref(), Some("yarn install"));
+    }
+
+    #[test]
+    fn a_cargo_binary_runs_with_help_and_its_tests_follow() {
+        let ws = tree(&[("Cargo.toml", "[package]\nname = \"greet\"\nversion = \"0.1.0\"\n"), ("src/main.rs", "fn main() {}")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Cli, RecipeKind::Tests]);
+        assert_eq!(found[0].label, "Rust CLI: greet");
+        assert_eq!(found[0].command.as_deref(), Some("cargo run --quiet -- --help"));
+        assert_eq!(found[1].command.as_deref(), Some("cargo test"));
+        let many = "[package]\nname = \"tools\"\n\n[[bin]]\nname = \"alpha\"\npath = \"src/a.rs\"\n\n[[bin]]\nname = \"beta\"\npath = \"src/b.rs\"\n";
+        let ws = tree(&[("Cargo.toml", many)]);
+        assert_eq!(infer(ws.path())[0].command.as_deref(), Some("cargo run --quiet --bin alpha -- --help"));
+        // A library has tests and nothing to run.
+        let ws = tree(&[("Cargo.toml", "[package]\nname = \"lib\"\n"), ("src/lib.rs", "")]);
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Tests]);
+    }
+
+    #[test]
+    fn a_python_script_with_a_shebang_runs_with_its_interpreter() {
+        let ws = tree(&[("hello.py", "#!/usr/bin/env python3\nprint('hi')\n"), ("notes.txt", "x")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Cli]);
+        assert_eq!(found[0].label, "Script: hello.py");
+        assert_eq!(found[0].command.as_deref(), Some("python3 hello.py --help"));
+        assert!(found[0].evidence[0].contains("#!/usr/bin/env python3"), "{:?}", found[0].evidence);
+        // Two scripts: which one is the program isn't guessed.
+        let ws = tree(&[("a.sh", "#!/bin/bash\necho a"), ("b.sh", "#!/bin/sh\necho b")]);
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Unknown]);
+        assert_eq!(shebang_interpreter("#!/usr/bin/env -S python -u"), Some("python3"));
+        assert_eq!(shebang_interpreter("#!/opt/weird/interp"), None);
+    }
+
+    #[test]
+    fn a_python_project_runs_its_console_script_in_its_own_venv() {
+        let py = "[project]\nname = \"tool\"\n\n[project.scripts]\ntool = \"tool.cli:main\"\n\n[tool.pytest.ini_options]\naddopts = \"-q\"\n";
+        let ws = tree(&[("pyproject.toml", py), ("tool/cli.py", "def main(): pass")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Cli, RecipeKind::Tests]);
+        assert_eq!(found[0].command.as_deref(), Some(".venv/bin/tool --help"));
+        assert_eq!(found[0].setup.as_deref(), Some("python3 -m venv .venv && .venv/bin/python -m pip install -e ."));
+        assert_eq!(found[1].command.as_deref(), Some("python3 -m pytest"));
+        let ws = tree(&[("pyproject.toml", py), ("uv.lock", "")]);
+        let found = infer(ws.path());
+        assert_eq!((found[0].command.as_deref(), found[0].setup.as_deref()), (Some("uv run tool --help"), Some("uv sync")));
+        let setup = "from setuptools import setup\nsetup(name='x', entry_points={'console_scripts': ['xcli = x.main:run']})\n";
+        let ws = tree(&[("setup.py", setup)]);
+        assert_eq!(infer(ws.path())[0].label, "Python CLI: xcli");
+    }
+
+    #[test]
+    fn a_go_main_runs_with_help() {
+        let ws = tree(&[("go.mod", "module example.com/x\n"), ("main.go", "package main\n\nfunc main() {}\n"), ("x_test.go", "package main")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Cli, RecipeKind::Tests]);
+        assert_eq!(found[0].command.as_deref(), Some("go run . --help"));
+        assert_eq!(found[1].command.as_deref(), Some("go test ./..."));
+    }
+
+    #[test]
+    fn nothing_known_is_unknown_and_says_so() {
+        let ws = tree(&[("README.md", "# notes"), ("data.csv", "a,b")]);
+        let found = infer(ws.path());
+        assert_eq!(kinds(&found), [RecipeKind::Unknown]);
+        assert!(found[0].evidence[0].contains("No HTML page"), "{:?}", found[0].evidence);
+        assert!(validate(&found[0]).is_err());
+        // An empty folder, too.
+        let ws = TempDir::new().unwrap();
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Unknown]);
+    }
+
+    #[test]
+    fn a_link_is_never_read_for_inference() {
+        let outside = tree(&[("package.json", r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#)]);
+        let ws = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("package.json"), ws.path().join("package.json")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("linked")).unwrap();
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Unknown]);
+    }
+
+    #[test]
+    fn a_saved_recipe_round_trips_through_run_json() {
+        let ws = tree(&[("index.html", "x")]);
+        assert_eq!(load_saved(ws.path()), Ok(None));
+        let mut recipe = Recipe::new(RecipeKind::WebDev, "Vite dev server", ".").command("npm run dev -- --port $OCTOPUSH_PORT");
+        recipe.port = Some(WORKSPACE_PORT);
+        recipe.setup = Some("npm install".to_string());
+        recipe.evidence.push("inferred".to_string());
+        save(ws.path(), &recipe).unwrap();
+        let text = std::fs::read_to_string(ws.path().join(RUN_FILE)).unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["kind"], "web-dev");
+        assert_eq!(json["port"], "workspace");
+        assert!(json.get("evidence").is_none(), "{text}");
+        let back = load_saved(ws.path()).unwrap().unwrap();
+        assert_eq!(back, Recipe { evidence: vec![SAVED_EVIDENCE.to_string()], ..recipe });
+        // A fixed port and a static site round-trip too.
+        let mut page = Recipe::new(RecipeKind::Static, "Static page", "site");
+        page.target = Some("index.html".to_string());
+        page.port = Some(RecipePort::Fixed(8080));
+        std::fs::create_dir_all(ws.path().join("site")).unwrap();
+        save(ws.path(), &page).unwrap();
+        let back = load_saved(ws.path()).unwrap().unwrap();
+        assert_eq!((back.kind, back.port, back.target.as_deref(), back.cwd.as_str()), (RecipeKind::Static, Some(RecipePort::Fixed(8080)), Some("index.html"), "site"));
+    }
+
+    #[test]
+    fn a_run_json_that_is_newer_invalid_or_a_link_is_not_read() {
+        let ws = tree(&[(RUN_FILE, r#"{"version":1,"kind":"cli","command":"./x --help","future":{"a":1}}"#)]);
+        // Unknown fields are ignored.
+        assert_eq!(load_saved(ws.path()).unwrap().unwrap().command.as_deref(), Some("./x --help"));
+        let bad = |text: &str| {
+            let ws = tree(&[(RUN_FILE, text)]);
+            load_saved(ws.path()).unwrap_err()
+        };
+        assert!(bad(r#"{"version":2,"kind":"cli","command":"x"}"#).contains("version 2"));
+        assert!(bad(r#"{"kind":"cli","command":"x"}"#).contains("version 0"));
+        assert!(bad(r#"{"version":1,"kind":"cli","command":"x","cwd":"../elsewhere"}"#).contains("inside the workspace"));
+        assert!(bad(r#"{"version":1,"kind":"cli","command":"x","cwd":"/tmp"}"#).contains("inside the workspace"));
+        assert!(bad(r#"{"version":1,"kind":"cli","command":"x","cwd":".git"}"#).contains("inside the workspace"));
+        assert!(bad(r#"{"version":1,"kind":"cli","command":"a\nb"}"#).contains("one line"));
+        assert!(bad(r#"{"version":1,"kind":"cli"}"#).contains("one line"));
+        assert!(bad(r#"{"version":1,"kind":"static","target":"../x.html"}"#).contains(".html"));
+        assert!(bad(r#"{"version":1,"kind":"unknown"}"#).contains("nothing to run"));
+        assert!(bad(r#"{"version":1,"kind":"launch","command":"x"}"#).contains("doesn't hold a recipe"));
+        assert!(bad("not json").contains("valid JSON"));
+
+        let outside = tree(&[("run.json", r#"{"version":1,"kind":"cli","command":"x"}"#)]);
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir(ws.path().join(".octopush")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("run.json"), ws.path().join(RUN_FILE)).unwrap();
+        assert!(load_saved(ws.path()).unwrap_err().contains("not a plain file"));
+        let ws = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join(".octopush")).unwrap();
+        assert!(load_saved(ws.path()).unwrap_err().contains("not a plain folder"));
+        let recipe = Recipe::new(RecipeKind::Cli, "x", ".").command("x");
+        assert!(save(ws.path(), &recipe).unwrap_err().contains("not a plain folder"));
+    }
+
+    #[test]
+    fn the_port_placeholder_becomes_a_plain_number() {
+        assert_eq!(with_port("vite --port $OCTOPUSH_PORT", Some(40020)), "vite --port 40020");
+        assert_eq!(with_port("a ${OCTOPUSH_PORT} b $OCTOPUSH_PORT_COUNT", Some(40020)), "a 40020 b $OCTOPUSH_PORT_COUNT");
+        assert_eq!(with_port("vite --port $OCTOPUSH_PORT", None), "vite --port $OCTOPUSH_PORT");
+        let mut r = Recipe::new(RecipeKind::Cli, "x", "tools").command("cargo run --quiet -- --help");
+        assert_eq!(command_line(&r, None, true).as_deref(), Some("cd tools && cargo run --quiet -- --help"));
+        r.setup = Some("cargo fetch".into());
+        assert_eq!(command_line(&r, None, false).as_deref(), Some("cargo fetch && cargo run --quiet -- --help"));
+    }
+
+    fn posture(mode: Mode, ships_nothing: bool, sandboxed: bool) -> Posture {
+        Posture { mode, ships_nothing, sandboxed }
+    }
+
+    #[test]
+    fn a_dev_recipe_meets_the_mode_the_mission_and_the_command_check() {
+        let dev = "npm run dev -- --port 40020";
+        // Edit freely starts it; Ask first holds it, and the dialog's yes is that hold's answer.
+        assert_eq!(gate(dev, true, &posture(Mode::Edit, false, false), None), Ok(()));
+        assert_eq!(gate(dev, true, &posture(Mode::Ask, false, false), None), Ok(()));
+        // Plan only starts no background process.
+        let refused = gate(dev, true, &posture(Mode::Plan, false, false), None).unwrap_err();
+        assert!(refused.contains("Plan only"), "{refused}");
+        // A read-only mission forces Plan only, and its refusal names the mission.
+        let read_only: &[String] = &[];
+        let refused = gate(dev, true, &posture(Mode::Plan, false, true), Some(read_only)).unwrap_err();
+        assert!(refused.to_lowercase().contains("mission"), "{refused}");
+        // A mission that ships nothing refuses a push or a publish in the line.
+        let ship = posture(Mode::Edit, true, false);
+        assert_eq!(gate(dev, true, &ship, None), Ok(()));
+        assert!(gate("npm run dev && git push origin main", true, &ship, None).is_err());
+        assert!(gate("npm run dev && npm publish", true, &ship, None).is_err());
+        // The secret guard's commands and what the command check flags never run.
+        assert_eq!(gate("git commit -am wip", false, &posture(Mode::Edit, false, false), None), Err(NO_SHIPPING.to_string()));
+        let flagged = gate("rm -rf ~/projects && npm run dev", true, &posture(Mode::Edit, false, false), None).unwrap_err();
+        assert!(flagged.contains("command check flags it"), "{flagged}");
+    }
+
+    #[test]
+    fn cli_and_test_recipes_meet_the_same_gate_in_the_foreground() {
+        let edit = posture(Mode::Edit, false, false);
+        assert_eq!(gate("cargo test", false, &edit, None), Ok(()));
+        // Plan only runs a foreground command on the read-only sandbox: allowed.
+        assert_eq!(gate("cargo test", false, &posture(Mode::Plan, false, false), None), Ok(()));
+        // Not one that changes something elsewhere.
+        assert!(gate("cargo test && cargo publish", false, &posture(Mode::Plan, false, false), None).is_err());
+    }
+}

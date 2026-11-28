@@ -8134,6 +8134,97 @@ pub async fn detect_default_test_command(workspace_path: String) -> AppResult<Op
     Ok(None)
 }
 
+// ─── Run recipes (#1310) ──────────────────────────────────────────
+
+/// A workspace's folder, by id: its worktree, else its project's checkout.
+/// The recipe commands read it from the database, never from the caller.
+fn recipe_folder(db: &crate::db::Db, workspace_id: &str) -> AppResult<std::path::PathBuf> {
+    let row = db.get_workspace(workspace_id)?.ok_or_else(|| AppError::Other("That workspace no longer exists.".into()))?;
+    let project = db.get_project(&row.project_id)?.map(|p| p.path);
+    let path = expand_tilde(row.worktree_path.as_deref().or(project.as_deref()).unwrap_or(""));
+    if path.is_empty() || !Path::new(&path).is_dir() {
+        return Err(AppError::Other("That workspace's folder isn't there.".into()));
+    }
+    Ok(std::path::PathBuf::from(path))
+}
+
+/// What the "Open it" dialog shows: the workspace's saved recipe, the ones
+/// inferred from its tree, its ports, a preview it serves now, and, with a
+/// conversation, the posture a recipe would run under. Reads, runs nothing.
+#[tauri::command]
+pub async fn run_recipes(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    thread_id: Option<String>,
+) -> AppResult<crate::run_recipe::Report> {
+    let root = recipe_folder(&state.db.lock(), &workspace_id)?;
+    let ports = crate::workspace_ports::ensure(&state.db.lock(), &workspace_id);
+    // Only a conversation of this workspace says how a recipe would run here.
+    let owner = match thread_id.as_deref() {
+        Some(t) => state.db.lock().chat_thread_workspace(t)?,
+        None => None,
+    };
+    let posture = match thread_id.as_deref() {
+        Some(t) if owner.as_deref() == Some(workspace_id.as_str()) => Some(crate::chat_engine::thread_posture(&state.db, t)),
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || crate::run_recipe::report(&root, &workspace_id, ports, posture))
+        .await
+        .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
+}
+
+/// Save a recipe as the workspace's `.octopush/run.json`.
+#[tauri::command]
+pub async fn save_run_recipe(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    recipe: crate::run_recipe::Recipe,
+) -> AppResult<()> {
+    let root = recipe_folder(&state.db.lock(), &workspace_id)?;
+    crate::run_recipe::save(&root, &recipe).map_err(AppError::Other)
+}
+
+/// Run a recipe the user confirmed: a static site on the preview server, a
+/// dev server on the background path (#1160) in `thread_id`, a CLI or test
+/// run on the normal command path. Every command meets the conversation's
+/// mode, the mission's sandbox and ship-nothing rules, the secret guard and
+/// the command check first (`run_recipe::exec`).
+#[tauri::command]
+pub async fn start_run_recipe(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    thread_id: Option<String>,
+    recipe: crate::run_recipe::Recipe,
+) -> AppResult<crate::run_recipe::exec::Outcome> {
+    let root = recipe_folder(&state.db.lock(), &workspace_id)?;
+    Ok(crate::run_recipe::exec::start(&app, state.inner(), &workspace_id, &root, thread_id.as_deref(), &recipe).await)
+}
+
+/// Stop the workspace's CLI or test recipe run. Whether one was running.
+#[tauri::command]
+pub async fn stop_run_recipe(workspace_id: String) -> AppResult<bool> {
+    Ok(crate::run_recipe::exec::stop(&workspace_id))
+}
+
+/// Stop the workspace's static preview. Whether one was serving.
+#[tauri::command]
+pub async fn stop_static_preview(workspace_id: String) -> AppResult<bool> {
+    Ok(crate::run_recipe::preview::stop(&workspace_id))
+}
+
+/// Whether something answers on a local port (a dev server that came up
+/// without printing its URL). Loopback only, and never a privileged port.
+#[tauri::command]
+pub async fn recipe_port_answers(port: u16) -> AppResult<bool> {
+    if port < 1024 {
+        return Ok(false);
+    }
+    tokio::task::spawn_blocking(move || crate::run_recipe::preview::answers(port))
+        .await
+        .map_err(|e| AppError::Other(format!("port check failed: {e}")))
+}
+
 // ─── Workspace-wide file & text search ────────────────────────────
 
 /// A single text-search hit, relative to the workspace root.

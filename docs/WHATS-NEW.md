@@ -107,6 +107,7 @@ Current anchors:
 | `builder-export-crew` | Pipeline builder, top-right toolbar: "Export crew…" (saved pipelines only) | `PipelineBuilder.tsx` |
 | `crew-import-sheet` · `crew-import-add` | Crew import review sheet, while open: the sheet · "Add this crew to my library" | `CrewImportSheet.tsx` |
 | `palette-import-crew` | Command palette, Actions: "Import a crew…" | `CommandPalette.tsx` |
+| `palette-open-it` | Command palette, Actions: "Open what this workspace builds" (only with an active workspace) | `CommandPalette.tsx` |
 | `palette-talk` | Command palette: the Talk group (New conversation · Switch conversation… · Copy conversation as Markdown · Focus the waiting approval card, only while one waits; only with an active workspace) | `CommandPalette.tsx` |
 | `talk-switcher-input` · `talk-switcher-row` | ⌘⌥K in Talk, while open: the conversation switcher's query input · its first conversation row (only with one) | `chat/ConversationSwitcher.tsx` |
 | `builder-stage-reasoning` | Pipeline builder, Stage inspector: the Reasoning control (label + effort segments) | `builder/StageInspector.tsx` |
@@ -226,6 +227,8 @@ Current anchors:
 | `file-finder-mode` · `file-finder-tab-hint` | ⌘P / ⌘⇧F palette: the brass `FILES` / `TEXT` mode prefix in the search line (a click switches mode) · the footer's "Tab · search text" / "Tab · find files" | `WorkspaceSearchPalette.tsx` |
 | `file-finder-capped` | ⌘P footer: "Showing the first 20,000 files" (only when the listing hit the cap) | `WorkspaceSearchPalette.tsx` |
 | `companion-run-context` · `companion-run-changes` · `companion-run-read-diff` · `companion-run-mission` | Run Companion: the Context section (only while the focused pane is an agent session Octopush has usage for) · the Changes section · its "Read the diff" link (only with something to read in Review) · the Mission section (only with a mission) | `CompanionRun.tsx` |
+| `companion-run-open-it` | Run Companion, Changes section: the "Open it" phrase, beside "Read the diff" (always shown) | `CompanionRun.tsx` |
+| `open-it-dialog` · `open-it-command` · `open-it-evidence` · `open-it-begin` · `open-it-result` | The "Open it" dialog (#1310): the dialog · the exact line a recipe runs (not for a static page) · its evidence · its CTA (not for an unknown workspace) · what came of the run (only after it) | `OpenItDialog.tsx` |
 | `companion-chats-list` | Companion › Chats: the conversation list | `CompanionHistory.tsx` |
 | `companion-chat-regenerate-title` | Companion › Chats, a row's actions (revealed on hover or focus, and while a tour points at it): "Regenerate title" (every row carries it; a tour finds the first) | `CompanionHistory.tsx` |
 | `companion-follows` | Talk Companion › Conversation: the "follows" row, one name per instruction file Talk and its sub-agents follow (the CLAUDE.md chain, or AGENTS.md; only while the worktree has one) | `CompanionInstructions.tsx` via `CompanionContext.tsx` |

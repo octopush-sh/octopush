@@ -75,6 +75,7 @@ pub mod git_lock;
 pub mod mcp_setup;
 pub mod readiness;
 pub mod request_context;
+pub mod run_recipe;
 
 #[cfg(test)]
 mod tests;
@@ -490,6 +491,13 @@ pub fn run() {
             commands::run_test_command,
             commands::set_workspace_test_command,
             commands::detect_default_test_command,
+            // Run recipes (#1310)
+            commands::run_recipes,
+            commands::save_run_recipe,
+            commands::start_run_recipe,
+            commands::stop_run_recipe,
+            commands::stop_static_preview,
+            commands::recipe_port_answers,
             // Issue tracker
             commands::list_my_issues,
             commands::get_issue,

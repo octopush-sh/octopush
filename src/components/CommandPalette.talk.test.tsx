@@ -42,6 +42,24 @@ function open(talk?: {
   return { ...view, onClose };
 }
 
+describe("CommandPalette Open it (#1310)", () => {
+  it("offers to open what the workspace builds only with an active workspace", () => {
+    const onOpenIt = vi.fn();
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <CommandPalette open onClose={onClose} onNewSession={vi.fn()} onToggleTokens={vi.fn()} onOpenIt={onOpenIt} />,
+    );
+    const row = document.querySelector('[data-tour="palette-open-it"]');
+    expect(row).toHaveTextContent("Open what this workspace builds");
+    fireEvent.click(screen.getByText("Open what this workspace builds"));
+    expect(onClose).toHaveBeenCalled();
+    expect(onOpenIt).toHaveBeenCalledTimes(1);
+    unmount();
+    render(<CommandPalette open onClose={vi.fn()} onNewSession={vi.fn()} onToggleTokens={vi.fn()} />);
+    expect(document.querySelector('[data-tour="palette-open-it"]')).toBeNull();
+  });
+});
+
 describe("CommandPalette Talk group", () => {
   it("lists the three Talk commands with their shortcuts", () => {
     open({ onNew: vi.fn(), onSwitch: vi.fn(), onCopy: vi.fn() });
