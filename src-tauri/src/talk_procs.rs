@@ -1614,13 +1614,13 @@ pub fn stopped_notice(ids: &[String], now: Posture) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
-    let (them, it) = if ids.len() == 1 { ("it", "it") } else { ("them", "they") };
+    let what = if ids.len() == 1 { "background process" } else { "background processes" };
     let cause = if now.ships_nothing || now.sandboxed {
-        "The workspace's mission changed".to_string()
+        "A change to the mission".to_string()
     } else {
         format!("Switching to {}", now.mode.label())
     };
-    format!("{cause} stopped {named}: {it} started before. Ask the agent to start {them} again if needed.")
+    format!("{cause} stopped {what} {named}, which the agent can start again if you ask.")
 }
 
 /// `stop`'s result. Pure.
@@ -1985,14 +1985,17 @@ mod tests {
         let ask = Posture { mode: Mode::Ask, ships_nothing: false, sandboxed: false };
         assert_eq!(
             stopped_notice(&["proc-1".to_string()], ask),
-            "Switching to Ask first stopped proc-1: it started before. Ask the agent to start it again if needed."
+            "Switching to Ask first stopped background process proc-1, which the agent can start again if you ask."
         );
         let ids: Vec<String> = ["proc-1", "proc-2", "proc-4"].iter().map(|s| s.to_string()).collect();
         assert_eq!(
             stopped_notice(&ids, Posture { mode: Mode::Plan, ..ask }),
-            "Switching to Plan only stopped proc-1, proc-2 and proc-4: they started before. Ask the agent to start them again if needed."
+            "Switching to Plan only stopped background processes proc-1, proc-2 and proc-4, which the agent can start again if you ask."
         );
-        assert!(stopped_notice(&ids, Posture { mode: Mode::Edit, ships_nothing: true, sandboxed: false }).starts_with("The workspace's mission changed stopped"));
+        assert_eq!(
+            stopped_notice(&ids[..1], Posture { mode: Mode::Edit, ships_nothing: true, sandboxed: false }),
+            "A change to the mission stopped background process proc-1, which the agent can start again if you ask."
+        );
     }
 
     /// The panel's view: its conversation and workspace, and its port only
