@@ -696,9 +696,11 @@ pub(crate) fn unpriced_requests_notice(n: u32, model: &str, geo: Option<&str>) -
 ///   with the reason in the journal, and keeps only its priced part (a priced
 ///   consultation's cost and tokens). Each unpriced part becomes its own $0
 ///   unpriced DIRECT row (`CliOutcomeMeta::unpriced_rows`): the stage's own
-///   tokens with their geo, re-priced once the model has a price, and the
-///   rest with a geo the re-pricer can't price, so neither is ever billed at
-///   the standard rate or read as free.
+///   tokens with their geo, re-priced once the model has a price; each
+///   unpriced consultation's on the PEER's model with its geo
+///   (`CliOutcomeMeta::peer_unpriced_rows`), re-priced at that model's rate;
+///   and the rest with a geo the re-pricer can't price, so none is ever
+///   billed at the standard rate, at the stage model's rate, or read as free.
 pub(crate) fn api_stage_booking(
     r: &crate::orchestrator::agentic::AgenticResult,
     model: &str,
@@ -726,19 +728,31 @@ pub(crate) fn api_stage_booking(
     } else {
         (None, UnpricedRequests { inference_geo: geo.clone(), ..own.clone() })
     };
-    lost = lost.merged(&r.peer_unpriced);
+    // Consultations with no price whose peer model is known get their own
+    // rows on that model; only the rest join the stage model's.
+    let peer_rows = &r.peer_unpriced_by_model;
+    let on_peer_rows = peer_rows.iter().fold(UnpricedRequests::default(), |a, p| a.merged(&p.unpriced));
+    lost = lost.merged(&r.peer_unpriced.less(&on_peer_rows));
     let priced = r.priced_usage();
     let priced_tokens = priced.0 + priced.1 + priced.2 + priced.3;
     let priced_cost = r.cost_usd + r.peer_cost_usd;
-    if lost.requests == 0 && priced_tokens == 0 && priced_cost == 0.0 {
+    if lost.requests == 0 && peer_rows.is_empty() && priced_tokens == 0 && priced_cost == 0.0 {
         cli.inference_geo = geo;
         return (cli, r.all_usage());
     }
     cli.usage_unreported = true;
     cli.usage_unreported_journaled = true;
-    let n = r.unpriced_requests();
-    let why = (lost.requests > 0).then(|| lost.inference_geo.clone().unwrap_or_else(|| GEO_MIXED.to_string()));
-    emitter.notice(&unpriced_requests_notice(n, model, why.as_deref()));
+    let n = r.unpriced_requests().saturating_sub(on_peer_rows.requests);
+    if n > 0 {
+        let why = (lost.requests > 0).then(|| lost.inference_geo.clone().unwrap_or_else(|| GEO_MIXED.to_string()));
+        emitter.notice(&unpriced_requests_notice(n, model, why.as_deref()));
+    }
+    for p in peer_rows {
+        let peer_geo = p.unpriced.inference_geo.as_deref();
+        let why = peer_geo.filter(|g| geo_multiplier(&p.model, Some(*g)).is_none());
+        emitter.notice(&unpriced_requests_notice(p.unpriced.requests, &p.model, why));
+    }
+    cli.peer_unpriced_rows = peer_rows.clone();
     if lost.requests > 0 && lost.inference_geo.is_none() {
         // No geo to tell why (a consultation whose model had no price): one
         // the re-pricer can't price, never the stage model's rate.

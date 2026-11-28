@@ -8226,6 +8226,33 @@ impl Db {
     /// re-pricer bills it at that geo once the model has a price, or leaves
     /// a geo it can't price unpriced. Attributed like the stage's own row.
     pub fn record_direct_unpriced(&self, stage_id: &str, rows: &[crate::token_engine::UnpricedRequests]) -> AppResult<()> {
+        let rows: Vec<(Option<&str>, &crate::token_engine::UnpricedRequests)> = rows.iter().map(|u| (None, u)).collect();
+        self.insert_direct_unpriced(stage_id, &rows, "direct-unpriced")
+    }
+
+    /// An API stage attempt's `ask_stage` answers with no price
+    /// (`CliOutcomeMeta::peer_unpriced_rows`): each its own $0 `'unpriced'`
+    /// DIRECT row on the PEER's model, carrying its geo, so the re-pricer
+    /// bills it at that model's rate and geo once it has a price, never at
+    /// the stage model's. Attributed to the stage like its own row.
+    pub fn record_direct_peer_unpriced(
+        &self,
+        stage_id: &str,
+        rows: &[crate::orchestrator::types::PeerUnpriced],
+    ) -> AppResult<()> {
+        let rows: Vec<(Option<&str>, &crate::token_engine::UnpricedRequests)> =
+            rows.iter().map(|p| (Some(p.model.as_str()), &p.unpriced)).collect();
+        self.insert_direct_unpriced(stage_id, &rows, "direct-unpriced:ask_stage")
+    }
+
+    /// $0 `'unpriced'` DIRECT rows for `stage_id`, each on its own model
+    /// (`None`: the stage's), keyed under `key_prefix`.
+    fn insert_direct_unpriced(
+        &self,
+        stage_id: &str,
+        rows: &[(Option<&str>, &crate::token_engine::UnpricedRequests)],
+        key_prefix: &str,
+    ) -> AppResult<()> {
         let attr: Option<(String, Option<String>, String, Option<String>)> = self
             .conn
             .query_row(
@@ -8242,7 +8269,8 @@ impl Db {
             return Ok(());
         };
         let now = Utc::now().to_rfc3339();
-        for (i, u) in rows.iter().enumerate().filter(|(_, u)| u.tokens() > 0) {
+        for (i, (row_model, u)) in rows.iter().enumerate().filter(|(_, (_, u))| u.tokens() > 0) {
+            let model = row_model.map(str::to_string).unwrap_or_else(|| model.clone());
             self.insert_spend_event(&SpendEvent {
                 ts_utc: now.clone(),
                 surface: "direct".into(),
@@ -8252,7 +8280,7 @@ impl Db {
                 source_id: Some(stage_id.to_string()),
                 attempt: 1,
                 model_raw: model.clone(),
-                model: model.clone(),
+                model,
                 input_tokens: u.input_tokens as i64,
                 output_tokens: u.output_tokens as i64,
                 cache_read_tokens: u.cache_read_tokens as i64,
@@ -8261,7 +8289,7 @@ impl Db {
                 computed_cost_usd: Some(0.0),
                 cost_usd: 0.0,
                 cost_basis: "unpriced".into(),
-                idempotency_key: Some(format!("direct-unpriced:{stage_id}:{now}:{i}")),
+                idempotency_key: Some(format!("{key_prefix}:{stage_id}:{now}:{i}")),
                 thread_id: None,
                 origin: None,
                 speed: None,

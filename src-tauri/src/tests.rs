@@ -6525,6 +6525,9 @@ mod orchestrator_tests {
         /// A priced `ask_stage` consultation of a peer on `claude-haiku-5-5`
         /// ($0.02, 10 in / 5 out).
         peer: bool,
+        /// A consultation of a peer on `mystery-peer-9`, which has no price
+        /// (20 in / 5 out).
+        unpriced_peer: bool,
     }
     #[async_trait::async_trait]
     impl AgentRunner for GeoBookedRunner {
@@ -6546,6 +6549,9 @@ mod orchestrator_tests {
                     5,
                     self.geo,
                 );
+            }
+            if self.unpriced_peer {
+                crate::orchestrator::agentic::add_peer_consultation(&mut r, Some("mystery-peer-9"), None, 20, 5, self.geo);
             }
             struct Quiet;
             impl crate::orchestrator::events::EventSink for Quiet {
@@ -6579,16 +6585,19 @@ mod orchestrator_tests {
         let _cfg = crate::provider_router::TestConfigDir::new();
         let model = "claude-opus-9";
         let standard = (1_000.0 * 6.0 + 100.0 * 30.0) / 1e6;
-        // (geo, a priced consultation, flagged, the stage's own row once priced)
-        for (geo, peer, flag, want) in [
-            (Some("global"), false, false, Some(standard)),
-            (Some("us"), false, false, Some(standard * 1.1)),
-            (Some("eu"), false, true, None),
-            (Some("us"), true, true, Some(standard * 1.1)),
+        // (geo, a priced consultation, an unpriced one, flagged, the stage's
+        // own row once priced)
+        for (geo, peer, unpriced_peer, flag, want) in [
+            (Some("global"), false, false, false, Some(standard)),
+            (Some("us"), false, false, false, Some(standard * 1.1)),
+            (Some("eu"), false, false, true, None),
+            (Some("us"), true, false, true, Some(standard * 1.1)),
+            (Some("global"), false, true, true, Some(standard)),
         ] {
             let (db, run) = esc_run_on("api", model, None, None, None);
             let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
-            let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(GeoBookedRunner { geo, peer }));
+            let orch =
+                Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(GeoBookedRunner { geo, peer, unpriced_peer }));
             orch.run_to_pause(&run).await.unwrap();
             let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
             let flagged = db.lock().usage_unreported_stage_ids(&run).unwrap().contains(&stage.id);
@@ -6634,6 +6643,21 @@ mod orchestrator_tests {
                     .unwrap();
                 assert_eq!(model, "claude-haiku-5-5", "booked at the peer's model, not the stage's");
                 assert_eq!(after.len(), 2, "no stage-model row is left for the consultation: {after:?}");
+            }
+            if unpriced_peer {
+                // On the peer's model, at its geo: the stage model's new
+                // price never bills it.
+                let p = after.iter().find(|r| r.3 == 20).expect("the unpriced consultation's row");
+                assert_eq!((p.0, p.1.as_str(), p.2.as_deref()), (0.0, "unpriced", geo), "{after:?}");
+                let model: String = db
+                    .lock()
+                    .conn_ref()
+                    .query_row("SELECT model FROM spend_events WHERE source_id = ?1 AND input_tokens = 20", [&stage.id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(model, "mystery-peer-9");
+                assert_eq!(after.len(), 2, "the stage's own row and the consultation's: {after:?}");
             }
             // Next case starts from a catalog without the model.
             crate::provider_router::write_providers(&crate::provider_router::default_providers_list()).unwrap();
@@ -14993,21 +15017,29 @@ mod live_tests {
     }
 
     #[test]
-    fn only_a_priced_consultation_is_kept_per_peer_model() {
+    fn each_consultation_is_kept_per_peer_model_priced_or_not() {
         use crate::orchestrator::agentic::{add_peer_consultation, AgenticResult};
         let mut out = AgenticResult::default();
         add_peer_consultation(&mut out, Some("peer-a"), Some(0.02), 30, 10, Some("us"));
-        // No price (an unknown geo or model): counted and left to
-        // `peer_unpriced`, never a peer row that a re-price could misread.
+        // No price (an unknown geo or model): counted as unpriced, and kept
+        // per peer model and geo apart from the priced ones.
         add_peer_consultation(&mut out, Some("peer-b"), None, 40, 20, Some("eu"));
+        add_peer_consultation(&mut out, Some("peer-b"), None, 2, 1, Some("eu"));
+        add_peer_consultation(&mut out, Some("peer-b"), None, 5, 5, None);
         // No peer at that step: nothing to book.
         add_peer_consultation(&mut out, None, Some(0.0), 0, 0, None);
-        assert_eq!((out.peer_input_tokens, out.peer_output_tokens), (70, 30));
-        assert_eq!(out.peer_unpriced.requests, 1);
+        assert_eq!((out.peer_input_tokens, out.peer_output_tokens), (77, 36));
+        assert_eq!(out.peer_unpriced.requests, 3);
         assert_eq!(out.peer_spend.len(), 1, "{:?}", out.peer_spend);
         let p = &out.peer_spend[0];
         assert_eq!((p.model.as_str(), p.inference_geo.as_deref(), p.input_tokens, p.output_tokens), ("peer-a", Some("us"), 30, 10));
         assert!((p.cost_usd - 0.02).abs() < 1e-12);
+        let unpriced: Vec<_> = out
+            .peer_unpriced_by_model
+            .iter()
+            .map(|p| (p.model.as_str(), p.unpriced.inference_geo.as_deref(), p.unpriced.requests, p.unpriced.input_tokens, p.unpriced.output_tokens))
+            .collect();
+        assert_eq!(unpriced, vec![("peer-b", Some("eu"), 2, 42, 21), ("peer-b", None, 1, 5, 5)]);
     }
 
     #[tokio::test]
@@ -18604,65 +18636,6 @@ mod usage_report_tests {
         assert_eq!(rep.totals.cache_creation_tokens, 8_000);
         assert!(rep.totals.cache_tracked);
         assert!((rep.totals.cache_hit_pct.unwrap() - 40_000.0 / 49_000.0 * 100.0).abs() < 1e-9);
-    }
-
-    #[test]
-    #[serial_test::serial(pricing_catalog)]
-    fn an_unpriced_ask_stage_peer_is_booked_and_repriced_at_its_own_model() {
-        // Isolated catalog: never the owner's ~/.octopush/providers.json.
-        let _cfg = crate::provider_router::TestConfigDir::new();
-        let db = test_db();
-        seed(&db);
-        let pid = db.insert_pipeline("P", "d", false).unwrap();
-        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5", "api", false, None, 0, None, 25)
-            .unwrap();
-        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
-        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
-        // The stage's own 1,000/500 at $0.42, plus a consultation of a peer on
-        // a model with no price yet: 300/100 at $0. The totals hold both.
-        let peers = [crate::orchestrator::types::PeerSpend {
-            model: "mystery-peer-9".into(),
-            inference_geo: None,
-            input_tokens: 300,
-            output_tokens: 100,
-            cost_usd: 0.0,
-        }];
-        db.complete_run_stage_with_peers(&stage, "done", 1_300, 600, 0, 0, 0.42, None, &peers).unwrap();
-        let report = |db: &Db| {
-            db.usage_report("2000-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00", Some("direct"), 0).unwrap()
-        };
-        let rep = report(&db);
-        let own = rep.by_model.iter().find(|m| m.model == "claude-opus-5").expect("stage row");
-        assert_eq!((own.usage.input_tokens, own.usage.output_tokens), (1_000, 500), "the stage keeps its own share");
-        assert!((own.usage.cost_usd - 0.42).abs() < 1e-9);
-        assert_eq!(own.unpriced_calls, 0);
-        let peer = rep.by_model.iter().find(|m| m.model == "mystery-peer-9").expect("peer row");
-        assert_eq!((peer.usage.input_tokens, peer.usage.output_tokens), (300, 100));
-        assert_eq!(peer.unpriced_calls, 1, "unknown, never free");
-
-        // Prices arrive: the peer's tokens are billed at the PEER model's
-        // rate. The stage model's rate (deliberately far higher here) never
-        // touches them, and its own priced row is left as it is.
-        let price = |m: &str| -> Option<crate::token_engine::ModelPrices> {
-            let p = |i: f64, o: f64| crate::token_engine::ModelPrices {
-                input_per_m: i,
-                output_per_m: o,
-                cache_read_per_m: 0.0,
-                cache_creation_per_m: 0.0,
-                cache_creation_1h_per_m: 0.0,
-            };
-            match m {
-                "mystery-peer-9" => Some(p(1.0, 2.0)),
-                "claude-opus-5" => Some(p(100.0, 100.0)),
-                _ => None,
-            }
-        };
-        assert_eq!(db.reprice_unpriced(&price).unwrap(), 1);
-        let rep = report(&db);
-        let peer = rep.by_model.iter().find(|m| m.model == "mystery-peer-9").unwrap();
-        assert!((peer.usage.cost_usd - (300.0 * 1.0 + 100.0 * 2.0) / 1e6).abs() < 1e-12, "{}", peer.usage.cost_usd);
-        assert_eq!(peer.unpriced_calls, 0);
-        assert!((rep.totals.cost_usd - (0.42 + 0.0005)).abs() < 1e-9, "{}", rep.totals.cost_usd);
     }
 
     #[test]
@@ -32843,6 +32816,130 @@ mod inference_geo_tests {
         let peer = r.iter().find(|(c, _)| near(*c, 0.02)).expect("the peer's cost stays");
         assert_eq!(peer.1, "computed");
         assert!(r.iter().any(|(c, b)| near(*c, standard * 1.1) && b == "computed"), "the stage's own tokens re-price at 1.1×: {r:?}");
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_unpriced_ask_stage_answer_is_booked_and_re_priced_at_the_peers_model() {
+        use crate::orchestrator::agentic::{add_peer_consultation, add_request_usage, AgenticResult};
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let (db, _tmp) = test_db();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref().execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now]).unwrap();
+        db.conn_ref()
+            .execute("INSERT INTO workspaces (id,project_id,name,branch,created_at,last_active) VALUES ('w1','p1','W','main',?1,?1)", [&now])
+            .unwrap();
+        // (stage model, its own requests' geo, peer model, the answer's geo):
+        // a priced stage asking a Claude peer with no price yet, at "us"; a
+        // stage with no price asking it; a priced stage asking it at a geo
+        // Octopush can't price; and a priced stage asking a non-Claude peer
+        // with no price, at "global".
+        let cases = [
+            ("claude-opus-5-5", None, "claude-opus-9", Some("us")),
+            ("mystery-stage-9", Some("global"), "claude-opus-9", Some("us")),
+            ("claude-opus-5-5", None, "claude-opus-9", Some("eu")),
+            ("claude-opus-5-5", None, "mystery-peer-9", Some("global")),
+        ];
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        for (i, (model, ..)) in cases.iter().enumerate() {
+            db.insert_pipeline_stage(&pid, i as i64, "implement", model, "api", false, None, 0, None, 25).unwrap();
+        }
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let st: Vec<String> = db.list_run_stages(&run).unwrap().into_iter().map(|s| s.id).collect();
+        let sink = Notices(Mutex::new(Vec::new()));
+        let emitter = crate::orchestrator::live::LiveEmitter::new(&sink, "r", "s");
+        let own_cost = (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        for (stage, (model, geo, peer, peer_geo)) in st.iter().zip(cases) {
+            let mut r = AgenticResult::default();
+            let resp = crate::providers::LlmResponse {
+                input_tokens: 1_000,
+                output_tokens: 100,
+                inference_geo: geo.map(str::to_string),
+                ..Default::default()
+            };
+            add_request_usage(&mut r, model, &resp);
+            add_peer_consultation(&mut r, Some(peer), None, 300, 100, peer_geo);
+            // The drive's steps, in its order.
+            let (cli, u) = crate::orchestrator::runner::api_stage_booking(&r, model, &emitter);
+            assert!(cli.usage_unreported, "part of the stage's cost is unknown: {model} asking {peer}");
+            assert_eq!(u.0 + u.1, if model == "mystery-stage-9" { 0 } else { 1_100 }, "the stage keeps only its priced tokens");
+            db.set_run_stage_status(stage, "running").unwrap();
+            db.set_run_stage_inference_geo(stage, cli.inference_geo.as_deref()).unwrap();
+            db.set_run_stage_usage_unreported(stage).unwrap();
+            db.record_direct_unpriced(stage, &cli.unpriced_rows).unwrap();
+            db.record_direct_peer_unpriced(stage, &cli.peer_unpriced_rows).unwrap();
+            let cost = r.cost_usd + r.peer_cost_usd;
+            db.complete_run_stage_with_peers(stage, "done", u.0 as i64, u.1 as i64, u.2 as i64, u.3 as i64, cost, None, &r.peer_spend)
+                .unwrap();
+        }
+        let notices = sink.0.lock().clone();
+        assert!(notices.contains(&"Part of this stage's cost is unknown: 1 request ran on claude-opus-9, which has no price yet.".to_string()), "{notices:?}");
+        assert!(
+            notices.contains(&"Part of this stage's cost is unknown: 1 request ran in an inference geography Octopush can't price yet (\"eu\").".to_string()),
+            "{notices:?}"
+        );
+
+        type Row = (String, f64, String, Option<String>, i64, i64);
+        let rows = |stage: &str| -> Vec<Row> {
+            let mut stmt = db
+                .conn_ref()
+                .prepare("SELECT model, cost_usd, cost_basis, inference_geo, input_tokens, output_tokens FROM spend_events WHERE source_id = ?1 ORDER BY model, id")
+                .unwrap();
+            let rows = stmt.query_map([stage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let unpriced = |model: &str, geo: Option<&str>, i: i64, o: i64| -> Row {
+            (model.into(), 0.0, "unpriced".into(), geo.map(str::to_string), i, o)
+        };
+        let on = |rows: &[Row], model: &str| -> Row { rows.iter().find(|r| r.0 == model).cloned().unwrap_or_else(|| panic!("no {model} row: {rows:?}")) };
+        // The answer's tokens sit on the PEER's model at its geo, never on the
+        // stage model's row; the stage's own row keeps only its own tokens.
+        for (stage, peer, geo) in [(&st[0], "claude-opus-9", "us"), (&st[2], "claude-opus-9", "eu"), (&st[3], "mystery-peer-9", "global")] {
+            let r = rows(stage);
+            assert_eq!(r.len(), 2, "{r:?}");
+            assert_eq!(on(&r, peer), unpriced(peer, Some(geo), 300, 100));
+            let own = on(&r, "claude-opus-5-5");
+            assert!(near(own.1, own_cost) && own.2 == "computed" && (own.4, own.5) == (1_000, 100), "{r:?}");
+        }
+        assert_eq!(
+            rows(&st[1]),
+            vec![unpriced("claude-opus-9", Some("us"), 300, 100), unpriced("mystery-stage-9", Some("global"), 1_000, 100)],
+            "a stage with no price: its own tokens and the answer's on their own models, nothing else"
+        );
+
+        // Prices arrive. The stage model's rate (far higher here) never
+        // touches the answers: each is billed at its peer model's rate and
+        // geo, and an unknown geo stays unpriced.
+        let price = |m: &str| -> Option<crate::token_engine::ModelPrices> {
+            let p = |i: f64, o: f64| crate::token_engine::ModelPrices {
+                input_per_m: i,
+                output_per_m: o,
+                cache_read_per_m: 0.0,
+                cache_creation_per_m: 0.0,
+                cache_creation_1h_per_m: 0.0,
+            };
+            match m {
+                "claude-opus-9" => Some(p(10.0, 50.0)),
+                "mystery-peer-9" => Some(p(1.0, 2.0)),
+                "mystery-stage-9" => Some(p(3.0, 6.0)),
+                "claude-opus-5-5" => Some(p(100.0, 100.0)),
+                _ => None,
+            }
+        };
+        assert_eq!(db.reprice_unpriced(&price).unwrap(), 4);
+        let peer_us = (300.0 * 10.0 + 100.0 * 50.0) / 1e6 * 1.1;
+        let r = rows(&st[0]);
+        let peer = on(&r, "claude-opus-9");
+        assert!(near(peer.1, peer_us) && peer.2 == "computed", "the peer's rate at 1.1×: {r:?}");
+        assert!(near(on(&r, "claude-opus-5-5").1, own_cost), "the stage's priced row is left as it is: {r:?}");
+        let r = rows(&st[1]);
+        let (peer, own) = (on(&r, "claude-opus-9"), on(&r, "mystery-stage-9"));
+        assert!(near(peer.1, peer_us) && peer.2 == "computed", "{r:?}");
+        assert!(near(own.1, (1_000.0 * 3.0 + 100.0 * 6.0) / 1e6) && own.2 == "computed", "{r:?}");
+        let r = rows(&st[2]);
+        assert_eq!(on(&r, "claude-opus-9"), unpriced("claude-opus-9", Some("eu"), 300, 100), "an unknown geo stays unpriced");
+        let peer = on(&rows(&st[3]), "mystery-peer-9");
+        assert!(near(peer.1, (300.0 * 1.0 + 100.0 * 2.0) / 1e6) && peer.2 == "computed", "{peer:?}");
     }
 
     #[test]

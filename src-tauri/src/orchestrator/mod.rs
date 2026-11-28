@@ -1437,6 +1437,10 @@ impl Orchestrator {
         if !outcome.cli.unpriced_rows.is_empty() {
             self.db.lock().record_direct_unpriced(&stage.id, &outcome.cli.unpriced_rows)?;
         }
+        // Its `ask_stage` answers with no price: on the peer's model.
+        if !outcome.cli.peer_unpriced_rows.is_empty() {
+            self.db.lock().record_direct_peer_unpriced(&stage.id, &outcome.cli.peer_unpriced_rows)?;
+        }
         // The tool calls Claude Code refused (journaled by the runner): the
         // stage reads "N tool calls refused". `0` clears an earlier attempt's.
         self.db.lock().set_run_stage_refused_calls(

@@ -413,6 +413,39 @@ pub struct CliOutcomeMeta {
     /// so a later price re-prices it at that geo, or an unknown geo keeps it
     /// unpriced.
     pub unpriced_rows: Vec<crate::token_engine::UnpricedRequests>,
+    /// An API stage's `ask_stage` answers with no price, per peer model and
+    /// geo, that its own figures leave out: the drive records each as its own
+    /// $0 unpriced DIRECT row on the PEER's model with its geo
+    /// (`Db::record_direct_peer_unpriced`), so a later price re-prices it at
+    /// that model's rate, never the stage model's.
+    pub peer_unpriced_rows: Vec<PeerUnpriced>,
+}
+
+/// `ask_stage` answers from one PEER model at one inference geo that came
+/// back with no price (the peer's model has none, or the geo can't be
+/// priced). Their tokens are counted; their cost is in no figure.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerUnpriced {
+    pub model: String,
+    pub unpriced: crate::token_engine::UnpricedRequests,
+}
+
+impl PeerUnpriced {
+    /// Add one answer to `list`, merged into the entry for `model` at `geo`.
+    /// One that burned nothing adds nothing.
+    pub fn add(list: &mut Vec<PeerUnpriced>, model: &str, geo: Option<&str>, input_tokens: u64, output_tokens: u64) {
+        if input_tokens == 0 && output_tokens == 0 {
+            return;
+        }
+        let i = match list.iter().position(|p| p.model == model && p.unpriced.inference_geo.as_deref() == geo) {
+            Some(i) => i,
+            None => {
+                list.push(PeerUnpriced { model: model.to_string(), ..Default::default() });
+                list.len() - 1
+            }
+        };
+        list[i].unpriced.add(input_tokens, output_tokens, 0, 0, geo);
+    }
 }
 
 /// What a stage's `ask_stage` consultations spent on one PEER model at one

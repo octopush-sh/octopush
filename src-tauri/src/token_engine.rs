@@ -865,6 +865,20 @@ impl UnpricedRequests {
         }
     }
 
+    /// These requests less `part`, a share of them booked elsewhere. Nothing
+    /// left keeps no geo.
+    pub fn less(&self, part: &Self) -> Self {
+        let requests = self.requests.saturating_sub(part.requests);
+        Self {
+            requests,
+            input_tokens: self.input_tokens.saturating_sub(part.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(part.output_tokens),
+            cache_read_tokens: self.cache_read_tokens.saturating_sub(part.cache_read_tokens),
+            cache_creation_tokens: self.cache_creation_tokens.saturating_sub(part.cache_creation_tokens),
+            inference_geo: if requests == 0 { None } else { self.inference_geo.clone() },
+        }
+    }
+
     pub fn tokens(&self) -> u64 {
         self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
     }

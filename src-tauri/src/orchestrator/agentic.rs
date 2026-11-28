@@ -158,6 +158,10 @@ pub struct AgenticResult {
     /// `ask_stage` consultations that came back with no price: their tokens
     /// are in the peer counts, their cost isn't in `peer_cost_usd`.
     pub peer_unpriced: crate::token_engine::UnpricedRequests,
+    /// The part of `peer_unpriced` whose peer model is known, per model and
+    /// geo, so the ledger books it unpriced on the PEER's model
+    /// (`runner::api_stage_booking`) and a later price re-prices it there.
+    pub peer_unpriced_by_model: Vec<crate::orchestrator::types::PeerUnpriced>,
     /// The loop's own provider responses.
     pub requests: u32,
     /// The `inference_geo` its first response reported.
@@ -1451,9 +1455,9 @@ pub(crate) fn add_peer_usage(out: &mut AgenticResult, cost: Option<f64>, input: 
 }
 
 /// [`add_peer_usage`] for a consultation of the peer on `model`, also kept
-/// per peer model in `peer_spend` when priced, so the ledger books it at the
-/// peer's model. One with no price stays only in `peer_unpriced`
-/// (`runner::api_stage_booking` books it unpriced).
+/// per peer model and geo, so the ledger books it at the peer's model: in
+/// `peer_spend` when priced, else also in `peer_unpriced_by_model`
+/// (`runner::api_stage_booking` books it unpriced on the peer's model).
 pub(crate) fn add_peer_consultation(
     out: &mut AgenticResult,
     model: Option<&str>,
@@ -1463,8 +1467,14 @@ pub(crate) fn add_peer_consultation(
     geo: Option<&str>,
 ) {
     add_peer_usage(out, cost, input, output, geo);
-    if let (Some(model), Some(cost)) = (model, cost) {
-        crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, model, geo, input, output, cost);
+    match (model, cost) {
+        (Some(model), Some(cost)) => {
+            crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, model, geo, input, output, cost)
+        }
+        (Some(model), None) => {
+            crate::orchestrator::types::PeerUnpriced::add(&mut out.peer_unpriced_by_model, model, geo, input, output)
+        }
+        (None, _) => {}
     }
 }
 
