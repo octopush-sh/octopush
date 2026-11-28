@@ -430,6 +430,16 @@ export interface McpServerStatus {
   state: "connected" | "idle" | "failed";
   tools: number | null;
   reason: string | null;
+  /** The skills it lists over MCP's skills extension, by name (absent when
+   *  it serves none or isn't connected). */
+  skills?: McpSkillInfo[];
+}
+
+/** A skill an MCP server lists (`skills/list`), shown as `server:name`. */
+export interface McpSkillInfo {
+  server: string;
+  name: string;
+  description: string;
 }
 
 /** A server a worktree's own `.claude/mcp.json` defines (#1245), as its

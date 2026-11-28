@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ipc, type SubagentTypeMeta } from "../lib/ipc";
-import type { SkillMeta } from "../lib/types";
+import type { McpServerStatus, McpSkillInfo, SkillMeta } from "../lib/types";
 import { MENU_HEADER, MENU_ITEM_MULTILINE } from "../lib/menuStyles";
 import { tourId } from "../lib/tour/ids";
 import { useChatStore } from "../stores/chatStore";
@@ -28,6 +28,21 @@ export function agentModelLabel(model: string | null): string {
     m.toLowerCase()
   ];
   return tier ? `${tier} tier` : m;
+}
+
+/** The skills the conversation's MCP servers list (each connected server's
+ *  `skills/list`), leaving out the servers turned off in it. In the status's
+ *  server order, each server's by name. */
+export function mcpSkillsOf(status: McpServerStatus[], off: string[]): McpSkillInfo[] {
+  return status.filter((s) => !off.includes(s.name)).flatMap((s) => s.skills ?? []);
+}
+
+/** An MCP skill row's tooltip: where it comes from and what Talk does with
+ *  it so far (it lists it; loading it is not built yet). */
+export function mcpSkillTitle(s: McpSkillInfo): string {
+  return `${s.server}:${s.name} · served by ${s.server} over MCP · listed only, Talk can't load MCP skills yet${
+    s.description ? `\n${s.description}` : ""
+  }`;
 }
 
 /** The workspace tools an agent may use; null is the full set. */
@@ -141,24 +156,34 @@ function NameLine({ name, source }: { name: string; source: string }) {
  * The "can use" row's skills and agents counts: `skills · N` opens the
  * skills (a click adds `/name` to the draft, which runs it with that
  * message), `agents · N` the sub-agent types Talk's `Agent` tool can run
- * under, each with its tier or model and its tools. Read-only. A count is
- * left out at zero.
+ * under, each with its tier or model and its tools. The skills MCP servers
+ * list (`mcpSkills`) follow the workspace's own as `server:skill`, read-only
+ * until Talk can load them. A count is left out at zero.
  */
-export function CompanionCatalogCounts({ catalog, workspaceId }: { catalog: TalkCatalog; workspaceId?: string }) {
+export function CompanionCatalogCounts({
+  catalog,
+  workspaceId,
+  mcpSkills = [],
+}: {
+  catalog: TalkCatalog;
+  workspaceId?: string;
+  mcpSkills?: McpSkillInfo[];
+}) {
   const { skills, agents } = catalog;
+  const skillCount = skills.length + mcpSkills.length;
   return (
     <>
-      {skills.length > 0 && (
+      {skillCount > 0 && (
         <CatalogCount
           label="skills"
-          count={skills.length}
+          count={skillCount}
           tourId={tourId("companion-can-use-skills")}
           title="Skills this conversation can run: write /name in a message, or pick one here"
           menuLabel="Skills"
         >
           {(close) => (
             <>
-              <div className={MENU_HEADER}>skills · click one to add it</div>
+              {skills.length > 0 && <div className={MENU_HEADER}>skills · click one to add it</div>}
               {skills.map((s) => (
                 <button
                   key={`${s.source}:${s.name}`}
@@ -178,6 +203,24 @@ export function CompanionCatalogCounts({ catalog, workspaceId }: { catalog: Talk
                     {s.description && <span className="truncate font-sans text-[10px] text-octo-mute">{s.description}</span>}
                   </span>
                 </button>
+              ))}
+              {mcpSkills.length > 0 && (
+                <div className={MENU_HEADER} data-testid="mcp-skills-header">
+                  from mcp servers · listed only
+                </div>
+              )}
+              {mcpSkills.map((s) => (
+                <div
+                  key={`mcp:${s.server}:${s.name}`}
+                  role="menuitem"
+                  tabIndex={0}
+                  aria-disabled
+                  title={mcpSkillTitle(s)}
+                  className="flex w-full flex-col gap-0.5 px-3 py-2 font-mono text-[11px] text-octo-sage focus-visible:bg-[var(--brass-ghost)] focus-visible:outline-none"
+                >
+                  <NameLine name={`${s.server}:${s.name}`} source="mcp" />
+                  {s.description && <span className="truncate font-sans text-[10px] text-octo-mute">{s.description}</span>}
+                </div>
               ))}
             </>
           )}

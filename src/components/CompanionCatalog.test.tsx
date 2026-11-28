@@ -12,10 +12,11 @@ import type { SubagentTypeMeta } from "../lib/ipc";
 const listMcpServerStatus = vi.fn();
 const listSkills = vi.fn();
 const listSubagentTypes = vi.fn();
+const getThreadMcpDisabled = vi.fn();
 vi.mock("../lib/ipc", () => ({
   ipc: {
     listMcpServerStatus: (...a: unknown[]) => listMcpServerStatus(...a),
-    getThreadMcpDisabled: () => Promise.resolve([]),
+    getThreadMcpDisabled: (...a: unknown[]) => getThreadMcpDisabled(...a),
     setThreadMcpServer: () => Promise.resolve([]),
     onMcpChanged: () => Promise.resolve(() => {}),
     listSkills: (...a: unknown[]) => listSkills(...a),
@@ -26,7 +27,7 @@ vi.mock("../lib/ipc", () => ({
 import { useChatStore } from "../stores/chatStore";
 import { useMcpScopeStore } from "../stores/mcpScopeStore";
 import { CompanionMcpScope } from "./CompanionMcpScope";
-import { agentModelLabel, agentToolsLabel, sourceLabel } from "./CompanionCatalog";
+import { agentModelLabel, agentToolsLabel, mcpSkillTitle, mcpSkillsOf, sourceLabel } from "./CompanionCatalog";
 
 const docs: McpServerStatus = { name: "docs-server", state: "connected", tools: 12, reason: null };
 const skills: SkillMeta[] = [
@@ -52,6 +53,7 @@ beforeEach(() => {
   listMcpServerStatus.mockReset().mockResolvedValue([docs]);
   listSkills.mockReset().mockResolvedValue(skills);
   listSubagentTypes.mockReset().mockResolvedValue(agents);
+  getThreadMcpDisabled.mockReset().mockResolvedValue([]);
   useMcpScopeStore.setState({ statusByPath: {}, offByThread: {} });
   useChatStore.setState({ activeThreadByWs: { ws: "t-1" }, streamingByWs: {}, draftInsertByWs: {} });
 });
@@ -69,6 +71,20 @@ describe("labels", () => {
     expect(agentToolsLabel(null)).toBe("every tool");
     expect(agentToolsLabel([])).toBe("no tools");
     expect(agentToolsLabel(["read_file", "grep"])).toBe("read_file, grep");
+  });
+
+  it("gathers MCP skills from the servers on in the conversation and says where each comes from", () => {
+    const a = { server: "a", name: "x", description: "Does x" };
+    const b = { server: "b", name: "y", description: "" };
+    const status: McpServerStatus[] = [
+      { name: "a", state: "connected", tools: 1, reason: null, skills: [a] },
+      { name: "b", state: "connected", tools: 1, reason: null, skills: [b] },
+      { name: "c", state: "idle", tools: null, reason: null },
+    ];
+    expect(mcpSkillsOf(status, [])).toEqual([a, b]);
+    expect(mcpSkillsOf(status, ["a"])).toEqual([b]);
+    expect(mcpSkillTitle(a)).toBe("a:x · served by a over MCP · listed only, Talk can't load MCP skills yet\nDoes x");
+    expect(mcpSkillTitle(b)).toBe("b:y · served by b over MCP · listed only, Talk can't load MCP skills yet");
   });
 });
 
@@ -123,6 +139,68 @@ describe("skills and agents counts", () => {
     });
     expect(useChatStore.getState().draftInsertByWs["ws"]).toBe("/release-notes ");
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("lists an MCP server's skills as server:skill after the workspace's own, and a click changes nothing", async () => {
+    const vendor: McpServerStatus = {
+      name: "vendor",
+      state: "connected",
+      tools: 3,
+      reason: null,
+      skills: [
+        { server: "vendor", name: "release-notes", description: "The vendor's release checklist" },
+        { server: "vendor", name: "triage", description: "" },
+      ],
+    };
+    listMcpServerStatus.mockResolvedValue([docs, vendor]);
+    await mount();
+    await act(async () => {
+      fireEvent.click(count(/^skills · 4$/));
+    });
+    const menu = screen.getByRole("menu", { name: "Skills" });
+    const rows = within(menu).getAllByRole("menuitem");
+    expect(rows).toHaveLength(4);
+    // Same name as a project skill: both stay, the MCP one under its server.
+    expect(rows[0]).toHaveTextContent("/release-notes");
+    expect(rows[2]).toHaveTextContent("vendor:release-notes");
+    expect(rows[2]).toHaveTextContent("mcp");
+    expect(rows[2]).toHaveTextContent("The vendor's release checklist");
+    expect(rows[2]).toHaveAttribute("aria-disabled", "true");
+    expect(rows[2].getAttribute("title")).toContain("served by vendor over MCP");
+    expect(rows[3]).toHaveTextContent("vendor:triage");
+    expect(within(menu).getByTestId("mcp-skills-header")).toHaveTextContent("from mcp servers · listed only");
+    await act(async () => {
+      fireEvent.click(rows[2]);
+    });
+    expect(useChatStore.getState().draftInsertByWs["ws"]).toBeUndefined();
+  });
+
+  it("leaves out the skills of a server turned off in the conversation", async () => {
+    const vendor: McpServerStatus = {
+      name: "vendor",
+      state: "connected",
+      tools: 1,
+      reason: null,
+      skills: [{ server: "vendor", name: "triage", description: "" }],
+    };
+    listMcpServerStatus.mockResolvedValue([docs, vendor]);
+    getThreadMcpDisabled.mockResolvedValue(["vendor"]);
+    await mount();
+    expect(count(/^skills · 2$/)).toBeInTheDocument();
+  });
+
+  it("counts MCP skills alone, without the click-to-add header", async () => {
+    listSkills.mockResolvedValue([]);
+    listMcpServerStatus.mockResolvedValue([
+      { ...docs, skills: [{ server: "docs-server", name: "search-tips", description: "How to search the docs" }] },
+    ]);
+    await mount();
+    await act(async () => {
+      fireEvent.click(count(/^skills · 1$/));
+    });
+    const menu = screen.getByRole("menu", { name: "Skills" });
+    expect(within(menu).queryByText("skills · click one to add it")).toBeNull();
+    expect(within(menu).getByRole("menuitem")).toHaveTextContent("docs-server:search-tips");
   });
 
   it("the agents popover shows each agent's source, tier or model and tools, and changes nothing", async () => {

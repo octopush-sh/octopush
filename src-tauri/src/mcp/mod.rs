@@ -47,6 +47,8 @@ pub mod scope;
 pub mod approval;
 // What the user trusts to run without a card in Edit freely (#1243).
 pub mod trust;
+// The protocol revision offered, and the skills a server lists (#1263).
+pub mod skills;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct McpServerConfig {
@@ -743,6 +745,12 @@ struct Connection {
     reader: BufReader<ChildStdout>,
     next_id: i64,
     tools: Vec<McpToolInfo>,
+    /// The skills it lists, when it declares the skills extension. Behind
+    /// its own lock, shared with the registry's entry, so the status read
+    /// never waits on a call holding the connection.
+    skills: Arc<Mutex<Option<skills::SkillList>>>,
+    /// It negotiated the newer revision and declared the skills extension.
+    serves_skills: bool,
     /// Stderr drained by a background thread; included in "closed the connection"
     /// errors so bridge tools (e.g. mcp-remote) can surface auth/network failures.
     stderr_log: Arc<Mutex<StderrLog>>,
@@ -810,6 +818,27 @@ impl Connection {
         }
     }
 
+    /// Read its skills again (every `skills/list` page) when it serves them
+    /// and has no list yet, or its list's `ttlMs` has passed. A listing that
+    /// fails leaves no list: a stale one is never kept past its TTL.
+    fn refresh_skills(&mut self, name: &str) {
+        if !self.serves_skills {
+            return;
+        }
+        let fresh = self.skills.lock().as_ref().is_some_and(|l| !l.expired(std::time::Instant::now()));
+        if fresh {
+            return;
+        }
+        let list = match skills::list_all(name, |params| self.request("skills/list", params)) {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(server = %name, error = %String::from(e), "MCP skills/list failed");
+                None
+            }
+        };
+        *self.skills.lock() = list;
+    }
+
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.write_message(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
@@ -867,6 +896,8 @@ struct Entry {
     /// The config the process was started with: the entry serves only
     /// callers asking for that same config (`cached`).
     cfg: McpServerConfig,
+    /// The connection's skill list (`Connection::skills`).
+    skills: Arc<Mutex<Option<skills::SkillList>>>,
 }
 
 /// A server that failed to start, remembered with the config that failed.
@@ -1310,16 +1341,22 @@ impl McpRegistry {
             reader: BufReader::new(stdout),
             next_id: 1,
             tools: Vec::new(),
+            skills: Arc::new(Mutex::new(None)),
+            serves_skills: false,
             stderr_log,
         };
-        conn.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "octopush", "version": env!("CARGO_PKG_VERSION") }
-            }),
-        )?;
+        // The newer revision first; a server that refuses it with an error
+        // (rather than answering with the revision it speaks) is asked again
+        // with the one every server was offered before.
+        let init = match conn.request("initialize", skills::initialize_params(skills::LATEST_PROTOCOL)) {
+            Err(RpcError::Server(e)) => {
+                tracing::info!(server = %name, error = %e, "MCP server refused the newer protocol revision; offering 2024-11-05");
+                conn.request("initialize", skills::initialize_params(skills::LEGACY_PROTOCOL))?
+            }
+            other => other?,
+        };
+        conn.serves_skills =
+            skills::negotiated_version(&init) == skills::LATEST_PROTOCOL && skills::declares_skills(&init);
         conn.notify("notifications/initialized", json!({}))?;
         let result = conn.request("tools/list", json!({}))?;
         let tools = result
@@ -1351,6 +1388,7 @@ impl McpRegistry {
                 })
             })
             .collect();
+        conn.refresh_skills(name);
         Ok(conn)
     }
 
@@ -1414,6 +1452,7 @@ impl McpRegistry {
         match started {
             Ok(conn) => {
                 let child = Arc::clone(&conn.child);
+                let skills = Arc::clone(&conn.skills);
                 let arc = Arc::new(Mutex::new(conn));
                 let mut conns = self.conns.lock();
                 if self.reset_count(name) != resets {
@@ -1424,8 +1463,8 @@ impl McpRegistry {
                     drop(arc);
                     return Err("it was restarted while starting; try again".into());
                 }
-                let stale =
-                    conns.insert(name.to_string(), Entry { conn: Arc::clone(&arc), child: Arc::clone(&child), cfg: cfg.clone() });
+                let entry = Entry { conn: Arc::clone(&arc), child: Arc::clone(&child), cfg: cfg.clone(), skills };
+                let stale = conns.insert(name.to_string(), entry);
                 drop(conns);
                 drop(stale);
                 Ok((arc, child))
