@@ -8204,14 +8204,18 @@ pub async fn save_run_recipe(
     // Bound to everything that decides what it runs (its scripts, followed,
     // the files they run, the package manager's settings), kept with the
     // lines themselves so a later change can be shown.
+    // None when a file in scope is a link or odd: such a recipe is never
+    // kept as chosen, and an older choice is forgotten.
     let kept = {
         let (root, recipe) = (root.clone(), recipe.clone());
-        tokio::task::spawn_blocking(move || crate::run_recipe::confirmation(&root, &recipe))
+        tokio::task::spawn_blocking(move || crate::run_recipe::confirmation_for(&root, &recipe))
             .await
             .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))?
     };
+    let key = crate::run_recipe::confirmed_key(&workspace_id);
+    let Some(kept) = kept else { return state.db.lock().meta_delete(&key) };
     let kept = serde_json::to_string(&kept).map_err(|e| AppError::Other(e.to_string()))?;
-    state.db.lock().meta_set(&crate::run_recipe::confirmed_key(&workspace_id), &kept)
+    state.db.lock().meta_set(&key, &kept)
 }
 
 /// Run a recipe the user confirmed: a static site on the preview server, a
