@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { PAGER_DOTS, WhatsNewModal, pagerWindow, parseInline } from "./WhatsNewModal";
+import { CHANGELOG_URL, PAGER_DOTS, WhatsNewModal, pagerWindow, parseInline } from "./WhatsNewModal";
 import { TourOverlay, placeBubble } from "./TourOverlay";
 import { useWhatsNewStore } from "../stores/whatsNewStore";
 import { useTourStore } from "../stores/tourStore";
@@ -121,6 +121,44 @@ describe("WhatsNewModal", () => {
     expect(brass).toHaveLength(1);
     expect(brass[0].getAttribute("title")).toBe("Title t40");
     expect(screen.getByTestId("whats-new-count")).toHaveTextContent("41 / 72");
+  });
+
+  it("a digest opening shows the summary first: features listed, fixes folded, each title opens its page", () => {
+    render(<WhatsNewModal />);
+    const many = [
+      ...Array.from({ length: 10 }, (_, i) => tip(`f${i}`, { version: "0.4.105" })),
+      tip("new", { version: "0.4.106" }),
+      ...Array.from({ length: 3 }, (_, i) => tip(`x${i}`, { version: "0.4.106", kind: "fix" })),
+    ];
+    act(() => useWhatsNewStore.getState().open(many, 0, { digest: true, since: "0.4.104" }));
+    expect(screen.getByRole("heading", { name: "14 changes since v0.4.104" })).toBeInTheDocument();
+    const rows = document.querySelectorAll('[data-tour="whats-new-digest"] button');
+    expect(rows).toHaveLength(11);
+    expect(rows[0]).toHaveTextContent("Title new");
+    expect(screen.getByRole("button", { name: "and 3 fixes" })).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-dot]")).toHaveLength(0);
+
+    fireEvent.click(rows[0]);
+    expect(screen.getByRole("heading", { name: "Title new" })).toBeInTheDocument();
+    expect(useWhatsNewStore.getState().index).toBe(10);
+  });
+
+  it("Walk through them starts at the first tip; Back from it returns to the summary", () => {
+    render(<WhatsNewModal />);
+    act(() => useWhatsNewStore.getState().open([tip("a"), tip("b")], 0, { digest: true, since: "0.4.89" }));
+    fireEvent.click(screen.getByRole("button", { name: "Walk through them" }));
+    expect(screen.getByRole("heading", { name: "Title a" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("heading", { name: "2 changes since v0.4.89" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByRole("heading", { name: "Title a" })).toBeInTheDocument();
+  });
+
+  it("Read the changelog opens the public changelog", () => {
+    render(<WhatsNewModal />);
+    act(() => useWhatsNewStore.getState().open([tip("a")], 0, { digest: true, since: "0.4.89" }));
+    fireEvent.click(screen.getByRole("button", { name: "Read the changelog" }));
+    expect(ipc.openFileInSystem).toHaveBeenCalledWith(CHANGELOG_URL);
   });
 
   it("a short run keeps one dot per tip and no count", () => {

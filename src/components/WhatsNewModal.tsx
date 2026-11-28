@@ -1,6 +1,7 @@
 // The What's new dialog — one tip per page, shown after an update (and on
 // demand from the palette / Settings › About). Tips come from the bundled
-// changesets (lib/whatsNew.ts); "Show me" hands over to the guided tour.
+// changesets (lib/whatsNew.ts); "Show me" hands over to the guided tour. A
+// long upgrade opens on a digest page first (DigestPage).
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pause, Play, X } from "lucide-react";
 import { ModalShell } from "./ModalShell";
@@ -8,7 +9,7 @@ import { StageDots } from "./direct/StageDots";
 import { useWhatsNewStore } from "../stores/whatsNewStore";
 import { useReducedMotion } from "../hooks/useReducedMotion";
 import { ipc } from "../lib/ipc";
-import { versionLabel, UNRELEASED } from "../lib/whatsNew";
+import { digestHeading, digestOf, versionLabel, UNRELEASED, type Tip } from "../lib/whatsNew";
 
 export type InlineNode =
   | { kind: "text"; text: string }
@@ -133,10 +134,90 @@ export function pagerWindow(total: number, index: number): number[] {
   return Array.from({ length: n }, (_, k) => start + k);
 }
 
+/** The public changelog: every release's notes. */
+export const CHANGELOG_URL = "https://github.com/octopush-sh/octopush/releases";
+
+const SECONDARY_CTA =
+  "shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+const PRIMARY_CTA =
+  "shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-ivory transition-colors hover:border-octo-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+
+/** The first page after a long gap: the shape of what changed on one
+ *  screen. Each title opens its own page; fixes fold into one line. */
+function DigestPage({ tips, since }: { tips: Tip[]; since: string | null }) {
+  const { next, goTo } = useWhatsNewStore.getState();
+  const digest = digestOf(tips);
+  return (
+    <>
+      <div className="octo-fade-in px-6 pb-2 pt-3">
+        <h2 className="m-0 font-serif text-[22px] font-normal leading-[1.2] tracking-[-0.005em] text-octo-ivory">
+          {digestHeading(tips, since)}
+        </h2>
+        {digest.entries.length > 0 && (
+          <ul data-tour="whats-new-digest" className="m-0 mt-3 max-h-[320px] list-none overflow-y-auto p-0">
+            {digest.entries.map(({ tip, index }) => (
+              <li key={`${tip.version}/${tip.slug}`} className="octo-rise-in">
+                <button
+                  type="button"
+                  onClick={() => goTo(index)}
+                  title={`Open "${tip.title}"`}
+                  className="flex w-full items-baseline gap-3 rounded-md px-2 py-1 text-left text-[13px] text-octo-ivory transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                >
+                  <span className="min-w-0 flex-1 truncate">{tip.title}</span>
+                  <span className="octo-tabular shrink-0 font-mono text-[10px] tracking-[0.1em] text-octo-mute">
+                    {tip.version === UNRELEASED ? "Unreleased" : `v${tip.version}`}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {digest.firstFix !== null && (
+          <button
+            type="button"
+            data-tour="whats-new-digest-fixes"
+            onClick={() => goTo(digest.firstFix ?? 0)}
+            title="Open the first fix"
+            className="mt-1 rounded-md px-2 py-1 text-left text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          >
+            {digest.entries.length > 0 ? "and " : ""}
+            {digest.fixes} {digest.fixes === 1 ? "fix" : "fixes"}
+          </button>
+        )}
+      </div>
+
+      <div className="flex items-center justify-end gap-2 px-6 pb-5 pt-3">
+        <button
+          type="button"
+          data-tour="whats-new-digest-changelog"
+          onClick={() => void ipc.openFileInSystem(CHANGELOG_URL).catch(() => {})}
+          title="Every release's notes, in the browser"
+          className={SECONDARY_CTA}
+        >
+          Read the changelog
+        </button>
+        <button
+          type="button"
+          autoFocus
+          data-tour="whats-new-digest-walk"
+          onClick={next}
+          title="One tip per page (→)"
+          className={PRIMARY_CTA}
+        >
+          Walk through them
+        </button>
+      </div>
+    </>
+  );
+}
+
 export function WhatsNewModal() {
   const phase = useWhatsNewStore((s) => s.phase);
   const tips = useWhatsNewStore((s) => s.tips);
   const index = useWhatsNewStore((s) => s.index);
+  const onDigest = useWhatsNewStore((s) => s.onDigest);
+  const hasDigest = useWhatsNewStore((s) => s.hasDigest);
+  const since = useWhatsNewStore((s) => s.since);
   const { close, next, back, showMe } = useWhatsNewStore.getState();
 
   const open = phase === "modal" && tips.length > 0;
@@ -161,7 +242,7 @@ export function WhatsNewModal() {
 
   if (!open) return null;
   const tip = tips[Math.min(index, tips.length - 1)];
-  const first = index === 0;
+  const first = index === 0 && !hasDigest;
   const last = index === tips.length - 1;
   const hasTour = tip.steps.length > 0;
   const range = versionLabel(tips);
@@ -172,7 +253,7 @@ export function WhatsNewModal() {
       <div className="w-[520px] max-w-[calc(100vw-48px)] rounded-xl border border-octo-hairline bg-octo-panel">
         <div className="flex items-center gap-3 px-6 pt-5">
           <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">What's new</span>
-          <span className="octo-tabular font-mono text-[10px] tracking-[0.1em] text-octo-mute" title={range !== tipVersion ? `This tip arrived in ${tipVersion}` : undefined}>
+          <span className="octo-tabular font-mono text-[10px] tracking-[0.1em] text-octo-mute" title={!onDigest && range !== tipVersion ? `This tip arrived in ${tipVersion}` : undefined}>
             {range}
           </span>
           <button
@@ -186,67 +267,73 @@ export function WhatsNewModal() {
           </button>
         </div>
 
-        <div key={`${tip.version}/${tip.slug}`} className="octo-fade-in px-6 pb-2 pt-3">
-          <h2 className="m-0 font-serif text-[22px] font-normal leading-[1.2] tracking-[-0.005em] text-octo-ivory">
-            {tip.title}
-          </h2>
-          {range !== tipVersion && (
-            <div className="mt-1 font-mono text-[10px] tracking-[0.1em] text-octo-mute">{tipVersion}</div>
-          )}
-          <p className="m-0 mt-2 text-[13px] leading-[1.6] text-octo-sage">
-            <InlineMarkdown text={tip.body} />
-          </p>
-          {tip.clip && <Clip src={tip.clip} title={tip.title} />}
-        </div>
-
-        <div className="flex items-center gap-2 px-6 pb-5 pt-3">
-          {tips.length > 1 && (
-            <div className="flex min-w-0 items-center gap-2">
-              <StageDots
-                tone="pager"
-                stages={pagerWindow(tips.length, index).map((i) => ({
-                  status: i < index ? "seen" : i === index ? "current" : "upcoming",
-                  title: tips[i].title,
-                }))}
-              />
-              {tips.length > PAGER_DOTS && (
-                <span className="octo-tabular shrink-0 font-mono text-[10px] tracking-[0.1em] text-octo-mute" data-testid="whats-new-count">
-                  {index + 1} / {tips.length}
-                </span>
+        {onDigest ? (
+          <DigestPage tips={tips} since={since} />
+        ) : (
+          <>
+            <div key={`${tip.version}/${tip.slug}`} className="octo-fade-in px-6 pb-2 pt-3">
+              <h2 className="m-0 font-serif text-[22px] font-normal leading-[1.2] tracking-[-0.005em] text-octo-ivory">
+                {tip.title}
+              </h2>
+              {range !== tipVersion && (
+                <div className="mt-1 font-mono text-[10px] tracking-[0.1em] text-octo-mute">{tipVersion}</div>
               )}
+              <p className="m-0 mt-2 text-[13px] leading-[1.6] text-octo-sage">
+                <InlineMarkdown text={tip.body} />
+              </p>
+              {tip.clip && <Clip src={tip.clip} title={tip.title} />}
             </div>
-          )}
-          <span className="ml-auto" />
-          {!first && (
-            <button
-              type="button"
-              onClick={back}
-              title="Previous tip (←)"
-              className="shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
-              Back
-            </button>
-          )}
-          {hasTour && (
-            <button
-              type="button"
-              onClick={() => void showMe()}
-              title="Walk through it on the real app"
-              className="shrink-0 whitespace-nowrap rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
-              Show me
-            </button>
-          )}
-          <button
-            type="button"
-            autoFocus
-            onClick={last ? close : next}
-            title={last ? "Close" : "Next tip (→)"}
-            className="shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-ivory transition-colors hover:border-octo-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
-            {last ? "Done" : "Next"}
-          </button>
-        </div>
+
+            <div className="flex items-center gap-2 px-6 pb-5 pt-3">
+              {tips.length > 1 && (
+                <div className="flex min-w-0 items-center gap-2">
+                  <StageDots
+                    tone="pager"
+                    stages={pagerWindow(tips.length, index).map((i) => ({
+                      status: i < index ? "seen" : i === index ? "current" : "upcoming",
+                      title: tips[i].title,
+                    }))}
+                  />
+                  {tips.length > PAGER_DOTS && (
+                    <span className="octo-tabular shrink-0 font-mono text-[10px] tracking-[0.1em] text-octo-mute" data-testid="whats-new-count">
+                      {index + 1} / {tips.length}
+                    </span>
+                  )}
+                </div>
+              )}
+              <span className="ml-auto" />
+              {!first && (
+                <button
+                  type="button"
+                  onClick={back}
+                  title={index === 0 ? "Back to the summary (←)" : "Previous tip (←)"}
+                  className={SECONDARY_CTA}
+                >
+                  Back
+                </button>
+              )}
+              {hasTour && (
+                <button
+                  type="button"
+                  onClick={() => void showMe()}
+                  title="Walk through it on the real app"
+                  className="shrink-0 whitespace-nowrap rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                >
+                  Show me
+                </button>
+              )}
+              <button
+                type="button"
+                autoFocus
+                onClick={last ? close : next}
+                title={last ? "Close" : "Next tip (→)"}
+                className={PRIMARY_CTA}
+              >
+                {last ? "Done" : "Next"}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </ModalShell>
   );

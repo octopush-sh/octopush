@@ -197,6 +197,57 @@ export function decideLaunch(
   return { tips: tipsInRange(all, lastSeen, current), markSeen: current };
 }
 
+/** An upgrade bringing more tips than this opens on the digest page first,
+ *  not on the first of dozens of pages. */
+export const DIGEST_THRESHOLD = 12;
+
+export function wantsDigest(tips: Tip[]): boolean {
+  return tips.length > DIGEST_THRESHOLD;
+}
+
+export interface DigestEntry {
+  tip: Tip;
+  /** The tip's page in the pager. */
+  index: number;
+}
+
+export interface Digest {
+  total: number;
+  /** Features, then improvements; newest version first within each kind. */
+  entries: DigestEntry[];
+  /** Fixes collapse into one line. */
+  fixes: number;
+  /** Page of the first fix, null without any. */
+  firstFix: number | null;
+}
+
+/** The digest page over a run of tips (in pager order). */
+export function digestOf(tips: Tip[]): Digest {
+  const entries = tips
+    .map((tip, index) => ({ tip, index }))
+    .filter((e) => e.tip.kind !== "fix")
+    .sort(
+      (a, b) =>
+        KINDS.indexOf(a.tip.kind) - KINDS.indexOf(b.tip.kind) ||
+        compareVersionDir(b.tip.version, a.tip.version) ||
+        a.index - b.index,
+    );
+  const fixAt = tips.findIndex((t) => t.kind === "fix");
+  return {
+    total: tips.length,
+    entries,
+    fixes: tips.filter((t) => t.kind === "fix").length,
+    firstFix: fixAt === -1 ? null : fixAt,
+  };
+}
+
+/** The digest's heading: "48 changes since v0.4.104", or "… in v0.4.105"
+ *  when the last version seen isn't known. */
+export function digestHeading(tips: Tip[], since: string | null): string {
+  const n = `${tips.length} ${tips.length === 1 ? "change" : "changes"}`;
+  return since ? `${n} since v${since.replace(/^v/, "")}` : `${n} in ${versionLabel(tips)}`;
+}
+
 /** Label for the versions a set of tips spans: `v0.4.90`, or `v0.4.88 – v0.4.90`. */
 export function versionLabel(tips: Tip[]): string {
   const versions = [...new Set(tips.map((t) => t.version))];
