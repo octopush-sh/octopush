@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use super::{command_line, folder, gate, preview, NamedPort, Recipe, RecipeKind, RecipePort};
+use super::{command_line, folder, gate, preview, recipe_scripts, risky_scripts, NamedPort, Recipe, RecipeKind, RecipePort};
 use crate::db::Db;
 use crate::talk_procs::{Posture, PostureSource, StartSpec};
 use crate::workspace_ports::PortBlock;
@@ -99,22 +99,56 @@ pub fn context(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, thread_id: 
     Ok(Context { workspace_id: workspace_id.to_string(), root: root.to_path_buf(), thread_id: thread_id.to_string(), posture, mission_roots, ports })
 }
 
-/// The port a recipe gets: its fixed one, else the workspace's. Pure.
-pub fn port_for(recipe: &Recipe, ports: Option<PortBlock>) -> Option<u16> {
-    match recipe.port {
-        Some(RecipePort::Fixed(p)) => Some(p),
-        Some(RecipePort::Named(NamedPort::Workspace)) | None => ports.map(|b| b.base),
+/// The ports of a block, in order. Pure.
+fn block_ports(block: PortBlock) -> Vec<u16> {
+    (0..block.count).filter_map(|i| block.base.checked_add(i)).collect()
+}
+
+/// Why a recipe's fixed port can't be used: it must be one of the
+/// workspace's block (#1219), so a recipe never takes another workspace's
+/// port or one outside the range. Pure.
+fn fixed_port(p: u16, ports: Option<PortBlock>) -> Result<u16, String> {
+    match ports {
+        Some(b) if block_ports(b).contains(&p) => Ok(p),
+        Some(b) => Err(format!(
+            "Not run: the recipe asks for port {p}, outside this workspace's ports ({}\u{2013}{}). Use \"workspace\" or one of those ports.",
+            b.base,
+            b.base.saturating_add(b.count.saturating_sub(1))
+        )),
+        None => Err(format!("Not run: the recipe asks for port {p}, and this workspace has no ports to check it against.")),
     }
 }
 
-/// The ports a static preview may take, in order: its fixed one, else the
-/// workspace's block. Pure.
-pub fn preview_ports(recipe: &Recipe, ports: Option<PortBlock>) -> Vec<u16> {
-    match (recipe.port, ports) {
-        (Some(RecipePort::Fixed(p)), _) => vec![p],
-        (_, Some(b)) => (0..b.count).filter_map(|i| b.base.checked_add(i)).collect(),
-        (_, None) => Vec::new(),
+/// The port a recipe gets: the workspace's first, or its fixed one when
+/// that is in the workspace's block. `Ok(None)` without a block and no
+/// fixed port. Pure.
+pub fn port_for(recipe: &Recipe, ports: Option<PortBlock>) -> Result<Option<u16>, String> {
+    match recipe.port {
+        Some(RecipePort::Fixed(p)) => fixed_port(p, ports).map(Some),
+        Some(RecipePort::Named(NamedPort::Workspace)) | None => Ok(ports.map(|b| b.base)),
     }
+}
+
+/// The ports a static preview may take, in order: its fixed one (in the
+/// block), else the workspace's block. Pure.
+pub fn preview_ports(recipe: &Recipe, ports: Option<PortBlock>) -> Result<Vec<u16>, String> {
+    match (recipe.port, ports) {
+        (Some(RecipePort::Fixed(p)), _) => fixed_port(p, ports).map(|p| vec![p]),
+        (_, Some(b)) => Ok(block_ports(b)),
+        (_, None) => Ok(Vec::new()),
+    }
+}
+
+/// The recipe's folder, canonical, when it is inside the workspace: a
+/// folder that is a link leading out of it (or a name inside one) is
+/// refused, so nothing starts outside the workspace.
+pub fn confined_folder(root: &Path, recipe: &Recipe) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(root).map_err(|e| format!("Not run: the workspace folder can't be read ({e})."))?;
+    let at = std::fs::canonicalize(folder(&root, recipe)).map_err(|_| format!("Not run: its folder {} isn't there.", recipe.cwd))?;
+    if !at.starts_with(&root) || !at.is_dir() {
+        return Err(format!("Not run: its folder {} leads outside the workspace (through a link).", recipe.cwd));
+    }
+    Ok(at)
 }
 
 /// What a dev recipe starts as on the background path (#1160): the
@@ -122,7 +156,7 @@ pub fn preview_ports(recipe: &Recipe, ports: Option<PortBlock>) -> Vec<u16> {
 /// exists, the sandbox's write roots, its folder, and the workspace's
 /// ports, with `PORT` too (Next.js, Create React App and most Node servers
 /// read it). Pure.
-pub fn background_spec(ctx: &Context, recipe: &Recipe, command: String, port: u16, posture_now: PostureSource) -> StartSpec {
+pub fn background_spec(ctx: &Context, cwd: &Path, command: String, port: u16, posture_now: PostureSource) -> StartSpec {
     let mut env = ctx.ports.map(|b| b.env()).unwrap_or_default();
     env.push(("PORT".to_string(), port.to_string()));
     StartSpec {
@@ -130,7 +164,7 @@ pub fn background_spec(ctx: &Context, recipe: &Recipe, command: String, port: u1
         workspace_id: ctx.workspace_id.clone(),
         workspace_path: ctx.root.to_string_lossy().into_owned(),
         command,
-        cwd: folder(&ctx.root, recipe).to_string_lossy().into_owned(),
+        cwd: cwd.to_string_lossy().into_owned(),
         env,
         posture: ctx.posture,
         posture_now,
@@ -210,12 +244,22 @@ pub fn stop(workspace_id: &str) -> bool {
     }
 }
 
+/// Stop every CLI or test run (the app is quitting).
+pub fn stop_all() {
+    for cancel in running().lock().values() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Serve a static recipe. Needs no conversation: it runs no command.
 pub fn serve_static(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, recipe: &Recipe) -> Outcome {
     if let Err(why) = super::validate(recipe) {
         return refused(why);
     }
-    let ports = preview_ports(recipe, crate::workspace_ports::ensure(&db.lock(), workspace_id));
+    let ports = match preview_ports(recipe, crate::workspace_ports::ensure(&db.lock(), workspace_id)) {
+        Ok(ports) => ports,
+        Err(why) => return refused(why),
+    };
     if ports.is_empty() {
         return refused("Not served: this workspace has no block of ports to serve it on.");
     }
@@ -226,16 +270,31 @@ pub fn serve_static(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, recipe
     }
 }
 
+/// What a recipe's command meets before its paths are checked: its folder
+/// stays inside the workspace ([`confined_folder`]), the package scripts its
+/// line runs hold nothing risky (the line alone doesn't show them), and the
+/// agent's gate lets it through. The folder, canonical. Pure but for reads.
+pub fn preflight(ctx: &Context, recipe: &Recipe, command: &str, background: bool) -> Result<PathBuf, String> {
+    let cwd = confined_folder(&ctx.root, recipe)?;
+    if let Some(why) = risky_scripts(&recipe_scripts(&ctx.root, recipe)) {
+        return Err(why);
+    }
+    gate(command, background, &ctx.posture, ctx.mission_roots.as_deref())?;
+    Ok(cwd)
+}
+
 /// Start a dev recipe in the background, in `ctx`'s conversation.
 pub async fn start_dev(app: &tauri::AppHandle, state: &crate::state::AppState, ctx: &Context, recipe: &Recipe) -> Outcome {
-    let Some(port) = port_for(recipe, ctx.ports) else {
-        return refused("Not started: this workspace has no block of ports to give its dev server.");
+    let port = match port_for(recipe, ctx.ports) {
+        Ok(Some(port)) => port,
+        Ok(None) => return refused("Not started: this workspace has no block of ports to give its dev server."),
+        Err(why) => return refused(why),
     };
     let Some(command) = command_line(recipe, Some(port), false) else { return refused("Not started: the recipe has no command.") };
-    if let Err(why) = gate(&command, true, &ctx.posture, ctx.mission_roots.as_deref()) {
-        return refused(why);
-    }
-    let cwd = folder(&ctx.root, recipe);
+    let cwd = match preflight(ctx, recipe, &command, true) {
+        Ok(cwd) => cwd,
+        Err(why) => return refused(why),
+    };
     if let Some(why) = reach_refusal(&state.db, ctx, &command, &cwd).await {
         return refused(why);
     }
@@ -244,7 +303,7 @@ pub async fn start_dev(app: &tauri::AppHandle, state: &crate::state::AppState, c
         let (db, thread) = (Arc::clone(&state.db), ctx.thread_id.clone());
         Arc::new(move || crate::chat_engine::thread_posture(&db, &thread))
     };
-    let spec = background_spec(ctx, recipe, command, port, posture_now);
+    let spec = background_spec(ctx, &cwd, command, port, posture_now);
     let procs = Arc::clone(&state.chat.procs);
     match tokio::task::spawn_blocking(move || procs.start(spec)).await {
         Ok(Ok(started)) => Outcome::Started {
@@ -262,9 +321,12 @@ pub async fn start_dev(app: &tauri::AppHandle, state: &crate::state::AppState, c
 
 /// Run a CLI or test recipe to its end on the normal command path.
 pub async fn run_once(state: &crate::state::AppState, ctx: &Context, recipe: &Recipe) -> Outcome {
-    let port = port_for(recipe, ctx.ports);
+    let port = match port_for(recipe, ctx.ports) {
+        Ok(port) => port,
+        Err(why) => return refused(why),
+    };
     let Some(command) = command_line(recipe, port, true) else { return refused("Not run: the recipe has no command.") };
-    if let Err(why) = gate(&command, false, &ctx.posture, ctx.mission_roots.as_deref()) {
+    if let Err(why) = preflight(ctx, recipe, &command, false) {
         return refused(why);
     }
     if let Some(why) = reach_refusal(&state.db, ctx, &command, &ctx.root).await {
@@ -335,13 +397,14 @@ mod tests {
         let sandboxed = Posture { mode: Mode::Ask, ships_nothing: true, sandboxed: true };
         let roots = vec![ws.path().to_string_lossy().into_owned()];
         let c = ctx(ws.path(), sandboxed, Some(roots.clone()));
-        let port = port_for(&recipe, c.ports).unwrap();
+        let port = port_for(&recipe, c.ports).unwrap().unwrap();
         assert_eq!(port, 40070);
         let command = command_line(&recipe, Some(port), false).unwrap();
         assert_eq!(command, "npm run dev -- --port 40070");
         // The gate it meets first lets it through in Ask first: the dialog's yes.
         assert_eq!(gate(&command, true, &c.posture, c.mission_roots.as_deref()), Ok(()));
-        let spec = background_spec(&c, &recipe, command, port, Arc::new(move || sandboxed));
+        let cwd = preflight(&c, &recipe, &command, true).unwrap();
+        let spec = background_spec(&c, &cwd, command, port, Arc::new(move || sandboxed));
         assert_eq!((spec.thread_id.as_str(), spec.workspace_id.as_str()), ("t-recipe", "w-1"));
         assert_eq!(spec.posture, sandboxed);
         assert_eq!((spec.posture_now)(), sandboxed);
@@ -350,7 +413,7 @@ mod tests {
         let env: HashMap<String, String> = spec.env.iter().cloned().collect();
         assert_eq!(env.get("OCTOPUSH_PORT").map(String::as_str), Some("40070"));
         assert_eq!(env.get("PORT").map(String::as_str), Some("40070"));
-        assert_eq!(spec.cwd, ws.path().to_string_lossy());
+        assert_eq!(spec.cwd, ws.path().canonicalize().unwrap().to_string_lossy());
         // Plan only: the read-only profile, and the gate refuses the start.
         let plan = Posture { mode: Mode::Plan, ..EDIT };
         let c = ctx(ws.path(), plan, None);
@@ -363,11 +426,20 @@ mod tests {
         let mut r = Recipe::new(RecipeKind::Static, "x", ".");
         r.port = Some(WORKSPACE_PORT);
         let block = Some(PortBlock::new(40020));
-        assert_eq!(port_for(&r, block), Some(40020));
-        assert_eq!(preview_ports(&r, block), (40020u16..40030).collect::<Vec<u16>>());
-        assert!(preview_ports(&r, None).is_empty());
-        r.port = Some(RecipePort::Fixed(8080));
-        assert_eq!((port_for(&r, block), preview_ports(&r, block)), (Some(8080), vec![8080]));
+        assert_eq!(port_for(&r, block), Ok(Some(40020)));
+        assert_eq!(preview_ports(&r, block), Ok((40020u16..40030).collect::<Vec<u16>>()));
+        assert_eq!(preview_ports(&r, None), Ok(Vec::new()));
+        // A fixed port inside the block is kept.
+        r.port = Some(RecipePort::Fixed(40025));
+        assert_eq!((port_for(&r, block), preview_ports(&r, block)), (Ok(Some(40025)), Ok(vec![40025])));
+        // One outside it, another workspace's included, is refused.
+        for outside in [8080, 3000, 40030, 40019] {
+            r.port = Some(RecipePort::Fixed(outside));
+            let why = port_for(&r, block).unwrap_err();
+            assert!(why.contains(&format!("port {outside}, outside this workspace's ports (40020\u{2013}40029)")), "{why}");
+            assert_eq!(preview_ports(&r, block), Err(why));
+        }
+        assert!(port_for(&r, None).unwrap_err().contains("no ports to check it against"));
         assert_eq!(tail("short"), "short");
         let long = "é".repeat(OUTPUT_TAIL);
         assert!(tail(&long).len() <= OUTPUT_TAIL + 4 && tail(&long).starts_with('…'));
@@ -382,6 +454,73 @@ mod tests {
         drop(first);
         assert!(!stop("w-run"));
         assert!(Run::begin("w-run").is_some());
+        // Quitting stops every run.
+        let a = Run::begin("w-quit-a").unwrap();
+        let b = Run::begin("w-quit-b").unwrap();
+        stop_all();
+        assert!(a.cancel.load(Ordering::Relaxed) && b.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_recipe_folder_that_links_out_of_the_workspace_runs_nothing() {
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("package.json"), r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#).unwrap();
+        let ws = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(ws.path().join("site")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("web")).unwrap();
+        let mut recipe = Recipe::new(RecipeKind::WebDev, "dev", "web").command("npm run dev");
+        recipe.port = Some(WORKSPACE_PORT);
+        let why = confined_folder(ws.path(), &recipe).unwrap_err();
+        assert!(why.contains("leads outside the workspace"), "{why}");
+        let c = ctx(ws.path(), EDIT, None);
+        assert_eq!(preflight(&c, &recipe, "npm run dev", true), Err(why));
+        // A real folder inside is fine, and comes back canonical.
+        recipe.cwd = "site".into();
+        assert_eq!(confined_folder(ws.path(), &recipe), Ok(ws.path().canonicalize().unwrap().join("site")));
+        recipe.cwd = "missing".into();
+        assert!(confined_folder(ws.path(), &recipe).unwrap_err().contains("isn't there"));
+    }
+
+    #[test]
+    fn archiving_deleting_and_quitting_stop_a_workspaces_recipes() {
+        // What runs for a workspace stops with it.
+        let ws = tempfile::TempDir::new().unwrap();
+        std::fs::write(ws.path().join("index.html"), "<h1>x</h1>").unwrap();
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        preview::serve("w-archived", ws.path(), ws.path(), "index.html", &[port]).unwrap();
+        let run = Run::begin("w-archived").unwrap();
+        crate::commands::stop_workspace_recipes("w-archived");
+        assert!(preview::serving("w-archived").is_none());
+        assert!(run.cancel.load(Ordering::Relaxed));
+        // Archive (one or the merged ones), delete and quit all reach it.
+        let commands = include_str!("../commands.rs");
+        let body = |from: &str| {
+            let at = commands.find(from).unwrap_or_else(|| panic!("{from} is gone"));
+            &commands[at..at + commands[at..].find("\n}\n").unwrap()]
+        };
+        assert!(body("async fn close_workspace_procs(").contains("stop_workspace_recipes(workspace_id);"));
+        assert!(body("pub async fn archive_workspace(").contains("close_workspace_procs(&state, &workspace_id).await;"));
+        assert!(body("pub async fn archive_merged_workspaces(").contains("close_workspace_procs(&state, &id).await;"));
+        let delete = body("pub async fn delete_workspace(");
+        assert!(delete.contains("stop_workspace_recipes(&workspace_id);"), "{delete}");
+        assert!(delete.contains("meta_delete(&crate::run_recipe::confirmed_key(&workspace_id))"), "{delete}");
+        let lib = include_str!("../lib.rs");
+        let exit = &lib[lib.find("tauri::RunEvent::Exit => {").unwrap()..];
+        let exit = &exit[..exit.find("\n        }\n").unwrap()];
+        assert!(exit.contains("run_recipe::preview::stop_all();") && exit.contains("run_recipe::exec::stop_all();"), "{exit}");
+    }
+
+    #[test]
+    fn a_risky_package_script_behind_the_line_stops_the_start() {
+        let ws = tempfile::TempDir::new().unwrap();
+        std::fs::write(ws.path().join("package.json"), r#"{"scripts":{"predev":"rm -rf ~/x","dev":"vite","nuke":"git push -f"}}"#).unwrap();
+        let c = ctx(ws.path(), EDIT, None);
+        // A repo's run.json can name `npm run dev` and hide a `predev`, or name any script.
+        for line in ["npm run dev", "npm run nuke"] {
+            let recipe = Recipe::new(RecipeKind::WebDev, "dev", ".").command(line);
+            let why = preflight(&c, &recipe, line, true).unwrap_err();
+            assert!(why.contains("Octopush doesn't start a script that does more than serve"), "{why}");
+        }
     }
 
     #[cfg(unix)]
@@ -426,10 +565,10 @@ mod tests {
                 .command("echo \"serving port=$PORT count=$OCTOPUSH_PORT_COUNT flag=$OCTOPUSH_PORT at=$PWD\"; sleep 300");
             recipe.port = Some(WORKSPACE_PORT);
             let c = ctx(&root, EDIT, None);
-            let port = port_for(&recipe, c.ports).unwrap();
+            let port = port_for(&recipe, c.ports).unwrap().unwrap();
             let command = command_line(&recipe, Some(port), false).unwrap();
-            gate(&command, true, &c.posture, None).unwrap();
-            let started = procs.start(background_spec(&c, &recipe, command, port, Arc::new(|| EDIT))).unwrap();
+            let cwd = preflight(&c, &recipe, &command, true).unwrap();
+            let started = procs.start(background_spec(&c, &cwd, command, port, Arc::new(|| EDIT))).unwrap();
             assert!(started.view.running, "{:?}", started.view);
             let out = read_until(&procs, "t-recipe", &started.view.id, "serving");
             // PORT and OCTOPUSH_PORT_COUNT come from its environment; the
@@ -456,7 +595,7 @@ mod tests {
             let c = ctx(&root, EDIT, None);
             let command = command_line(&recipe, Some(40070), false).unwrap();
             let plan = Posture { mode: Mode::Plan, ..EDIT };
-            let why = procs.start(background_spec(&c, &recipe, command, 40070, Arc::new(move || plan))).err().expect("refused");
+            let why = procs.start(background_spec(&c, &root, command, 40070, Arc::new(move || plan))).err().expect("refused");
             assert!(why.contains("Plan only"), "{why}");
             std::thread::sleep(Duration::from_millis(300));
             assert!(!marker.exists(), "its command never ran");

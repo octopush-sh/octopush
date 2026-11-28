@@ -62,6 +62,7 @@ const cli: RunRecipe = { kind: "cli", label: "Rust CLI: greet", command: "cargo 
 
 const report = (over: Partial<RecipeReport> = {}): RecipeReport => ({
   saved: null,
+  suggested: null,
   savedError: null,
   inferred: [vite],
   ports: { base: 40020, count: 10 },
@@ -177,6 +178,33 @@ describe("OpenItDialog", () => {
     expect(await screen.findByText("Usage: greet [NAME]")).toBeInTheDocument();
     expect(screen.getByText("It ran and exited 0.")).toBeInTheDocument();
     expect(saveRunRecipe).not.toHaveBeenCalled();
+  });
+
+  it("never takes the repo's run.json as chosen: it comes last, says whose it is, and needs the yes", async () => {
+    const suggested: RunRecipe = {
+      kind: "web-dev",
+      label: "Repo dev server",
+      command: "npm run start:all",
+      cwd: ".",
+      port: "workspace",
+      evidence: ["Suggested by the repo's .octopush/run.json and not chosen in Octopush yet: read the line before you run it"],
+      alsoRuns: ["prestart:all: node scripts/check.js", "start:all: vite"],
+    };
+    await mount(report({ suggested }));
+    // The inferred recipe is chosen; the suggestion is offered, named.
+    expect(screen.getByRole("button", { name: /Vite dev server/ })).toHaveAttribute("aria-pressed", "true");
+    const row = screen.getByRole("button", { name: /Repo dev server/ });
+    expect(row).toHaveAttribute("aria-pressed", "false");
+    expect(row).toHaveTextContent("suggested by the repo");
+    fireEvent.click(row);
+    expect(screen.getByText(/Suggested by the repo's .octopush\/run.json, not chosen in Octopush yet/)).toBeInTheDocument();
+    expect(screen.getByText("npm run start:all")).toBeInTheDocument();
+    // Every package script its line runs is shown before the yes.
+    expect(screen.getByText("prestart:all: node scripts/check.js")).toBeInTheDocument();
+    expect(screen.getByText("start:all: vite")).toBeInTheDocument();
+    // It can be chosen here, which is what makes it saved.
+    expect(screen.getByRole("checkbox")).toBeChecked();
+    expect(startRunRecipe).not.toHaveBeenCalled();
   });
 
   it("keeps the choice unsaved when asked, and says so plainly when nothing can run", async () => {

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   ctaFor,
+  recipeOrigin,
   postureLine,
   recipeChoices,
   recipePort,
@@ -27,6 +28,7 @@ const unknown: RunRecipe = { kind: "unknown", label: "Nothing Octopush can run y
 
 const report = (over: Partial<RecipeReport> = {}): RecipeReport => ({
   saved: null,
+  suggested: null,
   savedError: null,
   inferred: [vite, tests],
   ports: { base: 40020, count: 10 },
@@ -61,6 +63,22 @@ describe("run recipes", () => {
     expect(sameRecipe(vite, { ...vite, setup: undefined })).toBe(false);
     expect(recipeChoices(report({ inferred: [unknown] }))).toEqual([unknown]);
     expect(recipeChoices(report({ inferred: [unknown], saved }))).toEqual([saved]);
+  });
+
+  it("puts the repo's own run.json last and names it, never as saved", () => {
+    const suggested = { ...tests, command: "cargo test --all", evidence: ["Suggested by the repo's .octopush/run.json"] };
+    const r = report({ suggested });
+    expect(recipeChoices(r)).toEqual([vite, tests, suggested]);
+    expect(recipeOrigin(suggested, r)).toBe("suggested");
+    expect(recipeOrigin(vite, r)).toBeNull();
+    // Alone, it is what the dialog shows, and still says whose it is.
+    const alone = report({ inferred: [unknown], suggested });
+    expect(recipeChoices(alone)).toEqual([suggested]);
+    expect(recipeOrigin(recipeChoices(alone)[0], alone)).toBe("suggested");
+    // One that runs what an inferred recipe runs isn't offered twice.
+    expect(recipeChoices(report({ suggested: { ...vite, evidence: [] } }))).toEqual([vite, tests]);
+    const saved = { ...vite, evidence: ["You chose it in Octopush"] };
+    expect(recipeOrigin(saved, report({ saved }))).toBe("saved");
   });
 
   it("names each kind's action as a phrase and says what it will do", () => {

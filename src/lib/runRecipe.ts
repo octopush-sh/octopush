@@ -23,6 +23,9 @@ export interface RunRecipe {
   setup?: string;
   /** What it was inferred from, one short line each. */
   evidence: string[];
+  /** The package scripts its line runs, `name: body` (the script it names
+   *  and its `pre`/`post` and install hooks), which the line doesn't show. */
+  alsoRuns?: string[];
 }
 
 /** The mode, sandbox and ship-nothing posture a recipe would run under. */
@@ -34,7 +37,10 @@ export interface RecipePosture {
 
 /** What `run_recipes` reads for the dialog. */
 export interface RecipeReport {
+  /** The recipe the user chose in Octopush (the app keeps its fingerprint). */
   saved: RunRecipe | null;
+  /** The repo's own `.octopush/run.json`, never chosen here (or changed since). */
+  suggested: RunRecipe | null;
   /** Why `.octopush/run.json` couldn't be read, when it couldn't. */
   savedError: string | null;
   inferred: RunRecipe[];
@@ -73,14 +79,29 @@ export function sameRecipe(a: RunRecipe, b: RunRecipe): boolean {
   );
 }
 
-/** The recipes the dialog offers, the saved one first and never twice.
- *  `unknown` is offered only when there is nothing else. */
+/** The recipes the dialog offers, never twice: the one chosen in Octopush
+ *  first, then the inferred ones, then the repo's own suggestion last, so it
+ *  is chosen first only when nothing else is offered (and then it says
+ *  whose it is). `unknown` is offered only when there is nothing else. */
 export function recipeChoices(report: RecipeReport): RunRecipe[] {
   const known = report.inferred.filter((r) => r.kind !== "unknown");
-  const inferred = report.saved ? known.filter((r) => !sameRecipe(r, report.saved!)) : known;
-  const all = report.saved ? [report.saved, ...inferred] : inferred;
+  const saved = report.saved;
+  const inferred = saved ? known.filter((r) => !sameRecipe(r, saved)) : known;
+  const suggested =
+    report.suggested && !inferred.some((r) => sameRecipe(r, report.suggested!)) && !(saved && sameRecipe(saved, report.suggested))
+      ? [report.suggested]
+      : [];
+  const all = [...(saved ? [saved] : []), ...inferred, ...suggested];
   if (all.length > 0) return all;
   return report.inferred.filter((r) => r.kind === "unknown").slice(0, 1);
+}
+
+/** Whose a recipe is: chosen in Octopush, suggested by the repo's
+ *  `run.json`, or inferred (`null`). */
+export function recipeOrigin(recipe: RunRecipe, report: RecipeReport | null): "saved" | "suggested" | null {
+  if (report?.saved && sameRecipe(recipe, report.saved)) return "saved";
+  if (report?.suggested && recipe === report.suggested) return "suggested";
+  return null;
 }
 
 /** `$OCTOPUSH_PORT` and `${OCTOPUSH_PORT}` replaced by `port`, as the

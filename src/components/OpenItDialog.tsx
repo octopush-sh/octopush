@@ -13,6 +13,7 @@ import {
   recipeChoices,
   recipePlace,
   recipePort,
+  recipeOrigin,
   recipePromise,
   sameRecipe,
   shownCommand,
@@ -41,6 +42,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type Live = { state: "waiting" } | { state: "open"; url: string } | { state: "ended"; why: string } | { state: "slow" };
 
 type Phase = { at: "idle" } | { at: "running" } | { at: "done"; outcome: RecipeOutcome };
+
+/** How a choice row names a recipe that isn't plainly inferred. */
+function originWord(origin: "saved" | "suggested" | null): string | null {
+  if (origin === "saved") return "saved";
+  if (origin === "suggested") return "suggested by the repo";
+  return null;
+}
 
 function ended(exitCode: number | null, stopped = false): string {
   if (stopped) return "It was stopped.";
@@ -235,7 +243,7 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
                     {r.label}
                   </span>
                   <span className="shrink-0 font-mono text-[10px] text-octo-mute">
-                    {report?.saved && sameRecipe(r, report.saved) ? "saved" : kindWord(r.kind)}
+                    {originWord(recipeOrigin(r, report)) ?? kindWord(r.kind)}
                   </span>
                 </button>
               </li>
@@ -245,6 +253,11 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
 
         {recipe && (
           <div key={`${recipe.kind}:${chosen}`} className="octo-fade-in mt-4 flex flex-col gap-3">
+            {recipeOrigin(recipe, report) === "suggested" && (
+              <p data-tour="open-it-suggested" className="m-0 text-[12px] leading-relaxed text-octo-warning">
+                Suggested by the repo's {RUN_FILE}, not chosen in Octopush yet. Read the line before you run it.
+              </p>
+            )}
             <p className="m-0 text-[12px] leading-relaxed text-octo-sage">{recipePromise(recipe, port)}</p>
             {command && (
               <div>
@@ -266,6 +279,18 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
                 {recipePlace(recipe)}
                 {port != null && ` · 127.0.0.1:${port}`}
               </p>
+            )}
+            {recipe.alsoRuns && recipe.alsoRuns.length > 0 && (
+              <div>
+                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Package scripts it runs</p>
+                <ul data-tour="open-it-also-runs" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
+                  {recipe.alsoRuns.map((line) => (
+                    <li key={line} className="break-all font-mono text-[11px] text-octo-ivory">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
             {recipe.setup && (
               <p className="m-0 text-[12px] text-octo-warning">

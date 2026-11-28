@@ -12,11 +12,19 @@
 //!   it opens is opened without following a last link and checked again by
 //!   the path the OS gives the open file, so a link swapped in meanwhile
 //!   serves nothing.
+//! - It never serves a file whose name says it holds secrets or
+//!   credentials, wherever it sits: an env file, a private key or
+//!   certificate (`*.pem`, `*.key`, `*.p12`, `id_*`), `.npmrc`, `.netrc`
+//!   and the like, by the secret guard's names (`secret_scan`) and Talk's
+//!   credential names (`talk_guard`). The site's own page could fetch it.
+//! - Every response says `nosniff`, and everything but a page or a script
+//!   is served under a CSP that runs nothing (`default-src 'none'; sandbox`),
+//!   so an SVG or a stray file opened directly can't run code.
 //! - It refuses a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`,
 //!   so a page elsewhere can't reach it through a name that resolves here
 //!   (DNS rebinding).
 //!
-//! Std only, so its confinement can be tested on its own.
+//! Std only but for the two name lists, so its confinement can be tested on its own.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -40,7 +48,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Refusal {
     /// Not a path this server reads: `..`, a backslash, a NUL, bad escapes.
     BadRequest,
-    /// A segment that starts with `.`, or a link into such a folder.
+    /// A segment that starts with `.`, a name that holds secrets
+    /// ([`secret_name`]), or a link into such a place.
     Hidden,
     /// It resolves outside the folder served.
     Outside,
@@ -111,6 +120,18 @@ fn percent_encode(segment: &str) -> String {
     out
 }
 
+/// Whether a file or folder name says it holds secrets or credentials: an
+/// env file, a private key, a certificate or keystore (the secret guard's
+/// names), or a credentials file or an SSH key's name (Talk's). Pure.
+pub fn secret_name(name: &str) -> bool {
+    crate::secret_scan::is_sensitive_name(name) || crate::talk_guard::credential_file_name(name)
+}
+
+/// Whether a path segment is never served: hidden, or [`secret_name`].
+fn withheld(segment: &str) -> bool {
+    segment.starts_with('.') || secret_name(segment)
+}
+
 /// A request target's path, without its query or fragment.
 fn path_of(target: &str) -> &str {
     target.split(['?', '#']).next().unwrap_or("")
@@ -133,7 +154,7 @@ pub fn url_segments(target: &str) -> Result<Vec<String>, Refusal> {
         match segment {
             "" | "." => {}
             ".." => return Err(Refusal::BadRequest),
-            s if s.starts_with('.') => return Err(Refusal::Hidden),
+            s if withheld(s) => return Err(Refusal::Hidden),
             s => out.push(s.to_string()),
         }
     }
@@ -146,7 +167,7 @@ pub fn confined(root: &Path, real: &Path) -> Result<(), Refusal> {
     let rest = real.strip_prefix(root).map_err(|_| Refusal::Outside)?;
     for component in rest.components() {
         match component {
-            Component::Normal(name) if name.to_string_lossy().starts_with('.') => return Err(Refusal::Hidden),
+            Component::Normal(name) if withheld(&name.to_string_lossy()) => return Err(Refusal::Hidden),
             Component::Normal(_) => {}
             _ => return Err(Refusal::Outside),
         }
@@ -324,14 +345,29 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// The policy everything but a page or a script is served under: it loads
+/// and runs nothing, so a file opened directly (an SVG, a stray HTML-like
+/// file) is inert. A page keeps its own scripts; a script keeps none of its
+/// own (a worker takes its policy from its script's response).
+pub const INERT_CSP: &str = "default-src 'none'; sandbox";
+
+/// Whether a response of `content_type` is served under [`INERT_CSP`]. Pure.
+pub fn inert(content_type: &str) -> bool {
+    !content_type.starts_with("text/html") && !content_type.starts_with("text/javascript")
+}
+
 /// The head of a response: the status, then headers that keep the preview
-/// to itself (no caching, no sniffing, no cross-origin reads).
+/// to itself (no caching, no sniffing, no cross-origin reads, and nothing
+/// run from a file that isn't a page or a script).
 fn head_of(status: u16, content_type: &str, length: u64, extra: &[(&str, String)]) -> String {
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
         reason(status)
     );
+    if inert(content_type) {
+        head.push_str(&format!("Content-Security-Policy: {INERT_CSP}\r\n"));
+    }
     for (name, value) in extra {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -513,6 +549,21 @@ pub fn stop(workspace_id: &str) -> bool {
     }
 }
 
+/// Stop every preview (the app is quitting).
+pub fn stop_all() {
+    stop_where(|_| true);
+}
+
+/// Stop the previews of the workspaces `which` names.
+fn stop_where(which: impl Fn(&str) -> bool) {
+    servers().retain(|id, server| {
+        if which(id) {
+            server.stop.store(true, Ordering::Relaxed);
+        }
+        !which(id)
+    });
+}
+
 /// Whether something answers a connection on `port` on this Mac, IPv4 or IPv6.
 pub fn answers(port: u16) -> bool {
     let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
@@ -559,6 +610,13 @@ mod tests {
         write(&root.join("sub/index.html"), "<p>sub</p>");
         write(&root.join(".git/config"), "[core]");
         write(&root.join(".env"), "TOKEN=1");
+        write(&root.join("certs/server.pem"), "-----BEGIN PRIVATE KEY-----");
+        write(&root.join("deploy.key"), "key");
+        write(&root.join("id_rsa"), "key");
+        write(&root.join("store.p12"), "key");
+        write(&root.join("credentials"), "aws");
+        write(&root.join("logo.svg"), "<svg onload=\"alert(1)\"/>");
+        std::os::unix::fs::symlink(root.join("id_rsa"), root.join("avatar.png")).unwrap();
         std::os::unix::fs::symlink(outside.0.join("secret.txt"), root.join("leak.txt")).unwrap();
         std::os::unix::fs::symlink(&outside.0, root.join("out")).unwrap();
         std::os::unix::fs::symlink(root.join("sub"), root.join("inner")).unwrap();
@@ -584,6 +642,12 @@ mod tests {
         assert_eq!(segs("/.git/config"), Err(Refusal::Hidden));
         assert_eq!(segs("/a/%2egit/config"), Err(Refusal::Hidden));
         assert_eq!(segs("/.env"), Err(Refusal::Hidden));
+        assert_eq!(segs("/.env.production"), Err(Refusal::Hidden));
+        // Names that hold secrets, wherever they sit and however they're spelled.
+        for secret in ["/certs/server.pem", "/a/deploy.KEY", "/id_rsa", "/id_ed25519.pub", "/store.p12", "/x.pfx", "/credentials", "/aws/credentials.toml"] {
+            assert_eq!(segs(secret), Err(Refusal::Hidden), "{secret}");
+        }
+        assert_eq!(segs("/keys.html"), Ok(vec!["keys.html".to_string()]));
         assert_eq!(segs("/"), Ok(vec![]));
         assert_eq!(segs("/./a//b/?q=1#top"), Ok(vec!["a".to_string(), "b".to_string()]));
         assert_eq!(segs("/caf%C3%A9.html"), Ok(vec!["café.html".to_string()]));
@@ -603,6 +667,8 @@ mod tests {
         assert_eq!(r("/leak.txt"), Err(Refusal::Outside));
         assert_eq!(r("/out/secret.txt"), Err(Refusal::Outside));
         assert_eq!(r("/peek/config"), Err(Refusal::Hidden));
+        // A harmless name that links to a key resolves to the key's name: refused.
+        assert_eq!(r("/avatar.png"), Err(Refusal::Hidden));
         assert_eq!(r("/missing.html"), Err(Refusal::NotFound));
     }
 
@@ -683,6 +749,16 @@ mod tests {
         assert!(req("GET /.git/config HTTP/1.1").starts_with("HTTP/1.1 404"));
         assert!(req("GET /.env HTTP/1.1").starts_with("HTTP/1.1 404"));
         assert!(req("GET /peek/config HTTP/1.1").starts_with("HTTP/1.1 404"));
+        for secret in ["/certs/server.pem", "/deploy.key", "/id_rsa", "/store.p12", "/credentials", "/avatar.png", "/.env"] {
+            let answer = req(&format!("GET {secret} HTTP/1.1"));
+            assert!(answer.starts_with("HTTP/1.1 404") && !answer.contains("key") && !answer.contains("TOKEN"), "{secret}: {answer}");
+        }
+        // A page keeps its scripts; anything else is served inert.
+        assert!(!page.contains("Content-Security-Policy"), "{page}");
+        let svg = req("GET /logo.svg HTTP/1.1");
+        assert!(svg.starts_with("HTTP/1.1 200") && svg.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n"), "{svg}");
+        assert!(svg.contains("X-Content-Type-Options: nosniff"), "{svg}");
+        assert!(!head.contains("Content-Security-Policy"), "a script keeps no policy of its own: {head}");
         let post = req("POST / HTTP/1.1");
         assert!(post.starts_with("HTTP/1.1 405") && post.contains("Allow: GET, HEAD"), "{post}");
         let rebound = get(port, "GET / HTTP/1.1\r\nHost: rebind.example\r\n\r\n");
@@ -716,6 +792,23 @@ mod tests {
         let err = serve("ws-preview-out", root, root, "missing.html", &[port]).unwrap_err();
         assert!(err.contains("isn't in the folder"), "{err}");
         assert!(serving("ws-preview-out").is_none());
+    }
+
+    #[test]
+    fn quitting_stops_every_preview() {
+        let (_outside, ws) = tree();
+        let (a, b) = (free_port(), free_port());
+        serve("ws-quit-a", &ws.0, &ws.0, "index.html", &[a]).unwrap();
+        serve("ws-quit-b", &ws.0, &ws.0, "index.html", &[b]).unwrap();
+        // `stop_all` is `stop_where` for every workspace; only this test's
+        // here, since the other tests serve in parallel.
+        stop_where(|id| id.starts_with("ws-quit-"));
+        assert!(serving("ws-quit-a").is_none() && serving("ws-quit-b").is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while TcpListener::bind((Ipv4Addr::LOCALHOST, a)).is_err() || TcpListener::bind((Ipv4Addr::LOCALHOST, b)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "a port was never released");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

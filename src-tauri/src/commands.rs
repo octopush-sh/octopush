@@ -1604,8 +1604,11 @@ pub async fn delete_workspace(
     // longer come, and keep counting on the Dock badge.
     let threads = state.db.lock().chat_thread_ids(&workspace_id).unwrap_or_default();
     state.chat.cancel_workspace(&workspace_id, &threads);
-    // Their background processes stop with it (#1160).
+    // Their background processes stop with it (#1160), and so do its
+    // preview and its recipe run (#1310); the recipe it chose is forgotten.
     state.chat.close_procs(&threads).await;
+    stop_workspace_recipes(&workspace_id);
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::confirmed_key(&workspace_id));
     let project_path = expand_tilde(&project_path);
     let is_main = worktree_path
         .as_deref()
@@ -1699,10 +1702,19 @@ pub async fn archive_workspace(
 }
 
 /// An archived workspace's worktree is gone: its conversations' background
-/// processes stop (#1160).
+/// processes stop (#1160), and its preview and recipe run (#1310).
 async fn close_workspace_procs(state: &AppState, workspace_id: &str) {
     let threads = state.db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
     state.chat.close_procs(&threads).await;
+    stop_workspace_recipes(workspace_id);
+}
+
+/// Stop what a workspace's run recipes keep running in the app (#1310): its
+/// static preview and its CLI or test run. Its dev server is a background
+/// process of a conversation, stopped with them.
+pub(crate) fn stop_workspace_recipes(workspace_id: &str) {
+    crate::run_recipe::preview::stop(workspace_id);
+    crate::run_recipe::exec::stop(workspace_id);
 }
 
 /// The archive itself, shared with `archive_merged_workspaces`, which passes
@@ -8168,12 +8180,18 @@ pub async fn run_recipes(
         Some(t) if owner.as_deref() == Some(workspace_id.as_str()) => Some(crate::chat_engine::thread_posture(&state.db, t)),
         _ => None,
     };
-    tokio::task::spawn_blocking(move || crate::run_recipe::report(&root, &workspace_id, ports, posture))
+    // The recipe the user chose here, by its fingerprint, kept by the app
+    // and never in the repo: a `run.json` the repo carries is a suggestion.
+    let confirmed = state.db.lock().meta_get(&crate::run_recipe::confirmed_key(&workspace_id))?;
+    tokio::task::spawn_blocking(move || crate::run_recipe::report(&root, &workspace_id, ports, posture, confirmed.as_deref()))
         .await
         .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
 }
 
-/// Save a recipe as the workspace's `.octopush/run.json`.
+/// The user chose a recipe in "Open it": save it as the workspace's
+/// `.octopush/run.json`, and keep its fingerprint in the app's database, so
+/// only this choice, unchanged, reads as saved (a `run.json` the repo
+/// carries, or one changed since, is a suggestion).
 #[tauri::command]
 pub async fn save_run_recipe(
     state: State<'_, AppState>,
@@ -8181,7 +8199,8 @@ pub async fn save_run_recipe(
     recipe: crate::run_recipe::Recipe,
 ) -> AppResult<()> {
     let root = recipe_folder(&state.db.lock(), &workspace_id)?;
-    crate::run_recipe::save(&root, &recipe).map_err(AppError::Other)
+    crate::run_recipe::save(&root, &recipe).map_err(AppError::Other)?;
+    state.db.lock().meta_set(&crate::run_recipe::confirmed_key(&workspace_id), &crate::run_recipe::fingerprint(&recipe))
 }
 
 /// Run a recipe the user confirmed: a static site on the preview server, a

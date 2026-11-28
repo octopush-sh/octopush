@@ -810,6 +810,9 @@ pub fn run() {
             routines::kill_live_groups();
             // Same for a Readiness or Connect probe (each in its own group).
             readiness::kill_in_flight();
+            // Run recipes' previews and CLI or test runs (#1310).
+            run_recipe::preview::stop_all();
+            run_recipe::exec::stop_all();
             if let Err(e) = app.state::<AppState>().db.lock().mark_quit(chrono::Utc::now()) {
                 tracing::warn!(error = %e, "failed to record last_quit_at");
             }

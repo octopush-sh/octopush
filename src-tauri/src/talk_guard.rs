@@ -400,6 +400,22 @@ const HOME_SECRETS: &[(&str, &str)] = &[
 /// The same, outside home.
 const SYSTEM_SECRETS: &[(&str, &str)] = &[("/Library/Keychains", "keychains")];
 
+/// Whether a file's own name says it holds credentials (#1310): the name of
+/// a [`HOME_SECRETS`] place outside `.config` and `Library` (`.netrc`,
+/// `.npmrc`, `.git-credentials`, Cargo's `credentials`…), `credentials` and
+/// `credentials.toml`, or an SSH key's name (`id_*`). By name and without
+/// case. The preview server refuses to serve one. Pure.
+pub(crate) fn credential_file_name(name: &str) -> bool {
+    let name = crate::name_fold::fold(name);
+    let named = HOME_SECRETS
+        .iter()
+        .filter(|(rel, _)| !rel.starts_with(".config/") && !rel.starts_with("Library/"))
+        .filter_map(|(rel, _)| rel.rsplit('/').next())
+        .chain(["credentials", "credentials.toml", "credentials.json"])
+        .any(|n| crate::name_fold::fold(n) == name);
+    named || name.starts_with("id_")
+}
+
 /// Where a write makes code run later (#1229), under home, and what runs it.
 /// A path there always asks and is never granted; Git's own places are
 /// matched anywhere ([`Reach::runs_code`]).
