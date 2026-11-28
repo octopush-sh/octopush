@@ -13,6 +13,7 @@
 //! | `codex exec resume --help` (the probe) | `agent_adapter::codex_help_lists_exec_resume` |
 //! | `codex exec resume` with an unknown session (stderr, exit 1) | `cli_runner::codex_resume_failure` |
 //! | the resumed `--json` stream | `codex_fold_event`, `codex_usage_from_event`, `usage_since`, `build_codex_outcome` |
+//! | a turn an OpenAI spend limit stopped (`codex/0.172.0/`, constructed) | `codex_spend_limit`, `codex_fold_event`, `build_codex_outcome`, `codex_resume_failure` |
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -21,8 +22,9 @@ use std::path::{Path, PathBuf};
 use crate::agent_adapter::{codex_help_lists_exec_resume, parse_codex_version};
 use crate::orchestrator::cli_runner::{
     build_codex_outcome, codex_fold_event, codex_resume_failure, codex_resume_skip_reason, codex_session_usage,
-    codex_usage_from_event, codex_resume_failure_notice, codex_writable_root_args, is_resume_problem, is_usage_unreported, merge_resume_fallback,
-    sum_usage, usage_drift_notice, usage_since, CliDialect, CliUsage, CodexAccum, CodexWriteScope,
+    codex_spend_limit, codex_usage_from_event, codex_resume_failure_notice, codex_writable_root_args, is_resume_problem,
+    is_spend_limit, is_usage_unreported, merge_resume_fallback, spend_limit_message, sum_usage, usage_drift_notice,
+    usage_since, CliDialect, CliUsage, CodexAccum, CodexWriteScope, SpendLimit,
 };
 use crate::orchestrator::types::{ArtifactKind, SessionUsage, StageStatus};
 
@@ -356,6 +358,116 @@ fn the_fallback_notice_says_could_not_resume_only_for_a_resume_problem() {
         assert!(n.starts_with("Codex failed before answering on the resumed session"), "{n}");
         assert!(n.contains("running fresh once"), "{n}");
     }
+}
+
+/// The constructed spend-limit stream (`codex/0.172.0/`). It has no
+/// `VERSION` file, so [`recordings`] skips it; see its README.
+fn spend_limit_stream() -> Vec<Value> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/0.172.0");
+    Rec { dir, version: "0.172.0".into() }.jsonl("stream-json/spend-limit.jsonl")
+}
+
+const KEY_LIMIT: &str = "OpenAI spend limit reached for this API key. Raise it in your OpenAI account, then retry.";
+
+#[test]
+fn a_spend_limit_stops_the_stage_once_naming_the_limit() {
+    let events = spend_limit_stream();
+    let mut accum = CodexAccum::default();
+    let mut entries = Vec::new();
+    for v in &events {
+        entries.extend(codex_fold_event(&mut accum, v));
+    }
+    assert_eq!(accum.spend_limit, Some(SpendLimit::ApiKey));
+    // `error` and `turn.failed` carry the same message: one journal line,
+    // in plain words, and no generic "codex error" line.
+    let texts: Vec<&str> = entries.iter().filter_map(|e| e.get("text").and_then(Value::as_str)).collect();
+    assert_eq!(texts, [KEY_LIMIT], "{entries:?}");
+
+    let out = build_codex_outcome(&accum, CliUsage::default(), false, ArtifactKind::Diff, "gpt-5.5", "");
+    assert!(matches!(out.status, StageStatus::Failed));
+    let err = out.error.as_deref().unwrap();
+    assert_eq!(err.lines().next(), Some(KEY_LIMIT), "{err}");
+    assert!(is_spend_limit(err), "{err}");
+    assert!(err.contains("codex error — Your API key has reached its spend limit."), "Codex's own words are kept: {err}");
+    // A standing stop that needs the director, not a stall that clears itself.
+    assert!(!crate::fleet_status::is_transient_halt(Some(err)), "{err}");
+    // The turn started and never completed: its spend stays unknown (#744).
+    assert!(is_usage_unreported(err), "{err}");
+    assert_eq!(out.session_id.as_deref(), Some(SESSION));
+}
+
+#[test]
+fn a_spend_limit_on_a_resumed_session_never_runs_fresh() {
+    let (accum, _) = fold(&spend_limit_stream());
+    // It failed before any assistant message, which would run fresh once;
+    // the limit is the account's, so a fresh run would meet it too.
+    assert_eq!(codex_resume_failure(SESSION, &accum, true, ""), None);
+    assert_eq!(codex_resume_failure("another-id", &accum, true, ""), None);
+    // The same failure without the limit still falls back once.
+    let mut generic = accum.clone();
+    generic.spend_limit = None;
+    generic.error = Some("stream disconnected before completion".into());
+    assert!(codex_resume_failure(SESSION, &generic, true, "").is_some());
+}
+
+#[test]
+fn only_codexs_exact_spend_limit_messages_classify() {
+    for (limit, words) in [
+        (SpendLimit::ApiKey, "this API key"),
+        (SpendLimit::Project, "this key's project"),
+        (SpendLimit::Organization, "this key's organization"),
+    ] {
+        let said = limit.codex_message();
+        assert_eq!(codex_spend_limit(said), Some(limit), "{said}");
+        // `codex exec --json` appends the error's details in parentheses.
+        assert_eq!(codex_spend_limit(&format!("{said} (request id abc)")), Some(limit), "{said}");
+        let halt = spend_limit_message(limit);
+        assert!(halt.starts_with(&format!("OpenAI spend limit reached for {words}.")), "{halt}");
+        assert!(halt.ends_with("Raise it in your OpenAI account, then retry."), "{halt}");
+    }
+    for other in [
+        "Quota exceeded. Check your plan and billing details.",
+        "You've hit your usage limit.",
+        "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+        "exceeded retry limit, last status: 429 Too Many Requests",
+        "Your API key has reached its spend limit",
+        "Your API key has reached its spend limit. Try again later.",
+        "codex error — Your API key has reached its spend limit.",
+        "spend limit exceeded",
+        "",
+    ] {
+        assert_eq!(codex_spend_limit(other), None, "{other}");
+    }
+}
+
+#[test]
+fn a_generic_codex_error_keeps_todays_handling() {
+    for r in recordings() {
+        let mut accum = CodexAccum::default();
+        let mut entries = Vec::new();
+        for v in r.jsonl("stream-json/resume-turn-failed.jsonl") {
+            entries.extend(codex_fold_event(&mut accum, &v));
+        }
+        assert_eq!(accum.spend_limit, None, "[{}]", r.label("stream-json/resume-turn-failed.jsonl"));
+        let said = accum.error.clone().unwrap();
+        let texts: Vec<&str> = entries.iter().filter_map(|e| e.get("text").and_then(Value::as_str)).collect();
+        let generic = format!("codex error — {said}");
+        assert_eq!(texts, [generic.as_str(), generic.as_str()], "one line per event, as before");
+        let out = build_codex_outcome(&accum, CliUsage::default(), false, ArtifactKind::Diff, "gpt-5.5", "");
+        let err = out.error.as_deref().unwrap();
+        assert!(err.starts_with(&said), "{err}");
+        assert!(!is_spend_limit(err), "{err}");
+    }
+    // A message after the limit means Codex recovered: the limit goes with the error.
+    let mut accum = CodexAccum::default();
+    for v in spend_limit_stream() {
+        codex_fold_event(&mut accum, &v);
+    }
+    codex_fold_event(
+        &mut accum,
+        &serde_json::json!({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Done."}}),
+    );
+    assert_eq!((accum.spend_limit, accum.error.as_deref()), (None, None));
 }
 
 #[test]
