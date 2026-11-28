@@ -23,6 +23,7 @@ import { JiraProjectKeyModal } from "./components/JiraProjectKeyModal";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { formatBytes } from "./lib/formatBytes";
 import { formatUsd } from "./lib/cost";
+import { capSentence, msUntilNextLocalMidnight } from "./lib/budgetCaps";
 import { BacklogRowContextMenu } from "./components/BacklogRowContextMenu";
 import { ProjectPickerModal } from "./components/ProjectPickerModal";
 import { ExistingWorkspaceAlertModal } from "./components/ExistingWorkspaceAlertModal";
@@ -439,6 +440,13 @@ function App() {
 
   // Overlay/menu state
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  // A section Settings brings into view on open: Talk's "Raise the cap" and
+  // the Companion's budget rows open Settings › Usage at Budgets.
+  const [settingsFocus, setSettingsFocus] = useState<"budgets" | null>(null);
+  const openBudgetsSettings = useCallback(() => {
+    setSettingsFocus("budgets");
+    setSettingsTab("usage");
+  }, []);
   const [missionControlOpen, setMissionControlOpen] = useState(false);
   const [logbookOpen, setLogbookOpen] = useState(false);
   // The canonical Sketchbook path (fetched once) — an EXACT project-path match
@@ -623,6 +631,21 @@ function App() {
     loadBudgets();
   }, [loadBudgets]);
 
+  // Daily caps reset at local midnight: re-read the spend then, so a cap
+  // reached yesterday stops reading as reached today (#1309). Re-armed each
+  // night; a Mac asleep at midnight re-reads when the timer fires on wake.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const arm = () => {
+      timer = setTimeout(() => {
+        void refreshAllSpend();
+        arm();
+      }, msUntilNextLocalMidnight(new Date()) + 1000);
+    };
+    arm();
+    return () => clearTimeout(timer);
+  }, [refreshAllSpend]);
+
   // ── Startup: load recent projects and restore last opened project ──
   const startupFiredRef = useRef(false);
   useEffect(() => {
@@ -722,7 +745,7 @@ function App() {
                 if (threshold === 100) {
                   pushToast({
                     level: "error",
-                    title: `Budget cap hit — Send blocked`,
+                    title: capSentence({ scope: b.scopeType, period: b.period, limitUsd: b.limitUsd }),
                     body: `${scopeLabel} ${b.period} budget: ${formatUsd(snap.costUsd)} / ${formatUsd(b.limitUsd)}`,
                   });
                 } else if (threshold === 80) {
@@ -1466,9 +1489,10 @@ function App() {
       budgets,
       spend,
       onReviewClick: () => setMode("review"),
-      onSettingsClick: () => setSettingsTab("usage"),
+      onSettingsClick: openBudgetsSettings,
     };
   }, [
+    openBudgetsSettings,
     gitStatus,
     lastTurnInputTokens,
     activeModelMaxContext,
@@ -2196,7 +2220,11 @@ function App() {
       await useChatStore.getState().newThread(main.id);
       selectWorkspace(main.id);
       setModePerWorkspace((p) => ({ ...p, [main.id]: "talk" }));
-      await useChatStore.getState().send(main.id, wsPath, promptText);
+      // Refused before it ran (a budget cap that is really reached): the
+      // prompt waits in the Composer beside the line that names the cap.
+      await useChatStore.getState().send(main.id, wsPath, promptText, undefined, {
+        onRefused: () => useChatStore.getState().seedComposer(main.id, promptText),
+      });
     } catch (e) {
       pushToast({ level: "error", title: "Couldn't open the Sketchbook", body: String(e).split("\n")[0] });
     } finally {
@@ -2626,6 +2654,7 @@ function App() {
                       workspacePath={activeWorkspace.worktreePath || project.path}
                       active={activeMode === "talk"}
                       onOpenSettings={() => setSettingsTab("general")}
+                      onOpenBudgets={openBudgetsSettings}
                       onOpenInEditor={(p) => navigateToFile(p, "editor")}
                       onRunInTerminal={handleRunInTerminal}
                     />
@@ -3171,7 +3200,11 @@ function App() {
       <Settings
         open={settingsTab !== null}
         initialTab={settingsTab ?? "general"}
-        onClose={() => setSettingsTab(null)}
+        focus={settingsTab === "usage" ? settingsFocus : null}
+        onClose={() => {
+          setSettingsTab(null);
+          setSettingsFocus(null);
+        }}
         onIssueTrackerConfigSaved={refreshIssueTrackerConfigured}
       />
       </ErrorBoundary>

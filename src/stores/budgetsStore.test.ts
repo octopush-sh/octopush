@@ -7,7 +7,7 @@
  * 3. consumeOverride / enableOverride lifecycle
  * 4. notifiedThresholds not re-fired for same crossing
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Budget, SpendSnapshot } from "../lib/types";
 
 // ─── Mocks ────────────────────────────────────────────────────────────
@@ -29,6 +29,7 @@ vi.mock("../lib/ipc", () => ({
 const { useBudgetsStore } = await import("./budgetsStore");
 
 function reset() {
+  vi.clearAllMocks();
   useBudgetsStore.setState({
     budgets: [],
     spend: {},
@@ -132,6 +133,55 @@ describe("budgetsStore", () => {
         spend: { "global::monthly": { costUsd: 80.0, tokens: 100000 } },
       });
       expect(useBudgetsStore.getState().isOverBudget("global", "")).toBe(true);
+    });
+  });
+
+  describe("reachedCap (#1309)", () => {
+    afterEach(() => vi.useRealTimers());
+
+    it("a day rollover clears reached: yesterday's figure never blocks today, and is re-read", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(2026, 10, 27, 23, 50));
+      useBudgetsStore.setState({
+        budgets: [{ scopeType: "global", scopeId: "", period: "daily", limitUsd: 0.1, updatedAt: "" }],
+        spend: { "global::daily": { costUsd: 0.12, tokens: 1, asOf: Date.now() } },
+      });
+      expect(useBudgetsStore.getState().reachedCap({ workspaceId: "ws-1" })).toMatchObject({ scope: "global" });
+      expect(currentSpendMock).not.toHaveBeenCalled();
+
+      vi.setSystemTime(new Date(2026, 10, 28, 0, 1));
+      expect(useBudgetsStore.getState().reachedCap({ workspaceId: "ws-1" })).toBeNull();
+      expect(useBudgetsStore.getState().isOverBudget("workspace", "ws-1")).toBe(false);
+      expect(currentSpendMock).toHaveBeenCalledWith("global", "", "daily");
+    });
+
+    it("a monthly cap reached last month doesn't block on the 1st", () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(2026, 11, 1, 8, 0));
+      useBudgetsStore.setState({
+        budgets: [{ scopeType: "global", scopeId: "", period: "monthly", limitUsd: 5, updatedAt: "" }],
+        spend: { "global::monthly": { costUsd: 6, tokens: 1, asOf: new Date(2026, 10, 30, 22, 0).getTime() } },
+      });
+      expect(useBudgetsStore.getState().reachedCap({})).toBeNull();
+    });
+
+    it("covers the workspace's own project only", () => {
+      useBudgetsStore.setState({
+        budgets: [{ scopeType: "project", scopeId: "p-a", period: "daily", limitUsd: 0.1, updatedAt: "" }],
+        spend: { "project:p-a:daily": { costUsd: 1, tokens: 1 } },
+      });
+      expect(useBudgetsStore.getState().reachedCap({ workspaceId: "ws-1", projectId: "p-b" })).toBeNull();
+      expect(useBudgetsStore.getState().reachedCap({ workspaceId: "ws-2", projectId: "p-a" })).toMatchObject({
+        scope: "project", scopeId: "p-a",
+      });
+    });
+
+    it("refreshSpend stamps when the figure was read", async () => {
+      listBudgetsMock.mockResolvedValue([{ scopeType: "global", scopeId: "", period: "daily", limitUsd: 1, updatedAt: "" }]);
+      currentSpendMock.mockResolvedValue({ costUsd: 0.2, tokens: 1 });
+      const before = Date.now();
+      await useBudgetsStore.getState().loadAll();
+      expect(useBudgetsStore.getState().spend["global::daily"].asOf).toBeGreaterThanOrEqual(before);
     });
   });
 

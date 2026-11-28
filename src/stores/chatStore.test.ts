@@ -10,7 +10,7 @@
  * If any future change reintroduces Date.now() ids, strips messages on the
  * done event, or globalizes state, these tests fail loudly.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ChatStreamEvent } from "../lib/types";
 import type { MessageAddedEvent } from "./chatStore";
 
@@ -60,6 +60,7 @@ function resetStore() {
     streamSinceByWs: {},
     streamBufferByWs: {},
     errorByWs: {},
+    budgetCapByWs: {},
     liveToolsByWs: {},
     threadsByWs: {},
     activeThreadByWs: {},
@@ -609,14 +610,17 @@ describe("chatStore — stop + effort (P3)", () => {
 
   it("send() resolves false at the budget cap", async () => {
     const { useBudgetsStore, BUDGET_CAP_MSG } = await import("./budgetsStore");
-    const { isOverBudget, consumeOverride } = useBudgetsStore.getState();
-    useBudgetsStore.setState({ isOverBudget: () => true, consumeOverride: () => false });
+    useBudgetsStore.setState({
+      budgets: [{ scopeType: "global", scopeId: "", period: "daily", limitUsd: 0.1, updatedAt: "" }],
+      spend: { "global::daily": { costUsd: 0.12, tokens: 1 } },
+      overrideActive: false,
+    });
     try {
       await expect(useChatStore.getState().send("ws-1", "/tmp", "hi")).resolves.toBe(false);
       expect(useChatStore.getState().getError("ws-1")).toBe(BUDGET_CAP_MSG);
       expect(ipc.sendChatMessage).not.toHaveBeenCalled();
     } finally {
-      useBudgetsStore.setState({ isOverBudget, consumeOverride });
+      useBudgetsStore.setState({ budgets: [], spend: {} });
     }
   });
 
@@ -1258,5 +1262,111 @@ describe("chatStore — one running turn per thread", () => {
     release([row(5, "earlier"), row(6, "ask")]);
     await loading;
     expect(useChatStore.getState().getMessages("ws-1").map((m) => m.id)).toEqual([5, 6, 7]);
+  });
+});
+
+// ─── Budget caps (#1309) ─────────────────────────────────────────────
+describe("chatStore — budget caps name their scope and never block unreached", () => {
+  const cap = (scopeType: "global" | "project" | "workspace", scopeId: string, limitUsd = 0.1) => ({
+    scopeType, scopeId, period: "daily" as const, limitUsd, updatedAt: "",
+  });
+
+  beforeEach(async () => {
+    resetStore();
+    vi.clearAllMocks();
+    (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (ipc.listChatMessages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (ipc.sendChatMessage as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+    useChatStore.setState({ activeThreadByWs: { "ws-1": "t1" }, budgetCapByWs: {} });
+    const { useWorkspaceStore } = await import("./workspaceStore");
+    // ws-1 lives in project p-b; project p-a is another project.
+    useWorkspaceStore.setState({
+      workspaces: [{ id: "ws-1", projectId: "p-b" } as never],
+      workspacesByProjectId: {},
+    });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    const { useBudgetsStore } = await import("./budgetsStore");
+    useBudgetsStore.setState({ budgets: [], spend: {}, overrideActive: false });
+    const { useWorkspaceStore } = await import("./workspaceStore");
+    useWorkspaceStore.setState({ workspaces: [], workspacesByProjectId: {} });
+  });
+
+  it("a day rollover clears a cap reached yesterday", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 27, 23, 50));
+    const { useBudgetsStore } = await import("./budgetsStore");
+    useBudgetsStore.setState({
+      budgets: [cap("global", "")],
+      // Read last night, before midnight: $0.12 of a $0.10 daily cap.
+      spend: { "global::daily": { costUsd: 0.12, tokens: 1, asOf: Date.now() } },
+    });
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "late")).resolves.toBe(false);
+    expect(useChatStore.getState().budgetCapByWs["ws-1"]).toMatchObject({ scope: "global", period: "daily" });
+
+    // The next morning the same cached figure is yesterday's: not reached.
+    vi.setSystemTime(new Date(2026, 10, 28, 9, 0));
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "morning")).resolves.toBe(true);
+    expect(ipc.sendChatMessage).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().budgetCapByWs["ws-1"]).toBeNull();
+  });
+
+  it("a reached global cap is the one the refusal names, over a workspace cap with room", async () => {
+    const { useBudgetsStore } = await import("./budgetsStore");
+    useBudgetsStore.setState({
+      budgets: [cap("global", ""), cap("workspace", "ws-1")],
+      spend: {
+        "global::daily": { costUsd: 0.12, tokens: 1 },
+        "workspace:ws-1:daily": { costUsd: 0, tokens: 0 },
+      },
+    });
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "hi")).resolves.toBe(false);
+    expect(useChatStore.getState().budgetCapByWs["ws-1"]).toMatchObject({
+      scope: "global", scopeId: "", period: "daily", spentUsd: 0.12, limitUsd: 0.1,
+    });
+  });
+
+  it("a project with no spend isn't blocked by another project's cap, only by its own or a global one", async () => {
+    const { useBudgetsStore } = await import("./budgetsStore");
+    useBudgetsStore.setState({
+      budgets: [cap("project", "p-a")],
+      spend: { "project:p-a:daily": { costUsd: 0.5, tokens: 1 } },
+    });
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "hi")).resolves.toBe(true);
+
+    // Its own project's cap, reached, blocks and is named.
+    useBudgetsStore.setState({
+      budgets: [cap("project", "p-a"), cap("project", "p-b")],
+      spend: {
+        "project:p-a:daily": { costUsd: 0.5, tokens: 1 },
+        "project:p-b:daily": { costUsd: 0.1, tokens: 1 },
+      },
+    });
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "hi")).resolves.toBe(false);
+    expect(useChatStore.getState().budgetCapByWs["ws-1"]).toMatchObject({ scope: "project", scopeId: "p-b" });
+
+    // A global cap covers every project.
+    useBudgetsStore.setState({
+      budgets: [cap("project", "p-a"), cap("global", "")],
+      spend: {
+        "project:p-a:daily": { costUsd: 0.5, tokens: 1 },
+        "global::daily": { costUsd: 0.5, tokens: 1 },
+      },
+    });
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "hi")).resolves.toBe(false);
+    expect(useChatStore.getState().budgetCapByWs["ws-1"]).toMatchObject({ scope: "global" });
+    expect(ipc.sendChatMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("a backend refusal names its cap, with the workspace's own project id", async () => {
+    (ipc.sendChatMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      JSON.stringify({ kind: "BudgetExceeded", scope: "project monthly", spent: 6, limit: 5 }),
+    );
+    await expect(useChatStore.getState().send("ws-1", "/tmp", "hi")).resolves.toBe(false);
+    expect(useChatStore.getState().budgetCapByWs["ws-1"]).toMatchObject({
+      scope: "project", scopeId: "p-b", period: "monthly", spentUsd: 6, limitUsd: 5,
+    });
   });
 });
