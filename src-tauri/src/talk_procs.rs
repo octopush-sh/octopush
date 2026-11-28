@@ -1620,7 +1620,9 @@ pub fn stopped_notice(ids: &[String], now: Posture) -> String {
     } else {
         format!("Switching to {}", now.mode.label())
     };
-    format!("{cause} stopped {what} {named}, which the agent can start again if you ask.")
+    // Plan only starts none, so there they come back only once it's left.
+    let again = if now.mode == Mode::Plan { "once you leave Plan only" } else { "if you ask" };
+    format!("{cause} stopped {what} {named}, which the agent can start again {again}.")
 }
 
 /// `stop`'s result. Pure.
@@ -1990,7 +1992,7 @@ mod tests {
         let ids: Vec<String> = ["proc-1", "proc-2", "proc-4"].iter().map(|s| s.to_string()).collect();
         assert_eq!(
             stopped_notice(&ids, Posture { mode: Mode::Plan, ..ask }),
-            "Switching to Plan only stopped background processes proc-1, proc-2 and proc-4, which the agent can start again if you ask."
+            "Switching to Plan only stopped background processes proc-1, proc-2 and proc-4, which the agent can start again once you leave Plan only."
         );
         assert_eq!(
             stopped_notice(&ids[..1], Posture { mode: Mode::Edit, ships_nothing: true, sandboxed: false }),
