@@ -15,6 +15,7 @@ import { talkMcp } from "./talk-mcp";
 import { talkOutcomes } from "./talk-outcomes";
 import { talkApproval } from "./talk-approval";
 import { talkMentionChats } from "./talk-mention-chats";
+import { talkBackground } from "./talk-background";
 
 export const SCENARIOS: Record<string, Scenario> = {
   default: defaultScenario,
@@ -31,4 +32,5 @@ export const SCENARIOS: Record<string, Scenario> = {
   "talk-outcomes": talkOutcomes,
   "talk-approval": talkApproval,
   "talk-mention-chats": talkMentionChats,
+  "talk-background": talkBackground,
 };

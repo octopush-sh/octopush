@@ -1701,6 +1701,11 @@ pub struct ShellLiveStartEvent {
     pub thread_id: String,
     pub call_id: String,
     pub command: String,
+    /// Who started it (#1160): `you` for a `$` command, `agent` for the
+    /// agent's command promoted at its timeout.
+    pub origin: &'static str,
+    /// The agent's process id (`proc-<n>`), for a promoted command.
+    pub proc_id: Option<String>,
 }
 
 /// A chunk of raw output from a live process (markers stripped, ANSI kept for
@@ -1734,6 +1739,22 @@ pub struct BackgroundProcessesEvent {
     pub workspace_id: String,
     pub thread_id: String,
     pub processes: Vec<crate::talk_procs::ProcView>,
+}
+
+/// The event that carries each chunk of a background process's output
+/// (`talk_procs::OutputChunk`), for the panel's view of it.
+pub const BACKGROUND_OUTPUT_EVENT: &str = "chat://background-output";
+
+/// The event a stricter posture's stops send: the panel's one line.
+pub const BACKGROUND_STOPPED_EVENT: &str = "chat://background-stopped";
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundStoppedEvent {
+    pub workspace_id: String,
+    pub thread_id: String,
+    pub ids: Vec<String>,
+    pub notice: String,
 }
 
 /// Emitted when a live process exits — closes the pinned panel and updates cwd.
@@ -4157,13 +4178,36 @@ impl ChatEngine {
     /// Tell the panel about every change to a conversation's background
     /// processes (#1160), from wherever it happens.
     fn wire_procs(&self, app: &AppHandle) {
-        let app = app.clone();
+        let lists = app.clone();
         self.procs.set_notify(Arc::new(move |workspace_id: &str, thread_id: &str, processes| {
-            let _ = app.emit(
+            let _ = lists.emit(
                 BACKGROUND_PROCESSES_EVENT,
                 &BackgroundProcessesEvent { workspace_id: workspace_id.to_string(), thread_id: thread_id.to_string(), processes },
             );
         }));
+        let output = app.clone();
+        self.procs.set_output_notify(Arc::new(move |chunk| {
+            let _ = output.emit(BACKGROUND_OUTPUT_EVENT, &chunk);
+        }));
+    }
+
+    /// A workspace's background processes, every conversation's (#1160):
+    /// the live process panel's list.
+    pub async fn list_workspace_procs(&self, app: &AppHandle, workspace_id: &str) -> Vec<crate::talk_procs::ProcView> {
+        self.wire_procs(app);
+        let threads = self.db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
+        let procs = Arc::clone(&self.procs);
+        tokio::task::spawn_blocking(move || procs.list_many(&threads)).await.unwrap_or_default()
+    }
+
+    /// What a background process printed, raw, for the panel's view of it.
+    pub async fn read_proc_output(&self, app: &AppHandle, thread_id: &str, id: &str) -> AppResult<crate::talk_procs::RawOutput> {
+        self.wire_procs(app);
+        let (procs, thread, id) = (Arc::clone(&self.procs), thread_id.to_string(), id.to_string());
+        tokio::task::spawn_blocking(move || procs.raw_output(&thread, &id))
+            .await
+            .map_err(|e| AppError::Other(format!("output task failed: {e}")))?
+            .map_err(AppError::Other)
     }
 
     /// A conversation's background processes, oldest first (#1160).
@@ -4192,6 +4236,14 @@ impl ChatEngine {
         let stopped = tokio::task::spawn_blocking(move || procs.enforce(&thread, now)).await.unwrap_or_default();
         if !stopped.is_empty() {
             tracing::info!(thread_id, ?stopped, "stopped background processes a stricter posture outgrew");
+            // The panel's one line: what stopped, and why.
+            let workspace_id = self.db.lock().chat_thread_workspace(thread_id).ok().flatten().unwrap_or_default();
+            let _ = app.emit(BACKGROUND_STOPPED_EVENT, &BackgroundStoppedEvent {
+                workspace_id,
+                thread_id: thread_id.to_string(),
+                notice: crate::talk_procs::stopped_notice(&stopped, now),
+                ids: stopped,
+            });
         }
     }
 
@@ -4275,14 +4327,6 @@ impl ChatEngine {
     ) -> Result<crate::talk_procs::ProcView, String> {
         self.wire_procs(app);
         let call_id = format!("shell-{}", SHELL_SEQ.fetch_add(1, Ordering::Relaxed));
-        if announce {
-            let _ = app.emit("chat://shell-live-start", &ShellLiveStartEvent {
-                workspace_id: request.workspace_id.clone(),
-                thread_id: request.thread_id.clone(),
-                call_id: call_id.clone(),
-                command: command.to_string(),
-            });
-        }
         // A Stop pressed before this process started isn't this process's.
         self.stopped_shells.lock().remove(&request.thread_id);
         let on_chunk = {
@@ -4294,7 +4338,7 @@ impl ChatEngine {
             })
         };
         let on_exit = {
-            let (app, thread_id, root) = (app.clone(), request.thread_id.clone(), request.workspace_path.clone());
+            let (app, thread_id, root, call_id) = (app.clone(), request.thread_id.clone(), request.workspace_path.clone(), call_id.clone());
             let stopped_shells = Arc::clone(&self.stopped_shells);
             Box::new(move |exit: &crate::talk_shell::LiveExit| {
                 let _ = app.emit("chat://shell-exit", &ShellExitEvent {
@@ -4315,8 +4359,26 @@ impl ChatEngine {
             posture,
             posture_now: self.posture_source(&request.thread_id),
         };
+        // The panel opens once it is registered, knowing whose it is and
+        // before its stream starts, so its end always comes after.
+        let on_start = {
+            let (app, workspace_id, thread_id, command) = (app.clone(), request.workspace_id.clone(), request.thread_id.clone(), command.to_string());
+            Box::new(move |view: &crate::talk_procs::ProcView| {
+                if announce {
+                    let _ = app.emit("chat://shell-live-start", &ShellLiveStartEvent {
+                        workspace_id,
+                        thread_id,
+                        call_id,
+                        command,
+                        origin: "agent",
+                        proc_id: Some(view.id.clone()),
+                    });
+                }
+            })
+        };
         let procs = Arc::clone(&self.procs);
-        tokio::task::spawn_blocking(move || procs.promote(spec, live, crate::talk_procs::LiveHooks { on_chunk, on_exit }))
+        let hooks = crate::talk_procs::LiveHooks { on_start, on_chunk, on_exit };
+        tokio::task::spawn_blocking(move || procs.promote(spec, live, hooks))
             .await
             .map_err(|e| format!("the promotion task failed: {e}"))
     }
@@ -5166,6 +5228,8 @@ impl ChatEngine {
                     thread_id: request.thread_id.clone(),
                     call_id: call_id.clone(),
                     command: request.command.clone(),
+                    origin: "you",
+                    proc_id: None,
                 });
                 record_history(self);
                 self.spawn_live_streamer(

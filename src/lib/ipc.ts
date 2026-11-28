@@ -44,8 +44,21 @@ export interface BackgroundProcess {
   running: boolean;
   exitCode: number | null;
   stopped: boolean;
-  /** Gone after a restart: Octopush's terminal service no longer had it. */
+  /** Octopush lost track of it (after a restart), so nothing signals it. */
   lost: boolean;
+  /** The conversation that started it, and its workspace. */
+  threadId: string;
+  workspaceId: string;
+  /** Unix seconds, once it ended. */
+  endedAt: number | null;
+  /** The local port it serves while it runs (a local URL it printed that answers). */
+  port: number | null;
+}
+
+/** A background process's kept output, raw, and the byte cursor after it. */
+export interface BackgroundOutput {
+  text: string;
+  total: number;
 }
 
 export interface TalkGrant {
@@ -1170,6 +1183,12 @@ export const ipc = {
   /** A conversation's background processes (#1160), oldest first. */
   listBackgroundProcesses: (threadId: string) =>
     invoke<BackgroundProcess[]>("list_background_processes", { threadId }),
+  /** A workspace's background processes, every conversation's. */
+  listWorkspaceBackgroundProcesses: (workspaceId: string) =>
+    invoke<BackgroundProcess[]>("list_workspace_background_processes", { workspaceId }),
+  /** What one printed, raw and as kept; new chunks arrive as `chat://background-output`. */
+  readBackgroundOutput: (threadId: string, id: string) =>
+    invoke<BackgroundOutput>("read_background_output", { threadId, id }),
   /** Stop one of them, with its process group. */
   stopBackgroundProcess: (threadId: string, id: string) =>
     invoke<BackgroundProcess>("stop_background_process", { threadId, id }),
