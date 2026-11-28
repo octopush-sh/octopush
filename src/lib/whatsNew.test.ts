@@ -2,15 +2,66 @@ import { describe, expect, it } from "vitest";
 import {
   buildTips,
   compareSemver,
+  DIGEST_THRESHOLD,
   decideLaunch,
+  digestHeading,
+  digestOf,
   parseChangeset,
   tipsForVersion,
   tipsInRange,
   toTip,
   versionLabel,
+  wantsDigest,
+  type Tip,
+  type TipKind,
 } from "./whatsNew";
 
 const cs = (meta: string, body = "Body text.") => `---\n${meta}\n---\n${body}\n`;
+
+const t = (slug: string, version: string, kind: TipKind = "feature"): Tip => ({
+  slug,
+  version,
+  title: `Title ${slug}`,
+  kind,
+  body: "Body.",
+  steps: [],
+});
+
+describe("digest", () => {
+  it("opens on a digest only past 12 tips", () => {
+    expect(DIGEST_THRESHOLD).toBe(12);
+    const n = (k: number) => Array.from({ length: k }, (_, i) => t(`t${i}`, "0.4.90"));
+    expect(wantsDigest(n(12))).toBe(false);
+    expect(wantsDigest(n(13))).toBe(true);
+  });
+
+  it("lists features before improvements, newest version first, and folds fixes into a count", () => {
+    // Pager order: versions ascending, feature → improvement → fix within each.
+    const tips = [
+      t("a", "0.4.101"),
+      t("b", "0.4.101", "improvement"),
+      t("c", "0.4.101", "fix"),
+      t("d", "0.4.102"),
+      t("e", "0.4.102"),
+      t("f", "0.4.102", "fix"),
+      t("g", "0.4.103", "improvement"),
+    ];
+    const d = digestOf(tips);
+    expect(d.entries.map((e) => e.tip.slug)).toEqual(["d", "e", "a", "g", "b"]);
+    // Each entry keeps its own page in the pager.
+    expect(d.entries.map((e) => e.index)).toEqual([3, 4, 0, 6, 1]);
+    expect(d.fixes).toBe(2);
+    expect(d.firstFix).toBe(2);
+    expect(d.total).toBe(7);
+    expect(digestOf([t("a", "0.4.90")]).firstFix).toBeNull();
+  });
+
+  it("headlines the count since the last version seen", () => {
+    const tips = [t("a", "0.4.105"), t("b", "0.4.106")];
+    expect(digestHeading(tips, "0.4.104")).toBe("2 changes since v0.4.104");
+    expect(digestHeading(tips, null)).toBe("2 changes in v0.4.105 – v0.4.106");
+  });
+});
 
 describe("parseChangeset", () => {
   it("splits frontmatter and body", () => {

@@ -93,6 +93,13 @@ function appended(output: ProcOutput, chunk: OutputChunk): ProcOutput {
   return { ...output, text, total: output.total + chunk.chunk.length, bytes: chunk.total };
 }
 
+/** `list` with `view` in place of the process of its id, or added. Pure. */
+function withView(list: BackgroundProcess[], view: BackgroundProcess): BackgroundProcess[] {
+  const at = list.findIndex((p) => p.id === view.id);
+  if (at < 0) return [...list, view];
+  return list.map((p, i) => (i === at ? view : p));
+}
+
 export const useBackgroundProcessStore = create<BackgroundProcessState>((set, get) => ({
   byThread: {},
   loadErrorByWs: {},
@@ -118,7 +125,13 @@ export const useBackgroundProcessStore = create<BackgroundProcessState>((set, ge
         for (const [thread, list] of Object.entries(byThread)) {
           if (list.some((p) => p.workspaceId === workspaceId)) byThread[thread] = NONE;
         }
-        for (const p of all) byThread[p.threadId] = [...(byThread[p.threadId] ?? NONE), p];
+        for (const p of all) {
+          // A process never runs again once it ended: a list read before a
+          // stop finished doesn't bring its row back as running.
+          const known = s.byThread[p.threadId]?.find((q) => q.id === p.id);
+          const fresh = p.running && known && !known.running ? known : p;
+          byThread[p.threadId] = [...(byThread[p.threadId] ?? NONE), fresh];
+        }
         return { byThread, loadErrorByWs: without(s.loadErrorByWs, workspaceId) };
       });
     } catch (e) {
@@ -136,6 +149,8 @@ export const useBackgroundProcessStore = create<BackgroundProcessState>((set, ge
     set((s) => ({ stopping: { ...s.stopping, [key]: true }, errorByProc: without(s.errorByProc, key) }));
     try {
       const view = await ipc.stopBackgroundProcess(threadId, id);
+      // Its row shows how the stop left it now, not at the next list.
+      set((s) => ({ byThread: { ...s.byThread, [threadId]: withView(s.byThread[threadId] ?? NONE, view) } }));
       if (view.running) {
         set((s) => ({ errorByProc: { ...s.errorByProc, [key]: "It is still running: it didn't end when told to stop." } }));
       }
