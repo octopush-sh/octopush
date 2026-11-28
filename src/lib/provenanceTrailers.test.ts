@@ -8,6 +8,7 @@ const ipcMock = vi.hoisted(() => ({
   getMessage: vi.fn(),
   getRun: vi.fn(),
   commitDiff: vi.fn(),
+  gitLog: vi.fn(),
 }));
 vi.mock("./ipc", () => ({ ipc: ipcMock }));
 
@@ -87,6 +88,31 @@ describe("stageWriters", () => {
       ["claude-sonnet-5-5", "Octopush"],
     ]);
   });
+
+  it("names nobody for a stage that finished before the last commit, but still compares with its snapshot", () => {
+    const one = fileDiff("src/a.ts", "a1");
+    const since = Date.parse("2026-11-28T12:00:00Z");
+    const writers = stageWriters(
+      [
+        stage({ position: 0, role: "implement", agentModel: "claude-sonnet-5-5", finishedAt: "2026-11-28T11:00:00Z", diffSnapshot: one }),
+        stage({ position: 1, role: "implement", agentModel: "claude-opus-5-5", finishedAt: "2026-11-28T13:00:00Z", diffSnapshot: one + fileDiff("src/b.ts", "b1") }),
+      ],
+      ROLES,
+      since,
+    );
+    expect(writers).toEqual([{ model: "claude-opus-5-5", tool: "Octopush", files: ["src/b.ts"] }]);
+  });
+
+  it("doesn't credit a file that left the diff (it was committed or put back)", () => {
+    const writers = stageWriters(
+      [
+        stage({ position: 0, role: "implement", agentModel: "m1", diffSnapshot: fileDiff("src/a.ts", "1") }),
+        stage({ position: 1, role: "implement", agentModel: "m2", diffSnapshot: "" }),
+      ],
+      ROLES,
+    );
+    expect(writers.map((w) => w.model)).toEqual(["m1"]);
+  });
 });
 
 describe("diffSections", () => {
@@ -129,6 +155,14 @@ describe("trailers", () => {
     expect(provenanceTrailers(writers, ["src/a.ts"], DEFAULT_TRAILER_FORMAT, msg)).toEqual([]);
   });
 
+  it("matches paths exactly: a writer of src/index.ts isn't credited for lib/index.ts", () => {
+    const w = [{ model: "m", tool: "t", files: ["src/index.ts"] }];
+    expect(provenanceTrailers(w, ["lib/index.ts"], DEFAULT_TRAILER_FORMAT)).toEqual([]);
+    expect(provenanceTrailers(w, ["index.ts"], DEFAULT_TRAILER_FORMAT)).toEqual([]);
+    expect(provenanceTrailers([{ model: "m", tool: "t", files: ["index.ts"] }], ["src/index.ts"], DEFAULT_TRAILER_FORMAT)).toEqual([]);
+    expect(provenanceTrailers(w, ["src/index.ts"], DEFAULT_TRAILER_FORMAT)).toEqual(["Assisted-by: m (t)"]);
+  });
+
   it("follows the project's format", () => {
     expect(formatTrailer("Generated-by: {tool} / {model}", { model: "m", tool: "t" })).toBe("Generated-by: t / m");
   });
@@ -149,20 +183,79 @@ describe("loading", () => {
     for (const f of Object.values(ipcMock)) f.mockReset();
   });
 
+  const commitAt = (iso: string) => ({ sha: "s", shaShort: "s", summary: "", authorName: "", timestampMs: Date.parse(iso) });
+
   it("reads Talk's edits and the latest runs' stages", async () => {
+    ipcMock.gitLog.mockResolvedValue([]);
     ipcMock.listFileEdits.mockResolvedValue([
-      { id: 1, workspaceId: "w", filePath: "src/t.ts", toolName: "edit_file", messageId: 7, createdAt: "t" },
+      { id: 1, workspaceId: "w", filePath: "src/t.ts", toolName: "edit_file", messageId: 7, createdAt: "2026-11-28T09:00:00Z" },
     ]);
     ipcMock.getMessage.mockResolvedValue({ model: "claude-sonnet-5-5" });
     ipcMock.listRuns.mockResolvedValue([{ id: "r1", createdAt: "2026-11-28T10:00:00Z" }]);
     ipcMock.getRun.mockResolvedValue({ run: null, stages: MIXED_CREW });
     ipcMock.listRoles.mockResolvedValue(ROLES);
-    const writers = await loadWriters("w");
+    const writers = await loadWriters("w", "/w", false);
     expect(ipcMock.getRun).toHaveBeenCalledWith("r1");
     expect(provenanceTrailers(writers, ["src/t.ts", "src/a.ts"], DEFAULT_TRAILER_FORMAT)).toEqual([
       "Assisted-by: claude-sonnet-5-5 (Octopush)",
       "Assisted-by: gpt-5.5-codex (Codex)",
     ]);
+  });
+
+  it("names nobody for an edit made before the last commit", async () => {
+    ipcMock.gitLog.mockResolvedValue([commitAt("2026-11-28T12:00:00Z")]);
+    ipcMock.listFileEdits.mockResolvedValue([
+      { id: 1, workspaceId: "w", filePath: "src/a.ts", toolName: "edit_file", messageId: 7, createdAt: "2026-11-28T11:00:00Z" },
+      { id: 2, workspaceId: "w", filePath: "src/b.ts", toolName: "edit_file", messageId: 8, createdAt: "2026-11-28T13:00:00Z" },
+    ]);
+    ipcMock.getMessage.mockImplementation((id: number) => Promise.resolve({ model: id === 7 ? "old-model" : "new-model" }));
+    ipcMock.listRuns.mockResolvedValue([]);
+    ipcMock.listRoles.mockResolvedValue(ROLES);
+    const writers = await loadWriters("w", "/w", false);
+    expect(ipcMock.gitLog).toHaveBeenCalledWith("/w", 1, 0);
+    expect(ipcMock.getMessage).not.toHaveBeenCalledWith(7);
+    // A human's later change to src/a.ts doesn't bring the old model back.
+    expect(provenanceTrailers(writers, ["src/a.ts", "src/b.ts"], DEFAULT_TRAILER_FORMAT)).toEqual([
+      "Assisted-by: new-model (Octopush)",
+    ]);
+  });
+
+  it("on an amend, counts from the amended commit's parent", async () => {
+    ipcMock.gitLog.mockResolvedValue([commitAt("2026-11-28T12:00:00Z"), commitAt("2026-11-28T10:00:00Z")]);
+    ipcMock.listFileEdits.mockResolvedValue([
+      { id: 1, workspaceId: "w", filePath: "src/a.ts", toolName: "edit_file", messageId: 7, createdAt: "2026-11-28T11:00:00Z" },
+    ]);
+    ipcMock.getMessage.mockResolvedValue({ model: "m" });
+    ipcMock.listRuns.mockResolvedValue([]);
+    ipcMock.listRoles.mockResolvedValue(ROLES);
+    const writers = await loadWriters("w", "/w", true);
+    expect(ipcMock.gitLog).toHaveBeenCalledWith("/w", 2, 0);
+    expect(provenanceTrailers(writers, ["src/a.ts"], DEFAULT_TRAILER_FORMAT)).toEqual(["Assisted-by: m (Octopush)"]);
+  });
+
+  it("names nobody when the history can't be read", async () => {
+    ipcMock.gitLog.mockRejectedValue(new Error("no repo"));
+    ipcMock.listFileEdits.mockResolvedValue([
+      { id: 1, workspaceId: "w", filePath: "src/a.ts", toolName: "edit_file", messageId: 7, createdAt: "2026-11-28T11:00:00Z" },
+    ]);
+    ipcMock.listRuns.mockResolvedValue([]);
+    ipcMock.listRoles.mockResolvedValue(ROLES);
+    expect(await loadWriters("w", "/w", false)).toEqual([]);
+  });
+
+  it("looks up the newest turns first when there are more than it reads", async () => {
+    ipcMock.gitLog.mockResolvedValue([]);
+    // Oldest first, 60 turns: the newest (id 60) must still be read.
+    ipcMock.listFileEdits.mockResolvedValue(Array.from({ length: 60 }, (_, i) => ({
+      id: i + 1, workspaceId: "w", filePath: `f${i + 1}.ts`, toolName: "edit_file", messageId: i + 1,
+      createdAt: new Date(Date.UTC(2026, 10, 28, 0, i)).toISOString(),
+    })));
+    ipcMock.getMessage.mockResolvedValue({ model: "m" });
+    ipcMock.listRuns.mockResolvedValue([]);
+    ipcMock.listRoles.mockResolvedValue(ROLES);
+    await loadWriters("w", "/w", false);
+    expect(ipcMock.getMessage).toHaveBeenCalledWith(60);
+    expect(ipcMock.getMessage).not.toHaveBeenCalledWith(1);
   });
 
   it("adds the last commit's files on an amend", async () => {

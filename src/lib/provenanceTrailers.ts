@@ -2,7 +2,8 @@
 // from Review names each distinct model that changed a file in it, one
 // `Assisted-by: <model> (<tool>)` line per model (the format is the
 // project's). Writers come from what Octopush recorded itself: Talk's file
-// edits and each Direct stage's diff snapshot. A stage that changed no file
+// edits and each Direct stage's diff snapshot, newer than the commit this one
+// builds on (what came before is in it already). A stage that changed no file
 // (a review, say) and an Action stage (it commits, it doesn't write) name
 // nobody. Octopush never writes a Signed-off-by for an agent: only the human
 // certifies the DCO, so the core refuses one too.
@@ -44,11 +45,23 @@ export function diffSections(diff: string): Map<string, string> {
   return out;
 }
 
+/** Whether a record made at `at` (an ISO time) is newer than `since` (ms;
+ *  null = there is no commit yet, so everything is). A time that can't be
+ *  read counts as older: a trailer must never name work already committed. */
+export function isAfter(at: string | null | undefined, since: number | null): boolean {
+  if (since == null) return true;
+  const t = at ? Date.parse(at) : NaN;
+  return Number.isFinite(t) && t > since;
+}
+
 /** The stages of a run that changed files: each stage's snapshot of the
  *  worktree diff against the last snapshot before it. The orchestrator
  *  snapshots only stages that hand over code (and failed ones), so a plan or
- *  review stage has none and names nobody. */
-export function stageWriters(stages: RunStage[], roles: Pick<Role, "key" | "environment">[]): Writer[] {
+ *  review stage has none and names nobody. With `since`, a stage that
+ *  finished before it (its work is in that commit) names nobody either, but
+ *  its snapshot is still the one the next stage is compared with. A file that
+ *  left the diff (committed, or put back) isn't counted. */
+export function stageWriters(stages: RunStage[], roles: Pick<Role, "key" | "environment">[], since: number | null = null): Writer[] {
   const out: Writer[] = [];
   let prev = new Map<string, string>();
   for (const stage of [...stages].sort((a, b) => a.position - b.position)) {
@@ -56,8 +69,8 @@ export function stageWriters(stages: RunStage[], roles: Pick<Role, "key" | "envi
     const cur = diffSections(stage.diffSnapshot);
     const action = roles.find((r) => r.key === stage.role)?.environment === "action";
     const before = prev;
-    const files = [...new Set([...before.keys(), ...cur.keys()])].filter((p) => before.get(p) !== cur.get(p));
-    if (!action && files.length > 0) {
+    const files = [...cur.keys()].filter((p) => before.get(p) !== cur.get(p));
+    if (!action && files.length > 0 && isAfter(stage.finishedAt ?? stage.startedAt, since)) {
       const model = stageModel(stage);
       out.push({ model, tool: stageTool(stage, model), files });
     }
@@ -102,9 +115,11 @@ export function formatTrailer(format: string, w: Pick<Writer, "model" | "tool">)
 }
 
 /** The trailers for a commit of `paths`: one per distinct model that changed
- *  one of them, in the order the writers came, none already in `message`. */
+ *  one of them, in the order the writers came, none already in `message`.
+ *  Both sides are repo-relative paths, so they match only exactly. */
 export function provenanceTrailers(writers: Writer[], paths: string[], format: string, message = ""): string[] {
-  const touches = (f: string) => paths.some((p) => f === p || f.endsWith("/" + p) || p.endsWith("/" + f));
+  const committed = new Set(paths);
+  const touches = (f: string) => committed.has(f);
   const present = new Set(message.split("\n").map((l) => l.trim().toLowerCase()));
   const seen = new Set<string>();
   const out: string[] = [];
@@ -122,20 +137,37 @@ export const RUNS_READ = 10;
 /** How many Talk turns are looked up for their model. */
 const TURNS_READ = 50;
 
-/** Every writer Octopush recorded for the workspace: its Talk turns, then
- *  the stages of its latest runs. Best-effort: what can't be read is left out. */
-export async function loadWriters(workspaceId: string): Promise<Writer[]> {
-  const [edits, runs, roles] = await Promise.all([
+/** The time (ms) the commit builds on was made: HEAD's, or on an amend the
+ *  amended commit's parent's. null when there is none (no commit yet, or
+ *  amending a root commit): then all recorded work is new. Throws when the
+ *  history can't be read. */
+export async function baseCommitTime(workspacePath: string, amending: boolean): Promise<number | null> {
+  const log = await ipc.gitLog(workspacePath, amending ? 2 : 1, 0);
+  return log[amending ? 1 : 0]?.timestampMs ?? null;
+}
+
+/** Every writer Octopush recorded for the workspace since the commit this
+ *  one builds on: its Talk turns, then the stages of its latest runs. Work
+ *  from before that commit is in it already and names nobody. Best-effort:
+ *  what can't be read is left out, and when the history can't be read
+ *  nobody is named. */
+export async function loadWriters(workspaceId: string, workspacePath: string, amending: boolean): Promise<Writer[]> {
+  const [since, edits, runs, roles] = await Promise.all([
+    baseCommitTime(workspacePath, amending).catch(() => undefined),
     ipc.listFileEdits(workspaceId).catch(() => [] as FileEdit[]),
     ipc.listRuns(workspaceId).catch(() => []),
     ipc.listRoles().catch(() => [] as Role[]),
   ]);
-  const ids = [...new Set(edits.map((e) => e.messageId).filter((id): id is number => id != null))].slice(0, TURNS_READ);
+  if (since === undefined) return [];
+  const fresh = edits
+    .filter((e) => isAfter(e.createdAt, since))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const ids = [...new Set(fresh.map((e) => e.messageId).filter((id): id is number => id != null))].slice(0, TURNS_READ);
   const models = await Promise.all(ids.map((id) => ipc.getMessage(id).then((m) => m?.model ?? null, () => null)));
   const modelOf = new Map(ids.map((id, i) => [id, models[i]]));
   const latest = [...runs].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, RUNS_READ);
   const details = await Promise.all(latest.map((r) => ipc.getRun(r.id).catch(() => null)));
-  return [...talkWriters(edits, modelOf), ...details.flatMap((d) => (d ? stageWriters(d.stages, roles) : []))];
+  return [...talkWriters(fresh, modelOf), ...details.flatMap((d) => (d ? stageWriters(d.stages, roles, since) : []))];
 }
 
 /** The paths a commit records: the staged files, and on an amend the last

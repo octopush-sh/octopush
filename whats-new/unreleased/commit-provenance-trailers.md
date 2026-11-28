@@ -9,8 +9,8 @@ steps:
   - target: review-provenance-format
     caption: Match your project's policy. The default is Assisted-by, then the model and the tool.
   - target: review-provenance-trailers
-    caption: One trailer per model that changed these files. Leave out any you don't want.
+    caption: One trailer per model that changed these files since the last commit. Leave out any you don't want.
 ---
 Turn on **Add provenance trailers** in Review's commit box, and each commit made there names every
-model that changed its files, such as `Assisted-by: gpt-5.5-codex (Codex)`. Octopush never adds a
-Signed-off-by for an agent.
+model that changed its files since the last commit, such as `Assisted-by: gpt-5.5-codex (Codex)`.
+Octopush never adds a Signed-off-by for an agent.

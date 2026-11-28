@@ -3,13 +3,15 @@
  *
  * A per-project switch, off by default. On, it shows the trailers the next
  * commit (or amend) will carry, one per distinct model that changed a file
- * in it, each with a way to leave it out, and the project's trailer format.
+ * in it since the last commit (the amended one's parent on an amend), each
+ * with a way to leave it out, and the project's trailer format.
  * The parent passes the kept trailers to Commit; nothing is added while off.
  */
 
 import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { ipc } from "../../lib/ipc";
+import { TogglePill } from "../controls/TogglePill";
 import {
   DEFAULT_TRAILER_FORMAT,
   commitPaths,
@@ -59,7 +61,7 @@ export function ProvenanceTrailers({ workspaceId, workspacePath, staged, amendSh
     setDropped([]);
     if (!on) return;
     let alive = true;
-    void Promise.all([loadWriters(workspaceId), commitPaths(workspacePath, stagedKey ? stagedKey.split("\n") : [], amendSha)])
+    void Promise.all([loadWriters(workspaceId, workspacePath, amendSha != null), commitPaths(workspacePath, stagedKey ? stagedKey.split("\n") : [], amendSha)])
       .then(([writers, paths]) => { if (alive) setFound({ writers, paths }); })
       .catch(() => { if (alive) setFound({ writers: [], paths: [] }); });
     return () => { alive = false; };
@@ -97,22 +99,16 @@ export function ProvenanceTrailers({ workspaceId, workspacePath, staged, amendSh
 
   return (
     <div className="space-y-1.5" data-tour="review-provenance">
-      <label
-        className="flex items-center gap-2 text-[11px] text-octo-sage"
-        title="For this project: commits made here name each model that changed their files"
-      >
-        <input
-          type="checkbox"
-          checked={on}
-          disabled={disabled}
-          onChange={(e) => toggle(e.target.checked)}
-          aria-label="Add provenance trailers"
-          className="accent-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-        />
-        Add provenance trailers
-      </label>
+      <TogglePill
+        on={on}
+        onChange={toggle}
+        disabled={disabled}
+        label="Provenance trailers"
+        ariaLabel="Add provenance trailers"
+        title="For this project: commits made here name each model that changed their files since the last commit"
+      />
       {on && (
-        <div className="octo-rise-in space-y-1 pl-5">
+        <div className="octo-rise-in space-y-1">
           <input
             type="text"
             value={draft}

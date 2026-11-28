@@ -16,7 +16,7 @@ const { ipcMock, pushToast } = vi.hoisted(() => ({
     suggestModel: vi.fn(),
     provenanceTrailerFormat: vi.fn(), setProvenanceTrailerFormat: vi.fn(),
     listFileEdits: vi.fn(), getMessage: vi.fn(), listRuns: vi.fn(), getRun: vi.fn(), listRoles: vi.fn(),
-    commitDiff: vi.fn(),
+    commitDiff: vi.fn(), gitLog: vi.fn(),
   },
   pushToast: vi.fn(),
 }));
@@ -60,6 +60,7 @@ beforeEach(() => {
   ipcMock.listFileEdits.mockResolvedValue([]);
   ipcMock.listRuns.mockResolvedValue([]);
   ipcMock.listRoles.mockResolvedValue([]);
+  ipcMock.gitLog.mockResolvedValue([]);
 });
 
 describe("ChangesPanel — provenance trailers (#1262)", () => {
@@ -67,8 +68,8 @@ describe("ChangesPanel — provenance trailers (#1262)", () => {
   // edited only the unstaged b.ts, so it names nobody in this commit.
   function talkEdits() {
     ipcMock.listFileEdits.mockResolvedValue([
-      { id: 1, workspaceId: "ws-1", filePath: "a.ts", toolName: "edit_file", messageId: 7, createdAt: "t" },
-      { id: 2, workspaceId: "ws-1", filePath: "b.ts", toolName: "edit_file", messageId: 8, createdAt: "t" },
+      { id: 1, workspaceId: "ws-1", filePath: "a.ts", toolName: "edit_file", messageId: 7, createdAt: "2026-11-28T10:00:00Z" },
+      { id: 2, workspaceId: "ws-1", filePath: "b.ts", toolName: "edit_file", messageId: 8, createdAt: "2026-11-28T10:00:00Z" },
     ]);
     ipcMock.getMessage.mockImplementation((id: number) =>
       Promise.resolve({ model: id === 7 ? "claude-sonnet-5-5" : "claude-opus-5-5" }));
@@ -79,8 +80,8 @@ describe("ChangesPanel — provenance trailers (#1262)", () => {
     ipcMock.commitChanges.mockResolvedValue("c0ffee1");
     render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
     await screen.findByText("a.ts");
-    const toggle = await screen.findByLabelText("Add provenance trailers");
-    expect(toggle).not.toBeChecked();
+    const toggle = await screen.findByRole("switch", { name: "Add provenance trailers" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(screen.queryByText(/Assisted-by/)).toBeNull();
     await userEvent.type(screen.getByPlaceholderText(/describe the change/i), "feat: x");
     await userEvent.click(screen.getByRole("button", { name: /^commit$/i }));
@@ -91,7 +92,9 @@ describe("ChangesPanel — provenance trailers (#1262)", () => {
     talkEdits();
     render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
     await screen.findByText("a.ts");
-    await userEvent.click(await screen.findByLabelText("Add provenance trailers"));
+    const toggle = await screen.findByRole("switch", { name: "Add provenance trailers" });
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(ipcMock.setProvenanceTrailerFormat).toHaveBeenCalledWith("ws-1", "Assisted-by: {model} ({tool})");
     expect(await screen.findByText("Assisted-by: claude-sonnet-5-5 (Octopush)")).toBeInTheDocument();
     expect(screen.queryByText(/claude-opus-5-5/)).toBeNull();
