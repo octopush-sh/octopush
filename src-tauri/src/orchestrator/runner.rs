@@ -466,6 +466,18 @@ impl AgentRunner for ApiRunner {
             Some(mcp) => stage_mcp_tools(mcp, &emitter).await,
             None => None,
         };
+        // A mission that ships nothing (#1275): every call meets Talk's
+        // ship-nothing rules, and its commands start behind the process
+        // barrier; a read-only role keeps its git gate on top.
+        let ship_gate = ctx.ships_nothing.then(|| crate::orchestrator::read_only::ShipNothingGate {
+            mcp_read_only: mcp_tools.as_ref().map(|t| t.tools.iter().map(|d| d.name.clone()).collect()).unwrap_or_default(),
+            read_only,
+        });
+        let gate: Option<&dyn crate::orchestrator::agentic::ToolGate> = match &ship_gate {
+            Some(g) => Some(g),
+            None if read_only => Some(&crate::orchestrator::read_only::ReadOnlyGitGate),
+            None => None,
+        };
         let result = run_agentic_loop_billed(
             provider.as_ref(),
             &api_base,
@@ -488,7 +500,7 @@ impl AgentRunner for ApiRunner {
             matches!(stage.loop_mode, Some(crate::orchestrator::types::LoopMode::Auto)),
             ctx.spend_limit,
             &ctx.peers,
-            if read_only { Some(&crate::orchestrator::read_only::ReadOnlyGitGate as &dyn crate::orchestrator::agentic::ToolGate) } else { None },
+            gate,
             mcp_tools.as_ref().map(|t| t as &dyn crate::orchestrator::agentic::ExternalTools),
         )
         .await;

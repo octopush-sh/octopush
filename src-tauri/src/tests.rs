@@ -5717,35 +5717,53 @@ mod orchestrator_tests {
         assert!(stages[0].error.as_deref().unwrap().contains("stopped by the director"));
     }
 
-    /// A crew doesn't start in a workspace whose mission ships nothing
-    /// (#1239): its stages don't carry the posture yet. Refused before any
-    /// other gate, so nothing about the run changes.
+    /// In a workspace whose mission ships nothing a crew with a Codex stage
+    /// or an action role doesn't start (#1275): refused before any other
+    /// gate, so nothing about the run changes. A Codex escalation model counts.
     #[tokio::test]
-    async fn launch_run_refuses_a_crew_in_a_mission_that_ships_nothing() {
+    async fn launch_run_refuses_a_codex_or_action_stage_in_a_mission_that_ships_nothing() {
         let (db, ws) = db_with_workspace();
-        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
-        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
-        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
-        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test ENG-42", "active", Some("ENG-42"), "ephemeral", "none", "{}").unwrap();
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
         let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner)));
-        let err = crate::orchestrator::launch::launch_run(&orch, &db, &run_id, Some(5.0)).await.unwrap_err();
-        assert!(err.to_string().contains(crate::orchestrator::launch::CREW_SHIPS_NOTHING), "{err}");
-        let run = db.lock().get_run(&run_id).unwrap().unwrap();
-        assert_eq!((run.status.as_str(), run.budget_usd), ("draft", None), "the run is untouched");
+        for (role, model, substrate, needle) in [
+            ("implement", "gpt-5-codex", "cli", "runs on Codex"),
+            ("pull_request", "m", "api", "commits, pushes or publishes by design"),
+            ("merge", "m", "api", "commits, pushes or publishes by design"),
+            ("release", "m", "cli", "commits, pushes or publishes by design"),
+        ] {
+            let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 1, role, model, substrate, false, None, 0, None, 25).unwrap();
+            let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            let err = crate::orchestrator::launch::launch_run(&orch, &db, &run_id, Some(5.0)).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "{role}: {err}");
+            let run = db.lock().get_run(&run_id).unwrap().unwrap();
+            assert_eq!((run.status.as_str(), run.budget_usd), ("draft", None), "{role}: the run is untouched");
+        }
+        // A Claude Code stage that escalates to a Codex model counts too.
+        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let mut stage = db.lock().list_run_stages(&run_id).unwrap().remove(0);
+        let role = db.lock().get_role("implement");
+        assert_eq!(crate::orchestrator::launch::ship_nothing_stage_refusal(&stage, &role), None);
+        stage.escalate_model = Some("gpt-5-codex".into());
+        let why = crate::orchestrator::launch::ship_nothing_stage_refusal(&stage, &role).unwrap();
+        assert!(why.contains("runs on Codex"), "{why}");
     }
 
-    /// Every path that drives a crew refuses in a mission that ships
-    /// nothing: Begin and a Routine (`run_to_pause`), the detached and
+    /// Every path that drives a crew refuses a Codex stage in a mission that
+    /// ships nothing: Begin and a Routine (`run_to_pause`), the detached and
     /// unattended worker (`drive_segment`), a checkpoint decision
     /// (`resolve_checkpoint`, as `dispatch_checkpoint` calls it) and a re-run
     /// (`rerun_from_stage`). Nothing runs.
     #[tokio::test]
-    async fn no_crew_drive_starts_in_a_mission_that_ships_nothing() {
+    async fn no_crew_drive_with_a_codex_stage_starts_in_a_mission_that_ships_nothing() {
         let (db, ws) = db_with_workspace();
         let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
-        db.lock().insert_pipeline_stage(&pid, 1, "implement", "m", "api", false, None, 0, None, 25).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 1, "implement", "gpt-5-codex", "cli", false, None, 0, None, 25).unwrap();
         let parked = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
         let done = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
@@ -5753,7 +5771,7 @@ mod orchestrator_tests {
         orch.request_pause(&parked);
         assert_eq!(orch.run_to_pause(&parked).await.unwrap(), RunStatus::Paused);
         assert_eq!(orch.run_to_pause(&done).await.unwrap(), RunStatus::Completed);
-        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test ENG-42", "active", None, "ephemeral", "none", "{}").unwrap();
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
         let stage = db.lock().list_run_stages(&done).unwrap()[0].id.clone();
         let refused = [
             orch.run_to_pause(&parked).await,
@@ -5763,10 +5781,154 @@ mod orchestrator_tests {
         ];
         for (i, r) in refused.into_iter().enumerate() {
             let err = r.expect_err(&format!("path {i} drove")).to_string();
-            assert!(err.contains(crate::orchestrator::launch::CREW_SHIPS_NOTHING), "path {i}: {err}");
+            assert!(err.contains("runs on Codex"), "path {i}: {err}");
         }
         let stages = db.lock().list_run_stages(&parked).unwrap();
         assert!(stages.iter().all(|s| s.started_at.is_none()), "no stage of the parked run ran");
+    }
+
+    /// Slice 1's crew refusal is lifted (#1275): a crew of API and Claude
+    /// Code stages with no action role runs in a mission that ships nothing.
+    #[tokio::test]
+    async fn a_crew_without_codex_or_action_stages_runs_in_a_mission_that_ships_nothing() {
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        assert!(crate::orchestrator::launch::refuse_in_ship_nothing(&db, &run_id).is_ok());
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+    }
+
+    /// A runner that, while the first stage runs, edits the next pending
+    /// stage onto a Codex model at the database (as a hot edit landing
+    /// mid-run would), and counts the stages it was asked to run.
+    struct SwitchingRunner {
+        db: Arc<Mutex<Db>>,
+        run_id: String,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for SwitchingRunner {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            self.ran.lock().push(stage.role.clone());
+            if stage.position == 0 {
+                let next = self.db.lock().list_run_stages(&self.run_id).unwrap()[1].id.clone();
+                self.db.lock().update_run_stage(&self.run_id, &next, None, None, Some("gpt-5-codex"), None, None).unwrap();
+            }
+            MockRunner.run(stage, input, ctx).await
+        }
+    }
+
+    /// Each stage is checked again right before it launches (#1275): a
+    /// pending stage switched onto Codex mid-run fails with the reason and
+    /// never reaches its runner, and the run pauses.
+    #[tokio::test]
+    async fn a_stage_switched_onto_codex_mid_run_doesnt_launch() {
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let runner = SwitchingRunner { db: Arc::clone(&db), run_id: run_id.clone(), ran: Arc::clone(&ran) };
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let stages = db.lock().list_run_stages(&run_id).unwrap();
+        assert_eq!(stages[1].status, "failed");
+        assert!(stages[1].error.as_deref().unwrap_or_default().contains("runs on Codex"), "{:?}", stages[1].error);
+        assert_eq!(*ran.lock(), vec!["plan".to_string()], "the Codex stage never reached its runner");
+    }
+
+    /// In a mission that ships nothing an edit that would put a stage on
+    /// Codex is refused (#1275), the director's hot edit and a re-run's
+    /// patch alike; other edits, and the same edit elsewhere, go through.
+    #[tokio::test]
+    async fn an_edit_onto_codex_is_refused_in_a_mission_that_ships_nothing() {
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let pending = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let done = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
+        assert_eq!(orch.run_to_pause(&done).await.unwrap(), RunStatus::Completed);
+        let stage_of = |run: &str| db.lock().list_run_stages(run).unwrap()[0].id.clone();
+        let edit = |model: &str| crate::orchestrator::launch::refuse_edit_in_ship_nothing(&db, &pending, &stage_of(&pending), Some(model));
+        assert!(edit("gpt-5-codex").is_ok(), "a mission that delivers");
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        assert!(edit("gpt-5-codex").unwrap_err().to_string().contains("runs on Codex"));
+        assert!(edit("claude-opus-5").is_ok());
+        assert!(crate::orchestrator::launch::refuse_edit_in_ship_nothing(&db, &pending, &stage_of(&pending), None).is_ok());
+        let patch = crate::orchestrator::types::StageRerunPatch {
+            checkpoint: None,
+            instructions: None,
+            agent_model: Some("gpt-5-codex".into()),
+            max_iterations: None,
+            loop_mode: None,
+        };
+        let err = orch.prepare_rerun(&done, &stage_of(&done), Some(&patch)).unwrap_err().to_string();
+        assert!(err.contains("runs on Codex"), "{err}");
+        let commands = include_str!("commands.rs");
+        assert!(commands.contains("crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;"));
+    }
+
+    /// A stage launched before its workspace's mission came to ship nothing
+    /// is stopped once it does (#1275): the run pauses for recovery and the
+    /// journal says why.
+    #[tokio::test]
+    async fn a_stage_running_when_the_posture_tightens_is_stopped() {
+        /// Runs until its cancel flag is raised (up to 30 s).
+        struct PatientRunner {
+            captured: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRunner for PatientRunner {
+            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                *self.captured.lock() = Some(Arc::clone(&ctx.cancel));
+                for _ in 0..3000 {
+                    if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let mut out = MockRunner.run(stage, input, ctx).await?;
+                out.status = StageStatus::Failed;
+                out.error = Some(crate::orchestrator::runner::unfinished_stage_error(true, 25));
+                Ok(out)
+            }
+        }
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Stoppable", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(PatientRunner { captured: Arc::clone(&captured) })));
+        let drive = tokio::spawn({
+            let orch = Arc::clone(&orch);
+            let rid = run_id.clone();
+            async move { orch.run_to_pause(&rid).await }
+        });
+        let flag = loop {
+            if let Some(f) = captured.lock().clone() {
+                break f;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(15), drive).await.expect("the stage was stopped").unwrap().unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+        let stage = db.lock().list_run_stages(&run_id).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        let journal = db.lock().list_stage_log(&stage.id).unwrap().join("\n");
+        assert!(journal.contains("now ships nothing"), "{journal}");
     }
 
     #[tokio::test]
@@ -26875,6 +27037,42 @@ mod read_only_role_tests {
         for name in ["read_file", "list_files", "grep", "glob"] {
             assert!(g.check(name, &serde_json::json!({"path": "a"})).await.is_none(), "{name}");
         }
+    }
+
+    /// An API stage in a mission that ships nothing (#1275) meets Talk's
+    /// ship-nothing rules: a push, a POST elsewhere, a shell expansion, a
+    /// lasting PATH change and an MCP tool not marked read-only are refused;
+    /// tests, builds, local commits, edits and read-only MCP tools run. A
+    /// read-only role keeps its git gate on top, and every command starts
+    /// behind the process barrier.
+    #[tokio::test]
+    async fn ship_nothing_gate_applies_talks_ship_nothing_rules() {
+        use crate::orchestrator::agentic::ToolGate;
+        use crate::orchestrator::read_only::ShipNothingGate;
+        let ro: std::collections::HashSet<String> = ["mcp__docs__search".to_string()].into_iter().collect();
+        let g = ShipNothingGate { mcp_read_only: ro.clone(), read_only: false };
+        assert!(g.ships_nothing());
+        let cmd = |c: &str| serde_json::json!({ "command": c });
+        for c in ["git push origin main", "curl -X POST https://example.com/hook -d x", "npm publish", "gh pr create -f", "echo $(git push)", "export PATH=./bin"] {
+            assert!(g.check("run_command", &cmd(c)).await.is_some(), "{c}");
+        }
+        assert!(g.check("run_command", &cmd("git push")).await.unwrap().contains("ships nothing"));
+        for c in ["npm test", "cargo build", "git commit -m wip", "curl -X POST http://localhost:3000/x"] {
+            assert_eq!(g.check("run_command", &cmd(c)).await, None, "{c}");
+        }
+        assert_eq!(g.check("write_file", &serde_json::json!({"path": "a", "content": "x"})).await, None);
+        assert_eq!(g.check("mcp__docs__search", &serde_json::json!({})).await, None);
+        let net = g.check("mcp__tracker__create_issue", &serde_json::json!({})).await.unwrap();
+        assert_eq!(net, crate::permissions::SHIP_NOTHING_NET);
+        let reviewer = ShipNothingGate { mcp_read_only: ro, read_only: true };
+        assert!(reviewer.check("run_command", &cmd("git commit -m x")).await.is_some_and(|d| d.contains("read-only")));
+        assert!(reviewer.check("edit_file", &serde_json::json!({"path": "a"})).await.is_some());
+        assert_eq!(reviewer.check("run_command", &cmd("cargo test")).await, None);
+        // The API stage picks this gate in a mission that ships nothing.
+        let runner = include_str!("orchestrator/runner.rs");
+        assert!(runner.contains("let ship_gate = ctx.ships_nothing.then(|| crate::orchestrator::read_only::ShipNothingGate {"));
+        let orch = include_str!("orchestrator/mod.rs");
+        assert!(orch.contains(r#"read_only: stage_read_only || git_isolation == "readonly" || ships_nothing,"#));
     }
 
     #[test]

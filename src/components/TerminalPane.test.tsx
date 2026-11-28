@@ -177,7 +177,7 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 
 // ─── Import component after mocks ─────────────────────────────────
 
-const { TerminalPane } = await import("./TerminalPane");
+const { TerminalPane, RESTARTED_NOTE } = await import("./TerminalPane");
 
 // ─── Tests ────────────────────────────────────────────────────────
 
@@ -758,6 +758,37 @@ describe("TerminalPane — exit callback", () => {
       emitEvent("pty://exit", { sessionId: "different-terminal-id", code: 0 });
     });
 
+    expect(onExit).not.toHaveBeenCalled();
+  });
+});
+
+describe("TerminalPane — restarted behind the barrier", () => {
+  it("says so when pty://restarted fires for this session, and only then", async () => {
+    const onExit = vi.fn();
+    render(
+      <TerminalPane
+        terminalId="t-restart"
+        workspaceId="ws-test"
+        workspacePath="/ws"
+        label="Main"
+        shown focused
+        onExit={onExit}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    act(() => {
+      emitEvent("pty://restarted", { sessionId: "another-terminal", cwd: "/ws" });
+    });
+    expect(term.writeln).not.toHaveBeenCalled();
+    act(() => {
+      emitEvent("pty://restarted", { sessionId: "t-restart", cwd: "/ws/sub" });
+    });
+    expect(term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(term.writeln.mock.calls[0][0])).toContain(RESTARTED_NOTE);
     expect(onExit).not.toHaveBeenCalled();
   });
 });

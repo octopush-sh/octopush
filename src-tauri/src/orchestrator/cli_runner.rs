@@ -1723,6 +1723,15 @@ pub fn turn_off_inner_sandbox(dialect: CliDialect, exec_isolation: &str, args: &
     true
 }
 
+/// The launch line's note on a Claude stage of a mission that ships nothing,
+/// which runs behind the ship-nothing guard (`ship_guard`, #1275).
+pub const SHIP_GUARD_LABEL: &str =
+    "ship-nothing guard on: each tool call is checked by Octopush's hook, and skill shell commands are off";
+
+/// The start of a Claude stage's error when its ship-nothing guard can't run.
+pub const SHIP_GUARD_UNAVAILABLE: &str =
+    "This mission ships nothing, and the stage's ship-nothing guard can't run, so the stage didn't start";
+
 /// The launch line's note on a Claude stage whose project turned skill shell
 /// commands off ([`disable_skill_shell`]).
 pub const SKILL_SHELL_OFF_LABEL: &str =
@@ -3722,6 +3731,36 @@ impl CliRunner {
         // The project's "Don't run skill shell commands in crews"; the launch
         // line records it in the run journal.
         let skill_shell_off = disable_skill_shell(dialect, ctx.skill_shell_off, &mut args);
+        // A mission that ships nothing (#1275): a Claude Code stage starts
+        // with the ship-nothing guard (its PreToolUse hook and deny rules),
+        // or not at all. Codex stages are refused before the drive.
+        let guarded = ctx.ships_nothing && dialect == CliDialect::Claude;
+        if guarded {
+            // The guard fails closed only where Claude Code blocks a call
+            // whose hook fails (`onFailure: "block"`).
+            if let Some(why) = crate::ship_guard::version_refusal(cli_version.as_ref().and_then(|v| v.version.as_deref())) {
+                return Ok(failed_stage(&format!("{SHIP_GUARD_UNAVAILABLE} ({why}).")));
+            }
+            let ready = tokio::task::spawn_blocking(|| -> Result<std::path::PathBuf, String> {
+                if crate::agent_adapter::managed_hooks_restricted() {
+                    return Err("a managed Claude Code policy on this Mac allows only managed hooks, or turns hooks off".into());
+                }
+                let helper = crate::ship_barrier::helper()?;
+                crate::ship_guard::probe(&helper)?;
+                Ok(helper)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let added = match &ready {
+                Ok(helper) => crate::ship_guard::guard_args(&crate::ship_guard::hook_command(helper), &mut args),
+                Err(_) => false,
+            };
+            if !added {
+                let why = ready.err().unwrap_or_else(|| "this stage's Claude Code settings couldn't take it".to_string());
+                return Ok(failed_stage(&format!("{SHIP_GUARD_UNAVAILABLE} ({why}).")));
+            }
+        }
         // Claude Code meters its own spend: cap the stage at its share of the
         // run's remaining budget so one long stage can't run far past it (the
         // API substrate stops at the same headroom in `run_agentic_loop`).
@@ -3933,7 +3972,7 @@ impl CliRunner {
             Err(e) => return Ok(failed_stage(&format!("failed to launch {}: {e}", dialect.binary()))),
         };
         emitter.notice(&format!(
-            "launching {} · {}{}{}{}{}{}{}{}{}{}",
+            "launching {} · {}{}{}{}{}{}{}{}{}{}{}",
             dialect.binary(),
             stage.agent_model,
             dialect.effort_level(&stage.agent_model, effort).map(|e| format!(" · {e} effort")).unwrap_or_default(),
@@ -3944,6 +3983,7 @@ impl CliRunner {
                 .unwrap_or_default(),
             if inner_sandbox_off { format!(" · {INNER_SANDBOX_OFF_LABEL}") } else { String::new() },
             if skill_shell_off { format!(" · {SKILL_SHELL_OFF_LABEL}") } else { String::new() },
+            if guarded { format!(" · {SHIP_GUARD_LABEL}") } else { String::new() },
             if resuming { " · resuming session" } else { "" },
             crate::orchestrator::sandbox::left_out_label(&left_out).map(|s| format!(" · {s}")).unwrap_or_default(),
             dialect.version_label(codex_version.as_deref()).map(|s| format!(" · {s}")).unwrap_or_default(),

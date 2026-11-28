@@ -310,6 +310,14 @@ export interface PtySession {
 }
 
 /** Payload of the `pty://reattached` Tauri event. */
+/** `pty://restarted`: a terminal of a workspace whose mission ships nothing,
+ *  running from before the posture changed, was replaced by a fresh shell
+ *  behind the process barrier, started in `cwd` (where the old one sat). */
+export interface PtyRestartedEvent {
+  sessionId: string;
+  cwd: string;
+}
+
 export interface PtyReattachedEvent {
   sessionId: string;
 }

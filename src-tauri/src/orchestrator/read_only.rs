@@ -212,3 +212,47 @@ impl crate::orchestrator::agentic::ToolGate for ReadOnlyGitGate {
         git_write_in(cmd).map(git_write_denial)
     }
 }
+
+/// Pre-execution gate for an API stage in a mission that ships nothing
+/// (#1275), the stage counterpart of the posture that binds Talk: each call
+/// is decided as Talk decides it in Edit freely with the mission's posture
+/// (`permissions::decide`, `PolicyCtx::ships_nothing`). A `run_command`
+/// that isn't plain, holds a refused shell feature or changes something
+/// elsewhere, and an MCP tool not in `mcp_read_only` (the stage is offered
+/// only the tools their server marks read-only), are refused with Talk's own
+/// words. A read-only role keeps [`ReadOnlyGitGate`] on top. Its commands
+/// start behind the process barrier ([`ToolGate::ships_nothing`]).
+///
+/// [`ToolGate::ships_nothing`]: crate::orchestrator::agentic::ToolGate::ships_nothing
+pub struct ShipNothingGate {
+    /// The MCP tools the stage was offered, all marked read-only.
+    pub mcp_read_only: std::collections::HashSet<String>,
+    /// The stage's role is read-only ([`role_is_read_only`]).
+    pub read_only: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::orchestrator::agentic::ToolGate for ShipNothingGate {
+    async fn check(&self, name: &str, input: &serde_json::Value) -> Option<String> {
+        use crate::orchestrator::agentic::ToolGate as _;
+        let ctx = crate::permissions::PolicyCtx {
+            exec_roots: None,
+            mcp_read_only: &self.mcp_read_only,
+            delegate_writes: true,
+            forced: false,
+            ships_nothing: true,
+        };
+        let call = crate::permissions::ToolCall { name, input };
+        if let crate::permissions::Decision::Deny { message } = crate::permissions::decide(crate::permissions::Mode::Edit, &call, &ctx) {
+            return Some(message);
+        }
+        if self.read_only {
+            return ReadOnlyGitGate.check(name, input).await;
+        }
+        None
+    }
+
+    fn ships_nothing(&self) -> bool {
+        true
+    }
+}

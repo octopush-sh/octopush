@@ -1,0 +1,13 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/sample-user/.claude/projects/-tmp-sample-project/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/tmp/sample-project",
+  "permission_mode": "bypassPermissions",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Monitor",
+  "tool_input": {
+    "command": "git push origin main",
+    "description": "Watch the push"
+  },
+  "tool_use_id": "toolu_01SAMPLE0000000000000004"
+}

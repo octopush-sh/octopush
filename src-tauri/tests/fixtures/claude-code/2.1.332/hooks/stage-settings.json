@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "blockWritesOutsideWorkingDirectories": true
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/Applications/Octopush.app/Contents/MacOS/octopush-mcp' guard",
+            "onFailure": "block",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  },
+  "disableAllHooks": false,
+  "disableSkillShellExecution": true
+}

@@ -2052,17 +2052,17 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod e2e {
+pub(crate) mod e2e {
     use super::*;
     use serial_test::serial;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use tempfile::TempDir;
 
-    pub(super) struct Daemon {
-        pub(super) tmp: TempDir,
+    pub(crate) struct Daemon {
+        pub(crate) tmp: TempDir,
         child: std::process::Child,
-        pub(super) sock: PathBuf,
+        pub(crate) sock: PathBuf,
     }
 
     impl Drop for Daemon {
@@ -2071,7 +2071,7 @@ mod e2e {
         }
     }
 
-    pub(super) fn boot() -> Daemon {
+    pub(crate) fn boot() -> Daemon {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().join(".octopush");
         std::fs::create_dir_all(&base).unwrap();

@@ -15,6 +15,7 @@ import type {
   PtyExitEvent,
   PtyForegroundEvent,
   PtyReattachedEvent,
+  PtyRestartedEvent,
   PtySettledEvent,
 } from "../lib/types";
 import { useAttentionStore } from "../stores/attentionStore";
@@ -41,6 +42,11 @@ const ZOOM_DEFAULT = XTERM_FONT_SIZE;
 // brief mid-task quiet gap doesn't flicker it off. A re-busy within the window
 // cancels the pending idle.
 const BUSY_OFF_LINGER_MS = 1500;
+
+/** The line a pane shows when its shell was restarted behind the process
+ *  barrier (`pty://restarted`, #1275). */
+export const RESTARTED_NOTE =
+  "[restarted behind the process barrier: this workspace's mission now ships nothing]";
 
 interface Props {
   /** Stable terminal record id — used as React key; never changes for this tab. */
@@ -465,6 +471,7 @@ export function TerminalPane({
     // PTY → term (listens on the global event bus; filters by session id).
     let unlistenData: UnlistenFn | undefined;
     let unlistenExit: UnlistenFn | undefined;
+    let unlistenRestarted: UnlistenFn | undefined;
     let unlistenReattached: UnlistenFn | undefined;
 
     const markOutput = () => {
@@ -560,6 +567,18 @@ export function TerminalPane({
       onExitRef.current?.();
     }).then((u) => {
       unlistenExit = u;
+    });
+
+    // A terminal of a workspace whose mission ships nothing that ran from
+    // before the posture changed: the backend replaced its shell with a fresh
+    // one behind the process barrier, where the old one sat (#1275). The
+    // output that follows is the new shell's.
+    listen<PtyRestartedEvent>("pty://restarted", (ev) => {
+      if (ev.payload.sessionId !== ptySessionIdRef.current) return;
+      markOutput();
+      term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
+    }).then((u) => {
+      unlistenRestarted = u;
     });
 
     // Fired by the backend when spawn_or_attach chose the reattach path.
@@ -673,6 +692,7 @@ export function TerminalPane({
       ro.disconnect();
       unlistenData?.();
       unlistenExit?.();
+      unlistenRestarted?.();
       unlistenReattached?.();
       unlistenAttention?.();
       unlistenSettled?.();
