@@ -1457,7 +1457,7 @@ impl Orchestrator {
             let json = serde_json::to_string(ask)?;
             // Preserve the asking spend on the row so the meter stays truthful;
             // `answer_blocker` retires it before the re-run.
-            self.db.lock().complete_run_stage(
+            self.db.lock().complete_run_stage_with_peers(
                 &stage.id,
                 "awaiting_checkpoint",
                 outcome.input_tokens as i64,
@@ -1466,6 +1466,7 @@ impl Orchestrator {
                 outcome.cache_creation_tokens as i64,
                 outcome.cost_usd,
                 None,
+                &outcome.peer_spend,
             )?;
             self.db.lock().set_run_stage_blocked(&stage.id, Some(&json))?;
             // Persist the conversation so the answered re-run CONTINUES it
@@ -1495,7 +1496,7 @@ impl Orchestrator {
                 self.db.lock().set_stage_session(&stage.id, outcome.session_id.as_deref())?;
                 let verdict = outcome.verdict.clone();
                 let artifact_json = serde_json::to_string(&outcome.artifact)?;
-                self.db.lock().complete_run_stage(
+                self.db.lock().complete_run_stage_with_peers(
                     &stage.id,
                     "done",
                     outcome.input_tokens as i64,
@@ -1504,6 +1505,7 @@ impl Orchestrator {
                     outcome.cache_creation_tokens as i64,
                     outcome.cost_usd,
                     Some(&artifact_json),
+                    &outcome.peer_spend,
                 )?;
                 // Snapshot only code-bearing artifacts: snapshotting every
                 // stage would duplicate the cumulative diff (up to 512KB) onto
@@ -1556,7 +1558,7 @@ impl Orchestrator {
                     || outcome.output_tokens > 0
                     || kept_artifact.is_some()
                 {
-                    self.db.lock().complete_run_stage(
+                    self.db.lock().complete_run_stage_with_peers(
                         &stage.id,
                         "failed",
                         outcome.input_tokens as i64,
@@ -1565,6 +1567,7 @@ impl Orchestrator {
                         outcome.cache_creation_tokens as i64,
                         outcome.cost_usd,
                         kept_artifact.as_deref(),
+                        &outcome.peer_spend,
                     )?;
                     self.recompute_run_cost(&run.id)?;
                 }

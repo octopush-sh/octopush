@@ -5491,6 +5491,7 @@ mod orchestrator_tests {
             if first {
                 return Ok(StageOutcome {
                     cli: Default::default(),
+                    peer_spend: Vec::new(),
                     artifact: StageArtifact { kind: ArtifactKind::Note, text: String::new(), payload: None, refs_worktree: false },
                     input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                     cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -5509,6 +5510,7 @@ mod orchestrator_tests {
             }
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Plan,
                     text: format!("resolved <<{}>>", stage.feedback.as_deref().unwrap_or("(no feedback)")),
@@ -5535,6 +5537,7 @@ mod orchestrator_tests {
         ) -> crate::error::AppResult<StageOutcome> {
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -5573,6 +5576,7 @@ mod orchestrator_tests {
         ) -> crate::error::AppResult<StageOutcome> {
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Diff,
                     text: format!("did {}", stage.role),
@@ -5611,6 +5615,7 @@ mod orchestrator_tests {
             self.seen.lock().push((stage.agent_model.clone(), stage.effort));
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Diff, text: "x".into(), payload: None, refs_worktree: false },
                 input_tokens: 1, output_tokens: 1, cost_usd: 0.0,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -5644,6 +5649,7 @@ mod orchestrator_tests {
             }
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: String::new(),
@@ -6837,6 +6843,7 @@ mod orchestrator_tests {
                 };
                 return Ok(StageOutcome {
                     cli: Default::default(),
+                    peer_spend: Vec::new(),
                     artifact: StageArtifact { kind: ArtifactKind::Note, text: String::new(), payload: None, refs_worktree: false },
                     input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                     cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -6856,6 +6863,7 @@ mod orchestrator_tests {
             *self.seen_transcript.lock() = stage.blocked_transcript.clone();
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Plan, text: "resolved".into(), payload: None, refs_worktree: false },
                 input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -7011,6 +7019,7 @@ mod orchestrator_tests {
                 };
                 return Ok(StageOutcome {
                     cli: Default::default(),
+                    peer_spend: Vec::new(),
                     artifact: StageArtifact { kind: ArtifactKind::Note, text: String::new(), payload: None, refs_worktree: false },
                     input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                     cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -7025,6 +7034,7 @@ mod orchestrator_tests {
             *self.seen_max_iterations.lock() = Some(stage.max_iterations);
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Plan, text: "finished".into(), payload: None, refs_worktree: false },
                 input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -7125,6 +7135,7 @@ mod orchestrator_tests {
             if first {
                 return Ok(StageOutcome {
                     cli: Default::default(),
+                    peer_spend: Vec::new(),
                     artifact: StageArtifact { kind: ArtifactKind::Note, text: String::new(), payload: None, refs_worktree: false },
                     input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                     cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -7139,6 +7150,7 @@ mod orchestrator_tests {
             *self.seen_resume.lock() = Some((stage.resume_session.clone(), stage.max_iterations));
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Plan, text: "finished".into(), payload: None, refs_worktree: false },
                 input_tokens: 5, output_tokens: 1, cost_usd: 0.02,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -7206,6 +7218,7 @@ mod orchestrator_tests {
             let first = !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed);
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Plan, text: "done".into(), payload: None, refs_worktree: false },
                 input_tokens: 1, output_tokens: 1, cost_usd: 0.0,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -7644,6 +7657,7 @@ mod orchestrator_tests {
             let refs_worktree = matches!(kind, ArtifactKind::Diff | ArtifactKind::Tests);
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind,
                     text: format!("{} output", stage.role),
@@ -9570,6 +9584,7 @@ mod orchestrator_tests {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: format!("did {}", stage.role), payload: None, refs_worktree: false },
                 input_tokens: 1, output_tokens: 1, cost_usd: 0.01,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -9762,6 +9777,7 @@ mod orchestrator_tests {
             self.seen.lock().push((stage.position, input.clone()));
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -10056,6 +10072,7 @@ mod orchestrator_tests {
             let text = if is_review && !self.verdict.is_empty() { format!("findings\nVERDICT: {}", self.verdict) } else { "did it".into() };
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: text.clone(), payload: None, refs_worktree: false },
                 input_tokens: 10, output_tokens: 2, cost_usd: 0.01,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -10162,6 +10179,7 @@ mod orchestrator_tests {
             }
             Ok(StageOutcome {
                 cli,
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: text.clone(), payload: None, refs_worktree: false },
                 input_tokens: 10, output_tokens: 2, cost_usd: 0.01,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -10236,6 +10254,7 @@ mod orchestrator_tests {
             }
             Ok(StageOutcome {
                 cli,
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: text.clone(), payload: None, refs_worktree: false },
                 input_tokens: 10, output_tokens: 2, cost_usd: 0.01,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -10392,6 +10411,7 @@ mod orchestrator_tests {
         ) -> crate::error::AppResult<StageOutcome> {
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -10543,6 +10563,7 @@ mod orchestrator_tests {
             }
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -11024,6 +11045,7 @@ mod orchestrator_tests {
                 if first_run { (self.first)() } else { (StageStatus::Done, None, None) };
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -11228,6 +11250,7 @@ mod orchestrator_tests {
                 if first_run { (self.first)() } else { (StageStatus::Done, None, None) };
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -11444,6 +11467,7 @@ mod orchestrator_tests {
         ) -> crate::error::AppResult<StageOutcome> {
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: format!("did {}", stage.role),
@@ -11955,6 +11979,7 @@ mod orchestrator_tests {
             }
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: format!("did {}", stage.role), payload: None, refs_worktree: false },
                 input_tokens: 1, output_tokens: 1, cost_usd: 0.0,
                 cache_read_tokens: 0, cache_creation_tokens: 0,
@@ -13555,6 +13580,7 @@ mod cli_dialect_tests {
         use crate::orchestrator::types::StageArtifact;
         let done = crate::orchestrator::types::StageOutcome {
             cli: Default::default(),
+            peer_spend: Vec::new(),
             artifact: StageArtifact { kind: ArtifactKind::Note, text: "done".into(), payload: None, refs_worktree: true },
             input_tokens: 10,
             output_tokens: 20,
@@ -14812,6 +14838,25 @@ mod live_tests {
         let ask = out.tool_calls.iter().find(|t| t.name == "ask_stage").unwrap();
         assert!(ask.result.contains("available steps: 1"), "{}", ask.result);
         assert_eq!(out.peer_cost_usd, 0.0, "a failed consult costs nothing");
+        assert!(out.peer_spend.is_empty(), "and books no peer row: {:?}", out.peer_spend);
+    }
+
+    #[test]
+    fn peer_spend_merges_consultations_per_peer_model() {
+        use crate::orchestrator::types::PeerSpend;
+        let mut list = Vec::new();
+        PeerSpend::add(&mut list, "peer-a", 100, 10, 0.5);
+        PeerSpend::add(&mut list, "peer-b", 7, 3, 0.0);
+        PeerSpend::add(&mut list, "peer-a", 50, 5, 0.25);
+        // A consultation that burned nothing (an error before the call) adds nothing.
+        PeerSpend::add(&mut list, "peer-c", 0, 0, 0.0);
+        assert_eq!(
+            list,
+            vec![
+                PeerSpend { model: "peer-a".into(), input_tokens: 150, output_tokens: 15, cost_usd: 0.75 },
+                PeerSpend { model: "peer-b".into(), input_tokens: 7, output_tokens: 3, cost_usd: 0.0 },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -18407,6 +18452,95 @@ mod usage_report_tests {
         assert_eq!(rep.totals.cache_creation_tokens, 8_000);
         assert!(rep.totals.cache_tracked);
         assert!((rep.totals.cache_hit_pct.unwrap() - 40_000.0 / 49_000.0 * 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_unpriced_ask_stage_peer_is_booked_and_repriced_at_its_own_model() {
+        // Isolated catalog: never the owner's ~/.octopush/providers.json.
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let db = test_db();
+        seed(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5", "api", false, None, 0, None, 25)
+            .unwrap();
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        // The stage's own 1,000/500 at $0.42, plus a consultation of a peer on
+        // a model with no price yet: 300/100 at $0. The totals hold both.
+        let peers = [crate::orchestrator::types::PeerSpend {
+            model: "mystery-peer-9".into(),
+            input_tokens: 300,
+            output_tokens: 100,
+            cost_usd: 0.0,
+        }];
+        db.complete_run_stage_with_peers(&stage, "done", 1_300, 600, 0, 0, 0.42, None, &peers).unwrap();
+        let report = |db: &Db| {
+            db.usage_report("2000-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00", Some("direct"), 0).unwrap()
+        };
+        let rep = report(&db);
+        let own = rep.by_model.iter().find(|m| m.model == "claude-opus-5").expect("stage row");
+        assert_eq!((own.usage.input_tokens, own.usage.output_tokens), (1_000, 500), "the stage keeps its own share");
+        assert!((own.usage.cost_usd - 0.42).abs() < 1e-9);
+        assert_eq!(own.unpriced_calls, 0);
+        let peer = rep.by_model.iter().find(|m| m.model == "mystery-peer-9").expect("peer row");
+        assert_eq!((peer.usage.input_tokens, peer.usage.output_tokens), (300, 100));
+        assert_eq!(peer.unpriced_calls, 1, "unknown, never free");
+
+        // Prices arrive: the peer's tokens are billed at the PEER model's
+        // rate. The stage model's rate (deliberately far higher here) never
+        // touches them, and its own priced row is left as it is.
+        let price = |m: &str| -> Option<crate::token_engine::ModelPrices> {
+            let p = |i: f64, o: f64| crate::token_engine::ModelPrices {
+                input_per_m: i,
+                output_per_m: o,
+                cache_read_per_m: 0.0,
+                cache_creation_per_m: 0.0,
+                cache_creation_1h_per_m: 0.0,
+            };
+            match m {
+                "mystery-peer-9" => Some(p(1.0, 2.0)),
+                "claude-opus-5" => Some(p(100.0, 100.0)),
+                _ => None,
+            }
+        };
+        assert_eq!(db.reprice_unpriced(&price).unwrap(), 1);
+        let rep = report(&db);
+        let peer = rep.by_model.iter().find(|m| m.model == "mystery-peer-9").unwrap();
+        assert!((peer.usage.cost_usd - (300.0 * 1.0 + 100.0 * 2.0) / 1e6).abs() < 1e-12, "{}", peer.usage.cost_usd);
+        assert_eq!(peer.unpriced_calls, 0);
+        assert!((rep.totals.cost_usd - (0.42 + 0.0005)).abs() < 1e-9, "{}", rep.totals.cost_usd);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_unpriced_stage_model_keeps_its_share_unpriced_beside_a_priced_peer() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let db = test_db();
+        seed(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "mystery-stage-9", "api", false, None, 0, None, 25)
+            .unwrap();
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        // All of the stage's $0.1 is the peer's; its own 1,000/500 had no price.
+        let peers = [crate::orchestrator::types::PeerSpend {
+            model: "claude-opus-5".into(),
+            input_tokens: 300,
+            output_tokens: 100,
+            cost_usd: 0.1,
+        }];
+        db.complete_run_stage_with_peers(&stage, "failed", 1_300, 600, 0, 0, 0.1, None, &peers).unwrap();
+        let rep = db
+            .usage_report("2000-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00", Some("direct"), 0)
+            .unwrap();
+        let own = rep.by_model.iter().find(|m| m.model == "mystery-stage-9").expect("stage row");
+        assert_eq!((own.usage.input_tokens, own.usage.output_tokens), (1_000, 500));
+        assert_eq!(own.usage.cost_usd, 0.0);
+        assert_eq!(own.unpriced_calls, 1, "the stage's own tokens stay unpriced, not billed at the peer's $0.1");
+        let peer = rep.by_model.iter().find(|m| m.model == "claude-opus-5").expect("peer row");
+        assert!((peer.usage.cost_usd - 0.1).abs() < 1e-9);
+        assert_eq!(peer.unpriced_calls, 0);
     }
 
     #[test]
@@ -25735,6 +25869,7 @@ mod secret_guard_orchestrator_tests {
         async fn run(&self, stage: &StageSpec, _i: &StageInput, _c: &StageContext) -> crate::error::AppResult<StageOutcome> {
             Ok(StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: format!("did {}", stage.role), payload: None, refs_worktree: false },
                 input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0, cost_usd: 0.0,
                 status: StageStatus::Done, tool_calls: vec![], error: None, verdict: None, session_id: None,
@@ -25952,6 +26087,7 @@ mod plan_wait_tests {
             };
             let outcome = StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: "did it".into(), payload: None, refs_worktree: false },
                 input_tokens: 10,
                 output_tokens: 2,
@@ -26235,6 +26371,7 @@ mod plan_wait_tests {
             let failed = !matches!(act, Act::Done);
             let outcome = StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact { kind: ArtifactKind::Note, text: format!("did {}", stage.role), payload: None, refs_worktree: false },
                 input_tokens: 1,
                 output_tokens: 1,
@@ -26308,6 +26445,7 @@ mod plan_wait_tests {
     fn failed(error: &str) -> StageOutcome {
         StageOutcome {
             cli: Default::default(),
+            peer_spend: Vec::new(),
             artifact: StageArtifact { kind: ArtifactKind::Note, text: String::new(), payload: None, refs_worktree: false },
             input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, cost_usd: 0.0,
             status: StageStatus::Failed, tool_calls: vec![], error: Some(error.into()),

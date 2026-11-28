@@ -144,6 +144,9 @@ pub struct AgenticResult {
     /// stage-model pricing stays correct).
     pub peer_input_tokens: u64,
     pub peer_output_tokens: u64,
+    /// The same peer spend per peer model, so the ledger books each on its
+    /// own row at its own model.
+    pub peer_spend: Vec<crate::orchestrator::types::PeerSpend>,
 }
 
 /// A loop that errored after real rounds: the error, and the result as it
@@ -392,6 +395,17 @@ fn ask_stage_tool(peers: &[PeerStage]) -> LlmTool {
     }
 }
 
+/// The 1-based `step` an `ask_stage` call names (0 when missing).
+fn ask_stage_step(u: &LlmToolUse) -> i64 {
+    u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// The peer an `ask_stage` call asks, if its `step` names one.
+fn peer_at<'a>(peers: &'a [PeerStage], u: &LlmToolUse) -> Option<&'a PeerStage> {
+    let step = ask_stage_step(u);
+    peers.iter().find(|p| p.position + 1 == step)
+}
+
 /// Answer an `ask_stage` call: a one-shot, tool-less completion against the
 /// PEER's model, seeded with the peer's archived artifact + journal. Returns
 /// `(answer_text, cost_usd, input_tokens, output_tokens)`; errors come back
@@ -404,9 +418,9 @@ async fn answer_ask_stage(
     cancel: &AtomicBool,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
 ) -> (String, bool, f64, u64, u64) {
-    let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
+    let step = ask_stage_step(u);
     let question = u.input.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let Some(peer) = peers.iter().find(|p| p.position + 1 == step) else {
+    let Some(peer) = peer_at(peers, u) else {
         let roster = peers.iter().map(|p| (p.position + 1).to_string()).collect::<Vec<_>>().join(", ");
         return (
             format!("ERROR: no completed stage at step {step} — available steps: {roster}"),
@@ -1119,6 +1133,9 @@ pub async fn run_agentic_loop_billed(
                 out.peer_cost_usd += cost;
                 out.peer_input_tokens += itok;
                 out.peer_output_tokens += otok;
+                if let Some(peer) = peer_at(peers, u) {
+                    crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, &peer.model, itok, otok, cost);
+                }
                 out.tool_calls.push(ToolCallLog {
                     name: u.name.clone(),
                     input: u.input.clone(),

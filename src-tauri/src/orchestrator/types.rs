@@ -403,6 +403,36 @@ pub struct CliOutcomeMeta {
     pub refused_calls: Vec<crate::orchestrator::cli_runner::RefusedCall>,
 }
 
+/// What a stage's `ask_stage` consultations spent on one PEER model (API
+/// substrate). Already part of the stage's totals; the ledger books it on its
+/// own row at the peer's model, so a later re-price uses that model's rate,
+/// not the stage model's. The answers are uncached, so there is no cache split.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerSpend {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl PeerSpend {
+    /// Add one consultation to `list`, merged into the entry for `model`.
+    /// One that burned nothing adds nothing.
+    pub fn add(list: &mut Vec<PeerSpend>, model: &str, input_tokens: u64, output_tokens: u64, cost_usd: f64) {
+        if input_tokens == 0 && output_tokens == 0 && cost_usd == 0.0 {
+            return;
+        }
+        match list.iter_mut().find(|p| p.model == model) {
+            Some(p) => {
+                p.input_tokens += input_tokens;
+                p.output_tokens += output_tokens;
+                p.cost_usd += cost_usd;
+            }
+            None => list.push(PeerSpend { model: model.to_string(), input_tokens, output_tokens, cost_usd }),
+        }
+    }
+}
+
 /// What a runner returns for one stage.
 #[derive(Clone, Debug)]
 pub struct StageOutcome {
@@ -436,6 +466,9 @@ pub struct StageOutcome {
     pub blocked_transcript: Option<String>,
     /// CLI-only bookkeeping (Codex resume baseline, unknown spend).
     pub cli: CliOutcomeMeta,
+    /// The part of the totals above that `ask_stage` consultations spent,
+    /// per peer model (API substrate; empty otherwise).
+    pub peer_spend: Vec<PeerSpend>,
 }
 
 /// What the user chose at a checkpoint.

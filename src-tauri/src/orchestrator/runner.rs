@@ -519,6 +519,7 @@ impl AgentRunner for ApiRunner {
                 if let Some(ask) = r.blocked.clone() {
                     return Ok(StageOutcome {
                         cli: Default::default(),
+                        peer_spend: r.peer_spend.clone(),
                         artifact: StageArtifact {
                             kind: ArtifactKind::Note,
                             text: String::new(),
@@ -551,6 +552,7 @@ impl AgentRunner for ApiRunner {
                     let cancelled = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
                     return Ok(StageOutcome {
                         cli: Default::default(),
+                        peer_spend: r.peer_spend.clone(),
                         artifact: StageArtifact {
                             kind: ArtifactKind::Note,
                             text: String::new(),
@@ -601,6 +603,7 @@ impl AgentRunner for ApiRunner {
                 };
                 Ok(StageOutcome {
                     cli: Default::default(),
+                    peer_spend: r.peer_spend.clone(),
                     artifact: StageArtifact {
                         kind,
                         text,
@@ -628,6 +631,7 @@ impl AgentRunner for ApiRunner {
                 let LoopFailure { error, partial: r } = *f;
                 Ok(StageOutcome {
                     cli: Default::default(),
+                    peer_spend: r.peer_spend.clone(),
                     artifact: StageArtifact {
                         kind: ArtifactKind::Note,
                         text: String::new(),

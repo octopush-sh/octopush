@@ -7886,6 +7886,35 @@ impl Db {
         cost_usd: f64,
         artifact_json: Option<&str>,
     ) -> AppResult<()> {
+        self.complete_run_stage_with_peers(
+            stage_id,
+            status,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cost_usd,
+            artifact_json,
+            &[],
+        )
+    }
+
+    /// [`complete_run_stage`](Self::complete_run_stage) for a stage whose
+    /// totals include `ask_stage` consultations: `peer_spend` is that part,
+    /// per peer model, booked on the ledger at each peer's model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_run_stage_with_peers(
+        &self,
+        stage_id: &str,
+        status: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_creation_tokens: i64,
+        cost_usd: f64,
+        artifact_json: Option<&str>,
+        peer_spend: &[crate::orchestrator::types::PeerSpend],
+    ) -> AppResult<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE run_stages
@@ -7911,6 +7940,7 @@ impl Db {
                 cache_read_tokens,
                 cache_creation_tokens,
                 cost_usd,
+                peer_spend,
             ) {
                 tracing::warn!(stage_id, error = %e, "failed to mirror DIRECT stage spend to the ledger");
             }
@@ -8040,8 +8070,12 @@ impl Db {
         Ok(samples.into_iter().map(|(_, s)| s).collect())
     }
 
-    /// Resolve a stage's workspace/project/model and append a `direct` spend
-    /// event. `finished_at`-derived idempotency key = one row per completion.
+    /// Resolve a stage's workspace/project/model and append its `direct`
+    /// spend events. `finished_at`-derived idempotency key = one row per
+    /// completion, plus one per peer model its `ask_stage` consultations
+    /// used: the totals include `peer_spend`, which is booked at each peer's
+    /// model (so a re-price uses that model's rate), and the stage model's
+    /// row keeps the rest.
     #[allow(clippy::too_many_arguments)]
     fn record_direct_spend(
         &self,
@@ -8052,6 +8086,7 @@ impl Db {
         cache_read_tokens: i64,
         cache_creation_tokens: i64,
         cost_usd: f64,
+        peer_spend: &[crate::orchestrator::types::PeerSpend],
     ) -> AppResult<()> {
         let attr: Option<(String, Option<String>, String, Option<String>, bool)> = self
             .conn
@@ -8070,7 +8105,43 @@ impl Db {
         };
         // Logbook: a stage that burned spend is active DIRECT work on the mission.
         let _ = self.record_activity(&workspace_id, "direct", "stage");
+        for peer in peer_spend {
+            let tokens = (peer.input_tokens + peer.output_tokens) as i64;
+            self.insert_spend_event(&SpendEvent {
+                ts_utc: ts_utc.to_string(),
+                surface: "direct".into(),
+                project_id: project_id.clone(),
+                workspace_id: Some(workspace_id.clone()),
+                mission_id: mission_id.clone(),
+                source_id: Some(stage_id.to_string()),
+                attempt: 1,
+                model_raw: peer.model.clone(),
+                model: peer.model.clone(),
+                input_tokens: peer.input_tokens as i64,
+                output_tokens: peer.output_tokens as i64,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                provider_cost_usd: None,
+                computed_cost_usd: Some(peer.cost_usd),
+                cost_usd: peer.cost_usd,
+                cost_basis: crate::token_engine::ledger_cost_basis(&peer.model, peer.cost_usd, tokens).into(),
+                idempotency_key: Some(format!("direct:{stage_id}:{ts_utc}:ask_stage:{}", peer.model)),
+                thread_id: None,
+                origin: None,
+                speed: None,
+            })?;
+        }
+        // The stage model's own share: the totals less what the peers spent.
+        let input_tokens = (input_tokens - peer_spend.iter().map(|p| p.input_tokens as i64).sum::<i64>()).max(0);
+        let output_tokens = (output_tokens - peer_spend.iter().map(|p| p.output_tokens as i64).sum::<i64>()).max(0);
+        // A float residue is not spend: an unpriced stage model's share stays
+        // at exactly $0, so it keeps its 'unpriced' basis.
+        let own_cost = cost_usd - peer_spend.iter().map(|p| p.cost_usd).sum::<f64>();
+        let cost_usd = if own_cost > 1e-9 { own_cost } else { 0.0 };
         let tokens = input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens;
+        if !peer_spend.is_empty() && tokens == 0 && cost_usd == 0.0 {
+            return Ok(());
+        }
         // $0 with tokens on an attempt flagged `usage_unreported` (its
         // streamed tokens were all on message models with no price, e.g. an
         // unknown subagent model under a priced stage model): unknown, never
