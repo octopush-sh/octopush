@@ -34,6 +34,10 @@ The agent workflow is the product. The editor, terminal, diff and git tooling ex
 
 1. **The human directs, agents execute.** Checkpoints, the escape valve (`ask_director`) and
    review loops beat autonomy for its own sake. Never remove a human gate to look faster.
+   The one exception is a **First build** (#1310): a project born from a prompt or a template may
+   run without gates in between, because the human sets its budget before it starts, it runs inside
+   a sandbox that proves its boundary before each run, and it ends at one human decision (keep it,
+   or ask for changes). Every other pipeline, Greenfield included, keeps its gates.
 2. **Cost is a first-class signal, and it must be true.** Every execution path reports tokens,
    cost and savings. A model the app can't price must show as *unpriced*, never as free, and
    stay out of savings (rolling out with #250; Usage already flags unpriced calls).
@@ -229,3 +233,4 @@ changed. The PM decides `needs-owner` issues; you can answer them too.
 | 2026-11-26 | The owner delegates merging to the PM (§8): any PR in any repo, human-only areas included, after green CI and an independent adversarial review of the exact head, so parked work doesn't wait for the owner's time. The owner keeps new prices and Free/Pro boundaries, legal terms, new places user data goes, and promotion to stable |
 | 2026-11-26 | The Epiku lane runs on its schedule (builder on even UTC hours, reviewer on odd UTC hours, at :22) after its first manual build → review → merge cycle worked. Auto-merge stays off (`EPIKU_AUTOMERGE`): the PM merges approved Epiku PRs |
 | 2026-11-26 | Innovation and clean room, binding for every agent (§3.8–§3.9, §8; full text in `CLAUDE.md`): competitors show gaps, never the spec; every proposal names its edge or says "Parity"; complement the platforms and look ahead; nothing copied, compatible-license dependencies only, no other company's mark in a name we coin (plainly naming what we integrate with is fine), no logos, screenshots or disparagement. Model use: Opus 5.5 by default, Fable 5.2 only where it adds value, capped weekly by the PM |
+| 2026-11-28 | First build (#1310 slice B) is the one exception to §3.1: no gates in between, with a budget set before the run, a sandbox whose boundary is proven before each run, and one decision at the end (keep it, or ask for changes). It is Free and counts as one Direct run against Free's quota. Greenfield and every other pipeline keep their gates |
