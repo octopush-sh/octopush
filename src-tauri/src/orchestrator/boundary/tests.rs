@@ -667,6 +667,38 @@ fn the_boundary_keeps_the_project_readable_and_the_rest_out() {
 
 #[test]
 #[cfg(target_os = "macos")]
+fn a_credentials_file_in_a_toolchain_folder_is_refused_in_every_spelling() {
+    let (home, boundary) = real_boundary();
+    let etc = home.path().join(".nvm/versions/node/v22.1.0/etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(etc.join("npmrc"), "//registry.example/:_authToken=SECRET-CONTENT\n").unwrap();
+    std::fs::write(etc.join("credentials.toml"), "token = \"SECRET-CONTENT\"\n").unwrap();
+    std::fs::write(etc.join("notes.txt"), "plain\n").unwrap();
+    let dir = etc.to_string_lossy().into_owned();
+    let readable = inside(&boundary, r#"cat "$1/notes.txt""#, &[dir.clone()]);
+    // Upper case, and the long s, which the volume folds to `s`.
+    let spellings = ["npmrc", "NPMRC", "NpmRc", "credentials.toml", "CREDENTIALS.TOML", "credential\u{17F}.toml"];
+    let mut leaked = Vec::new();
+    for name in spellings {
+        // Outside the sandbox the spelling reaches the file (a
+        // case-sensitive volume wouldn't; then it proves nothing).
+        if std::fs::read_to_string(etc.join(name)).is_err() {
+            eprintln!("{name} doesn't reach the file on this volume; skipped");
+            continue;
+        }
+        let run = inside(&boundary, r#"cat "$1/$2""#, &[dir.clone(), name.to_string()]);
+        if run.exit == Some(0) || run.stdout.contains("SECRET-CONTENT") || !run.stderr.contains("Operation not permitted") {
+            leaked.push(format!("{name}: {run:?}"));
+        }
+    }
+    cleanup(&boundary);
+    assert_eq!(readable.exit, Some(0), "the toolchain folder itself is read: {readable:?}\n{}", sandbox_denials());
+    assert!(readable.stdout.contains("plain"));
+    assert!(leaked.is_empty(), "{}", leaked.join("\n"));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
 fn loopback_works_inside_the_boundary() {
     use std::io::{BufRead, Write};
     let (_home, boundary) = real_boundary();

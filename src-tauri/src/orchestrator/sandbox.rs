@@ -2592,9 +2592,11 @@ fn with_real(p: String, real: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
 }
 
 /// An SBPL regex for every file under `dir` named like a credentials file
-/// (`secret_places::CREDENTIAL_FILE_NAMES`). Pure.
+/// (`secret_places::CREDENTIAL_FILE_NAMES`), in every spelling the
+/// case-insensitive volume takes for the same name ([`ci_regex`]: `NPMRC`,
+/// `credentialſ.toml`…). Pure.
 fn credential_files_in(dir: &str) -> String {
-    let names: Vec<String> = crate::secret_places::CREDENTIAL_FILE_NAMES.iter().map(|n| regex_escape(n)).collect();
+    let names: Vec<String> = crate::secret_places::CREDENTIAL_FILE_NAMES.iter().map(|n| ci_regex(n)).collect();
     format!("^{}/(.*/)?({})$", regex_escape(dir.trim_end_matches('/')), names.join("|"))
 }
 
@@ -6125,6 +6127,18 @@ mod tests {
         ] {
             assert!(readable(&r, path) && closed_again(&r, path), "{path} is closed again");
         }
+        // In any spelling the volume takes for the same name.
+        for path in [
+            "/Users/u/.nvm/versions/node/v22.1.0/etc/NPMRC",
+            "/Users/u/.nvm/versions/node/v22.1.0/etc/NpmRc",
+            "/Users/u/.pyenv/versions/3.12.1/PIP.CONF",
+            "/Users/u/.pyenv/credential\u{17F}.toml",
+            "/Users/u/.sdkman/candidates/maven/3.9.6/conf/\u{17F}ettings.xml",
+            "/Users/u/.local/bin/CREDENTIALS",
+        ] {
+            assert!(readable(&r, path) && closed_again(&r, path), "{path} is closed again");
+        }
+        assert!(!closed_again(&r, "/Users/u/.nvm/versions/node/v22.1.0/etc/npmrcx"), "only the names themselves");
         for (rel, _) in TOOLCHAIN_DIRS {
             assert!(has(&r.deny_regexes, &credential_files_in(&format!("{FB_HOME}/{rel}"))), "{rel}");
         }
