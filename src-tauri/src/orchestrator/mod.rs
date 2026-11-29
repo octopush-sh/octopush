@@ -2568,6 +2568,8 @@ impl Orchestrator {
             }
             StageStatus::Done => {
                 // Auto-loop verdict decision runs BEFORE gated/checkpoint pause.
+                // Whether a First build decided to continue on its own.
+                let mut decided = false;
                 if Self::stage_has_auto_loop(stage) {
                     let remaining = stage.loop_iterations < stage.loop_max_iterations;
                     match verdict {
@@ -2600,47 +2602,61 @@ impl Orchestrator {
                                 return Ok(false);
                             }
                             // A First build carries on to the next stage, the
-                            // reviewer's open notes in that stage's input.
+                            // reviewer's open notes in that stage's input. It
+                            // falls through to the gate check below, so a
+                            // stage with a gate of its own still stops there
+                            // (it isn't offered the posture's decision at all).
                             let reason = format!(
                                 "the reviewer still asked for changes after {} of {} loops; its notes go on to the next stage",
                                 stage.loop_iterations, stage.loop_max_iterations
                             );
-                            if first_build && self.first_build_continue(run_id, stage, first_build::Park::LoopCapReached, &reason) {
-                                self.emit_run_update(run_id);
-                                return Ok(false);
+                            let continued = first_build
+                                && !stage.checkpoint
+                                && self.first_build_continue(run_id, stage, first_build::Park::LoopCapReached, &reason);
+                            if !continued {
+                                self.journal_notice(run_id, &stage.id, &format!(
+                                    "auto loop: changes requested but the loop cap is reached ({} of {} iterations used) — pausing at a gate for your decision",
+                                    stage.loop_iterations, stage.loop_max_iterations
+                                ));
+                                self.db.lock().set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
+                                self.emit_checkpoint(run_id, &stage.id, "decision");
+                                return Ok(true);
                             }
-                            self.journal_notice(run_id, &stage.id, &format!(
-                                "auto loop: changes requested but the loop cap is reached ({} of {} iterations used) — pausing at a gate for your decision",
-                                stage.loop_iterations, stage.loop_max_iterations
-                            ));
-                            self.db.lock().set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
-                            self.emit_checkpoint(run_id, &stage.id, "decision");
-                            return Ok(true);
+                            decided = true;
                         }
                         None => {
+                            // As above: a First build continues through the
+                            // gate check below.
                             let reason = "the review gave no verdict a machine can read; its notes go on to the next stage";
-                            if first_build && self.first_build_continue(run_id, stage, first_build::Park::NoVerdict, reason) {
-                                self.emit_run_update(run_id);
-                                return Ok(false);
+                            let continued = first_build
+                                && !stage.checkpoint
+                                && self.first_build_continue(run_id, stage, first_build::Park::NoVerdict, reason);
+                            if !continued {
+                                // Unparseable verdict → gate. Say WHY in the
+                                // journal — a silent downgrade from autonomous
+                                // to gated reads as a hang to the director.
+                                self.journal_notice(run_id, &stage.id,
+                                    "auto loop: the review produced no machine-readable verdict (no submit_verdict call or VERDICT line) — pausing at a gate for your decision");
+                                self.db.lock().set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
+                                self.emit_checkpoint(run_id, &stage.id, "decision");
+                                return Ok(true);
                             }
-                            // Unparseable verdict → gate. Say WHY in the
-                            // journal — a silent downgrade from autonomous
-                            // to gated reads as a hang to the director.
-                            self.journal_notice(run_id, &stage.id,
-                                "auto loop: the review produced no machine-readable verdict (no submit_verdict call or VERDICT line) — pausing at a gate for your decision");
-                            self.db.lock().set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
-                            self.emit_checkpoint(run_id, &stage.id, "decision");
-                            return Ok(true);
+                            decided = true;
                         }
                     }
                 }
-                // Existing gated/checkpoint handling (also handles auto Pass fall-through).
+                // Existing gated/checkpoint handling (also handles auto Pass
+                // fall-through, and a First build's own decisions above: every
+                // continue passes through here, so no gate is ever skipped).
                 if stage.checkpoint || Self::stage_has_gated_loop(stage) {
                     self.db
                         .lock()
                         .set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
                     self.emit_checkpoint(run_id, &stage.id, "decision");
                     return Ok(true);
+                }
+                if decided {
+                    self.emit_run_update(run_id);
                 }
                 Ok(false)
             }
@@ -3231,6 +3247,12 @@ impl Orchestrator {
         // the run (append, never reset) — recompute folds that in.
         self.recompute_run_cost(run_id)?;
         self.db.lock().reopen_run(run_id)?;
+        // A re-run of a first build goes step by step, and so does the rest
+        // of the run (#1318): the stages it reset get their gates back.
+        let posture = self.db.lock().run_posture(run_id)?;
+        if posture.as_deref() == Some(first_build::POSTURE) {
+            self.end_first_build(run_id, Some(stage_id), first_build::RERAN)?;
+        }
         self.emit_run_update(run_id);
         Ok(())
     }

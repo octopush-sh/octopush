@@ -77,11 +77,16 @@ pub const STEP_BY_STEP: &str = "You chose to take it step by step.";
 /// The reason turning the sandbox off gives.
 pub const SANDBOX_OFF: &str = "The sandbox was turned off.";
 
+/// Why a re-run ends the posture: a re-run is the director's own step,
+/// outside the one decision a first build ends at, and once a run has begun
+/// its project's newness is no longer judged (#1318).
+pub const RERAN: &str = "You re-ran a stage.";
+
 /// What a command that the sandbox refused is told, so the model stops
 /// trying.
 const SANDBOX_NOTE: &str = "(This command ran inside the first build's sandbox: it can write only in the project and \
-     its own cache and temp folders, it can't read keys or settings outside the project, and its only network is \
-     this Mac's localhost.)";
+     its own cache and temp folders, it can't read keys, tokens or keychains outside the project folder or any app's \
+     settings, and its only network is this Mac's localhost.)";
 
 /// The message of `e`, without the `other: ` its display adds.
 fn message(e: &AppError) -> String {
@@ -114,6 +119,23 @@ pub struct StageFacts {
     pub mcp_servers: usize,
 }
 
+/// Why a project born from a prompt or a template is no longer new (#1318).
+/// The `genesis_prompt:` marker says how a project was born and stays for
+/// good, so newness is judged on what the project holds now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grown {
+    /// Another run was made in it, in any of its workspaces. Judged before
+    /// every batch.
+    AnotherRun,
+    /// Its history goes past its first commit. Judged until the run begins.
+    LaterCommits,
+    /// Its folder holds a file its first commit doesn't (an ignored one
+    /// too), or one changed since. Judged until the run begins.
+    ChangedFiles,
+    /// Its folder or history can't be read, so newness can't be told.
+    Unreadable,
+}
+
 /// What the posture's eligibility is judged on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Facts {
@@ -121,6 +143,8 @@ pub struct Facts {
     pub first_build_crew: bool,
     /// Its project was born from a prompt or a template (`genesis_prompt:`).
     pub prompt_born: bool,
+    /// Why its project is no longer new, if it isn't ([`Grown`]).
+    pub grown: Option<Grown>,
     /// Its workspace is the project's own folder.
     pub main_workspace: bool,
     /// The workspace's mission is a build mission with the sandbox on.
@@ -141,6 +165,15 @@ pub fn refusal(facts: &Facts, need_budget: bool) -> Option<String> {
     }
     if !facts.prompt_born {
         return Some("A first build runs only on a new project made from a prompt or a template.".into());
+    }
+    if let Some(grown) = facts.grown {
+        let why = match grown {
+            Grown::AnotherRun => "this one already has another run",
+            Grown::LaterCommits => "this one has commits after its first",
+            Grown::ChangedFiles => "this one has files that aren't in its first commit",
+            Grown::Unreadable => "Octopush can't tell whether this one still is",
+        };
+        return Some(format!("A first build runs only on a new project, and {why}."));
     }
     if !facts.main_workspace {
         return Some("A first build runs only in the new project's own folder.".into());
@@ -199,21 +232,35 @@ fn same_folder(a: &str, b: &str) -> bool {
 pub fn facts(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult<Option<Facts>> {
     let Some(run) = db.get_run(run_id)? else { return Ok(None) };
     let first_build_crew = db.is_first_build_pipeline(&run.pipeline_id)?;
-    let (prompt_born, main_workspace) = match db.get_workspace(&run.workspace_id)? {
+    let rows = db.list_run_stages(run_id)?;
+    let began = rows.iter().any(|s| s.started_at.is_some()) || began_under_proof(&db.first_build_journal(run_id)?);
+    let (prompt_born, grown, main_workspace) = match db.get_workspace(&run.workspace_id)? {
         Some(ws) => {
             let born = db.meta_get(&format!("genesis_prompt:{}", ws.project_id))?.is_some();
-            let main = match (db.get_project(&ws.project_id)?, ws.worktree_path.as_deref()) {
+            let project = db.get_project(&ws.project_id)?;
+            let main = match (project.as_ref(), ws.worktree_path.as_deref()) {
                 (Some(project), Some(path)) => same_folder(&project.path, path),
                 _ => false,
             };
-            (born, main)
+            // Once the run has begun, its folder and history hold the crew's
+            // own work; another run is refused whenever it appears.
+            let grown = if db.project_has_other_run(&ws.project_id, run_id)? {
+                Some(Grown::AnotherRun)
+            } else if began {
+                None
+            } else {
+                match &project {
+                    Some(project) => grown_since_genesis(Path::new(&project.path)),
+                    None => Some(Grown::Unreadable),
+                }
+            };
+            (born, grown, main)
         }
-        None => (false, false),
+        None => (false, None, false),
     };
     let sandboxed = db
         .active_mission_for_workspace(&run.workspace_id)?
         .is_some_and(|m| m.intent == "build" && m.git_isolation == "worktree" && m.exec_isolation == "sandbox");
-    let rows = db.list_run_stages(run_id)?;
     let final_gate = rows.iter().max_by_key(|s| s.position).is_some_and(|s| s.checkpoint);
     let mut stages = Vec::new();
     for s in rows {
@@ -228,7 +275,50 @@ pub fn facts(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult<
             mcp_servers: db.get_stage_mcp_servers(&s.id)?.len(),
         });
     }
-    Ok(Some(Facts { first_build_crew, prompt_born, main_workspace, sandboxed, budget: run.budget_usd, final_gate, stages }))
+    Ok(Some(Facts { first_build_crew, prompt_born, grown, main_workspace, sandboxed, budget: run.budget_usd, final_gate, stages }))
+}
+
+/// Whether the journal holds a boundary that was proven: one is recorded
+/// right before a stage starts under it, so the run has begun. Pure.
+fn began_under_proof(entries: &[String]) -> bool {
+    entries.iter().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).any(|v| {
+        v.get("kind").and_then(Value::as_str) == Some("boundary") && v.get("proven").and_then(Value::as_bool) == Some(true)
+    })
+}
+
+/// Whether the project in `folder` is still as its genesis left it (#1318):
+/// one commit, and a folder that holds nothing that commit doesn't, ignored
+/// files included, and nothing changed since. `None` when it is. A folder
+/// git can't read, or whose repository isn't its own, is
+/// [`Grown::Unreadable`]: the posture fails closed. Finder's `.DS_Store`
+/// notes don't count (Finder writes them whenever the folder is looked at).
+pub fn grown_since_genesis(folder: &Path) -> Option<Grown> {
+    // `open` doesn't look in the folders above: the repository is the
+    // folder's own or there is none.
+    let Ok(repo) = git2::Repository::open(folder) else { return Some(Grown::Unreadable) };
+    let own = repo.workdir().is_some_and(|w| same_folder(&w.to_string_lossy(), &folder.to_string_lossy()));
+    if !own {
+        return Some(Grown::Unreadable);
+    }
+    let head = match repo.head().and_then(|h| h.peel_to_commit()) {
+        Ok(head) => head,
+        Err(_) => return Some(Grown::Unreadable),
+    };
+    if head.parent_count() > 0 {
+        return Some(Grown::LaterCommits);
+    }
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true)
+        .include_ignored(true)
+        .recurse_untracked_dirs(false)
+        .recurse_ignored_dirs(false)
+        .exclude_submodules(false);
+    let statuses = match repo.statuses(Some(&mut opts)) {
+        Ok(statuses) => statuses,
+        Err(_) => return Some(Grown::Unreadable),
+    };
+    let finder_note = |path: &str| path.trim_end_matches('/').rsplit('/').next() == Some(".DS_Store");
+    statuses.iter().any(|entry| !entry.path().is_some_and(finder_note)).then_some(Grown::ChangedFiles)
 }
 
 /// [`refusal`] for run `run_id` as stored now, priced by the model catalog.
@@ -480,7 +570,7 @@ pub fn not_offered(name: &str) -> String {
 /// The refusal a confined write gives (#1318): it names the path as asked
 /// and nothing else, not what is there and not whether anything is.
 pub fn write_refusal(path: &str) -> String {
-    format!("Refused by the sandbox: {path} is outside what this stage can write (the project folder, apart from its .git).")
+    format!("Refused by the sandbox: {path} is outside what this stage can write (the project folder, apart from any .git in it).")
 }
 
 /// The roots a confined write checks against: `roots` as given and as
@@ -495,15 +585,36 @@ fn write_roots_for(workspace: &Path, roots: &[String]) -> Vec<PathBuf> {
     all
 }
 
-/// Whether `real` is in one of `roots`' `.git`.
-fn in_git(real: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| real.starts_with(r.join(".git")))
+/// Whether `name` is `.git` as the volume compares names
+/// (`name_fold::fold`, #1270): `.GIT`, `.Git` and every other spelling that
+/// folds the same name the same entry.
+fn is_git_name(name: &std::ffi::OsStr) -> bool {
+    crate::name_fold::fold(&name.to_string_lossy()) == ".git"
 }
 
-/// Whether a write of `path` (joined to `workspace` unless absolute) lands,
-/// as far as it exists, inside `roots` and outside their `.git`. Metadata
-/// only, nothing is made; the open that follows checks again.
+/// Whether `path`, below a root of `roots` that holds it, passes through a
+/// `.git` at any depth (#1318). The first build's profile denies writes
+/// under every `.git` in the project, nested ones too: a repository planted
+/// in a subfolder (`sub/.git/config`, `sub/.git/hooks/…`, or a `sub/.git`
+/// file pointing elsewhere) would run its config or hooks unsandboxed the
+/// next time git looks there. The in-process writes refuse the same paths,
+/// so they are never weaker than the proven profile.
+fn in_git(path: &Path, roots: &[PathBuf]) -> bool {
+    use std::path::Component;
+    roots.iter().any(|r| {
+        path.strip_prefix(r)
+            .is_ok_and(|rest| rest.components().any(|c| matches!(c, Component::Normal(n) if is_git_name(n))))
+    })
+}
+
+/// Whether a write of `path` (joined to `workspace` unless absolute) names
+/// no `.git` on the way and lands, as far as it exists, inside `roots` and
+/// outside every `.git` in them. Metadata only, nothing is made; the open
+/// that follows checks again.
 fn write_target_inside(workspace: &Path, path: &str, roots: &[PathBuf]) -> bool {
+    if in_git(&workspace.join(path), roots) {
+        return false;
+    }
     match crate::chat_engine::confined_read_target(workspace, path, roots) {
         Ok(target) => !in_git(&target, roots),
         Err(_) => false,
@@ -513,7 +624,7 @@ fn write_target_inside(workspace: &Path, path: &str, roots: &[PathBuf]) -> bool 
 /// Why a confined write didn't open its file.
 #[derive(Debug)]
 pub enum Open {
-    /// Outside the roots, in a `.git`, behind a link that leads out or
+    /// Outside the roots, in or named a `.git` (at any depth), behind a link that leads out or
     /// doesn't resolve, or a file with other names too (a hard link).
     Refused,
     /// Inside, but it failed: a folder where a file was asked, a file to
@@ -591,7 +702,7 @@ fn open_folder(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Refused unless where the system says the open `dir` is lies inside
-/// `roots` and outside their `.git`.
+/// `roots` and outside every `.git` in them.
 #[cfg(unix)]
 fn check_folder(dir: &std::fs::File, roots: &[PathBuf]) -> Result<(), Open> {
     match crate::chat_engine::opened_path(dir) {
@@ -617,8 +728,8 @@ fn step_into(dir: &std::fs::File, name: &std::ffi::OsStr, create: bool) -> Resul
     }
 }
 
-/// Refused unless the open `file` is inside `roots`, outside their `.git`,
-/// and has no other name (a hard link would write a file elsewhere); it must
+/// Refused unless the open `file` is inside `roots`, outside every `.git`
+/// in them, and has no other name (a hard link would write a file elsewhere); it must
 /// be a regular file.
 #[cfg(unix)]
 fn check_file(file: &std::fs::File, roots: &[PathBuf]) -> Result<(), Open> {
@@ -690,7 +801,9 @@ fn open_leaf(dir: &std::fs::File, name: &std::ffi::OsStr, roots: &[PathBuf], cre
 /// The walk starts at the root the path is under and opens each folder
 /// relative to the last one; after every step the system says where the
 /// descriptor is (`F_GETPATH`), and the walk is refused the moment that is
-/// outside `roots` or inside their `.git`. Missing folders are made (when
+/// outside `roots` or inside a `.git` at any depth (a step or a file named
+/// `.git`, in any spelling the volume folds to it, is refused before it is
+/// opened or made). Missing folders are made (when
 /// `create`) only inside a folder already checked, never through a link. The
 /// file is made new or opened without following a link (a link inside the
 /// roots is followed to its target only when that is inside too), then
@@ -719,11 +832,17 @@ pub fn open_for_write(workspace: &Path, path: &str, roots: &[PathBuf], create: b
             Component::ParentDir => {
                 open_at(&dir, std::ffi::OsStr::new(".."), libc::O_RDONLY | libc::O_DIRECTORY, 0).map_err(|_| Open::Refused)?
             }
+            // A `.git` is refused by name before anything is opened or made
+            // in it, so a refused walk never leaves an empty one behind.
+            Component::Normal(name) if is_git_name(name) => return Err(Open::Refused),
             Component::Normal(name) => step_into(&dir, name, create)?,
             Component::RootDir | Component::Prefix(_) => return Err(Open::Refused),
         };
         check_folder(&next, roots)?;
         dir = next;
+    }
+    if is_git_name(&name) {
+        return Err(Open::Refused);
     }
     open_leaf(&dir, &name, roots, create)
 }

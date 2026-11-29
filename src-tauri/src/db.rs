@@ -6605,6 +6605,19 @@ impl Db {
         Ok(())
     }
 
+    /// Whether project `project_id` holds a run other than `run_id`, in any
+    /// of its workspaces and in any state (#1318): a first build runs only
+    /// on a project with no other run.
+    pub fn project_has_other_run(&self, project_id: &str, run_id: &str) -> AppResult<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM runs r JOIN workspaces w ON w.id = r.workspace_id
+             WHERE w.project_id = ?1 AND r.id != ?2",
+            params![project_id, run_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// The run's journal entries a first build reads back (#1318): its
     /// boundary proofs and its own notices (`firstBuild`), oldest first. A
     /// match is checked again by the parser, so a crew's text that happens

@@ -24,6 +24,7 @@ fn eligible() -> Facts {
     Facts {
         first_build_crew: true,
         prompt_born: true,
+        grown: None,
         main_workspace: true,
         sandboxed: true,
         budget: Some(2.0),
@@ -42,6 +43,15 @@ fn a_first_build_runs_on_its_own_only_when_every_fact_holds() {
     };
     assert!(refused(&|f| f.first_build_crew = false).contains("First build crew"));
     assert!(refused(&|f| f.prompt_born = false).contains("made from a prompt or a template"));
+    for (grown, why) in [
+        (Grown::AnotherRun, "already has another run"),
+        (Grown::LaterCommits, "commits after its first"),
+        (Grown::ChangedFiles, "files that aren't in its first commit"),
+        (Grown::Unreadable, "can't tell whether this one still is"),
+    ] {
+        let text = refused(&|f| f.grown = Some(grown));
+        assert!(text.starts_with("A first build runs only on a new project, and ") && text.contains(why), "{text}");
+    }
     assert!(refused(&|f| f.main_workspace = false).contains("own folder"));
     assert!(refused(&|f| f.sandboxed = false).contains("sandbox is off"));
     assert!(refused(&|f| f.final_gate = false).contains("ends at one decision"));
@@ -163,11 +173,52 @@ fn open_db() -> (tempfile::NamedTempFile, Db) {
     (tmp, db)
 }
 
-/// A project born from a prompt, as genesis makes it: its main workspace,
-/// a build mission with the sandbox on, and the genesis marker.
+/// A project born from a prompt, as genesis makes it: a repository with
+/// its baseline commit (holding what `folder` holds already), its main
+/// workspace, a build mission with the sandbox on, and the genesis marker.
 fn genesis(db: &Db, folder: &Path) -> String {
+    crate::git_ops::init_repo(folder).unwrap();
+    crate::git_ops::ensure_initial_commit(folder).unwrap();
     crate::commands::insert_new_project(db, "p1", "proj", &folder.to_string_lossy(), Some("a page for a bakery")).unwrap();
     db.list_workspaces("p1").unwrap()[0].id.clone()
+}
+
+/// Write `name` in `folder` and commit it on top of HEAD.
+fn commit(folder: &Path, name: &str, content: &str) {
+    std::fs::write(folder.join(name), content).unwrap();
+    let repo = git2::Repository::open(folder).unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new(name)).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("sample-person", "sample@localhost").unwrap();
+    let parent = repo.head().unwrap().peel_to_commit().unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "more", &tree, &[&parent]).unwrap();
+}
+
+/// Make git ignore `lines` in `folder` without a commit.
+fn exclude(folder: &Path, lines: &str) {
+    std::fs::create_dir_all(folder.join(".git/info")).unwrap();
+    std::fs::write(folder.join(".git/info/exclude"), lines).unwrap();
+}
+
+fn greenfield_id(db: &Db) -> String {
+    db.list_pipelines().unwrap().into_iter().find(|p| p.name == "Greenfield" && p.is_builtin).unwrap().id
+}
+
+/// What a first build on a project born in a folder holding `seed`, then
+/// changed by `after`, is refused for, if anything.
+fn first_build_refusal(seed: &[(&str, &str)], after: &dyn Fn(&Db, &Path, &str)) -> Option<String> {
+    let (_tmp, db) = open_db();
+    let folder = tempfile::tempdir().unwrap();
+    for (name, content) in seed {
+        std::fs::write(folder.path().join(name), content).unwrap();
+    }
+    let ws = genesis(&db, folder.path());
+    after(&db, folder.path(), &ws);
+    let pid = db.first_build_pipeline_id().unwrap().unwrap();
+    let run = db.create_first_build_run(&ws, &pid, "t", None, &[], &[]).unwrap();
+    refusal_for_run(&db, &run, false, None).unwrap()
 }
 
 #[test]
@@ -282,6 +333,90 @@ fn a_project_that_wasnt_born_from_a_prompt_gets_no_first_build() {
     assert!(why.contains("made from a prompt"), "{why}");
 }
 
+/// The genesis marker stays for good, so a first build judges newness on
+/// what the project holds now (#1318): an old prompt-born project that has
+/// grown, a key file added by hand included, gets none.
+#[test]
+fn a_project_that_grew_since_its_genesis_gets_no_first_build() {
+    let seed = [("index.html", "<p>hi</p>")];
+    assert_eq!(first_build_refusal(&seed, &|_, _, _| {}), None, "as genesis left it");
+    // Finder's notes don't count.
+    assert_eq!(first_build_refusal(&seed, &|_, f, _| std::fs::write(f.join(".DS_Store"), "x").unwrap()), None);
+
+    let another = first_build_refusal(&seed, &|db, _, ws| {
+        db.create_run(ws, &greenfield_id(db), "t", None, None, &[]).unwrap();
+    });
+    assert_eq!(another.as_deref(), Some("A first build runs only on a new project, and this one already has another run."));
+
+    let committed = first_build_refusal(&seed, &|_, f, _| commit(f, "app.js", "x"));
+    assert_eq!(committed.as_deref(), Some("A first build runs only on a new project, and this one has commits after its first."));
+
+    let changed: [&dyn Fn(&Db, &Path, &str); 5] = [
+        &|_, f, _| std::fs::write(f.join(".env"), "KEY=sample").unwrap(),
+        // Ignored files count too: git ignoring a key file doesn't make it new.
+        &|_, f, _| {
+            exclude(f, ".env\n");
+            std::fs::write(f.join(".env"), "KEY=sample").unwrap();
+        },
+        &|_, f, _| {
+            exclude(f, "secrets/\n");
+            std::fs::create_dir_all(f.join("secrets")).unwrap();
+            std::fs::write(f.join("secrets/key.pem"), "sample").unwrap();
+        },
+        &|_, f, _| std::fs::write(f.join("index.html"), "<p>changed</p>").unwrap(),
+        &|_, f, _| std::fs::remove_file(f.join("index.html")).unwrap(),
+    ];
+    for (i, after) in changed.iter().enumerate() {
+        let why = first_build_refusal(&seed, *after);
+        assert_eq!(why.as_deref(), Some("A first build runs only on a new project, and this one has files that aren't in its first commit."), "case {i}");
+    }
+}
+
+#[test]
+fn a_project_whose_repository_cant_be_read_gets_no_first_build() {
+    // Born from a prompt, but its folder holds no repository of its own (one
+    // in the folder above doesn't count).
+    let (_tmp, db) = open_db();
+    let above = tempfile::tempdir().unwrap();
+    crate::git_ops::init_repo(above.path()).unwrap();
+    let folder = above.path().join("proj");
+    std::fs::create_dir_all(&folder).unwrap();
+    crate::commands::insert_new_project(&db, "p1", "proj", &folder.to_string_lossy(), Some("a page")).unwrap();
+    let ws = db.list_workspaces("p1").unwrap()[0].id.clone();
+    let pid = db.first_build_pipeline_id().unwrap().unwrap();
+    let run = db.create_first_build_run(&ws, &pid, "t", None, &[], &[]).unwrap();
+    let why = refusal_for_run(&db, &run, false, None).unwrap().unwrap();
+    assert!(why.contains("can't tell whether this one still is"), "{why}");
+}
+
+/// Once the run has begun, the folder and history hold the crew's own work;
+/// another run is still refused whenever it appears.
+#[test]
+fn once_a_first_build_began_its_own_work_is_not_growth() {
+    let (_tmp, db) = open_db();
+    let folder = tempfile::tempdir().unwrap();
+    let ws = genesis(&db, folder.path());
+    let pid = db.first_build_pipeline_id().unwrap().unwrap();
+    let run = db.create_first_build_run(&ws, &pid, "t", None, &[], &[]).unwrap();
+    let stages = db.list_run_stages(&run).unwrap();
+    db.set_run_stage_status(&stages[0].id, "running").unwrap();
+    std::fs::write(folder.path().join("STACK.md"), "plain HTML").unwrap();
+    commit(folder.path(), "index.html", "<p>hi</p>");
+    assert_eq!(refusal_for_run(&db, &run, false, None).unwrap(), None);
+    db.create_run(&ws, &greenfield_id(&db), "t", None, None, &[]).unwrap();
+    let why = refusal_for_run(&db, &run, false, None).unwrap().unwrap();
+    assert!(why.contains("already has another run"), "{why}");
+}
+
+#[test]
+fn a_proven_boundary_in_the_journal_means_the_run_began() {
+    let proven = serde_json::json!({"kind": "boundary", "proven": true}).to_string();
+    let unproven = serde_json::json!({"kind": "boundary", "proven": false}).to_string();
+    let other = serde_json::json!({"kind": "notice", "firstBuild": "continued", "proven": true}).to_string();
+    assert!(began_under_proof(&[unproven.clone(), proven]));
+    assert!(!began_under_proof(&[unproven, other, "not json".into()]));
+}
+
 // ─── Confined writes ──────────────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -381,6 +516,67 @@ fn the_projects_git_folder_is_not_written() {
     }
     assert_eq!(std::fs::read_to_string(f.ws.join(".git/config")).unwrap(), "[core]\n");
     assert!(!f.ws.join(".git/hooks").exists());
+}
+
+#[test]
+fn a_git_name_is_read_as_the_volume_folds_it() {
+    for name in [".git", ".GIT", ".Git", ".gIT"] {
+        assert!(is_git_name(std::ffi::OsStr::new(name)), "{name}");
+    }
+    for name in [".gitignore", ".github", "git", ".git.bak", "x.git"] {
+        assert!(!is_git_name(std::ffi::OsStr::new(name)), "{name}");
+    }
+}
+
+/// The first build's profile denies writes under every `.git` in the
+/// project, not only the root's: the in-process writes are never weaker. A
+/// repository planted in a subfolder would run its config or hooks outside
+/// the sandbox the next time git looks there.
+#[cfg(unix)]
+#[test]
+fn a_git_folder_at_any_depth_and_in_any_spelling_is_not_written() {
+    let f = folders();
+    std::fs::create_dir_all(f.ws.join("sub/.git")).unwrap();
+    std::fs::write(f.ws.join("sub/.git/config"), "[core]\n").unwrap();
+    std::os::unix::fs::symlink(f.ws.join("sub/.git"), f.ws.join("pointer")).unwrap();
+    for path in [
+        "sub/.git/config",
+        "sub/.git/hooks/pre-commit",
+        "fresh/.git/config",
+        "fresh/.GIT/hooks/post-checkout",
+        "deep/er/.Git/HEAD",
+        "sub/.git",
+        "other/.git",
+        "./sub/./.git/config",
+        "sub/.git/../x.txt",
+        "pointer/config",
+        "pointer/hooks/pre-commit",
+    ] {
+        let done = write_confined(&f.ws, path, "x", &f.roots);
+        assert!(!done.ok && done.refused.is_some(), "{path}: {done:?}");
+        assert_eq!(done.text, write_refusal(path), "{path}");
+    }
+    let hooks_path = serde_json::json!({"old_string": "[core]", "new_string": "[core]\n\thooksPath = /tmp"});
+    for path in ["sub/.git/config", "sub/.GIT/config", "pointer/config"] {
+        let edit = edit_confined(&f.ws, path, &hooks_path, &f.roots);
+        assert!(!edit.ok && edit.refused.is_some(), "{path}: {edit:?}");
+    }
+    assert_eq!(std::fs::read_to_string(f.ws.join("sub/.git/config")).unwrap(), "[core]\n");
+    for planted in ["sub/.git/hooks", "fresh", "deep", "other", "sub/x.txt"] {
+        assert!(!f.ws.join(planted).exists(), "{planted}");
+    }
+
+    // The walk itself refuses too, without the check ahead of it: a step or a
+    // file named `.git` is refused before anything is opened or made in it,
+    // and a link into one is refused where the descriptor says it is.
+    for (path, create) in [("walk/.git/config", true), ("walk/.GIT", true), ("pointer/config", false)] {
+        assert!(matches!(open_for_write(&f.ws, path, &f.roots, create), Err(Open::Refused)), "{path}");
+    }
+    assert!(!f.ws.join("walk/.git").exists() && !f.ws.join("walk/.GIT").exists());
+
+    // Names that only start like it are ordinary files.
+    assert!(write_confined(&f.ws, "sub/.gitignore", "target\n", &f.roots).ok);
+    assert!(write_confined(&f.ws, ".github/workflows/ci.yml", "on: push\n", &f.roots).ok);
 }
 
 #[cfg(unix)]
@@ -614,6 +810,43 @@ async fn a_review_without_a_verdict_continues() {
     assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
     assert_eq!(d.statuses(), ["done", "done", "done", "done", "awaiting_checkpoint"]);
     assert_eq!(d.tally().auto_decisions, 1);
+}
+
+/// The posture's decisions fall through to the gate check, so a stage with
+/// a gate of its own stops there: no decision of the posture skips a gate.
+#[tokio::test]
+async fn a_review_with_a_gate_of_its_own_stops_at_it() {
+    for verdict in [Some(ReviewVerdict::ChangesRequested), None] {
+        let given = verdict.clone();
+        let d = first_build(
+            2.0,
+            proof(true),
+            Box::new(move |stage: &StageSpec, _n: usize| {
+                let verdict = if stage.role == "code_review" { given.clone() } else { None };
+                outcome(StageStatus::Done, "notes", verdict, None)
+            }),
+        );
+        let review = d.stage(3).id;
+        d.db.lock().apply_run_stage_patch(&review, Some(true), None, None, None, None).unwrap();
+        assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+        assert_eq!(d.statuses(), ["done", "done", "done", "awaiting_checkpoint", "pending"], "{verdict:?}");
+        let texts: Vec<String> = d.journal(3).iter().filter_map(|e| e["text"].as_str().map(str::to_string)).collect();
+        assert!(!texts.iter().any(|t| t.contains("its notes go on to the next stage")), "{verdict:?}: {texts:?}");
+    }
+}
+
+/// A re-run is the director's own step: the posture ends, and the stages it
+/// reset wait for the director (#1318).
+#[tokio::test]
+async fn a_rerun_goes_step_by_step() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    let increment = d.stage(2).id;
+    assert_eq!(d.orch.rerun_from_stage(&d.run, &increment, None).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.db.lock().run_posture(&d.run).unwrap(), None);
+    assert_eq!(d.statuses(), ["done", "done", "awaiting_checkpoint", "pending", "pending"]);
+    let texts: Vec<String> = d.journal(2).iter().filter_map(|e| e["text"].as_str().map(str::to_string)).collect();
+    assert!(texts.iter().any(|t| t.starts_with(RERAN)), "{texts:?}");
 }
 
 #[tokio::test]
