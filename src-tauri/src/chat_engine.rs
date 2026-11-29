@@ -4496,7 +4496,7 @@ impl ChatEngine {
 
     /// Tell the panel about every change to a conversation's background
     /// processes (#1160), from wherever it happens.
-    fn wire_procs(&self, app: &AppHandle) {
+    pub(crate) fn wire_procs(&self, app: &AppHandle) {
         let lists = app.clone();
         self.procs.set_notify(Arc::new(move |workspace_id: &str, thread_id: &str, processes| {
             let _ = lists.emit(

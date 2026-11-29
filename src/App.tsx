@@ -77,6 +77,8 @@ import { UpdateNotifier } from "./components/UpdateNotifier";
 import { WhatsNewHost } from "./components/WhatsNewHost";
 import { CrewImportHost } from "./components/CrewImportSheet";
 import { useCrewImportStore } from "./stores/crewImportStore";
+import { OpenItHost } from "./components/OpenItDialog";
+import { useRunRecipeStore } from "./stores/runRecipeStore";
 import { Settings } from "./components/Settings";
 import { useProjectStore } from "./stores/projectStore";
 import { useCollisionStore } from "./stores/collisionStore";
@@ -3123,6 +3125,7 @@ function App() {
         onOpenPullRequest={
           activeWorkspaceId ? () => usePrStore.getState().openComposer(activeWorkspaceId) : undefined
         }
+        onOpenIt={activeWorkspaceId ? () => useRunRecipeStore.getState().open(activeWorkspaceId) : undefined}
         talk={
           activeWorkspaceId
             ? {
@@ -3749,6 +3752,9 @@ function App() {
       </ErrorBoundary>
       <ErrorBoundary surface="Crew import" variant="overlay" onDismiss={() => useCrewImportStore.getState().close()}>
         <CrewImportHost />
+      </ErrorBoundary>
+      <ErrorBoundary surface="Open it" variant="overlay" onDismiss={() => useRunRecipeStore.getState().close()}>
+        <OpenItHost />
       </ErrorBoundary>
       <ErrorBoundary surface="Run history" variant="overlay" onDismiss={() => useHistoryStore.getState().close()}>
         <HistorySheet />

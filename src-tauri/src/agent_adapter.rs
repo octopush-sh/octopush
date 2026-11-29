@@ -794,12 +794,7 @@ impl ClaudeLoginProbe {
 /// RFC 3339 text and epoch seconds or milliseconds are all accepted. Text
 /// around the object (a stderr warning) is skipped.
 pub fn parse_claude_auth_status(output: &str) -> ClaudeLoginProbe {
-    let object = || -> Option<serde_json::Value> {
-        let start = output.find('{')?;
-        let end = output.rfind('}')?;
-        serde_json::from_str(output.get(start..=end)?).ok()
-    };
-    let Some(v) = object() else { return ClaudeLoginProbe::Unknown };
+    let Some(v) = auth_status_object(output) else { return ClaudeLoginProbe::Unknown };
     if v.get("loggedIn").and_then(serde_json::Value::as_bool) == Some(false) {
         return ClaudeLoginProbe::SignedOut;
     }
@@ -809,19 +804,74 @@ pub fn parse_claude_auth_status(output: &str) -> ClaudeLoginProbe {
     }
 }
 
+/// `claude auth status --json`'s `loggedIn`: whether Claude Code is signed
+/// in, on every CLI that has the command (older ones never send
+/// `loginExpiresAt`, so [`parse_claude_auth_status`] can't tell). `None` when
+/// the answer isn't the object or the field isn't a boolean. Text around the
+/// object is skipped.
+pub fn parse_claude_logged_in(output: &str) -> Option<bool> {
+    auth_status_object(output)?.get("loggedIn")?.as_bool()
+}
+
+/// The JSON object in `claude auth status --json`'s output, if any.
+fn auth_status_object(output: &str) -> Option<serde_json::Value> {
+    let start = output.find('{')?;
+    let end = output.rfind('}')?;
+    serde_json::from_str(output.get(start..=end)?).ok()
+}
+
+/// What one `claude auth status --json` said, for the first-run "Use Claude
+/// Code" check (`connection`): whether the CLI was found, whether it timed
+/// out, `loggedIn` (`None`: not known) and the sign-in end it reported. The
+/// rest of what it printed (the account, the plan) is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaudeSignIn {
+    pub found: bool,
+    pub timed_out: bool,
+    pub logged_in: Option<bool>,
+    pub login: ClaudeLoginProbe,
+}
+
+impl ClaudeSignIn {
+    /// Read a finished `claude auth status --json` probe. Pure.
+    pub fn from_probe(probe: crate::readiness::Probe) -> Self {
+        use crate::readiness::Probe;
+        let unknown = ClaudeLoginProbe::Unknown;
+        match probe {
+            Probe::Missing => Self { found: false, timed_out: false, logged_in: None, login: unknown },
+            Probe::TimedOut => Self { found: true, timed_out: true, logged_in: None, login: unknown },
+            Probe::Exited { output, .. } => Self {
+                found: true,
+                timed_out: false,
+                logged_in: parse_claude_logged_in(&output),
+                login: parse_claude_auth_status(&output),
+            },
+        }
+    }
+}
+
 /// `claude auth status --json` with the login-shell PATH and environment the
 /// CLI stages use, through the Readiness probe runner (output capped, its
 /// process group SIGTERMed then SIGKILLed after
-/// [`CLAUDE_AUTH_STATUS_TIMEOUT`], left running at quit). What it prints (the
-/// account too) stays in memory: only the date and whether it is signed in
-/// are kept.
-pub fn probe_claude_login() -> ClaudeLoginProbe {
-    use crate::readiness::{local_command, run_probe_terminating, Probe};
+/// [`CLAUDE_AUTH_STATUS_TIMEOUT`], left running at quit).
+fn run_claude_auth_status() -> crate::readiness::Probe {
+    use crate::readiness::{local_command, run_probe_terminating};
     let cmd = local_command("claude", &CLAUDE_AUTH_STATUS_ARGS);
-    match run_probe_terminating(cmd, CLAUDE_AUTH_STATUS_TIMEOUT, CLAUDE_AUTH_STATUS_TERM_GRACE, CLAUDE_AUTH_STATUS_ON_QUIT) {
-        Probe::Exited { output, .. } => parse_claude_auth_status(&output),
-        Probe::Missing | Probe::TimedOut => ClaudeLoginProbe::Unknown,
-    }
+    run_probe_terminating(cmd, CLAUDE_AUTH_STATUS_TIMEOUT, CLAUDE_AUTH_STATUS_TERM_GRACE, CLAUDE_AUTH_STATUS_ON_QUIT)
+}
+
+/// [`run_claude_auth_status`], read for the Readiness card. What it prints
+/// (the account too) stays in memory: only the date and whether it is signed
+/// in are kept.
+pub fn probe_claude_login() -> ClaudeLoginProbe {
+    ClaudeSignIn::from_probe(run_claude_auth_status()).login
+}
+
+/// [`run_claude_auth_status`], read for the first-run "Use Claude Code"
+/// check: the same command, bounds and rule as [`probe_claude_login`], also
+/// keeping `loggedIn`.
+pub fn probe_claude_sign_in() -> ClaudeSignIn {
+    ClaudeSignIn::from_probe(run_claude_auth_status())
 }
 
 // ─── Managed `modelPricing` (#1111) ─────────────────────────────────────

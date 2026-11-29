@@ -19,7 +19,7 @@
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
-//! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status` |
+//! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
 
 use serde_json::Value;
@@ -1980,6 +1980,46 @@ fn auth_status_signed_out_is_told_apart_from_unknown() {
     }
     for text in ["", "Logged in using claude.ai", "Not logged in", "error: unknown command 'auth'", "} {", "{not json}"] {
         assert_eq!(parse(text), Unknown, "{text:?}");
+    }
+}
+
+/// The first-run "Use Claude Code" check (#1319) reads `loggedIn` itself: an
+/// older CLI that never says when the sign-in ends is still signed in.
+#[test]
+fn auth_status_logged_in_is_read_on_every_cli() {
+    use crate::agent_adapter::{parse_claude_logged_in as logged_in, ClaudeLoginProbe, ClaudeSignIn};
+    use crate::readiness::Probe;
+    let rec = synthesized(AUTH_STATUS_VERSION);
+    assert_eq!(logged_in(&rec.text("auth-status/signed-in.json")), Some(true));
+    assert_eq!(logged_in(&rec.text("auth-status/no-login-expires-at.json")), Some(true), "no end date, still signed in");
+    assert_eq!(logged_in(&rec.text("auth-status/signed-out.json")), Some(false));
+    // A warning on stderr (joined after stdout) doesn't hide it.
+    assert_eq!(logged_in(&format!("{}\nwarning: something\n", rec.text("auth-status/signed-in.json"))), Some(true));
+
+    let exited = |rel: &str, success: bool| Probe::Exited { success, output: rec.text(rel) };
+    let older = ClaudeSignIn::from_probe(exited("auth-status/no-login-expires-at.json", true));
+    assert_eq!(older, ClaudeSignIn { found: true, timed_out: false, logged_in: Some(true), login: ClaudeLoginProbe::Unknown });
+    let out = ClaudeSignIn::from_probe(exited("auth-status/signed-out.json", false));
+    assert_eq!((out.logged_in, out.login), (Some(false), ClaudeLoginProbe::SignedOut));
+    let want = chrono::DateTime::parse_from_rfc3339("2026-12-12T09:00:00Z").unwrap().timestamp();
+    let signed_in = ClaudeSignIn::from_probe(exited("auth-status/signed-in.json", true));
+    assert_eq!((signed_in.logged_in, signed_in.login), (Some(true), ClaudeLoginProbe::SignedIn(want)));
+
+    // Not found, or no answer in time: nothing is known, and they are told apart.
+    let missing = ClaudeSignIn::from_probe(Probe::Missing);
+    assert_eq!((missing.found, missing.timed_out, missing.logged_in), (false, false, None));
+    let hung = ClaudeSignIn::from_probe(Probe::TimedOut);
+    assert_eq!((hung.found, hung.timed_out, hung.logged_in), (true, true, None));
+
+    // Not a boolean, or not the object: unknown, never signed in.
+    let mut v = rec.json("auth-status/signed-in.json");
+    for junk in [Value::Null, Value::from("true"), Value::from(1), serde_json::json!({})] {
+        v["loggedIn"] = junk.clone();
+        assert_eq!(logged_in(&v.to_string()), None, "{junk}");
+    }
+    for text in ["", "Logged in using claude.ai", "Not logged in", "} {", "{not json}"] {
+        assert_eq!(logged_in(text), None, "{text:?}");
+        assert_eq!(ClaudeSignIn::from_probe(Probe::Exited { success: true, output: text.into() }).logged_in, None, "{text:?}");
     }
 }
 
