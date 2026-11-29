@@ -1,11 +1,19 @@
 /** Settings › Models — brass marks the selection only; the add actions are ghost buttons. */
-import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-const { detect } = vi.hoisted(() => ({ detect: vi.fn(async () => null as unknown) }));
+// `stored`, when set, replaces the catalog listProviders returns.
+const { detect, stored, gpt4o } = vi.hoisted(() => ({
+  detect: vi.fn(async () => null as unknown),
+  stored: [] as unknown[],
+  gpt4o: { id: "gpt-4o", displayName: "GPT-4o", inputCostPerM: 2.5, outputCostPerM: 10, maxContext: 128000 },
+}));
 vi.mock("../../lib/ipc", () => ({
   ipc: {
-    listProviders: vi.fn(async () => [
+    getDefaultProviders: vi.fn(async () => [
+      { name: "openai", apiBase: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", enabled: true, protocol: "openai-compatible", local: false, models: [gpt4o] },
+    ]),
+    listProviders: vi.fn(async () => stored.length ? [...stored] : [
       {
         name: "anthropic", apiBase: "https://api.anthropic.com", apiKeyEnv: "ANTHROPIC_API_KEY", enabled: true, protocol: "anthropic", local: false,
         models: [
@@ -77,6 +85,50 @@ describe("ModelsPane — model rows", () => {
     expect(actions.className).toContain("group-hover:opacity-100");
     expect(actions.className).toContain("focus-within:opacity-100");
     expect(actions.closest("li")?.className).toMatch(/(^|\s)group(\s|$)/);
+  });
+});
+
+describe("ModelsPane — a stored entry under a builtin's id (#1337)", () => {
+  const gateway = (id: string) => ({
+    name: "corp-gateway", apiBase: "https://gw.example/v1", apiKeyEnv: "", enabled: true, protocol: "openai-compatible", local: false,
+    models: [{ ...gpt4o, id, inputCostPerM: 1.5 }],
+  });
+  const withOpenAi = (on: boolean) => ({
+    name: "openai", apiBase: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", enabled: on, protocol: "openai-compatible", local: false, models: [gpt4o],
+  });
+
+  afterEach(() => {
+    stored.length = 0;
+  });
+
+  it("says plainly that the builtin takes its calls and price", async () => {
+    stored.push(gateway("gpt-4o"), withOpenAi(true));
+    const { container } = render(<ModelsPane />);
+    const line = await screen.findByText("Set aside: OpenAI ships gpt-4o, so its calls and price are OpenAI's.");
+    expect(line).toHaveAttribute("data-tour", "settings-models-shadowed");
+    expect(container.querySelectorAll('[data-tour="settings-models-shadowed"]')).toHaveLength(1);
+  });
+
+  it("says nothing while the builtin is off, or for an id no builtin ships", async () => {
+    for (const [gw, openai] of [[gateway("gpt-4o"), withOpenAi(false)], [gateway("house-model"), withOpenAi(true)]] as const) {
+      stored.splice(0, stored.length, gw, openai);
+      const { container, unmount } = render(<ModelsPane />);
+      await screen.findByText(gw.models[0].id);
+      await waitFor(() => expect(container.querySelector('[data-tour="settings-models-shadowed"]')).toBeNull());
+      unmount();
+    }
+  });
+
+  it("refuses to bring in a model under a builtin's id", async () => {
+    stored.push(gateway("house-model"), withOpenAi(true));
+    render(<ModelsPane />);
+    await screen.findByText("house-model");
+    fireEvent.click(screen.getByRole("button", { name: "Bring in another model" }));
+    fireEvent.change(await screen.findByPlaceholderText(/model id/), { target: { value: "GPT-4o" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add model" }));
+    expect(
+      await screen.findByText("Octopush already has a model named GPT-4o, from openai, and a second by that name would take its calls."),
+    ).toBeInTheDocument();
   });
 });
 

@@ -20284,16 +20284,15 @@ mod pricing_table_tests {
         // Catalog overrides apply to the dotted alias too.
         use crate::provider_router::{builtin_providers, ProviderRouter};
         use crate::token_engine::prices_in;
+        // (A price edited on the builtin provider; a custom provider listing a
+        // builtin id no longer shadows it, #1337.)
         let mut map = builtin_providers();
-        let mut gw = map["anthropic"].clone();
-        gw.name = "corp-gateway".into();
-        for m in &mut gw.models {
+        for m in &mut map.get_mut("anthropic").unwrap().models {
             m.input_cost_per_m = 1.0;
         }
-        map.insert("corp-gateway".into(), gw);
         let router = ProviderRouter::from_map(map);
         let (p, m) = router.find_model("anthropic/claude-opus-5.5").unwrap();
-        assert_eq!((p.name.as_str(), m.id.as_str()), ("corp-gateway", "claude-opus-5-5"));
+        assert_eq!((p.name.as_str(), m.id.as_str()), ("anthropic", "claude-opus-5-5"));
         assert_eq!(prices_in(Some(&router), "anthropic/claude-opus-5.5").unwrap().input_per_m, 1.0);
     }
 
@@ -20429,12 +20428,14 @@ mod pricing_table_tests {
         use crate::provider_router::{builtin_providers, ProviderRouter};
         use crate::token_engine::prices_in;
         let mut map = builtin_providers();
-        // A custom gateway exposing a builtin id at its own price wins over the builtin.
+        // A custom gateway exposing a builtin id at its own price doesn't shadow
+        // the builtin (#1337); its own ids are its.
         let mut gw = map["anthropic"].clone();
         gw.name = "corp-gateway".into();
         for m in &mut gw.models {
             m.input_cost_per_m = 1.0;
         }
+        gw.models[1].id = "corp-opus".into();
         map.insert("corp-gateway".into(), gw);
         // A model deliberately priced at $0 on a cloud provider is free, not unpriced.
         let mut free = map["openai"].clone();
@@ -20444,10 +20445,17 @@ mod pricing_table_tests {
         free.models[0].input_cost_per_m = 0.0;
         free.models[0].output_cost_per_m = 0.0;
         map.insert("zero-co".into(), free);
+        let mut off = map.clone();
         let router = ProviderRouter::from_map(map);
         for _ in 0..20 {
-            assert_eq!(router.find_model("claude-opus-5-5").unwrap().0.name, "corp-gateway");
+            assert_eq!(router.find_model("claude-fable-5-2").unwrap().0.name, "anthropic");
+            assert_eq!(router.find_model("corp-opus").unwrap().0.name, "corp-gateway");
         }
+        assert_eq!(prices_in(Some(&router), "claude-fable-5-2").unwrap().input_per_m, 8.0);
+        // With the builtin turned off, nothing is shadowed: the gateway keeps it.
+        off.get_mut("anthropic").unwrap().enabled = false;
+        let off = ProviderRouter::from_map(off);
+        assert_eq!(off.find_model("claude-fable-5-2").unwrap().0.name, "corp-gateway");
         assert_eq!(prices_in(Some(&router), "house-model").unwrap().input_per_m, 0.0);
         // Ollama, tagged or routed by provider prefix: explicitly free.
         assert_eq!(prices_in(Some(&router), "qwen2.5-coder:7b").unwrap().output_per_m, 0.0);
@@ -20462,9 +20470,12 @@ mod pricing_table_tests {
         // #1319 C3 is additive: a providers.json from before `unpriced` (no
         // such field) loads every model at its stored price, a deliberate $0
         // included, and a gateway the user added in Settings that lists a
-        // builtin id still loads and still takes it (only the connect panel
-        // refuses such an id). A model is written with the mark only when set.
-        use crate::provider_router::{validate_providers, ModelInfo, ProviderConfig, ProviderRouter, TestConfigDir};
+        // builtin id still loads, its entry kept as stored, but no longer
+        // takes the builtin's calls or price (#1337). A model is written with
+        // the mark only when set.
+        use crate::provider_router::{
+            refuse_new_builtin_duplicates, validate_providers, ModelInfo, ProviderConfig, ProviderRouter, TestConfigDir,
+        };
         use crate::token_engine::prices_in;
         let cfg = TestConfigDir::new();
         let old = serde_json::json!([{
@@ -20483,12 +20494,22 @@ mod pricing_table_tests {
         let list: Vec<ProviderConfig> = router.list_providers().into_iter().cloned().collect();
         validate_providers(&list).unwrap();
         assert!(list.iter().flat_map(|p| p.models.iter()).all(|m| !m.unpriced), "nothing stored before is unpriced");
-        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "corp-gateway");
-        assert_eq!(prices_in(Some(&router), "gpt-4o").unwrap().input_per_m, 1.5);
+        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "openai");
+        assert_eq!(prices_in(Some(&router), "gpt-4o").unwrap().input_per_m, 2.5);
         assert_eq!(prices_in(Some(&router), "house-free"), Some(ModelPrices::FREE));
+        let gw = list.iter().find(|p| p.name == "corp-gateway").unwrap();
+        assert_eq!((gw.models[0].id.as_str(), gw.models[0].input_cost_per_m), ("gpt-4o", 1.5), "kept as stored");
+        assert_eq!(router.shadowed_by(gw, &gw.models[0]), Some("openai"));
+        assert_eq!(router.shadowed_by(gw, &gw.models[1]), None);
+        // The catalog still saves with it; only a new such entry is refused.
+        refuse_new_builtin_duplicates(&list, &list).unwrap();
+        let disk: Vec<ProviderConfig> =
+            serde_json::from_str(&std::fs::read_to_string(cfg.path().join("providers.json")).unwrap()).unwrap();
+        let stored = disk.iter().find(|p| p.name == "corp-gateway").unwrap();
+        assert_eq!(stored.models.len(), 2, "nothing renamed or dropped on disk");
+        assert_eq!(stored.models[0].id, "gpt-4o");
 
         // Written back by this version, an unmarked model stays as it was…
-        let gw = list.iter().find(|p| p.name == "corp-gateway").unwrap();
         let json = serde_json::to_value(&gw.models[1]).unwrap();
         assert!(json.get("unpriced").is_none(), "{json}");
         // …and a marked one keeps its mark through a save.
