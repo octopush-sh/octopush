@@ -950,6 +950,19 @@ impl ToolGate for FirstBuildGate {
 
 // ─── The drive ─────────────────────────────────────────────────────────────
 
+/// What the drive does after [`Orchestrator::first_build_gate`].
+///
+/// [`Orchestrator::first_build_gate`]: super::Orchestrator::first_build_gate
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Start the batch.
+    Go,
+    /// A stage was parked: the run is paused.
+    Parked,
+    /// The run was aborted meanwhile.
+    Aborted,
+}
+
 /// A drive segment's proven boundary: the proof, and the stage tools bound
 /// to it. `tools` is `None` only for a drive test's stand-in proof.
 pub struct Session {
@@ -999,34 +1012,41 @@ impl super::Orchestrator {
         Ok(true)
     }
 
-    /// Park the never-started stage `stage_id` for the director, as a
-    /// decision (approving it begins the stage, step by step).
-    fn park_for_first_build(&self, run_id: &str, stage_id: &str) -> AppResult<()> {
+    /// Park the never-started stage `stage_id` for the director, with the
+    /// checkpoint's `reason` (approving it begins the stage).
+    fn park_for_first_build(&self, run_id: &str, stage_id: &str, reason: &str) -> AppResult<()> {
         self.db.lock().set_run_stage_status(stage_id, "awaiting_checkpoint")?;
         self.db.lock().set_run_status(run_id, "paused", false)?;
         self.emit_run_update(run_id);
-        self.emit_checkpoint(run_id, stage_id, "decision");
+        self.emit_checkpoint(run_id, stage_id, reason);
         Ok(())
+    }
+
+    /// Whether run `run_id` was aborted.
+    fn first_build_aborted(&self, run_id: &str) -> AppResult<bool> {
+        Ok(self.db.lock().get_run(run_id)?.is_some_and(|r| r.status == "aborted"))
     }
 
     /// Before each batch of a drive that began in the posture: whether the
     /// posture still holds for `carrier`, the next stage to start, and the
     /// boundary is proven for this segment (`session`, proved once per
-    /// segment, so again after every park). `true` when it parked instead:
-    /// the posture ended meanwhile, a fact no longer holds (the posture
-    /// ends with its reason), or the boundary couldn't be set up or proven
-    /// (the same, with the proof in the journal).
+    /// segment, so again after every park). It parks instead when the
+    /// posture ended meanwhile, a fact no longer holds (the posture ends
+    /// with its reason), the boundary couldn't be set up or proven (the
+    /// same, with the proof in the journal), or the director pressed Stop
+    /// while it was being proven (the posture holds; nothing ran). An abort
+    /// meanwhile wins over all of it.
     pub(crate) async fn first_build_gate(
         &self,
         run: &RunRow,
         carrier: &RunStageRow,
         session: &mut Option<Arc<Session>>,
-    ) -> AppResult<bool> {
+    ) -> AppResult<Gate> {
         if !self.first_build_posture(&run.id)? {
             // Ended while this drive ran (the sandbox turned off, or Take
             // it step by step): the next stage waits.
-            self.park_for_first_build(&run.id, &carrier.id)?;
-            return Ok(true);
+            self.park_for_first_build(&run.id, &carrier.id, "decision")?;
+            return Ok(Gate::Parked);
         }
         let refused = {
             let db = self.db.lock();
@@ -1034,19 +1054,35 @@ impl super::Orchestrator {
         };
         if let Some(why) = refused {
             self.end_first_build(&run.id, Some(&carrier.id), &why)?;
-            self.park_for_first_build(&run.id, &carrier.id)?;
-            return Ok(true);
+            self.park_for_first_build(&run.id, &carrier.id, "decision")?;
+            return Ok(Gate::Parked);
         }
         if session.is_some() {
-            return Ok(false);
+            return Ok(Gate::Go);
         }
         let workspace = self.workspace_path(run)?;
-        match self.prove_boundary(&workspace).await {
+        // The run's stop flag while the boundary is proven: Stop and Abort
+        // (`stop_current_stage`, in the app or the detached worker) cancel
+        // the self-test.
+        let stop = Arc::new(AtomicBool::new(false));
+        self.cancels.lock().insert(run.id.clone(), Arc::clone(&stop));
+        let proven = self.prove_boundary(&run.id, &workspace, &stop).await;
+        self.cancels.lock().remove(&run.id);
+        if self.first_build_aborted(&run.id)? {
+            return Ok(Gate::Aborted);
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let entry = json!({ "kind": "notice", "text": "stopped by the director while the sandbox was being proven; no stage started" });
+            self.first_build_note(&run.id, &carrier.id, &entry);
+            self.park_for_first_build(&run.id, &carrier.id, "director")?;
+            return Ok(Gate::Parked);
+        }
+        match proven {
             Ok((tools, proof)) => {
                 crate::orchestrator::boundary::record_proof(&self.db, self.raw_events.as_ref(), &run.id, &carrier.id, &proof);
                 if proof.proven() {
                     *session = Some(Arc::new(Session { proof, tools }));
-                    return Ok(false);
+                    return Ok(Gate::Go);
                 }
                 self.end_first_build(&run.id, Some(&carrier.id), &unproven_reason(&proof))?;
             }
@@ -1054,21 +1090,27 @@ impl super::Orchestrator {
                 self.end_first_build(&run.id, Some(&carrier.id), &format!("The sandbox couldn't be set up: {why}"))?;
             }
         }
-        self.park_for_first_build(&run.id, &carrier.id)?;
-        Ok(true)
+        self.park_for_first_build(&run.id, &carrier.id, "decision")?;
+        Ok(Gate::Parked)
     }
 
     /// Prove the boundary of the project at `workspace` (on the blocking
     /// pool: the probes are processes) and, when it holds, bind the stage
-    /// tools to the proof. `Err` when the boundary can't be set up.
-    async fn prove_boundary(&self, workspace: &Path) -> Result<(Option<Arc<StageTools>>, BoundaryProof), String> {
-        if let Some(proof) = self.stand_in_proof() {
+    /// tools to the proof. `stop` cancels it. `Err` when the boundary can't
+    /// be set up.
+    async fn prove_boundary(
+        &self,
+        run_id: &str,
+        workspace: &Path,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(Option<Arc<StageTools>>, BoundaryProof), String> {
+        if let Some(proof) = self.stand_in_proof(run_id) {
             return Ok((None, proof));
         }
-        let workspace = workspace.to_path_buf();
+        let (workspace, stop) = (workspace.to_path_buf(), Arc::clone(stop));
         tokio::task::spawn_blocking(move || -> Result<(Option<Arc<StageTools>>, BoundaryProof), String> {
             let boundary = Arc::new(Boundary::for_workspace(&workspace).map_err(|e| message(&e))?);
-            let proof = boundary.self_test();
+            let proof = boundary.self_test_until(&stop);
             if !proof.proven() {
                 return Ok((None, proof));
             }
@@ -1086,15 +1128,27 @@ impl super::Orchestrator {
         *self.test_boundary_proof.lock() = proof;
     }
 
-    /// The proof a drive test stands in for the self-test, if any.
+    /// Drive tests: the director presses Stop while the stand-in proof is
+    /// being taken.
     #[cfg(test)]
-    fn stand_in_proof(&self) -> Option<BoundaryProof> {
-        self.test_boundary_proof.lock().clone()
+    pub(crate) fn stop_while_proving_for_test(&self, stop: bool) {
+        self.test_stop_while_proving.store(stop, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The proof a drive test stands in for the self-test, if any (pressing
+    /// Stop first when the test asks for it).
+    #[cfg(test)]
+    fn stand_in_proof(&self, run_id: &str) -> Option<BoundaryProof> {
+        let proof = self.test_boundary_proof.lock().clone()?;
+        if self.test_stop_while_proving.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self.stop_current_stage(run_id);
+        }
+        Some(proof)
     }
 
     /// Outside tests there is none: every boundary is proven for real.
     #[cfg(not(test))]
-    fn stand_in_proof(&self) -> Option<BoundaryProof> {
+    fn stand_in_proof(&self, _run_id: &str) -> Option<BoundaryProof> {
         None
     }
 

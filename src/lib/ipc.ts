@@ -4,6 +4,7 @@ import type { RewindOutcome, RewindPreview, TalkCheckpoints } from "./talkRewind
 import type { TurnChange } from "./turnChanges";
 import type { PermissionMode } from "./permissionModes";
 import type { RecipeOutcome, RecipeReport, RunRecipe } from "./runRecipe";
+import type { ProjectTemplateCard, TemplateChoice } from "./projectTemplate";
 
 // ─── Updater — types ───────────────────────────────────────────────────────
 
@@ -940,8 +941,14 @@ export const ipc = {
   // ─── Projects ───────────────────────────────────────────────────
   openProject: (path: string) => invoke<ProjectInfo>("open_project", { path }),
   listRecentProjects: () => invoke<ProjectInfo[]>("list_recent_projects"),
-  createProject: (path: string, name: string, task?: string | null) =>
-    invoke<ProjectInfo>("create_project", { path, name, task: task ?? null }),
+  /** Create a project. With a template (#1320) only its id and the user's
+   *  words go: the backend writes the brief, which becomes the main
+   *  workspace's task, and keeps the template's recipe outside the repo. */
+  createProject: (path: string, name: string, task?: string | null, template?: TemplateChoice | null) =>
+    invoke<ProjectInfo>("create_project", { path, name, task: task ?? null, template: template ?? null }),
+  /** The bundled project templates (#1320), each with whether its toolchain
+   *  is on this Mac (one version probe per program, 3 s, in parallel). */
+  listProjectTemplates: () => invoke<ProjectTemplateCard[]>("list_project_templates"),
   ensureSketchbook: () => invoke<ProjectInfo>("ensure_sketchbook"),
   /** The canonical Sketchbook path (read-only; does NOT provision it). Compared
    *  exactly against a project's path to detect the Sketchbook. */
@@ -1406,6 +1413,10 @@ export const ipc = {
   stopStaticPreview: (workspaceId: string) => invoke<boolean>("stop_static_preview", { workspaceId }),
   /** Whether something answers on a local port (a dev server coming up). */
   recipePortAnswers: (port: number) => invoke<boolean>("recipe_port_answers", { port }),
+  /** Why the result card's window won't show the preview page at `path`
+   *  (a URL path), or null when it will (#1330). */
+  previewWindowRefusal: (workspaceId: string, path: string) =>
+    invoke<string | null>("preview_window_refusal", { workspaceId, path }),
   /** What the workspace committed since its base (Review's "Since base");
    *  null when the worktree is gone or git timed out. */
   getCommittedDiff: (workspaceId: string, ignoreWhitespace?: boolean) =>

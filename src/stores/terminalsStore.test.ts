@@ -57,7 +57,7 @@ vi.mock("../components/Toasts", () => ({
 let modalOpen = false;
 vi.mock("../components/ModalShell", () => ({ isModalOpen: () => modalOpen }));
 
-const { useTerminalsStore } = await import("./terminalsStore");
+const { useTerminalsStore, runBuildEndedAt } = await import("./terminalsStore");
 const { useAttentionStore } = await import("./attentionStore");
 const { useTerminalLayoutStore } = await import("./terminalLayoutStore");
 
@@ -897,6 +897,53 @@ describe("session roles", () => {
     const t = useTerminalsStore.getState().getTerminals(ws)[0];
     expect(t.command).toBe("npm run dev");
     expect(t.role).toBe("dev");
+  });
+});
+
+// ─── When a Run session ends a build (#1321) ──────────────────────
+
+describe("a Run session ending a build", () => {
+  const ws = "ws-ended";
+  const seed = (running = true) =>
+    useTerminalsStore.setState({
+      terminalsByWs: {
+        [ws]: [
+          { id: "t1", label: "agent", position: 0, running, busy: false, restored: false, role: "shell" as const, command: null },
+          { id: "t2", label: "dev", position: 1, running: true, busy: false, restored: false, role: "shell" as const, command: null },
+        ],
+      },
+      activeByWs: { [ws]: "t1" },
+    });
+  const ended = () => runBuildEndedAt(useTerminalsStore.getState().getTerminals(ws));
+
+  it("is marked when an agent CLI leaves the foreground, and not while it works", () => {
+    seed();
+    expect(ended()).toBeNull();
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    expect(ended()).toBeNull();
+    useTerminalsStore.getState().setBusy(ws, "t1", false);
+    const at = ended();
+    expect(at).not.toBeNull();
+    // Another agent at work hides it again; a dev server doesn't.
+    useTerminalsStore.getState().setBusy(ws, "t2", true, "npm run dev");
+    expect(ended()).toBe(at);
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    expect(ended()).toBeNull();
+  });
+
+  it("is marked when a session that ran exits, never by one that never ran", () => {
+    seed(false);
+    useTerminalsStore.getState().markRunning(ws, "t1", false);
+    expect(ended()).toBeNull();
+    useTerminalsStore.getState().markRunning(ws, "t1", true);
+    useTerminalsStore.getState().markRunning(ws, "t1", false);
+    expect(ended()).not.toBeNull();
+    // A command that isn't an agent finishing doesn't end a build.
+    seed();
+    useTerminalsStore.getState().setBusy(ws, "t2", true, "npm test");
+    useTerminalsStore.getState().setBusy(ws, "t2", false);
+    expect(ended()).toBeNull();
+    expect(runBuildEndedAt(undefined)).toBeNull();
   });
 });
 

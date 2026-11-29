@@ -1,0 +1,26 @@
+{
+  "octotemplate": 1,
+  "id": "landing-page",
+  "name": "Landing page",
+  "endsWith": "a page you can open",
+  "icon": "panel-top",
+  "question": "What is the page for?",
+  "sampleSubject": "a neighbourhood bakery",
+  "brief": "Build a one-page landing page for the subject below.\n\n{{subject}}\n\nSay plainly what it is, who it is for and what a visitor can do next, in a layout that reads well on a laptop and on a phone. Write real copy for the subject. Where a real detail is unknown (an address, opening hours, a price), use an obvious placeholder and list each one in the README.",
+  "variants": [
+    {
+      "needs": [],
+      "stack": "Plain HTML and CSS, with a little plain JavaScript only where the page needs it. No build step and no package.json.",
+      "requires": "One index.html at the project root, with its CSS in a style block or in a style.css beside it. Everything the page shows is in the project: no fonts, images or scripts from the web.",
+      "previewKind": "page",
+      "recipe": {
+        "version": 1,
+        "kind": "static",
+        "label": "Landing page",
+        "target": "index.html",
+        "cwd": ".",
+        "port": "workspace"
+      }
+    }
+  ]
+}

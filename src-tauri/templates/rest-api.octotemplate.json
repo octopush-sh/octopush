@@ -1,0 +1,28 @@
+{
+  "octotemplate": 1,
+  "id": "rest-api",
+  "name": "REST API",
+  "endsWith": "a local server you can call",
+  "icon": "server",
+  "question": "What does the API serve?",
+  "sampleSubject": "a reading list: books with a title, an author and a status",
+  "brief": "Build a small REST API for the subject below.\n\n{{subject}}\n\nKeep the data in memory, starting from a few invented sample records. Give each resource endpoints to list, read, create, update and delete it, with JSON in and out, and answer bad input with a clear status code and a JSON error. The README lists every endpoint with a sample request and response.",
+  "variants": [
+    {
+      "needs": [
+        "node"
+      ],
+      "stack": "Node.js with its built-in modules only, such as node:http.",
+      "requires": "A package.json with no dependencies whose \"dev\" script is exactly node server.js, and a server.js that listens on 127.0.0.1 on the port in the PORT environment variable. GET / answers a small HTML page that lists every endpoint with a sample response.",
+      "previewKind": "server",
+      "recipe": {
+        "version": 1,
+        "kind": "web-dev",
+        "label": "REST API",
+        "command": "npm run dev",
+        "cwd": ".",
+        "port": "workspace"
+      }
+    }
+  ]
+}

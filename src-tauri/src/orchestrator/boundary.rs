@@ -240,14 +240,26 @@ impl Boundary {
     /// whose profile differs from the first one's counts as unproven.
     /// Never errors: anything that goes wrong leaves the proof unproven.
     pub fn self_test(&self) -> BoundaryProof {
-        self.self_test_with(&System::default())
+        self.self_test_with(&System::default(), None)
     }
 
-    /// [`Self::self_test`] with the outside checks given.
-    fn self_test_with(&self, outside: &dyn Outside) -> BoundaryProof {
+    /// [`Self::self_test`] that `stop` cancels (#1318, B2: the director's
+    /// Stop while a First build proves its boundary): the probe in flight is
+    /// killed with its process group, the probes after it don't run, and
+    /// the proof comes back unproven.
+    pub fn self_test_until(&self, stop: &std::sync::atomic::AtomicBool) -> BoundaryProof {
+        self.self_test_with(&System::default(), Some(stop))
+    }
+
+    /// [`Self::self_test`] with the outside checks given, stopped by `stop`.
+    fn self_test_with(&self, outside: &dyn Outside, stop: Option<&std::sync::atomic::AtomicBool>) -> BoundaryProof {
         let at = now();
         let mut profile: Option<String> = None;
+        let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
         let probes = run_probes(&self.workspace, &self.keys_dir, outside, |probe, args| {
+            if stopped() {
+                return Err("the director stopped the test".to_string());
+            }
             let mut command = self.command(probe.script(), args).map_err(|e| e.to_string())?;
             command.env("LC_ALL", "C");
             let digest = profile_digest(&command).ok_or_else(|| "the sandbox profile wasn't found on the command".to_string())?;
@@ -257,7 +269,7 @@ impl Boundary {
             if profile.is_none() {
                 profile = Some(digest);
             }
-            run_probe_process(command, PROBE_TIMEOUT)
+            run_probe_process_until(command, PROBE_TIMEOUT, stop)
         });
         BoundaryProof { probes, at, profile }
     }
@@ -799,7 +811,17 @@ pub(crate) fn loopback_proxy(scutil: &str) -> Option<String> {
 
 /// Run one probe process with a time limit: its own process group, killed
 /// whole at the limit, stdin closed, stdout and stderr kept.
-pub(crate) fn run_probe_process(mut command: Command, timeout: Duration) -> Result<ProbeRun, String> {
+pub(crate) fn run_probe_process(command: Command, timeout: Duration) -> Result<ProbeRun, String> {
+    run_probe_process_until(command, timeout, None)
+}
+
+/// [`run_probe_process`], killed the same way as soon as `stop` is set (it
+/// then reads as timed out).
+pub(crate) fn run_probe_process_until(
+    mut command: Command,
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ProbeRun, String> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -811,6 +833,7 @@ pub(crate) fn run_probe_process(mut command: Command, timeout: Duration) -> Resu
     let timed_out = loop {
         match child.try_wait() {
             Ok(Some(_)) => break false,
+            Ok(None) if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) => break true,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) | Err(_) => break true,
         }

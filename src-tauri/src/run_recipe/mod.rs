@@ -56,6 +56,10 @@ pub const SUGGESTED_EVIDENCE: &str =
 /// Where the app keeps, per workspace, the fingerprint of the recipe the
 /// user chose (`app_meta`, outside the repo).
 pub const CONFIRMED_KEY_PREFIX: &str = "run_recipe:confirmed:";
+/// Where the app keeps, per workspace, when the user chose that recipe
+/// (Unix seconds, `app_meta`): the Welcome screen's Recent line says
+/// "kept yesterday" from it (#1321).
+pub const KEPT_AT_KEY_PREFIX: &str = "run_recipe:kept_at:";
 
 /// The longest command or setup line a recipe may hold.
 const MAX_COMMAND: usize = 1000;
@@ -1702,6 +1706,21 @@ pub fn confirmed_key(workspace_id: &str) -> String {
     format!("{CONFIRMED_KEY_PREFIX}{workspace_id}")
 }
 
+/// The key under which the app keeps when `workspace_id`'s recipe was chosen.
+pub fn kept_at_key(workspace_id: &str) -> String {
+    format!("{KEPT_AT_KEY_PREFIX}{workspace_id}")
+}
+
+/// The recipe a workspace keeps as saved, by the test [`report`] applies:
+/// its `run.json` read, the app's confirmation matching what it runs now,
+/// and everything it runs resolved. `None` otherwise. Reads, runs nothing.
+pub fn kept(root: &Path, confirmed: Option<&str>) -> Option<Recipe> {
+    let confirmed: Confirmation = serde_json::from_str(confirmed?).ok()?;
+    let recipe = load_saved(root).ok()??;
+    let matches = confirmation(root, &recipe).print == confirmed.print;
+    (matches && recipe_run(root, &recipe).resolved()).then_some(recipe)
+}
+
 /// Package-manager files that change what a line runs.
 const PM_CONFIGS: &[&str] = &[".npmrc", ".yarnrc.yml", ".yarnrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "pnpm-workspace.yaml", "bunfig.toml"];
 /// Lockfiles: which one is there picks the package manager and what it installs.
@@ -2109,6 +2128,12 @@ pub struct Report {
     pub ports: Option<crate::workspace_ports::PortBlock>,
     pub preview: Option<PreviewView>,
     pub posture: Option<PostureView>,
+    /// The recipe the project's template promised (#1320), when the tree as
+    /// built runs it that way ([`with_expected`]). Never chosen: only the
+    /// user's yes saves it, as for any recipe.
+    pub expected: Option<Recipe>,
+    /// Why the template's recipe isn't offered, in one line, when it isn't.
+    pub expected_mismatch: Option<String>,
 }
 
 /// `recipe` with what it runs besides its line: every package script it
@@ -2205,7 +2230,284 @@ pub fn report(
         ports,
         preview: preview::serving(workspace_id).map(|s| PreviewView { url: s.url, port: s.port }),
         posture: posture.as_ref().map(PostureView::of),
+        expected: None,
+        expected_mismatch: None,
     }
+}
+
+// ─── A template's promise (#1320) ───────────────────────────────────
+
+/// Where the app keeps, per workspace, the recipe its project's template
+/// promised (`app_meta`, outside the repo). `create_project` writes it.
+pub const EXPECTED_KEY_PREFIX: &str = "template_recipe:";
+
+/// The key under which the app keeps `workspace_id`'s promised recipe.
+pub fn expected_key(workspace_id: &str) -> String {
+    format!("{EXPECTED_KEY_PREFIX}{workspace_id}")
+}
+
+/// A recipe a project's template promised, as the app keeps it: the
+/// template's id and name, and the variant's recipe in the `run.json`
+/// schema. It is never a choice: the report offers it only when the tree
+/// as built runs it that way ([`expected`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promised {
+    pub template: String,
+    pub name: String,
+    pub recipe: RunFile,
+}
+
+/// What a template expected, in a few words: "a static page, index.html
+/// at the workspace root", "a local server started with npm run dev". Pure.
+fn promise_words(recipe: &Recipe) -> String {
+    let command = recipe.command.as_deref().unwrap_or("");
+    match recipe.kind {
+        RecipeKind::Static => format!("a static page, {} {}", recipe.target.as_deref().unwrap_or(""), place(&recipe.cwd)),
+        RecipeKind::WebDev => format!("a local server started with {command}"),
+        RecipeKind::Cli => format!("a program run with {command}"),
+        RecipeKind::Tests => format!("tests run with {command}"),
+        RecipeKind::Unknown => "something to run".to_string(),
+    }
+}
+
+/// What a template's recipe needs that the tree at `root` lacks, or `None`:
+/// its folder; a static page's file, served as it is (no package.json that
+/// builds it); the `package.json` and the script a package manager call
+/// names; a toolchain's manifest (`Cargo.toml`, `go.mod`, `main.go`,
+/// `pyproject.toml`); and no dependencies, since a template promised none
+/// and its recipe installs nothing. Reads files, runs nothing.
+fn missing_for_promise(root: &Path, recipe: &Recipe) -> Option<String> {
+    let dir = folder(root, recipe);
+    let at = |name: &str| if recipe.cwd == "." { name.to_string() } else { format!("{}/{name}", recipe.cwd) };
+    if recipe.cwd != "." && !is_dir(&dir) {
+        return Some(format!("there is no {} folder", recipe.cwd));
+    }
+    let pkg = package_in(&dir);
+    if recipe.kind == RecipeKind::Static {
+        let target = recipe.target.as_deref().unwrap_or("");
+        if !is_file(&dir.join(target)) {
+            return Some(format!("there is no {}", at(target)));
+        }
+        if pkg.as_ref().is_some_and(node_tooling) {
+            return Some(format!("{} has scripts or a framework that build it, so the page isn't served as it is", at("package.json")));
+        }
+        return None;
+    }
+    let command = recipe.command.as_deref().unwrap_or("");
+    let mut node = false;
+    let mut cargo = false;
+    let mut go = false;
+    for part in command.split("&&") {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let manifest = match words.as_slice() {
+            ["npm" | "pnpm" | "yarn", rest @ ..] => {
+                node = true;
+                let Some(pkg) = pkg.as_ref() else { return Some(format!("there is no {}", at("package.json"))) };
+                let script = match rest {
+                    ["run", script, ..] => Some(*script),
+                    [script @ ("test" | "start"), ..] => Some(*script),
+                    _ => None,
+                };
+                if let Some(script) = script.filter(|s| node_script(pkg, s).is_none()) {
+                    return Some(format!("{} has no \"{script}\" script", at("package.json")));
+                }
+                None
+            }
+            ["node" | "tsx", ..] => {
+                node = true;
+                None
+            }
+            ["cargo", ..] => {
+                cargo = true;
+                Some("Cargo.toml")
+            }
+            ["go", "run", "main.go", ..] => {
+                go = true;
+                Some("main.go")
+            }
+            ["go", ..] => {
+                go = true;
+                Some("go.mod")
+            }
+            ["uv" | "poetry", ..] => Some("pyproject.toml"),
+            _ => None,
+        };
+        if let Some(name) = manifest.filter(|name| !is_file(&dir.join(name))) {
+            return Some(format!("there is no {}", at(name)));
+        }
+    }
+    // A template promised no dependencies and no downloads, and its recipe
+    // installs nothing: whatever its toolchain would fetch first is a mismatch.
+    let list = |names: &[String]| names.iter().take(5).map(|n| shown_name(n)).collect::<Vec<_>>().join(", ");
+    if node {
+        let declared: Vec<String> = pkg.as_ref().map(|p| node_deps(p).into_iter().map(str::to_string).collect()).unwrap_or_default();
+        if !declared.is_empty() {
+            return Some(format!("{} declares dependencies ({}), and the template promised none", at("package.json"), list(&declared)));
+        }
+    }
+    if cargo {
+        let manifest = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok()).unwrap_or_default();
+        if let Some((what, names)) = cargo_declared(&manifest).into_iter().next() {
+            return Some(format!("{} declares {what} ({}), and the template promised none", at("Cargo.toml"), list(&names)));
+        }
+        // rustup reads a pinned toolchain from the folder it runs in and every
+        // folder above it, and fetches it when it isn't installed.
+        for (folder_at, rel) in config_dirs(root, recipe) {
+            for name in RUST_TOOLCHAIN_FILES {
+                if std::fs::symlink_metadata(folder_at.join(name)).is_ok() {
+                    return Some(format!("{rel}{name} pins a Rust toolchain, which rustup may download, and the template promised no downloads"));
+                }
+            }
+        }
+    }
+    if go {
+        let gomod = read_small(&dir.join("go.mod")).unwrap_or_default();
+        let directive = |line: &str, name: &str| line.split_whitespace().next() == Some(name);
+        if let Some(line) = gomod.lines().find(|l| directive(*l, "toolchain")) {
+            let version = shown_name(line.split_whitespace().nth(1).unwrap_or(""));
+            return Some(format!("{} names a toolchain ({version}), which Go may download, and the template promised no downloads", at("go.mod")));
+        }
+        // Go reads a go.work from the folder it runs in and every folder
+        // above it, and its toolchain line fetches the same way.
+        for (folder_at, rel) in config_dirs(root, recipe) {
+            let gowork = read_small(&folder_at.join("go.work")).unwrap_or_default();
+            if let Some(line) = gowork.lines().find(|l| directive(*l, "toolchain")) {
+                let version = shown_name(line.split_whitespace().nth(1).unwrap_or(""));
+                return Some(format!("{rel}go.work names a toolchain ({version}), which Go may download, and the template promised no downloads"));
+            }
+        }
+        if gomod.lines().any(|l| l.trim().starts_with("require")) {
+            return Some(format!("{} requires modules, and the template promised none", at("go.mod")));
+        }
+    }
+    None
+}
+
+/// The files rustup reads a pinned toolchain from.
+const RUST_TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
+
+/// Each kind of dependency table a `Cargo.toml` may hold, and what the
+/// mismatch line calls it (the underscore spellings are Cargo's older ones).
+const CARGO_DEPENDENCY_TABLES: &[(&str, &str)] = &[
+    ("dependencies", "dependencies"),
+    ("build-dependencies", "build dependencies"),
+    ("build_dependencies", "build dependencies"),
+    ("dev-dependencies", "dev dependencies"),
+    ("dev_dependencies", "dev dependencies"),
+];
+
+/// The crates `manifest` (a `Cargo.toml`) declares, which `cargo run`
+/// resolves and so fetches, dev and build ones included: per kind of table
+/// at the top, then every `[target.<cfg>.*dependencies]` as `<crate> for
+/// <cfg>`, each kind once, in that order. Pure.
+fn cargo_declared(manifest: &toml::Table) -> Vec<(&'static str, Vec<String>)> {
+    let names = |table: Option<&toml::Value>| -> Vec<String> { table.and_then(toml::Value::as_table).map(|t| t.keys().cloned().collect()).unwrap_or_default() };
+    let mut out: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let mut add = |what: &'static str, found: Vec<String>| {
+        if found.is_empty() {
+            return;
+        }
+        match out.iter_mut().find(|(w, _)| *w == what) {
+            Some((_, list)) => list.extend(found),
+            None => out.push((what, found)),
+        }
+    };
+    for (key, what) in CARGO_DEPENDENCY_TABLES {
+        add(*what, names(manifest.get(*key)));
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (target, spec) in targets {
+            for (key, _) in CARGO_DEPENDENCY_TABLES {
+                let found = names(spec.as_table().and_then(|t| t.get(*key)));
+                add("target dependencies", found.into_iter().map(|n| format!("{n} for {target}")).collect());
+            }
+        }
+    }
+    out
+}
+
+/// A name read from a manifest, as a mismatch line shows it: printable
+/// ASCII only, at most 60 characters. Pure.
+fn shown_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(60).collect()
+}
+
+/// Why `run` isn't resolved, in words for the template's line. Pure.
+fn unresolved_words(run: &ScriptRun) -> String {
+    if let Some((name, why)) = run.unfollowed.first() {
+        return match name.as_str() {
+            "" => format!("its line runs {why}"),
+            name => format!("its \"{name}\" script runs {why}"),
+        };
+    }
+    if let Some(file) = &run.pm_config {
+        return format!("{file} has package-manager settings that can change what runs or where");
+    }
+    if let Some(odd) = run.links.first().or(run.hidden.first()) {
+        return odd.clone();
+    }
+    "Octopush can't resolve everything it runs".to_string()
+}
+
+/// The recipe `promised` names, against the tree at `root` as built, or
+/// why it isn't offered, in one line. It meets what a chosen recipe meets
+/// and more: the `run.json` version and [`validate`]; no setup; what it
+/// names is there ([`missing_for_promise`], and every project file its
+/// line and scripts give an interpreter); and the one scope check
+/// ([`recipe_run`]): every line and body followed, nothing risky, linked or
+/// hidden. It is never taken as saved, and it carries what it runs and its
+/// fingerprint like any recipe the report shows ([`with_scripts`]). Reads
+/// files, runs nothing.
+pub fn expected(root: &Path, promised: &Promised) -> Result<Recipe, String> {
+    let name = promised.name.as_str();
+    if promised.recipe.version != SCHEMA_VERSION {
+        return Err(format!("The {name} template's recipe was kept by another version of Octopush, so it isn't read."));
+    }
+    let mut recipe = promised.recipe.clone().recipe();
+    let missed = |why: &str| format!("The {name} template expected {}, but {why}.", promise_words(&recipe));
+    if recipe.setup.is_some() {
+        return Err(missed("it would install first, and a template's recipe never does"));
+    }
+    if let Err(why) = validate(&recipe) {
+        return Err(format!("The {name} template's recipe can't be run: {why}"));
+    }
+    if let Some(why) = missing_for_promise(root, &recipe) {
+        return Err(missed(&why));
+    }
+    let run = recipe_run(root, &recipe);
+    let dir = folder(root, &recipe);
+    if let Some(file) = run.files.iter().find(|f| !is_file(&dir.join(f))) {
+        let at = if recipe.cwd == "." { file.clone() } else { format!("{}/{file}", recipe.cwd) };
+        return Err(missed(&format!("there is no {at}")));
+    }
+    if let Some(why) = risky_scripts(&run) {
+        let why = why.strip_prefix("Not run: ").unwrap_or(&why);
+        let why = why.split(" Run it yourself").next().unwrap_or(why).trim_end_matches('.');
+        return Err(missed(&format!("Octopush wouldn't run it: {why}")));
+    }
+    if !run.resolved() {
+        return Err(missed(&unresolved_words(&run)));
+    }
+    recipe.evidence.push(format!("the {name} template promised it, and the project as built has what it needs"));
+    Ok(with_scripts(root, recipe))
+}
+
+/// `report` with the recipe the project's template promised (#1320):
+/// `expected` when the tree as built runs it that way ([`expected`]), else
+/// the one-line reason in `expected_mismatch`. `row` is what the app keeps
+/// under [`expected_key`]; a workspace without one (every project made
+/// without a template, and every project from before templates) reads as
+/// before. Reads files, runs nothing.
+pub fn with_expected(mut report: Report, root: &Path, row: Option<&str>) -> Report {
+    let Some(row) = row else { return report };
+    match serde_json::from_str::<Promised>(row) {
+        Ok(promised) => match expected(root, &promised) {
+            Ok(recipe) => report.expected = Some(recipe),
+            Err(why) => report.expected_mismatch = Some(why),
+        },
+        Err(_) => report.expected_mismatch = Some("The template's recipe couldn't be read, so it isn't offered.".to_string()),
+    }
+    report
 }
 
 #[cfg(test)]
@@ -2643,6 +2945,27 @@ mod tests {
             change(&mut a);
             assert_ne!(fingerprint(root, &a), before);
         }
+    }
+
+    #[test]
+    fn a_kept_recipe_is_only_one_the_app_confirmed_and_nothing_changed_since() {
+        let ws = tree(&[("index.html", "x"), (RUN_FILE, r#"{"version":1,"kind":"static","label":"Page","target":"index.html"}"#)]);
+        let root = ws.path();
+        // The repo's own run.json, never chosen here, isn't kept.
+        assert!(kept(root, None).is_none());
+        assert!(kept(root, Some("not json")).is_none());
+        let saved = load_saved(root).unwrap().unwrap();
+        let confirmed = serde_json::to_string(&confirmation(root, &saved)).unwrap();
+        let recipe = kept(root, Some(confirmed.as_str())).unwrap();
+        assert_eq!(recipe.kind, RecipeKind::Static);
+        // The same test as the report's saved recipe.
+        assert_eq!(report(root, "w-kept", None, None, Some(confirmed.as_str())).saved.map(|r| r.kind), Some(RecipeKind::Static));
+        // What it runs changed since: no longer kept.
+        std::fs::write(root.join(RUN_FILE), r#"{"version":1,"kind":"static","label":"Page","target":"other.html"}"#).unwrap();
+        assert!(kept(root, Some(confirmed.as_str())).is_none());
+        std::fs::remove_file(root.join(RUN_FILE)).unwrap();
+        assert!(kept(root, Some(confirmed.as_str())).is_none());
+        assert_eq!(kept_at_key("w-kept"), "run_recipe:kept_at:w-kept");
     }
 
     #[test]

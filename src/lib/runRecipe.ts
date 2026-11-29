@@ -65,6 +65,11 @@ export interface RecipeReport {
   /** A static preview the workspace serves now. */
   preview: { url: string; port: number } | null;
   posture: RecipePosture | null;
+  /** The recipe the project's template promised (#1320), when the tree as
+   *  built runs it that way. Never chosen: only the user's yes saves it. */
+  expected?: RunRecipe | null;
+  /** Why the template's recipe isn't offered, in one line, when it isn't. */
+  expectedMismatch?: string | null;
 }
 
 /** How `start_run_recipe` came out. */
@@ -84,6 +89,15 @@ export type RecipeOutcome =
 
 export const RUN_FILE = ".octopush/run.json";
 
+/** What a recent project's kept recipe opens as (`commands::KeptRecipe`,
+ *  #1321): the workspace that keeps it, its kind, and when it was chosen
+ *  (Unix seconds; null for a choice made before that was recorded). */
+export interface KeptRecipe {
+  workspaceId: string;
+  kind: RecipeKind;
+  keptAt: number | null;
+}
+
 /** Whether two recipes run the same thing (evidence and label aside). */
 export function sameRecipe(a: RunRecipe, b: RunRecipe): boolean {
   return (
@@ -97,26 +111,28 @@ export function sameRecipe(a: RunRecipe, b: RunRecipe): boolean {
 }
 
 /** The recipes the dialog offers, never twice: the one chosen in Octopush
- *  first, then the inferred ones, then the repo's own suggestion last, so it
- *  is chosen first only when nothing else is offered (and then it says
- *  whose it is). `unknown` is offered only when there is nothing else. */
+ *  first, then the one the project's template promised (#1320), then the
+ *  inferred ones, then the repo's own suggestion last, so it is chosen
+ *  first only when nothing else is offered (and then it says whose it is).
+ *  `unknown` is offered only when there is nothing else. */
 export function recipeChoices(report: RecipeReport): RunRecipe[] {
   const known = report.inferred.filter((r) => r.kind !== "unknown");
   const saved = report.saved;
-  const inferred = saved ? known.filter((r) => !sameRecipe(r, saved)) : known;
+  const expected = report.expected && !(saved && sameRecipe(saved, report.expected)) ? report.expected : null;
+  const first = [...(saved ? [saved] : []), ...(expected ? [expected] : [])];
+  const inferred = known.filter((r) => !first.some((f) => sameRecipe(r, f)));
   const suggested =
-    report.suggested && !inferred.some((r) => sameRecipe(r, report.suggested!)) && !(saved && sameRecipe(saved, report.suggested))
-      ? [report.suggested]
-      : [];
-  const all = [...(saved ? [saved] : []), ...inferred, ...suggested];
+    report.suggested && ![...first, ...inferred].some((r) => sameRecipe(r, report.suggested!)) ? [report.suggested] : [];
+  const all = [...first, ...inferred, ...suggested];
   if (all.length > 0) return all;
   return report.inferred.filter((r) => r.kind === "unknown").slice(0, 1);
 }
 
-/** Whose a recipe is: chosen in Octopush, suggested by the repo's
- *  `run.json`, or inferred (`null`). */
-export function recipeOrigin(recipe: RunRecipe, report: RecipeReport | null): "saved" | "suggested" | null {
+/** Whose a recipe is: chosen in Octopush, promised by the project's
+ *  template, suggested by the repo's `run.json`, or inferred (`null`). */
+export function recipeOrigin(recipe: RunRecipe, report: RecipeReport | null): "saved" | "template" | "suggested" | null {
   if (report?.saved && sameRecipe(recipe, report.saved)) return "saved";
+  if (report?.expected && recipe === report.expected) return "template";
   if (report?.suggested && recipe === report.suggested) return "suggested";
   return null;
 }

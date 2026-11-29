@@ -14,14 +14,16 @@ vi.mock("./PipelineSetup", () => ({
 }));
 vi.mock("./PipelineBuilder", () => ({ PipelineBuilder: () => <div>BUILDER</div> }));
 vi.mock("./RunFlow", () => ({
-  RunFlow: ({ beaconStageId }: any) => (
+  RunFlow: ({ beaconStageId, onSelectStage }: any) => (
     <>
       <div>RUNVIEW</div>
       <div>beacon:{String(beaconStageId)}</div>
+      <button onClick={() => onSelectStage("s2")}>pick s2</button>
     </>
   ),
 }));
-vi.mock("./StageFocus", () => ({ StageFocus: () => <div /> }));
+vi.mock("./StageFocus", () => ({ StageFocus: () => <div>STAGEFOCUS</div> }));
+vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</div> }));
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
@@ -197,5 +199,56 @@ describe("DirectCanvas viewed-run routing", () => {
     });
     expect(screen.queryByText("CHECKPOINT")).not.toBeInTheDocument();
     expect(screen.getByTitle("Pause at the next stage")).toBeEnabled();
+  });
+});
+
+describe("DirectCanvas result card (#1321)", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  beforeEach(() => {
+    useRunsStore.setState({
+      runsByWs: {}, activeRunIdByWs: {}, detailByRun: {}, selectedStageByRun: {},
+      selectedRunIdByWs: {}, liveByStage: {},
+      loadRuns: vi.fn(async () => {}),
+      refreshDetail: vi.fn(async () => {}),
+    });
+  });
+  const mount = () => render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+
+  it("takes the focus pane once the last stage waits at its gate, and only then", () => {
+    vi.useFakeTimers();
+    const s1 = mkStage("s1", 0, "done");
+    useRunsStore.setState({ detailByRun: { r1: { run, stages: [s1, mkStage("s2", 1, "running")] } } });
+    useRunsStore.getState().selectRun("w1", "r1");
+    mount();
+    expect(screen.getByText("STAGEFOCUS")).toBeInTheDocument();
+    act(() => {
+      useRunsStore.setState({ detailByRun: { r1: { run, stages: [s1, mkStage("s2", 1, "awaiting_checkpoint")] } } });
+    });
+    act(() => { vi.advanceTimersByTime(130); });
+    expect(screen.getByText("RESULTCARD")).toBeInTheDocument();
+    expect(screen.queryByText("STAGEFOCUS")).not.toBeInTheDocument();
+  });
+
+  it("isn't shown at an earlier gate", () => {
+    useRunsStore.setState({ detailByRun: { r1: { run, stages: [mkStage("s1", 0, "awaiting_checkpoint"), mkStage("s2", 1, "pending")] } } });
+    useRunsStore.getState().selectRun("w1", "r1");
+    mount();
+    expect(screen.getByText("STAGEFOCUS")).toBeInTheDocument();
+    expect(screen.queryByText("RESULTCARD")).not.toBeInTheDocument();
+  });
+
+  it("gives way to a picked stage, and comes back when that stage is picked again", () => {
+    vi.useFakeTimers();
+    const done = { ...run, status: "completed" as const };
+    useRunsStore.setState({ detailByRun: { r1: { run: done, stages: [mkStage("s1", 0, "done"), mkStage("s2", 1, "done")] } } });
+    useRunsStore.getState().selectRun("w1", "r1");
+    mount();
+    expect(screen.getByText("RESULTCARD")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("pick s2"));
+    act(() => { vi.advanceTimersByTime(130); });
+    expect(screen.getByText("STAGEFOCUS")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("pick s2"));
+    act(() => { vi.advanceTimersByTime(130); });
+    expect(screen.getByText("RESULTCARD")).toBeInTheDocument();
   });
 });

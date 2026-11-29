@@ -785,6 +785,14 @@
   .octo-estimate-count { max-width: 0; opacity: 0; }
 }
 
+/* The result card (#1321) in Direct's focus pane: the window, then the
+   receipt, 55 / 45. Under 900px of canvas the two stack, window first. */
+.octo-result { container-type: inline-size; container-name: octo-result; }
+.octo-result-grid { display: grid; grid-template-columns: minmax(0, 55fr) minmax(0, 45fr); gap: 22px; align-items: start; }
+@container octo-result (max-width: 900px) {
+  .octo-result-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 .octo-status { display: inline-flex; align-items: center; }
 .octo-status-dot {
   flex: none; width: 6px; height: 6px; border-radius: 999px;

@@ -716,6 +716,36 @@ async fn an_unproven_boundary_parks_before_any_stage() {
 }
 
 #[tokio::test]
+async fn stop_while_the_boundary_is_proven_starts_no_stage() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    d.orch.stop_while_proving_for_test(true);
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert!(d.runner_runs.runs.lock().is_empty(), "no stage ran");
+    let first = d.stage(0);
+    assert_eq!((first.status.as_str(), first.started_at.is_none()), ("awaiting_checkpoint", true));
+    assert_eq!(d.db.lock().run_posture(&d.run).unwrap().as_deref(), Some(POSTURE), "Stop doesn't end the posture");
+    let journal = d.journal(0);
+    assert!(journal.iter().any(|e| e["text"].as_str().is_some_and(|t| t.starts_with("stopped by the director"))), "{journal:?}");
+    assert!(journal.iter().all(|e| e["kind"] != "boundary"), "a stopped test leaves no proof");
+    // Approving it proves the boundary again, and the crew runs to its gate.
+    d.orch.stop_while_proving_for_test(false);
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "done", "done", "awaiting_checkpoint"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_probe_stops_when_the_director_stops() {
+    let stop = AtomicBool::new(true);
+    let mut sleeper = std::process::Command::new("/bin/sleep");
+    sleeper.arg("20");
+    let started = std::time::Instant::now();
+    let run = crate::orchestrator::boundary::run_probe_process_until(sleeper, std::time::Duration::from_secs(30), Some(&stop)).unwrap();
+    assert!(run.timed_out, "killed, as at its time limit");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn the_sandbox_turned_off_ends_the_posture_before_the_next_stage() {
     let d = first_build(2.0, proof(true), Box::new(passing));
     let mission = d.db.lock().active_mission_for_workspace(&d.ws).unwrap().unwrap();
@@ -877,6 +907,20 @@ fn stage_commands_run_only_under_the_proven_profile() {
     assert!(!ws.parent().unwrap().join("escape.txt").exists());
     assert!(!web.ok && web.text.starts_with("Not available in a first build"), "{web:?}");
     assert!(wrote.ok && ws.join("src/index.html").is_file(), "{wrote:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_stopped_self_test_proves_nothing() {
+    let (home, boundary) = real_boundary();
+    let stop = AtomicBool::new(true);
+    let proof = boundary.self_test_until(&stop);
+    let _ = crate::orchestrator::sandbox::remove_workspace_build_caches(&boundary.workspace().to_string_lossy());
+    assert!(!proof.proven());
+    assert!(proof.probes.iter().all(|r| matches!(r.outcome, Outcome::Unproven(_))), "{:#?}", proof.probes);
+    let write = &proof.probes[0];
+    assert!(matches!(&write.outcome, Outcome::Unproven(why) if why.contains("stopped")), "{write:?}");
+    drop(home);
 }
 
 /// A scripted model for the API loop.

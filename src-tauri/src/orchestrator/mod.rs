@@ -351,6 +351,9 @@ pub struct Orchestrator {
     /// real self-test (`first_build::prove_boundary`). Not in the app.
     #[cfg(test)]
     test_boundary_proof: Mutex<Option<crate::orchestrator::boundary::BoundaryProof>>,
+    /// Drive tests: press Stop while the stand-in proof is taken.
+    #[cfg(test)]
+    test_stop_while_proving: std::sync::atomic::AtomicBool,
 }
 
 impl Orchestrator {
@@ -386,6 +389,8 @@ impl Orchestrator {
             mcp: None,
             #[cfg(test)]
             test_boundary_proof: Mutex::new(None),
+            #[cfg(test)]
+            test_stop_while_proving: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -439,6 +444,8 @@ impl Orchestrator {
             mcp: None,
             #[cfg(test)]
             test_boundary_proof: Mutex::new(None),
+            #[cfg(test)]
+            test_stop_while_proving: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2312,13 +2319,12 @@ impl Orchestrator {
             // posture ended, a fact no longer holds, or the boundary isn't
             // proven for this segment.
             if first_build_drive {
-                if self.first_build_gate(&run, &batch[0], &mut first_build).await? {
-                    return Ok(RunStatus::Paused);
-                }
                 // An abort while the boundary was being proven wins: no
                 // stage starts after it.
-                if self.db.lock().get_run(run_id)?.is_some_and(|r| r.status == "aborted") {
-                    return Ok(RunStatus::Aborted);
+                match self.first_build_gate(&run, &batch[0], &mut first_build).await? {
+                    first_build::Gate::Go => {}
+                    first_build::Gate::Parked => return Ok(RunStatus::Paused),
+                    first_build::Gate::Aborted => return Ok(RunStatus::Aborted),
                 }
             }
 

@@ -5,6 +5,7 @@ import { navigate } from "../../lib/tour/surfaces";
 import { turnChangesNames, turnChangesSummary, turnLabel, type TurnChange } from "../../lib/turnChanges";
 import { useReviewSource } from "../../stores/reviewSourceStore";
 import { MidTruncate } from "../primitives/MidTruncate";
+import { ResultCard } from "../ResultCard";
 
 /**
  * The ledger row under a finished Talk turn that changed files (#1152):
@@ -12,7 +13,9 @@ import { MidTruncate } from "../primitives/MidTruncate";
  * (Review's This turn scope, the diff between the turn's two checkpoints)
  * and Rewind files to here. The checkpoints snapshot the whole tree, so
  * shell and sub-agent edits count. A turn that changed nothing, or that
- * lacks either checkpoint, shows no row.
+ * lacks either checkpoint, shows no row. Under the conversation's last
+ * finished turn that changed files, the result card follows (#1321), in its
+ * compact form: what the workspace builds, and the one way to look at it.
  */
 export function TurnChanges({
   workspaceId,
@@ -21,9 +24,14 @@ export function TurnChanges({
   ask,
   onRewind,
   disabled,
+  resultCard,
+  workspacePath,
 }: {
   workspaceId: string;
   threadId: string;
+  /** The conversation's last finished turn: the result card follows the row. */
+  resultCard?: boolean;
+  workspacePath?: string;
   /** The turn's ask: its checkpoints are named after it. */
   messageId: number;
   ask: string;
@@ -54,7 +62,7 @@ export function TurnChanges({
     navigate({ kind: "mode", mode: "review" });
   };
 
-  return (
+  const row = (
     <div
       data-tour="talk-turn-changes"
       data-testid="talk-turn-changes"
@@ -91,5 +99,14 @@ export function TurnChanges({
         </button>
       )}
     </div>
+  );
+  if (!resultCard || !workspacePath) return row;
+  return (
+    <>
+      {row}
+      <div className="-mt-3 max-w-[520px]">
+        <ResultCard workspaceId={workspaceId} workspacePath={workspacePath} variant="compact" files={changes.length} onReadDiff={review} />
+      </div>
+    </>
   );
 }

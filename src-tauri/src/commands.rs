@@ -641,10 +641,66 @@ pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectI
     }
 }
 
+/// What a recent project's kept recipe opens as (#1321): the workspace that
+/// keeps it, its kind and when it was chosen (Unix seconds, when known).
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptRecipe {
+    pub workspace_id: String,
+    pub kind: crate::run_recipe::RecipeKind,
+    pub kept_at: Option<u64>,
+}
+
+/// A project on the Welcome screen's Recent list: the project, and the
+/// recipe it keeps, if any.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProject {
+    #[serde(flatten)]
+    pub info: ProjectInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<KeptRecipe>,
+}
+
+/// How many recent projects are looked at for a kept recipe: the ones the
+/// Welcome screen shows.
+const RECENT_RECIPE_PROBES: usize = 5;
+
 #[tauri::command]
-pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<ProjectInfo>> {
+pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<RecentProject>> {
     let rows = state.db.lock().list_projects()?;
-    Ok(rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect())
+    let infos: Vec<ProjectInfo> = rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect();
+    // For the first few: the first workspace of each that keeps a recipe the
+    // user chose here, with its confirmation and when it was chosen.
+    let mut probes: Vec<Option<(String, std::path::PathBuf, String, Option<u64>)>> = Vec::new();
+    {
+        let db = state.db.lock();
+        for info in infos.iter().take(RECENT_RECIPE_PROBES) {
+            let workspaces = db.list_workspaces(&info.id).unwrap_or_default();
+            let probe = workspaces.into_iter().find_map(|w| {
+                let confirmed = db.meta_get(&crate::run_recipe::confirmed_key(&w.id)).ok().flatten()?;
+                let at = db.meta_get(&crate::run_recipe::kept_at_key(&w.id)).ok().flatten().and_then(|v| v.parse::<u64>().ok());
+                let folder = recipe_folder(&db, &w.id).ok()?;
+                Some((w.id, folder, confirmed, at))
+            });
+            probes.push(probe);
+        }
+    }
+    // Reading each recipe and what it runs touches the disk: off the async thread.
+    let kept: Vec<Option<KeptRecipe>> = tokio::task::spawn_blocking(move || {
+        probes
+            .into_iter()
+            .map(|probe| {
+                let (workspace_id, root, confirmed, kept_at) = probe?;
+                let recipe = crate::run_recipe::kept(&root, Some(confirmed.as_str()))?;
+                Some(KeptRecipe { workspace_id, kind: recipe.kind, kept_at })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    let mut kept = kept.into_iter();
+    Ok(infos.into_iter().map(|info| RecentProject { info, recipe: kept.next().flatten() }).collect())
 }
 
 #[tauri::command]
@@ -723,25 +779,77 @@ fn ensure_main_workspace(
 /// outside it the failure is legible and the sandbox is a one-click toggle
 /// in the launcher.
 pub(crate) fn insert_new_project(db: &crate::db::Db, id: &str, name: &str, path: &str, task: Option<&str>) -> AppResult<()> {
+    insert_new_project_from(db, id, name, path, task, None)
+}
+
+/// [`insert_new_project`], and for a project made from a template (#1320)
+/// its rows too (`project_template::record`: the template, its promised
+/// recipe and the mission's title), in the same savepoint: a template's
+/// project is a prompt-born one, so it is sandboxed or not stored at all.
+/// Its genesis marker is the template's name and the subject.
+pub(crate) fn insert_new_project_from(
+    db: &crate::db::Db,
+    id: &str,
+    name: &str,
+    path: &str,
+    task: Option<&str>,
+    plan: Option<&crate::project_template::Plan>,
+) -> AppResult<()> {
     db.in_savepoint(|db| {
         db.insert_project(id, name, path)?;
         ensure_main_workspace(db, id, path, task)?;
         if let Some(t) = task.map(str::trim).filter(|t| !t.is_empty()) {
             crate::orchestrator::boundary::sandbox_genesis_project(db, id)?;
-            let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
+            let _ = db.meta_set(&format!("genesis_prompt:{id}"), plan.map_or(t, |p| p.title.as_str()));
+        }
+        if let Some(plan) = plan {
+            crate::project_template::record(db, id, plan)?;
         }
         Ok(())
     })
 }
 
+/// Create a project: a fresh folder with `git init`, a baseline commit and
+/// its main workspace. With `task` (prompt genesis) it seeds the main
+/// workspace and its mission. With `template` (#1320) the template is
+/// resolved first, so an unknown one, or one whose toolchain isn't on this
+/// Mac, fails with nothing made: its brief becomes the task, its seed
+/// files go in before the baseline commit, and its recipe is kept outside
+/// the repo for the report (`project_template::record`), never as chosen.
 #[tauri::command]
 pub async fn create_project(
     state: State<'_, AppState>,
     path: String,
     name: String,
     task: Option<String>,
+    template: Option<crate::project_template::TemplateChoice>,
 ) -> AppResult<ProjectInfo> {
-    let path = expand_tilde(&path);
+    let plan = match template {
+        Some(choice) => Some(
+            tokio::task::spawn_blocking(move || crate::project_template::plan(&choice))
+                .await
+                .map_err(|e| AppError::Other(format!("checking the template failed: {e}")))?
+                .map_err(AppError::Other)?,
+        ),
+        None => None,
+    };
+    create_project_at(&state.db, &path, &name, task, plan.as_ref())
+}
+
+/// [`create_project`]'s work, after its template is resolved.
+pub(crate) fn create_project_at(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    path: &str,
+    name: &str,
+    task: Option<String>,
+    plan: Option<&crate::project_template::Plan>,
+) -> AppResult<ProjectInfo> {
+    // A template's brief is the task; the frontend never sends one.
+    let task = match plan {
+        Some(plan) => Some(plan.brief.clone()),
+        None => task,
+    };
+    let path = expand_tilde(path);
     let base = std::path::Path::new(&path);
     // The location must be an absolute path. An editable field feeds this, and an
     // empty/relative base would make `Path::join` yield a RELATIVE project path —
@@ -757,21 +865,32 @@ pub async fn create_project(
     // exists with content, pick a free `<name>-2`, `-3`, … (an empty dir is
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
     // real (two "task tracker" ideas → two projects, not one clobbered).
-    let (full_path, name) = resolve_free_project_dir(base, &name)?;
+    let (full_path, name) = resolve_free_project_dir(base, name)?;
     // Whether this call makes the folder, so a genesis that fails closed
     // below removes only a folder it made.
     let made_folder = std::fs::symlink_metadata(&full_path).is_err();
     std::fs::create_dir_all(&full_path)?;
     crate::git_ops::init_repo(&full_path)?;
+    // A template's seed files (the data script's sample data) are part of
+    // the baseline. When one can't be written, nothing is kept.
+    if let Some(plan) = plan {
+        if let Err(e) = crate::project_template::write_seeds(&full_path, &plan.files) {
+            if made_folder {
+                let _ = std::fs::remove_dir_all(&full_path);
+            }
+            return Err(AppError::Other(e));
+        }
+    }
     // Commit a baseline so the default branch has a tree (otherwise the main
     // workspace we create below would also be empty).
     crate::git_ops::ensure_initial_commit(&full_path)?;
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
-    let db = state.db.lock();
-    // One savepoint for every row (#1318): a prompt-born project that can't
-    // be sandboxed is never stored, and the folder this call made goes too.
-    if let Err(e) = insert_new_project(&db, &id, &name, &full_path_str, task.as_deref()) {
+    let db = db.lock();
+    // One savepoint for every row (#1318), a template's included: a
+    // prompt-born project that can't be sandboxed is never stored, and the
+    // folder this call made goes too.
+    if let Err(e) = insert_new_project_from(&db, &id, &name, &full_path_str, task.as_deref(), plan) {
         drop(db);
         if made_folder {
             let _ = std::fs::remove_dir_all(&full_path);
@@ -779,6 +898,16 @@ pub async fn create_project(
         return Err(e);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
+}
+
+/// The bundled project templates (#1320), each with whether its toolchain
+/// is on this Mac: one version probe per distinct program, 3 s each, in
+/// parallel. A card carries no brief and no recipe.
+#[tauri::command]
+pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::ProjectTemplateCard>> {
+    tokio::task::spawn_blocking(crate::project_template::list)
+        .await
+        .map_err(|e| AppError::Other(format!("checking the templates failed: {e}")))
 }
 
 /// The canonical Sketchbook path (expanded, no side effect — does NOT provision
@@ -1637,6 +1766,8 @@ pub async fn delete_workspace(
     state.chat.close_procs(&threads).await;
     stop_workspace_recipes(&workspace_id);
     let _ = state.db.lock().meta_delete(&crate::run_recipe::confirmed_key(&workspace_id));
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::kept_at_key(&workspace_id));
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::expected_key(&workspace_id));
     let project_path = expand_tilde(&project_path);
     let is_main = worktree_path
         .as_deref()
@@ -8569,9 +8700,15 @@ pub async fn run_recipes(
     // The recipe the user chose here, by its fingerprint, kept by the app
     // and never in the repo: a `run.json` the repo carries is a suggestion.
     let confirmed = state.db.lock().meta_get(&crate::run_recipe::confirmed_key(&workspace_id))?;
-    tokio::task::spawn_blocking(move || crate::run_recipe::report(&root, &workspace_id, ports, posture, confirmed.as_deref()))
-        .await
-        .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
+    // The recipe its project's template promised (#1320), kept by the app:
+    // offered only when the tree as built runs it that way, never as chosen.
+    let promised = state.db.lock().meta_get(&crate::run_recipe::expected_key(&workspace_id))?;
+    tokio::task::spawn_blocking(move || {
+        let report = crate::run_recipe::report(&root, &workspace_id, ports, posture, confirmed.as_deref());
+        crate::run_recipe::with_expected(report, &root, promised.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
 }
 
 /// The user chose a recipe in "Open it": save it as the workspace's
@@ -8605,9 +8742,16 @@ pub async fn save_run_recipe(
         .map_err(AppError::Other)?
     };
     let key = crate::run_recipe::confirmed_key(&workspace_id);
-    let Some(kept) = kept else { return state.db.lock().meta_delete(&key) };
+    let at_key = crate::run_recipe::kept_at_key(&workspace_id);
+    let Some(kept) = kept else {
+        let db = state.db.lock();
+        let _ = db.meta_delete(&at_key);
+        return db.meta_delete(&key);
+    };
     let kept = serde_json::to_string(&kept).map_err(|e| AppError::Other(e.to_string()))?;
-    state.db.lock().meta_set(&key, &kept)
+    // When it was chosen, for the Welcome screen's Recent line (#1321).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    state.db.lock().meta_set_many(&[(key, kept), (at_key, now.to_string())])
 }
 
 /// Run a recipe the user confirmed: a static site on the preview server, a
@@ -8637,6 +8781,16 @@ pub async fn stop_run_recipe(workspace_id: String) -> AppResult<bool> {
 #[tauri::command]
 pub async fn stop_static_preview(workspace_id: String) -> AppResult<bool> {
     Ok(crate::run_recipe::preview::stop(&workspace_id))
+}
+
+/// Why the result card's window won't show the page at `path` (a URL path)
+/// of the workspace's preview, or `None` when it will (#1330): the same check
+/// the preview makes before it serves the page into the window. Reads only.
+#[tauri::command]
+pub async fn preview_window_refusal(workspace_id: String, path: String) -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(move || crate::run_recipe::preview::window_refusal(&workspace_id, &path).map(str::to_string))
+        .await
+        .map_err(|e| AppError::Other(format!("checking the page failed: {e}")))
 }
 
 /// Whether something answers on a local port (a dev server that came up
