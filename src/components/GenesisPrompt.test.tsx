@@ -119,9 +119,35 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(screen.getByLabelText("Anthropic API key")).toBeInTheDocument();
     expect(screen.getByLabelText("OpenAI API key")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Other providers/ })).toHaveAttribute("aria-expanded", "false");
-    expect(container.querySelector('[data-tour="connect-provenance"]')).toHaveTextContent(PROVENANCE_LINE);
-    expect(container.textContent).toContain("Keys stay on this Mac, in ~/.octopush. No account needed.");
+    // One paragraph for both lines, so the panel stays under 160px.
+    expect(container.querySelector('[data-tour="connect-provenance"]')).toHaveTextContent(
+      `${PROVENANCE_LINE} Keys stay on this Mac, in ~/.octopush. No account needed.`,
+    );
     expect(panelHidden(container)).toBe(false);
+  });
+
+  it("an Enter pressed before detection answers waits for it, then proceeds", async () => {
+    let answer!: (r: Connections) => void;
+    m.detect.mockReturnValueOnce(new Promise<Connections>((r) => (answer = r)));
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.keyDown(brief(), { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    await act(async () => answer(keyActive()));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toBe("a todo cli");
+  });
+
+  it("the sketch link pressed before detection answers waits for it too", async () => {
+    let answer!: (r: Connections) => void;
+    m.detect.mockReturnValueOnce(new Promise<Connections>((r) => (answer = r)));
+    const onSketch = vi.fn();
+    render(<GenesisPrompt onSubmit={vi.fn()} onSketch={onSketch} />);
+    fireEvent.change(brief(), { target: { value: "a habit tracker" } });
+    fireEvent.click(screen.getByRole("button", { name: /think it through first/i }));
+    await act(async () => answer(keyActive()));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker"));
   });
 
   it("a key Octopush already holds: no panel, the connection line with the model picker", async () => {

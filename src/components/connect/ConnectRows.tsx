@@ -44,7 +44,7 @@ export interface ConnectRowsProps {
 
 /** One provider row: a single line on a hairline (36px), wrapping only for a
  *  sign-in note. Exported for the tests. */
-export const ROW_CLASS = "flex min-h-9 items-center gap-3 border-b border-octo-hairline py-1";
+export const ROW_CLASS = "flex min-h-9 items-center gap-3 border-b border-octo-hairline py-0.5";
 const NAME_CLASS = "w-16 shrink-0 text-[13px] text-octo-ivory";
 const MIDDLE_CLASS = "flex min-w-0 items-center gap-2 font-mono text-[11px] text-octo-sage";
 const FIELD_CLASS =
@@ -336,7 +336,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
 
   return (
     <div data-tour="connect-panel" className="octo-fade-in">
-      <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">{CONNECT_EYEBROW}</div>
+      <div className="font-mono text-[9px] uppercase leading-none tracking-[0.3em] text-octo-mute">{CONNECT_EYEBROW}</div>
       {detecting ? (
         <div role="status" className="flex h-9 items-center font-mono text-[11px] text-octo-mute">
           {DETECTING_LINE}
@@ -462,11 +462,9 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
             </div>
           </Reveal>
 
+          {/* One paragraph, so the panel stays under 160px at 560px wide. */}
           <p data-tour="connect-provenance" className="mt-2 text-[11px] leading-[1.45] text-octo-mute">
-            {PROVENANCE_LINE}
-          </p>
-          <p className="mt-0.5 text-[11px] leading-[1.45] text-octo-mute">
-            Keys stay on this Mac, in <span className="font-mono">~/.octopush</span>. No account needed.
+            {PROVENANCE_LINE} Keys stay on this Mac, in <span className="font-mono">~/.octopush</span>. No account needed.
           </p>
         </div>
       )}

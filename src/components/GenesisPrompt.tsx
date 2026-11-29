@@ -15,7 +15,7 @@ import {
   STEP_BY_STEP_TITLE,
 } from "../lib/connections";
 import { copyToClipboard } from "../lib/clipboard";
-import { useConnectionStore, wasConnected } from "../stores/connectionStore";
+import { ensureDetected, useConnectionStore, wasConnected } from "../stores/connectionStore";
 import { pushToast } from "./Toasts";
 import { Listbox } from "./controls/Listbox";
 import { Reveal } from "./primitives/Reveal";
@@ -171,6 +171,8 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   async function submit() {
     if (!canGenesis || loading || savingKey || gitMissing) return;
     if (!(await saveKeys())) return;
+    // Pressed before detection answered: wait for it rather than drop the press.
+    await ensureDetected();
     if (!useConnectionStore.getState().ready) {
       focusPanel();
       return;
@@ -178,8 +180,9 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
     onSubmit(prompt.trim(), effectiveName, model);
   }
 
-  function sketch() {
+  async function sketch() {
     if (!canGenesis || !onSketch) return;
+    await ensureDetected();
     const current = useConnectionStore.getState().active;
     if (!current) {
       focusPanel();
@@ -198,7 +201,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
     secondary.push(
       <button
         type="button"
-        onClick={sketch}
+        onClick={() => void sketch()}
         disabled={!canGenesis}
         data-tour="genesis-sketch"
         title={canGenesis ? undefined : "Describe it above first"}

@@ -109,7 +109,7 @@ const APPROVED_INVENTORY = [
     "Update checks — octopush.sh/update/latest.json and GitHub releases." +
     "LiteLLM's public pricing table on GitHub, when you refresh pricing.",
   // #1319 (PM decision: the Privacy pane's two sentences ship with C2).
-  "Setup: Setup looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac. Use that key copies a key from your shell into ~/.octopush/settings.json, and only when you click it.",
+  "Setup: Detection looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac. Use that key copies a key from your shell into ~/.octopush/settings.json, and only when you click it.",
   "No analytics, no telemetry.",
   "Agent CLIs Octopush launches for you (Claude Code, Codex) talk to their own services and follow their own telemetry policies.",
 ];

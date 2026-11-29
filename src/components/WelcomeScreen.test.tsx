@@ -94,7 +94,7 @@ describe("WelcomeScreen — prompt genesis", () => {
     await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
     fireEvent.change(screen.getByPlaceholderText(PROMPT), { target: { value: "a habit tracker idea" } });
     fireEvent.click(screen.getByText(/think it through first/i));
-    expect(onSketch).toHaveBeenCalledWith("a habit tracker idea");
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea"));
   });
 });
 

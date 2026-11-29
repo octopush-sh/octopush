@@ -45,7 +45,7 @@ export const LEAD_IN_CLASS = "font-serif text-octo-ivory";
  *  stay exactly true of `connection::detect` (and of the connect panel's
  *  provenance line). */
 export const SETUP_DETECTION =
-  "Setup looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac.";
+  "Detection looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac.";
 
 /** What "Use that key" does, and when (#1319). Rendered with the action's
  *  name in the lead-in voice, then the path as a chip. */
