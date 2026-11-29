@@ -261,9 +261,12 @@ pub fn stage_forced(path: &Path, paths: &[&str]) -> AppResult<()> {
     }
     let repo = open_repo(path)?;
     let mut index = repo.index().map_err(|e| AppError::Other(format!("open index: {e}")))?;
-    index
-        .add_all(paths.iter(), git2::IndexAddOption::FORCE | git2::IndexAddOption::DISABLE_PATHSPEC_MATCH, None)
-        .map_err(|e| AppError::Other(format!("add seed files: {e}")))?;
+    // `add_path` (libgit2's `git_index_add_bypath`) adds the file without
+    // looking at ignore rules; `add_all` with FORCE doesn't descend into an
+    // ignored folder.
+    for p in paths {
+        index.add_path(Path::new(p)).map_err(|e| AppError::Other(format!("add {p}: {e}")))?;
+    }
     index.write().map_err(|e| AppError::Other(format!("write index: {e}")))?;
     Ok(())
 }
