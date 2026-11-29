@@ -8607,6 +8607,16 @@ pub async fn stop_static_preview(workspace_id: String) -> AppResult<bool> {
     Ok(crate::run_recipe::preview::stop(&workspace_id))
 }
 
+/// Why the result card's window won't show the page at `path` (a URL path)
+/// of the workspace's preview, or `None` when it will (#1330): the same check
+/// the preview makes before it serves the page into the window. Reads only.
+#[tauri::command]
+pub async fn preview_window_refusal(workspace_id: String, path: String) -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(move || crate::run_recipe::preview::window_refusal(&workspace_id, &path).map(str::to_string))
+        .await
+        .map_err(|e| AppError::Other(format!("checking the page failed: {e}")))
+}
+
 /// Whether something answers on a local port (a dev server that came up
 /// without printing its URL). Loopback only, and never a privileged port.
 #[tauri::command]

@@ -217,6 +217,33 @@ export function useResultWindow(workspaceId: string) {
     });
   }, [apply, load, workspaceId]);
 
+  // Before it frames a page, the window asks the preview whether it would
+  // serve that page there (#1330): one that holds a meta refresh or a
+  // preconnect, prefetch or prerender link isn't framed and opens in the
+  // browser instead. A check that fails frames nothing.
+  const servingUrl = state.at === "serving" ? state.url : null;
+  const [frameCheck, setFrameCheck] = useState<{ url: string; why: string | null } | null>(null);
+  useEffect(() => {
+    if (servingUrl == null) return;
+    let path: string;
+    try {
+      path = new URL(servingUrl).pathname;
+    } catch {
+      setFrameCheck({ url: servingUrl, why: COULDNT_CHECK });
+      return;
+    }
+    let live = true;
+    ipc
+      .previewWindowRefusal(workspaceId, path)
+      .then((why) => live && setFrameCheck({ url: servingUrl, why: why ?? null }))
+      .catch(() => live && setFrameCheck({ url: servingUrl, why: COULDNT_CHECK }));
+    return () => {
+      live = false;
+    };
+  }, [servingUrl, workspaceId]);
+  /** The check for the page on show: `undefined` while it is asked. */
+  const refusal = frameCheck && frameCheck.url === servingUrl ? frameCheck.why : undefined;
+
   // While it frames the preview, the window checks it still answers.
   const servingPort = state.at === "serving" ? state.port : null;
   useEffect(() => {
@@ -250,8 +277,11 @@ export function useResultWindow(workspaceId: string) {
    *  browser once there is one; otherwise the dialog. */
   const openUrl = state.at === "serving" ? state.url : state.at === "started" && state.live === "answering" ? localUrl(state.port) : null;
 
-  return { report, recipe, state, primary, stop, left, openUrl };
+  return { report, recipe, state, primary, stop, left, openUrl, refusal };
 }
+
+/** Why the window doesn't show a page whose check couldn't be made. */
+export const COULDNT_CHECK = "Octopush couldn't check it";
 
 /** Props shared by the card's two forms. */
 interface Props {
@@ -414,7 +444,7 @@ function endsRow(w: ReturnType<typeof useResultWindow>): ReceiptRow {
     case "starting":
       return row(kind === "static" ? "starting the preview…" : "starting…", "plain");
     case "serving":
-      return row("✓ serving now", "kept");
+      return w.refusal ? row("✓ serving now · open it in your browser", "kept") : row("✓ serving now", "kept");
     case "gone":
       return row("the preview stopped answering", "warning");
     case "left":
@@ -509,12 +539,31 @@ function ResultWindow({
     );
   } else if (state.at === "serving") {
     const src = windowUrl(state.url, state.port);
-    caption = src ? windowCaption(state.port) : null;
-    inner = src ? (
-      <FramedPage key={src} src={src} scale={scale} onLeft={w.left} />
-    ) : (
-      <div className="m-auto">{mono("The preview isn't on this Mac's loopback, so the window doesn't show it.")}</div>
-    );
+    const url = state.url;
+    if (!src) {
+      inner = <div className="m-auto">{mono("The preview isn't on this Mac's loopback, so the window doesn't show it.")}</div>;
+    } else if (w.refusal === undefined) {
+      inner = <div className="m-auto">{mono("checking the page…")}</div>;
+    } else if (w.refusal) {
+      // Not framed (#1330): it opens in the browser, on the user's click.
+      caption = `127.0.0.1:${state.port} · serving · not shown in this window`;
+      inner = (
+        <div className="m-auto flex max-w-[48ch] flex-col items-center gap-2 px-4 text-center">
+          <p className="m-0 text-[12px] leading-relaxed text-octo-sage">The window doesn't show this page: {w.refusal}.</p>
+          <button
+            type="button"
+            onClick={() => void ipc.openFileInSystem(url).catch(() => {})}
+            className={`${CTA} mt-1`}
+            title="Opens it in your default browser"
+          >
+            Open it in your browser
+          </button>
+        </div>
+      );
+    } else {
+      caption = windowCaption(state.port);
+      inner = <FramedPage key={src} src={src} scale={scale} onLeft={w.left} />;
+    }
   } else if (state.at === "starting") {
     inner = <div className="m-auto">{mono(kind === "static" ? "starting the preview…" : "starting…")}</div>;
   } else if (state.at === "running" || state.at === "ran") {

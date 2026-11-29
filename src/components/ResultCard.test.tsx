@@ -13,6 +13,7 @@ const stopRunRecipe = vi.fn();
 const recipePortAnswers = vi.fn();
 const openFileInSystem = vi.fn();
 const listWorkspaceBackgroundProcesses = vi.fn();
+const previewWindowRefusal = vi.fn();
 
 vi.mock("../lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/ipc")>();
@@ -26,6 +27,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
       recipePortAnswers: (...a: unknown[]) => recipePortAnswers(...a),
       openFileInSystem: (...a: unknown[]) => openFileInSystem(...a),
       listWorkspaceBackgroundProcesses: (...a: unknown[]) => listWorkspaceBackgroundProcesses(...a),
+      previewWindowRefusal: (...a: unknown[]) => previewWindowRefusal(...a),
       listBackgroundProcesses: () => Promise.resolve([]),
     },
   };
@@ -56,7 +58,8 @@ const report = (over: Partial<RecipeReport> = {}): RecipeReport => ({
 const serving: RecipeOutcome = { outcome: "serving", url: "http://127.0.0.1:40020/", port: 40020 };
 
 beforeEach(() => {
-  for (const f of [runRecipes, startRunRecipe, stopRunRecipe, recipePortAnswers, openFileInSystem, listWorkspaceBackgroundProcesses]) f.mockReset();
+  for (const f of [runRecipes, startRunRecipe, stopRunRecipe, recipePortAnswers, openFileInSystem, listWorkspaceBackgroundProcesses, previewWindowRefusal]) f.mockReset();
+  previewWindowRefusal.mockResolvedValue(null);
   recipePortAnswers.mockResolvedValue(true);
   openFileInSystem.mockResolvedValue(undefined);
   stopRunRecipe.mockResolvedValue(true);
@@ -98,6 +101,32 @@ describe("ResultCard", () => {
     expect(openFileInSystem).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Open it" }));
     expect(openFileInSystem).toHaveBeenCalledWith("http://127.0.0.1:40020/");
+  });
+
+  it("asks the preview before it frames the page, and never frames one it refuses (#1330)", async () => {
+    startRunRecipe.mockResolvedValue({ outcome: "serving", url: "http://127.0.0.1:40020/site/a.html", port: 40020 });
+    let answer: (why: string | null) => void = () => {};
+    previewWindowRefusal.mockReturnValue(new Promise((r) => (answer = r)));
+    const { container } = mount(report());
+    expect(await screen.findByText("checking the page…")).toBeInTheDocument();
+    expect(previewWindowRefusal).toHaveBeenCalledWith(WS, "/site/a.html");
+    expect(container.querySelector("iframe")).toBeNull();
+    await act(async () => answer("it asks to open another page on its own (a meta refresh)"));
+    expect(screen.getByText("The window doesn't show this page: it asks to open another page on its own (a meta refresh).")).toBeInTheDocument();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(screen.getByText("127.0.0.1:40020 · serving · not shown in this window")).toBeInTheDocument();
+    // It opens in the browser on the user's click, never by itself.
+    expect(openFileInSystem).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Open it in your browser" }));
+    expect(openFileInSystem).toHaveBeenCalledWith("http://127.0.0.1:40020/site/a.html");
+  });
+
+  it("frames nothing when the check can't be made", async () => {
+    startRunRecipe.mockResolvedValue(serving);
+    previewWindowRefusal.mockRejectedValue(new Error("no backend"));
+    const { container } = mount(report());
+    expect(await screen.findByText("The window doesn't show this page: Octopush couldn't check it.")).toBeInTheDocument();
+    expect(container.querySelector("iframe")).toBeNull();
   });
 
   it("frames a preview the workspace already serves without serving again", async () => {
