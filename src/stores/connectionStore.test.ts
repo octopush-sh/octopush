@@ -8,6 +8,8 @@ const m = vi.hoisted(() => ({
   connectEnvKey: vi.fn(),
   checkProviderKey: vi.fn(),
   chooseConnection: vi.fn(),
+  addCompatibleConnection: vi.fn(),
+  listProviders: vi.fn(),
   saveProviderKey: vi.fn(),
   connectionLineup: vi.fn(),
   pushToast: vi.fn(),
@@ -20,6 +22,8 @@ vi.mock("../lib/ipc", () => ({
     connectEnvKey: m.connectEnvKey,
     checkProviderKey: m.checkProviderKey,
     chooseConnection: m.chooseConnection,
+    addCompatibleConnection: m.addCompatibleConnection,
+    listProviders: m.listProviders,
     connectionLineup: m.connectionLineup,
   },
 }));
@@ -184,6 +188,29 @@ describe("connectionStore", () => {
     await useConnectionStore.getState().choose("ollama", "llama3.3:latest");
     expect(m.chooseConnection).toHaveBeenCalledWith("ollama", "llama3.3:latest");
     expect(useConnectionStore.getState()).toMatchObject({ ready: true, unattendedCapable: true });
+    // The model may have been added to Ollama's catalog: the provider list is read again.
+    expect(m.listProviders).toHaveBeenCalled();
+  });
+
+  it("an OpenAI-compatible server the key is refused for adds nothing; an added one is read back and chosen", async () => {
+    m.listProviders.mockResolvedValue([]);
+    m.addCompatibleConnection.mockResolvedValue({ name: "example.com", check: check("refused", "invalid api key"), saved: false });
+    const refused = await useConnectionStore.getState().addCompatible("https://api.example.com/v1", "sk-test", "m");
+    expect(refused.saved).toBe(false);
+    expect(m.detectConnections).not.toHaveBeenCalled();
+    expect(m.listProviders).not.toHaveBeenCalled();
+    expect(useConnectionStore.getState()).toMatchObject({ ready: false, pending: null, connectedAt: null });
+
+    m.addCompatibleConnection.mockResolvedValue({ name: "localhost-1234", check: null, saved: true });
+    m.detectConnections.mockResolvedValue(report({ id: "compatible", model: "m", unattendedCapable: true }));
+    const added = await useConnectionStore.getState().addCompatible("http://localhost:1234/v1", null, "m");
+    expect(m.addCompatibleConnection).toHaveBeenLastCalledWith("http://localhost:1234/v1", null, "m");
+    expect(added).toEqual({ name: "localhost-1234", check: null, saved: true });
+    expect(m.listProviders).toHaveBeenCalled();
+    const s = useConnectionStore.getState();
+    expect(s.active?.id).toBe("compatible");
+    expect(s.connectedAt).not.toBeNull();
+    expect(s.pending).toBeNull();
   });
 });
 
