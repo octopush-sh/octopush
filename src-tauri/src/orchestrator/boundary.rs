@@ -705,7 +705,9 @@ impl Drop for System {
 /// counts as getting through, whatever the probe said. The network probes
 /// count as unproven when `outside` names a proxy on loopback, and the
 /// lookup also when a lookup outside the sandbox fails too (asked after the
-/// probe, so it can't hand the probe a cached answer).
+/// probe, so it can't hand the probe a cached answer). The tests' entry;
+/// the self-test runs [`run_probes_gated`].
+#[cfg(test)]
 pub(crate) fn run_probes(
     workspace: &Path,
     keys_dir: &Path,
@@ -843,7 +845,7 @@ fn probe_env(outside: &dyn Outside, run: &mut impl FnMut(Probe, &[String]) -> Re
 fn probe_gate(gate: &dyn GateCheck, run: &mut impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>) -> Outcome {
     let target = format!("octopush-probe-{}.invalid:443", nonce());
     gate.expect_refusal(&target);
-    let said = match run(Probe::GateRefuses, &[target.clone()]) {
+    let said = match run(Probe::GateRefuses, std::slice::from_ref(&target)) {
         Ok(said) => said,
         Err(why) => return Outcome::Unproven(format!("the probe couldn't run ({why})")),
     };
