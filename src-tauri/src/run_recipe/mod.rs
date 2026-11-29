@@ -527,8 +527,8 @@ impl Scope {
     /// What `pkg`, the `package.json` of a recipe's folder, declares for the
     /// grammar ([`parse_command`]): its scripts with a body, and the
     /// dependencies and dev dependencies it takes from the registry by a
-    /// plain version (`^6.0.0`, `latest`). A dependency given as a path, a
-    /// link, an alias, a URL or a workspace isn't one, and a package that
+    /// plain version (`^6.0.0`, `latest`). A dependency given as a path, an
+    /// archive, a link, an alias, a URL or a workspace isn't one, and a package that
     /// redirects what its dependencies resolve to (`overrides`,
     /// `resolutions`, `pnpm`) declares none: a tool of theirs could be the
     /// project's own unshown code. No package declares nothing. Pure.
@@ -536,8 +536,13 @@ impl Scope {
         let Some(pkg) = pkg else { return Self::default() };
         let scripts = pkg.get("scripts").and_then(Value::as_object);
         let scripts = scripts.map(|m| m.keys().filter(|name| node_script(pkg, name).is_some()).cloned().collect()).unwrap_or_default();
+        // A version, a range or a tag. A name that ends as an archive is a
+        // local file to a package manager.
         fn plain(spec: &Value) -> bool {
-            spec.as_str().is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=|*-+".contains(c)))
+            let archive = |s: &str| [".tgz", ".tar", ".gz"].iter().any(|end| s.to_ascii_lowercase().ends_with(end));
+            spec.as_str().is_some_and(|s| {
+                !s.is_empty() && !archive(s) && s.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=|*-+".contains(c))
+            })
         }
         let redirected = ["overrides", "resolutions", "pnpm"].iter().any(|key| pkg.get(*key).is_some());
         let deps = ["dependencies", "devDependencies"]
@@ -3474,6 +3479,7 @@ mod tests {
             r#"{"scripts":{"dev":"vite"},"peerDependencies":{"vite":"6"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"file:./tools/vite"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"link:../vite"}}"#,
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"vite-6.0.0.tgz"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"npm:other@1"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"github:someone/vite"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"workspace:*"}}"#,
