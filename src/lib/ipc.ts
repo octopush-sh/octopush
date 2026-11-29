@@ -2270,6 +2270,11 @@ export const ipc = {
    *  `estimateRunCost`. */
   connectionLineup: (connection: ConnectionId, pipelineId: string, model: string | null = null) =>
     invoke<StageChoice[]>("connection_lineup", { connection, pipelineId, model }),
+  /** The connect panel's OpenAI-compatible form: add the server as a provider
+   *  running `model` (a key only over https or to this Mac; none only for a
+   *  server on this Mac), its key checked first, and choose it. */
+  addCompatibleConnection: (baseUrl: string, key: string | null, model: string) =>
+    invoke<CompatibleAdded>("add_compatible_connection", { baseUrl, key, model }),
 };
 
 export type StageSubstrate = "api" | "cli";
@@ -2304,6 +2309,10 @@ export interface ConnectionCandidate {
   timedOut: boolean;
   /** Ollama: the models it listed; null when not asked or unreadable. */
   models: string[] | null;
+  /** Ollama: whether each model takes tools, as its `/api/show` said; a
+   *  listed model missing here is not known. null (or absent, from an older
+   *  build) when nothing was asked. */
+  takesTools?: Record<string, boolean> | null;
 }
 
 /** One provider's row (mirrors Rust `connection::ProviderRow`). */
@@ -2353,6 +2362,16 @@ export interface KeyCheck {
   reason: string | null;
   status: number | null;
   /** The key was copied into Octopush's settings (`connectEnvKey`). */
+  saved: boolean;
+}
+
+/** What the OpenAI-compatible form did (mirrors Rust `connection::CompatibleAdded`). */
+export interface CompatibleAdded {
+  /** The provider's name (the server's host). */
+  name: string;
+  /** The key's check; null when no key was given (a server on this Mac). */
+  check: KeyCheck | null;
+  /** False only when the server refused the key: nothing was added. */
   saved: boolean;
 }
 

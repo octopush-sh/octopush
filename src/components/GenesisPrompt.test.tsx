@@ -26,6 +26,7 @@ vi.mock("../lib/ipc", () => ({
     connectEnvKey: vi.fn(),
     checkProviderKey: vi.fn(),
     chooseConnection: vi.fn(),
+    addCompatibleConnection: vi.fn(),
     listProjectTemplates: vi.fn(),
   },
 }));
@@ -47,6 +48,7 @@ const m = {
   connectEnvKey: vi.mocked(ipc.connectEnvKey),
   checkProviderKey: vi.mocked(ipc.checkProviderKey),
   chooseConnection: vi.mocked(ipc.chooseConnection),
+  addCompatibleConnection: vi.mocked(ipc.addCompatibleConnection),
   listProjectTemplates: vi.mocked(ipc.listProjectTemplates),
 };
 
@@ -328,6 +330,108 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(screen.getByText("Ollama is running · 2 models")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Use Ollama" }));
     await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("ollama", "qwen2.5-coder:7b"));
+    // Ollama didn't say which take tools: the row says so, plainly.
+    expect(screen.getByText("Tool support isn't known: Ollama didn't say which models take tools.")).toBeInTheDocument();
+  });
+
+  it("Ollama offers only models that take tools, and says which it couldn't know", async () => {
+    m.detect.mockResolvedValue(
+      report({
+        ollama: cand("ollama", "detected", {
+          detail: "3 models",
+          source: "loopback",
+          models: ["embed-only:latest", "coder:7b", "older:latest"],
+          takesTools: { "embed-only:latest": false, "coder:7b": true },
+        }),
+      }),
+    );
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Other providers/ }));
+    expect(screen.getByText("Ollama is running · 2 models")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only models that take tools are offered: 1 of 3 doesn't. Tool support isn't known for 1 of them: Ollama didn't say."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use Ollama" }));
+    // The first offered model, never the one Ollama said takes no tools.
+    await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("ollama", "coder:7b"));
+  });
+
+  it("an Ollama with no model that takes tools offers none, says why, and checks again", async () => {
+    m.detect.mockResolvedValue(
+      report({
+        ollama: cand("ollama", "detected", {
+          detail: "1 model",
+          source: "loopback",
+          models: ["embed-only:latest"],
+          takesTools: { "embed-only:latest": false },
+        }),
+      }),
+    );
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Other providers/ }));
+    expect(screen.getByText("Its one model doesn't take tools, and a crew needs them. Pull one that does, then check again.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use Ollama" })).toBeNull();
+    const calls = m.detect.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(m.detect.mock.calls.length).toBe(calls + 1));
+  });
+
+  it("an OpenAI-compatible server is added from its base URL, key and model, then folds into the line", async () => {
+    const added = report(
+      { compatible: cand("compatible", "ready", { detail: "example.com", source: "settings" }) },
+      { active: { id: "compatible", model: "my-model", unattendedCapable: true } },
+    );
+    m.addCompatibleConnection.mockImplementation(async () => {
+      m.detect.mockResolvedValue(added);
+      return { name: "example.com", check: { verdict: "accepted", reason: null, status: 200, saved: true }, saved: true };
+    });
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    fireEvent.change(brief(), { target: { value: "a tiny wiki" } });
+    fireEvent.click(await screen.findByRole("button", { name: /Other providers/ }));
+    const open = screen.getByRole("button", { name: "Add its base URL" });
+    fireEvent.click(open);
+    expect(open).toHaveAttribute("aria-expanded", "true");
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://api.example.com/v1" } });
+    expect(screen.queryByText(/doesn't know this server's prices/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Its API key"), { target: { value: "sk-test-0000" } });
+    // A key means a server Octopush can't price: it says so before the click.
+    expect(screen.getByText(/doesn't know this server's prices: its cost reads unpriced until you set them/)).toBeInTheDocument();
+    expect(screen.queryByText(/as free/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("The model it runs"), { target: { value: "my-model" } });
+    fireEvent.click(screen.getByRole("button", { name: "Use this server" }));
+    await waitFor(() => expect(m.addCompatibleConnection).toHaveBeenCalledWith("https://api.example.com/v1", "sk-test-0000", "my-model"));
+    await waitFor(() => expect(panelHidden(container)).toBe(true));
+    expect(screen.getByText("my-model")).toBeInTheDocument();
+    expect(brief()).toHaveValue("a tiny wiki");
+    expect(m.listProviders).toHaveBeenCalled();
+  });
+
+  it("a server that refuses the key adds nothing and says why; a form missing its model sends nothing", async () => {
+    m.addCompatibleConnection.mockResolvedValue({
+      name: "example.com",
+      check: { verdict: "refused", reason: "invalid api key", status: 401, saved: false },
+      saved: false,
+    });
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Other providers/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add its base URL" }));
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://api.example.com/v1" } });
+    fireEvent.change(screen.getByLabelText("Its API key"), { target: { value: "sk-test-0000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Use this server" }));
+    expect(await screen.findByText("Name the model it runs.")).toBeInTheDocument();
+    expect(m.addCompatibleConnection).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("The model it runs"), { target: { value: "my-model" } });
+    fireEvent.keyDown(screen.getByLabelText("The model it runs"), { key: "Enter" });
+    expect(await screen.findByText("example.com refused this key: invalid api key.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Base URL")).toHaveValue("https://api.example.com/v1");
+    expect(useConnectionStore.getState().active).toBeNull();
+
+    // The backend's own refusal (a key over plain http off this Mac) is shown as said.
+    m.addCompatibleConnection.mockRejectedValue(new Error("Octopush sends a key only over https, or to this Mac."));
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "http://gpu-box.example:8000/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Use this server" }));
+    expect(await screen.findByText("Octopush sends a key only over https, or to this Mac.")).toBeInTheDocument();
   });
 });
 

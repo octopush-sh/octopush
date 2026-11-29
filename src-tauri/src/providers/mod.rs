@@ -396,6 +396,30 @@ pub fn is_loopback_base(api_base: &str) -> bool {
     }
 }
 
+/// Whether `api_base` names this Mac by one of the three hosts nothing can
+/// send elsewhere: `localhost`, `127.0.0.1` or `::1` (the ones
+/// `readiness::loopback_addr` probes). Stricter than [`is_loopback_base`],
+/// which also takes a `*.localhost` name and the rest of `127.0.0.0/8`: a
+/// request resolves a `*.localhost` name through DNS, so plain http to it
+/// goes wherever DNS answers. The rule for a key over http
+/// (`connection::key_may_go_to`) and for a keyless server "on this Mac"
+/// (`connection::compatible_plan`) uses this one.
+pub fn is_loopback_literal(api_base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(api_base.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // The URL parser lowercases a name and writes an IPv4 address in full
+    // (`127.1` → `127.0.0.1`); an IPv6 host comes bracketed ("[::1]").
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip == std::net::Ipv4Addr::LOCALHOST || ip == std::net::Ipv6Addr::LOCALHOST,
+        Err(_) => host == "localhost",
+    }
+}
+
 /// The client a request to `api_base` goes out on: `given` for a remote
 /// provider, the pooled loopback client (`tls::local_llm_client`: no read
 /// bound, no proxy) for a model server on this Mac, so a slow local model

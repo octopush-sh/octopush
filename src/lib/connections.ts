@@ -21,7 +21,8 @@ export const DETECTING_LINE = "looking at what is on this Mac…";
 
 /** How detection found what it shows. It must stay exactly true of
  *  `connection::detect`: if detection ever reads anything else, this line
- *  changes in the same change. */
+ *  changes in the same change. "Ollama for its models" is its model list
+ *  (`/api/tags`) and, for each model, whether it takes tools (`/api/show`). */
 export const PROVENANCE_LINE =
   "Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.";
 
@@ -142,4 +143,74 @@ export function lineupPrefill(
     overrides: choices.map((c) => [c.position, model && c.substrate === "api" ? model : c.model]),
     substrates: choices.map((c) => [c.position, c.substrate]),
   };
+}
+
+/** Ollama's models as the panel offers them (#1319 C3): the ones whose
+ *  `/api/show` says they take tools, and the ones Ollama didn't say about;
+ *  never one it says takes none (a crew's stages need tools). */
+export interface OllamaOffer {
+  /** `/api/tags` answered with its models (false: it answered, but not with them). */
+  listed: boolean;
+  total: number;
+  offered: string[];
+  /** Offered models whose tool support isn't known. */
+  unknown: string[];
+  /** Models left out: Ollama said they take no tools. */
+  withoutTools: number;
+}
+
+export function ollamaOffer(c: ConnectionCandidate | null): OllamaOffer {
+  const models = c?.models ?? [];
+  const said = c?.takesTools ?? {};
+  const tools = (m: string): boolean | undefined => (Object.hasOwn(said, m) ? said[m] : undefined);
+  const offered = models.filter((m) => tools(m) !== false);
+  return {
+    listed: Array.isArray(c?.models),
+    total: models.length,
+    offered,
+    unknown: offered.filter((m) => tools(m) === undefined),
+    withoutTools: models.length - offered.length,
+  };
+}
+
+/** "1 model", "3 models". */
+export function modelCount(n: number): string {
+  return n === 1 ? "1 model" : `${n} models`;
+}
+
+/** The line under a running Ollama's row, or null when there is nothing to
+ *  add. Tool support Ollama didn't report is said plainly, never guessed. */
+export function ollamaNote(o: OllamaOffer): string | null {
+  if (!o.listed) return "Ollama answered, but not with its models. Check again in a moment.";
+  if (o.total === 0) return "Ollama has no models yet. Pull one that takes tools, then check again.";
+  if (o.offered.length === 0) {
+    const none = o.total === 1 ? "Its one model doesn't take tools" : `None of its ${o.total} models take tools`;
+    return `${none}, and a crew needs them. Pull one that does, then check again.`;
+  }
+  const parts: string[] = [];
+  if (o.withoutTools > 0) {
+    parts.push(`Only models that take tools are offered: ${o.withoutTools} of ${o.total} ${o.withoutTools === 1 ? "doesn't" : "don't"}.`);
+  }
+  if (o.unknown.length === o.offered.length) {
+    parts.push("Tool support isn't known: Ollama didn't say which models take tools.");
+  } else if (o.unknown.length > 0) {
+    parts.push(`Tool support isn't known for ${o.unknown.length} of them: Ollama didn't say.`);
+  }
+  return parts.length > 0 ? parts.join(" ") : null;
+}
+
+/** The OpenAI-compatible form's base URL hint (AddProviderDialog's step 2). */
+export const COMPATIBLE_BASE_HINT = "Requests go to base URL + /chat/completions. Most providers' base ends in /v1.";
+
+/** Under the form once a key is typed: the model it adds has no prices yet,
+ *  so it shows and books as unpriced (never free) until they are set. */
+export const COMPATIBLE_PRICES_NOTE =
+  "Octopush doesn't know this server's prices: its cost reads unpriced until you set them in Settings › Models.";
+
+/** What the form must hold before it is sent; the backend checks the rest
+ *  (a key only over https or to this Mac) and says why it refuses. */
+export function compatibleFormError(baseUrl: string, model: string): string | null {
+  if (!baseUrl.trim()) return "Enter the server's base URL.";
+  if (!model.trim()) return "Name the model it runs.";
+  return null;
 }
