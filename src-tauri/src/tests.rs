@@ -4455,6 +4455,54 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn create_run_takes_a_connections_substrates_and_leaves_the_template_alone() {
+        // #1319: a connection's lineup gives per-position substrates.
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        db.seed_builtin_pipelines().unwrap();
+        let ff = db.list_pipelines().unwrap().into_iter().find(|p| p.name == "Feature Factory").unwrap();
+        let template = db.get_pipeline_stages(&ff.id).unwrap();
+        assert!(template.iter().all(|s| s.substrate == "api"));
+
+        let subs: Vec<(i64, String)> = template.iter().map(|s| (s.position, "cli".to_string())).collect();
+        let models = vec![(2_i64, "claude-opus-5-5".to_string())];
+        let run = db.create_run_on(&ws, &ff.id, "t", None, None, &models, &subs).unwrap();
+        let stages = db.list_run_stages(&run).unwrap();
+        assert!(stages.iter().all(|s| s.substrate == "cli"), "every stage on the CLI");
+        assert_eq!(stages[2].agent_model, "claude-opus-5-5", "model overrides still apply");
+        // The template is never mutated.
+        let after = db.get_pipeline_stages(&ff.id).unwrap();
+        assert!(after.iter().all(|s| s.substrate == "api"));
+
+        // Only some positions: the others keep the template's.
+        let run = db.create_run_on(&ws, &ff.id, "t", None, None, &[], &[(1, "cli".into())]).unwrap();
+        let subs: Vec<String> = db.list_run_stages(&run).unwrap().into_iter().map(|s| s.substrate).collect();
+        assert_eq!(subs, ["api", "cli", "api", "api", "api"]);
+
+        // Without any, as before.
+        let run = db.create_run(&ws, &ff.id, "t", None, None, &[]).unwrap();
+        assert!(db.list_run_stages(&run).unwrap().iter().all(|s| s.substrate == "api"));
+    }
+
+    #[test]
+    fn create_run_refuses_a_bad_substrate_override_before_writing_anything() {
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        db.seed_builtin_pipelines().unwrap();
+        let ff = db.list_pipelines().unwrap().into_iter().find(|p| p.name == "Feature Factory").unwrap();
+        for (bad, why) in [
+            (vec![(0_i64, "gpu".to_string())], "unknown substrate"),
+            (vec![(0, "CLI".to_string())], "unknown substrate"),
+            (vec![(99, "cli".to_string())], "no stage at position 99"),
+            (vec![(1, "cli".to_string()), (1, "api".to_string())], "two substrates"),
+        ] {
+            let err = db.create_run_on(&ws, &ff.id, "t", None, None, &[], &bad).unwrap_err();
+            assert!(err.to_string().contains(why), "{bad:?}: {err}");
+        }
+        assert!(db.list_runs(&ws).unwrap().is_empty(), "a refused run leaves no row");
+    }
+
+    #[test]
     fn create_run_copies_escalation_policy_and_defaults_escalated_false() {
         let db = test_db();
         let ws = seed_workspace(&db);
@@ -17839,6 +17887,51 @@ mod mission_tests {
         assert_eq!(m.exec_isolation, "none", "missions default to no sandbox");
         db.update_mission_exec_isolation(&m.id, "sandbox").unwrap();
         assert_eq!(db.get_mission(&m.id).unwrap().unwrap().exec_isolation, "sandbox");
+    }
+
+    #[test]
+    fn a_prompt_born_project_is_created_sandboxed_or_not_at_all() {
+        // #1318: the project, its workspace, its mission and the sandbox are
+        // one savepoint.
+        let db = test_db();
+        crate::commands::insert_new_project(&db, "p1", "P", "/tmp/octo-genesis-1", Some("a page for a bakery")).unwrap();
+        let ws = db.list_workspaces("p1").unwrap();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(db.active_mission_for_workspace(&ws[0].id).unwrap().unwrap().exec_isolation, "sandbox");
+        assert_eq!(db.meta_get("genesis_prompt:p1").unwrap().as_deref(), Some("a page for a bakery"));
+        // A project from a folder keeps the default.
+        crate::commands::insert_new_project(&db, "p2", "Q", "/tmp/octo-genesis-2", None).unwrap();
+        let ws = db.list_workspaces("p2").unwrap();
+        assert_eq!(db.active_mission_for_workspace(&ws[0].id).unwrap().unwrap().exec_isolation, "none");
+        // When the sandbox can't be stored, nothing is.
+        db.conn_ref()
+            .execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF exec_isolation ON missions BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+            .unwrap();
+        let err = crate::commands::insert_new_project(&db, "p3", "R", "/tmp/octo-genesis-3", Some("x")).unwrap_err().to_string();
+        assert!(err.contains("couldn't be sandboxed"), "{err}");
+        assert!(db.get_project("p3").unwrap().is_none());
+        assert!(db.list_workspaces("p3").unwrap().is_empty());
+        let missions: i64 = db.conn_ref().query_row("SELECT COUNT(*) FROM missions WHERE project_id = 'p3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(missions, 0);
+        assert!(db.meta_get("genesis_prompt:p3").unwrap().is_none());
+        // And the rows made before stay as they were.
+        assert!(db.get_project("p1").unwrap().is_some() && db.get_project("p2").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_savepoint_keeps_everything_or_nothing() {
+        let db = test_db();
+        db.in_savepoint(|db| db.insert_project("p1", "P", "/tmp/octo-sp-1")).unwrap();
+        let failed: crate::error::AppResult<()> = db.in_savepoint(|db| {
+            db.insert_project("p2", "Q", "/tmp/octo-sp-2")?;
+            Err(crate::error::AppError::Other("stop".into()))
+        });
+        assert!(failed.is_err());
+        assert!(db.get_project("p1").unwrap().is_some());
+        assert!(db.get_project("p2").unwrap().is_none());
+        // It nests.
+        db.in_savepoint(|db| db.in_savepoint(|db| db.insert_project("p3", "R", "/tmp/octo-sp-3"))).unwrap();
+        assert!(db.get_project("p3").unwrap().is_some());
     }
 
     #[test]

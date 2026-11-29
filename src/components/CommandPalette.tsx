@@ -44,6 +44,8 @@ interface Props {
   onToggleTokens: () => void;
   /** Opens the PR composer for the active workspace; absent without one. */
   onOpenPullRequest?: () => void;
+  /** Opens "Open it" (#1310) for the active workspace; absent without one. */
+  onOpenIt?: () => void;
   /** The rail's projects and their workspaces — the Workspaces group. */
   projects?: ProjectGroup[];
   /** Workspaces something is working in (the rail's marching edge). */
@@ -73,6 +75,7 @@ export function CommandPalette({
   onNewSession,
   onToggleTokens,
   onOpenPullRequest,
+  onOpenIt,
   projects,
   runningByWs,
   onSelectWorkspace,
@@ -352,6 +355,16 @@ export function CommandPalette({
 
             {/* Actions */}
             <Group heading="Actions">
+              {onOpenIt && (
+                <Item
+                  glyph="▸"
+                  label="Open what this workspace builds"
+                  detail="run or preview it"
+                  keywords={["open it", "run", "preview", "serve", "dev server", "localhost"]}
+                  tour={tourId("palette-open-it")}
+                  onSelect={() => run(onOpenIt)}
+                />
+              )}
               {onOpenPullRequest && (
                 <Item
                   glyph="↗"

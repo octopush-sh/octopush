@@ -2,6 +2,7 @@
 //! checkpoint-driven run state machine.
 
 pub mod agentic;
+pub mod boundary;
 pub mod bridge;
 pub mod cli_runner;
 pub mod cost;

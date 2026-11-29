@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { ipc } from "../lib/ipc";
+import { ensureDetected, useConnectionStore } from "./connectionStore";
 
 /** The one-shot "put a crew on it" first-run invite (the differentiator's
  *  minute-one moment). Eligibility is the AND of:
@@ -55,18 +56,15 @@ export const useFirstRunStore = create<FirstRunState>()(
   ),
 );
 
-/** Readiness for THE FLAGSHIP CREW specifically: Feature Factory's stages
- *  all run claude-* models on the api substrate, which resolve to the
- *  Anthropic provider — so only an ENABLED Anthropic provider with a
- *  configured key counts. A lone local provider (Ollama) or a key parked on
- *  a disabled provider would wave the user into a guaranteed stage-1
- *  failure — the exact first impression this check exists to prevent. */
+/** Whether a crew can run: a connection is ready (#1319). A thin read of
+ *  `connectionStore` (detecting once first if nothing has been asked this
+ *  session), so the first-run invite, genesis and the Sketchbook agree. A
+ *  signed-in CLI counts: the crew's handoff applies the connection's lineup
+ *  (`connection_lineup`), which puts every stage on the CLI. */
 export async function crewProviderReady(): Promise<boolean> {
   try {
-    const [providers, settings] = await Promise.all([ipc.listProviders(), ipc.getSettings()]);
-    const keys = (settings as { providerKeys?: Record<string, string> }).providerKeys ?? {};
-    const anthropic = providers.find((p) => p.name === "anthropic");
-    return !!anthropic && anthropic.enabled && (keys["anthropic"] ?? "").trim().length > 0;
+    await ensureDetected();
+    return useConnectionStore.getState().ready;
   } catch {
     return false;
   }

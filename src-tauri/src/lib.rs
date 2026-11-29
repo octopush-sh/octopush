@@ -8,6 +8,7 @@ pub mod chat_attachments;
 pub mod chat_engine;
 pub mod chat_history;
 pub mod collisions;
+pub mod connection;
 pub mod claude_hooks;
 pub mod claude_login;
 pub mod claude_plan;
@@ -43,6 +44,7 @@ mod pty_manager;
 pub mod repo_hooks;
 mod session;
 pub mod session_recap;
+pub mod secret_places;
 pub mod secret_scan;
 pub mod settings;
 pub mod ship_barrier;
@@ -75,6 +77,7 @@ pub mod git_lock;
 pub mod mcp_setup;
 pub mod readiness;
 pub mod request_context;
+pub mod run_recipe;
 
 #[cfg(test)]
 mod tests;
@@ -490,6 +493,13 @@ pub fn run() {
             commands::run_test_command,
             commands::set_workspace_test_command,
             commands::detect_default_test_command,
+            // Run recipes (#1310)
+            commands::run_recipes,
+            commands::save_run_recipe,
+            commands::start_run_recipe,
+            commands::stop_run_recipe,
+            commands::stop_static_preview,
+            commands::recipe_port_answers,
             // Issue tracker
             commands::list_my_issues,
             commands::get_issue,
@@ -508,6 +518,14 @@ pub fn run() {
             // MCP server integration (Connect to Claude Code)
             commands::mcp_connection_status,
             commands::connect_claude_code,
+            // First-run connections (#1319)
+            commands::detect_connections,
+            commands::connect_claude_cli,
+            commands::connect_codex_cli,
+            commands::connect_env_key,
+            commands::check_provider_key,
+            commands::choose_connection,
+            commands::connection_lineup,
             commands::claude_cli_version,
             commands::managed_model_pricing,
             commands::claude_model_floor_note,
@@ -804,6 +822,9 @@ pub fn run() {
             routines::kill_live_groups();
             // Same for a Readiness or Connect probe (each in its own group).
             readiness::kill_in_flight();
+            // Run recipes' previews and CLI or test runs (#1310).
+            run_recipe::preview::stop_all();
+            run_recipe::exec::stop_all();
             if let Err(e) = app.state::<AppState>().db.lock().mark_quit(chrono::Utc::now()) {
                 tracing::warn!(error = %e, "failed to record last_quit_at");
             }

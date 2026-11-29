@@ -349,6 +349,18 @@ impl Barrier {
         &self.askpass
     }
 
+    /// The folders a spawn behind this barrier reads from: the shims, the
+    /// askpass refuser's, the package script shell's and the empty folder
+    /// the git shim points hooks at. A first-build stage may read exactly
+    /// these of the barriers (#1318, `sandbox::FirstBuildReads`).
+    pub fn folders(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.bin.clone()];
+        v.extend(self.askpass.parent().map(Path::to_path_buf));
+        v.extend(self.script_shell.parent().map(Path::to_path_buf));
+        v.extend(self.bin.parent().map(|root| root.join(EMPTY)));
+        v
+    }
+
     /// `path` with the shim folder first.
     pub fn path(&self, path: &str) -> String {
         let bin = self.bin.to_string_lossy();

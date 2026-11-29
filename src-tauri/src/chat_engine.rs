@@ -3289,9 +3289,15 @@ const READ_FILE_MAX_BYTES: usize = 100_000;
 /// end, so paging through a large file never loads all of it. Lines split as
 /// `str::lines` splits them. `total` is the file's line count when the read
 /// reached its end, `None` when lines follow the window.
+#[cfg(test)]
 fn read_line_window(full: &Path, start: usize, limit: Option<usize>) -> std::io::Result<(Vec<String>, Option<usize>)> {
+    read_line_window_from(std::fs::File::open(full)?, start, limit)
+}
+
+/// [`read_line_window`] of a file already open.
+fn read_line_window_from(file: std::fs::File, start: usize, limit: Option<usize>) -> std::io::Result<(Vec<String>, Option<usize>)> {
     use std::io::{BufRead, Read};
-    let mut reader = std::io::BufReader::new(std::fs::File::open(full)?);
+    let mut reader = std::io::BufReader::new(file);
     let mut line = 0usize;
     while line < start {
         if !skip_line(&mut reader)? {
@@ -3360,9 +3366,14 @@ fn utf8_keeping_cut(bytes: Vec<u8>, cut: bool) -> std::io::Result<String> {
 
 /// The head of `full`, at most [`READ_FILE_MAX_BYTES`], and the file's size:
 /// a large file is never read past the cap.
+#[cfg(test)]
 fn read_file_head(full: &Path) -> std::io::Result<(String, u64)> {
+    read_file_head_from(std::fs::File::open(full)?)
+}
+
+/// [`read_file_head`] of a file already open.
+fn read_file_head_from(file: std::fs::File) -> std::io::Result<(String, u64)> {
     use std::io::Read;
-    let file = std::fs::File::open(full)?;
     let size = file.metadata()?.len();
     let mut bytes = Vec::new();
     file.take(READ_FILE_MAX_BYTES as u64).read_to_end(&mut bytes)?;
@@ -3586,44 +3597,7 @@ pub(crate) fn execute_tool_checked(
         }
         "read_file" => {
             let path = input.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            let full = workspace_path.join(path);
-            // Optional line-window: `offset` (1-based first line) and/or
-            // `limit` (line count) let the model page through a large
-            // file instead of re-reading (and re-paying for) all of it.
-            // Either way the file is read only as far as what is shown.
-            let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-            let limit = input.get("limit").and_then(|v| v.as_u64());
-            if offset > 1 || limit.is_some() {
-                let start = offset.max(1) as usize - 1;
-                return match read_line_window(&full, start, limit.map(|l| l as usize)) {
-                    Ok((window, total)) => {
-                        let shown = window.len();
-                        let body = number_lines(window.iter().map(String::as_str), start + 1);
-                        let body = truncate_char_safe(&body, READ_FILE_MAX_BYTES);
-                        let of = match total {
-                            Some(total) => format!(" of {total}"),
-                            None => "; more follow".to_string(),
-                        };
-                        (format!("(lines {}-{}{of})\n{body}", start + 1, start + shown), true)
-                    }
-                    Err(e) => (format!("Error reading {path}: {e}"), false),
-                };
-            }
-            match read_file_head(&full) {
-                Ok((head, size)) => {
-                    let body = number_lines(head.lines(), 1);
-                    if size == head.len() as u64 && body.len() <= READ_FILE_MAX_BYTES {
-                        (body, true)
-                    } else {
-                        // The numbers take room too: what is shown, note
-                        // included, stays within the cap.
-                        let note = format!("... (truncated, {size} bytes total — re-read with `offset`/`limit` to see the rest)");
-                        let body = truncate_char_safe(&body, READ_FILE_MAX_BYTES.saturating_sub(note.len()));
-                        (format!("{body}{note}"), true)
-                    }
-                }
-                Err(e) => (format!("Error reading {path}: {e}"), false),
-            }
+            read_file_tool(path, input, std::fs::File::open(workspace_path.join(path)))
         }
         "write_file" => {
             let path = input.get("path").and_then(|p| p.as_str()).unwrap_or("");
@@ -3652,118 +3626,17 @@ pub(crate) fn execute_tool_checked(
         }
         "list_files" => {
             let path = input.get("path").and_then(|p| p.as_str()).unwrap_or(".");
-            let full = workspace_path.join(path);
-            match std::fs::read_dir(&full) {
-                Ok(entries) => {
-                    let mut lines = Vec::new();
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                        lines.push(if is_dir {
-                            format!("{name}/")
-                        } else {
-                            name
-                        });
-                    }
-                    lines.sort();
-                    if lines.is_empty() {
-                        ("(empty directory)".to_string(), true)
-                    } else {
-                        (lines.join("\n"), true)
-                    }
-                }
-                Err(e) => (format!("Error listing {path}: {e}"), false),
-            }
+            let entries = std::fs::read_dir(workspace_path.join(path)).map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.file_type().map(|t| t.is_dir()).unwrap_or(false)))
+                    .collect()
+            });
+            list_files_tool(path, entries)
         }
         "grep" => {
-            let pattern = input.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
-            if pattern.is_empty() {
-                return ("grep needs a non-empty `pattern`".to_string(), false);
-            }
             let path = input.get("path").and_then(|p| p.as_str()).unwrap_or(".");
-            let case_insensitive = input
-                .get("case_insensitive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let max_results = input
-                .get("max_results")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(200)
-                .clamp(1, 1000) as usize;
-            let re = match regex::RegexBuilder::new(pattern)
-                .case_insensitive(case_insensitive)
-                .build()
-            {
-                Ok(r) => r,
-                Err(e) => return (format!("Invalid regex: {e}"), false),
-            };
-            let file_matcher = match input.get("glob").and_then(|g| g.as_str()) {
-                Some(g) => match globset::GlobBuilder::new(g).literal_separator(false).build() {
-                    Ok(gl) => Some(gl.compile_matcher()),
-                    Err(e) => return (format!("Invalid glob: {e}"), false),
-                },
-                None => None,
-            };
-            let root = workspace_path.join(path);
-            let mut out: Vec<String> = Vec::new();
-            let mut hit_cap = false;
-            let walker = ignore::WalkBuilder::new(&root)
-                .hidden(false)
-                .git_global(false)
-                .require_git(false)
-                .build();
-            'files: for entry in walker.flatten() {
-                if stop_requested(cancel) {
-                    return (format!("Search stopped after {} matches.", out.len()), false);
-                }
-                let p = entry.path();
-                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    continue;
-                }
-                let rel = p.strip_prefix(workspace_path).unwrap_or(p);
-                // `.git` internals are never useful matches; gitignored files
-                // are already skipped by the walker.
-                if rel.components().any(|c| c.as_os_str() == ".git") {
-                    continue;
-                }
-                if let Some(m) = &file_matcher {
-                    if !m.is_match(rel) && !m.is_match(p.file_name().map(std::path::Path::new).unwrap_or(rel)) {
-                        continue;
-                    }
-                }
-                // Skip huge and binary-looking files — a match inside them is
-                // noise the model can't act on anyway.
-                let Ok(meta) = entry.metadata() else { continue };
-                if meta.len() > 2_000_000 {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(p) else { continue };
-                if bytes[..bytes.len().min(4096)].contains(&0) {
-                    continue;
-                }
-                let content = String::from_utf8_lossy(&bytes);
-                for (i, line) in content.lines().enumerate() {
-                    if re.is_match(line) {
-                        let shown = truncate_char_safe(line.trim_end(), 400);
-                        out.push(format!("{}:{}:{}", rel.display(), i + 1, shown));
-                        if out.len() >= max_results {
-                            hit_cap = true;
-                            break 'files;
-                        }
-                    }
-                }
-            }
-            if out.is_empty() {
-                (format!("No matches for /{pattern}/ under {path}"), true)
-            } else {
-                let mut s = out.join("\n");
-                if hit_cap {
-                    s.push_str(&format!(
-                        "\n… (stopped at {max_results} matches — narrow the pattern, path, or glob)"
-                    ));
-                }
-                (s, true)
-            }
+            grep_tool(workspace_path, &workspace_path.join(path), path, input, cancel, &|p: &Path| std::fs::read(p).ok())
         }
         "glob" => {
             let pattern = input.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
@@ -3817,39 +3690,450 @@ pub(crate) fn execute_tool_checked(
         }
         "edit_file" => {
             let path = input.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            if let Some(problem) = edit_input_problem(input) {
-                return (problem, false);
-            }
             let full = workspace_path.join(path);
-            let content = match std::fs::read_to_string(&full) {
-                Ok(c) => c,
-                Err(e) => return (format!("Error reading {path}: {e}"), false),
-            };
-            let (updated, replaced) = match apply_edit(&content, input, path) {
-                Ok(edit) => edit,
-                Err(problem) => return (problem, false),
-            };
-            // Same containment story as write_file: lexical pre-check plus the
-            // kernel-enforced sandboxed write when the mission is sandboxed.
-            if let Some(roots) = sandbox_roots {
-                if !crate::orchestrator::sandbox::is_write_allowed(&full, roots) {
-                    return (
-                        format!("Sandboxed: refusing to edit outside the mission workspace ({path})"),
-                        false,
-                    );
-                }
-                let (msg, ok) = sandboxed_write(roots, &full, &updated, path);
-                if !ok {
-                    return (msg, false);
-                }
-                return (format!("Edited {path}: replaced {replaced} occurrence(s)"), true);
-            }
-            match write_unfollowed(workspace_path, &full, &updated, check) {
-                Ok(()) => (format!("Edited {path}: replaced {replaced} occurrence(s)"), true),
-                Err(e) => (format!("Error writing {path}: {e}"), false),
-            }
+            let content = std::fs::read_to_string(&full);
+            edit_file_tool(workspace_path, path, input, content, &full, sandbox_roots, check)
         }
         _ => (format!("Unknown tool: {name}"), false),
+    }
+}
+
+/// `read_file`'s answer for `path` (as asked) from `file`, opened, or the
+/// error opening it: the head of the file with line numbers, or the
+/// `offset`/`limit` window of it.
+fn read_file_tool(path: &str, input: &serde_json::Value, file: std::io::Result<std::fs::File>) -> (String, bool) {
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => return (format!("Error reading {path}: {e}"), false),
+    };
+    // Optional line-window: `offset` (1-based first line) and/or
+    // `limit` (line count) let the model page through a large
+    // file instead of re-reading (and re-paying for) all of it.
+    // Either way the file is read only as far as what is shown.
+    let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let limit = input.get("limit").and_then(|v| v.as_u64());
+    if offset > 1 || limit.is_some() {
+        let start = offset.max(1) as usize - 1;
+        return match read_line_window_from(file, start, limit.map(|l| l as usize)) {
+            Ok((window, total)) => {
+                let shown = window.len();
+                let body = number_lines(window.iter().map(String::as_str), start + 1);
+                let body = truncate_char_safe(&body, READ_FILE_MAX_BYTES);
+                let of = match total {
+                    Some(total) => format!(" of {total}"),
+                    None => "; more follow".to_string(),
+                };
+                (format!("(lines {}-{}{of})\n{body}", start + 1, start + shown), true)
+            }
+            Err(e) => (format!("Error reading {path}: {e}"), false),
+        };
+    }
+    match read_file_head_from(file) {
+        Ok((head, size)) => {
+            let body = number_lines(head.lines(), 1);
+            if size == head.len() as u64 && body.len() <= READ_FILE_MAX_BYTES {
+                (body, true)
+            } else {
+                // The numbers take room too: what is shown, note
+                // included, stays within the cap.
+                let note = format!("... (truncated, {size} bytes total — re-read with `offset`/`limit` to see the rest)");
+                let body = truncate_char_safe(&body, READ_FILE_MAX_BYTES.saturating_sub(note.len()));
+                (format!("{body}{note}"), true)
+            }
+        }
+        Err(e) => (format!("Error reading {path}: {e}"), false),
+    }
+}
+
+/// `list_files`' answer for `path` (as asked) from its entries (name,
+/// whether a folder), or the error reading them: sorted, folders with a
+/// trailing `/`.
+fn list_files_tool(path: &str, entries: std::io::Result<Vec<(String, bool)>>) -> (String, bool) {
+    match entries {
+        Ok(entries) => {
+            let mut lines: Vec<String> = entries.into_iter().map(|(name, is_dir)| if is_dir { format!("{name}/") } else { name }).collect();
+            lines.sort();
+            if lines.is_empty() {
+                ("(empty directory)".to_string(), true)
+            } else {
+                (lines.join("\n"), true)
+            }
+        }
+        Err(e) => (format!("Error listing {path}: {e}"), false),
+    }
+}
+
+/// `grep`'s answer: the lines matching `input`'s pattern in the files under
+/// `root` (`path` as asked), read with `read` (`None` skips a file), shown
+/// relative to `workspace_path`.
+fn grep_tool(
+    workspace_path: &Path,
+    root: &Path,
+    path: &str,
+    input: &serde_json::Value,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    read: &dyn Fn(&Path) -> Option<Vec<u8>>,
+) -> (String, bool) {
+    let pattern = input.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
+    if pattern.is_empty() {
+        return ("grep needs a non-empty `pattern`".to_string(), false);
+    }
+    let case_insensitive = input
+        .get("case_insensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_results = input
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200)
+        .clamp(1, 1000) as usize;
+    let re = match regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => return (format!("Invalid regex: {e}"), false),
+    };
+    let file_matcher = match input.get("glob").and_then(|g| g.as_str()) {
+        Some(g) => match globset::GlobBuilder::new(g).literal_separator(false).build() {
+            Ok(gl) => Some(gl.compile_matcher()),
+            Err(e) => return (format!("Invalid glob: {e}"), false),
+        },
+        None => None,
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut hit_cap = false;
+    let walker = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .git_global(false)
+        .require_git(false)
+        .build();
+    'files: for entry in walker.flatten() {
+        if stop_requested(cancel) {
+            return (format!("Search stopped after {} matches.", out.len()), false);
+        }
+        let p = entry.path();
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let rel = p.strip_prefix(workspace_path).unwrap_or(p);
+        // `.git` internals are never useful matches; gitignored files
+        // are already skipped by the walker.
+        if rel.components().any(|c| c.as_os_str() == ".git") {
+            continue;
+        }
+        if let Some(m) = &file_matcher {
+            if !m.is_match(rel) && !m.is_match(p.file_name().map(std::path::Path::new).unwrap_or(rel)) {
+                continue;
+            }
+        }
+        // Skip huge and binary-looking files — a match inside them is
+        // noise the model can't act on anyway.
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > 2_000_000 {
+            continue;
+        }
+        let Some(bytes) = read(p) else { continue };
+        if bytes[..bytes.len().min(4096)].contains(&0) {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        for (i, line) in content.lines().enumerate() {
+            if re.is_match(line) {
+                let shown = truncate_char_safe(line.trim_end(), 400);
+                out.push(format!("{}:{}:{}", rel.display(), i + 1, shown));
+                if out.len() >= max_results {
+                    hit_cap = true;
+                    break 'files;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        (format!("No matches for /{pattern}/ under {path}"), true)
+    } else {
+        let mut s = out.join("\n");
+        if hit_cap {
+            s.push_str(&format!(
+                "\n… (stopped at {max_results} matches — narrow the pattern, path, or glob)"
+            ));
+        }
+        (s, true)
+    }
+}
+
+/// `edit_file`'s answer for `path` (as asked): `content`, as read (or the
+/// error reading it), edited as `input` says and written back to `full`,
+/// through the kernel-enforced sandboxed write when the mission is
+/// sandboxed (`sandbox_roots`).
+fn edit_file_tool(
+    workspace_path: &Path,
+    path: &str,
+    input: &serde_json::Value,
+    content: std::io::Result<String>,
+    full: &Path,
+    sandbox_roots: Option<&[String]>,
+    check: Option<&crate::talk_guard::WriteCheck>,
+) -> (String, bool) {
+    if let Some(problem) = edit_input_problem(input) {
+        return (problem, false);
+    }
+    let content = match content {
+        Ok(c) => c,
+        Err(e) => return (format!("Error reading {path}: {e}"), false),
+    };
+    let (updated, replaced) = match apply_edit(&content, input, path) {
+        Ok(edit) => edit,
+        Err(problem) => return (problem, false),
+    };
+    // Same containment story as write_file: lexical pre-check plus the
+    // kernel-enforced sandboxed write when the mission is sandboxed.
+    if let Some(roots) = sandbox_roots {
+        if !crate::orchestrator::sandbox::is_write_allowed(full, roots) {
+            return (format!("Sandboxed: refusing to edit outside the mission workspace ({path})"), false);
+        }
+        let (msg, ok) = sandboxed_write(roots, full, &updated, path);
+        if !ok {
+            return (msg, false);
+        }
+        return (format!("Edited {path}: replaced {replaced} occurrence(s)"), true);
+    }
+    match write_unfollowed(workspace_path, full, &updated, check) {
+        Ok(()) => (format!("Edited {path}: replaced {replaced} occurrence(s)"), true),
+        Err(e) => (format!("Error writing {path}: {e}"), false),
+    }
+}
+
+/// The refusal a confined read gives for a path outside its roots (#1318).
+/// It names the path as asked and nothing else: not what is there, and not
+/// whether anything is.
+// The first-build posture (#1318, slice B2) is its first caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read_refusal(path: &str) -> String {
+    format!("Refused by the sandbox: {path} is outside the folders this stage can read.")
+}
+
+/// A confined tool's read roots: each as given and as its realpath.
+#[cfg_attr(not(test), allow(dead_code))]
+fn confined_roots(roots: &[String]) -> Vec<std::path::PathBuf> {
+    roots
+        .iter()
+        .flat_map(|r| std::iter::once(std::path::PathBuf::from(r)).chain(std::fs::canonicalize(r).ok()))
+        .collect()
+}
+
+/// Whether `real` is one of `roots` or sits inside one.
+#[cfg_attr(not(test), allow(dead_code))]
+fn under_roots(real: &Path, roots: &[std::path::PathBuf]) -> bool {
+    roots.iter().any(|r| real.starts_with(r))
+}
+
+/// Where a confined read of `path` (joined to `workspace` unless absolute)
+/// would land, when that is under one of `roots`: the path with every link
+/// resolved (#1318). Used only to word the answer for a path that couldn't
+/// be opened ([`open_confined`]): a path that doesn't exist resolves
+/// through its nearest existing ancestor, so a file missing from the
+/// project still reads as missing; a link that doesn't resolve on the way
+/// (dangling, a loop, a folder that can't be searched) or a `..` after the
+/// part that exists is refused like any path outside, so the answer never
+/// tells what exists outside the roots. Reads the filesystem (metadata
+/// only).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn confined_read_target(workspace: &Path, path: &str, roots: &[std::path::PathBuf]) -> Result<std::path::PathBuf, String> {
+    let full = workspace.join(path);
+    let mut existing = full.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let resolved = loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            break real;
+        }
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return Err(read_refusal(path));
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Err(read_refusal(path));
+        };
+        tail.push(name);
+        existing = parent;
+    };
+    let mut target = resolved;
+    for name in tail.iter().rev() {
+        target.push(name);
+    }
+    if under_roots(&target, roots) { Ok(target) } else { Err(read_refusal(path)) }
+}
+
+/// What opening a path for a confined tool found.
+#[cfg_attr(not(test), allow(dead_code))]
+enum ConfinedOpen {
+    /// Open, under the roots: the descriptor and where the system says it
+    /// is.
+    Opened(std::fs::File, std::path::PathBuf),
+    /// Outside the roots, or behind a link that doesn't resolve.
+    Refused,
+    /// Inside the roots, but it couldn't be opened (missing, say).
+    Failed(std::io::Error),
+}
+
+/// Open `path` (joined to `workspace` unless absolute) for a confined tool
+/// (#1318): links followed, never blocking, a folder when `folder`, and
+/// kept only when the system says the opened file is under one of `roots`
+/// (`F_GETPATH` on the descriptor). The tool then reads that descriptor and
+/// nothing else, so a link swapped in after the check can't lead the read
+/// out. A path that can't be opened is worded by [`confined_read_target`].
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn open_confined(workspace: &Path, path: &str, roots: &[std::path::PathBuf], folder: bool) -> ConfinedOpen {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_NONBLOCK | if folder { libc::O_DIRECTORY } else { 0 };
+    match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(workspace.join(path)) {
+        Ok(file) => match opened_path(&file) {
+            Ok(real) if under_roots(&real, roots) => ConfinedOpen::Opened(file, real),
+            _ => ConfinedOpen::Refused,
+        },
+        Err(e) => match confined_read_target(workspace, path, roots) {
+            Ok(_) => ConfinedOpen::Failed(e),
+            Err(_) => ConfinedOpen::Refused,
+        },
+    }
+}
+
+#[cfg(not(unix))]
+fn open_confined(_workspace: &Path, _path: &str, _roots: &[std::path::PathBuf], _folder: bool) -> ConfinedOpen {
+    ConfinedOpen::Refused
+}
+
+/// A file a confined walk (`grep`) came to, read whole when it is a
+/// regular file of at most 2 MB under `roots`: opened without following a
+/// link (the walk listed it as no link) and checked where the system says
+/// the descriptor is, so a link swapped in after the listing reads nothing.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_confined_entry(p: &Path, roots: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX: u64 = 2_000_000;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;
+    if !opened_path(&file).is_ok_and(|real| under_roots(&real, roots)) {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_confined_entry(_p: &Path, _roots: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+    None
+}
+
+/// The entries of the open folder `dir` (name, whether a folder), read
+/// from its descriptor (`fdopendir`), so they are those of the folder that
+/// was checked.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_dir_entries(dir: std::fs::File) -> std::io::Result<Vec<(String, bool)>> {
+    use std::os::fd::IntoRawFd;
+    let fd = dir.into_raw_fd();
+    // SAFETY: `fd` is an open folder descriptor this function owns;
+    // `fdopendir` takes it over and `closedir` below closes it.
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let e = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `fd` is still ours to close.
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut entries = Vec::new();
+    loop {
+        // SAFETY: `stream` is the open stream above; `readdir` returns null
+        // at its end.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: a non-null entry from `readdir` points at a valid
+        // `dirent`, whose name is NUL-terminated, until the next call.
+        let (name, kind) = unsafe {
+            let entry = &*entry;
+            (std::ffi::CStr::from_ptr(entry.d_name.as_ptr()).to_string_lossy().into_owned(), entry.d_type)
+        };
+        if name != "." && name != ".." {
+            entries.push((name, kind == libc::DT_DIR));
+        }
+    }
+    // SAFETY: `stream` is open and closed exactly once, here.
+    unsafe { libc::closedir(stream) };
+    Ok(entries)
+}
+
+#[cfg(not(unix))]
+fn read_dir_entries(_dir: std::fs::File) -> std::io::Result<Vec<(String, bool)>> {
+    Err(std::io::Error::other("confined listing needs a Unix system"))
+}
+
+/// [`execute_tool_checked`] with the in-process file tools' reads confined
+/// to `read_roots` (#1318: the first-build boundary's
+/// `boundary::Boundary::read_roots`). `read_file`, `list_files`, `grep` and
+/// `edit_file` open their `path` once ([`open_confined`]), check where the
+/// system says the descriptor is, and read only through it; anything
+/// outside gets [`read_refusal`]. A `grep` walk reads each file the same
+/// way ([`read_confined_entry`]). An edit writes back to the checked path,
+/// through the kernel-enforced sandboxed write when `sandbox_roots` is set.
+/// `glob` lists the workspace, which is a root, and never follows a link.
+/// `None` is [`execute_tool_checked`] unchanged.
+// The first-build posture (#1318, slice B2) is its first caller.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_tool_confined(
+    workspace_path: &Path,
+    name: &str,
+    input: &serde_json::Value,
+    sandbox_roots: Option<&[String]>,
+    read_roots: Option<&[String]>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    check: Option<&crate::talk_guard::WriteCheck>,
+    ships_nothing: bool,
+) -> (String, bool) {
+    let Some(roots) = read_roots.filter(|_| matches!(name, "read_file" | "list_files" | "grep" | "edit_file")) else {
+        return execute_tool_checked(workspace_path, name, input, sandbox_roots, cancel, check, ships_nothing);
+    };
+    let roots = confined_roots(roots);
+    let default = if matches!(name, "list_files" | "grep") { "." } else { "" };
+    let path = input.get("path").and_then(|p| p.as_str()).unwrap_or(default);
+    match name {
+        "read_file" => match open_confined(workspace_path, path, &roots, false) {
+            ConfinedOpen::Opened(file, _) => read_file_tool(path, input, Ok(file)),
+            ConfinedOpen::Failed(e) => read_file_tool(path, input, Err(e)),
+            ConfinedOpen::Refused => (read_refusal(path), false),
+        },
+        "list_files" => match open_confined(workspace_path, path, &roots, true) {
+            ConfinedOpen::Opened(dir, _) => list_files_tool(path, read_dir_entries(dir)),
+            ConfinedOpen::Failed(e) => list_files_tool(path, Err(e)),
+            ConfinedOpen::Refused => (read_refusal(path), false),
+        },
+        "grep" => {
+            let root = match open_confined(workspace_path, path, &roots, false) {
+                ConfinedOpen::Opened(_, real) => real,
+                ConfinedOpen::Failed(_) => workspace_path.join(path),
+                ConfinedOpen::Refused => return (read_refusal(path), false),
+            };
+            grep_tool(workspace_path, &root, path, input, cancel, &|p: &Path| read_confined_entry(p, &roots))
+        }
+        _ => match open_confined(workspace_path, path, &roots, false) {
+            ConfinedOpen::Opened(file, real) => {
+                use std::io::Read;
+                let mut content = String::new();
+                let read = (&file).read_to_string(&mut content).map(|_| content);
+                edit_file_tool(workspace_path, path, input, read, &real, sandbox_roots, check)
+            }
+            ConfinedOpen::Failed(e) => edit_file_tool(workspace_path, path, input, Err(e), &workspace_path.join(path), sandbox_roots, check),
+            ConfinedOpen::Refused => (read_refusal(path), false),
+        },
     }
 }
 
@@ -4212,7 +4496,7 @@ impl ChatEngine {
 
     /// Tell the panel about every change to a conversation's background
     /// processes (#1160), from wherever it happens.
-    fn wire_procs(&self, app: &AppHandle) {
+    pub(crate) fn wire_procs(&self, app: &AppHandle) {
         let lists = app.clone();
         self.procs.set_notify(Arc::new(move |workspace_id: &str, thread_id: &str, processes| {
             let _ = lists.emit(
@@ -10358,5 +10642,165 @@ mod director_reliability_tests {
         assert_eq!(v["threadId"], "t");
         assert_eq!(v["delaySecs"], 2);
         assert_eq!(TURN_NOTICE_EVENT, "chat://notice");
+    }
+}
+
+/// The first-build boundary's in-process reads (#1318): with read roots,
+/// the file tools read only under them, and a refusal never tells what is
+/// outside.
+#[cfg(test)]
+mod confined_read_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A project with files, a folder beside it holding a secret, links from
+    /// the project out to it, and a cache root of the stage's own. Every
+    /// path is a realpath.
+    struct Layout {
+        _tmp: tempfile::TempDir,
+        ws: PathBuf,
+        outside: PathBuf,
+        cache: PathBuf,
+    }
+
+    fn layout() -> Layout {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (ws, outside, cache) = (base.join("proj"), base.join("outside"), base.join("cache"));
+        for dir in [ws.join("sub"), outside.clone(), cache.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(ws.join("sub").join("b.txt"), "beta\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "SECRET-CONTENT\n").unwrap();
+        std::fs::write(cache.join("c.txt"), "cached\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing.txt"), ws.join("dangling")).unwrap();
+        Layout { _tmp: tmp, ws, outside, cache }
+    }
+
+    fn roots(l: &Layout) -> Vec<String> {
+        vec![l.ws.to_string_lossy().into_owned(), l.cache.to_string_lossy().into_owned()]
+    }
+
+    fn confined(l: &Layout, name: &str, input: serde_json::Value) -> (String, bool) {
+        let roots = roots(l);
+        execute_tool_confined(&l.ws, name, &input, None, Some(roots.as_slice()), None, None, false)
+    }
+
+    #[test]
+    fn reads_inside_the_roots_work() {
+        let l = layout();
+        let (out, ok) = confined(&l, "read_file", serde_json::json!({ "path": "a.txt" }));
+        assert!(ok && out.contains("alpha"), "{out}");
+        let cached = l.cache.join("c.txt").to_string_lossy().into_owned();
+        let (out, ok) = confined(&l, "read_file", serde_json::json!({ "path": cached }));
+        assert!(ok && out.contains("cached"), "a file in the stage's own cache root: {out}");
+        let (out, ok) = confined(&l, "list_files", serde_json::json!({ "path": "sub" }));
+        assert!(ok && out.contains("b.txt"), "{out}");
+        let (out, ok) = confined(&l, "grep", serde_json::json!({ "pattern": "alpha" }));
+        assert!(ok && out.contains("a.txt:1:alpha"), "{out}");
+        // The walkers never follow the links out.
+        let (out, _) = confined(&l, "grep", serde_json::json!({ "pattern": "SECRET" }));
+        assert!(!out.contains("SECRET-CONTENT"), "{out}");
+        let (out, ok) = confined(&l, "glob", serde_json::json!({ "pattern": "**/*.txt" }));
+        assert!(ok && out.contains("a.txt") && !out.contains("secret"), "{out}");
+        // A file missing from the project still reads as missing.
+        let (out, ok) = confined(&l, "read_file", serde_json::json!({ "path": "missing.txt" }));
+        assert!(!ok && out.starts_with("Error reading") && out != read_refusal("missing.txt"), "{out}");
+        let (out, ok) = confined(&l, "edit_file", serde_json::json!({ "path": "a.txt", "old_string": "alpha", "new_string": "gamma" }));
+        assert!(ok, "{out}");
+        assert_eq!(std::fs::read_to_string(l.ws.join("a.txt")).unwrap(), "gamma\n");
+    }
+
+    #[test]
+    fn reads_outside_the_roots_are_refused() {
+        let l = layout();
+        let secret = l.outside.join("secret.txt").to_string_lossy().into_owned();
+        let missing = l.outside.join("missing.txt").to_string_lossy().into_owned();
+        let paths = [
+            secret.as_str(),
+            missing.as_str(),
+            "../outside/secret.txt",
+            "link",
+            "dir",
+            "dir/secret.txt",
+            "dir/missing.txt",
+            "dangling",
+            "nothing/../../outside/secret.txt",
+        ];
+        for path in paths {
+            for (name, input) in [
+                ("read_file", serde_json::json!({ "path": path })),
+                ("read_file", serde_json::json!({ "path": path, "offset": 1, "limit": 5 })),
+                ("list_files", serde_json::json!({ "path": path })),
+                ("grep", serde_json::json!({ "pattern": "SECRET", "path": path })),
+                ("edit_file", serde_json::json!({ "path": path, "old_string": "SECRET", "new_string": "x" })),
+            ] {
+                let (out, ok) = confined(&l, name, input);
+                assert!(!ok, "{name} {path}: {out}");
+                assert_eq!(out, read_refusal(path), "{name} {path}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET-CONTENT\n", "nothing was edited");
+    }
+
+    #[test]
+    fn a_refusal_reads_the_same_whether_or_not_the_path_exists() {
+        let l = layout();
+        let there = l.outside.join("secret.txt").to_string_lossy().into_owned();
+        let not_there = l.outside.join("missing.txt").to_string_lossy().into_owned();
+        let (a, _) = confined(&l, "read_file", serde_json::json!({ "path": there }));
+        let (b, _) = confined(&l, "read_file", serde_json::json!({ "path": not_there }));
+        assert_eq!(a.replace(&there, "P"), b.replace(&not_there, "P"));
+        let (a, _) = confined(&l, "read_file", serde_json::json!({ "path": "link" }));
+        let (b, _) = confined(&l, "read_file", serde_json::json!({ "path": "dangling" }));
+        assert_eq!(a.replace("link", "P"), b.replace("dangling", "P"));
+    }
+
+    #[test]
+    fn a_read_comes_from_the_descriptor_that_was_checked() {
+        // A link swapped in after the check leads nowhere: the tool reads
+        // the descriptor it checked.
+        let l = layout();
+        let roots = confined_roots(&roots(&l));
+        let ConfinedOpen::Opened(file, real) = open_confined(&l.ws, "a.txt", &roots, false) else { panic!("a.txt opens") };
+        assert_eq!(real, l.ws.join("a.txt"));
+        std::fs::rename(l.ws.join("a.txt"), l.ws.join("a.old")).unwrap();
+        std::os::unix::fs::symlink(l.outside.join("secret.txt"), l.ws.join("a.txt")).unwrap();
+        let (out, ok) = read_file_tool("a.txt", &serde_json::json!({ "path": "a.txt" }), Ok(file));
+        assert!(ok && out.contains("alpha") && !out.contains("SECRET"), "{out}");
+        let ConfinedOpen::Opened(dir, _) = open_confined(&l.ws, "sub", &roots, true) else { panic!("sub opens") };
+        std::fs::rename(l.ws.join("sub"), l.ws.join("sub.old")).unwrap();
+        std::os::unix::fs::symlink(&l.outside, l.ws.join("sub")).unwrap();
+        let names: Vec<String> = read_dir_entries(dir).unwrap().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, vec!["b.txt".to_string()]);
+        // And a fresh open of the swapped path is refused.
+        assert!(matches!(open_confined(&l.ws, "a.txt", &roots, false), ConfinedOpen::Refused));
+        assert!(matches!(open_confined(&l.ws, "sub", &roots, true), ConfinedOpen::Refused));
+    }
+
+    #[test]
+    fn a_walk_reads_only_plain_files_under_the_roots() {
+        let l = layout();
+        let roots = confined_roots(&roots(&l));
+        assert_eq!(read_confined_entry(&l.ws.join("a.txt"), &roots).as_deref(), Some(&b"alpha\n"[..]));
+        assert_eq!(read_confined_entry(&l.ws.join("link"), &roots), None, "a link isn't followed");
+        assert_eq!(read_confined_entry(&l.outside.join("secret.txt"), &roots), None, "outside the roots");
+        assert_eq!(read_confined_entry(&l.ws.join("sub"), &roots), None, "a folder");
+    }
+
+    #[test]
+    fn without_read_roots_the_tools_are_unchanged() {
+        let l = layout();
+        for (name, input) in [
+            ("read_file", serde_json::json!({ "path": "link" })),
+            ("list_files", serde_json::json!({ "path": "dir" })),
+            ("grep", serde_json::json!({ "pattern": "alpha" })),
+        ] {
+            let open = execute_tool_confined(&l.ws, name, &input, None, None, None, None, false);
+            assert_eq!(open, execute_tool_checked(&l.ws, name, &input, None, None, None, false), "{name}");
+        }
     }
 }

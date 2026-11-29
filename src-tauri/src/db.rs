@@ -180,6 +180,20 @@ impl Db {
         Ok(Db { conn })
     }
 
+    /// Run `f` in one savepoint (#1318): what it writes is kept only when it
+    /// returns `Ok`, and on an error all of it is rolled back. Nests inside a
+    /// transaction or another savepoint; `f` must not begin a transaction of
+    /// its own.
+    pub fn in_savepoint<T>(&self, f: impl FnOnce(&Db) -> AppResult<T>) -> AppResult<T> {
+        self.conn.execute_batch("SAVEPOINT in_savepoint")?;
+        let result = f(self);
+        match &result {
+            Ok(_) => self.conn.execute_batch("RELEASE in_savepoint")?,
+            Err(_) => self.conn.execute_batch("ROLLBACK TO in_savepoint; RELEASE in_savepoint")?,
+        }
+        result
+    }
+
     /// Returns a reference to the underlying connection. Tests only — the
     /// `#[cfg(test)]` gate enforces the intent at compile time.
     #[cfg(test)]
@@ -6396,12 +6410,33 @@ impl Db {
         linked_issue_key: Option<&str>,
         stage_model_overrides: &[(i64, String)],
     ) -> AppResult<String> {
+        self.create_run_on(workspace_id, pipeline_id, task, reference_model, linked_issue_key, stage_model_overrides, &[])
+    }
+
+    /// [`Db::create_run`], with `stage_substrate_overrides`: `(position,
+    /// substrate)` pairs a connection's lineup gives (`connection::lineup`,
+    /// #1319), checked by [`validate_substrate_overrides`] before anything is
+    /// written. Stages without one keep the template's substrate. The run's
+    /// own stage copy carries the result, so every run-time guard (the
+    /// ship-nothing refusal of a Codex stage, the launch checks) reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_run_on(
+        &self,
+        workspace_id: &str,
+        pipeline_id: &str,
+        task: &str,
+        reference_model: Option<&str>,
+        linked_issue_key: Option<&str>,
+        stage_model_overrides: &[(i64, String)],
+        stage_substrate_overrides: &[(i64, String)],
+    ) -> AppResult<String> {
         let stages = self.get_pipeline_stages(pipeline_id)?;
         if stages.is_empty() {
             return Err(crate::error::AppError::Other(format!(
                 "pipeline '{pipeline_id}' not found or has no stages"
             )));
         }
+        validate_substrate_overrides(&stages, stage_substrate_overrides)?;
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         // Stamp the run's mission at birth so DIRECT spend/savings/run-count roll
@@ -6422,6 +6457,11 @@ impl Db {
                 .find(|(pos, _)| *pos == s.position)
                 .map(|(_, m)| m.as_str())
                 .unwrap_or(s.agent_model.as_str());
+            let substrate = stage_substrate_overrides
+                .iter()
+                .find(|(pos, _)| *pos == s.position)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(s.substrate.as_str());
             let sid = Uuid::new_v4().to_string();
             let parents_json = serde_json::to_string(&s.parents).ok();
             let tools_json = tools_to_json(&s.tools);
@@ -6432,7 +6472,7 @@ impl Db {
                      parents, tools, custom_name, instructions, effort,
                      escalate_model, escalate_effort, mcp_servers)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-                params![sid, id, s.position, s.role, model, s.substrate, s.checkpoint as i64,
+                params![sid, id, s.position, s.role, model, substrate, s.checkpoint as i64,
                         s.loop_target_position, s.loop_max_iterations, s.loop_mode,
                         s.max_iterations,
                         parents_json, tools_json, s.custom_name, s.instructions,
@@ -9868,6 +9908,27 @@ fn stage_issue(
     Ok(None)
 }
 } // impl Db (validate_pipeline_stages)
+
+/// A run's per-position substrate overrides (`create_run`'s
+/// `stage_substrates`): each names a stage of the pipeline, once, with a
+/// substrate a stored stage may carry (`api` | `cli`, the rule
+/// `pipeline_stage_issues` applies to a saved stage).
+pub fn validate_substrate_overrides(stages: &[PipelineStageRow], overrides: &[(i64, String)]) -> AppResult<()> {
+    use crate::error::AppError;
+    let mut seen = std::collections::HashSet::new();
+    for (position, substrate) in overrides {
+        if crate::orchestrator::AgentSubstrate::from_db(substrate).is_none() {
+            return Err(AppError::Other(format!("unknown substrate '{substrate}'")));
+        }
+        if !stages.iter().any(|s| s.position == *position) {
+            return Err(AppError::Other(format!("the crew has no stage at position {position}")));
+        }
+        if !seen.insert(*position) {
+            return Err(AppError::Other(format!("stage {position} is given two substrates")));
+        }
+    }
+    Ok(())
+}
 
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]

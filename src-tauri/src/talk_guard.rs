@@ -11,6 +11,9 @@
 use crate::chat_engine::{CommandWord, WordRole};
 use crate::mcp::trust::TrustView;
 use crate::permissions::Mode;
+// Where credentials live, under home and outside it: one list with the
+// first-build boundary's (#1318).
+use crate::secret_places::{HOME_SECRETS, SYSTEM_SECRETS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -382,23 +385,21 @@ fn covered(reach: &Reach, grants: &[Grant], kind: GrantKind, real: &Path) -> boo
     grants.iter().any(|g| g.kind == kind && real.starts_with(&g.value) && reach.rememberable(Path::new(&g.value)))
 }
 
-/// Well-known credentials locations under home, and what each holds. Matched
-/// without case, since the volume is case-insensitive.
-const HOME_SECRETS: &[(&str, &str)] = &[
-    (".ssh", "SSH keys"), (".aws", "AWS credentials"), (".config/gh", "GitHub CLI tokens"),
-    (".config/gcloud", "Google Cloud credentials"), (".azure", "Azure credentials"), (".kube", "Kubernetes credentials"),
-    (".docker", "Docker registry logins"), (".gnupg", "GPG keys"), (".password-store", "a password store"),
-    (".netrc", "saved logins"), (".git-credentials", "saved Git credentials"), (".npmrc", "npm tokens"),
-    (".pypirc", "PyPI tokens"), (".cargo/credentials", "Cargo registry tokens"),
-    (".cargo/credentials.toml", "Cargo registry tokens"), (".octopush", "Octopush's settings and API keys"),
-    (".mcp-auth", "MCP server sign-ins"), (".claude", "Claude Code's settings and sign-in"),
-    (".claude.json", "Claude Code's settings"), (".codex", "Codex's settings and sign-in"),
-    (".vault-token", "a Vault token"), (".terraform.d", "Terraform credentials"),
-    (".config/op", "1Password CLI settings"), ("Library/Keychains", "keychains"),
-];
-
-/// The same, outside home.
-const SYSTEM_SECRETS: &[(&str, &str)] = &[("/Library/Keychains", "keychains")];
+/// Whether a file's own name says it holds credentials (#1310): the name of
+/// a [`HOME_SECRETS`] place outside `.config` and `Library` (`.netrc`,
+/// `.npmrc`, `.git-credentials`, Cargo's `credentials`…), `credentials` and
+/// `credentials.toml`, or an SSH key's name (`id_*`). By name and without
+/// case. The preview server refuses to serve one. Pure.
+pub(crate) fn credential_file_name(name: &str) -> bool {
+    let name = crate::name_fold::fold(name);
+    let named = HOME_SECRETS
+        .iter()
+        .filter(|(rel, _)| !rel.starts_with(".config/") && !rel.starts_with("Library/"))
+        .filter_map(|(rel, _)| rel.rsplit('/').next())
+        .chain(["credentials", "credentials.toml", "credentials.json"])
+        .any(|n| crate::name_fold::fold(n) == name);
+    named || name.starts_with("id_")
+}
 
 /// Where a write makes code run later (#1229), under home, and what runs it.
 /// A path there always asks and is never granted; Git's own places are

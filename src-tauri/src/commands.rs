@@ -708,6 +708,32 @@ fn ensure_main_workspace(
     Ok(())
 }
 
+/// The rows of a new project at `path`: the project, its main workspace and
+/// that workspace's mission, and, for a prompt-born project (`task`), the
+/// mission's sandbox and the genesis marker, all in one savepoint
+/// (`Db::in_savepoint`, #1318). When any of it fails none of it is stored,
+/// so a prompt-born project never exists unsandboxed.
+///
+/// A project created WITH a task is a prompt-genesis project: the marker
+/// lets the one-shot post-build rename (G6) offer a name once its first crew
+/// ships (the heuristic slug is anonymous; the built thing knows what it
+/// is). Genesis runs SANDBOXED by default (B3): a brand-new project built by
+/// a crew you're not watching should be write-confined. The build-capable
+/// seatbelt profile covers common toolchains; if a stack needs something
+/// outside it the failure is legible and the sandbox is a one-click toggle
+/// in the launcher.
+pub(crate) fn insert_new_project(db: &crate::db::Db, id: &str, name: &str, path: &str, task: Option<&str>) -> AppResult<()> {
+    db.in_savepoint(|db| {
+        db.insert_project(id, name, path)?;
+        ensure_main_workspace(db, id, path, task)?;
+        if let Some(t) = task.map(str::trim).filter(|t| !t.is_empty()) {
+            crate::orchestrator::boundary::sandbox_genesis_project(db, id)?;
+            let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
+        }
+        Ok(())
+    })
+}
+
 #[tauri::command]
 pub async fn create_project(
     state: State<'_, AppState>,
@@ -732,6 +758,9 @@ pub async fn create_project(
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
     // real (two "task tracker" ideas → two projects, not one clobbered).
     let (full_path, name) = resolve_free_project_dir(base, &name)?;
+    // Whether this call makes the folder, so a genesis that fails closed
+    // below removes only a folder it made.
+    let made_folder = std::fs::symlink_metadata(&full_path).is_err();
     std::fs::create_dir_all(&full_path)?;
     crate::git_ops::init_repo(&full_path)?;
     // Commit a baseline so the default branch has a tree (otherwise the main
@@ -740,23 +769,14 @@ pub async fn create_project(
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
     let db = state.db.lock();
-    db.insert_project(&id, &name, &full_path_str)?;
-    ensure_main_workspace(&db, &id, &full_path_str, task.as_deref())?;
-    // A project created WITH a task is a prompt-genesis project — mark it so the
-    // one-shot post-build rename (G6) can offer a name once its first crew ships
-    // (the heuristic slug is anonymous; the built thing knows what it is).
-    if let Some(t) = task.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
-        // Genesis runs SANDBOXED by default (B3): a brand-new project built by a
-        // crew you're not watching should be write-confined. The build-capable
-        // seatbelt profile covers common toolchains; if a stack needs something
-        // outside it the failure is legible and the sandbox is a one-click toggle
-        // in the launcher. Sets it on the main workspace's just-paired mission.
-        if let Some(m) = db.active_mission_for_workspace(
-            db.list_workspaces(&id)?.first().map(|w| w.id.as_str()).unwrap_or(""),
-        )? {
-            let _ = db.update_mission_exec_isolation(&m.id, "sandbox");
+    // One savepoint for every row (#1318): a prompt-born project that can't
+    // be sandboxed is never stored, and the folder this call made goes too.
+    if let Err(e) = insert_new_project(&db, &id, &name, &full_path_str, task.as_deref()) {
+        drop(db);
+        if made_folder {
+            let _ = std::fs::remove_dir_all(&full_path);
         }
+        return Err(e);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
 }
@@ -1604,8 +1624,11 @@ pub async fn delete_workspace(
     // longer come, and keep counting on the Dock badge.
     let threads = state.db.lock().chat_thread_ids(&workspace_id).unwrap_or_default();
     state.chat.cancel_workspace(&workspace_id, &threads);
-    // Their background processes stop with it (#1160).
+    // Their background processes stop with it (#1160), and so do its
+    // preview and its recipe run (#1310); the recipe it chose is forgotten.
     state.chat.close_procs(&threads).await;
+    stop_workspace_recipes(&workspace_id);
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::confirmed_key(&workspace_id));
     let project_path = expand_tilde(&project_path);
     let is_main = worktree_path
         .as_deref()
@@ -1699,10 +1722,19 @@ pub async fn archive_workspace(
 }
 
 /// An archived workspace's worktree is gone: its conversations' background
-/// processes stop (#1160).
+/// processes stop (#1160), and its preview and recipe run (#1310).
 async fn close_workspace_procs(state: &AppState, workspace_id: &str) {
     let threads = state.db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
     state.chat.close_procs(&threads).await;
+    stop_workspace_recipes(workspace_id);
+}
+
+/// Stop what a workspace's run recipes keep running in the app (#1310): its
+/// static preview and its CLI or test run. Its dev server is a background
+/// process of a conversation, stopped with them.
+pub(crate) fn stop_workspace_recipes(workspace_id: &str) {
+    crate::run_recipe::preview::stop(workspace_id);
+    crate::run_recipe::exec::stop(workspace_id);
 }
 
 /// The archive itself, shared with `archive_merged_workspaces`, which passes
@@ -2938,19 +2970,24 @@ pub async fn create_run(
     reference_model: Option<String>,
     linked_issue_key: Option<String>,
     stage_overrides: Option<Vec<(i64, String)>>,
+    stage_substrates: Option<Vec<(i64, String)>>,
 ) -> AppResult<String> {
     let overrides = stage_overrides.unwrap_or_default();
+    // A connection's lineup (#1319): per-position `api` | `cli`, checked
+    // before the run is written (`db::validate_substrate_overrides`).
+    let substrates = stage_substrates.unwrap_or_default();
     // The stages' chosen MCP servers run with their Settings configs as
     // they are now (#1134), never a worktree's `.claude/mcp.json`.
     let user_servers = tokio::task::spawn_blocking(crate::mcp::load_user_servers).await.unwrap_or_default();
     let db = state.db.lock();
-    let run_id = db.create_run(
+    let run_id = db.create_run_on(
         &workspace_id,
         &pipeline_id,
         &task,
         reference_model.as_deref(),
         linked_issue_key.as_deref(),
         &overrides,
+        &substrates,
     )?;
     db.pin_run_mcp_servers(&run_id, &user_servers)?;
     Ok(run_id)
@@ -3984,8 +4021,13 @@ pub async fn estimate_run_cost(
     state: State<'_, AppState>,
     pipeline_id: String,
     stage_overrides: Option<Vec<(i64, String)>>,
+    stage_substrates: Option<Vec<(i64, String)>>,
 ) -> AppResult<serde_json::Value> {
     let overrides = stage_overrides.unwrap_or_default();
+    // The substrates a connection's lineup runs (#1319), so the estimate
+    // prices what will run; one that isn't `api` | `cli` is ignored here
+    // (`create_run` refuses it).
+    let substrates = stage_substrates.unwrap_or_default();
     // Gather each stage's model, this Mac's token history for its
     // (role, effort) and the role's prior under the DB lock, then price
     // them without it.
@@ -4008,11 +4050,15 @@ pub async fn estimate_run_cost(
                 .find(|(pos, _)| *pos == s.position)
                 .map(|(_, m)| m.clone())
                 .unwrap_or_else(|| s.agent_model.clone());
+            let substrate = substrates
+                .iter()
+                .find(|(pos, v)| *pos == s.position && crate::orchestrator::AgentSubstrate::from_db(v).is_some())
+                .map_or(s.substrate.as_str(), |(_, v)| v.as_str());
             // Effort keys the history only where it reaches the agent (API, or
             // a CLI stage: Claude Code's `--effort`, Codex's `-c` override).
             let effort = s
                 .effort
-                .filter(|_| crate::orchestrator::cli_runner::effort_applies(&s.substrate, &model))
+                .filter(|_| crate::orchestrator::cli_runner::effort_applies(substrate, &model))
                 .map(|e| e.as_str().to_string());
             let samples = db.stage_token_samples(
                 &s.role,
@@ -5964,16 +6010,201 @@ pub async fn save_providers(
     state: State<'_, AppState>,
     providers: Vec<crate::provider_router::ProviderConfig>,
 ) -> AppResult<()> {
-    crate::provider_router::validate_providers(&providers)
-        .map_err(crate::error::AppError::Other)?;
-    crate::provider_router::write_providers(&providers)?;
-    // Reload the in-memory router so `list_providers`/`list_models` reflect the
-    // write immediately (else a just-enabled provider stays invisible until an
-    // app restart — which strands genesis's inline-key readiness check).
+    apply_provider_catalog(&state, &providers)
+}
+
+/// Validate and write the provider catalog, then reload the in-memory router
+/// so `list_providers`/`list_models` reflect the write immediately (else a
+/// just-enabled provider stays invisible until an app restart — which
+/// strands genesis's inline-key readiness check). `save_providers` and the
+/// backend key writer ([`store_provider_key`]) share it.
+fn apply_provider_catalog(state: &AppState, providers: &[crate::provider_router::ProviderConfig]) -> AppResult<()> {
+    crate::provider_router::validate_providers(providers).map_err(crate::error::AppError::Other)?;
+    crate::provider_router::write_providers(providers)?;
     let updated = crate::provider_router::ProviderRouter::load()?;
     *state.router.lock() = updated;
     state.gateways.invalidate();
     Ok(())
+}
+
+/// The backend half of the one key writer, for a key read in the backend
+/// (an environment key, `connect_env_key`), so its value doesn't pass
+/// through the webview on the way in: the same two writes the genesis key
+/// field makes through `lib/providerKey.ts` — the provider turned on in the
+/// catalog (`save_providers`' path), then the key merged into
+/// `settings.providerKeys` under the settings write lock. Once stored it is
+/// a key like any other (`get_settings` returns `providerKeys`). The value
+/// is never logged or returned by this path.
+fn store_provider_key(state: &AppState, provider: &str, key: &str) -> AppResult<()> {
+    let mut list: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    if crate::provider_router::enable_provider(&mut list, provider).map_err(AppError::Other)? {
+        apply_provider_catalog(state, &list)?;
+    }
+    crate::settings::set_provider_key(provider, key)?;
+    state.gateways.invalidate();
+    Ok(())
+}
+
+// ─── First-run connections (#1319) ────────────────────────────────
+
+/// The connect panel's rows: what this Mac already has to run a crew on. It
+/// asks each CLI for its version, asks Ollama for its models on its loopback
+/// address, checks the app's and the login shell's environment for key
+/// variables (presence only) and reads which keys Octopush's settings hold.
+/// No sign-in check, no other application's files or Keychain items, nothing
+/// sent off the Mac, never a key's value (`connection::detect`). Never
+/// cached: each call probes again.
+#[tauri::command]
+pub async fn detect_connections(state: State<'_, AppState>) -> AppResult<crate::connection::Connections> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let (keys, base_urls, preferred) = {
+        let s = crate::settings::load_settings().unwrap_or_default();
+        (s.provider_keys, s.provider_base_urls, s.preferred_connection)
+    };
+    Ok(crate::connection::detect(providers, keys, base_urls, preferred).await)
+}
+
+/// "Use Claude Code": `claude auth status --json` (only on this click; up to
+/// 15 s, since it may refresh the sign-in) and `claude --version`. The
+/// sign-in end it reports is stored like Readiness's Check again; signed in,
+/// the choice is remembered (`settings.preferredConnection`).
+#[tauri::command]
+pub async fn connect_claude_cli(app: AppHandle, state: State<'_, AppState>) -> AppResult<crate::connection::CliConnect> {
+    let (sign_in, version) = tokio::task::spawn_blocking(crate::connection::probe_claude_connect)
+        .await
+        .map_err(|e| AppError::Other(format!("sign-in check failed: {e}")))?;
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Ok(Some(expires_at)) = crate::claude_login::apply_probe(&state.db.lock(), sign_in.login, &now) {
+        let _ = app.emit(crate::claude_login::LOGIN_EVENT, serde_json::json!({ "expiresAt": expires_at }));
+    }
+    let result = crate::connection::claude_connect(&sign_in, version);
+    if result.sign_in == crate::connection::SignIn::SignedIn {
+        crate::connection::remember(crate::connection::ConnectionId::ClaudeCode, None)?;
+    }
+    Ok(result)
+}
+
+/// "Use Codex": `codex login status` (only on this click; its exit code only,
+/// what it prints is never read) and `codex --version`. Signed in, the
+/// choice is remembered.
+#[tauri::command]
+pub async fn connect_codex_cli() -> AppResult<crate::connection::CliConnect> {
+    let (login, version) = tokio::task::spawn_blocking(crate::connection::probe_codex_connect)
+        .await
+        .map_err(|e| AppError::Other(format!("sign-in check failed: {e}")))?;
+    let result = crate::connection::codex_connect(login, version);
+    if result.sign_in == crate::connection::SignIn::SignedIn {
+        crate::connection::remember(crate::connection::ConnectionId::Codex, None)?;
+    }
+    Ok(result)
+}
+
+/// "Use that key": read `provider`'s key variable (only on this click), check
+/// it against the provider's model list, and unless the provider refused it,
+/// copy it into Octopush's settings through the key writer
+/// ([`store_provider_key`]) and remember the choice. Returns the check, never
+/// the value.
+#[tauri::command]
+pub async fn connect_env_key(state: State<'_, AppState>, provider: String) -> AppResult<crate::connection::KeyCheck> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let base_urls = crate::settings::load_settings().map(|s| s.provider_base_urls).unwrap_or_default();
+    let target = crate::connection::key_target(&providers, &base_urls, &provider)?;
+    let check = move |key: String| async move {
+        crate::connection::check_key(&target, &key, crate::connection::KEY_CHECK_TIMEOUT).await
+    };
+    let write = |p: &str, k: &str| store_provider_key(&state, p, k);
+    let result = crate::connection::copy_env_key(&provider, crate::connection::env_value, check, write).await?;
+    if result.saved {
+        if let Some(id) = crate::connection::ConnectionId::for_key_provider(&provider) {
+            crate::connection::remember(id, None)?;
+        }
+    }
+    Ok(result)
+}
+
+/// Check a key against the provider's model list (a `GET`: no tokens, no
+/// ledger row), on the base URL the calls use. `key` is a key the user just
+/// typed, checked before it is saved; `None` checks the one Octopush holds.
+/// The one request first-run setup sends off the Mac, and only on a click.
+#[tauri::command]
+pub async fn check_provider_key(
+    state: State<'_, AppState>,
+    provider: String,
+    key: Option<String>,
+) -> AppResult<crate::connection::KeyCheck> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let (target, key) = {
+        let s = crate::settings::load_settings().unwrap_or_default();
+        let target = crate::connection::key_target(&providers, &s.provider_base_urls, &provider)?;
+        let key = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+            Some(k) => k,
+            None => s
+                .provider_keys
+                .get(&provider)
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| AppError::Other(format!("No key is saved for {provider}.")))?,
+        };
+        (target, key)
+    };
+    Ok(crate::connection::check_key(&target, &key, crate::connection::KEY_CHECK_TIMEOUT).await)
+}
+
+/// Remember (or, with `None`, forget) the connection crews run on, with the
+/// one model a single-model connection runs. A CLI is remembered only by its
+/// sign-in check (`connect_claude_cli`, `connect_codex_cli`), and a key
+/// connection only once Octopush holds that key.
+#[tauri::command]
+pub async fn choose_connection(connection: Option<String>, model: Option<String>) -> AppResult<()> {
+    use crate::connection::ConnectionId;
+    let Some(raw) = connection else {
+        return crate::settings::set_preferred_connection(None);
+    };
+    let id = ConnectionId::parse(&raw).ok_or_else(|| AppError::Other(format!("Unknown connection '{raw}'.")))?;
+    if id.is_cli() {
+        return Err(AppError::Other("A CLI connects through its sign-in check.".into()));
+    }
+    if let Some(provider) = id.key_provider() {
+        if crate::settings::get_provider_key(provider).is_none() {
+            return Err(AppError::Other(format!("Octopush holds no {provider} key yet.")));
+        }
+    }
+    let model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if matches!(id, ConnectionId::Ollama | ConnectionId::Compatible) && model.is_none() {
+        return Err(AppError::Other("Pick a model for this connection first.".into()));
+    }
+    crate::connection::remember(id, model.as_deref())
+}
+
+/// What each stage of a crew runs on under a connection: the model and
+/// substrate overrides for `create_run` (`stage_overrides`,
+/// `stage_substrates`) and `estimate_run_cost`. `model` is the one model a
+/// single-model connection runs (or a tier's last fallback).
+#[tauri::command]
+pub async fn connection_lineup(
+    state: State<'_, AppState>,
+    connection: String,
+    pipeline_id: String,
+    model: Option<String>,
+) -> AppResult<Vec<crate::connection::StageChoice>> {
+    use crate::connection::{lineup, ConnectionId, LineupStage, LiveCatalog};
+    let id = ConnectionId::parse(&connection).ok_or_else(|| AppError::Other(format!("Unknown connection '{connection}'.")))?;
+    let stages: Vec<LineupStage> = state
+        .db
+        .lock()
+        .get_pipeline_stages(&pipeline_id)?
+        .into_iter()
+        .map(|s| LineupStage { position: s.position, model: s.agent_model })
+        .collect();
+    if stages.is_empty() {
+        return Err(AppError::Other(format!("pipeline '{pipeline_id}' not found or has no stages")));
+    }
+    let tiers = crate::settings::load_settings().map(|s| s.model_tiers).unwrap_or_default();
+    lineup(id, &stages, &LiveCatalog::load(), &tiers, model.as_deref()).map_err(|e| AppError::Other(e.message()))
 }
 
 /// Return the built-in provider defaults (for "reset to defaults" in the UI).
@@ -8203,6 +8434,125 @@ pub async fn detect_default_test_command(workspace_path: String) -> AppResult<Op
         return Ok(Some("pytest".into()));
     }
     Ok(None)
+}
+
+// ─── Run recipes (#1310) ──────────────────────────────────────────
+
+/// A workspace's folder, by id: its worktree, else its project's checkout.
+/// The recipe commands read it from the database, never from the caller.
+fn recipe_folder(db: &crate::db::Db, workspace_id: &str) -> AppResult<std::path::PathBuf> {
+    let row = db.get_workspace(workspace_id)?.ok_or_else(|| AppError::Other("That workspace no longer exists.".into()))?;
+    let project = db.get_project(&row.project_id)?.map(|p| p.path);
+    let path = expand_tilde(row.worktree_path.as_deref().or(project.as_deref()).unwrap_or(""));
+    if path.is_empty() || !Path::new(&path).is_dir() {
+        return Err(AppError::Other("That workspace's folder isn't there.".into()));
+    }
+    Ok(std::path::PathBuf::from(path))
+}
+
+/// What the "Open it" dialog shows: the workspace's saved recipe, the ones
+/// inferred from its tree, its ports, a preview it serves now, and, with a
+/// conversation, the posture a recipe would run under. Reads, runs nothing.
+#[tauri::command]
+pub async fn run_recipes(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    thread_id: Option<String>,
+) -> AppResult<crate::run_recipe::Report> {
+    let root = recipe_folder(&state.db.lock(), &workspace_id)?;
+    let ports = crate::workspace_ports::ensure(&state.db.lock(), &workspace_id);
+    // Only a conversation of this workspace says how a recipe would run here.
+    let owner = match thread_id.as_deref() {
+        Some(t) => state.db.lock().chat_thread_workspace(t)?,
+        None => None,
+    };
+    let posture = match thread_id.as_deref() {
+        Some(t) if owner.as_deref() == Some(workspace_id.as_str()) => Some(crate::chat_engine::thread_posture(&state.db, t)),
+        _ => None,
+    };
+    // The recipe the user chose here, by its fingerprint, kept by the app
+    // and never in the repo: a `run.json` the repo carries is a suggestion.
+    let confirmed = state.db.lock().meta_get(&crate::run_recipe::confirmed_key(&workspace_id))?;
+    tokio::task::spawn_blocking(move || crate::run_recipe::report(&root, &workspace_id, ports, posture, confirmed.as_deref()))
+        .await
+        .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
+}
+
+/// The user chose a recipe in "Open it": save it as the workspace's
+/// `.octopush/run.json`, and keep its confirmation in the app's database, so
+/// only this choice, with nothing it runs changed, reads as saved (a
+/// `run.json` the repo carries, or one whose scripts or settings changed
+/// since, is a suggestion).
+#[tauri::command]
+pub async fn save_run_recipe(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    recipe: crate::run_recipe::Recipe,
+) -> AppResult<()> {
+    let root = recipe_folder(&state.db.lock(), &workspace_id)?;
+    // What is remembered is what the dialog showed: the project unchanged
+    // since (`confirm_shown`). Bound to everything that decides what it runs
+    // (its scripts, followed, the files they run, the package manager's
+    // settings), kept with the lines themselves so a later change can be
+    // shown. None when a file in scope is a link or odd: such a recipe is
+    // never kept as chosen, and an older choice is forgotten.
+    let kept = {
+        let (root, recipe) = (root.clone(), recipe.clone());
+        tokio::task::spawn_blocking(move || {
+            // Computed once, and its print compared with the one shown.
+            let kept = crate::run_recipe::confirm_shown(&root, &recipe)?;
+            crate::run_recipe::save(&root, &recipe)?;
+            Ok::<_, String>(kept)
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))?
+        .map_err(AppError::Other)?
+    };
+    let key = crate::run_recipe::confirmed_key(&workspace_id);
+    let Some(kept) = kept else { return state.db.lock().meta_delete(&key) };
+    let kept = serde_json::to_string(&kept).map_err(|e| AppError::Other(e.to_string()))?;
+    state.db.lock().meta_set(&key, &kept)
+}
+
+/// Run a recipe the user confirmed: a static site on the preview server, a
+/// dev server on the background path (#1160) in `thread_id`, a CLI or test
+/// run on the normal command path. Every command meets the conversation's
+/// mode, the mission's sandbox and ship-nothing rules, the secret guard and
+/// the command check first (`run_recipe::exec`).
+#[tauri::command]
+pub async fn start_run_recipe(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    thread_id: Option<String>,
+    recipe: crate::run_recipe::Recipe,
+) -> AppResult<crate::run_recipe::exec::Outcome> {
+    let root = recipe_folder(&state.db.lock(), &workspace_id)?;
+    Ok(crate::run_recipe::exec::start(&app, state.inner(), &workspace_id, &root, thread_id.as_deref(), &recipe).await)
+}
+
+/// Stop the workspace's CLI or test recipe run. Whether one was running.
+#[tauri::command]
+pub async fn stop_run_recipe(workspace_id: String) -> AppResult<bool> {
+    Ok(crate::run_recipe::exec::stop(&workspace_id))
+}
+
+/// Stop the workspace's static preview. Whether one was serving.
+#[tauri::command]
+pub async fn stop_static_preview(workspace_id: String) -> AppResult<bool> {
+    Ok(crate::run_recipe::preview::stop(&workspace_id))
+}
+
+/// Whether something answers on a local port (a dev server that came up
+/// without printing its URL). Loopback only, and never a privileged port.
+#[tauri::command]
+pub async fn recipe_port_answers(port: u16) -> AppResult<bool> {
+    if port < 1024 {
+        return Ok(false);
+    }
+    tokio::task::spawn_blocking(move || crate::run_recipe::preview::answers(port))
+        .await
+        .map_err(|e| AppError::Other(format!("port check failed: {e}")))
 }
 
 // ─── Workspace-wide file & text search ────────────────────────────
