@@ -2650,7 +2650,7 @@ mod tests {
 
     #[test]
     fn a_script_that_chains_gets_the_port_as_an_env_only() {
-        let pkg = r#"{"scripts":{"dev":"tsc -w & vite"},"devDependencies":{"vite":"6"}}"#;
+        let pkg = r#"{"scripts":{"dev":"tsc -b && vite"},"devDependencies":{"vite":"6"}}"#;
         let ws = tree(&[("package.json", pkg), ("node_modules/.keep", "")]);
         let found = infer(ws.path());
         let r = &found[0];
