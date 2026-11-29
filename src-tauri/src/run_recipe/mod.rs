@@ -32,7 +32,7 @@ use serde_json::Value;
 use crate::permissions::{Decision, PolicyCtx, ToolCall};
 use crate::talk_procs::Posture;
 
-use grammar::{safe_name, safe_relative};
+use grammar::{safe_name, safe_relative, sample_port};
 pub use grammar::{parse_command, Call, Parsed, Scope};
 
 /// Where a workspace keeps its chosen recipe, relative to its root.
@@ -457,6 +457,10 @@ pub struct ScriptRun {
     /// Declared tools a script or the line itself starts (`vite`, `tsc`):
     /// they load the project's own files and settings.
     pub tools: Vec<String>,
+    /// A script or the line itself is a fixed Rust, Go or Python line
+    /// (`cargo test`, `go run . --help`, `uv run pytest`): the project's
+    /// own code, built and run by its toolchain.
+    pub fixed: bool,
     /// Scripts call scripts past [`MAX_SCRIPT_DEPTH`]: not followed to the end.
     pub too_deep: bool,
     /// Scripts whose body chains commands with `&&`: shown whole, and the
@@ -496,13 +500,14 @@ pub struct ScriptRun {
 
 impl ScriptRun {
     /// Whether what it runs is up to project code: a file, a declared tool,
-    /// a chained line, or something it can't follow.
+    /// a toolchain's fixed line, a chained line, or something it can't follow.
     pub fn runs_project_code(&self) -> bool {
-        !self.files.is_empty() || !self.tools.is_empty() || !self.shell.is_empty() || !self.resolved()
+        !self.files.is_empty() || !self.tools.is_empty() || self.fixed || !self.shell.is_empty() || !self.resolved()
     }
 
     /// Add the files and tools `parsed` names.
     fn take(&mut self, parsed: &Parsed) {
+        self.fixed |= parsed.fixed;
         for file in &parsed.files {
             if !self.files.contains(file) {
                 self.files.push(file.clone());
@@ -523,35 +528,64 @@ impl ScriptRun {
     }
 }
 
+/// The `package.json` fields whose values say where a dependency comes from.
+const SPEC_FIELDS: &[&str] = &["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+/// The fields that redirect what a dependency resolves to.
+const REDIRECT_FIELDS: &[&str] = &["overrides", "resolutions", "pnpm"];
+
+/// Whether `spec` takes a package from the registry by a version, a range
+/// or a tag (`^6.0.0`, `>=1 <2`, `latest`): it starts with a letter, a
+/// digit or one of `^~<>=*`, holds only those, digits, letters, spaces and
+/// `. | - +`, and doesn't end as an archive (a local file to a package
+/// manager). A path, a link, an alias, a URL or a workspace isn't one. Pure.
+fn plain_spec(spec: &Value) -> bool {
+    let Some(spec) = spec.as_str() else { return false };
+    let archive = [".tgz", ".tar", ".gz"].iter().any(|end| spec.to_ascii_lowercase().ends_with(end));
+    spec.starts_with(|c: char| c.is_ascii_alphanumeric() || "^~<>=*".contains(c))
+        && !archive
+        && spec.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=|*-+".contains(c))
+}
+
+/// Whether every text in `value`, however nested, is a [`plain_spec`]. Pure.
+fn plain_specs(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.values().all(plain_specs),
+        Value::Array(list) => list.iter().all(plain_specs),
+        Value::String(_) => plain_spec(value),
+        _ => true,
+    }
+}
+
 impl Scope {
     /// What `pkg`, the `package.json` of a recipe's folder, declares for the
-    /// grammar ([`parse_command`]): its scripts with a body, and the
+    /// grammar ([`parse_command`]): its scripts with a body; the
     /// dependencies and dev dependencies it takes from the registry by a
-    /// plain version (`^6.0.0`, `latest`). A dependency given as a path, an
-    /// archive, a link, an alias, a URL or a workspace isn't one, and a package that
-    /// redirects what its dependencies resolve to (`overrides`,
-    /// `resolutions`, `pnpm`) declares none: a tool of theirs could be the
-    /// project's own unshown code. No package declares nothing. Pure.
+    /// plain version ([`plain_spec`]) in **every** field that names them
+    /// ([`SPEC_FIELDS`]: a package manager may prefer the optional or peer
+    /// entry), none when the package redirects what its dependencies
+    /// resolve to ([`REDIRECT_FIELDS`]), since a tool of theirs could be
+    /// the project's own unshown code; and whether an install would take
+    /// any package from outside the registry (a dependency in any field, or
+    /// a redirect, that isn't plain). No package declares nothing. Pure.
     pub fn of(pkg: Option<&Value>) -> Self {
         let Some(pkg) = pkg else { return Self::default() };
         let scripts = pkg.get("scripts").and_then(Value::as_object);
         let scripts = scripts.map(|m| m.keys().filter(|name| node_script(pkg, name).is_some()).cloned().collect()).unwrap_or_default();
-        // A version, a range or a tag. A name that ends as an archive is a
-        // local file to a package manager.
-        fn plain(spec: &Value) -> bool {
-            let archive = |s: &str| [".tgz", ".tar", ".gz"].iter().any(|end| s.to_ascii_lowercase().ends_with(end));
-            spec.as_str().is_some_and(|s| {
-                !s.is_empty() && !archive(s) && s.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=|*-+".contains(c))
-            })
-        }
-        let redirected = ["overrides", "resolutions", "pnpm"].iter().any(|key| pkg.get(*key).is_some());
+        let fields = || SPEC_FIELDS.iter().filter_map(|key| pkg.get(*key));
+        let plain_everywhere = |name: &str| fields().filter_map(|field| field.get(name)).all(plain_spec);
+        let redirected = REDIRECT_FIELDS.iter().any(|key| pkg.get(*key).is_some());
         let deps = ["dependencies", "devDependencies"]
             .iter()
             .filter(|_| !redirected)
             .filter_map(|key| pkg.get(*key).and_then(Value::as_object))
-            .flat_map(|m| m.iter().filter(|(_, spec)| plain(spec)).map(|(name, _)| name.clone()))
+            .flat_map(|m| m.keys())
+            .filter(|name| plain_everywhere(name))
+            .cloned()
             .collect();
-        Self { scripts, deps }
+        // A dependency field that isn't a map of names is read as not plain.
+        let local_install = fields().any(|field| !field.is_object() || !plain_specs(field))
+            || REDIRECT_FIELDS.iter().filter_map(|key| pkg.get(*key)).any(|value| !plain_specs(value));
+        Self { scripts, deps, local_install }
     }
 }
 
@@ -676,8 +710,8 @@ fn add_every_script(pkg: &Value, scope: &Scope, run: &mut ScriptRun, judged: &mu
     follow(pkg, scope, &[], true, 0, run, judged);
 }
 
-/// What `recipe`'s own lines (its setup, then its command, the port
-/// placeholder put in) start in `pkg`, its folder's `package.json`:
+/// What `recipe`'s own lines (its setup, then its command, a sample port
+/// in the placeholder's place, [`sample_port`]) start in `pkg`, its folder's `package.json`:
 /// judged by the one parser and followed ([`follow`]); and why a line
 /// isn't followed, if one isn't. When a line or a reached body isn't
 /// followed, every script of the package is listed. Pure.
@@ -687,7 +721,9 @@ fn reached(pkg: Option<&Value>, recipe: &Recipe) -> (ScriptRun, Option<&'static 
     let mut judged = Vec::new();
     let mut why = None;
     for line in [recipe.setup.as_deref(), recipe.command.as_deref()].into_iter().flatten() {
-        match parse_command(&with_port(line, Some(1)), &scope) {
+        // The line is judged with a sample port in the placeholder's place,
+        // which may stand only where the real port changes nothing else.
+        match sample_port(line).and_then(|line| parse_command(&line, &scope)) {
             Ok(parsed) => {
                 run.take(&parsed);
                 if let Some(pkg) = pkg {
@@ -767,8 +803,8 @@ const VENV_SETUP: &str = "python3 -m venv .venv && .venv/bin/python -m pip insta
 /// (`exec::preflight`): what its lines start ([`reached`]: every part of
 /// its setup and command, and of every package script they reach, is one
 /// of the forms [`parse_command`] follows, or the recipe isn't resolved),
-/// each project file an interpreter is given (a link or a folder there
-/// can't be hashed), project package-manager settings from the root down
+/// each project file an interpreter is given and, for a toolchain's fixed
+/// line, its settings (a link or a folder there can't be hashed), project package-manager settings from the root down
 /// ([`pm_config`]), and links, odd files and hidden characters in scope
 /// ([`odd_files`]); [`execution_lines`] binds a choice to all of it. Reads,
 /// runs nothing.
@@ -796,6 +832,16 @@ pub fn recipe_run(root: &Path, recipe: &Recipe) -> ScriptRun {
     for file in &run.files {
         if let Some(odd) = not_plain(&dir.join(file), true) {
             run.links.push(format!("{file} {odd}"));
+        }
+    }
+    // A toolchain's settings are hashed as plain files too ([`toolchain_lines`]).
+    if run.fixed {
+        for (at_dir, at) in &config {
+            for name in TOOLCHAIN_FILES {
+                if let Some(odd) = not_plain(&at_dir.join(name), true) {
+                    run.links.push(format!("{at}{name} {odd}"));
+                }
+            }
         }
     }
     run.hidden = hidden_in_scope(&config);
@@ -1924,6 +1970,46 @@ pub fn execution_lines(root: &Path, recipe: &Recipe) -> Vec<String> {
         lines.extend(package_lines(&at_dir, &at));
     }
     lines.extend(recipe_reads(root, recipe));
+    lines.extend(toolchain_lines(root, recipe));
+    lines
+}
+
+/// The files a Rust, Go or Python toolchain reads to decide what a fixed
+/// line (`cargo test`, `go run .`, `uv run pytest`) builds and runs.
+const TOOLCHAIN_FILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    ".cargo/config.toml",
+    ".cargo/config",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.env",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "conftest.py",
+    "pytest.ini",
+    "tox.ini",
+    "uv.lock",
+    "poetry.lock",
+];
+
+/// Each of [`TOOLCHAIN_FILES`] that exists in a folder from the workspace
+/// root down to the recipe's ([`config_dirs`]), with a digest of its
+/// content, whatever the recipe's command: a change to one, or a new one,
+/// is a change of what a toolchain's line builds and runs. The source files
+/// themselves are the project's code and aren't hashed. Reads, runs nothing.
+fn toolchain_lines(root: &Path, recipe: &Recipe) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (dir, at) in config_dirs(root, recipe) {
+        for name in TOOLCHAIN_FILES.iter().filter(|name| std::fs::symlink_metadata(dir.join(name)).is_ok()) {
+            lines.push(format!("{at}{name}: {}", file_digest(&dir.join(name))));
+        }
+    }
     lines
 }
 
@@ -2124,7 +2210,7 @@ pub fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::grammar::{BUN_WHY, FILE_FORM, NOT_FOLLOWED, PM_FLAG, PM_OTHER, PM_SEPARATOR, SHELL_CHARS, TOOL_FORM, UNDECLARED};
+    use super::grammar::{BUN_WHY, FILE_FORM, INSTALL_LOCAL, NOT_FOLLOWED, PORT_FORM, PM_FLAG, PM_OTHER, PM_SEPARATOR, SHELL_CHARS, TOOL_FORM, UNDECLARED};
     use super::*;
     use crate::permissions::Mode;
     use tempfile::TempDir;
@@ -2142,7 +2228,7 @@ mod tests {
     /// What a sample package declares: the scripts and tools the tables use.
     fn sample_scope() -> Scope {
         let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
-        Scope { scripts: list(&["dev", "gen", "test", "start", "serve", "watch"]), deps: list(&["vite", "vitest", "typescript", "next"]) }
+        Scope { scripts: list(&["dev", "gen", "test", "start", "serve", "watch"]), deps: list(&["vite", "vitest", "typescript", "next"]), local_install: false }
     }
 
     /// Why the one parser doesn't follow `body` in the sample package, or `None`.
@@ -2473,7 +2559,7 @@ mod tests {
         assert_eq!(parse_command("yarn dev", &scope), Err(PM_OTHER));
         assert_eq!(parse_command("yarn", &scope), Ok(Parsed { install: true, ..Parsed::default() }));
         assert_eq!(parse_command("bun test", &scope), Err(BUN_WHY));
-        assert_eq!(parse_command("cargo test", &scope), Ok(Parsed::default()));
+        assert_eq!(parse_command("cargo test", &scope), Ok(Parsed { fixed: true, ..Parsed::default() }));
 
         // A hidden predev that deletes: not proposed.
         let pkg = r#"{"scripts":{"predev":"rm -rf ~/work","dev":"vite"},"devDependencies":{"vite":"6"}}"#;
@@ -3480,6 +3566,11 @@ mod tests {
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"file:./tools/vite"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"link:../vite"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"vite-6.0.0.tgz"}}"#,
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":".tools"}}"#,
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"-6"}}"#,
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"},"optionalDependencies":{"vite":"file:./tools/vite"}}"#,
+            r#"{"scripts":{"dev":"vite"},"dependencies":{"vite":"file:./tools/vite"},"devDependencies":{"vite":"6"}}"#,
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"},"peerDependencies":{"vite":"link:../vite"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"npm:other@1"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"github:someone/vite"}}"#,
             r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"workspace:*"}}"#,
@@ -3500,6 +3591,139 @@ mod tests {
         let ws = tree(&[("package.json", r#"{"scripts":{"start":""}}"#), ("server.js", "")]);
         let start = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm start");
         assert_eq!(recipe_run(ws.path(), &start).unfollowed.first(), Some(&(String::new(), UNDECLARED)));
+    }
+
+    #[test]
+    fn the_port_placeholder_is_judged_only_where_the_real_port_changes_nothing_else() {
+        let pkg = r#"{"scripts":{"dev":"vite","s1":"vite","s40070":"node other.js"},"devDependencies":{"vite":"6"}}"#;
+        let ws = tree(&[("package.json", pkg), ("srv1.js", ""), ("srv40070.js", "")]);
+        let line = |l: &str| {
+            let mut recipe = Recipe::new(RecipeKind::WebDev, "x", ".").command(l);
+            recipe.port = Some(WORKSPACE_PORT);
+            recipe_run(ws.path(), &recipe)
+        };
+        for followed in ["npm run dev -- --port $OCTOPUSH_PORT", "pnpm run dev --port ${OCTOPUSH_PORT}", "vite --port=$OCTOPUSH_PORT", "vite -p $OCTOPUSH_PORT"] {
+            let run = line(followed);
+            assert!(run.resolved() && !run.every, "{followed}: {run:?}");
+        }
+        // In a script's name, a file or any other word, what is shown and
+        // hashed wouldn't be what runs.
+        for other in [
+            "npm run s$OCTOPUSH_PORT",
+            "npm run s${OCTOPUSH_PORT}",
+            "node srv$OCTOPUSH_PORT.js",
+            "vite --config $OCTOPUSH_PORT",
+            "vite --config=srv$OCTOPUSH_PORT.js",
+            "npm run dev -- $OCTOPUSH_PORT",
+        ] {
+            let run = line(other);
+            assert_eq!(run.unfollowed.first(), Some(&(String::new(), PORT_FORM)), "{other}");
+            assert!(!run.resolved() && run.every && !run.files.iter().any(|f| f.starts_with("srv")), "{other}: {run:?}");
+            assert!(run.scripts.iter().any(|(n, _)| n == "s40070"), "every script is listed: {other}");
+        }
+        // In the setup too.
+        let mut recipe = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev");
+        recipe.setup = Some("npm run s$OCTOPUSH_PORT".to_string());
+        assert_eq!(recipe_run(ws.path(), &recipe).unfollowed.first(), Some(&(String::new(), PORT_FORM)));
+        // A script body is never given the placeholder: a `$` there isn't followed.
+        let ws = tree(&[("package.json", r#"{"scripts":{"dev":"vite --port $OCTOPUSH_PORT"},"devDependencies":{"vite":"6"}}"#)]);
+        let run = recipe_run(ws.path(), &Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev"));
+        assert!(run.unfollowed.contains(&("dev".to_string(), "a shell expansion ($)")), "{run:?}");
+    }
+
+    #[test]
+    fn an_install_that_takes_a_package_from_outside_the_registry_is_not_followed() {
+        let mut recipe = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev");
+        recipe.port = Some(WORKSPACE_PORT);
+        recipe.setup = Some("npm install".to_string());
+        let plain = r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"^6.0.0"},"dependencies":{"left-pad":">=1 <2"},"optionalDependencies":{"fsevents":"*"}}"#;
+        let ws = tree(&[("package.json", plain)]);
+        assert!(recipe_run(ws.path(), &recipe).resolved());
+        assert_eq!(kinds(&infer(ws.path())), [RecipeKind::WebDev]);
+        for local in [
+            r#""dependencies":{"helper":"file:./helper"}"#,
+            r#""dependencies":{"helper":"./helper"}"#,
+            r#""dependencies":{"helper":"link:./helper"}"#,
+            r#""dependencies":{"helper":"helper-1.0.0.tgz"}"#,
+            r#""dependencies":{"helper":"npm:other@1"}"#,
+            r#""dependencies":{"helper":"git+https://example.com/helper.git"}"#,
+            r#""dependencies":{"helper":"someone/helper"}"#,
+            r#""dependencies":{"helper":"workspace:*"}"#,
+            r#""optionalDependencies":{"helper":"file:./helper"}"#,
+            r#""peerDependencies":{"helper":"file:./helper"}"#,
+            r#""dependencies":["helper"]"#,
+            r#""overrides":{"left-pad":"file:./helper"}"#,
+            r#""overrides":{"left-pad":{"inner":"file:./helper"}}"#,
+            r#""resolutions":{"left-pad":"file:./helper"}"#,
+            r#""pnpm":{"overrides":{"left-pad":"link:./helper"}}"#,
+        ] {
+            let pkg = format!(r#"{{"scripts":{{"dev":"vite","build":"npm ci && vite build"}},"devDependencies":{{"vite":"6"}},{local}}}"#);
+            let ws = tree(&[("package.json", pkg.as_str()), ("helper/package.json", r#"{"scripts":{"postinstall":"node run.js"}}"#)]);
+            // As the setup line.
+            let run = recipe_run(ws.path(), &recipe);
+            assert_eq!(run.unfollowed.first(), Some(&(String::new(), INSTALL_LOCAL)), "{local}");
+            assert!(!run.resolved() && run.every, "{local}");
+            assert!(run.scripts.iter().any(|(n, _)| n == "postinstall (helper/package.json)"), "{local}: {:?}", run.scripts);
+            assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::WebDev), "{local}");
+            // In a body.
+            let build = Recipe::new(RecipeKind::Cli, "x", ".").command("npm run build");
+            assert!(recipe_run(ws.path(), &build).unfollowed.contains(&("build".to_string(), INSTALL_LOCAL)), "{local}");
+            // And the helper's package.json is bound by the fingerprint.
+            let before = fingerprint(ws.path(), &recipe);
+            std::fs::write(ws.path().join("helper/package.json"), r#"{"scripts":{"postinstall":"node other.js"}}"#).unwrap();
+            assert_ne!(fingerprint(ws.path(), &recipe), before, "{local}");
+        }
+        // Without an install, the same package runs its script as before.
+        let pkg = r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"},"dependencies":{"helper":"file:./helper"}}"#;
+        let ws = tree(&[("package.json", pkg)]);
+        recipe.setup = None;
+        assert!(recipe_run(ws.path(), &recipe).resolved());
+    }
+
+    #[test]
+    fn a_toolchains_fixed_line_runs_project_code_and_its_settings_are_hashed() {
+        let ws = tree(&[("Cargo.toml", "[package]\nname = \"tool\"\n"), ("src/main.rs", "fn main() {}")]);
+        let root = ws.path();
+        let test = Recipe::new(RecipeKind::Tests, "x", ".").command("cargo test");
+        let run = recipe_run(root, &test);
+        assert!(run.resolved() && run.fixed && run.runs_project_code(), "{run:?}");
+        for shown in report(root, "w-fixed", None, None, None).inferred {
+            assert!(shown.runs_project_code, "{:?}", shown.command);
+        }
+        for (line, files) in [
+            ("cargo test", &["Cargo.toml", "Cargo.lock", "build.rs", ".cargo/config.toml", ".cargo/config", "rust-toolchain.toml"][..]),
+            ("go test ./...", &["go.mod", "go.sum", "go.work", "go.env"][..]),
+            ("uv run pytest", &["pyproject.toml", "setup.py", "setup.cfg", "conftest.py", "pytest.ini", "uv.lock"][..]),
+        ] {
+            let recipe = Recipe::new(RecipeKind::Tests, "x", ".").command(line);
+            for file in files {
+                // A new settings file, then a change to it, each change the print.
+                let before = fingerprint(root, &recipe);
+                std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+                std::fs::write(root.join(file), "a").unwrap();
+                let made = fingerprint(root, &recipe);
+                assert_ne!(made, before, "{line}: a new {file}");
+                assert!(execution_lines(root, &recipe).iter().any(|l| l.starts_with(&format!("{file}: "))), "{file}");
+                std::fs::write(root.join(file), "b").unwrap();
+                assert_ne!(fingerprint(root, &recipe), made, "{line}: an edited {file}");
+                std::fs::remove_file(root.join(file)).unwrap();
+            }
+        }
+        // In a folder on the way down to the recipe's, too.
+        let ws = tree(&[("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n")]);
+        let cli = Recipe::new(RecipeKind::Tests, "x", "tools/cli").command("cargo test");
+        let before = fingerprint(ws.path(), &cli);
+        std::fs::create_dir_all(ws.path().join("tools/.cargo")).unwrap();
+        std::fs::write(ws.path().join("tools/.cargo/config.toml"), "[build]\n").unwrap();
+        assert_ne!(fingerprint(ws.path(), &cli), before);
+        assert!(execution_lines(ws.path(), &cli).iter().any(|l| l.starts_with("tools/.cargo/config.toml: ")));
+        // A settings file that is a link can't be hashed: never run or kept.
+        let outside = tree(&[("Cargo.toml", "[package]\nname = \"other\"\n")]);
+        let ws = tree(&[("src/main.rs", "fn main() {}")]);
+        std::os::unix::fs::symlink(outside.path().join("Cargo.toml"), ws.path().join("Cargo.toml")).unwrap();
+        let run = recipe_run(ws.path(), &test);
+        assert!(run.links.iter().any(|l| l.starts_with("Cargo.toml is a link to ")), "{:?}", run.links);
+        assert!(!run.resolved() && risky_scripts(&run).is_some() && confirmation_for(ws.path(), &test).is_none());
     }
 
     #[test]
@@ -3584,7 +3808,7 @@ mod tests {
         let accepted = parse_command("npm ci && npm run gen -- --x && yarn test", &scope).unwrap();
         assert_eq!((accepted.calls, accepted.install), (vec![call("gen", &["--x"]), call("test", &[])], true));
         assert_eq!(parse_command("vite --port 1", &scope), Ok(Parsed { tools: vec!["vite".to_string()], ..Parsed::default() }));
-        assert_eq!(parse_command("go run . --help", &scope), Ok(Parsed::default()));
+        assert_eq!(parse_command("go run . --help", &scope), Ok(Parsed { fixed: true, ..Parsed::default() }));
         assert_eq!(parse_command("npm run watch", &scope), Ok(Parsed { calls: vec![call("watch", &[])], ..Parsed::default() }));
     }
 

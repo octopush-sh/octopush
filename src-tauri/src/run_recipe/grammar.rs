@@ -30,6 +30,11 @@ pub struct Scope {
     /// a plain version (no path, link, alias, URL or workspace), by name;
     /// none when the package overrides what its dependencies resolve to.
     pub deps: Vec<String>,
+    /// An install would take a package from somewhere other than the
+    /// registry (a dependency, or an override, given as a path, a link, an
+    /// archive, an alias or a URL): that package's own install scripts run
+    /// too, and nothing shows them.
+    pub local_install: bool,
 }
 
 /// One package script a command starts, with the words it hands it.
@@ -52,6 +57,9 @@ pub struct Parsed {
     pub files: Vec<String>,
     /// The declared tools it starts. They run the project's own code.
     pub tools: Vec<String>,
+    /// It holds a fixed Rust, Go or Python line ([`fixed_line`]): the
+    /// project's own code, built and run by its toolchain.
+    pub fixed: bool,
 }
 
 /// The only characters a followed command may hold besides ASCII letters
@@ -74,6 +82,12 @@ pub const PM_FLAG: &str = "a package manager flag (--prefix, -C, --dir, --cwd, -
 pub const PM_SEPARATOR: &str = "a -- or --into after a pnpm or yarn script, which their versions read in different ways";
 /// Why a call to a script the package doesn't declare isn't followed.
 pub const UNDECLARED: &str = "a call to a script its package.json doesn't declare (yarn would run a program of that name, npm start a server.js)";
+/// Why an install that would take a package from outside the registry
+/// isn't followed.
+pub const INSTALL_LOCAL: &str =
+    "an install in a package with a dependency that isn't a plain registry version (a path, a link, an archive, an alias or a URL), whose own install scripts aren't shown";
+/// Why a line with the port placeholder out of place isn't followed.
+pub const PORT_FORM: &str = "the port placeholder anywhere but as the whole value of --port or -p, so what is shown isn't what would run";
 /// Why an install with anything after it isn't followed.
 pub const INSTALL_ARGS: &str = "an install with arguments";
 /// Why a declared tool's command isn't followed.
@@ -124,6 +138,38 @@ fn quote_inside_word(text: &str) -> bool {
     open.is_some()
 }
 
+/// The workspace's port, as a recipe's line names it.
+const PORT_NAMES: [&str; 2] = ["$OCTOPUSH_PORT", "${OCTOPUSH_PORT}"];
+
+/// A recipe's own line as it is judged: the port placeholder, which
+/// becomes the real port when it runs, replaced by a sample number. It
+/// may stand only as the whole value of a port flag (`--port $OCTOPUSH_PORT`,
+/// `--port=$OCTOPUSH_PORT`, `-p $OCTOPUSH_PORT`), so the line judged and
+/// the line run differ in that number and nothing else: never in a script's
+/// name, a file or any other word. Anywhere else isn't followed. Pure.
+pub fn sample_port(line: &str) -> Result<String, &'static str> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut before = "";
+    for word in line.split([' ', '\t']).filter(|w| !w.is_empty()) {
+        let value = word.strip_prefix("--port=").unwrap_or(word);
+        if PORT_NAMES.contains(&value) {
+            if value == word && !matches!(before, "--port" | "-p") {
+                return Err(PORT_FORM);
+            }
+            out.push(if value == word { "1" } else { "--port=1" });
+        } else if PORT_NAMES.iter().any(|name| {
+            // A longer name that starts the same (`$OCTOPUSH_PORT_COUNT`) is another variable.
+            word.match_indices(name).any(|(at, _)| !word[at + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') || name.starts_with("${"))
+        }) {
+            return Err(PORT_FORM);
+        } else {
+            out.push(word);
+        }
+        before = word;
+    }
+    Ok(out.join(" "))
+}
+
 /// The one parser for a recipe's line and every script body it reaches:
 /// what it starts, or why Octopush doesn't follow it. A command is followed
 /// when it holds only ASCII letters, digits and [`SAFE_PUNCT`], with `&&`
@@ -161,7 +207,7 @@ pub fn parse_command(body: &str, scope: &Scope) -> Result<Parsed, &'static str> 
             "npm" | "pnpm" | "yarn" => package_manager(first, args, scope, &mut parsed)?,
             "node" => interpreter(args, &mut parsed)?,
             "tsx" if declares(scope, "tsx") => interpreter(args.strip_prefix(&["watch"]).unwrap_or(args), &mut parsed)?,
-            _ if fixed_line(&words) => {}
+            _ if fixed_line(&words) => parsed.fixed = true,
             _ => declared_tool(first, args, scope, &mut parsed)?,
         }
     }
@@ -184,7 +230,8 @@ fn script_name(name: &str) -> bool {
 /// added to `parsed`, or why it isn't followed. Exactly:
 ///
 /// - a bare install: `npm install`, `npm ci`, `pnpm install`,
-///   `yarn install`, `yarn`;
+///   `yarn install`, `yarn`, in a package whose dependencies all come
+///   from the registry ([`Scope::local_install`]);
 /// - `run <script>`, `test` or `start`, where the script is declared
 ///   ([`Scope::scripts`], else npm starts a `server.js` and yarn a program
 ///   of that name) and what follows is only what the manager documents as
@@ -204,9 +251,9 @@ fn script_name(name: &str) -> bool {
 /// by its bare name, an install with arguments. Pure.
 fn package_manager(pm: &str, args: &[&str], scope: &Scope, parsed: &mut Parsed) -> Result<(), &'static str> {
     let (name, rest, run) = match args {
-        [] if pm == "yarn" => return install(parsed),
-        ["install"] => return install(parsed),
-        ["ci"] if pm == "npm" => return install(parsed),
+        [] if pm == "yarn" => return install(scope, parsed),
+        ["install"] => return install(scope, parsed),
+        ["ci"] if pm == "npm" => return install(scope, parsed),
         ["install", ..] => return Err(INSTALL_ARGS),
         ["ci", ..] if pm == "npm" => return Err(INSTALL_ARGS),
         ["run", name, rest @ ..] => (*name, rest, true),
@@ -243,7 +290,13 @@ fn package_manager(pm: &str, args: &[&str], scope: &Scope, parsed: &mut Parsed) 
     Ok(())
 }
 
-fn install(parsed: &mut Parsed) -> Result<(), &'static str> {
+/// A bare install: every script of the package counts as reached. Not
+/// followed when it would take a package from outside the registry
+/// ([`Scope::local_install`]). Pure.
+fn install(scope: &Scope, parsed: &mut Parsed) -> Result<(), &'static str> {
+    if scope.local_install {
+        return Err(INSTALL_LOCAL);
+    }
     parsed.install = true;
     Ok(())
 }
@@ -366,6 +419,7 @@ mod tests {
         Scope {
             scripts: list(&["dev", "gen", "test", "start", "serve", "build:css"]),
             deps: list(&["vite", "vitest", "next", "typescript", "astro", "@angular/cli", "tsx"]),
+            local_install: false,
         }
     }
 
@@ -425,10 +479,10 @@ mod tests {
             "python3 -m pytest",
             "uv sync",
             "python3 -m venv .venv && .venv/bin/python -m pip install -e .",
-            "",
         ] {
-            assert_eq!(parse_command(fixed, &scope), Ok(Parsed::default()), "{fixed}");
+            assert_eq!(parse_command(fixed, &scope), Ok(Parsed { fixed: true, ..Parsed::default() }), "{fixed}");
         }
+        assert_eq!(parse_command("", &scope), Ok(Parsed::default()));
         let mixed = parse_command("tsc -b && node tools/gen.js && npm run dev", &scope).unwrap();
         assert_eq!((mixed.tools, mixed.files, mixed.calls), (vec!["tsc".to_string()], vec!["tools/gen.js".to_string()], vec![call("dev", &[])]));
 
@@ -586,10 +640,50 @@ mod tests {
         ] {
             assert_eq!(parse_command(body, &scope), Err(why), "{body:?}");
         }
+        // An install that would take a package from outside the registry.
+        let local = Scope { local_install: true, ..scope.clone() };
+        for body in ["npm install", "npm ci", "pnpm install", "yarn install", "yarn", "vite && npm ci"] {
+            assert_eq!(parse_command(body, &local), Err(INSTALL_LOCAL), "{body}");
+        }
+        assert!(parse_command("npm run dev", &local).is_ok());
         // Nothing is followed without what the package declares.
         let bare = Scope::default();
         for body in ["vite", "npm run dev", "npm start", "tsx src/index.ts"] {
             assert!(parse_command(body, &bare).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_port_placeholder_is_only_ever_the_value_of_a_port_flag() {
+        for (line, judged) in [
+            ("npm run dev -- --port $OCTOPUSH_PORT", "npm run dev -- --port 1"),
+            ("pnpm run dev --port ${OCTOPUSH_PORT}", "pnpm run dev --port 1"),
+            ("vite --port=$OCTOPUSH_PORT", "vite --port=1"),
+            ("vite --port=${OCTOPUSH_PORT}", "vite --port=1"),
+            ("serve -p $OCTOPUSH_PORT", "serve -p 1"),
+            ("npm  run\tdev", "npm run dev"),
+            ("echo $OCTOPUSH_PORT_COUNT", "echo $OCTOPUSH_PORT_COUNT"),
+        ] {
+            assert_eq!(sample_port(line).as_deref(), Ok(judged), "{line}");
+        }
+        for line in [
+            "npm run s$OCTOPUSH_PORT",
+            "npm run $OCTOPUSH_PORT",
+            "npm run s${OCTOPUSH_PORT}",
+            "node srv$OCTOPUSH_PORT.js",
+            "node $OCTOPUSH_PORT.js",
+            "node tools/$OCTOPUSH_PORT/x.js",
+            "vite --config $OCTOPUSH_PORT",
+            "vite --config=$OCTOPUSH_PORT",
+            "vite --port=x$OCTOPUSH_PORT",
+            "vite --port $OCTOPUSH_PORT.js",
+            "vite --port $OCTOPUSH_PORT$OCTOPUSH_PORT",
+            "$OCTOPUSH_PORT",
+            "cargo run --bin $OCTOPUSH_PORT -- --help",
+            "vite&&$OCTOPUSH_PORT",
+            "vite --port\n$OCTOPUSH_PORT",
+        ] {
+            assert_eq!(sample_port(line), Err(PORT_FORM), "{line:?}");
         }
     }
 }
