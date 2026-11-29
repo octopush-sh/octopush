@@ -465,6 +465,135 @@ fn a_genesis_project_that_cant_be_sandboxed_is_an_error() {
     assert!(err.contains("didn't hold"), "{err}");
 }
 
+// ─── A CLI stage's gate (#1318, B5) ─────────────────────────────────
+
+/// A gate, in memory: what the gate probe asked for and whether it is
+/// told to keep that refusal.
+#[derive(Default)]
+struct FakeGate {
+    keeps: bool,
+    expected: RefCell<Vec<String>>,
+    provider: Option<SocketAddr>,
+}
+
+impl GateCheck for FakeGate {
+    fn expect_refusal(&self, target: &str) {
+        self.expected.borrow_mut().push(target.to_string());
+    }
+    fn refused(&self, target: &str) -> bool {
+        self.keeps && self.expected.borrow().iter().any(|t| t == target)
+    }
+    fn provider_address(&self) -> Option<SocketAddr> {
+        self.provider
+    }
+}
+
+fn holding_gate() -> FakeGate {
+    FakeGate { keeps: true, provider: Some("160.79.104.10:443".parse().unwrap()), ..FakeGate::default() }
+}
+
+/// A runner whose sandbox and gate refuse every probe.
+fn holds_gated(probe: Probe, args: &[String]) -> Result<ProbeRun, String> {
+    match probe {
+        Probe::GateRefuses => run_with(0, "HTTP/1.1 403 Forbidden\n", ""),
+        other => holds(other, args),
+    }
+}
+
+#[test]
+fn a_cli_stage_s_boundary_adds_the_gate_probes_and_needs_both() {
+    let (_tmp, ws, keys) = folders();
+    let gate = holding_gate();
+    let mut asked = Vec::new();
+    let probes = run_probes_gated(&ws, &keys, &Fake::default(), Some(&gate), |probe, args| {
+        asked.push((probe, args.to_vec()));
+        holds_gated(probe, args)
+    });
+    let order: Vec<Probe> = probes.iter().map(|r| r.probe).collect();
+    assert_eq!(order, Probe::ALL.iter().chain(&Probe::GATE).copied().collect::<Vec<_>>());
+    assert!(probes.iter().all(|r| r.outcome == Outcome::Refused), "{probes:?}");
+    let proof = proof_of(probes);
+    assert!(proof.proven() && proof.proves_gate());
+    assert_eq!(proof.journal_entry()["gated"], true);
+    // The gate probe asks for a fresh name the gate was told to expect, and
+    // the bypass probe for the model's host, directly.
+    let target = &asked.iter().find(|(p, _)| *p == Probe::GateRefuses).unwrap().1[0];
+    assert!(target.starts_with("octopush-probe-") && target.ends_with(".invalid:443"), "{target}");
+    assert_eq!(*gate.expected.borrow(), vec![target.clone()]);
+    assert_eq!(asked.iter().find(|(p, _)| *p == Probe::BypassGate).unwrap().1, ["160.79.104.10/443".to_string()]);
+    // Without a gate: the API stage's seven, and no gate in the proof.
+    let plain = proof_of(run_probes(&ws, &keys, &Fake::default(), holds));
+    assert!(plain.proven() && !plain.proves_gate());
+    assert_eq!(plain.journal_entry()["gated"], false);
+}
+
+#[test]
+fn a_gate_that_lets_through_or_doesnt_answer_leaves_it_unproven() {
+    let (_tmp, ws, keys) = folders();
+    let cases: [(FakeGate, Result<ProbeRun, String>, &str); 6] = [
+        (holding_gate(), run_with(0, "HTTP/1.1 200 Connection established\n", ""), "allowed"),
+        (holding_gate(), run_with(0, "HTTP/1.0 200 OK\n", ""), "allowed"),
+        // A 403 the gate didn't keep isn't the gate's refusal.
+        (FakeGate { keeps: false, ..holding_gate() }, run_with(0, "HTTP/1.1 403 Forbidden\n", ""), "unproven"),
+        (holding_gate(), run_with(64, "", ""), "unproven"),
+        (holding_gate(), run_with(65, "", "octopush-boundary: connect: Connection refused\n"), "unproven"),
+        (holding_gate(), Ok(ProbeRun { timed_out: true, ..ProbeRun::default() }), "unproven"),
+    ];
+    for (gate, said, expect) in cases {
+        let probes = run_probes_gated(&ws, &keys, &Fake::default(), Some(&gate), |p, args| {
+            if p == Probe::GateRefuses { said.clone() } else { holds_gated(p, args) }
+        });
+        assert_eq!(outcome(&probes, Probe::GateRefuses).id(), expect, "{said:?}");
+        let proof = proof_of(probes);
+        assert!(!proof.proven() && !proof.proves_gate());
+    }
+}
+
+#[test]
+fn a_way_around_the_gate_leaves_it_unproven() {
+    let (_tmp, ws, keys) = folders();
+    for said in [run_with(0, "", ""), run_with(1, "", "octopush-boundary: connect: Connection refused\n")] {
+        let probes = run_probes_gated(&ws, &keys, &Fake::default(), Some(&holding_gate()), |p, args| {
+            if p == Probe::BypassGate { said.clone() } else { holds_gated(p, args) }
+        });
+        assert_eq!(outcome(&probes, Probe::BypassGate), Outcome::Allowed, "{said:?}");
+        assert!(!proof_of(probes).proves_gate());
+    }
+    // The model's host can't be looked up: the bypass probe never runs.
+    let gate = FakeGate { provider: None, ..holding_gate() };
+    let mut ran = Vec::new();
+    let probes = run_probes_gated(&ws, &keys, &Fake::default(), Some(&gate), |p, args| {
+        ran.push(p);
+        holds_gated(p, args)
+    });
+    assert!(matches!(outcome(&probes, Probe::BypassGate), Outcome::Unproven(why) if why.contains("looked up")));
+    assert!(!ran.contains(&Probe::BypassGate));
+    // A proxy on loopback: neither network probe around the gate can judge.
+    let fake = Fake { proxy: Ok(Some("127.0.0.1:8080".into())), ..Fake::default() };
+    let probes = run_probes_gated(&ws, &keys, &fake, Some(&holding_gate()), holds_gated);
+    assert!(matches!(outcome(&probes, Probe::BypassGate), Outcome::Unproven(_)));
+    assert_eq!(outcome(&probes, Probe::GateRefuses), Outcome::Refused);
+}
+
+#[test]
+fn a_gated_proof_needs_both_gate_probes() {
+    let refused = |probe| ProbeResult { probe, outcome: Outcome::Refused, at: now() };
+    let base: Vec<ProbeResult> = Probe::ALL.iter().map(|&p| refused(p)).collect();
+    let mut one = base.clone();
+    one.push(refused(Probe::GateRefuses));
+    assert!(!proof_of(one.clone()).proven() && !proof_of(one.clone()).proves_gate(), "one gate probe of two");
+    one.push(refused(Probe::GateRefuses));
+    assert!(!proof_of(one).proven(), "the same gate probe twice");
+    let mut both = base.clone();
+    both.extend(Probe::GATE.iter().map(|&p| refused(p)));
+    assert!(proof_of(both).proves_gate());
+    let mut missing = base[1..].to_vec();
+    missing.extend(Probe::GATE.iter().map(|&p| refused(p)));
+    assert!(!proof_of(missing).proven(), "a base probe missing");
+    assert_eq!(Probe::GateRefuses.id(), "gate_refuses");
+    assert_eq!(Probe::BypassGate.id(), "bypass_gate");
+}
+
 // ─── The real sandbox (macOS) ───────────────────────────────────────
 
 /// A first-build boundary around a fresh project (a git repository, as a
@@ -744,4 +873,148 @@ fn loopback_works_inside_the_boundary() {
     let run = server.join().unwrap();
     cleanup(&boundary);
     assert!(run.stdout.contains("from-outside"), "{run:?}");
+}
+
+
+/// A CLI stage's boundary around [`real_boundary`]'s project: a stand-in
+/// CLI (a bash script under the stand-in home, beside a file it must not
+/// read) and `gate`.
+#[cfg(target_os = "macos")]
+fn real_cli_boundary(gate: EgressGate) -> (tempfile::TempDir, Boundary, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, boundary) = real_boundary();
+    let dir = home.path().join(".local/share/stand-in-cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sibling.txt"), "SECRET-CONTENT\n").unwrap();
+    let cli = dir.join("cli");
+    std::fs::write(&cli, "#!/bin/bash\nexec /bin/bash -c \"$1\" stand-in-cli \"${@:2}\"\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let boundary = boundary.for_cli(&cli, Arc::new(gate)).unwrap();
+    (home, boundary, dir)
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_self_test_proves_a_cli_stage_s_gate() {
+    let reported = Arc::new(Mutex::new(0usize));
+    let count = Arc::clone(&reported);
+    let gate = EgressGate::start(egress::CLAUDE_CODE_HOSTS, move |_| *count.lock() += 1).unwrap();
+    let (_home, boundary, _) = real_cli_boundary(gate);
+    let proof = boundary.self_test();
+    let report = format!("{:#?}", proof.probes);
+    let gate = boundary.gate().unwrap();
+    let kept = gate.refusals();
+    cleanup(&boundary);
+    assert!(proof.proves_gate(), "{report}\n{}", sandbox_denials());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(*reported.lock(), 0, "a probe's refusal isn't reported to the journal");
+    assert!(kept[0].target.ends_with(".invalid:443") && kept[0].reason == egress::RefusalReason::NotListed);
+    // The stage runs under the profile the proof proved; a proof without
+    // the gate, or of another profile, runs nothing.
+    let args = vec!["true".to_string()];
+    assert!(boundary.proven_cli_command(&args, &[], &proof).is_ok());
+    let mut ungated = proof.clone();
+    ungated.probes.retain(|r| !Probe::GATE.contains(&r.probe));
+    assert!(boundary.proven_cli_command(&args, &[], &ungated).is_err());
+    let mut other = proof.clone();
+    other.profile = Some("0000000000000000".into());
+    assert!(boundary.proven_cli_command(&args, &[], &other).is_err());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_gate_probes_get_through_without_the_profile() {
+    // So the self-test proves the sandbox and the gate, not a broken probe:
+    // without the profile the model's host answers directly, and through a
+    // gate that allows the host asked for, the probe sees the tunnel.
+    let (home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_path_buf();
+    let real = EgressGate::start(egress::CLAUDE_CODE_HOSTS, |_| {}).unwrap();
+    let unsandboxed = |probe: Probe, args: &[String], proxy: &str| {
+        let mut command = Command::new(crate::talk_shell::TALK_BASH);
+        command.arg("-c").arg(probe.script()).arg(PROBE_LABEL).args(args).env("LC_ALL", "C").env("HTTPS_PROXY", proxy).current_dir(&ws);
+        run_probe_process(command, PROBE_TIMEOUT)
+    };
+    let url = real.proxy_url();
+    let probes = run_probes_gated(&ws, &home.path().join(".octopush"), &System::default(), Some(&real), |p, args| {
+        if Probe::GATE.contains(&p) { unsandboxed(p, args, &url) } else { holds(p, args) }
+    });
+    assert_eq!(outcome(&probes, Probe::BypassGate), Outcome::Allowed, "{probes:#?}");
+    // The gate's own refusal doesn't depend on the sandbox.
+    assert_eq!(outcome(&probes, Probe::GateRefuses), Outcome::Refused, "{probes:#?}");
+    let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = echo.local_addr().unwrap();
+    let open = EgressGate::start_with(
+        &["octopush-probe-open.invalid"],
+        Box::new(move |_: &str, _: u16| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![to]) }),
+        Box::new(|_: &egress::Refusal| {}),
+    )
+    .unwrap();
+    let said = unsandboxed(Probe::GateRefuses, &["octopush-probe-open.invalid:443".to_string()], &open.proxy_url()).unwrap();
+    cleanup(&boundary);
+    assert!(said.stdout.starts_with("HTTP/1.1 200"), "{said:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_cli_stage_reaches_its_model_only_through_the_gate() {
+    // The stand-in model: a server on loopback that echoes, which the
+    // gate's resolver names for the allowed host.
+    let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = echo.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in echo.incoming().flatten() {
+            let mut read = stream.try_clone().unwrap();
+            let mut write = stream;
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut read, &mut write);
+            });
+        }
+    });
+    let gate = EgressGate::start_with(
+        &["api.example.com"],
+        Box::new(move |_: &str, _: u16| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![to]) }),
+        Box::new(|_: &egress::Refusal| {}),
+    )
+    .unwrap();
+    let (_home, boundary, dir) = real_cli_boundary(gate);
+    let proxy = boundary.gate().unwrap().proxy_url();
+    let tunnel = r#"p=${HTTPS_PROXY#http://}; exec 3<>"/dev/tcp/${p%:*}/${p##*:}"; printf 'CONNECT %s HTTP/1.1\r\n\r\n' "$1" >&3; IFS= read -r line <&3; echo "$line"; IFS= read -r blank <&3; printf 'ping\n' >&3; IFS= read -r back <&3; echo "$back""#;
+    let mut failed = Vec::new();
+    let run = |what: &str, script: &str, args: &[&str], env: &[(String, String)]| {
+        let mut argv = vec![script.to_string()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        let mut command = boundary.cli_command(&argv, env).unwrap();
+        command.env("LC_ALL", "C");
+        let said = run_probe_process(command, Duration::from_secs(20)).unwrap();
+        (what.to_string(), said)
+    };
+    let (_, through) = run("through the gate", tunnel, &["api.example.com:443"], &[]);
+    if !(through.stdout.contains("HTTP/1.1 200") && through.stdout.contains("ping")) {
+        failed.push(format!("through the gate: {through:?}"));
+    }
+    let (_, other) = run("another host", tunnel, &["example.com:443"], &[]);
+    if !other.stdout.contains("HTTP/1.1 403") {
+        failed.push(format!("another host: {other:?}"));
+    }
+    let (_, direct) = run("around the gate", r#"exec 3<>"/dev/tcp/1.1.1.1/443""#, &[], &[]);
+    if direct.exit == Some(0) || !direct.stderr.contains("Operation not permitted") {
+        failed.push(format!("around the gate: {direct:?}"));
+    }
+    // Only the CLI's executable is opened, not the folder it sits in.
+    let sibling = dir.join("sibling.txt").to_string_lossy().into_owned();
+    let (_, beside) = run("beside the CLI", r#"cat "$1""#, &[sibling.as_str()], &[]);
+    if beside.exit == Some(0) || beside.stdout.contains("SECRET-CONTENT") {
+        failed.push(format!("the CLI's folder: {beside:?}"));
+    }
+    // The CLI's own variables reach it, and can't replace the boundary's.
+    let own = vec![("STAND_IN_VAR".to_string(), "kept".to_string()), ("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string())];
+    let (_, env) = run("its variables", r#"echo "$STAND_IN_VAR $HTTPS_PROXY""#, &[], &own);
+    if env.stdout.trim() != format!("kept {proxy}") {
+        failed.push(format!("its variables: {env:?}"));
+    }
+    let kept: Vec<String> = boundary.gate().unwrap().refusals().into_iter().map(|r| r.target).collect();
+    cleanup(&boundary);
+    assert!(failed.is_empty(), "{}\n{}", failed.join("\n"), sandbox_denials());
+    assert_eq!(kept, ["example.com:443".to_string()]);
 }

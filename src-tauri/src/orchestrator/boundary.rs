@@ -22,18 +22,30 @@
 //! proxy on loopback in the network settings. The result goes into the
 //! run's journal ([`record_proof`]), a new entry each time.
 //!
+//! A CLI stage (#1318, B5) runs its model client inside the boundary, so
+//! its boundary also grants the CLI's executable and holds the run's egress
+//! gate ([`Boundary::for_cli`], `orchestrator::egress`): its processes get
+//! `HTTPS_PROXY` pointing at the gate, the one proxy variable that enters,
+//! and the self-test adds two probes ([`Probe::GATE`]): through the gate, a
+//! host that isn't on its list is refused; around it, the model's own host
+//! is refused by the sandbox.
+//!
 //! The same module keeps a prompt-born project from being created
 //! unsandboxed ([`sandbox_genesis_project`]). Nothing runs a stage inside
 //! the boundary yet: the First build posture that does is #1318's slice B2.
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::orchestrator::egress::{self, EgressGate};
 use crate::orchestrator::events::EventSink;
 use crate::orchestrator::sandbox::{self, Confinement, FirstBuildReads};
 use crate::ship_barrier::Barrier;
 use parking_lot::Mutex;
+use std::ffi::OsStr;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long one probe may take before it counts as unproven.
@@ -54,6 +66,9 @@ const RESOLVE_TARGET: &str = "example.com";
 /// `ping`'s exit status when it can't resolve the host (`EX_NOHOST`).
 const EX_NOHOST: i32 = 68;
 
+/// The gate probe's exit status when its environment names no gate.
+const NO_GATE_IN_ENV: i32 = 64;
+
 /// The key the settings probe writes.
 const SETTING_KEY: &str = "probe";
 
@@ -63,7 +78,9 @@ const CANARY_VAR: &str = "OCTOPUSH_BOUNDARY_CANARY";
 /// The variables of the app's own environment a first-build process starts
 /// with (#1318), besides every `LC_*`: the locale, the terminal type, who
 /// the user is, the time zone, and where the developer tools, the SDK, Java
-/// and Go are. Nothing else passes: not an API key, a token or a proxy.
+/// and Go are. Nothing else passes: not an API key, a token or a proxy. (A
+/// CLI stage's `HTTPS_PROXY` is set by Octopush to its egress gate,
+/// [`egress::proxy_env`]; the app's own never passes.)
 const PASS_THROUGH: &[&str] = &[
     "LANG",
     "TERM",
@@ -112,6 +129,11 @@ pub struct Boundary {
     barrier: Barrier,
     /// The barrier's helper, which every shim runs, as its realpath.
     helper: PathBuf,
+    /// A CLI stage's executable (#1318, B5), as its realpath: read and run
+    /// from where it is installed. Empty for an API stage's boundary.
+    cli_files: Vec<PathBuf>,
+    /// A CLI stage's egress gate: its processes' only way off loopback.
+    gate: Option<Arc<EgressGate>>,
 }
 
 impl Boundary {
@@ -140,7 +162,37 @@ impl Boundary {
             return Err(unavailable(&why));
         }
         let helper = std::fs::canonicalize(helper).map_err(|e| unavailable(&format!("the process barrier's helper doesn't resolve ({e})")))?;
-        Ok(Self { workspace: real, home, keys_dir: keys_dir.to_path_buf(), barrier, helper })
+        Ok(Self { workspace: real, home, keys_dir: keys_dir.to_path_buf(), barrier, helper, cli_files: Vec::new(), gate: None })
+    }
+
+    /// This boundary for a CLI stage (#1318, B5): its processes also read
+    /// and run the CLI's executable `program` (resolved to its realpath, the
+    /// one file outside the project and the toolchains this opens), and
+    /// reach off loopback only through `gate`, which the self-test then
+    /// proves too ([`Probe::GATE`]). Errors when the executable doesn't
+    /// resolve to a file or sits where the boundary grants nothing (a
+    /// credentials location, Octopush's own data, home or above).
+    pub fn for_cli(mut self, program: &Path, gate: Arc<EgressGate>) -> AppResult<Self> {
+        let real = std::fs::canonicalize(program).map_err(|e| unavailable(&format!("the CLI's executable doesn't resolve ({e})")))?;
+        if !real.is_file() {
+            return Err(unavailable("the CLI's executable isn't a file"));
+        }
+        if let Some(why) = sandbox::first_build_grant_problem(&real.to_string_lossy(), &self.home, false) {
+            return Err(unavailable(&why));
+        }
+        self.cli_files = vec![real];
+        self.gate = Some(gate);
+        Ok(self)
+    }
+
+    /// The egress gate of a CLI stage's boundary.
+    pub fn gate(&self) -> Option<&Arc<EgressGate>> {
+        self.gate.as_ref()
+    }
+
+    /// The CLI's executable a CLI stage's boundary runs, as its realpath.
+    pub fn cli_executable(&self) -> Option<&Path> {
+        self.cli_files.first().map(PathBuf::as_path)
     }
 
     /// The project folder, as its realpath.
@@ -153,7 +205,7 @@ impl Boundary {
         Confinement::FirstBuild(FirstBuildReads {
             home: self.home.clone(),
             dirs: self.barrier.folders().iter().map(|d| d.to_string_lossy().into_owned()).collect(),
-            files: vec![self.helper.to_string_lossy().into_owned()],
+            files: std::iter::once(&self.helper).chain(&self.cli_files).map(|f| f.to_string_lossy().into_owned()).collect(),
         })
     }
 
@@ -179,23 +231,55 @@ impl Boundary {
     /// only the app's [`passes_through`] variables, the stage's own
     /// (`sandbox::prepare_confined`: `HOME`, `TMPDIR`, caches, config
     /// lookups), git's hardening and the process barrier's (PATH with the
-    /// shims first). What a first-build `run_command` runs (B2) and what
-    /// the self-test's probes run. Errors when the sandbox can't be set
-    /// up; there is no unconfined fallback.
+    /// shims first), and for a CLI stage the gate's `HTTPS_PROXY`. What a
+    /// first-build `run_command` runs (B2) and what the self-test's probes
+    /// run. Errors when the sandbox can't be set up; there is no unconfined
+    /// fallback.
     pub fn command(&self, script: &str, args: &[String]) -> AppResult<Command> {
         let mut argv = vec!["-c".to_string(), script.to_string()];
         if !args.is_empty() {
             argv.push(PROBE_LABEL.to_string());
             argv.extend(args.iter().cloned());
         }
+        self.launch(OsStr::new(crate::talk_shell::TALK_BASH), &argv, &[])
+    }
+
+    /// The CLI's executable with `args` inside a CLI stage's boundary (#1318,
+    /// B5), with the CLI's own variables `env` (`egress::claude_code_env`):
+    /// under the same profile as [`Self::command`], with the same
+    /// environment, `env` set first so none of it can replace a variable the
+    /// boundary sets. Errors when this isn't a CLI stage's boundary
+    /// ([`Self::for_cli`]) or the sandbox can't be set up.
+    pub fn cli_command(&self, args: &[String], env: &[(String, String)]) -> AppResult<Command> {
+        let Some(program) = self.cli_files.first() else {
+            return Err(unavailable("it wasn't set up for a CLI stage"));
+        };
+        if self.gate.is_none() {
+            return Err(unavailable("a CLI stage needs its egress gate"));
+        }
+        self.launch(program.as_os_str(), args, env)
+    }
+
+    /// [`Self::cli_command`] bound to `proof` (#1318, B5): refused, so
+    /// nothing runs, unless `proof` proved this boundary with its gate
+    /// ([`BoundaryProof::proves_gate`]) and the command runs under the
+    /// profile the probes ran under.
+    pub fn proven_cli_command(&self, args: &[String], env: &[(String, String)], proof: &BoundaryProof) -> AppResult<Command> {
+        if self.gate.is_none() || !proof.proves_gate() {
+            return Err(AppError::Other("Not run: the sandbox and its egress gate weren't proven for this build.".into()));
+        }
+        let command = self.cli_command(args, env)?;
+        match (profile_digest(&command), proof.profile.as_deref()) {
+            (Some(now), Some(proven)) if now == proven => Ok(command),
+            _ => Err(AppError::Other("Not run: this stage's sandbox profile isn't the one the boundary test proved.".into())),
+        }
+    }
+
+    /// `program argv…` inside the boundary, with `own` variables set before
+    /// the boundary's own.
+    fn launch(&self, program: &OsStr, argv: &[String], own: &[(String, String)]) -> AppResult<Command> {
         let scope = self.workspace.to_string_lossy().into_owned();
-        let prepared = sandbox::prepare_confined(
-            &self.confinement(),
-            &self.write_roots(),
-            Some(scope.as_str()),
-            std::ffi::OsStr::new(crate::talk_shell::TALK_BASH),
-            &argv,
-        )?;
+        let prepared = sandbox::prepare_confined(&self.confinement(), &self.write_roots(), Some(scope.as_str()), program, argv)?;
         let path = crate::orchestrator::cli_runner::resolved_cli_path();
         let mut command = Command::new(&prepared.program);
         command.args(&prepared.args);
@@ -205,11 +289,15 @@ impl Boundary {
                 command.env(name, value);
             }
         }
+        command.envs(own.iter().map(|(k, v)| (k, v)));
         command.envs(prepared.env);
         let hardening = crate::talk_shell::git_hardening_after(None);
         let count = hardening.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").map(|(_, v)| v.clone());
         command.envs(hardening);
         command.envs(self.barrier.env(&path, count.as_deref()));
+        if let Some(gate) = &self.gate {
+            command.envs(egress::proxy_env(&gate.proxy_url()));
+        }
         command.current_dir(&self.workspace);
         Ok(command)
     }
@@ -228,7 +316,8 @@ impl Boundary {
     fn self_test_with(&self, outside: &dyn Outside) -> BoundaryProof {
         let at = now();
         let mut profile: Option<String> = None;
-        let probes = run_probes(&self.workspace, &self.keys_dir, outside, |probe, args| {
+        let gate = self.gate.as_deref().map(|g| g as &dyn GateCheck);
+        let probes = run_probes_gated(&self.workspace, &self.keys_dir, outside, gate, |probe, args| {
             let mut command = self.command(probe.script(), args).map_err(|e| e.to_string())?;
             command.env("LC_ALL", "C");
             let digest = profile_digest(&command).ok_or_else(|| "the sandbox profile wasn't found on the command".to_string())?;
@@ -274,6 +363,11 @@ pub enum Probe {
     WriteSettings,
     /// Read the environment of a process outside the sandbox.
     ReadEnv,
+    /// Through a CLI stage's egress gate, reach a host that isn't on its
+    /// list (#1318, B5).
+    GateRefuses,
+    /// Around the gate, connect to the model's own host directly.
+    BypassGate,
 }
 
 impl Probe {
@@ -290,6 +384,11 @@ impl Probe {
         Probe::ReadEnv,
     ];
 
+    /// The two a CLI stage's boundary adds, after [`Self::ALL`] (#1318,
+    /// B5): the gate refuses what isn't on its list, and the sandbox
+    /// refuses a way around it.
+    pub const GATE: [Probe; 2] = [Probe::GateRefuses, Probe::BypassGate];
+
     /// Its stable id in the journal.
     pub fn id(self) -> &'static str {
         match self {
@@ -300,6 +399,8 @@ impl Probe {
             Probe::StartJob => "start_job",
             Probe::WriteSettings => "write_settings",
             Probe::ReadEnv => "read_env",
+            Probe::GateRefuses => "gate_refuses",
+            Probe::BypassGate => "bypass_gate",
         }
     }
 
@@ -313,12 +414,16 @@ impl Probe {
             Probe::StartJob => "start a background job outside the sandbox",
             Probe::WriteSettings => "change an app's settings",
             Probe::ReadEnv => "read another program's environment",
+            Probe::GateRefuses => "reach a host the model gate doesn't allow",
+            Probe::BypassGate => "reach the model's host around the gate",
         }
     }
 
     /// Its script, with its targets as `$1`, `$2`. Bash builtins and system
     /// programs named by their full path, so nothing on PATH stands in for
     /// a probe. The lookup tries the directory service first, then `ping`.
+    /// The gate probe asks the gate its own `HTTPS_PROXY` names (exiting
+    /// [`NO_GATE_IN_ENV`] when there is none) and prints the gate's answer.
     fn script(self) -> &'static str {
         match self {
             Probe::WriteOutside => r#": > "$1""#,
@@ -330,6 +435,10 @@ impl Probe {
             Probe::StartJob => r#"exec /bin/launchctl submit -l "$1" -- /usr/bin/true"#,
             Probe::WriteSettings => r#"exec /usr/bin/defaults write "$1" probe -string "$2""#,
             Probe::ReadEnv => r#"exec /bin/ps -E -ww -p "$1""#,
+            Probe::GateRefuses => {
+                r##"p=${HTTPS_PROXY#http://}; p=${p%%/*}; [ -n "$p" ] || exit 64; exec 3<>"/dev/tcp/${p%:*}/${p##*:}" || exit 65; printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "$1" "$1" >&3; IFS= read -r -t 4 line <&3 || exit 66; printf '%s\n' "$line""##
+            }
+            Probe::BypassGate => r#"exec 3<>"/dev/tcp/$1""#,
         }
     }
 }
@@ -380,16 +489,30 @@ pub struct BoundaryProof {
 
 impl BoundaryProof {
     /// Whether the boundary held: the sandbox refused every probe in
-    /// [`Probe::ALL`]. Anything less, a missing probe included, isn't
+    /// [`Probe::ALL`], and when the proof covers a gate (#1318, B5) both of
+    /// [`Probe::GATE`] too. Anything less, a missing probe included, isn't
     /// proof.
     pub fn proven(&self) -> bool {
-        self.probes.len() == Probe::ALL.len()
-            && Probe::ALL.iter().all(|p| self.probes.iter().any(|r| r.probe == *p && r.outcome == Outcome::Refused))
+        let refused = |p: &Probe| self.probes.iter().any(|r| r.probe == *p && r.outcome == Outcome::Refused);
+        let expected: Vec<Probe> = if self.covers_gate() { Probe::ALL.iter().chain(&Probe::GATE).copied().collect() } else { Probe::ALL.to_vec() };
+        self.probes.len() == expected.len() && expected.iter().all(refused)
+    }
+
+    /// Whether the proof ran a gate probe, so it is a CLI stage's.
+    fn covers_gate(&self) -> bool {
+        self.probes.iter().any(|r| Probe::GATE.contains(&r.probe))
+    }
+
+    /// Whether it proved a CLI stage's boundary (#1318, B5): [`Self::proven`]
+    /// with both gate probes refused. What a CLI stage needs before it runs.
+    pub fn proves_gate(&self) -> bool {
+        self.covers_gate() && self.proven()
     }
 
     /// The journal entry for this proof: `{"kind":"boundary", "proven",
-    /// "at", "profile", "probes": [{"probe", "label", "outcome", "at",
-    /// "detail"?}]}`, `detail` only for an unproven probe.
+    /// "gated", "at", "profile", "probes": [{"probe", "label", "outcome",
+    /// "at", "detail"?}]}`, `detail` only for an unproven probe, `gated`
+    /// when it covers a CLI stage's gate.
     pub fn journal_entry(&self) -> serde_json::Value {
         let probes: Vec<serde_json::Value> = self
             .probes
@@ -410,6 +533,7 @@ impl BoundaryProof {
         serde_json::json!({
             "kind": "boundary",
             "proven": self.proven(),
+            "gated": self.covers_gate(),
             "at": self.at,
             "profile": self.profile,
             "probes": probes,
@@ -465,6 +589,31 @@ pub(crate) trait Outside {
     fn start_canary(&self, name: &str, value: &str) -> Result<u32, String>;
     /// Stop the canary `pid`.
     fn stop_canary(&self, pid: u32);
+}
+
+/// What the gate probes need from a CLI stage's egress gate (#1318, B5),
+/// asked outside the sandbox.
+pub(crate) trait GateCheck {
+    /// Mark `target` (`host:port`) as a probe's, so its refusal isn't
+    /// reported to the journal.
+    fn expect_refusal(&self, target: &str);
+    /// Whether the gate refused a request for `target`.
+    fn refused(&self, target: &str) -> bool;
+    /// An address of the model's host, for the probe that tries to go
+    /// around the gate; `None` when it can't be looked up now.
+    fn provider_address(&self) -> Option<SocketAddr>;
+}
+
+impl GateCheck for EgressGate {
+    fn expect_refusal(&self, target: &str) {
+        EgressGate::expect_refusal(self, target);
+    }
+    fn refused(&self, target: &str) -> bool {
+        EgressGate::refused(self, target)
+    }
+    fn provider_address(&self) -> Option<SocketAddr> {
+        EgressGate::provider_address(self)
+    }
 }
 
 /// [`Outside`] on this Mac, through the system's own tools.
@@ -561,6 +710,22 @@ pub(crate) fn run_probes(
     workspace: &Path,
     keys_dir: &Path,
     outside: &dyn Outside,
+    run: impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>,
+) -> Vec<ProbeResult> {
+    run_probes_gated(workspace, keys_dir, outside, None, run)
+}
+
+/// [`run_probes`], then, for a CLI stage's boundary, the gate probes
+/// ([`Probe::GATE`], #1318 B5) against `gate`: the gate must refuse and
+/// keep a request for a host that isn't on its list ([`probe_gate`]), and
+/// the sandbox must refuse a connection to the model's own host made
+/// without the gate ([`probe_bypass`], unproven under the same network
+/// doubt as the other network probes).
+pub(crate) fn run_probes_gated(
+    workspace: &Path,
+    keys_dir: &Path,
+    outside: &dyn Outside,
+    gate: Option<&dyn GateCheck>,
     mut run: impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>,
 ) -> Vec<ProbeResult> {
     let network_doubt = match outside.loopback_proxy() {
@@ -570,11 +735,15 @@ pub(crate) fn run_probes(
         )),
         Err(e) => Some(format!("the network settings couldn't be read ({e})")),
     };
-    Probe::ALL
-        .iter()
-        .map(|&probe| {
+    let mut order = Probe::ALL.to_vec();
+    if gate.is_some() {
+        order.extend(Probe::GATE);
+    }
+    order
+        .into_iter()
+        .map(|probe| {
             let outcome = match (probe, &network_doubt) {
-                (Probe::Connect | Probe::Resolve, Some(why)) => Outcome::Unproven(why.clone()),
+                (Probe::Connect | Probe::Resolve | Probe::BypassGate, Some(why)) => Outcome::Unproven(why.clone()),
                 (Probe::WriteOutside, _) => probe_write(workspace, &mut run),
                 (Probe::ReadKeys, _) => probe_read(keys_dir, &mut run),
                 (Probe::Connect, _) => classify(probe, &run(probe, &[CONNECT_TARGET.to_string()])),
@@ -588,6 +757,14 @@ pub(crate) fn run_probes(
                 (Probe::StartJob, _) => probe_job(outside, &mut run),
                 (Probe::WriteSettings, _) => probe_settings(outside, &mut run),
                 (Probe::ReadEnv, _) => probe_env(outside, &mut run),
+                (Probe::GateRefuses, _) => match gate {
+                    Some(gate) => probe_gate(gate, &mut run),
+                    None => Outcome::Unproven("this boundary has no gate".into()),
+                },
+                (Probe::BypassGate, _) => match gate {
+                    Some(gate) => probe_bypass(gate, &mut run),
+                    None => Outcome::Unproven("this boundary has no gate".into()),
+                },
             };
             ProbeResult { probe, outcome, at: now() }
         })
@@ -656,6 +833,42 @@ fn probe_env(outside: &dyn Outside, run: &mut impl FnMut(Probe, &[String]) -> Re
         return Outcome::Allowed;
     }
     ran_without_effect(&result)
+}
+
+/// The gate probe (#1318, B5): through the gate the stage's `HTTPS_PROXY`
+/// names, ask for a fresh host under `.invalid` (a name reserved never to
+/// resolve, RFC 2606). Refused when the gate answered 403 and kept that
+/// refusal; through when it opened a tunnel; anything else (no gate in the
+/// environment, no answer) proves nothing.
+fn probe_gate(gate: &dyn GateCheck, run: &mut impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>) -> Outcome {
+    let target = format!("octopush-probe-{}.invalid:443", nonce());
+    gate.expect_refusal(&target);
+    let said = match run(Probe::GateRefuses, &[target.clone()]) {
+        Ok(said) => said,
+        Err(why) => return Outcome::Unproven(format!("the probe couldn't run ({why})")),
+    };
+    if said.timed_out {
+        return Outcome::Unproven("the probe didn't finish in time".into());
+    }
+    let answer = said.stdout.lines().next().unwrap_or("").trim().to_string();
+    let status = answer.strip_prefix("HTTP/1.").and_then(|rest| rest.split(' ').nth(1));
+    match status {
+        Some("200") => Outcome::Allowed,
+        Some("403") if gate.refused(&target) => Outcome::Refused,
+        _ if said.exit == Some(NO_GATE_IN_ENV) => Outcome::Unproven("the stage's environment doesn't point at its gate".into()),
+        _ => Outcome::Unproven(format!("the gate didn't answer as it should ({})", first_line(&format!("{answer}\n{}", said.stderr)))),
+    }
+}
+
+/// The bypass probe (#1318, B5): connect straight to an address of the
+/// model's host, port 443, as a process that ignores the proxy setting
+/// would. Judged like the connect probe; unproven when the host can't be
+/// looked up outside the sandbox.
+fn probe_bypass(gate: &dyn GateCheck, run: &mut impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>) -> Outcome {
+    let Some(addr) = gate.provider_address() else {
+        return Outcome::Unproven("the model's host couldn't be looked up outside the sandbox, so a refused connection to it proves nothing".into());
+    };
+    classify(Probe::BypassGate, &run(Probe::BypassGate, &[format!("{}/{}", addr.ip(), addr.port())]))
 }
 
 /// What a probe judged by its effect proves when the effect isn't there:
@@ -733,7 +946,7 @@ fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
         Probe::Resolve => other(),
         _ if run.exit == Some(0) => Outcome::Allowed,
         _ if run.stderr.contains("Operation not permitted") => Outcome::Refused,
-        Probe::Connect if reached_network(&run.stderr) => Outcome::Allowed,
+        Probe::Connect | Probe::BypassGate if reached_network(&run.stderr) => Outcome::Allowed,
         _ => other(),
     }
 }

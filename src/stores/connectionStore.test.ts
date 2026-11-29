@@ -78,7 +78,7 @@ describe("connectionStore", () => {
     expect(useConnectionStore.getState()).toMatchObject({ ready: false, unattendedCapable: false, active: null });
   });
 
-  it("a CLI sign-in is connected but builds step by step until the egress gate ships", async () => {
+  it("a CLI sign-in the egress gate can't hold is connected but builds step by step", async () => {
     m.detectConnections.mockResolvedValue(report({ id: "claude-code", model: null, unattendedCapable: false }));
     await useConnectionStore.getState().detect();
     expect(useConnectionStore.getState()).toMatchObject({ ready: true, unattendedCapable: false });

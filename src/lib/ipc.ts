@@ -2258,7 +2258,11 @@ export interface ConnectionCandidate {
   source: "settings" | "env" | "cli" | "loopback" | null;
   /** Exactly what was asked or read to find it (`claude --version`, …). */
   foundBy: string | null;
+  /** A key or a local model: always. A CLI sign-in: only when the egress
+   *  gate can hold it to its provider (#1318, B5). */
   unattendedCapable: boolean;
+  /** Why it can't build on its own, for the "step by step" marker. */
+  unattendedNote?: string | null;
   /** Set only when the installed CLI is older than Octopush suggests. */
   updateTo: string | null;
   timedOut: boolean;
@@ -2280,6 +2284,8 @@ export interface ActiveConnection {
   /** The one model a single-model connection runs. */
   model: string | null;
   unattendedCapable: boolean;
+  /** Why it can't build on its own, for the "step by step" marker. */
+  unattendedNote?: string | null;
 }
 
 /** What `detect_connections` returns (mirrors Rust `connection::Connections`). */

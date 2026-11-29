@@ -25,6 +25,14 @@
 //! An environment key is read, checked and copied into Octopush's settings
 //! only by [`copy_env_key`]; a refused key is never saved.
 //!
+//! **Building on its own** ([`Candidate::unattended_capable`]): a key or a
+//! local model always can. A CLI sign-in can only when the first-build
+//! boundary's egress gate can hold it to its provider through the CLI's
+//! documented settings (`orchestrator::egress::cli_refusal`, #1318 B5):
+//! Claude Code signed in with its automation token, which detection finds
+//! by its variable's presence alone, as it finds a key's. A run then holds
+//! the posture only when that gate is up and proven for it.
+//!
 //! **A connection is a lineup.** [`lineup`] maps a crew's stages onto the
 //! connection's models and substrate, so `create_run` (`stage_substrates`) and
 //! `estimate_run_cost` price and run exactly what the connection can run.
@@ -115,12 +123,22 @@ impl ConnectionId {
         }
     }
 
-    /// Whether a crew on this connection can build with no click between
-    /// stages: an API key or a local model today. A CLI sign-in can't yet:
-    /// the First build needs the egress gate (#1318, B5) around CLI stages,
-    /// and that PR flips this.
+    /// Whether every connection of this kind can build with no click
+    /// between stages: an API key or a local model. A CLI sign-in can only
+    /// when the egress gate can hold it (#1318, B5), which depends on what
+    /// detection found ([`cli_unattended`]), so not by kind.
     pub fn unattended_capable(self) -> bool {
         !self.is_cli()
+    }
+
+    /// The CLI dialect a CLI sign-in runs stages on.
+    fn dialect(self) -> Option<crate::orchestrator::cli_runner::CliDialect> {
+        use crate::orchestrator::cli_runner::CliDialect;
+        match self {
+            ConnectionId::ClaudeCode => Some(CliDialect::Claude),
+            ConnectionId::Codex => Some(CliDialect::Codex),
+            _ => None,
+        }
     }
 
     /// The builtin provider whose key a key connection stores.
@@ -183,8 +201,14 @@ pub struct Candidate {
     /// shell's environment`, `the key saved in Octopush's settings`. `None`
     /// when nothing was asked (an Ollama provider that is off).
     pub found_by: Option<String>,
-    /// [`ConnectionId::unattended_capable`].
+    /// Whether a crew on it can build on its own: a key or a local model
+    /// always; a CLI sign-in only when the egress gate can hold it
+    /// ([`cli_unattended`]).
     pub unattended_capable: bool,
+    /// Why it can't, for the "step by step" marker's title; `None` when it
+    /// can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattended_note: Option<String>,
     /// The version to update to, set only when the installed CLI is older
     /// than Octopush has tested (Claude Code: `TESTED_CLAUDE_FLOOR`) or lacks
     /// a recommended fix (Codex). It still connects.
@@ -204,6 +228,7 @@ impl Candidate {
             source: None,
             found_by: None,
             unattended_capable: id.unattended_capable(),
+            unattended_note: None,
             update_to: None,
             timed_out: false,
             models: None,
@@ -240,6 +265,9 @@ pub struct ActiveConnection {
     /// The one model a single-model connection runs, as the user chose it.
     pub model: Option<String>,
     pub unattended_capable: bool,
+    /// [`Candidate::unattended_note`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattended_note: Option<String>,
 }
 
 /// `git --version`: a project can't be created without git.
@@ -315,6 +343,10 @@ pub enum OllamaProbe {
 #[derive(Debug)]
 pub struct Facts {
     pub claude: Probe,
+    /// Whether Claude Code's automation token variable
+    /// (`egress::CLAUDE_CODE_TOKEN_VAR`) is set where CLI stages read their
+    /// environment. Presence only.
+    pub claude_token: bool,
     pub codex: Probe,
     pub git: Probe,
     pub ollama: OllamaProbe,
@@ -516,7 +548,8 @@ pub async fn detect(
     let blocking = tokio::task::spawn_blocking(move || {
         let clis = probe_clis();
         let keys = key_facts(&providers, &keys, &env_presence);
-        (clis, keys)
+        let token = env_presence(crate::orchestrator::egress::CLAUDE_CODE_TOKEN_VAR).is_some();
+        (clis, keys, token)
     });
     let ollama = async {
         match ollama_at {
@@ -525,8 +558,9 @@ pub async fn detect(
         }
     };
     let (blocking, ollama) = tokio::join!(blocking, ollama);
-    let ((claude, codex, git), keys) = blocking.unwrap_or_else(|_| ((Probe::TimedOut, Probe::TimedOut, Probe::TimedOut), Vec::new()));
-    assemble(Facts { claude, codex, git, ollama, keys, compatible, preferred })
+    let ((claude, codex, git), keys, claude_token) =
+        blocking.unwrap_or_else(|_| ((Probe::TimedOut, Probe::TimedOut, Probe::TimedOut), Vec::new(), false));
+    assemble(Facts { claude, claude_token, codex, git, ollama, keys, compatible, preferred })
 }
 
 // ─── Reading the facts (pure) ──────────────────────────────────────────────
@@ -541,13 +575,28 @@ pub fn update_to(id: ConnectionId, version: &str) -> Option<String> {
     }
 }
 
-fn cli_candidate(id: ConnectionId, probe: Probe) -> Candidate {
+/// Whether a CLI sign-in `id` builds on its own, and if not why (#1318,
+/// B5): only when the egress gate can hold it to its provider through its
+/// documented settings (`egress::cli_refusal`); `token` says whether Claude
+/// Code's automation token is set. Pure.
+pub fn cli_unattended(id: ConnectionId, token: bool) -> (bool, Option<String>) {
+    match id.dialect() {
+        Some(dialect) => match crate::orchestrator::egress::cli_refusal(dialect, token) {
+            None => (true, None),
+            Some(why) => (false, Some(why.to_string())),
+        },
+        None => (id.unattended_capable(), None),
+    }
+}
+
+fn cli_candidate(id: ConnectionId, probe: Probe, token: bool) -> Candidate {
     let (command, version_of): (&str, fn(&str) -> Option<String>) = match id {
         ConnectionId::Codex => ("codex --version", parse_codex_version),
         _ => ("claude --version", parse_claude_version),
     };
     let mut c = Candidate::new(id, CandidateState::Absent);
     c.found_by = Some(command.to_string());
+    (c.unattended_capable, c.unattended_note) = cli_unattended(id, token);
     match probe {
         Probe::Missing => {}
         Probe::TimedOut => c.timed_out = true,
@@ -636,13 +685,16 @@ pub fn assemble(f: Facts) -> Connections {
             ProviderKind::Claude,
             "Claude",
             false,
-            vec![cli_candidate(ConnectionId::ClaudeCode, f.claude), key_candidate(ConnectionId::AnthropicKey, key(ConnectionId::AnthropicKey))],
+            vec![
+                cli_candidate(ConnectionId::ClaudeCode, f.claude, f.claude_token),
+                key_candidate(ConnectionId::AnthropicKey, key(ConnectionId::AnthropicKey)),
+            ],
         ),
         row(
             ProviderKind::Openai,
             "OpenAI",
             false,
-            vec![cli_candidate(ConnectionId::Codex, f.codex), key_candidate(ConnectionId::OpenaiKey, key(ConnectionId::OpenaiKey))],
+            vec![cli_candidate(ConnectionId::Codex, f.codex, false), key_candidate(ConnectionId::OpenaiKey, key(ConnectionId::OpenaiKey))],
         ),
         row(ProviderKind::Ollama, "Ollama", true, vec![ollama_candidate(f.ollama)]),
         row(ProviderKind::Deepseek, "DeepSeek", true, vec![key_candidate(ConnectionId::DeepseekKey, key(ConnectionId::DeepseekKey))]),
@@ -672,20 +724,25 @@ fn preferred_holds(c: &Candidate, model: Option<&str>) -> bool {
 
 /// The connection crews run on (see [`Connections::active`]). Pure.
 pub fn pick_active(rows: &[ProviderRow], preferred: Option<&PreferredConnection>) -> Option<ActiveConnection> {
-    let active = |id: ConnectionId, model: Option<String>| ActiveConnection { id, model, unattended_capable: id.unattended_capable() };
+    let active = |c: &Candidate, model: Option<String>| ActiveConnection {
+        id: c.id,
+        model,
+        unattended_capable: c.unattended_capable,
+        unattended_note: c.unattended_note.clone(),
+    };
     if let Some(p) = preferred {
         let model = p.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
         if let Some(c) = ConnectionId::parse(&p.id).and_then(|id| find(rows, id)) {
             if preferred_holds(c, model) {
-                return Some(active(c.id, model.map(str::to_string)));
+                return Some(active(c, model.map(str::to_string)));
             }
         }
     }
     KEY_CONNECTIONS
         .iter()
-        .map(|(id, _)| *id)
-        .find(|id| find(rows, *id).is_some_and(|c| c.state == CandidateState::Ready))
-        .map(|id| active(id, None))
+        .filter_map(|(id, _)| find(rows, *id))
+        .find(|c| c.state == CandidateState::Ready)
+        .map(|c| active(c, None))
 }
 
 /// Record the user's choice (`settings.preferredConnection`).
@@ -1255,6 +1312,7 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             claude: Probe::Missing,
+            claude_token: false,
             codex: Probe::Missing,
             git: exited("git version 2.50.1 (Apple Git-155)"),
             ollama: OllamaProbe::NotProbed,
@@ -1286,10 +1344,17 @@ mod tests {
         for junk in ["", "claude", "Claude-Code", "from-a-newer-build"] {
             assert_eq!(ConnectionId::parse(junk), None, "{junk:?}");
         }
-        // API keys and local models build unattended; CLI sign-ins wait for B5.
+        // API keys and local models build unattended whatever was found; a
+        // CLI sign-in only when the egress gate can hold it (B5).
         let unattended: Vec<_> = ConnectionId::ALL.into_iter().filter(|c| c.unattended_capable()).collect();
         assert!(!unattended.contains(&ConnectionId::ClaudeCode) && !unattended.contains(&ConnectionId::Codex));
         assert_eq!(unattended.len(), 5);
+        assert_eq!(cli_unattended(ConnectionId::ClaudeCode, true), (true, None));
+        let (can, why) = cli_unattended(ConnectionId::ClaudeCode, false);
+        assert!(!can && why.unwrap().contains("CLAUDE_CODE_OAUTH_TOKEN"));
+        let (can, why) = cli_unattended(ConnectionId::Codex, true);
+        assert!(!can && why.unwrap().contains("Codex"));
+        assert_eq!(cli_unattended(ConnectionId::AnthropicKey, false), (true, None));
     }
 
     #[test]
@@ -1389,7 +1454,7 @@ mod tests {
         assert_eq!(candidate(&c, ConnectionId::AnthropicKey).state, CandidateState::Ready);
         assert_eq!(candidate(&c, ConnectionId::DeepseekKey).state, CandidateState::Absent);
         // A key Octopush already holds: no panel, as today.
-        assert_eq!(c.active, Some(ActiveConnection { id: ConnectionId::AnthropicKey, model: None, unattended_capable: true }));
+        assert_eq!(c.active, Some(ActiveConnection { id: ConnectionId::AnthropicKey, model: None, unattended_capable: true, unattended_note: None }));
     }
 
     #[test]
@@ -1653,7 +1718,18 @@ mod tests {
         f.claude = exited("2.1.330 (Claude Code)");
         f.preferred = preferred("claude-code", None);
         let c = assemble(f);
-        assert_eq!(c.active, Some(ActiveConnection { id: ConnectionId::ClaudeCode, model: None, unattended_capable: false }));
+        let active = c.active.unwrap();
+        assert_eq!((active.id, active.model, active.unattended_capable), (ConnectionId::ClaudeCode, None, false));
+        assert!(active.unattended_note.unwrap().contains("Keychain"), "its marker says why");
+        // With Claude Code's automation token set, the egress gate can hold it.
+        let mut f = ready_anthropic();
+        f.claude = exited("2.1.330 (Claude Code)");
+        f.claude_token = true;
+        f.preferred = preferred("claude-code", None);
+        assert_eq!(
+            assemble(f).active,
+            Some(ActiveConnection { id: ConnectionId::ClaudeCode, model: None, unattended_capable: true, unattended_note: None })
+        );
         // Uninstalled since: falls back to the key.
         let mut f = ready_anthropic();
         f.preferred = preferred("claude-code", None);

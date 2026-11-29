@@ -200,6 +200,24 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(useConnectionStore.getState().connectedAt).not.toBeNull();
   });
 
+  it("a CLI the egress gate can hold shows no marker; one it can't says why on the marker", async () => {
+    const gated = report(claudeInstalled, { active: { id: "claude-code", model: null, unattendedCapable: true } });
+    m.detect.mockResolvedValue(gated);
+    const { container, unmount } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    await waitFor(() => expect(panelHidden(container)).toBe(true));
+    const line = () => container.querySelector('[data-tour="genesis-connection"]')!;
+    expect(line().textContent?.replace(/\s+/g, "")).toBe("crewrunsonClaudeCode·change");
+    expect(screen.queryByText("· step by step")).toBeNull();
+    unmount();
+    const why = "Claude Code keeps its sign-in in the macOS Keychain, which the sandbox keeps closed.";
+    m.detect.mockResolvedValue(
+      report(claudeInstalled, { active: { id: "claude-code", model: null, unattendedCapable: false, unattendedNote: why } }),
+    );
+    useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false, unattendedCapable: false, connectedAt: null });
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await screen.findByText("· step by step")).toHaveAttribute("title", why);
+  });
+
   it("a CLI that isn't signed in says the exact next step, and Check again runs the check again", async () => {
     m.detect.mockResolvedValue(report(claudeInstalled));
     m.connectClaudeCli.mockResolvedValue({

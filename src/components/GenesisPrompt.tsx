@@ -277,7 +277,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
             ) : (
               <span className="text-octo-ivory">{cliName ?? connectionName(active, report)}</span>
             )}
-            {!active.unattendedCapable && <span title={STEP_BY_STEP_TITLE}>· step by step</span>}
+            {!active.unattendedCapable && <span title={active.unattendedNote ?? STEP_BY_STEP_TITLE}>· step by step</span>}
             <span aria-hidden>·</span>
             <button type="button" onClick={() => setChanging(true)} className={GENESIS_LINK_CLASS}>
               change
