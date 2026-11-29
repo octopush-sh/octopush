@@ -77,6 +77,10 @@ pub const STEP_BY_STEP: &str = "You chose to take it step by step.";
 /// The reason turning the sandbox off gives.
 pub const SANDBOX_OFF: &str = "The sandbox was turned off.";
 
+/// Why anything but keeping it or asking for changes is refused at a First
+/// build's last gate (#1318, B4): the build ends at one decision.
+pub const FINAL_GATE_ONLY: &str = "A first build ends at one decision: keep it, or ask for changes.";
+
 /// Why a re-run ends the posture: a re-run is the director's own step,
 /// outside the one decision a first build ends at, and once a run has begun
 /// its project's newness is no longer judged (#1318).

@@ -21,6 +21,10 @@ import { PromiseStrip } from "./PromiseStrip";
 import { ipc } from "../lib/ipc";
 import { runAtEnd } from "../lib/resultCard";
 import { DirectResult } from "./direct/DirectResult";
+import { useFirstBuildEnd } from "../hooks/useFirstBuildEnd";
+import { useFirstBuildStore } from "../stores/firstBuildStore";
+import { isBudgetPark } from "../lib/firstBuild";
+import { stageTitle } from "../lib/stageMeta";
 
 interface Props {
   active: boolean;
@@ -52,6 +56,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
   const selectRun = useRunsStore((s) => s.selectRun);
   const setLauncherPrefill = useRunsStore((s) => s.setLauncherPrefill);
   const endFirstBuild = useRunsStore((s) => s.endFirstBuild);
+  const raiseBudget = useRunsStore((s) => s.raiseBudget);
 
   // Builder: undefined = closed; null = compose new; a pipelineId = edit that one.
   const [builder, setBuilder] = useState<undefined | null | string>(undefined);
@@ -68,6 +73,17 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
   // A sibling's gate, halt or question beats a plan-limited stage: the
   // decision shows (with the beacon) even while the plan wait is scheduled.
   const blockedStage = pickBlockedStage(stages);
+  // A First build's end (#1318, B4): its last gate, its budget stop, and the
+  // result card opened on what exists at that stop.
+  const firstBuildRun = !!detail && isFirstBuild(detail);
+  const lastPosition = stages.reduce((m, s) => Math.max(m, s.position), -1);
+  const atFinalGate =
+    firstBuildRun && !!blockedStage && blockedStage.status === "awaiting_checkpoint" &&
+    blockedStage.position === lastPosition && blockedStage.startedAt != null && !blockedStage.blockedQuestions;
+  const endExtras = useFirstBuildEnd(detail?.run, stages, atFinalGate);
+  const lookingAtStop = useFirstBuildStore((s) => (viewedId ? !!s.looking[viewedId] : false));
+  const budgetStop = firstBuildRun && !!detail?.run && isBudgetPark(detail.run, blockedStage);
+  const looking = lookingAtStop && budgetStop;
 
   // D4 — focus follows the action. When the MANUALLY selected stage transitions
   // out of "running" (→ done / failed / awaiting_checkpoint), release the pin so
@@ -144,7 +160,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
       null;
     const shownStageId = selectedStageId ?? activeStage?.id ?? null;
     const shownStage = stages.find((s) => s.id === shownStageId) ?? null;
-    const showResult = atEnd && !selectedStageId;
+    const showResult = (atEnd || looking) && !selectedStageId;
 
     const runningStage = stages.find((s) => s.status === "running") ?? null;
     // Law 2 — one beacon per canvas: decision CTA → running card → calm.
@@ -251,6 +267,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
               run={run}
               stages={stages}
               detail={detail ?? null}
+              stoppedAt={looking && blockedStage ? stageTitle(blockedStage) : null}
               workspaceId={workspaceId}
               workspacePath={workspacePath}
               focusTitle={revealFocus.title}
@@ -268,7 +285,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             />
           )}
         </FadeSwap>
-        <RunLedger run={run} stages={stages} />
+        <RunLedger run={run} stages={stages} kept={firstBuildRun} />
         <RunControlBar
           run={run}
           blockedStage={blockedStage}
@@ -276,6 +293,44 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
           loopState={loopState}
           beacon={anchor?.kind === "decision"}
           firstBuildUnproven={firstBuildUnproven}
+          firstBuildEnd={
+            firstBuildRun && detail
+              ? {
+                  stages,
+                  onItsOwn: firstBuildOnItsOwn(detail),
+                  autoDecisions: detail.autoDecisions ?? 0,
+                  reviewerNotes: endExtras.reviewerNotes,
+                  roundEstimate: endExtras.roundEstimate,
+                  // Keep it and Ask for changes: the user's click is the only
+                  // way the last gate is decided.
+                  onKeep: () => {
+                    if (!blockedStage) return;
+                    void resolve(run.id, blockedStage.id, "approve").then((ok) => {
+                      if (ok) useFirstBuildStore.getState().kept();
+                    });
+                  },
+                  onSendBack: (feedback) => {
+                    if (blockedStage) void resolveGate(run.id, blockedStage.id, "send_back", { feedback });
+                  },
+                  onRaiseBudget: (usd) => raiseBudget(run.id, usd),
+                  onRaiseAndContinue: (usd) => {
+                    const stage = blockedStage;
+                    if (!stage) return;
+                    void raiseBudget(run.id, usd).then((ok) => {
+                      if (!ok) return;
+                      useFirstBuildStore.getState().stopLooking(run.id);
+                      void resolve(run.id, stage.id, "approve");
+                    });
+                  },
+                  onStopAndLook: () => {
+                    useFirstBuildStore.getState().look(run.id);
+                    selectStage(run.id, null);
+                  },
+                  looking,
+                  onKeepWhatExists: () => void abort(run.id),
+                }
+              : null
+          }
           firstBuild={
             detail && firstBuildOnItsOwn(detail)
               ? {

@@ -29,9 +29,12 @@ vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</d
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
-  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove, firstBuildUnproven }: any) => (
+  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove, firstBuildUnproven, firstBuildEnd }: any) => (
     <div>
       {firstBuildUnproven && <div>UNPROVEN</div>}
+      {firstBuildEnd && <button onClick={firstBuildEnd.onKeep}>keep</button>}
+      {firstBuildEnd && <button onClick={firstBuildEnd.onStopAndLook}>look</button>}
+      {firstBuildEnd && <button onClick={() => firstBuildEnd.onRaiseAndContinue(3)}>raise</button>}
       {blockedStage && <div>CHECKPOINT</div>}
       {blockedStage && <div>decides:{blockedStage.id}</div>}
       <div>decision-beacon:{String(!!beacon)}</div>
@@ -314,5 +317,63 @@ describe("DirectCanvas · a First build before any stage started (#1318, moment 
     render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
     expect(screen.queryByText("UNPROVEN")).not.toBeInTheDocument();
     expect(screen.getByText("CHECKPOINT")).toBeInTheDocument();
+  });
+});
+
+const { useFirstBuildStore } = await import("../stores/firstBuildStore");
+
+describe("DirectCanvas · the end of a First build (#1318, B4)", () => {
+  const five = (last: string, parkAt: number | null = null) =>
+    [0, 1, 2, 3, 4].map((i) => ({
+      ...mkStage(`s${i}`, i, i === 4 ? last : parkAt === i ? "awaiting_checkpoint" : parkAt != null && i > parkAt ? "pending" : "done"),
+      startedAt: parkAt != null && i >= parkAt ? null : "t",
+    }));
+  let resolve: ReturnType<typeof vi.fn>;
+  let raiseBudget: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    resolve = vi.fn(async () => true);
+    raiseBudget = vi.fn(async () => true);
+    useFirstBuildStore.setState({ keptAt: null, looking: {} });
+    useRunsStore.setState({
+      runsByWs: {}, activeRunIdByWs: {}, detailByRun: {}, selectedStageByRun: {},
+      selectedRunIdByWs: {}, liveByStage: {},
+      loadRuns: vi.fn(async () => {}),
+      refreshDetail: vi.fn(async () => {}),
+      resolve: resolve as never,
+      raiseBudget: raiseBudget as never,
+    });
+  });
+
+  it("Keep it approves the last gate, and only that click makes the Octo celebrate", async () => {
+    useRunsStore.setState({
+      detailByRun: { r1: { run: { ...run, status: "paused", budgetUsd: 2 }, stages: five("awaiting_checkpoint"), firstBuild: true, posture: "first_build" } },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    expect(useFirstBuildStore.getState().keptAt).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByText("keep")); });
+    expect(resolve).toHaveBeenCalledWith("r1", "s4", "approve");
+    expect(useFirstBuildStore.getState().keptAt).not.toBeNull();
+  });
+
+  it("at a budget stop, Stop and look opens the result card on what exists; a raise continues", async () => {
+    useRunsStore.setState({
+      detailByRun: { r1: { run: { ...run, status: "paused", costUsd: 2, budgetUsd: 2 }, stages: five("pending", 2), firstBuild: true, posture: "first_build" } },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    vi.useFakeTimers();
+    try {
+      render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+      expect(screen.queryByText("RESULTCARD")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByText("look"));
+      act(() => { vi.advanceTimersByTime(130); });
+      expect(screen.getByText("RESULTCARD")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+    await act(async () => { fireEvent.click(screen.getByText("raise")); });
+    expect(raiseBudget).toHaveBeenCalledWith("r1", 3);
+    expect(resolve).toHaveBeenCalledWith("r1", "s2", "approve");
+    expect(useFirstBuildStore.getState().looking.r1).toBeUndefined();
   });
 });

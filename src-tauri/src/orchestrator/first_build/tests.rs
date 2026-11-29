@@ -765,6 +765,39 @@ impl Drive {
     }
 }
 
+/// The last gate is the one decision (#1318, B4): keep it or ask for
+/// changes; a re-run or an edit of the last stage there is refused.
+#[tokio::test]
+async fn the_last_gate_is_only_kept_or_sent_back() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    let reject = CheckpointAction::Reject { feedback: Some("again".into()), model_override: None, max_turns_override: None };
+    for action in [reject, CheckpointAction::Edit] {
+        let err = d.orch.resolve_checkpoint(&d.run, action).await.unwrap_err();
+        assert!(err.to_string().contains(FINAL_GATE_ONLY), "{err}");
+    }
+    assert_eq!(d.statuses(), ["done", "done", "done", "done", "awaiting_checkpoint"], "nothing moved");
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, CheckpointAction::Approve).await.unwrap(), RunStatus::Completed);
+}
+
+#[test]
+fn a_budget_is_only_raised() {
+    let (_tmp, db) = open_db();
+    let folder = tempfile::tempdir().unwrap();
+    let ws = genesis(&db, folder.path());
+    let pid = db.first_build_pipeline_id().unwrap().unwrap();
+    let run = db.create_first_build_run(&ws, &pid, "t", None, &[], &[]).unwrap();
+    db.set_run_budget(&run, Some(2.0)).unwrap();
+    for lower in [1.5, 2.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(crate::commands::raise_run_budget_in(&db, &run, lower).is_err(), "{lower}");
+    }
+    assert!(crate::commands::raise_run_budget_in(&db, &run, 1.5).unwrap_err().to_string().contains("more than $2.00"));
+    crate::commands::raise_run_budget_in(&db, &run, 3.0).unwrap();
+    assert_eq!(db.get_run(&run).unwrap().unwrap().budget_usd, Some(3.0));
+    db.set_run_status(&run, "aborted", true).unwrap();
+    assert!(crate::commands::raise_run_budget_in(&db, &run, 4.0).unwrap_err().to_string().contains("has ended"));
+}
+
 #[tokio::test]
 async fn a_first_build_runs_to_its_last_gate_without_a_stop_between() {
     let d = first_build(2.0, proof(true), Box::new(passing));

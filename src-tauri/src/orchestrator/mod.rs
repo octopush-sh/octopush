@@ -2820,6 +2820,26 @@ impl Orchestrator {
             ));
         }
 
+        // A First build ends at one decision (#1318, B4): its last stage,
+        // parked at its gate after it ran, is kept (Approve) or sent back
+        // with changes (SendBack), or the run is aborted. Nothing else
+        // resolves that gate.
+        if let Some(s) = &blocked {
+            let last = stages.iter().map(|x| x.position).max() == Some(s.position);
+            let at_gate = s.status == "awaiting_checkpoint" && s.blocked_questions.is_none() && s.started_at.is_some();
+            let decides = matches!(action, CheckpointAction::Approve | CheckpointAction::SendBack { .. } | CheckpointAction::Abort);
+            if last && at_gate && !decides {
+                let run = self.db.lock().get_run(run_id)?;
+                let is_first_build = match run {
+                    Some(r) => self.db.lock().is_first_build_pipeline(&r.pipeline_id)?,
+                    None => false,
+                };
+                if is_first_build {
+                    return Err(AppError::Other(first_build::FINAL_GATE_ONLY.into()));
+                }
+            }
+        }
+
         // Dropping a deferred call only makes sense on a stage whose resumed
         // session waits on one whose tool is gone, and that can be resumed.
         let drop_deferred = matches!(action, CheckpointAction::DropDeferredCall { .. });

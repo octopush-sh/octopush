@@ -1991,6 +1991,10 @@ export const ipc = {
    *  stage left waits for the director. False when it had none. */
   endFirstBuild: (runId: string) => invoke<boolean>("end_first_build", { runId }),
 
+  /** Raise a run's budget (#1318, B4): only upward, never on a run that
+   *  ended; refused with the reason. */
+  raiseRunBudget: (runId: string, budgetUsd: number) => invoke<void>("raise_run_budget", { runId, budgetUsd }),
+
   startRun: (runId: string, budgetUsd?: number | null) =>
     invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null }),
 

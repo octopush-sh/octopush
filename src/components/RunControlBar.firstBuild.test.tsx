@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { RunControlBar, type FirstBuildBar } from "./RunControlBar";
+import { RunControlBar, type FirstBuildBar, type FirstBuildEnd } from "./RunControlBar";
 import type { Run, RunStage } from "../lib/ipc";
 import { FIRST_BUILD_IDLE_LINE } from "../lib/firstBuild";
 
@@ -100,5 +100,143 @@ describe("RunControlBar · First build (#1318)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Abort" }));
     expect(h.onAbort).not.toHaveBeenCalled();
     expect(screen.getByText("End this run here?")).toBeInTheDocument();
+  });
+});
+
+const FIVE = (last: Partial<RunStage> = {}): RunStage[] => [
+  stage({ id: "s0", position: 0, role: "plan", status: "done", error: null }),
+  stage({ id: "s1", position: 1, status: "done", error: null }),
+  stage({ id: "s2", position: 2, status: "done", error: null }),
+  stage({ id: "s3", position: 3, role: "code_review", status: "done", error: null, loopTargetPosition: 2, loopMaxIterations: 2, loopIterations: 1 }),
+  stage({ id: "s4", position: 4, role: "test", customName: "Verify honestly", checkpoint: true, status: "awaiting_checkpoint", error: null, ...last }),
+];
+
+const end = (stages: RunStage[], over: Partial<FirstBuildEnd> = {}): FirstBuildEnd => ({
+  stages,
+  onItsOwn: true,
+  autoDecisions: 3,
+  reviewerNotes: [],
+  roundEstimate: null,
+  onKeep: vi.fn(),
+  onSendBack: vi.fn(),
+  onRaiseBudget: vi.fn(async () => true),
+  onRaiseAndContinue: vi.fn(),
+  onStopAndLook: vi.fn(),
+  looking: false,
+  onKeepWhatExists: vi.fn(),
+  ...over,
+});
+
+describe("RunControlBar · the end of a First build (#1318, B4)", () => {
+  it("the last gate is one decision: the line, Keep it and Ask for changes, and nothing else", () => {
+    const stages = FIVE();
+    const e = end(stages);
+    const { container } = render(
+      <RunControlBar run={run("paused", { costUsd: 0.62 })} blockedStage={stages[4]} loopTargetRole={null} loopState={null} beacon firstBuildEnd={e} {...handlers()} />,
+    );
+    expect(container.querySelector('[data-tour="first-build-decision"]')).not.toBeNull();
+    expect(screen.getByText("First build · 5 stages · 1 review loop · 3 steps continued on their own · $0.62 of $2.00")).toBeInTheDocument();
+    const keep = screen.getByRole("button", { name: "Keep it" });
+    expect(keep).toHaveAttribute("data-tour", "first-build-keep");
+    expect(keep).toHaveClass("octo-stage-pulse", "font-serif");
+    // No approve, reject, re-run or abort of the gate's own.
+    for (const name of [/Approve/, /Reject/, /Re-run/, /^Abort$/]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    fireEvent.click(keep);
+    expect(e.onKeep).toHaveBeenCalledTimes(1);
+  });
+
+  it("Ask for changes sends a note back, the reviewer's notes as toggles, with the budget left", () => {
+    const stages = FIVE();
+    const e = end(stages, { reviewerNotes: ["the visit section has no opening hours", "the hero image has no alt text"] });
+    render(<RunControlBar run={run("paused", { costUsd: 0.62 })} blockedStage={stages[4]} loopTargetRole={null} loopState={null} firstBuildEnd={e} {...handlers()} />);
+    const ask = screen.getByRole("button", { name: "Ask for changes" });
+    expect(ask).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(ask);
+    expect(ask).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Start from what the reviewer noticed")).toBeInTheDocument();
+    expect(screen.getByText("$1.38 left in this build's budget")).toBeInTheDocument();
+    const send = screen.getByRole("button", { name: "Send it back to the crew" });
+    expect(send).toBeDisabled();
+    expect(send).toHaveAttribute("title", "Say what should change");
+    const note = screen.getByRole("button", { name: "the hero image has no alt text" });
+    expect(note).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(note);
+    expect(note).toHaveAttribute("aria-pressed", "true");
+    expect(send).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("What should change"), { target: { value: "add the opening hours" } });
+    fireEvent.click(send);
+    expect(e.onSendBack).toHaveBeenCalledWith("add the opening hours\n- the hero image has no alt text");
+  });
+
+  it("warns when a round usually costs more than is left, and asks for a raise once the budget is spent", async () => {
+    const stages = FIVE();
+    const e = end(stages, { roundEstimate: { low: 0.2, high: 0.5 } });
+    const { rerender } = render(
+      <RunControlBar run={run("paused", { costUsd: 1.9 })} blockedStage={stages[4]} loopTargetRole={null} loopState={null} firstBuildEnd={e} {...handlers()} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Ask for changes" }));
+    expect(screen.getByText("A round usually costs $0.20–$0.50. The crew will stop and ask if it runs out.")).toBeInTheDocument();
+    rerender(<RunControlBar run={run("paused", { costUsd: 2 })} blockedStage={stages[4]} loopTargetRole={null} loopState={null} firstBuildEnd={e} {...handlers()} />);
+    expect(screen.getByText("The budget is spent: $2.00 of $2.00.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send it back to the crew" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Raise it to $3.00" }));
+    expect(e.onRaiseBudget).toHaveBeenCalledWith(3);
+  });
+
+  it("a build taken step by step reads Build, and still ends at the same two choices", () => {
+    const stages = FIVE();
+    render(<RunControlBar run={run("paused", { costUsd: 0.62 })} blockedStage={stages[4]} loopTargetRole={null} loopState={null} firstBuildEnd={end(stages, { onItsOwn: false })} {...handlers()} />);
+    expect(screen.getByText("Build · 5 stages · 1 review loop · $0.62 of $2.00")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Keep it" })).toBeInTheDocument();
+  });
+
+  it("a budget stop says what was spent, offers a raise and continue, or a look at what exists", () => {
+    const stages = FIVE({ status: "pending", startedAt: null });
+    stages[2] = { ...stages[2], status: "awaiting_checkpoint", startedAt: null };
+    const e = end(stages);
+    const h = handlers();
+    const { container, rerender } = render(
+      <RunControlBar run={run("paused", { costUsd: 2 })} blockedStage={stages[2]} loopTargetRole={null} loopState={null} beacon firstBuildEnd={e} {...h} />,
+    );
+    expect(container.querySelector('[data-tour="first-build-budget"]')).not.toBeNull();
+    expect(screen.getByText("The budget is spent: $2.00 of $2.00.")).toBeInTheDocument();
+    expect(screen.getByText(/Everything built so far is kept\./)).toBeInTheDocument();
+    const field = screen.getByLabelText("New budget, in dollars");
+    expect(field).toHaveValue("3.00");
+    const raise = screen.getByRole("button", { name: "Raise it to $3.00 and continue" });
+    expect(raise).toHaveClass("octo-stage-pulse");
+    fireEvent.change(field, { target: { value: "4.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Raise it to $4.50 and continue" }));
+    expect(e.onRaiseAndContinue).toHaveBeenCalledWith(4.5);
+    // Not above the budget: nothing to raise to.
+    fireEvent.change(field, { target: { value: "1" } });
+    expect(screen.getByRole("button", { name: /and continue/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Stop and look at what exists" }));
+    expect(e.onStopAndLook).toHaveBeenCalledTimes(1);
+
+    // Looking at what exists: keep it as it is, or raise and go on.
+    rerender(<RunControlBar run={run("paused", { costUsd: 2 })} blockedStage={stages[2]} loopTargetRole={null} loopState={null} firstBuildEnd={{ ...e, looking: true }} {...h} />);
+    expect(screen.getByRole("button", { name: "Raise the budget and continue" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep what exists" }));
+    expect(screen.getByText("Keep what exists and end the build here?")).toBeInTheDocument();
+    expect(e.onKeepWhatExists).not.toHaveBeenCalled();
+    fireEvent.click(screen.getAllByRole("button", { name: "Keep what exists" }).at(-1)!);
+    expect(e.onKeepWhatExists).toHaveBeenCalledTimes(1);
+  });
+
+  it("an unreachable provider pauses the crew in amber; Resume is the user's click", () => {
+    const stages = FIVE();
+    const offline = stage({ id: "s2", position: 2, status: "failed", agentModel: "claude-sonnet-4-6", error: "Anthropic API request failed: error sending request" });
+    const h = handlers();
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={offline} loopTargetRole={null} loopState={null} beacon firstBuildEnd={end(stages)} firstBuild={firstBuild()} {...h} />,
+    );
+    expect(container.querySelector('[data-tour="first-build-offline"]')).not.toBeNull();
+    expect(screen.getByText("Can't reach Anthropic.")).toBeInTheDocument();
+    expect(screen.getByText(/The crew is paused and nothing is lost\./)).toBeInTheDocument();
+    const resume = screen.getByRole("button", { name: "Resume the stage" });
+    expect(resume).toHaveClass("octo-stage-pulse-warning");
+    fireEvent.click(resume);
+    expect(h.onResume).toHaveBeenCalledTimes(1);
   });
 });

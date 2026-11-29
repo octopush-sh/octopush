@@ -4,6 +4,7 @@ import type { Scenario } from "./types";
 import { defaultScenario } from "./default";
 import { empty } from "./empty";
 import { firstBuild } from "./first-build";
+import { firstBuildDecision } from "./first-build-decision";
 import { stress } from "./stress";
 import { runTwoSessions } from "./run-two-sessions";
 import { runFourSessions } from "./run-four-sessions";
@@ -22,6 +23,7 @@ export const SCENARIOS: Record<string, Scenario> = {
   default: defaultScenario,
   empty,
   "first-build": firstBuild,
+  "first-build-decision": firstBuildDecision,
   stress,
   "run-two-sessions": runTwoSessions,
   "run-four-sessions": runFourSessions,

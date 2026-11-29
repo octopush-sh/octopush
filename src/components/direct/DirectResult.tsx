@@ -11,6 +11,7 @@ import { ResultCard } from "../ResultCard";
 import { briefTitle, costRow, crewNotes, diffFileCount, opensAs, placeRow, type CrewNotes } from "../../lib/resultCard";
 import type { RunRecipe } from "../../lib/runRecipe";
 import { firstBuildRanIn } from "../../lib/promise";
+import { KEPT_CELEBRATION_MS } from "../../stores/firstBuildStore";
 
 const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
@@ -44,6 +45,7 @@ export function DirectResult({
   run,
   stages,
   detail = null,
+  stoppedAt = null,
   workspaceId,
   workspacePath,
   focusTitle,
@@ -54,6 +56,9 @@ export function DirectResult({
   /** The run's detail: a First build that ran on its own keeps its promise
    *  on the receipt (#1318), where it ran and what its boundary refused. */
   detail?: RunDetail | null;
+  /** The stage a First build's budget stopped it at, when the user opened
+   *  the card on what exists (#1318, B4). */
+  stoppedAt?: string | null;
   workspaceId: string;
   workspacePath: string;
   /** The reveal happened while the canvas was on screen: focus the title. */
@@ -78,7 +83,10 @@ export function DirectResult({
       title={briefTitle(run.task)}
       files={diffFileCount(stages)}
       onReadDiff={() => navigate({ kind: "mode", mode: "review" })}
-      rows={[costRow(run, stages), ranIn ?? placeRow(stages, execIsolation, gitIsolation)]}
+      rows={[
+        stoppedAt ? { ...costRow(run, stages), how: `stopped at ${stoppedAt}`, tone: "warning" } : costRow(run, stages),
+        ranIn ?? placeRow(stages, execIsolation, gitIsolation),
+      ]}
       notes={notes}
       focusTitle={focusTitle}
       foot={(recipe) => (
@@ -91,11 +99,29 @@ export function DirectResult({
             recipe={recipe}
             leftOut={notes?.notChecked ?? []}
             focus={completed && focusNext}
+            ranOnItsOwn={!!ranIn}
           />
         </Reveal>
       )}
     />
   );
+}
+
+/** How many commits the repository at `path` holds (up to 100), read again
+ *  when the run's status changes; null when it can't be read. */
+function useCommitCount(path: string, status: string): number | null {
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => {
+    let live = true;
+    Promise.resolve()
+      .then(() => ipc.gitLog(path, 100, 0))
+      .then((log) => live && setCount(Array.isArray(log) ? log.length : null))
+      .catch(() => live && setCount(null));
+    return () => {
+      live = false;
+    };
+  }, [path, status]);
+  return count;
 }
 
 /** `/Users/me/x` as `~/x` when it is under the home folder Octopush can see. */
@@ -118,6 +144,7 @@ function ResultFoot({
   recipe,
   leftOut,
   focus,
+  ranOnItsOwn = false,
 }: {
   run: Run;
   stages: RunStage[];
@@ -126,12 +153,21 @@ function ResultFoot({
   recipe: RunRecipe | null;
   leftOut: string[];
   focus: boolean;
+  /** A First build that ran on its own (#1318, B4): the hand-over says so. */
+  ranOnItsOwn?: boolean;
 }) {
   const pipelines = usePipelineStore((s) => s.pipelines);
   const next = useRef<HTMLButtonElement | null>(null);
+  // The beacon lands on the CTA once the ceremony of Keep it has played.
+  const [beacon, setBeacon] = useState(false);
   useEffect(() => {
-    if (focus) next.current?.focus({ preventScroll: true });
-  }, [focus]);
+    if (!focus) return;
+    next.current?.focus({ preventScroll: true });
+    if (!ranOnItsOwn) return;
+    const t = setTimeout(() => setBeacon(true), KEPT_CELEBRATION_MS);
+    return () => clearTimeout(t);
+  }, [focus, ranOnItsOwn]);
+  const commits = useCommitCount(workspacePath, run.status);
 
   const giveNextSlice = () => {
     // This run's crew when it stopped at gates; else the gated Greenfield crew.
@@ -162,11 +198,21 @@ function ResultFoot({
         </button>
         <span className="min-w-0 truncate" title={workspacePath}>
           {shortPath(workspacePath)}
+          {commits != null && ` · a git repository · ${commits === 1 ? "1 commit" : `${commits} commits`}`}
           {recipe && recipe.kind !== "unknown" && ` · opens as ${opensAs(recipe.kind)}`}
         </span>
       </div>
-      <p className="m-0 mb-0.5 mt-2.5 font-serif text-[18px] leading-snug text-octo-ivory">It is yours, and you directed it.</p>
-      <p className="m-0 text-[12px] text-octo-sage">The next run works the same way: the plan, the diff, the review, each on your call.</p>
+      {ranOnItsOwn ? (
+        <>
+          <p className="m-0 mb-0.5 mt-2.5 font-serif text-[18px] leading-snug text-octo-ivory">That one ran on its own. From here, you direct.</p>
+          <p className="m-0 text-[12px] text-octo-sage">The next run stops at each gate for your call: the plan, the diff, the review.</p>
+        </>
+      ) : (
+        <>
+          <p className="m-0 mb-0.5 mt-2.5 font-serif text-[18px] leading-snug text-octo-ivory">It is yours, and you directed it.</p>
+          <p className="m-0 text-[12px] text-octo-sage">The next run works the same way: the plan, the diff, the review, each on your call.</p>
+        </>
+      )}
       {leftOut.length > 0 && (
         <>
           <p className="m-0 mt-3 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">What the crew left out</p>
@@ -183,7 +229,7 @@ function ResultFoot({
         onClick={giveNextSlice}
         data-tour="result-next-slice"
         title={leftOut.length > 0 ? "Opens the Direct launcher with the crew's first note as the brief" : "Opens the Direct launcher on this workspace"}
-        className={`mt-3 rounded-md border border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-[14px] text-octo-brass transition-colors duration-[var(--dur-quick)] hover:text-octo-brass-hi ${RING}`}
+        className={`${beacon ? "octo-stage-pulse " : ""}mt-3 rounded-md border border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-[14px] text-octo-brass transition-colors duration-[var(--dur-quick)] hover:text-octo-brass-hi ${RING}`}
       >
         Give it the next slice
       </button>
