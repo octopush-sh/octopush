@@ -70,6 +70,9 @@ export interface RecipeReport {
   expected?: RunRecipe | null;
   /** Why the template's recipe isn't offered, in one line, when it isn't. */
   expectedMismatch?: string | null;
+  /** The template the project was made from (#1320), kept or not: what the
+   *  result card's "Ends with" names. */
+  template?: { id: string; name: string; endsWith: string | null; kind?: RecipeKind } | null;
 }
 
 /** How `start_run_recipe` came out. */

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { TemplateChoice } from "../lib/projectTemplate";
 import { useProjectStore } from "../stores/projectStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useConnectionStore, wasConnected } from "../stores/connectionStore";
@@ -11,7 +12,7 @@ interface Props {
   onNewProject: () => void;
   /** Prompt genesis: describe what to build → a project is born + a crew is
    *  staged. `name` is the (editable) derived slug. */
-  onGenesis: (prompt: string, name: string, model: string | null) => void;
+  onGenesis: (prompt: string, name: string, model: string | null, template: TemplateChoice | null) => void;
   /** "Think it through first": open the Sketchbook and start a Talk thread with
    *  the prompt — no build yet. */
   onSketch: (prompt: string) => void;
@@ -94,12 +95,17 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="relative flex h-full w-full flex-col items-center justify-center bg-octo-bg px-6"
+      className="relative flex h-full w-full flex-col items-center overflow-y-auto bg-octo-bg px-6 *:shrink-0"
       style={{
         background:
           "radial-gradient(ellipse at center top, rgba(212,165,116,0.06), transparent 55%), var(--color-octo-onyx)",
       }}
     >
+      {/* The block sits centred in the space the Recent list leaves at the
+          foot. With the template row (#1320) a short window scrolls instead of
+          letting the two overlap. */}
+      <div aria-hidden className="min-h-10 flex-1" />
+
       {/* Mark — The Octo. Matches the app icon; rendered as SVG so it sharps
           at every DPI without a separate asset. */}
       <OctoMark size={heroSize} state={beat ? "pushed-beat" : detecting ? "search" : "idle"} />
@@ -119,7 +125,7 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
       <div className="mt-8 w-full max-w-[560px]">
         <GenesisPrompt
           loading={loading}
-          onSubmit={(p, n, model) => onGenesis(p, n, model)}
+          onSubmit={(p, n, model, template) => onGenesis(p, n, model, template)}
           onSketch={onSketch}
           links={[
             // Project-first routes (unchanged), on the genesis block's one
@@ -191,9 +197,11 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
         />
       )}
 
+      <div aria-hidden className="min-h-10 flex-1" />
+
       {/* Recent + Recently closed, stacked at the foot */}
       {(recent.length > 0 || closed.length > 0) && (
-        <div className="absolute bottom-10 left-1/2 -translate-x-1/2 flex flex-col items-center gap-5 octo-rise-in">
+        <div className="octo-rise-in flex shrink-0 flex-col items-center gap-5 pb-10">
           {recent.length > 0 && (
             <div>
               <div className="mb-3 text-center font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
