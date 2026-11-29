@@ -612,12 +612,22 @@ pub fn claude_code_env(token: &str) -> Vec<(String, String)> {
 }
 
 /// Gate a Claude Code stage's argv: `--strict-mcp-config` (no MCP server
-/// from any configuration, since none is passed with `--mcp-config`), and
+/// from any configuration, since none is passed with `--mcp-config`),
+/// `--setting-sources user` (only the stage's own, empty user settings: no
+/// settings file the crew writes into the project loads in a later stage;
+/// Octopush's own `--settings` and any managed policy still apply), and
 /// [`CLAUDE_CODE_DENIED_TOOLS`] added to its one `--disallowedTools`
 /// value, or a new one. Idempotent. Pure.
 pub fn gate_claude_args(args: &mut Vec<String>) {
     if !args.iter().any(|a| a == "--strict-mcp-config") {
         args.push("--strict-mcp-config".to_string());
+    }
+    match args.iter().position(|a| a == "--setting-sources").filter(|i| i + 1 < args.len()) {
+        Some(i) => args[i + 1] = "user".to_string(),
+        None => {
+            args.push("--setting-sources".to_string());
+            args.push("user".to_string());
+        }
     }
     let denied = CLAUDE_CODE_DENIED_TOOLS.join(",");
     match args.iter().position(|a| a == "--disallowedTools").filter(|i| i + 1 < args.len()) {

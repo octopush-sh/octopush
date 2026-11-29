@@ -282,9 +282,14 @@ fn claude_code_is_gated_with_its_documented_switches() {
     assert_eq!(args.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
     assert_eq!(args.iter().filter(|a| *a == "--disallowedTools").count(), 1);
     assert_eq!(args[2], "AskUserQuestion,WebFetch,WebSearch,mcp__*");
+    assert_eq!(args.iter().filter(|a| *a == "--setting-sources").count(), 1);
     let mut bare = vec!["-p".to_string()];
     gate_claude_args(&mut bare);
-    assert_eq!(bare, ["-p", "--strict-mcp-config", "--disallowedTools", "WebFetch,WebSearch,mcp__*"]);
+    assert_eq!(bare, ["-p", "--strict-mcp-config", "--setting-sources", "user", "--disallowedTools", "WebFetch,WebSearch,mcp__*"]);
+    // A wider source list is narrowed to the stage's own user settings.
+    let mut wide = vec!["--setting-sources".to_string(), "user,project,local".to_string()];
+    gate_claude_args(&mut wide);
+    assert_eq!(wide[..2], ["--setting-sources", "user"]);
 }
 
 #[test]
