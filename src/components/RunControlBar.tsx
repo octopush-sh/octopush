@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { Ban, RotateCcw, ChevronRight, Hourglass } from "lucide-react";
 import type { Run, RunStage } from "../lib/ipc";
 import { isTerminalRun, isTransientHalt } from "../lib/runStatus";
-import { labelForRole } from "../lib/stageMeta";
+import { labelForRole, stageTitle } from "../lib/stageMeta";
+import { FIRST_BUILD_IDLE_LINE, filesExist } from "../lib/firstBuild";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { Stepper } from "./controls/Stepper";
@@ -20,6 +21,16 @@ interface LoopState {
   max: number;
 }
 
+/** A First build that still runs on its own (#1318): what its bars need. */
+export interface FirstBuildBar {
+  /** How many files the project holds (read while a stage is halted). */
+  projectFiles: number | null;
+  /** "Take it step by step": end the posture; every stage left waits. */
+  onStepByStep: () => void;
+  /** Show the project folder in Finder. */
+  onOpenFolder: () => void;
+}
+
 interface Props {
   run: Run;
   /** The stage awaiting a decision (awaiting_checkpoint or failed), or null. */
@@ -29,6 +40,8 @@ interface Props {
   loopState: LoopState | null;
   /** True when the beaconAnchor is this bar's primary CTA (Law 2). */
   beacon?: boolean;
+  /** Set while the run is a First build that runs on its own (#1318). */
+  firstBuild?: FirstBuildBar | null;
   /** Launch a STAGED (draft) run — e.g. one authored via octopush-mcp. */
   onStart: () => void;
   onPause: () => void;
@@ -150,11 +163,93 @@ export function RunControlBar(props: Props) {
         />
       );
     }
+    // A First build's halt (#1318): its own bar, which can also end the
+    // posture. A transient fault keeps the amber retry bar.
+    if (props.firstBuild && blockedStage.status === "failed" && !isTransientHalt(blockedStage.error)) {
+      return (
+        <FirstBuildHaltBar
+          run={run}
+          blockedStage={blockedStage}
+          firstBuild={props.firstBuild}
+          beacon={props.beacon ?? false}
+          onResume={props.onResume}
+          onAbort={props.onAbort}
+        />
+      );
+    }
     return <DecisionBar {...props} blockedStage={blockedStage} />;
+  }
+  // A First build says that its silence is intended (#1318).
+  if (props.firstBuild && run.status === "running") {
+    return (
+      <div data-tour="first-build-idle" className="octo-fade-in flex h-11 items-center border-t border-octo-hairline bg-octo-panel px-4">
+        <span className="min-w-0 truncate text-sm text-octo-sage">{FIRST_BUILD_IDLE_LINE}</span>
+      </div>
+    );
   }
   // While the run simply runs, the bar yields: pause / stop / abort live in
   // the run header (DirectCanvas) and the beacon is on the running card.
   return null;
+}
+
+/** A First build's stage that halted (#1318, spec "A build that fails"): the
+ *  stage's own last error, the real spend and the files that exist. Try the
+ *  stage again, take the rest step by step (ends the posture), or open the
+ *  folder. */
+function FirstBuildHaltBar({
+  run,
+  blockedStage,
+  firstBuild,
+  beacon,
+  onResume,
+  onAbort,
+}: {
+  run: Run;
+  blockedStage: RunStage;
+  firstBuild: FirstBuildBar;
+  beacon: boolean;
+  onResume: (maxTurns?: number) => void;
+  onAbort: () => void;
+}) {
+  const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  const files = filesExist(firstBuild.projectFiles);
+  const spent = run.budgetUsd != null && run.budgetUsd > 0
+    ? `${formatUsd(run.costUsd)} of ${formatUsd(run.budgetUsd)} spent`
+    : `${formatUsd(run.costUsd)} spent`;
+  return (
+    <div data-tour="first-build-halt" className="octo-fade-in border-t border-octo-rouge bg-[var(--rouge-ghost)] px-4 py-3">
+      <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">✕ stage halted</span>
+      <p className="mt-1 font-serif text-[15px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
+      <p className="mt-1 truncate font-mono text-[11px] text-octo-sage" title={blockedStage.error ?? undefined}>
+        {firstLine(blockedStage.error)}
+      </p>
+      <p className="mt-0.5 font-mono text-[11px] text-octo-mute">
+        <span className="octo-tabular">{spent}</span>
+        {files && <> · {files}</>}
+      </p>
+      <div className="mt-2.5 flex items-center gap-2">
+        <button type="button" onClick={() => onResume()}
+          className={`${beacon ? "octo-stage-pulse " : ""}rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]`}>
+          Try the stage again
+        </button>
+        <button type="button" onClick={firstBuild.onStepByStep}
+          title="This build stops running on its own: every next stage waits for you"
+          className="rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-sm text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
+          Take it step by step
+        </button>
+        <button type="button" onClick={firstBuild.onOpenFolder} title="Show the project folder in Finder"
+          className="px-1 font-serif text-sm text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[180ms] hover:text-octo-ivory">
+          Open the folder
+        </button>
+        <span className="flex-1" />
+        <button type="button" onClick={requestAbort}
+          className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
+          Abort
+        </button>
+      </div>
+      {abortDialog}
+    </div>
+  );
 }
 
 /** A STAGED run awaiting its launch — e.g. authored by octopush-mcp with

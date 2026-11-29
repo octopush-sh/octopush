@@ -33,6 +33,10 @@ pub async fn launch_run(
     // (#1275). The drive refuses too (`Orchestrator::drive_inner`); this says
     // so before the run is handed to a worker.
     refuse_in_ship_nothing(db, run_id)?;
+    // A First build (#1318) starts only when every fact of its posture
+    // holds, the budget this launch stores included; its reason is the
+    // error, and the caller falls back to Greenfield.
+    crate::orchestrator::first_build::refuse_launch(db, run_id, budget_usd)?;
     if orch.has_concurrent_run(run_id).await? {
         return Err(AppError::Other(
             "another run in this workspace is already executing".into(),
@@ -143,11 +147,13 @@ pub(crate) fn ship_nothing_stage_refusal(
 /// (`Orchestrator::drive_inner`: Begin, a Routine, a re-run, a checkpoint
 /// decision, the detached and unattended worker) and by `launch_run`. A
 /// mission that can't be read counts as one that ships nothing: the posture
-/// never loosens on an error.
+/// never loosens on an error. A First build ships nothing whatever its
+/// mission (#1318), so it meets the same rule.
 pub(crate) fn refuse_in_ship_nothing(db: &Mutex<Db>, run_id: &str) -> AppResult<()> {
     let db = db.lock();
     let Some(run) = db.get_run(run_id)? else { return Ok(()) };
-    if !crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&run.workspace_id)) {
+    let first_build = db.run_posture(run_id)?.as_deref() == Some(crate::orchestrator::first_build::POSTURE);
+    if !first_build && !crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&run.workspace_id)) {
         return Ok(());
     }
     for stage in db.list_run_stages(run_id)? {

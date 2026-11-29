@@ -24,6 +24,7 @@ import {
   type RoutineRetirementNotice,
 } from "../../lib/modelRetirement";
 import { useModelRetirements } from "../../hooks/useModelRetirements";
+import { launchablePipelines } from "../../lib/firstBuild";
 import {
   draftFromRoutine,
   draftToInput,
@@ -251,7 +252,7 @@ export function RoutinesPane() {
         <RoutineEditor
           routine={editing === "new" ? null : editing}
           projects={recent}
-          pipelines={pipelines.map((p) => ({ id: p.pipeline.id, name: p.pipeline.name }))}
+          pipelines={launchablePipelines(pipelines).map((p) => ({ id: p.pipeline.id, name: p.pipeline.name }))}
           onClose={() => setEditing(null)}
         />
       )}

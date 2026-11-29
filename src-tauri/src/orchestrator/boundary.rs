@@ -23,8 +23,10 @@
 //! run's journal ([`record_proof`]), a new entry each time.
 //!
 //! The same module keeps a prompt-born project from being created
-//! unsandboxed ([`sandbox_genesis_project`]). Nothing runs a stage inside
-//! the boundary yet: the First build posture that does is #1318's slice B2.
+//! unsandboxed ([`sandbox_genesis_project`]). The First build posture
+//! (`orchestrator::first_build`, slice B2) runs its stages inside the
+//! boundary: each drive segment proves it, and every stage command is bound
+//! to the profile that proof proved ([`Boundary::proven_command`]).
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -214,6 +216,23 @@ impl Boundary {
         Ok(command)
     }
 
+    /// [`Self::command`] bound to `proof` (#1318, B2): what a first-build
+    /// stage's `run_command` runs. Refused, so nothing runs, unless `proof`
+    /// proved this boundary and the profile this command runs under has the
+    /// digest of the one the proof's probes ran under.
+    pub fn proven_command(&self, script: &str, proof: &BoundaryProof) -> AppResult<Command> {
+        if !proof.proven() {
+            return Err(AppError::Other("Not run: the sandbox wasn't proven for this build.".into()));
+        }
+        let command = self.command(script, &[])?;
+        match (profile_digest(&command), proof.profile.as_deref()) {
+            (Some(now), Some(proven)) if now == proven => Ok(command),
+            _ => Err(AppError::Other(
+                "Not run: this command's sandbox profile isn't the one the boundary test proved.".into(),
+            )),
+        }
+    }
+
     /// Prove the boundary (#1318): run the probes under the exact profile
     /// and environment the stages get ([`Self::command`], in the C locale
     /// so the refusals read the same everywhere), each with its own time
@@ -221,14 +240,26 @@ impl Boundary {
     /// whose profile differs from the first one's counts as unproven.
     /// Never errors: anything that goes wrong leaves the proof unproven.
     pub fn self_test(&self) -> BoundaryProof {
-        self.self_test_with(&System::default())
+        self.self_test_with(&System::default(), None)
     }
 
-    /// [`Self::self_test`] with the outside checks given.
-    fn self_test_with(&self, outside: &dyn Outside) -> BoundaryProof {
+    /// [`Self::self_test`] that `stop` cancels (#1318, B2: the director's
+    /// Stop while a First build proves its boundary): the probe in flight is
+    /// killed with its process group, the probes after it don't run, and
+    /// the proof comes back unproven.
+    pub fn self_test_until(&self, stop: &std::sync::atomic::AtomicBool) -> BoundaryProof {
+        self.self_test_with(&System::default(), Some(stop))
+    }
+
+    /// [`Self::self_test`] with the outside checks given, stopped by `stop`.
+    fn self_test_with(&self, outside: &dyn Outside, stop: Option<&std::sync::atomic::AtomicBool>) -> BoundaryProof {
         let at = now();
         let mut profile: Option<String> = None;
+        let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
         let probes = run_probes(&self.workspace, &self.keys_dir, outside, |probe, args| {
+            if stopped() {
+                return Err("the director stopped the test".to_string());
+            }
             let mut command = self.command(probe.script(), args).map_err(|e| e.to_string())?;
             command.env("LC_ALL", "C");
             let digest = profile_digest(&command).ok_or_else(|| "the sandbox profile wasn't found on the command".to_string())?;
@@ -238,7 +269,7 @@ impl Boundary {
             if profile.is_none() {
                 profile = Some(digest);
             }
-            run_probe_process(command, PROBE_TIMEOUT)
+            run_probe_process_until(command, PROBE_TIMEOUT, stop)
         });
         BoundaryProof { probes, at, profile }
     }
@@ -780,7 +811,17 @@ pub(crate) fn loopback_proxy(scutil: &str) -> Option<String> {
 
 /// Run one probe process with a time limit: its own process group, killed
 /// whole at the limit, stdin closed, stdout and stderr kept.
-pub(crate) fn run_probe_process(mut command: Command, timeout: Duration) -> Result<ProbeRun, String> {
+pub(crate) fn run_probe_process(command: Command, timeout: Duration) -> Result<ProbeRun, String> {
+    run_probe_process_until(command, timeout, None)
+}
+
+/// [`run_probe_process`], killed the same way as soon as `stop` is set (it
+/// then reads as timed out).
+pub(crate) fn run_probe_process_until(
+    mut command: Command,
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ProbeRun, String> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -792,6 +833,7 @@ pub(crate) fn run_probe_process(mut command: Command, timeout: Duration) -> Resu
     let timed_out = loop {
         match child.try_wait() {
             Ok(Some(_)) => break false,
+            Ok(None) if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) => break true,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) | Err(_) => break true,
         }

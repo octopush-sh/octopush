@@ -44,4 +44,17 @@ describe("JournalItems", () => {
     expect(rows[3].className).not.toContain("border-l");
     expect(rows[3].textContent).toContain("Sub-agent report");
   });
+  it("marks a First build's own decisions and its boundary's refusals (#1318)", () => {
+    const c = renderItems([
+      { kind: "notice", text: "continued on its own · the review gave no verdict", firstBuild: "continued" },
+      { kind: "notice", text: "refused by the sandbox · read ~/.ssh/config", firstBuild: "refused" },
+      { kind: "notice", text: "budget reached" },
+    ]);
+    const continued = c.querySelector('[data-first-build="continued"]');
+    expect(continued?.textContent).toBe("continued on its own · the review gave no verdict");
+    expect(continued?.querySelector('[title="A decision the build made on its own"]')).not.toBeNull();
+    expect(c.querySelector('[data-first-build="refused"]')?.className).toContain("text-octo-sage");
+    // Any other notice keeps the brass eyebrow.
+    expect(c.firstElementChild?.lastElementChild?.className).toContain("text-octo-brass");
+  });
 });

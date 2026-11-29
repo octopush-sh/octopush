@@ -3,6 +3,7 @@
 // (live + archived attempts) and the Talk crew journal, so every journal in
 // the app reads identically.
 import type { ReactElement } from "react";
+import { Route } from "lucide-react";
 import type { LiveEntry } from "../../lib/ipc";
 import { iconForTool } from "../../lib/roleIcons";
 
@@ -19,6 +20,25 @@ export function buildJournalItems(entries: LiveEntry[]): ReactElement[] {
     const e = entries[i];
     if (e.kind === "text") {
       items.push(<div key={i} data-parent={e.parent} className={nested(e, "octo-rise-in text-octo-sage")}>{e.text}</div>);
+    } else if (e.kind === "notice" && e.firstBuild === "continued") {
+      // A decision a First build made on its own (#1318): part of its audit
+      // trail, not an alarm.
+      items.push(
+        <div key={i} data-parent={e.parent} data-first-build="continued" className={nested(e, "octo-rise-in flex items-baseline gap-2 font-mono text-[11px] text-octo-sage")}>
+          <span className="translate-y-[1px] shrink-0 text-octo-mute" title="A decision the build made on its own">
+            <Route size={11} strokeWidth={1.75} aria-label="A decision the build made on its own" />
+          </span>
+          <span className="min-w-0">{e.text}</span>
+        </div>,
+      );
+    } else if (e.kind === "notice" && (e.firstBuild === "refused" || e.firstBuild === "ended")) {
+      // What the first-build boundary refused, and why the build stopped
+      // running on its own: plain sage lines.
+      items.push(
+        <div key={i} data-parent={e.parent} data-first-build={e.firstBuild} className={nested(e, `octo-rise-in text-octo-sage ${e.firstBuild === "refused" ? "font-mono text-[11px]" : "text-[12px]"}`)}>
+          {e.text}
+        </div>,
+      );
     } else if (e.kind === "notice") {
       items.push(<div key={i} data-parent={e.parent} className={nested(e, "octo-rise-in font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass")}>{e.text}</div>);
     } else if (e.kind === "tool") {

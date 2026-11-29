@@ -8,6 +8,7 @@ import { render, screen, fireEvent, act } from "@testing-library/react";
 vi.mock("../lib/ipc", () => ({ ipc: {} }));
 
 import { useMissionsStore } from "../stores/missionsStore";
+import { useFirstBuildStore } from "../stores/firstBuildStore";
 import { HeaderSandbox, SANDBOX_TITLES } from "./HeaderSandbox";
 
 const setExecIsolation = vi.fn();
@@ -99,5 +100,18 @@ describe("HeaderSandbox", () => {
   it("shows nothing without a mission", () => {
     render(<HeaderSandbox missionId={null} execIsolation="sandbox" gitIsolation={null} />);
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("says that turning it off ends a first build that runs on its own (#1318)", () => {
+    useMissionsStore.setState({ missionByWorkspaceId: { w1: { id: "m1" } as never } });
+    useFirstBuildStore.getState().note("r1", "w1", true);
+    mount("sandbox");
+    fireEvent.click(screen.getByRole("button", { name: "Sandbox on" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("This also ends the unattended first build: every next stage will wait for you.");
+    fireEvent.click(screen.getByRole("button", { name: "Keep the sandbox" }));
+    // Once its posture ended, the dialog says nothing of it.
+    act(() => useFirstBuildStore.getState().note("r1", "w1", false));
+    fireEvent.click(screen.getByRole("button", { name: "Sandbox on" }));
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("first build");
   });
 });
