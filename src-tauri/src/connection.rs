@@ -1611,9 +1611,7 @@ mod tests {
     #[test]
     fn a_reason_never_echoes_the_key() {
         let key = "sk-proj-abcdefghijklmnopqrstuvwxyzWXYZ";
-        let openai = format!(
-            r#"{{"error":{{"message":"Incorrect API key provided: sk-proj-********************WXYZ. You can find your API key at https://platform.example/keys.","type":"invalid_request_error","code":"invalid_api_key"}}}}"#
-        );
+        let openai = r#"{"error":{"message":"Incorrect API key provided: sk-proj-********************WXYZ. You can find your API key at https://platform.example/keys.","type":"invalid_request_error","code":"invalid_api_key"}}"#.to_string();
         let reason = provider_reason(&openai, key).unwrap();
         assert!(!reason.contains("WXYZ") && !reason.contains("sk-"), "{reason}");
         assert!(reason.starts_with("Incorrect API key provided: …"), "{reason}");
@@ -1755,7 +1753,7 @@ mod tests {
             self.0.iter().find(|(_, m, _)| *m == model).map(|(_, _, t)| t.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
         }
         fn tagged(&self, provider: &str, tag: &str) -> Option<String> {
-            self.0.iter().find(|(p, _, t)| *p == provider && t.iter().any(|x| *x == tag)).map(|(_, m, _)| m.to_string())
+            self.0.iter().find(|(p, _, t)| *p == provider && t.contains(&tag)).map(|(_, m, _)| m.to_string())
         }
         fn first_model(&self, provider: &str) -> Option<String> {
             self.0.iter().find(|(p, _, _)| *p == provider).map(|(_, m, _)| m.to_string())
