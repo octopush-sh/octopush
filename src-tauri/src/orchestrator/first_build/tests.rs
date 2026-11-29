@@ -730,7 +730,8 @@ async fn the_sandbox_turned_off_ends_the_posture_before_the_next_stage() {
 #[tokio::test]
 async fn a_posture_ended_mid_run_parks_at_the_next_stage() {
     // "Take it step by step" while Scaffold runs.
-    let db_slot: Arc<Mutex<Option<(Arc<Mutex<Db>>, String)>>> = Arc::new(Mutex::new(None));
+    type Slot = Arc<Mutex<Option<(Arc<Mutex<Db>>, String)>>>;
+    let db_slot: Slot = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&db_slot);
     let d = first_build(
         2.0,

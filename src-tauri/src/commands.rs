@@ -2970,6 +2970,7 @@ pub async fn list_repo_crews(workspace_path: String) -> AppResult<Vec<crate::cre
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_run(
     state: State<'_, AppState>,
     workspace_id: String,
