@@ -57,6 +57,19 @@ describe("what the card offers and what one click may run", () => {
     expect(primaryRecipe(report({ saved: cli, inferred: [vite] }))).toBe(cli);
   });
 
+  it("offers a template's promised recipe before the inferred ones, never on one click unless it is a page (#1320)", () => {
+    const api: RunRecipe = { kind: "web-dev", label: "REST API", command: "npm run dev", cwd: ".", port: "workspace", evidence: [] };
+    const r = report({ expected: api, inferred: [vite] });
+    expect(primaryRecipe(r)).toBe(api);
+    // Not chosen here, so it goes through the dialog, like any recipe.
+    expect(oneClick(api, r)).toBeNull();
+    // The user's own choice still comes first.
+    expect(primaryRecipe(report({ saved: cli, expected: api, inferred: [vite] }))).toBe(cli);
+    // A promised static page runs no command: the same one-click terms as any page.
+    const landing = { ...page, label: "Landing page" };
+    expect(oneClick(landing, report({ expected: landing }))).toBe("automatic");
+  });
+
   it("runs on one click only what is kept, or a static page, never a suggestion", () => {
     const r = report({ inferred: [vite, page] });
     expect(oneClick(vite, r)).toBeNull();

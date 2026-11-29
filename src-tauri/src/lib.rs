@@ -69,6 +69,7 @@ pub mod updater;
 pub mod token_engine;
 pub mod transcripts;
 pub mod perf;
+pub mod project_template;
 pub mod issue_tracker;
 pub mod github;
 pub mod orchestrator;
@@ -230,6 +231,7 @@ pub fn run() {
             commands::open_project,
             commands::list_recent_projects,
             commands::create_project,
+            commands::list_project_templates,
             commands::ensure_sketchbook,
             commands::sketchbook_path,
             commands::claim_genesis_rename,

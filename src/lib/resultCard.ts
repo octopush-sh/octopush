@@ -9,8 +9,8 @@ import { formatUsd } from "./cost";
 import { recipeChoices, recipeOrigin, sameRecipe, type RecipeKind, type RecipeReport, type RunRecipe } from "./runRecipe";
 
 /** The recipe the card offers: the dialog's first choice (the one chosen in
- *  Octopush, else the first inferred, else the repo's suggestion, else the
- *  `unknown` one). */
+ *  Octopush, else the one the project's template promised (#1320), else the
+ *  first inferred, else the repo's suggestion, else the `unknown` one). */
 export function primaryRecipe(report: RecipeReport | null): RunRecipe | null {
   if (!report) return null;
   return recipeChoices(report)[0] ?? null;

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { ipc } from "../lib/ipc";
 import { beginMembershipLoad, type MembershipLoad } from "../lib/membershipGuard";
 import type { ProjectInfo } from "../lib/types";
+import type { TemplateChoice } from "../lib/projectTemplate";
 
 /**
  * `rows` in the order the backend lists them once `ids` is stored: pinned
@@ -93,7 +94,8 @@ interface ProjectState {
   error: string | null;
 
   open: (path: string) => Promise<void>;
-  create: (path: string, name: string, task?: string | null) => Promise<void>;
+  /** With a template (#1320), only its id and the user's words go. */
+  create: (path: string, name: string, task?: string | null, template?: TemplateChoice | null) => Promise<void>;
   loadRecent: () => Promise<void>;
   loadClosed: () => Promise<void>;
   closeProject: (id: string) => Promise<void>;
@@ -130,10 +132,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  create: async (path, name, task) => {
+  create: async (path, name, task, template) => {
     set({ loading: true, error: null });
     try {
-      const project = await ipc.createProject(path, name, task);
+      const project = await ipc.createProject(path, name, task, template);
       set({ current: project, loading: false });
     } catch (e) {
       set({ error: String(e), loading: false });

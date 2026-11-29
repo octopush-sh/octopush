@@ -1,0 +1,33 @@
+{
+  "octotemplate": 1,
+  "id": "data-script",
+  "name": "Data script",
+  "endsWith": "a report from sample data",
+  "icon": "table",
+  "question": "What should the report show?",
+  "sampleSubject": "sales by category and by month, and the best-selling product",
+  "brief": "Build a small script that reads the sample data in data/sample.csv and prints the report the subject below asks for.\n\n{{subject}}\n\ndata/sample.csv is already in the project: 40 invented orders, one per row, with the columns order_id, date, category, product, quantity and unit_price. Don't change it and don't invent other data. Print the report to standard output as aligned plain-text tables, with totals where they help, and say in the README what each table shows.",
+  "variants": [
+    {
+      "needs": [
+        "node"
+      ],
+      "stack": "Node.js with its built-in modules only. The script reads the CSV itself.",
+      "requires": "A package.json with no dependencies whose \"report\" script is exactly node report.js, and the script in report.js. It reads data/sample.csv from the project root and exits 0.",
+      "previewKind": "output",
+      "recipe": {
+        "version": 1,
+        "kind": "cli",
+        "label": "Data report",
+        "command": "npm run report",
+        "cwd": "."
+      },
+      "files": [
+        {
+          "path": "data/sample.csv",
+          "content": "order_id,date,category,product,quantity,unit_price\n1001,2026-01-05,Kitchen,Bread knife,2,18.00\n1002,2026-01-26,Books,Cookbook,6,22.00\n1003,2026-01-07,Stationery,Desk planner,1,12.00\n1004,2026-01-24,Books,Field guide,1,16.00\n1005,2026-01-13,Books,Cookbook,2,22.00\n1006,2026-01-26,Stationery,Pen set,6,7.00\n1007,2026-01-24,Books,Field guide,5,16.00\n1008,2026-02-13,Books,Atlas,6,30.00\n1009,2026-02-13,Garden,Trowel,4,9.50\n1010,2026-02-03,Garden,Plant pot,3,6.00\n1011,2026-02-01,Books,Cookbook,2,22.00\n1012,2026-02-18,Stationery,Desk planner,2,12.00\n1013,2026-02-15,Kitchen,Teapot,4,24.00\n1014,2026-02-18,Kitchen,Teapot,1,24.00\n1015,2026-03-27,Kitchen,Teapot,4,24.00\n1016,2026-03-13,Books,Atlas,6,30.00\n1017,2026-03-15,Kitchen,Mug,1,8.50\n1018,2026-03-02,Kitchen,Bread knife,1,18.00\n1019,2026-03-08,Garden,Plant pot,4,6.00\n1020,2026-03-09,Garden,Watering can,6,15.00\n1021,2026-04-21,Stationery,Notebook,1,4.50\n1022,2026-04-27,Kitchen,Teapot,5,24.00\n1023,2026-04-25,Garden,Watering can,3,15.00\n1024,2026-04-14,Stationery,Pen set,4,7.00\n1025,2026-04-12,Kitchen,Bread knife,1,18.00\n1026,2026-04-10,Books,Cookbook,4,22.00\n1027,2026-04-02,Garden,Trowel,2,9.50\n1028,2026-05-01,Kitchen,Bread knife,2,18.00\n1029,2026-05-08,Kitchen,Mug,1,8.50\n1030,2026-05-16,Garden,Plant pot,2,6.00\n1031,2026-05-06,Kitchen,Bread knife,2,18.00\n1032,2026-05-26,Books,Cookbook,6,22.00\n1033,2026-05-07,Kitchen,Teapot,1,24.00\n1034,2026-05-06,Kitchen,Mug,3,8.50\n1035,2026-06-25,Stationery,Desk planner,5,12.00\n1036,2026-06-07,Kitchen,Mug,4,8.50\n1037,2026-06-18,Books,Cookbook,2,22.00\n1038,2026-06-10,Stationery,Pen set,2,7.00\n1039,2026-06-23,Stationery,Pen set,1,7.00\n1040,2026-06-03,Stationery,Pen set,6,7.00\n"
+        }
+      ]
+    }
+  ]
+}
