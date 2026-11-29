@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 // `stored`, when set, replaces the catalog listProviders returns.
-const { detect, stored, gpt4o } = vi.hoisted(() => ({
+const { detect, stored, gpt4o, saveProviders } = vi.hoisted(() => ({
   detect: vi.fn(async () => null as unknown),
+  saveProviders: vi.fn(async (_providers: unknown[]) => {}),
   stored: [] as unknown[],
   gpt4o: { id: "gpt-4o", displayName: "GPT-4o", inputCostPerM: 2.5, outputCostPerM: 10, maxContext: 128000 },
 }));
@@ -24,6 +25,8 @@ vi.mock("../../lib/ipc", () => ({
       { name: "openai", apiBase: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", models: [], enabled: true, protocol: "openai-compatible", local: false },
     ]),
     getSettings: vi.fn(async () => ({})),
+    saveSettings: vi.fn(async () => {}),
+    saveProviders,
     detectConnections: detect,
   },
 }));
@@ -101,12 +104,49 @@ describe("ModelsPane — a stored entry under a builtin's id (#1337)", () => {
     stored.length = 0;
   });
 
-  it("says plainly that the builtin takes its calls and price", async () => {
+  it("says plainly that the builtin takes its calls and price, and offers the way out", async () => {
     stored.push(gateway("gpt-4o"), withOpenAi(true));
     const { container } = render(<ModelsPane />);
     const line = await screen.findByText("Set aside: OpenAI ships gpt-4o, so its calls and price are OpenAI's.");
-    expect(line).toHaveAttribute("data-tour", "settings-models-shadowed");
+    expect(line.parentElement).toHaveAttribute("data-tour", "settings-models-shadowed");
     expect(container.querySelectorAll('[data-tour="settings-models-shadowed"]')).toHaveLength(1);
+    const out = screen.getByRole("button", { name: "Send them to Corp-gateway instead" });
+    expect(out).toHaveAttribute("data-tour", "settings-models-route-here");
+    expect(line.parentElement).toContainElement(out);
+  });
+
+  it("sends the id through the gateway once saved, and gives it back", async () => {
+    saveProviders.mockClear();
+    stored.push(gateway("gpt-4o"), withOpenAi(true));
+    const { container } = render(<ModelsPane />);
+    fireEvent.click(await screen.findByRole("button", { name: "Send them to Corp-gateway instead" }));
+    expect(await screen.findByText("Corp-gateway takes gpt-4o's calls and price, not OpenAI.")).toBeInTheDocument();
+    expect(container.querySelector('[data-tour="settings-models-shadowed"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveProviders).toHaveBeenCalledTimes(1));
+    const saved = saveProviders.mock.calls[0][0] as { name: string; routesBuiltinIds?: string[] }[];
+    expect(saved.find((p) => p.name === "corp-gateway")?.routesBuiltinIds).toEqual(["gpt-4o"]);
+    expect(saved.find((p) => p.name === "openai")?.routesBuiltinIds).toBeUndefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Give them back to OpenAI" }));
+    expect(await screen.findByText("Set aside: OpenAI ships gpt-4o, so its calls and price are OpenAI's.")).toBeInTheDocument();
+  });
+
+  it("shows a stored choice as the gateway's, and drops it with the model", async () => {
+    saveProviders.mockClear();
+    stored.push({ ...gateway("gpt-4o"), routesBuiltinIds: ["gpt-4o"] }, withOpenAi(true));
+    const { container } = render(<ModelsPane />);
+    const line = await screen.findByText("Corp-gateway takes gpt-4o's calls and price, not OpenAI.");
+    expect(line.parentElement).toHaveAttribute("data-tour", "settings-models-routed");
+    expect(container.querySelector('[data-tour="settings-models-shadowed"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove model gpt-4o" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove model" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveProviders).toHaveBeenCalledTimes(1));
+    const saved = saveProviders.mock.calls[0][0] as { name: string; models: unknown[]; routesBuiltinIds?: string[] }[];
+    const gw = saved.find((p) => p.name === "corp-gateway");
+    expect(gw?.models).toEqual([]);
+    expect(gw && "routesBuiltinIds" in gw).toBe(false);
   });
 
   it("says nothing while the builtin is off, or for an id no builtin ships", async () => {

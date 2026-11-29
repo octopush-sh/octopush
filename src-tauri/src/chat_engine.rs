@@ -4158,7 +4158,7 @@ pub(crate) fn build_llm_tools() -> Vec<LlmTool> {
 /// Returns `(provider_impl, api_base, optional_api_key)`.
 pub(crate) fn resolve_provider(model: &str) -> AppResult<(Box<dyn LlmProvider>, String, Option<String>)> {
     let router = ProviderRouter::load()?;
-    let (provider_cfg, _model_info) = router.find_model(model)
+    let (provider_cfg, model_info) = router.find_model(model)
         .ok_or_else(|| AppError::Other(format!(
             "Unknown model: {model}. Configure it in Settings · Models & Providers."
         )))?;
@@ -4170,10 +4170,8 @@ pub(crate) fn resolve_provider(model: &str) -> AppResult<(Box<dyn LlmProvider>, 
 
     // Require key for non-local providers.
     if !provider_cfg.local && key.is_none() {
-        return Err(AppError::Other(format!(
-            "{} API key not configured. Open Settings · Models & Providers.",
-            provider_cfg.name
-        )));
+        let set_aside = router.set_aside_for(&provider_cfg.name, &model_info.id);
+        return Err(AppError::Other(missing_key_message(&provider_cfg.name, &model_info.id, set_aside)));
     }
 
     let impl_: Box<dyn LlmProvider> = match provider_cfg.protocol.as_str() {
@@ -4183,6 +4181,18 @@ pub(crate) fn resolve_provider(model: &str) -> AppResult<(Box<dyn LlmProvider>, 
     };
 
     Ok((impl_, api_base, key))
+}
+
+/// Why a call to `provider` can't go out: it has no key. When `set_aside`,
+/// a provider of the user's that lists the same `model` but is set aside for
+/// the builtin (#1337), the message names where to send it instead. Pure.
+pub(crate) fn missing_key_message(provider: &str, model: &str, set_aside: Option<&str>) -> String {
+    match set_aside {
+        Some(other) => format!(
+            "{provider} API key not configured. {other} also lists {model}: send it there from its row in Settings · Models & Providers."
+        ),
+        None => format!("{provider} API key not configured. Open Settings · Models & Providers."),
+    }
 }
 
 /// Ledger origin of the director's own rounds in a Talk thread.

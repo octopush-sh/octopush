@@ -20,13 +20,17 @@ import { ModelTiersSection } from "./ModelTiersSection";
 import { ConnectRows } from "../connect/ConnectRows";
 import { useConnectionStore } from "../../stores/connectionStore";
 import type { KeyCheck, KeyProvider } from "../../lib/ipc";
-import { reservedModelIds, shadowedBy } from "../../lib/builtinModelIds";
+import { builtinRival, reservedModelIds, withRoute } from "../../lib/builtinModelIds";
 
 const BUILTIN_PROVIDER_NAMES = new Set(["anthropic", "openai", "deepseek", "ollama"]);
 
 // The canonical quiet icon button (docs/design-system.md, "One canonical chrome per concept").
 const QUIET_ICON_BUTTON =
   "flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+
+// The phrase on a model row's set-aside line (#1337): quiet serif, ivory on hover.
+const ROUTE_BUTTON =
+  "ml-2 rounded font-serif text-[12px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
 type Snapshot = string; // stable serialization of { providers, keys, baseUrls }
 
@@ -200,8 +204,10 @@ export function ModelsPane() {
     if (!selected) return;
     if (modelDialog?.mode === "edit") {
       const prevId = modelDialog.model.id;
+      // A renamed entry no longer carries the old id's route.
+      const base = prevId === m.id ? selected : withRoute(selected, prevId, false);
       patchProvider(selected.name, {
-        ...selected,
+        ...base,
         models: selected.models.map((x) => (x.id === prevId ? m : x)),
       });
     } else {
@@ -211,7 +217,7 @@ export function ModelsPane() {
   }
 
   function removeModel(id: string) {
-    if (selected) patchProvider(selected.name, { ...selected, models: selected.models.filter((m) => m.id !== id) });
+    if (selected) patchProvider(selected.name, { ...withRoute(selected, id, false), models: selected.models.filter((m) => m.id !== id) });
     setConfirmRemoveModelId(null);
   }
 
@@ -293,7 +299,8 @@ export function ModelsPane() {
               onRemoveModel={(id) => setConfirmRemoveModelId(id)}
               onResetToDefaults={() => void resetToDefaults()}
               onRemoveProvider={() => setConfirmRemoveProvider(selected.name)}
-              shadowOwner={(id) => (defaults ? shadowedBy(providers, defaults, selected.name, id) : null)}
+              rivalOf={(id) => (defaults ? builtinRival(providers, defaults, selected.name, id) : null)}
+              onRoute={(id, on) => patchProvider(selected.name, withRoute(selected, id, on))}
             />
           ) : (
             <div className="font-serif text-[13px] text-octo-mute">No providers configured.</div>
@@ -442,12 +449,16 @@ function ProviderDetail({
   onRemoveModel,
   onResetToDefaults,
   onRemoveProvider,
-  shadowOwner,
+  rivalOf,
+  onRoute,
 }: {
   provider: ProviderConfig;
   isBuiltin: boolean;
-  /** The builtin a model of this provider is set aside for, if any (#1337). */
-  shadowOwner: (modelId: string) => string | null;
+  /** The builtin that also ships a model of this provider's, and whether
+   *  the user sends that id here anyway (#1337). */
+  rivalOf: (modelId: string) => { owner: string; routed: boolean } | null;
+  /** Send `modelId` through this provider (`on`) or give it back to the builtin. */
+  onRoute: (modelId: string, on: boolean) => void;
   apiKey: string;
   baseUrl: string;
   showKey: boolean;
@@ -558,7 +569,8 @@ function ProviderDetail({
           // brings none of its own, and its quiet actions show on hover or focus.
           <ul data-tour="settings-models-list" className="divide-y divide-octo-hairline">
             {provider.models.map((m) => {
-              const owner = shadowOwner(m.id);
+              const rival = rivalOf(m.id);
+              const here = displayProviderName(provider.name);
               return (
               <li
                 key={m.id}
@@ -572,10 +584,27 @@ function ProviderDetail({
                   <span className="octo-tabular ml-2 font-mono text-[9px] text-octo-mute">
                     {m.unpriced ? "unpriced" : `$${m.inputCostPerM}/${m.outputCostPerM}`} · {formatContextTokens(m.maxContext)} ctx
                   </span>
-                  {/* A stored entry under a builtin's id (#1337): kept, but the builtin takes its calls. */}
-                  {owner && (
+                  {/* A stored entry under a builtin's id (#1337): kept, but the
+                      builtin takes its calls unless the user sends them here. */}
+                  {rival && !rival.routed && (
                     <div data-tour="settings-models-shadowed" className="octo-fade-in mt-0.5 text-[11px] leading-[1.5] text-octo-warning">
-                      {`Set aside: ${displayProviderName(owner)} ships ${m.id}, so its calls and price are ${displayProviderName(owner)}'s.`}
+                      <span>{`Set aside: ${displayProviderName(rival.owner)} ships ${m.id}, so its calls and price are ${displayProviderName(rival.owner)}'s.`}</span>
+                      <button
+                        type="button"
+                        data-tour="settings-models-route-here"
+                        onClick={() => onRoute(m.id, true)}
+                        className={ROUTE_BUTTON}
+                      >
+                        {`Send them to ${here} instead`}
+                      </button>
+                    </div>
+                  )}
+                  {rival?.routed && (
+                    <div data-tour="settings-models-routed" className="octo-fade-in mt-0.5 text-[11px] leading-[1.5] text-octo-sage">
+                      <span>{`${here} takes ${m.id}'s calls and price, not ${displayProviderName(rival.owner)}.`}</span>
+                      <button type="button" onClick={() => onRoute(m.id, false)} className={ROUTE_BUTTON}>
+                        {`Give them back to ${displayProviderName(rival.owner)}`}
+                      </button>
                     </div>
                   )}
                 </div>

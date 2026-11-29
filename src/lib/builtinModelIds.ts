@@ -1,6 +1,7 @@
 // Builtin model ids a provider of the user's may not take (#1337). The
 // backend ranks a builtin provider first for its own ids
-// (`ProviderRouter::shadowed_by`) and refuses a new entry under one on save
+// (`ProviderRouter::shadowed_by`) unless the user sends one through their
+// provider (`routesBuiltinIds`), and refuses a new entry under one on save
 // (`refuse_new_builtin_duplicates`); these mirror both for Settings › Models.
 import type { ProviderConfig } from "./types";
 
@@ -18,19 +19,32 @@ export function reservedModelIds(defaults: ProviderConfig[], provider: string): 
   return out;
 }
 
-/** The builtin whose model `modelId`, listed by `provider`, would shadow, if
- *  any: another provider that ships that exact id, is on and still lists it.
- *  Its calls and price go to that builtin; the entry stays as stored. */
-export function shadowedBy(
+/** How a builtin's id stands on `provider`'s entry under it: set aside for
+ *  the builtin that ships it (`routed: false`), or sent through `provider`
+ *  by the user's choice (`routed: true`). `null` when no other builtin that
+ *  is on lists that exact id. */
+export function builtinRival(
   providers: ProviderConfig[],
   defaults: ProviderConfig[],
   provider: string,
   modelId: string,
-): string | null {
+): { owner: string; routed: boolean } | null {
   const owner = defaults.find((d) => d.name !== provider && d.models.some((m) => m.id === modelId));
   if (!owner) return null;
   const live = providers.find((p) => p.name === owner.name);
-  return live?.enabled && live.models.some((m) => m.id === modelId) ? owner.name : null;
+  if (!live?.enabled || !live.models.some((m) => m.id === modelId)) return null;
+  const self = providers.find((p) => p.name === provider);
+  return { owner: owner.name, routed: self?.routesBuiltinIds?.includes(modelId) ?? false };
+}
+
+/** `p` with `modelId` sent through it (`on`) or given back to the builtin;
+ *  the field is dropped once empty, as the backend writes it. */
+export function withRoute(p: ProviderConfig, modelId: string, on: boolean): ProviderConfig {
+  const rest = (p.routesBuiltinIds ?? []).filter((x) => x !== modelId);
+  const next = on ? [...rest, modelId] : rest;
+  const base = { ...p };
+  delete base.routesBuiltinIds;
+  return next.length ? { ...base, routesBuiltinIds: next } : base;
 }
 
 /** Why `id` can't be added: the same words the backend and the connect panel use. */

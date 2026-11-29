@@ -34,6 +34,15 @@ pub struct ProviderConfig {
     /// Affects the UI: no API key field, base URL is editable.
     #[serde(default)]
     pub local: bool,
+
+    /// Builtin model ids the user sends through this provider anyway
+    /// (#1337): Settings › Models' "Send them to … instead" on an entry set
+    /// aside for the builtin that ships the id. [`ProviderRouter::shadowed_by`]
+    /// sets no listed id aside. The user's own choice: no load migration
+    /// writes it, so it lasts. Additive: absent in older files, written only
+    /// when set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes_builtin_ids: Vec<String>,
 }
 
 fn default_protocol() -> String {
@@ -365,15 +374,38 @@ impl ProviderRouter {
     }
 
     /// The builtin provider whose model `m`, listed by `p`, would shadow:
-    /// another provider than `p` that ships `m`'s id, is on and still lists
-    /// it. A custom provider stored before #1335 can list `gpt-4o`; ranked
+    /// another provider than `p` that ships `m`'s id, is on and lists it.
+    /// A custom provider stored before #1335 can list `gpt-4o`; ranked
     /// first, it took OpenAI's calls and kept its own price. Nothing on disk
-    /// changes: such an entry is only looked up after the builtin. A
-    /// builtin that is off shadows nothing, so the entry keeps its calls.
+    /// changes: such an entry is only looked up after the builtin, unless
+    /// the user sends the id through `p` ([`ProviderConfig::routes_builtin_ids`],
+    /// set from the entry's row in Settings › Models).
     pub fn shadowed_by(&self, p: &ProviderConfig, m: &ModelInfo) -> Option<&str> {
+        let owner = self.builtin_rival(p, m)?;
+        (!p.routes_builtin_ids.iter().any(|x| *x == m.id)).then_some(owner)
+    }
+
+    /// The builtin provider other than `p` that ships `m`'s id, is on and
+    /// lists it, whether or not the user sends the id through `p`.
+    fn builtin_rival(&self, p: &ProviderConfig, m: &ModelInfo) -> Option<&'static str> {
         let owner = builtin_owner(&m.id)?;
         let o = self.providers.get(owner).filter(|o| o.name != p.name && o.enabled)?;
         o.models.iter().any(|x| x.id == m.id).then_some(owner)
+    }
+
+    /// A provider other than `owner` whose entry under `model_id` is set
+    /// aside for `owner`: where the user could send that id instead. First
+    /// by name, so the answer is stable.
+    pub fn set_aside_for(&self, owner: &str, model_id: &str) -> Option<&str> {
+        let mut names: Vec<&str> = self
+            .providers
+            .values()
+            .filter(|p| p.name != owner && p.enabled)
+            .filter(|p| p.models.iter().any(|m| m.id == model_id && self.shadowed_by(p, m) == Some(owner)))
+            .map(|p| p.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.first().copied()
     }
 
     /// The provider named by a `provider/model` id prefix (LiteLLM style,
@@ -921,6 +953,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "anthropic".into(),
             local: false,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1022,6 +1055,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "openai-compatible".into(),
             local: false,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1068,6 +1102,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "openai-compatible".into(),
             local: false,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1130,6 +1165,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "openai-compatible".into(),
             local: true,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1398,8 +1434,27 @@ mod tests {
         let openai = &router.providers["openai"];
         assert!(openai.models.iter().all(|m| router.shadowed_by(openai, m).is_none()));
 
-        // A builtin that is off, or one whose stored list dropped the id,
-        // shadows nothing: the gateway keeps its calls.
+        assert_eq!(router.set_aside_for("openai", "gpt-4o"), Some("corp-gateway"));
+        assert_eq!(router.set_aside_for("openai", "house-model"), None);
+
+        // The user sends gpt-4o through the gateway: it takes the calls and
+        // its own price, the normalized lookup too; house-model is unchanged.
+        let mut routed = map.clone();
+        routed.get_mut("corp-gateway").unwrap().routes_builtin_ids = vec!["gpt-4o".into()];
+        let r = ProviderRouter::from_map(routed);
+        let (p, m) = r.find_model("gpt-4o").unwrap();
+        assert_eq!((p.name.as_str(), m.input_cost_per_m), ("corp-gateway", 1.5));
+        assert_eq!(r.find_model("openai/gpt-4o").unwrap().0.name, "corp-gateway");
+        assert_eq!(r.set_aside_for("openai", "gpt-4o"), None);
+        let gw = &r.providers["corp-gateway"];
+        assert_eq!(r.shadowed_by(gw, &gw.models[0]), None);
+        // The choice is the gateway's own: listing the id on OpenAI does nothing.
+        let mut wrong = map.clone();
+        wrong.get_mut("openai").unwrap().routes_builtin_ids = vec!["gpt-4o".into()];
+        assert_eq!(ProviderRouter::from_map(wrong).find_model("gpt-4o").unwrap().0.name, "openai");
+
+        // A catalog whose builtin is stored off, or without the id, has no
+        // rival for the entry, so it isn't set aside.
         let mut off = map.clone();
         off.get_mut("openai").unwrap().enabled = false;
         assert_eq!(ProviderRouter::from_map(off).find_model("gpt-4o").unwrap().0.name, "corp-gateway");

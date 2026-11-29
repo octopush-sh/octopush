@@ -1237,6 +1237,10 @@ export interface ProviderConfig {
   enabled: boolean;
   protocol: string; // "anthropic" | "openai-compatible"
   local: boolean;
+  /** Builtin model ids the user sends through this provider anyway (#1337):
+   *  its entry under such an id is not set aside for the builtin. Absent
+   *  when there is none. */
+  routesBuiltinIds?: string[];
 }
 
 export type TaskType =
