@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { TemplateChoice } from "../lib/projectTemplate";
+import type { GenesisStart } from "../lib/genesis";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { Folder, Globe, Sparkles } from "lucide-react";
@@ -14,7 +15,14 @@ interface Props {
   onBack: () => void;
   /** Prompt genesis from the wizard: describe → a project is born + a crew is
    *  staged. Location comes from the wizard's own field. */
-  onGenesis: (prompt: string, name: string, location: string, model: string | null, template: TemplateChoice | null) => void;
+  onGenesis: (
+    prompt: string,
+    name: string,
+    location: string,
+    model: string | null,
+    template: TemplateChoice | null,
+    start: GenesisStart,
+  ) => void;
   /** "Think it through first" from the wizard — open the Sketchbook. */
   onSketch: (prompt: string) => void;
 }
@@ -751,14 +759,14 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
               What do you want to build?
             </h1>
             <p className="mt-3 max-w-[48ch] text-[13px] leading-[1.6] text-octo-sage">
-              A project is born from your prompt and a crew is staged to build it — you direct every gate.
+              A project is born from your prompt, and a crew builds its first slice.
             </p>
 
             <div className="mt-8 max-w-[520px] space-y-5">
               <GenesisPrompt
                 loading={createLoading}
-                onSubmit={(prompt, name, model, template) =>
-                  onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model, template)
+                onSubmit={(prompt, name, model, template, start) =>
+                  onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model, template, start)
                 }
                 onSketch={onSketch}
               />

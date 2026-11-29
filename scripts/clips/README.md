@@ -69,6 +69,7 @@ with `scenario:` (default: `default`).
 |---|---|
 | `default` | Signed-in Pro user · project "octopush" with workspaces `main` and `run-history-sync` (active, Talk mode) · a finished 4-stage Direct run ($0.41 vs $1.87 baseline) · a 3-message Talk thread · Anthropic, OpenAI and Ollama configured. |
 | `empty` | Fresh install — no projects (Welcome screen), signed out, free plan. |
+| `first-build` | `empty` with an Anthropic key connected, the First build and Greenfield crews in the catalog and a rough $0.30–$0.90 estimate, so the genesis block shows the First build's promise strip (#1318). |
 | `run-two-sessions` | `default` with two sessions (`zsh`, `claude`) in the active workspace, so Run offers Open beside. |
 | `run-four-sessions` | `default` with four sessions (`zsh`, `claude`, `tests`, `dev`) in the active workspace, so Run can show three and four panes. |
 | `rail-groups` | `default` with eight missions and two mission groups in the rail ("Vulnerability fixes", "PR reviews"), a loose mission before them and one after. |

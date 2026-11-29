@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { TemplateChoice } from "../lib/projectTemplate";
+import type { GenesisStart } from "../lib/genesis";
 import { useProjectStore } from "../stores/projectStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useConnectionStore, wasConnected } from "../stores/connectionStore";
@@ -12,7 +13,7 @@ interface Props {
   onNewProject: () => void;
   /** Prompt genesis: describe what to build → a project is born + a crew is
    *  staged. `name` is the (editable) derived slug. */
-  onGenesis: (prompt: string, name: string, model: string | null, template: TemplateChoice | null) => void;
+  onGenesis: (prompt: string, name: string, model: string | null, template: TemplateChoice | null, start: GenesisStart) => void;
   /** "Think it through first": open the Sketchbook and start a Talk thread with
    *  the prompt — no build yet. */
   onSketch: (prompt: string) => void;
@@ -125,7 +126,7 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
       <div className="mt-8 w-full max-w-[560px]">
         <GenesisPrompt
           loading={loading}
-          onSubmit={(p, n, model, template) => onGenesis(p, n, model, template)}
+          onSubmit={(p, n, model, template, start) => onGenesis(p, n, model, template, start)}
           onSketch={onSketch}
           links={[
             // Project-first routes (unchanged), on the genesis block's one

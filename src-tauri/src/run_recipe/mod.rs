@@ -2263,6 +2263,15 @@ pub fn expected_key(workspace_id: &str) -> String {
     format!("{EXPECTED_KEY_PREFIX}{workspace_id}")
 }
 
+/// How the template a workspace's project came from ends (`a page you can
+/// open`), read from what the app keeps under [`expected_key`] (#1318: the
+/// First build's promise in the run header). `None` without a template, or
+/// when the row or the template can't be read.
+pub fn promised_ends_with(row: &str) -> Option<String> {
+    let promised: serde_json::Value = serde_json::from_str(row).ok()?;
+    crate::project_template::ends_with_of(promised.get("template")?.as_str()?)
+}
+
 /// A recipe a project's template promised, as the app keeps it: the
 /// template's id and name, and the variant's recipe in the `run.json`
 /// schema. It is never a choice: the report offers it only when the tree
@@ -2570,6 +2579,17 @@ mod tests {
 
     fn kinds(recipes: &[Recipe]) -> Vec<RecipeKind> {
         recipes.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn a_promise_names_how_its_template_ends() {
+        assert_eq!(
+            promised_ends_with(r#"{"template":"landing-page","name":"Landing page","recipe":{}}"#).as_deref(),
+            Some("a page you can open")
+        );
+        assert_eq!(promised_ends_with(r#"{"template":"no-such-template"}"#), None);
+        assert_eq!(promised_ends_with(r#"{"name":"no template"}"#), None);
+        assert_eq!(promised_ends_with("not json"), None);
     }
 
     #[test]

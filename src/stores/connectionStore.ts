@@ -44,8 +44,9 @@ interface ConnectionState {
   /** Something is connected (`active !== null`). */
   ready: boolean;
   /** A crew on the active connection can build with no click between stages:
-   *  an API key or a local model today, a CLI sign-in once the egress gate
-   *  ships. False with nothing connected. */
+   *  an API key or a local model; never a CLI sign-in, whose credentials
+   *  Octopush doesn't carry into the boundary (#1318). False with nothing
+   *  connected. */
   unattendedCapable: boolean;
   /** The connect click in flight and when it started (epoch ms), for the
    *  "checking the sign-in…" slot and its elapsed count. */

@@ -155,6 +155,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     const prefill = consumeLauncherPrefill();
     if (!prefill) return;
     setTask((current) => prefilledTask(current, prefill));
+    // A genesis promise's budget (#1318) carries into the field.
+    if (prefill.budgetUsd != null && prefill.budgetUsd > 0) setBudgetText(prefill.budgetUsd.toFixed(2));
     if (pipelines.some((p) => p.pipeline.id === prefill.pipelineId)) {
       setSelectedId(prefill.pipelineId);
       setOverrides(Object.fromEntries(prefill.overrides));

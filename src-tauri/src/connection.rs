@@ -116,9 +116,10 @@ impl ConnectionId {
     }
 
     /// Whether a crew on this connection can build with no click between
-    /// stages: an API key or a local model today. A CLI sign-in can't yet:
-    /// the First build needs the egress gate (#1318, B5) around CLI stages,
-    /// and that PR flips this.
+    /// stages: an API key or a local model. A CLI sign-in builds step by step
+    /// for good (#1318): an unattended CLI stage would need Octopush to hold
+    /// the CLI's sign-in inside the boundary, which the provider's terms
+    /// don't allow a third-party app to do.
     pub fn unattended_capable(self) -> bool {
         !self.is_cli()
     }
@@ -1557,7 +1558,7 @@ mod tests {
         for junk in ["", "claude", "Claude-Code", "from-a-newer-build"] {
             assert_eq!(ConnectionId::parse(junk), None, "{junk:?}");
         }
-        // API keys and local models build unattended; CLI sign-ins wait for B5.
+        // API keys and local models build unattended; CLI sign-ins never do.
         let unattended: Vec<_> = ConnectionId::ALL.into_iter().filter(|c| c.unattended_capable()).collect();
         assert!(!unattended.contains(&ConnectionId::ClaudeCode) && !unattended.contains(&ConnectionId::Codex));
         assert_eq!(unattended.len(), 5);

@@ -3,6 +3,7 @@
 import type { Scenario } from "./types";
 import { defaultScenario } from "./default";
 import { empty } from "./empty";
+import { firstBuild } from "./first-build";
 import { stress } from "./stress";
 import { runTwoSessions } from "./run-two-sessions";
 import { runFourSessions } from "./run-four-sessions";
@@ -20,6 +21,7 @@ import { talkBackground } from "./talk-background";
 export const SCENARIOS: Record<string, Scenario> = {
   default: defaultScenario,
   empty,
+  "first-build": firstBuild,
   stress,
   "run-two-sessions": runTwoSessions,
   "run-four-sessions": runFourSessions,

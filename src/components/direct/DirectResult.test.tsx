@@ -93,6 +93,27 @@ describe("DirectResult", () => {
     expect(next.closest("[inert]")).not.toBeNull();
   });
 
+  it("a First build that ran on its own keeps its promise on the receipt: its proven sandbox and what it refused (#1318)", async () => {
+    const proof = {
+      kind: "boundary" as const, proven: true, at: "t", profile: "x",
+      probes: [{ probe: "connect", label: "connect to the internet", outcome: "refused" as const, at: "t" }],
+    };
+    const detail = { run: run(), stages, firstBuild: true, posture: "first_build", boundaryProof: proof, boundaryRefusals: 2 };
+    const { rerender } = render(
+      <DirectResult run={run()} stages={stages} detail={detail} workspaceId={WS} workspacePath="/ws" focusTitle={false} focusNext={false} />,
+    );
+    expect(screen.getByText("First build")).toBeInTheDocument();
+    expect(screen.getByText("a sandbox on this Mac")).toBeInTheDocument();
+    expect(screen.getByText("✓ held · 2 attempts refused")).toBeInTheDocument();
+    expect(await screen.findByText("it prints its help")).toBeInTheDocument();
+    // Taken step by step since: the receipt says what the gated run did.
+    rerender(
+      <DirectResult run={run()} stages={stages} detail={{ ...detail, posture: null }} workspaceId={WS} workspacePath="/ws" focusTitle={false} focusNext={false} />,
+    );
+    expect(screen.getByText("The build")).toBeInTheDocument();
+    expect(screen.getByText("a sandbox for writes")).toBeInTheDocument();
+  });
+
   it("hands the user to the next gated run with the crew's first left-out line", async () => {
     render(<DirectResult run={run({ status: "completed" })} stages={stages.map((s) => ({ ...s, status: "done" as const }))} workspaceId={WS} workspacePath="/ws" focusTitle={false} focusNext />);
     expect(await screen.findByText("It is yours, and you directed it.")).toBeInTheDocument();

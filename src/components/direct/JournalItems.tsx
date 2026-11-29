@@ -6,6 +6,7 @@ import type { ReactElement } from "react";
 import { Route } from "lucide-react";
 import type { LiveEntry } from "../../lib/ipc";
 import { iconForTool } from "../../lib/roleIcons";
+import { BoundaryProof } from "./BoundaryProof";
 
 /** A Claude Code sub-agent's entries sit one level in, under the `Agent`
  *  line that spawned them: a hairline on the left, a little indent, nothing
@@ -18,7 +19,11 @@ export function buildJournalItems(entries: LiveEntry[]): ReactElement[] {
   const items: ReactElement[] = [];
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
-    if (e.kind === "text") {
+    if (e.kind === "boundary") {
+      // A First build's boundary proof (#1318): the checks it ran before the
+      // crew started, and how each came out.
+      items.push(<BoundaryProof key={i} proof={e} />);
+    } else if (e.kind === "text") {
       items.push(<div key={i} data-parent={e.parent} className={nested(e, "octo-rise-in text-octo-sage")}>{e.text}</div>);
     } else if (e.kind === "notice" && e.firstBuild === "continued") {
       // A decision a First build made on its own (#1318): part of its audit

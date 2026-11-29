@@ -1,6 +1,38 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Copy, X } from "lucide-react";
-import { deriveProjectName, genesisPromise } from "../lib/genesis";
+import {
+  deriveProjectName,
+  genesisPromise,
+  GENESIS_PROMISE_FIRST_BUILD,
+  GENESIS_PROMISE_STEP_BY_STEP,
+  type GenesisStart,
+} from "../lib/genesis";
+import {
+  ADD_A_KEY,
+  approvalsLine,
+  BUDGET_FLOOR,
+  budgetText,
+  consentLines,
+  defaultBudget,
+  DIRECT_EVERY_GATE,
+  estimateLine,
+  cliLines,
+  modelCallsGoTo,
+  NEEDS_BUDGET,
+  parseBudget,
+  quotaLine,
+  RUNS_IN_SANDBOX,
+  RUNS_IN_WRITES,
+  RUNS_STEP_BY_STEP,
+  underEstimate,
+  UNPRICED_LINE,
+} from "../lib/promise";
+import { FIRST_BUILD_ENDS_WITH, FIRST_BUILD_ENDS_WITH_TITLE } from "../lib/firstBuild";
+import { estimateBreakdownTitle, estimateRangeText } from "../lib/cost";
+import { useGenesisPromise } from "../hooks/useGenesisPromise";
+import { useEntitlement } from "../hooks/useEntitlement";
+import { useUpgradeStore } from "../stores/upgradeStore";
+import { PromiseStrip, type PromisedStripProps } from "./PromiseStrip";
 import { templateChip, templateNameSeed, templatePlaceholder, type TemplateChoice } from "../lib/projectTemplate";
 import { useProjectTemplateStore } from "../stores/projectTemplateStore";
 import { TemplateTickets } from "./TemplateTickets";
@@ -30,10 +62,18 @@ interface Props {
   /** While the project is being created — disables input + submit. */
   loading?: boolean;
   /** Fires with the prompt, the (editable, never-empty) derived name, the
-   *  chosen model (null = the connection's lineup as it is) and, when a
-   *  template was chosen (#1320), its id and the user's words (the prompt
-   *  may then be empty: the template's sample subject is used). */
-  onSubmit: (prompt: string, name: string, model: string | null, template: TemplateChoice | null) => void;
+   *  chosen model (null = the connection's lineup as it is), when a template
+   *  was chosen (#1320) its id and the user's words (the prompt may then be
+   *  empty: the template's sample subject is used), and how the build starts
+   *  (#1318): a First build under the promised budget, or the gated crew
+   *  staged at the launcher. */
+  onSubmit: (
+    prompt: string,
+    name: string,
+    model: string | null,
+    template: TemplateChoice | null,
+    start: GenesisStart,
+  ) => void;
   /** "Think it through first": open the Sketchbook with this prompt instead of
    *  building. A secondary action; omit to hide it. */
   onSketch?: (prompt: string) => void;
@@ -87,6 +127,15 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string | null>(null); // null = the lineup as it is
   const panelRef = useRef<HTMLDivElement>(null);
+  // The promise (#1318, B3): which one, the crew's estimate, the budget.
+  const promise = useGenesisPromise(active, model);
+  const { usage } = useEntitlement();
+  const [budget, setBudget] = useState(() => budgetText(BUDGET_FLOOR));
+  const budgetTouched = useRef(false);
+  useEffect(() => {
+    // The default follows the estimate until the user types an amount.
+    if (!budgetTouched.current) setBudget(budgetText(defaultBudget(promise.estimate)));
+  }, [promise.estimate]);
 
   // Detection runs on mount, never cached: a CLI installed a minute ago shows.
   // So do the templates' toolchains.
@@ -184,17 +233,49 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
     target?.focus();
   }
 
+  // The promise strip's facts (#1318): a First build needs a budget, and
+  // Free's Direct runs must not be used up. A crew that stops at each gate is
+  // only staged at the launcher, so a used-up quota doesn't stop the block:
+  // the launcher's Begin says so.
+  const kind = promise.kind;
+  const parsedBudget = parseBudget(budget);
+  const quota = quotaLine(usage);
+  const budgetMissing = kind === "first_build" && parsedBudget == null;
+  const promiseHolds = !active || kind !== "first_build" || (!budgetMissing && !quota?.usedUp);
+
   // One primary CTA for the whole block. With a key typed but no brief yet it
   // saves the key ("Wake the crew"); otherwise it sets the crew on the brief.
   const wakeOnly = typed.length > 0 && !canGenesis;
   // Full brass ink only when the CTA can act with confidence: a brief plus a
   // connection or a typed key, or a key alone to save. With nothing connected
   // it stays clickable but receded, and points at the panel.
-  const primed = !gitMissing && (wakeOnly || (canGenesis && (ready || typed.length > 0)));
+  const primed = !gitMissing && (wakeOnly || (canGenesis && promiseHolds && (ready || typed.length > 0)));
 
-  async function submit() {
+  /** How the build starts. The CTA starts a First build only when the
+   *  promise on screen at the click was one, its strip and budget shown,
+   *  on the connection it was made for (the backend still has the last
+   *  word, and falls back to the gated crew); anything else stages the
+   *  gated crew, as **or direct every gate** always does. */
+  function startFor(route: "promise" | "gated", shown: { kind: typeof kind; connection: string | null }): GenesisStart {
+    const now = useConnectionStore.getState().active;
+    const same = !!now && now.id === shown.connection;
+    if (route === "promise" && same && shown.kind === "first_build" && parsedBudget != null) {
+      return { kind: "first_build", budgetUsd: parsedBudget };
+    }
+    return { kind: "gated", budgetUsd: shown.kind === "unpriced" ? null : parsedBudget };
+  }
+
+  async function submit(route: "promise" | "gated" = "promise") {
     if (!canGenesis || loading || savingKey || gitMissing) return;
+    if (route === "promise" && !promiseHolds) return;
+    // The promise this click answers: the one on screen now, before any key
+    // is saved or detection answers.
+    const shown = { kind: active ? kind : null, connection: active?.id ?? null };
+    const savedKeys = typed.length > 0;
     if (!(await saveKeys())) return;
+    // A key saved by this click changes the promise: it appears, and the
+    // next click, made on it, starts the build.
+    if (savedKeys) return;
     // Pressed before detection answered: wait for it rather than drop the
     // press, then read what it found (this render's `gitMissing` predates it).
     await ensureDetected();
@@ -203,7 +284,13 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
       focusPanel();
       return;
     }
-    onSubmit(prompt.trim(), effectiveName, model, template ? { id: template.id, subject: prompt.trim() } : null);
+    onSubmit(
+      prompt.trim(),
+      effectiveName,
+      model,
+      template ? { id: template.id, subject: prompt.trim() } : null,
+      startFor(route, shown),
+    );
   }
 
   async function sketch() {
@@ -222,6 +309,71 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
       return;
     }
     onSketch(prompt.trim());
+  }
+
+  /** The strip's clauses for the promise `k` (#1318, spec moment 4). The
+   *  six-line consent is shown only for a build the first-build boundary
+   *  covers. */
+  function stripProps(k: NonNullable<typeof kind>): PromisedStripProps {
+    const local = active?.id === "ollama";
+    const est = promise.estimate;
+    const range = est ? estimateRangeText(est) : "";
+    const field = (required: boolean) => ({
+      text: budget,
+      onChange: (t: string) => {
+        budgetTouched.current = true;
+        setBudget(t);
+      },
+      required,
+      invalid: required && parsedBudget == null,
+      under: underEstimate(parsedBudget, est),
+    });
+    const base = {
+      mode: "promised" as const,
+      endsWith: template?.endsWith ?? FIRST_BUILD_ENDS_WITH,
+      endsWithTitle: template ? undefined : FIRST_BUILD_ENDS_WITH_TITLE,
+      estimate: estimateLine(est, promise.estimateFailed, local),
+      rough: !local && est?.confidence === "rough" && range !== "unpriced",
+      estimateTitle: est ? estimateBreakdownTitle(est) : undefined,
+    };
+    switch (k) {
+      case "first_build":
+        return {
+          ...base,
+          headline: GENESIS_PROMISE_FIRST_BUILD,
+          budget: field(true),
+          runsIn: RUNS_IN_SANDBOX,
+          disclosure: active ? consentLines(modelCallsGoTo(active, report), !!template) : null,
+        };
+      case "cli":
+        return {
+          ...base,
+          headline: GENESIS_PROMISE_STEP_BY_STEP,
+          budget: field(false),
+          runsIn: RUNS_IN_WRITES,
+          runsInNote: promise.gates != null ? approvalsLine(promise.gates) : null,
+          disclosure: active ? cliLines(active.id, !!template) : null,
+        };
+      case "unpriced":
+        return {
+          ...base,
+          headline: GENESIS_PROMISE_STEP_BY_STEP,
+          budget: null,
+          atMost: "no budget",
+          runsIn: RUNS_STEP_BY_STEP,
+          disclosure: null,
+          note: UNPRICED_LINE,
+        };
+      case "gated":
+        return {
+          ...base,
+          headline: GENESIS_PROMISE_STEP_BY_STEP,
+          budget: field(false),
+          runsIn: RUNS_IN_WRITES,
+          runsInNote: promise.gates != null ? approvalsLine(promise.gates) : null,
+          disclosure: null,
+        };
+    }
   }
 
   const secondary: ReactNode[] = [];
@@ -297,9 +449,13 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
           </div>
         )}
       </div>
-      <FadeSwap swapKey={template?.id ?? "open"} className="mt-2">
-        <p className="m-0 text-[12px] leading-[1.4] text-octo-sage">{genesisPromise(template?.endsWith)}</p>
-      </FadeSwap>
+      {/* With nothing connected, the gated promise; connected, the promise
+          strip under the connection line says which crew and on what terms. */}
+      <Reveal open={!active}>
+        <FadeSwap swapKey={template?.id ?? "open"} className="mt-2">
+          <p className="m-0 text-[12px] leading-[1.4] text-octo-sage">{genesisPromise(template?.endsWith)}</p>
+        </FadeSwap>
+      </Reveal>
 
       {/* Nothing connected: the connect panel. Connected: it folds into the
           connection line. Both grow and fold on the grid-rows idiom. */}
@@ -351,6 +507,55 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
         {notice && <p className="mt-1.5 text-[11px] text-octo-sage">{notice}</p>}
       </Reveal>
 
+      {active && kind && (
+        <PromiseStrip
+          {...stripProps(kind)}
+        >
+          {(quota || kind === "first_build" || kind === "cli") && (
+            <p className="m-0 mt-2 flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-octo-mute">
+              {quota &&
+                (quota.usedUp ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      usage?.limit != null &&
+                      useUpgradeStore.getState().show({ feature: "direct.unlimited", used: usage.used, limit: usage.limit })
+                    }
+                    className={GENESIS_LINK_CLASS}
+                  >
+                    {quota.text}
+                  </button>
+                ) : (
+                  <span className="octo-tabular" data-tour="first-build-quota">{quota.text}</span>
+                ))}
+              {kind === "first_build" && (
+                <>
+                  {quota && <span aria-hidden>·</span>}
+                  <button
+                    type="button"
+                    data-tour="first-build-every-gate"
+                    onClick={() => void submit("gated")}
+                    disabled={!canGenesis || loading || savingKey || gitMissing}
+                    title={canGenesis ? "The same project, with a crew that stops at each gate for you" : "Describe it above first"}
+                    className={GENESIS_LINK_CLASS}
+                  >
+                    {DIRECT_EVERY_GATE}
+                  </button>
+                </>
+              )}
+              {kind === "cli" && (
+                <>
+                  {quota && <span aria-hidden>·</span>}
+                  <button type="button" onClick={() => setChanging(true)} className={GENESIS_LINK_CLASS}>
+                    {ADD_A_KEY}
+                  </button>
+                </>
+              )}
+            </p>
+          )}
+        </PromiseStrip>
+      )}
+
       {gitMissing && (
         <p className="octo-fade-in mt-3 flex flex-wrap items-center gap-1.5 text-[12px] text-octo-sage" role="status">
           <span>git isn't installed. Run</span>
@@ -395,8 +600,16 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
           type="button"
           data-tour="genesis-begin"
           onClick={() => void (wakeOnly ? saveKeys() : submit())}
-          disabled={!(canGenesis || wakeOnly) || loading || savingKey || gitMissing}
-          title={gitMissing ? "A project needs git" : undefined}
+          disabled={!(canGenesis || wakeOnly) || loading || savingKey || gitMissing || (!wakeOnly && !promiseHolds)}
+          title={
+            gitMissing
+              ? "A project needs git"
+              : !wakeOnly && budgetMissing
+                ? NEEDS_BUDGET
+                : !wakeOnly && quota?.usedUp
+                  ? quota.text
+                  : undefined
+          }
           data-primed={primed ? "true" : undefined}
           className={`${GENESIS_CTA_CLASS} ${primed ? GENESIS_CTA_INK_PRIMED : GENESIS_CTA_INK_RECEDED}`}
         >
