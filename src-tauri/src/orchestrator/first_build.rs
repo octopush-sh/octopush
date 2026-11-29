@@ -190,7 +190,7 @@ pub fn refusal(facts: &Facts, need_budget: bool) -> Option<String> {
     for s in &facts.stages {
         if s.substrate != "api" {
             return Some(format!(
-                "{} runs on a CLI sign-in. For now a first build runs on an API key or a local model, so this one goes step by step.",
+                "{} runs on a CLI sign-in. A first build runs on an API key or a local model, so this one goes step by step.",
                 s.label
             ));
         }

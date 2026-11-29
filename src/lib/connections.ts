@@ -25,8 +25,8 @@ export const DETECTING_LINE = "looking at what is on this Mac…";
 export const PROVENANCE_LINE =
   "Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.";
 
-/** The "· step by step" marker's title, on a CLI connection until the
- *  egress gate ships (#1318 B5; that PR removes the marker). */
+/** The "· step by step" marker's title, on a CLI connection: a CLI sign-in
+ *  builds step by step (#1318). */
 export const STEP_BY_STEP_TITLE =
   "With a CLI sign-in the crew stops at each stage for you. An API key or a local model can build unattended.";
 

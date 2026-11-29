@@ -11,4 +11,4 @@ steps:
     caption: Set a crew on it and the crew builds the first slice on its own, inside a sandbox Octopush tests first. You decide at the end.
     action: none
 ---
-On a new project from a prompt or a template, **Set a crew on it** now starts a first build that runs with no stop until its last stage, under the budget you set beside it, inside a sandbox Octopush proves before the crew starts. A CLI sign-in still builds step by step.
+On a new project from a prompt or a template, **Set a crew on it** now starts a first build that runs with no stop until its last stage, under the budget you set beside it, inside a sandbox Octopush proves before the crew starts. With a CLI sign-in the crew builds step by step, and the block offers to add an API key instead.

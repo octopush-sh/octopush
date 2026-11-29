@@ -12,7 +12,7 @@ export const GENESIS_PROMISE =
 export const GENESIS_PROMISE_FIRST_BUILD = "A crew builds it on its own. You decide at the end.";
 
 /** The promise strip's first line when the crew stops at each gate (a CLI
- *  sign-in before the egress gate, or a model Octopush can't price). */
+ *  sign-in, or a model Octopush can't price). */
 export const GENESIS_PROMISE_STEP_BY_STEP = "A crew builds it step by step. You approve each stage.";
 
 /** How the genesis CTA starts the build (#1318). `first_build`: the project's

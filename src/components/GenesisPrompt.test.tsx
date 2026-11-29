@@ -786,7 +786,7 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: null });
   });
 
-  it("a CLI sign-in gets the interim promise: step by step, a sandbox for writes, the gated crew's approvals, today's facts only", async () => {
+  it("a CLI sign-in builds step by step: a sandbox for writes, the gated crew's approvals, its sandbox's facts only", async () => {
     m.detect.mockResolvedValue(cliActive);
     const onSubmit = vi.fn();
     const { container } = render(<GenesisPrompt onSubmit={onSubmit} />);
@@ -796,7 +796,7 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     const consent = container.querySelector('[data-tour="first-build-consent"]')!;
     expect(consent.querySelectorAll("li")).toHaveLength(3);
     expect(consent).toHaveTextContent("Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.");
-    expect(consent).toHaveTextContent("With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.");
+    expect(consent).toHaveTextContent("With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.");
     expect(consent).not.toHaveTextContent("keychains");
     expect(screen.queryByRole("button", { name: "or direct every gate" })).not.toBeInTheDocument();
     // The link opens the connect panel.

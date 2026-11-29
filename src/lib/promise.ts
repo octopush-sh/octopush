@@ -24,7 +24,8 @@ export const RUNS_STEP_BY_STEP = "step by step";
 /**
  * Which promise the genesis block makes:
  * - `first_build`: the crew builds on its own inside the first-build boundary;
- * - `cli`: a CLI sign-in, before the egress gate (B5): Greenfield, step by step;
+ * - `cli`: a CLI sign-in (Claude Code, Codex): Greenfield, step by step, for
+ *   good (#1318: a CLI's sign-in can't be carried inside the boundary);
  * - `unpriced`: a model Octopush can't price, so no budget can hold: step by step;
  * - `gated`: no First build crew to run (an older catalog): step by step.
  */
@@ -38,7 +39,7 @@ export const UNDER_ESTIMATE = "Under the estimate. The crew will stop when it is
 /** The line a model Octopush can't price gives. */
 export const UNPRICED_LINE =
   "Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.";
-/** The interim link under the strip: opens the connect panel. */
+/** The link under a CLI sign-in's strip: opens the connect panel. */
 export const ADD_A_KEY = "add an API key to let it build on its own";
 /** The quiet route beside the quota line: stage the gated crew instead. */
 export const DIRECT_EVERY_GATE = "or direct every gate";
@@ -84,13 +85,13 @@ export function consentLines(modelCalls: string, template: boolean): string[] {
 }
 
 /** The disclosure of a crew that stops at each gate on a CLI sign-in: only
- *  what today's sandbox holds. Claude Code also writes its session records. */
-export function interimLines(cli: ActiveConnection["id"], template: boolean): string[] {
+ *  what its sandbox holds. Claude Code also writes its session records. */
+export function cliLines(cli: ActiveConnection["id"], template: boolean): string[] {
   const lines = [
     cli === "claude-code"
       ? "Writes stay in the project folder, temp files, the build's cache and Claude Code's session records."
       : "Writes stay in the project folder, temp files and the build's cache.",
-    "With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.",
+    "With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.",
     "The budget is checked at every stage.",
   ];
   if (template) lines.push("This template needs no downloads.");
@@ -158,7 +159,7 @@ export function quotaLine(usage: DirectRunUsage | null): { text: string; usedUp:
   return { text: `${usage.used + 1} of your ${usage.limit} Free runs this month`, usedUp: false };
 }
 
-/** `4 approvals`, under the interim third clause: the gated crew's gates. */
+/** `4 approvals`, under a step-by-step third clause: the gated crew's gates. */
 export function approvalsLine(gates: number): string {
   return gates === 1 ? "1 approval" : `${gates} approvals`;
 }

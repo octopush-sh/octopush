@@ -16,7 +16,7 @@ import {
   defaultBudget,
   DIRECT_EVERY_GATE,
   estimateLine,
-  interimLines,
+  cliLines,
   modelCallsGoTo,
   NEEDS_BUDGET,
   parseBudget,
@@ -343,7 +343,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
           budget: field(false),
           runsIn: RUNS_IN_WRITES,
           runsInNote: promise.gates != null ? approvalsLine(promise.gates) : null,
-          disclosure: active ? interimLines(active.id, !!template) : null,
+          disclosure: active ? cliLines(active.id, !!template) : null,
         };
       case "unpriced":
         return {

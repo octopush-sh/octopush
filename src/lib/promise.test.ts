@@ -5,7 +5,7 @@ import {
   defaultBudget,
   estimateLine,
   firstBuildRanIn,
-  interimLines,
+  cliLines,
   modelCallsGoTo,
   parseBudget,
   promiseKind,
@@ -89,12 +89,14 @@ describe("the promise (#1318, B3)", () => {
     expect(consentLines("Anthropic", true).at(-1)).toBe("This template needs no downloads.");
   });
 
-  it("says only what today's sandbox holds for a CLI sign-in", () => {
-    const claude = interimLines("claude-code", false);
+  it("says only what its sandbox holds for a CLI sign-in", () => {
+    const claude = cliLines("claude-code", false);
     expect(claude[0]).toBe("Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.");
-    expect(claude).toContain("With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.");
+    expect(claude).toContain("With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.");
+    // Step by step is how a CLI sign-in builds, for good: nothing promises a later unattended mode.
+    expect(claude.join(" ")).not.toMatch(/\byet\b|for now|later|soon/i);
     expect(claude).toContain("The budget is checked at every stage.");
-    expect(interimLines("codex", false)[0]).toBe("Writes stay in the project folder, temp files and the build's cache.");
+    expect(cliLines("codex", false)[0]).toBe("Writes stay in the project folder, temp files and the build's cache.");
     expect(claude.join(" ")).not.toMatch(/keychains|network except/);
     expect(approvalsLine(4)).toBe("4 approvals");
     expect(approvalsLine(1)).toBe("1 approval");
