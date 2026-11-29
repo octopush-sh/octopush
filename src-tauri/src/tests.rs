@@ -17890,6 +17890,51 @@ mod mission_tests {
     }
 
     #[test]
+    fn a_prompt_born_project_is_created_sandboxed_or_not_at_all() {
+        // #1318: the project, its workspace, its mission and the sandbox are
+        // one savepoint.
+        let db = test_db();
+        crate::commands::insert_new_project(&db, "p1", "P", "/tmp/octo-genesis-1", Some("a page for a bakery")).unwrap();
+        let ws = db.list_workspaces("p1").unwrap();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(db.active_mission_for_workspace(&ws[0].id).unwrap().unwrap().exec_isolation, "sandbox");
+        assert_eq!(db.meta_get("genesis_prompt:p1").unwrap().as_deref(), Some("a page for a bakery"));
+        // A project from a folder keeps the default.
+        crate::commands::insert_new_project(&db, "p2", "Q", "/tmp/octo-genesis-2", None).unwrap();
+        let ws = db.list_workspaces("p2").unwrap();
+        assert_eq!(db.active_mission_for_workspace(&ws[0].id).unwrap().unwrap().exec_isolation, "none");
+        // When the sandbox can't be stored, nothing is.
+        db.conn_ref()
+            .execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF exec_isolation ON missions BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+            .unwrap();
+        let err = crate::commands::insert_new_project(&db, "p3", "R", "/tmp/octo-genesis-3", Some("x")).unwrap_err().to_string();
+        assert!(err.contains("couldn't be sandboxed"), "{err}");
+        assert!(db.get_project("p3").unwrap().is_none());
+        assert!(db.list_workspaces("p3").unwrap().is_empty());
+        let missions: i64 = db.conn_ref().query_row("SELECT COUNT(*) FROM missions WHERE project_id = 'p3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(missions, 0);
+        assert!(db.meta_get("genesis_prompt:p3").unwrap().is_none());
+        // And the rows made before stay as they were.
+        assert!(db.get_project("p1").unwrap().is_some() && db.get_project("p2").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_savepoint_keeps_everything_or_nothing() {
+        let db = test_db();
+        db.in_savepoint(|db| db.insert_project("p1", "P", "/tmp/octo-sp-1")).unwrap();
+        let failed: crate::error::AppResult<()> = db.in_savepoint(|db| {
+            db.insert_project("p2", "Q", "/tmp/octo-sp-2")?;
+            Err(crate::error::AppError::Other("stop".into()))
+        });
+        assert!(failed.is_err());
+        assert!(db.get_project("p1").unwrap().is_some());
+        assert!(db.get_project("p2").unwrap().is_none());
+        // It nests.
+        db.in_savepoint(|db| db.in_savepoint(|db| db.insert_project("p3", "R", "/tmp/octo-sp-3"))).unwrap();
+        assert!(db.get_project("p3").unwrap().is_some());
+    }
+
+    #[test]
     fn validate_exec_gates_the_execution_axis() {
         assert!(crate::mission::validate_exec("none").is_ok());
         assert!(crate::mission::validate_exec("sandbox").is_ok());
