@@ -127,6 +127,8 @@ pub struct Facts {
     pub sandboxed: bool,
     /// The run's budget, if any.
     pub budget: Option<f64>,
+    /// Its last stage keeps its gate: the one decision a First build ends at.
+    pub final_gate: bool,
     pub stages: Vec<StageFacts>,
 }
 
@@ -148,6 +150,9 @@ pub fn refusal(facts: &Facts, need_budget: bool) -> Option<String> {
     }
     if need_budget && !facts.budget.is_some_and(|b| b.is_finite() && b > 0.0) {
         return Some("A first build needs a budget.".into());
+    }
+    if !facts.final_gate {
+        return Some("A first build ends at one decision, and its last stage no longer has its gate.".into());
     }
     for s in &facts.stages {
         if s.substrate != "api" {
@@ -208,8 +213,10 @@ pub fn facts(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult<
     let sandboxed = db
         .active_mission_for_workspace(&run.workspace_id)?
         .is_some_and(|m| m.intent == "build" && m.git_isolation == "worktree" && m.exec_isolation == "sandbox");
+    let rows = db.list_run_stages(run_id)?;
+    let final_gate = rows.iter().max_by_key(|s| s.position).is_some_and(|s| s.checkpoint);
     let mut stages = Vec::new();
-    for s in db.list_run_stages(run_id)? {
+    for s in rows {
         let mut models = vec![s.agent_model.clone()];
         models.extend(s.escalate_model.clone().filter(|m| !m.trim().is_empty()));
         let unpriced = models.iter().find(|m| !priced(m)).cloned();
@@ -221,7 +228,7 @@ pub fn facts(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult<
             mcp_servers: db.get_stage_mcp_servers(&s.id)?.len(),
         });
     }
-    Ok(Some(Facts { first_build_crew, prompt_born, main_workspace, sandboxed, budget: run.budget_usd, stages }))
+    Ok(Some(Facts { first_build_crew, prompt_born, main_workspace, sandboxed, budget: run.budget_usd, final_gate, stages }))
 }
 
 /// [`refusal`] for run `run_id` as stored now, priced by the model catalog.
@@ -252,6 +259,21 @@ pub fn refuse_launch(db: &Mutex<Db>, run_id: &str, budget: Option<f64>) -> AppRe
         Some(why) => Err(AppError::Other(why)),
         None => Ok(()),
     }
+}
+
+/// A First build keeps its last gate (#1318): a hot edit that would turn
+/// it off is refused while the posture holds. (Were it turned off another
+/// way, the next stage boundary ends the posture and gates every stage.)
+pub fn refuse_ungating(db: &Mutex<Db>, run_id: &str, stage_id: &str) -> AppResult<()> {
+    let db = db.lock();
+    if db.run_posture(run_id)?.as_deref() != Some(POSTURE) {
+        return Ok(());
+    }
+    let stages = db.list_run_stages(run_id)?;
+    if stages.iter().max_by_key(|s| s.position).is_some_and(|s| s.id == stage_id) {
+        return Err(AppError::Other("A first build ends at one decision: its last stage keeps its gate.".into()));
+    }
+    Ok(())
 }
 
 // ─── What the posture decides on its own ──────────────────────────────────

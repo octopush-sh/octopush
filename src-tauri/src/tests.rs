@@ -4200,7 +4200,7 @@ mod pipeline_crud_tests {
         db.seed_builtin_pipelines().unwrap();
         db.seed_builtin_pipelines().unwrap(); // second call must not duplicate
         let pipelines = db.list_pipelines().unwrap();
-        assert_eq!(pipelines.len(), 7); // + "Ship it", "Greenfield" (genesis), "Perf probe" (perf)
+        assert_eq!(pipelines.len(), 8); // + "Ship it", "Greenfield" (genesis), "First build" (#1318), "Perf probe" (perf)
 
         let feature = pipelines.iter().find(|p| p.name == "Feature Factory").unwrap();
         let stages = db.get_pipeline_stages(&feature.id).unwrap();

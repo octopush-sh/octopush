@@ -4010,6 +4010,10 @@ pub async fn update_run_stage(
 ) -> AppResult<()> {
     // A model that runs on Codex in a mission that ships nothing (#1275).
     crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;
+    // A First build keeps its last gate (#1318).
+    if checkpoint == Some(false) {
+        crate::orchestrator::first_build::refuse_ungating(&state.db, &run_id, &stage_id)?;
+    }
     state.db.lock().update_run_stage(
         &run_id,
         &stage_id,

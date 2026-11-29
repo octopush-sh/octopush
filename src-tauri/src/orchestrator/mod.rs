@@ -2311,8 +2311,15 @@ impl Orchestrator {
             // A First build's posture and boundary (#1318): parked when the
             // posture ended, a fact no longer holds, or the boundary isn't
             // proven for this segment.
-            if first_build_drive && self.first_build_gate(&run, &batch[0], &mut first_build).await? {
-                return Ok(RunStatus::Paused);
+            if first_build_drive {
+                if self.first_build_gate(&run, &batch[0], &mut first_build).await? {
+                    return Ok(RunStatus::Paused);
+                }
+                // An abort while the boundary was being proven wins: no
+                // stage starts after it.
+                if self.db.lock().get_run(run_id)?.is_some_and(|r| r.status == "aborted") {
+                    return Ok(RunStatus::Aborted);
+                }
             }
 
             // Intra-stage budget headroom, SHARED across the batch: the

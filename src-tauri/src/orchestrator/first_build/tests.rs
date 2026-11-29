@@ -27,6 +27,7 @@ fn eligible() -> Facts {
         main_workspace: true,
         sandboxed: true,
         budget: Some(2.0),
+        final_gate: true,
         stages: vec![stage("Choose the stack"), stage("Scaffold")],
     }
 }
@@ -43,6 +44,7 @@ fn a_first_build_runs_on_its_own_only_when_every_fact_holds() {
     assert!(refused(&|f| f.prompt_born = false).contains("made from a prompt or a template"));
     assert!(refused(&|f| f.main_workspace = false).contains("own folder"));
     assert!(refused(&|f| f.sandboxed = false).contains("sandbox is off"));
+    assert!(refused(&|f| f.final_gate = false).contains("ends at one decision"));
     for budget in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
         assert!(refused(&|f| f.budget = budget).contains("needs a budget"), "{budget:?}");
     }
@@ -256,9 +258,14 @@ fn the_launch_guard_needs_a_budget_and_a_sandbox() {
     let mission = db.lock().active_mission_for_workspace(&ws).unwrap().unwrap();
     db.lock().update_mission_exec_isolation(&mission.id, "none").unwrap();
     assert!(refuse_launch(&db, &run, Some(2.0)).unwrap_err().to_string().contains("sandbox is off"));
+    // Its last gate stays while the posture holds.
+    let stages = db.lock().list_run_stages(&run).unwrap();
+    assert!(refuse_ungating(&db, &run, &stages[4].id).unwrap_err().to_string().contains("keeps its gate"));
+    assert!(refuse_ungating(&db, &run, &stages[1].id).is_ok());
     // A run without the posture is not this guard's.
     db.lock().end_run_posture(&run).unwrap();
     assert!(refuse_launch(&db, &run, None).is_ok());
+    assert!(refuse_ungating(&db, &run, &stages[4].id).is_ok());
 }
 
 #[test]
@@ -307,7 +314,8 @@ fn a_write_inside_the_project_makes_its_folders() {
     // Over an existing file, shorter: nothing of the old content is left.
     assert!(write_confined(&f.ws, "src/app/main.rs", "x", &f.roots).ok);
     assert_eq!(std::fs::read_to_string(f.ws.join("src/app/main.rs")).unwrap(), "x");
-    assert!(write_confined(&f.ws, "./a/../b.txt", "b", &f.roots).ok);
+    // A `..` back into the project, through a folder that exists.
+    assert!(write_confined(&f.ws, "./src/../b.txt", "b", &f.roots).ok);
     assert!(f.ws.join("b.txt").is_file());
 }
 
@@ -626,7 +634,8 @@ async fn a_stage_that_used_its_turns_resumes_once_then_parks() {
     assert_eq!(d.runner_runs.runs.lock().iter().filter(|r| *r == "implement").count(), 2, "one automatic resume");
     assert_eq!(d.tally().auto_decisions, 1);
     assert_eq!(d.sink.checkpoints(), 1, "the second halt waits for the director");
-    assert_eq!(d.db.lock().list_stage_iterations(&d.stage(1).id).unwrap().len(), 1, "the first attempt is archived");
+    let scaffold = d.stage(1).id;
+    assert_eq!(d.db.lock().list_stage_iterations(&scaffold).unwrap().len(), 1, "the first attempt is archived");
 }
 
 #[tokio::test]
