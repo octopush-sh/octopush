@@ -139,6 +139,25 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(onSubmit.mock.calls[0][0]).toBe("a todo cli");
   });
 
+  it("an Enter or a sketch pressed during detection on a Mac without git starts nothing", async () => {
+    let answer!: (r: Connections) => void;
+    m.detect.mockReturnValueOnce(new Promise<Connections>((r) => (answer = r)));
+    const onSubmit = vi.fn();
+    const onSketch = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} onSketch={onSketch} />);
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.keyDown(brief(), { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: /think it through first/i }));
+    await act(async () => answer({ ...keyActive(), git: "missing" }));
+    expect(await screen.findByText(/git isn't installed/)).toBeInTheDocument();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSketch).not.toHaveBeenCalled();
+    expect(screen.getByText("Set a crew on it")).toBeDisabled();
+  });
+
   it("the sketch link pressed before detection answers waits for it too", async () => {
     let answer!: (r: Connections) => void;
     m.detect.mockReturnValueOnce(new Promise<Connections>((r) => (answer = r)));

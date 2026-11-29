@@ -171,8 +171,10 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   async function submit() {
     if (!canGenesis || loading || savingKey || gitMissing) return;
     if (!(await saveKeys())) return;
-    // Pressed before detection answered: wait for it rather than drop the press.
+    // Pressed before detection answered: wait for it rather than drop the
+    // press, then read what it found (this render's `gitMissing` predates it).
     await ensureDetected();
+    if (useConnectionStore.getState().report?.git === "missing") return;
     if (!useConnectionStore.getState().ready) {
       focusPanel();
       return;
@@ -183,6 +185,8 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   async function sketch() {
     if (!canGenesis || !onSketch) return;
     await ensureDetected();
+    // The Sketchbook is a git project too.
+    if (useConnectionStore.getState().report?.git === "missing") return;
     const current = useConnectionStore.getState().active;
     if (!current) {
       focusPanel();
