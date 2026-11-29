@@ -502,6 +502,7 @@ pub fn run() {
             commands::stop_run_recipe,
             commands::stop_static_preview,
             commands::recipe_port_answers,
+            commands::preview_window_refusal,
             // Issue tracker
             commands::list_my_issues,
             commands::get_issue,
