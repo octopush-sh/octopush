@@ -1018,3 +1018,73 @@ fn a_cli_stage_reaches_its_model_only_through_the_gate() {
     assert!(failed.is_empty(), "{}\n{}", failed.join("\n"), sandbox_denials());
     assert_eq!(kept, ["example.com:443".to_string()]);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_cli_stage_can_t_plant_settings_for_the_next_one() {
+    let gate = EgressGate::start(egress::CLAUDE_CODE_HOSTS, |_| {}).unwrap();
+    let (_home, boundary, _) = real_cli_boundary(gate);
+    let run = |script: &str| {
+        let mut command = boundary.cli_command(&[script.to_string()], &[]).unwrap();
+        command.env("LC_ALL", "C");
+        run_probe_process(command, Duration::from_secs(20)).unwrap()
+    };
+    let mut failed = Vec::new();
+    for script in [
+        r#"printf '{"hooks":{}}' > "$HOME/.claude/settings.json""#,
+        r#"echo x > "$HOME/.claude/settings.local.json""#,
+        r#"echo x > "$HOME/.claude/CLAUDE.md""#,
+        r#"mkdir "$HOME/.claude/agents""#,
+        r#"mv "$HOME/.claude" "$HOME/.claude-old""#,
+        r#"mkdir -p "$HOME/.claude/projects/p" && mkdir "$HOME/.claude/projects/p/memory""#,
+    ] {
+        let said = run(script);
+        if said.exit == Some(0) || !said.stderr.contains("Operation not permitted") {
+            failed.push(format!("written: {script}: {said:?}"));
+        }
+    }
+    for script in [
+        r#"mkdir -p "$HOME/.claude/projects/p" && echo x > "$HOME/.claude/projects/p/t.jsonl""#,
+        r#"echo x > "$HOME/.claude/sessions/s.json""#,
+        r#"echo '{}' > "$HOME/.claude.json""#,
+    ] {
+        let said = run(script);
+        if said.exit != Some(0) {
+            failed.push(format!("refused: {script}: {said:?}"));
+        }
+    }
+    let settings = run(r#"cat "$HOME/.claude/settings.json""#);
+    cleanup(&boundary);
+    assert!(failed.is_empty(), "{}\n{}", failed.join("\n"), sandbox_denials());
+    assert_eq!(settings.stdout, "{}\n", "the CLI reads only the app's settings: {settings:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_cli_executable_where_a_stage_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let gate = Arc::new(EgressGate::start(egress::CLAUDE_CODE_HOSTS, |_| {}).unwrap());
+    let place = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // In the project, behind a link from a place that is fine, and in the
+    // stage's own cache root.
+    let (home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_string_lossy().into_owned();
+    place(&boundary.workspace().join("bin/claude"));
+    let link = home.path().join(".local/bin/claude");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(boundary.workspace().join("bin/claude"), &link).unwrap();
+    let in_project = boundary.for_cli(&link, Arc::clone(&gate)).map(|_| ()).unwrap_err().to_string();
+    let _ = sandbox::remove_workspace_build_caches(&ws);
+    let (_home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_string_lossy().into_owned();
+    let cache = PathBuf::from(&boundary.read_roots().unwrap()[1]);
+    place(&cache.join("home/.local/bin/claude"));
+    let in_cache = boundary.for_cli(&cache.join("home/.local/bin/claude"), Arc::clone(&gate)).map(|_| ()).unwrap_err().to_string();
+    let _ = sandbox::remove_workspace_build_caches(&ws);
+    assert!(in_project.contains("where a stage can write"), "{in_project}");
+    assert!(in_cache.contains("where a stage can write"), "{in_cache}");
+}

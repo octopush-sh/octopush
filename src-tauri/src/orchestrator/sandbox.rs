@@ -2347,6 +2347,86 @@ pub struct FirstBuildReads {
     pub dirs: Vec<String>,
     /// Single files likewise: the barrier's helper, which every shim runs.
     pub files: Vec<String>,
+    /// A CLI stage's boundary (#1318, B5): the CLI keeps its state in the
+    /// stage's home, and its settings there are the app's. Before each
+    /// launch the app resets that config dir ([`prepare_cli_config`]: its
+    /// own empty `settings.json`, only the state dirs kept), and the profile
+    /// keeps every write off it but inside those state dirs
+    /// ([`cli_config_write_denies`]), so no stage can plant settings, hooks,
+    /// agents, skills or memory for a later stage's CLI to load.
+    pub cli_config: bool,
+}
+
+/// The CLI's config dir in a first-build stage's home `stage_home`
+/// (`$HOME/.claude`: the stage runs with no `CLAUDE_CONFIG_DIR`). Pure.
+fn stage_cli_dir(stage_home: &str) -> String {
+    format!("{}/.claude", stage_home.trim_end_matches('/'))
+}
+
+/// The write denies that keep a CLI stage's config dir in `stage_home` the
+/// app's (#1318, B5): the dir itself as a path (never replaced or renamed),
+/// every entry directly in it (no new or changed settings file, and no dir
+/// but the state dirs the app made), the config dirs Claude Code loads as
+/// instructions or code (`CLAUDE_CONFIG_DIRS`) as subtrees, and every
+/// project's auto memory. Writes inside the state dirs (`CLAUDE_STATE_DIRS`:
+/// transcripts for `--resume`, sessions, snapshots) stay open. Pure.
+fn cli_config_write_denies(stage_home: &str) -> WriteRules {
+    let base = stage_cli_dir(stage_home);
+    let re = regex_escape(&base);
+    let mut rules = WriteRules {
+        deny_literals: vec![base.clone()],
+        deny_subpaths: CLAUDE_CONFIG_DIRS.iter().map(|d| format!("{base}/{d}")).collect(),
+        deny_regexes: vec![format!("^{re}/[^/]+$"), format!("^{re}/projects/[^/]+/memory(/|$)")],
+        ..WriteRules::default()
+    };
+    rules.dedup();
+    rules
+}
+
+/// Reset a CLI stage's config dir in `stage_home` before a launch (#1318,
+/// B5), outside the sandbox: a `.claude` that isn't a real dir of the
+/// user's (a link a stage planted) is removed, never followed; every entry
+/// in it but the state dirs is removed; each state dir is made a real dir;
+/// every project's auto memory is removed; and the app writes the CLI's
+/// one settings file, `settings.json`, as `{}`. With
+/// [`cli_config_write_denies`] in the profile, what the CLI loads is only
+/// what the app wrote.
+fn prepare_cli_config(stage_home: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let base = stage_home.join(".claude");
+    if std::fs::symlink_metadata(&base).is_ok_and(|m| !m.is_dir()) || (base.exists() && check_own_dir(&base).is_err()) {
+        remove_entry(&base)?;
+    }
+    create_dir_0700(&base)?;
+    own_dir_0700(&base)?;
+    for entry in std::fs::read_dir(&base)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !CLAUDE_STATE_DIRS.contains(&name.as_str()) || check_own_dir(&entry.path()).is_err() {
+            remove_entry(&entry.path())?;
+        }
+    }
+    for dir in CLAUDE_STATE_DIRS {
+        create_dir_0700(&base.join(dir))?;
+        own_dir_0700(&base.join(dir))?;
+    }
+    // Each project's auto memory goes; an entry there that isn't a real
+    // dir of the user's goes whole, so no path below is ever followed
+    // through a link.
+    for project in std::fs::read_dir(base.join("projects"))?.flatten() {
+        if check_own_dir(&project.path()).is_ok() {
+            remove_entry(&project.path().join("memory"))?;
+        } else {
+            remove_entry(&project.path())?;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(base.join("settings.json"))?.write_all(b"{}\n")
 }
 
 /// The system folders a first-build stage reads, runs and loads code from
@@ -2838,7 +2918,7 @@ fn realpath_of(p: &str) -> Option<String> {
 /// path is one the boundary can't grant ([`first_build_grant_problem`]), or
 /// a project isn't a git repository whose layout resolves (its hooks and
 /// config must be kept out of reach).
-fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &FirstBuildReads) -> AppResult<String> {
+fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &FirstBuildReads, stage_home: Option<&str>) -> AppResult<String> {
     let home = reads.home.trim_end_matches('/');
     if home.is_empty() || !Path::new(home).is_absolute() {
         return Err(AppError::Other("the first-build boundary needs the user's home folder".into()));
@@ -2863,6 +2943,10 @@ fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &Fi
         };
         writes.extend(git_write_rules(&canonical_string(Path::new(root)), &layout, &write_roots));
     }
+    // A CLI stage's config dir stays the app's (#1318, B5).
+    if let Some(home) = stage_home.filter(|_| reads.cli_config) {
+        writes.extend(cli_config_write_denies(home));
+    }
     writes.dedup();
     let dirs: Vec<String> =
         mission_roots.iter().flat_map(|r| with_real(r.clone(), &realpath_of)).chain(own_dirs.iter().cloned()).collect();
@@ -2870,6 +2954,7 @@ fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &Fi
         home: home.to_string(),
         dirs: reads.dirs.iter().flat_map(|d| with_real(d.clone(), &realpath_of)).collect(),
         files: reads.files.iter().flat_map(|f| with_real(f.clone(), &realpath_of)).collect(),
+        cli_config: reads.cli_config,
     };
     Ok(render_first_build(&writes, &first_build_read_rules(home, &dirs, &reads, &realpath_of)))
 }
@@ -2931,8 +3016,12 @@ pub fn prepare_confined(
     let scope = cache_scope
         .ok_or_else(|| AppError::Other("the first-build boundary needs the stage's own dirs, and no cache scope was given".into()))?;
     let (cache_root, tmp, stage_home) = first_build_stage_dirs(write_roots, scope)?;
+    if reads.cli_config {
+        prepare_cli_config(Path::new(&stage_home))
+            .map_err(|e| AppError::Other(format!("the first-build boundary couldn't prepare the CLI's settings: {e}")))?;
+    }
     let own = vec![cache_root.clone(), tmp.clone()];
-    let profile = first_build_profile(write_roots, &own, reads)?;
+    let profile = first_build_profile(write_roots, &own, reads, Some(stage_home.as_str()))?;
     let (prog, wrapped) = sandbox_argv(program, args, &profile);
     let project = write_roots.first().map(String::as_str).unwrap_or("");
     let mut env = first_build_env(&cache_root, &stage_home, project, &reads.home, &|p: &Path| p.is_dir());
@@ -5833,6 +5922,7 @@ mod tests {
             home: FB_HOME.into(),
             dirs: extra_dirs.iter().map(|d| d.to_string()).collect(),
             files: extra_files.iter().map(|f| f.to_string()).collect(),
+            cli_config: false,
         };
         let dirs = vec![FB_PROJECT.to_string(), FB_CACHE.to_string(), FB_TMP.to_string()];
         first_build_read_rules(FB_HOME, &dirs, &reads, &|_| None)
@@ -5929,14 +6019,83 @@ mod tests {
         assert!(prepare_confined(&confinement, &roots, None, OsStr::new("bash"), &args).is_err(), "no dirs of its own");
         for home in ["", "relative/home"] {
             let reads = FirstBuildReads { home: home.into(), ..FirstBuildReads::default() };
-            assert!(first_build_profile(&roots, &[], &reads).is_err(), "home {home:?}");
+            assert!(first_build_profile(&roots, &[], &reads, None).is_err(), "home {home:?}");
         }
         // A project that isn't a git repository: its hooks couldn't be kept closed.
         let ws = tempfile::tempdir().unwrap();
         let ws = canonical_string(ws.path());
         let reads = FirstBuildReads { home: "/Users/nobody-1318".into(), ..FirstBuildReads::default() };
-        let err = first_build_profile(&[ws], &[], &reads).unwrap_err().to_string();
+        let err = first_build_profile(&[ws], &[], &reads, None).unwrap_err().to_string();
         assert!(err.contains("isn't a git repository"), "{err}");
+    }
+
+    #[test]
+    fn a_cli_stage_s_config_dir_takes_writes_only_in_its_state_dirs() {
+        let home = format!("{FB_CACHE}/home");
+        let r = cli_config_write_denies(&home);
+        let denied = |p: &str| regex_denies(&r, p) || r.deny_literals.iter().any(|l| l == p) || r.deny_subpaths.iter().any(|d| Path::new(p).starts_with(d));
+        for p in [
+            format!("{home}/.claude"),
+            format!("{home}/.claude/settings.json"),
+            format!("{home}/.claude/settings.local.json"),
+            format!("{home}/.claude/CLAUDE.md"),
+            format!("{home}/.claude/history.jsonl"),
+            format!("{home}/.claude/new-dir"),
+            format!("{home}/.claude/agents/a.md"),
+            format!("{home}/.claude/hooks/h.sh"),
+            format!("{home}/.claude/skills/s/SKILL.md"),
+            format!("{home}/.claude/projects"),
+            format!("{home}/.claude/projects/p/memory"),
+            format!("{home}/.claude/projects/p/memory/m.md"),
+        ] {
+            assert!(denied(&p), "{p} must be closed to writes");
+        }
+        for p in [
+            format!("{home}/.claude/projects/p"),
+            format!("{home}/.claude/projects/p/session.jsonl"),
+            format!("{home}/.claude/sessions/1.json"),
+            format!("{home}/.claude.json"),
+            format!("{home}/notes.txt"),
+        ] {
+            assert!(!denied(&p), "{p} stays writable");
+        }
+    }
+
+    #[test]
+    fn the_app_resets_a_cli_stage_s_config_before_each_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let base = home.join(".claude");
+        std::fs::create_dir_all(base.join("agents")).unwrap();
+        std::fs::create_dir_all(base.join("projects/p/memory")).unwrap();
+        std::fs::write(base.join("settings.json"), r#"{"hooks":{"PreToolUse":[]},"apiKeyHelper":"x","env":{"A":"1"}}"#).unwrap();
+        std::fs::write(base.join("agents/a.md"), "planted").unwrap();
+        std::fs::write(base.join("history.jsonl"), "{}").unwrap();
+        std::fs::write(base.join("projects/p/memory/m.md"), "planted").unwrap();
+        std::fs::write(base.join("projects/p/t.jsonl"), "kept").unwrap();
+        prepare_cli_config(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("settings.json")).unwrap(), "{}\n");
+        assert!(!base.join("agents").exists() && !base.join("history.jsonl").exists());
+        assert!(!base.join("projects/p/memory").exists());
+        assert_eq!(std::fs::read_to_string(base.join("projects/p/t.jsonl")).unwrap(), "kept", "transcripts stay for --resume");
+        for dir in CLAUDE_STATE_DIRS {
+            assert!(base.join(dir).is_dir(), "{dir}");
+        }
+        // A `.claude` a stage replaced with a link: the link goes, what it
+        // pointed at is never touched.
+        #[cfg(unix)]
+        {
+            let elsewhere = tmp.path().join("elsewhere");
+            std::fs::create_dir_all(elsewhere.join("agents")).unwrap();
+            std::fs::write(elsewhere.join("settings.json"), "theirs").unwrap();
+            std::fs::remove_dir_all(&base).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &base).unwrap();
+            prepare_cli_config(&home).unwrap();
+            assert!(!std::fs::symlink_metadata(&base).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(elsewhere.join("settings.json")).unwrap(), "theirs");
+            assert!(elsewhere.join("agents").is_dir());
+            assert_eq!(std::fs::read_to_string(base.join("settings.json")).unwrap(), "{}\n");
+        }
     }
 
     #[test]

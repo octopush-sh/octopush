@@ -169,13 +169,20 @@ impl Boundary {
     /// and run the CLI's executable `program` (resolved to its realpath, the
     /// one file outside the project and the toolchains this opens), and
     /// reach off loopback only through `gate`, which the self-test then
-    /// proves too ([`Probe::GATE`]). Errors when the executable doesn't
-    /// resolve to a file or sits where the boundary grants nothing (a
+    /// proves too ([`Probe::GATE`]). Its CLI's config dir in the stage's
+    /// home is the app's (`sandbox::FirstBuildReads::cli_config`). Errors
+    /// when the executable doesn't resolve to a file, sits where any stage
+    /// can write (the project, the stage's own dirs: a stage could replace
+    /// what the next one runs), or sits where the boundary grants nothing (a
     /// credentials location, Octopush's own data, home or above).
     pub fn for_cli(mut self, program: &Path, gate: Arc<EgressGate>) -> AppResult<Self> {
         let real = std::fs::canonicalize(program).map_err(|e| unavailable(&format!("the CLI's executable doesn't resolve ({e})")))?;
         if !real.is_file() {
             return Err(unavailable("the CLI's executable isn't a file"));
+        }
+        let writable = self.read_roots()?;
+        if let Some(root) = writable.iter().find(|r| real.starts_with(r) || std::fs::canonicalize(r).is_ok_and(|c| real.starts_with(c))) {
+            return Err(unavailable(&format!("the CLI's executable is in {root}, where a stage can write")));
         }
         if let Some(why) = sandbox::first_build_grant_problem(&real.to_string_lossy(), &self.home, false) {
             return Err(unavailable(&why));
@@ -206,6 +213,7 @@ impl Boundary {
             home: self.home.clone(),
             dirs: self.barrier.folders().iter().map(|d| d.to_string_lossy().into_owned()).collect(),
             files: std::iter::once(&self.helper).chain(&self.cli_files).map(|f| f.to_string_lossy().into_owned()).collect(),
+            cli_config: !self.cli_files.is_empty(),
         })
     }
 
