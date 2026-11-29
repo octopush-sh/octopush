@@ -8272,7 +8272,7 @@ pub async fn save_run_recipe(
 ) -> AppResult<()> {
     let root = recipe_folder(&state.db.lock(), &workspace_id)?;
     // What is remembered is what the dialog showed: the project unchanged
-    // since (`check_print`). Bound to everything that decides what it runs
+    // since (`confirm_shown`). Bound to everything that decides what it runs
     // (its scripts, followed, the files they run, the package manager's
     // settings), kept with the lines themselves so a later change can be
     // shown. None when a file in scope is a link or odd: such a recipe is
@@ -8280,9 +8280,10 @@ pub async fn save_run_recipe(
     let kept = {
         let (root, recipe) = (root.clone(), recipe.clone());
         tokio::task::spawn_blocking(move || {
-            crate::run_recipe::check_print(&root, &recipe)?;
+            // Computed once, and its print compared with the one shown.
+            let kept = crate::run_recipe::confirm_shown(&root, &recipe)?;
             crate::run_recipe::save(&root, &recipe)?;
-            Ok::<_, String>(crate::run_recipe::confirmation_for(&root, &recipe))
+            Ok::<_, String>(kept)
         })
         .await
         .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))?
