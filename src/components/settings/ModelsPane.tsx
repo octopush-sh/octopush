@@ -17,6 +17,9 @@ import { PaneHeader } from "./shared";
 import { ModelDialog } from "./ModelDialog";
 import { AddProviderDialog } from "./AddProviderDialog";
 import { ModelTiersSection } from "./ModelTiersSection";
+import { ConnectRows } from "../connect/ConnectRows";
+import { useConnectionStore } from "../../stores/connectionStore";
+import type { KeyCheck, KeyProvider } from "../../lib/ipc";
 
 const BUILTIN_PROVIDER_NAMES = new Set(["anthropic", "openai", "deepseek", "ollama"]);
 
@@ -52,6 +55,17 @@ export function ModelsPane() {
   const [modelDialog, setModelDialog] = useState<ModelDialogState | null>(null);
   const [confirmRemoveProvider, setConfirmRemoveProvider] = useState<string | null>(null);
   const [confirmRemoveModelId, setConfirmRemoveModelId] = useState<string | null>(null);
+  // Re-read the catalog and keys from disk after the connect rows saved one.
+  const [reloadKey, setReloadKey] = useState(0);
+  const connectionReport = useConnectionStore((s) => s.report);
+  const connected = useConnectionStore((s) => s.active !== null);
+  const connectedAt = useConnectionStore((s) => s.connectedAt);
+
+  // The same detection the genesis block runs, so the empty state offers the
+  // same one-click rows (#1319).
+  useEffect(() => {
+    void useConnectionStore.getState().detect();
+  }, []);
 
   useEffect(() => {
     Promise.all([ipc.listProviders(), ipc.getSettings()]).then(([provs, settings]) => {
@@ -64,12 +78,19 @@ export function ModelsPane() {
       setLastPricingRefresh(settings.lastPricingRefresh ?? null);
       setSelectedName((cur) => cur ?? provs[0]?.name ?? null);
     });
-  }, []);
+  }, [reloadKey]);
 
   const dirty = useMemo(
     () => serialize(providers, keys, baseUrls) !== snapshot,
     [providers, keys, baseUrls, snapshot],
   );
+
+  // A connect row saved a key or chose a connection: show what is on disk now
+  // (the rows only show while nothing here is unsaved).
+  useEffect(() => {
+    if (connectedAt && !dirty) setReloadKey((k) => k + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload once per connect
+  }, [connectedAt]);
 
   // Resolve the selected provider, falling back to the first if the selection
   // was removed (so the detail pane is never blank while providers exist).
@@ -203,6 +224,14 @@ export function ModelsPane() {
         title="Choose where your tokens go."
         subtitle="API keys live on this machine in ~/.octopush/settings.json. They never leave the device except in requests to the providers themselves."
       />
+
+      {/* Nothing connected yet: the genesis block's connect rows, so a CLI
+          sign-in or an environment key connects here in one click too. */}
+      <Reveal open={!!connectionReport && !connected && !dirty}>
+        <div className="mb-6">
+          <ConnectSection />
+        </div>
+      </Reveal>
 
       <div className="grid grid-cols-[220px_1fr] gap-5">
         {/* ── Master: provider list ── */}
@@ -612,4 +641,40 @@ function formatLastRefresh(iso: string | null): string {
   if (diffH >= 1) return `${diffH}h ago`;
   if (diffMin >= 1) return `${diffMin}m ago`;
   return "just now";
+}
+
+/** The connect rows in Settings › Models: a typed key saves on Enter (checked
+ *  with the provider first; a refused key stays with its reason). */
+function ConnectSection() {
+  const [keys, setKeys] = useState<Partial<Record<KeyProvider, string>>>({});
+  const [checks, setChecks] = useState<Partial<Record<KeyProvider, KeyCheck>>>({});
+  const [busy, setBusy] = useState(false);
+
+  async function save(provider: KeyProvider) {
+    const key = (keys[provider] ?? "").trim();
+    if (!key || busy) return;
+    setBusy(true);
+    try {
+      const result = await useConnectionStore.getState().connectKey(provider, key);
+      setChecks((c) => ({ ...c, [provider]: result }));
+      if (result.verdict !== "refused") setKeys((k) => ({ ...k, [provider]: "" }));
+    } catch (e) {
+      pushToast({ level: "error", title: "Couldn't save the key", body: String(e).split("\n")[0].replace(/^other: /, "") });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ConnectRows
+      keys={keys}
+      onKeyChange={(p, v) => {
+        setKeys((k) => ({ ...k, [p]: v }));
+        setChecks((c) => ({ ...c, [p]: undefined }));
+      }}
+      onSaveKey={(p) => void save(p)}
+      checks={checks}
+      busy={busy}
+    />
+  );
 }

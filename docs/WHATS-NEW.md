@@ -75,8 +75,11 @@ Current anchors:
 | `header-sandbox` · `header-sandbox-confirm` | Workspace header, with a mission: the sandbox toggle (`Shield` while the sandbox is in effect, `ShieldOff` otherwise; disabled for a read-only mission) · the dialog that confirms turning it off | `HeaderSandbox.tsx` via `ContextHeader.tsx` |
 | `context-ships-nothing` | Workspace header eyebrow: the mute `PackageX` glyph (only while the active mission ships nothing, such as Test a ticket) | `ContextHeader.tsx` |
 | `pr-chip-checks` | Workspace header, PR chip: the CI checks glyph (only on an open/draft PR whose checks could be read; failing adds "Fix failing checks…" beside it) | `ContextHeader.tsx` |
-| `genesis-key-save` · `genesis-begin` · `genesis-sketch` | Genesis block (Welcome / New-project "From a prompt"): the inline API-key field (only with no key) · the one primary CTA ("Set a crew on it", or "Wake the crew" with a key and no brief) · "or think it through first" | `GenesisPrompt.tsx` |
+| `genesis-key-save` · `genesis-begin` · `genesis-sketch` | Genesis block (Welcome / New-project "From a prompt"): the Anthropic key field in the connect panel (only while it shows a field) · the one primary CTA ("Set a crew on it", or "Wake the crew" with a key and no brief) · "or think it through first" | `connect/ConnectRows.tsx` · `GenesisPrompt.tsx` |
 | `welcome-new-study` | Welcome: "Begin a new study" on the secondary line | `WelcomeScreen.tsx` |
+| `connect-panel` · `connect-claude-code` · `connect-codex` · `connect-other` · `connect-provenance` | The connect panel (genesis block with nothing connected, and Settings › Models' empty state): the panel · "Use Claude Code" (only when Claude Code is installed) · "Use Codex" (only when Codex is installed) · the "Other providers" header · the provenance line | `connect/ConnectRows.tsx` |
+| `genesis-connection` | Genesis block, connected: the line "crew runs on … · change" | `GenesisPrompt.tsx` |
+| `direct-launcher-connection` | Direct launcher, only when a connection's lineup changed where stages run: "every stage runs on the CLI, as your connection does" | `PipelineSetup.tsx` |
 | `direct-launcher-brief` | Direct launcher: the brief | `PipelineSetup.tsx` |
 | `direct-launcher-begin` | Direct launcher: "Begin the run" | `PipelineSetup.tsx` |
 | `direct-launcher-estimate` | Direct launcher foot: the "est. $low–$high" range (hover for the per-stage breakdown; once the estimate arrives) | `PipelineSetup.tsx` |

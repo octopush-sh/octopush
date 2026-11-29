@@ -9,25 +9,23 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const hasEverStartedRunMock = vi.fn();
-const listProvidersMock = vi.fn();
-const getSettingsMock = vi.fn();
+const detectConnectionsMock = vi.fn();
 
 vi.mock("../lib/ipc", () => ({
   ipc: {
     hasEverStartedRun: hasEverStartedRunMock,
-    listProviders: listProvidersMock,
-    getSettings: getSettingsMock,
+    detectConnections: detectConnectionsMock,
   },
 }));
+vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
 const { useFirstRunStore, crewProviderReady } = await import("./firstRunStore");
+const { useConnectionStore } = await import("./connectionStore");
 
 beforeEach(() => {
   localStorage.clear();
   useFirstRunStore.setState({ dismissed: false, usedThisSession: false, everRan: null });
   hasEverStartedRunMock.mockReset();
-  listProvidersMock.mockReset();
-  getSettingsMock.mockReset();
 });
 
 describe("firstRunStore", () => {
@@ -71,29 +69,35 @@ describe("firstRunStore", () => {
 });
 
 describe("crewProviderReady", () => {
-  it("requires the ANTHROPIC provider specifically — a lone local provider is not enough", async () => {
-    // Feature Factory is all-api on claude-* models; waving an Ollama-only
-    // user through means a guaranteed stage-1 failure on their first crew.
-    listProvidersMock.mockResolvedValue([{ name: "ollama", local: true, enabled: true }]);
-    getSettingsMock.mockResolvedValue({ providerKeys: {} });
-    expect(await crewProviderReady()).toBe(false);
+  const report = (active: { id: string; unattendedCapable: boolean } | null) => ({
+    providers: [],
+    active: active && { ...active, model: null },
+    git: "found",
   });
 
-  it("true only for an ENABLED anthropic provider with a real key", async () => {
-    listProvidersMock.mockResolvedValue([{ name: "anthropic", local: false, enabled: true }]);
-    getSettingsMock.mockResolvedValue({ providerKeys: { anthropic: "sk-x" } });
+  beforeEach(() => {
+    detectConnectionsMock.mockReset();
+    useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false, unattendedCapable: false });
+  });
+
+  it("is a read of the connection store: any active connection counts (#1319)", async () => {
+    detectConnectionsMock.mockResolvedValue(report({ id: "anthropic-key", unattendedCapable: true }));
     expect(await crewProviderReady()).toBe(true);
-
-    getSettingsMock.mockResolvedValue({ providerKeys: { anthropic: "   " } });
-    expect(await crewProviderReady()).toBe(false);
-
-    listProvidersMock.mockResolvedValue([{ name: "anthropic", local: false, enabled: false }]);
-    getSettingsMock.mockResolvedValue({ providerKeys: { anthropic: "sk-x" } });
-    expect(await crewProviderReady()).toBe(false);
+    // A signed-in CLI counts too: the handoff puts every stage on the CLI.
+    useConnectionStore.setState({ phase: "idle" });
+    detectConnectionsMock.mockResolvedValue(report({ id: "claude-code", unattendedCapable: false }));
+    expect(await crewProviderReady()).toBe(true);
   });
 
-  it("false when the read fails (route to Settings, never crash)", async () => {
-    listProvidersMock.mockRejectedValue(new Error("boom"));
+  it("false with nothing connected, and detects only once a session", async () => {
+    detectConnectionsMock.mockResolvedValue(report(null));
+    expect(await crewProviderReady()).toBe(false);
+    expect(await crewProviderReady()).toBe(false);
+    expect(detectConnectionsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("false when detection fails (never crash)", async () => {
+    detectConnectionsMock.mockRejectedValue(new Error("boom"));
     expect(await crewProviderReady()).toBe(false);
   });
 });

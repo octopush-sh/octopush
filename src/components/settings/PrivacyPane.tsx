@@ -41,6 +41,18 @@ export const OUTBOUND_LIST_CLASS = "mt-1 list-disc space-y-1 pl-4";
 /** Every item opens with its lead-in in the serif voice. */
 export const LEAD_IN_CLASS = "font-serif text-octo-ivory";
 
+/** First-run setup (#1319): what detection looks at, and nothing else. Must
+ *  stay exactly true of `connection::detect` (and of the connect panel's
+ *  provenance line). */
+export const SETUP_DETECTION =
+  "Detection looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac.";
+
+/** What "Use that key" does, and when (#1319). Rendered with the action's
+ *  name in the lead-in voice, then the path as a chip. */
+export const SETUP_ENV_KEY_ACTION = "Use that key";
+export const SETUP_ENV_KEY_BEFORE = " copies a key from your shell into ";
+export const SETUP_ENV_KEY_AFTER = ", and only when you click it.";
+
 /** The variable "Quiet Claude Code" sets on crew stages and Routines (#703). */
 export const QUIET_ENV = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1";
 
@@ -91,6 +103,13 @@ export function PrivacyPane() {
               <li key={line}>{line}</li>
             ))}
           </ul>
+        </li>
+        <li data-testid="privacy-setup">
+          <span className={LEAD_IN_CLASS}>Setup:</span> {SETUP_DETECTION}{" "}
+          <span className={LEAD_IN_CLASS}>{SETUP_ENV_KEY_ACTION}</span>
+          {SETUP_ENV_KEY_BEFORE}
+          <code className={PATH_CHIP_CLASS}>~/.octopush/settings.json</code>
+          {SETUP_ENV_KEY_AFTER}
         </li>
         <li>
           <span className={LEAD_IN_CLASS}>No analytics, no telemetry.</span>

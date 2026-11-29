@@ -9,6 +9,8 @@ const m = vi.hoisted(() => ({
   checkProviderKey: vi.fn(),
   chooseConnection: vi.fn(),
   saveProviderKey: vi.fn(),
+  connectionLineup: vi.fn(),
+  pushToast: vi.fn(),
 }));
 vi.mock("../lib/ipc", () => ({
   ipc: {
@@ -18,12 +20,14 @@ vi.mock("../lib/ipc", () => ({
     connectEnvKey: m.connectEnvKey,
     checkProviderKey: m.checkProviderKey,
     chooseConnection: m.chooseConnection,
+    connectionLineup: m.connectionLineup,
   },
 }));
+vi.mock("../components/Toasts", () => ({ pushToast: m.pushToast }));
 vi.mock("../lib/providerKey", () => ({ saveProviderKey: m.saveProviderKey }));
 vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
-const { useConnectionStore } = await import("./connectionStore");
+const { useConnectionStore, connectionPrefill, ensureDetected, wasConnected } = await import("./connectionStore");
 
 function report(active: ActiveConnection | null = null): Connections {
   return { providers: [], active, git: "found" };
@@ -48,7 +52,9 @@ beforeEach(() => {
     unattendedCapable: false,
     pending: null,
     error: null,
+    connectedAt: null,
   });
+  localStorage.clear();
 });
 
 describe("connectionStore", () => {
@@ -178,5 +184,63 @@ describe("connectionStore", () => {
     await useConnectionStore.getState().choose("ollama", "llama3.3:latest");
     expect(m.chooseConnection).toHaveBeenCalledWith("ollama", "llama3.3:latest");
     expect(useConnectionStore.getState()).toMatchObject({ ready: true, unattendedCapable: true });
+  });
+});
+
+describe("connectionStore handoff", () => {
+  const stages = [{ position: 0, substrate: "api" }, { position: 1, substrate: "cli" }];
+
+  it("puts the crew on the active connection's lineup", async () => {
+    useConnectionStore.setState({ active: { id: "claude-code", model: null, unattendedCapable: false }, ready: true });
+    m.connectionLineup.mockResolvedValue([
+      { position: 0, model: "claude-haiku-5-5", substrate: "cli" },
+      { position: 1, model: "claude-sonnet-5-5", substrate: "cli" },
+    ]);
+    const got = await connectionPrefill("p1", stages, null);
+    expect(m.connectionLineup).toHaveBeenCalledWith("claude-code", "p1", null);
+    expect(got.substrates).toEqual([[0, "cli"], [1, "cli"]]);
+  });
+
+  it("nothing connected, or a lineup the backend can't make: the crew as authored, the picked model on API stages", async () => {
+    expect(await connectionPrefill("p1", stages, "claude-opus-5-5")).toEqual({ overrides: [[0, "claude-opus-5-5"]] });
+    expect(m.connectionLineup).not.toHaveBeenCalled();
+    useConnectionStore.setState({ active: { id: "ollama", model: null, unattendedCapable: true }, ready: true });
+    m.connectionLineup.mockRejectedValue("other: Pick a model for this connection first.");
+    expect(await connectionPrefill("p1", stages, null)).toEqual({ overrides: [] });
+    expect(m.pushToast).toHaveBeenCalledWith(expect.objectContaining({ body: "Pick a model for this connection first." }));
+  });
+
+  it("an answer that isn't the report reads as nothing found, and remembers it for the next launch", async () => {
+    m.detectConnections.mockResolvedValue(null);
+    await useConnectionStore.getState().detect();
+    expect(useConnectionStore.getState()).toMatchObject({ phase: "done", ready: false, error: null });
+    expect(useConnectionStore.getState().report).toEqual({ providers: [], active: null, git: "unknown" });
+    expect(wasConnected()).toBe(false);
+    m.detectConnections.mockResolvedValue(report({ id: "anthropic-key", model: null, unattendedCapable: true }));
+    await useConnectionStore.getState().detect();
+    expect(wasConnected()).toBe(true);
+  });
+
+  it("ensureDetected asks once, and waits for a detection already in flight", async () => {
+    let answer!: (r: Connections) => void;
+    m.detectConnections.mockReturnValue(new Promise<Connections>((r) => (answer = r)));
+    const first = useConnectionStore.getState().detect();
+    const waiting = ensureDetected();
+    answer(report(null));
+    await Promise.all([first, waiting]);
+    expect(m.detectConnections).toHaveBeenCalledTimes(1);
+    await ensureDetected();
+    expect(m.detectConnections).toHaveBeenCalledTimes(1);
+  });
+
+  it("only a click that connects gives The Octo its beat", async () => {
+    m.connectClaudeCli.mockResolvedValue({ id: "claude-code", installed: true, signIn: "signedOut", version: null, updateTo: null, timedOut: false, signInCommand: "claude" });
+    useConnectionStore.setState({ ready: true, active: { id: "anthropic-key", model: null, unattendedCapable: true } });
+    await useConnectionStore.getState().connectCli("claude-code");
+    expect(useConnectionStore.getState().connectedAt).toBeNull();
+    m.connectClaudeCli.mockResolvedValue({ id: "claude-code", installed: true, signIn: "signedIn", version: null, updateTo: null, timedOut: false, signInCommand: null });
+    m.detectConnections.mockResolvedValue(report({ id: "claude-code", model: null, unattendedCapable: false }));
+    await useConnectionStore.getState().connectCli("claude-code");
+    expect(useConnectionStore.getState().connectedAt).not.toBeNull();
   });
 });

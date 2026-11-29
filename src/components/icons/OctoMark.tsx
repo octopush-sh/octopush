@@ -1,4 +1,14 @@
-export type OctoState = "static" | "idle" | "working" | "pushed" | "blocked";
+export type OctoState =
+  | "static"
+  | "idle"
+  | "working"
+  | "pushed"
+  | "blocked"
+  /** The Talk Player's role poses, also worn by the Welcome Octo: the gaze
+   *  darts while detection runs; happy eyes for one beat when a connection
+   *  becomes ready (#1319). */
+  | "search"
+  | "pushed-beat";
 
 /** Geometry-only rig — the animated mark's SVG contents without the <svg>
  *  wrapper, so the Watcher/Player (chat mascots) can compose the same
