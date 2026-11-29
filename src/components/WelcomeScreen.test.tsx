@@ -3,26 +3,41 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { WelcomeScreen } from "./WelcomeScreen";
 import { useProjectStore } from "../stores/projectStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
+import { useConnectionStore } from "../stores/connectionStore";
 import { ipc } from "../lib/ipc";
 import type { ProjectInfo } from "../lib/types";
 
+// Connected to a key Octopush holds (#1319): genesis may proceed.
+const CONNECTED = {
+  providers: [],
+  active: { id: "anthropic-key", model: null, unattendedCapable: true },
+  git: "found",
+};
+const { detectConnections } = vi.hoisted(() => ({ detectConnections: vi.fn() }));
 vi.mock("../lib/ipc", () => ({
   ipc: {
     listRecentProjects: vi.fn().mockResolvedValue([]),
     listClosedProjects: vi.fn().mockResolvedValue([]),
+    listModels: vi.fn().mockResolvedValue([]),
+    detectConnections,
   },
 }));
+vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
 const PROMPT = /Describe what you want to build/i;
 
 beforeEach(() => {
   useProjectStore.setState({ recent: [], closed: [], loading: false, error: null });
+  useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false, unattendedCapable: false, connectedAt: null });
+  detectConnections.mockReset().mockResolvedValue(CONNECTED);
+  localStorage.clear();
 });
 
 describe("WelcomeScreen — prompt genesis", () => {
-  it("falls back to the derived slug when the name field is cleared (never empty)", () => {
+  it("falls back to the derived slug when the name field is cleared (never empty)", async () => {
     const onGenesis = vi.fn();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={onGenesis} onSketch={vi.fn()} />);
+    await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
     fireEvent.change(screen.getByPlaceholderText(PROMPT), {
       target: { value: "Build me an iOS app to track my daily tasks" },
     });
@@ -30,21 +45,22 @@ describe("WelcomeScreen — prompt genesis", () => {
     // container dir on an empty name, so the UI must not submit "".
     fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "" } });
     fireEvent.click(screen.getByText("Set a crew on it"));
-    expect(onGenesis).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onGenesis).toHaveBeenCalledTimes(1));
     const [prompt, name] = onGenesis.mock.calls[0];
     expect(prompt).toBe("Build me an iOS app to track my daily tasks");
     expect(name).toBe("ios-track-daily-tasks");
   });
 
-  it("Enter submits a non-empty prompt; a blank prompt is a no-op", () => {
+  it("Enter submits a non-empty prompt; a blank prompt is a no-op", async () => {
     const onGenesis = vi.fn();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={onGenesis} onSketch={vi.fn()} />);
+    await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
     const textarea = screen.getByPlaceholderText(PROMPT);
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onGenesis).not.toHaveBeenCalled();
     fireEvent.change(textarea, { target: { value: "a todo cli" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
-    expect(onGenesis).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onGenesis).toHaveBeenCalledTimes(1));
   });
 
   it("disables the prompt while a project is being created", () => {
@@ -75,12 +91,37 @@ describe("WelcomeScreen — prompt genesis", () => {
     expect(screen.getByPlaceholderText("/path/to/project")).toBeInTheDocument();
   });
 
-  it("'think it through first' opens the Sketchbook with the typed prompt", () => {
+  it("'think it through first' opens the Sketchbook with the typed prompt", async () => {
     const onSketch = vi.fn();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={onSketch} />);
+    await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
     fireEvent.change(screen.getByPlaceholderText(PROMPT), { target: { value: "a habit tracker idea" } });
     fireEvent.click(screen.getByText(/think it through first/i));
-    expect(onSketch).toHaveBeenCalledWith("a habit tracker idea");
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea"));
+  });
+});
+
+describe("WelcomeScreen — The Octo during setup (#1319)", () => {
+  it("looks while detection runs, then idles; it is smaller on a Mac that wasn't connected last time", async () => {
+    let answer!: (r: unknown) => void;
+    detectConnections.mockReturnValue(new Promise((r) => (answer = r)));
+    const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    const octo = () => container.querySelector("svg.octo-mascot")!;
+    expect(octo()).toHaveClass("octo-mascot--search");
+    expect(octo()).toHaveAttribute("width", "96");
+    answer({ providers: [], active: null, git: "found" });
+    await waitFor(() => expect(octo()).toHaveClass("octo-mascot--idle"));
+  });
+
+  it("gives one happy beat when a click connects", async () => {
+    localStorage.setItem("octo-connected", "1");
+    const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    const octo = () => container.querySelector("svg.octo-mascot")!;
+    expect(octo()).toHaveAttribute("width", "116");
+    await waitFor(() => expect(octo()).toHaveClass("octo-mascot--idle"));
+    useConnectionStore.setState({ connectedAt: Date.now() });
+    await waitFor(() => expect(octo()).toHaveClass("octo-mascot--pushed-beat"));
+    await waitFor(() => expect(octo()).toHaveClass("octo-mascot--idle"), { timeout: 2000 });
   });
 });
 

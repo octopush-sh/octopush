@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useProjectStore } from "../stores/projectStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
+import { useConnectionStore, wasConnected } from "../stores/connectionStore";
 import type { ProjectInfo } from "../lib/types";
 import { keptWhen, opensAs } from "../lib/resultCard";
 import { OctoMark } from "./icons/OctoMark";
@@ -21,6 +22,19 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
   const [showPathInput, setShowPathInput] = useState(false);
   const [pathValue, setPathValue] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  // The Octo looks while detection runs, gives one happy beat when a click
+  // connects, and idles otherwise. Its size follows the last launch (96px
+  // cold, 116px once connected), never changing while the screen is open.
+  const [heroSize] = useState(() => (wasConnected() ? 116 : 96));
+  const detecting = useConnectionStore((s) => s.phase === "detecting" && s.report === null);
+  const connectedAt = useConnectionStore((s) => s.connectedAt);
+  const [beat, setBeat] = useState(false);
+  useEffect(() => {
+    if (!connectedAt) return;
+    setBeat(true);
+    const t = setTimeout(() => setBeat(false), 700);
+    return () => clearTimeout(t);
+  }, [connectedAt]);
 
   useEffect(() => {
     loadRecent();
@@ -86,9 +100,9 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
           "radial-gradient(ellipse at center top, rgba(212,165,116,0.06), transparent 55%), var(--color-octo-onyx)",
       }}
     >
-      {/* Mark — The Octo, idling. Matches the app icon; rendered as SVG so
-          it sharps at every DPI without a separate asset. */}
-      <OctoMark size={116} state="idle" />
+      {/* Mark — The Octo. Matches the app icon; rendered as SVG so it sharps
+          at every DPI without a separate asset. */}
+      <OctoMark size={heroSize} state={beat ? "pushed-beat" : detecting ? "search" : "idle"} />
 
       {/* Wordmark */}
       <h1 className="brand-wordmark mt-6 text-[32px] leading-[1.05] text-octo-ivory">

@@ -1,10 +1,61 @@
 // `empty` — a fresh install: no projects, signed out, free plan, nothing configured.
 import type { Scenario } from "./types";
-import type { AuthStatus, Entitlement } from "../../../src/lib/ipc";
+import type { AuthStatus, Connections, Entitlement } from "../../../src/lib/ipc";
 import type { AppSettings, PerfStats, SyncPrefs, TokenReport } from "../../../src/lib/types";
 import { ATELIER, BUILTIN_THEMES } from "./shared";
 
 const MB = 1024 * 1024;
+
+/** What first-run detection finds on this demo Mac (#1319): Claude Code
+ *  installed, nothing else, no key anywhere. */
+const CONNECTIONS: Connections = {
+  providers: [
+    {
+      provider: "claude",
+      label: "Claude",
+      other: false,
+      candidates: [
+        { id: "claude-code", state: "detected", detail: "2.1.330", source: "cli", foundBy: "claude --version", unattendedCapable: false, updateTo: null, timedOut: false, models: null },
+        { id: "anthropic-key", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ],
+    },
+    {
+      provider: "openai",
+      label: "OpenAI",
+      other: false,
+      candidates: [
+        { id: "codex", state: "absent", detail: null, source: null, foundBy: "codex --version", unattendedCapable: false, updateTo: null, timedOut: false, models: null },
+        { id: "openai-key", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ],
+    },
+    {
+      provider: "ollama",
+      label: "Ollama",
+      other: true,
+      candidates: [
+        { id: "ollama", state: "absent", detail: null, source: null, foundBy: "GET http://localhost:11434/api/tags", unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ],
+    },
+    {
+      provider: "deepseek",
+      label: "DeepSeek",
+      other: true,
+      candidates: [
+        { id: "deepseek-key", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ],
+    },
+    {
+      provider: "compatible",
+      label: "OpenAI-compatible",
+      other: true,
+      candidates: [
+        { id: "compatible", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ],
+    },
+  ],
+  active: null,
+  git: "found",
+};
 
 export const empty: Scenario = {
   name: "empty",
@@ -24,6 +75,7 @@ export const empty: Scenario = {
     get_sync_prefs: { historySync: false, librarySync: false } satisfies SyncPrefs,
     has_ever_started_run: false,
     list_providers: [],
+    detect_connections: CONNECTIONS,
     list_models: [],
     sketchbook_path: "/Users/dev/.octopush/sketchbook",
     get_token_report: {

@@ -125,8 +125,8 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
         workspacePath={workspacePath}
         defaultTask={defaultTask}
         linkedIssueKey={linkedIssueKey}
-        onBegin={(pipelineId, task, stageOverrides, budgetUsd) =>
-          void begin(workspaceId, pipelineId, task, stageOverrides, linkedIssueKey ?? undefined, budgetUsd)
+        onBegin={(pipelineId, task, stageOverrides, budgetUsd, stageSubstrates) =>
+          void begin(workspaceId, pipelineId, task, stageOverrides, linkedIssueKey ?? undefined, budgetUsd, stageSubstrates)
         }
         executingRun={executingRun}
         onEditPipeline={(id) => setBuilder(id)}
