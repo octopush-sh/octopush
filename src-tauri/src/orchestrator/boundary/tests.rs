@@ -508,8 +508,13 @@ fn sandbox_denials() -> String {
     match out {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
-            let lines: Vec<&str> = text.lines().filter(|l| l.contains("deny(")).collect();
-            let start = lines.len().saturating_sub(150);
+            // Only the refusals of the programs these tests run.
+            let ours = regex::Regex::new(
+                r"Sandbox: (bash|sh|zsh|node|npm|git|git-[a-z-]+|xcrun|ps|launchctl|defaults|ping|dscacheutil|grep|nc|cat|ls|ln|env|sleep|true|octopush-mcp|sandbox-exec)\(",
+            )
+            .unwrap();
+            let lines: Vec<&str> = text.lines().filter(|l| l.contains("deny(") && ours.is_match(l)).collect();
+            let start = lines.len().saturating_sub(200);
             format!("sandbox refusals in the log (last {}):\n{}", lines.len() - start, lines[start..].join("\n"))
         }
         Err(e) => format!("the system log couldn't be read: {e}"),

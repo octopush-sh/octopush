@@ -2366,9 +2366,11 @@ pub const SYSTEM_READ_DIRS: &[(&str, &str)] = &[
     ("/opt/homebrew", "Homebrew on Apple silicon"),
 ];
 
-/// Single system files a first-build stage reads: the link that says which
-/// developer tools `/usr/bin/git` and the other tool shims run.
-const SYSTEM_READ_FILES: &[&str] = &["/private/var/db/xcode_select_link"];
+/// Single system paths a first-build stage reads: the root folder itself
+/// (the shells list it as they start, and are killed when they can't) and
+/// the link that says which developer tools `/usr/bin/git` and the other
+/// tool shims run.
+const SYSTEM_READ_FILES: &[&str] = &["/", "/private/var/db/xcode_select_link"];
 
 /// Xcode's app bundles, whatever their version suffix, as SBPL regexes.
 const SYSTEM_READ_REGEXES: &[&str] = &["^/Applications/Xcode[^/]*\\.app(/|$)"];
