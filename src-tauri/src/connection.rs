@@ -1251,6 +1251,7 @@ pub fn compatible_provider(plan: &CompatiblePlan) -> ProviderConfig {
         enabled: true,
         protocol: "openai-compatible".into(),
         local: plan.local,
+        routes_builtin_ids: Vec::new(),
     }
 }
 

@@ -6270,6 +6270,10 @@ pub async fn save_providers(
 /// backend key writer ([`store_provider_key`]) share it.
 fn apply_provider_catalog(state: &AppState, providers: &[crate::provider_router::ProviderConfig]) -> AppResult<()> {
     crate::provider_router::validate_providers(providers).map_err(crate::error::AppError::Other)?;
+    // A model added under a builtin id is refused; one stored before is kept (#1337).
+    let stored: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    crate::provider_router::refuse_new_builtin_duplicates(&stored, providers).map_err(crate::error::AppError::Other)?;
     crate::provider_router::write_providers(providers)?;
     let updated = crate::provider_router::ProviderRouter::load()?;
     *state.router.lock() = updated;

@@ -34,6 +34,15 @@ pub struct ProviderConfig {
     /// Affects the UI: no API key field, base URL is editable.
     #[serde(default)]
     pub local: bool,
+
+    /// Builtin model ids the user sends through this provider anyway
+    /// (#1337): Settings › Models' "Send them to … instead" on an entry set
+    /// aside for the builtin that ships the id. [`ProviderRouter::shadowed_by`]
+    /// sets no listed id aside. The user's own choice: no load migration
+    /// writes it, so it lasts. Additive: absent in older files, written only
+    /// when set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes_builtin_ids: Vec<String>,
 }
 
 fn default_protocol() -> String {
@@ -316,7 +325,9 @@ impl ProviderRouter {
     /// Providers in a deterministic lookup order, so an id two providers
     /// both expose always resolves to the same one: enabled before disabled,
     /// the user's own providers before the builtins (a custom gateway entry
-    /// reflects what the user is actually billed), then by name.
+    /// reflects what the user is actually billed), then by name. A builtin
+    /// id is the exception: its builtin provider comes first
+    /// ([`Self::first_match`]).
     fn providers_in_lookup_order(&self) -> Vec<&ProviderConfig> {
         let builtin = ["anthropic", "openai", "deepseek", "ollama"];
         let mut v: Vec<&ProviderConfig> = self.providers.values().collect();
@@ -333,24 +344,68 @@ impl ProviderRouter {
         // tagged variant still resolves to its base catalog entry instead of
         // falling through to unpriced. Exact-match semantics either way.
         let order = self.providers_in_lookup_order();
-        for p in order.iter().copied() {
-            for m in &p.models {
-                if m.id == model_id {
-                    return Some((p, m));
-                }
-            }
+        if let Some(hit) = self.first_match(&order, model_id) {
+            return Some(hit);
         }
         let normalized = crate::token_engine::normalize_model_id(model_id);
         if normalized != model_id {
-            for p in order.iter().copied() {
-                for m in &p.models {
-                    if m.id == normalized {
-                        return Some((p, m));
-                    }
-                }
-            }
+            return self.first_match(&order, &normalized);
         }
         None
+    }
+
+    /// The first entry in `order` listing `id`, ranking an entry that
+    /// [`Self::shadowed_by`] sets aside after every other (#1337), so a
+    /// builtin id resolves to its builtin provider and its price.
+    fn first_match<'a>(&self, order: &[&'a ProviderConfig], id: &str) -> Option<(&'a ProviderConfig, &'a ModelInfo)> {
+        let mut set_aside = None;
+        for &p in order {
+            for m in &p.models {
+                if m.id != id {
+                    continue;
+                }
+                if self.shadowed_by(p, m).is_none() {
+                    return Some((p, m));
+                }
+                set_aside.get_or_insert((p, m));
+            }
+        }
+        set_aside
+    }
+
+    /// The builtin provider whose model `m`, listed by `p`, would shadow:
+    /// another provider than `p` that ships `m`'s id, is on and lists it.
+    /// A custom provider stored before #1335 can list `gpt-4o`; ranked
+    /// first, it took OpenAI's calls and kept its own price. Nothing on disk
+    /// changes: such an entry is only looked up after the builtin, unless
+    /// the user sends the id through `p` ([`ProviderConfig::routes_builtin_ids`],
+    /// set from the entry's row in Settings › Models).
+    pub fn shadowed_by(&self, p: &ProviderConfig, m: &ModelInfo) -> Option<&str> {
+        let owner = self.builtin_rival(p, m)?;
+        (!p.routes_builtin_ids.iter().any(|x| *x == m.id)).then_some(owner)
+    }
+
+    /// The builtin provider other than `p` that ships `m`'s id, is on and
+    /// lists it, whether or not the user sends the id through `p`.
+    fn builtin_rival(&self, p: &ProviderConfig, m: &ModelInfo) -> Option<&'static str> {
+        let owner = builtin_owner(&m.id)?;
+        let o = self.providers.get(owner).filter(|o| o.name != p.name && o.enabled)?;
+        o.models.iter().any(|x| x.id == m.id).then_some(owner)
+    }
+
+    /// A provider other than `owner` whose entry under `model_id` is set
+    /// aside for `owner`: where the user could send that id instead. First
+    /// by name, so the answer is stable.
+    pub fn set_aside_for(&self, owner: &str, model_id: &str) -> Option<&str> {
+        let mut names: Vec<&str> = self
+            .providers
+            .values()
+            .filter(|p| p.name != owner && p.enabled)
+            .filter(|p| p.models.iter().any(|m| m.id == model_id && self.shadowed_by(p, m) == Some(owner)))
+            .map(|p| p.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.first().copied()
     }
 
     /// The provider named by a `provider/model` id prefix (LiteLLM style,
@@ -533,6 +588,51 @@ pub fn validate_providers(list: &[ProviderConfig]) -> Result<(), String> {
             }
             if !model_ids.insert(m.id.trim().to_lowercase()) {
                 return Err(format!("Provider {name}: duplicate model id {}", m.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The builtin provider that ships a model with exactly this id, if any.
+pub(crate) fn builtin_owner(model_id: &str) -> Option<&'static str> {
+    static OWNERS: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    let owners = OWNERS.get_or_init(|| {
+        let mut map = HashMap::new();
+        for (name, p) in builtin_providers() {
+            for m in p.models {
+                map.insert(m.id, name.clone());
+            }
+        }
+        map
+    });
+    owners.get(model_id).map(String::as_str)
+}
+
+/// Settings may not add a model under an id a builtin provider other than
+/// its own ships (ids compared trimmed, without case): it would take that
+/// provider's calls and prices (#1337). An entry `prev` already holds under
+/// the same provider and id is kept as it was stored, so a catalog saved
+/// before #1335 still saves; [`ProviderRouter::shadowed_by`] sets it aside
+/// at lookup instead. Pure.
+pub fn refuse_new_builtin_duplicates(prev: &[ProviderConfig], next: &[ProviderConfig]) -> Result<(), String> {
+    let mut builtins: Vec<ProviderConfig> = builtin_providers().into_values().collect();
+    builtins.sort_by(|a, b| a.name.cmp(&b.name));
+    for p in next {
+        for m in &p.models {
+            let id = m.id.trim();
+            let Some(owner) = builtins
+                .iter()
+                .find(|b| b.name != p.name && b.models.iter().any(|x| x.id.eq_ignore_ascii_case(id)))
+            else {
+                continue;
+            };
+            let stored = prev.iter().any(|q| q.name == p.name && q.models.iter().any(|x| x.id == m.id));
+            if !stored {
+                return Err(format!(
+                    "Octopush already has a model named {id}, from {}, and a second by that name would take its calls.",
+                    owner.name
+                ));
             }
         }
     }
@@ -853,6 +953,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "anthropic".into(),
             local: false,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -954,6 +1055,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "openai-compatible".into(),
             local: false,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1000,6 +1102,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "openai-compatible".into(),
             local: false,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1062,6 +1165,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             enabled: true,
             protocol: "openai-compatible".into(),
             local: true,
+            routes_builtin_ids: Vec::new(),
         },
     );
 
@@ -1302,6 +1406,97 @@ mod tests {
         let (provider, model) = router.find_model("gpt-4o").unwrap();
         assert_eq!(provider.name, "openai");
         assert_eq!(model.display_name, "GPT-4o");
+    }
+
+    fn gateway(models: &[&str]) -> ProviderConfig {
+        let mut p = builtin_providers()["openai"].clone();
+        p.name = "corp-gateway".into();
+        p.models.truncate(1);
+        let template = p.models[0].clone();
+        p.models = models.iter().map(|id| ModelInfo { id: (*id).into(), input_cost_per_m: 1.5, ..template.clone() }).collect();
+        p
+    }
+
+    #[test]
+    fn a_builtin_id_a_custom_provider_lists_resolves_to_the_builtin() {
+        let mut map = builtin_providers();
+        map.insert("corp-gateway".into(), gateway(&["gpt-4o", "house-model"]));
+        let router = ProviderRouter::from_map(map.clone());
+        let (p, m) = router.find_model("gpt-4o").unwrap();
+        assert_eq!((p.name.as_str(), m.input_cost_per_m), ("openai", 2.5));
+        assert_eq!(router.find_model("house-model").unwrap().0.name, "corp-gateway");
+        // A normalized lookup ranks the same way.
+        assert_eq!(router.find_model("openai/gpt-4o").unwrap().0.name, "openai");
+        let gw = &router.providers["corp-gateway"];
+        assert_eq!(router.shadowed_by(gw, &gw.models[0]), Some("openai"));
+        assert_eq!(router.shadowed_by(gw, &gw.models[1]), None);
+        // The builtin's own entry shadows nothing.
+        let openai = &router.providers["openai"];
+        assert!(openai.models.iter().all(|m| router.shadowed_by(openai, m).is_none()));
+
+        assert_eq!(router.set_aside_for("openai", "gpt-4o"), Some("corp-gateway"));
+        assert_eq!(router.set_aside_for("openai", "house-model"), None);
+
+        // The user sends gpt-4o through the gateway: it takes the calls and
+        // its own price, the normalized lookup too; house-model is unchanged.
+        let mut routed = map.clone();
+        routed.get_mut("corp-gateway").unwrap().routes_builtin_ids = vec!["gpt-4o".into()];
+        let r = ProviderRouter::from_map(routed);
+        let (p, m) = r.find_model("gpt-4o").unwrap();
+        assert_eq!((p.name.as_str(), m.input_cost_per_m), ("corp-gateway", 1.5));
+        assert_eq!(r.find_model("openai/gpt-4o").unwrap().0.name, "corp-gateway");
+        assert_eq!(r.set_aside_for("openai", "gpt-4o"), None);
+        let gw = &r.providers["corp-gateway"];
+        assert_eq!(r.shadowed_by(gw, &gw.models[0]), None);
+        // The choice is the gateway's own: listing the id on OpenAI does nothing.
+        let mut wrong = map.clone();
+        wrong.get_mut("openai").unwrap().routes_builtin_ids = vec!["gpt-4o".into()];
+        assert_eq!(ProviderRouter::from_map(wrong).find_model("gpt-4o").unwrap().0.name, "openai");
+
+        // A catalog whose builtin is stored off, or without the id, has no
+        // rival for the entry, so it isn't set aside.
+        let mut off = map.clone();
+        off.get_mut("openai").unwrap().enabled = false;
+        assert_eq!(ProviderRouter::from_map(off).find_model("gpt-4o").unwrap().0.name, "corp-gateway");
+        let mut dropped = map.clone();
+        dropped.get_mut("openai").unwrap().models.retain(|m| m.id != "gpt-4o");
+        assert_eq!(ProviderRouter::from_map(dropped).find_model("gpt-4o").unwrap().0.name, "corp-gateway");
+    }
+
+    #[test]
+    fn settings_refuses_a_new_builtin_duplicate_and_keeps_a_stored_one() {
+        let mut stored = default_providers_list();
+        stored.push(gateway(&["gpt-4o"]));
+        // As stored: saves.
+        assert_eq!(refuse_new_builtin_duplicates(&stored, &stored), Ok(()));
+        // A new one, in any case, on a custom provider or another builtin.
+        for (provider, id, owner) in [
+            ("corp-gateway", "claude-sonnet-5-5", "anthropic"),
+            ("corp-gateway", " GPT-4o-mini ", "openai"),
+            ("anthropic", "deepseek-chat", "deepseek"),
+        ] {
+            let mut next = stored.clone();
+            let p = next.iter_mut().find(|p| p.name == provider).unwrap();
+            let mut m = p.models[0].clone();
+            m.id = id.into();
+            p.models.push(m);
+            assert_eq!(
+                refuse_new_builtin_duplicates(&stored, &next),
+                Err(format!(
+                    "Octopush already has a model named {}, from {owner}, and a second by that name would take its calls.",
+                    id.trim()
+                ))
+            );
+        }
+        // Renaming the stored entry's case makes it a new one.
+        let mut renamed = stored.clone();
+        renamed.last_mut().unwrap().models[0].id = "GPT-4o".into();
+        assert!(refuse_new_builtin_duplicates(&stored, &renamed).is_err());
+        // A provider's own builtin ids, and ids no builtin ships, are fine.
+        let mut next = stored.clone();
+        next.last_mut().unwrap().models.push(gateway(&["house-model"]).models.remove(0));
+        assert_eq!(refuse_new_builtin_duplicates(&stored, &next), Ok(()));
+        assert_eq!(refuse_new_builtin_duplicates(&[], &default_providers_list()), Ok(()));
     }
 
     #[test]

@@ -3,12 +3,14 @@
 // fields of an existing model so editing cost/context never drops capabilities.
 import { useState } from "react";
 import type { ModelInfo } from "../../lib/types";
+import { modelTakenLine } from "../../lib/builtinModelIds";
 import { ModalShell } from "../ModalShell";
 
 export function ModelDialog({
   providerName,
   initial,
   takenIds = [],
+  reservedIds = {},
   onSubmit,
   onClose,
 }: {
@@ -16,6 +18,9 @@ export function ModelDialog({
   initial?: ModelInfo;
   /** Ids already used by other models in this provider — rejected as duplicates. */
   takenIds?: string[];
+  /** Ids another builtin provider ships, lowercased, to its name (#1337):
+   *  refused, except the id an edited model was stored under. */
+  reservedIds?: Record<string, string>;
   onSubmit: (m: ModelInfo) => void;
   onClose: () => void;
 }) {
@@ -34,6 +39,11 @@ export function ModelDialog({
     }
     if (takenIds.includes(trimmed)) {
       setErr("A model with that id already exists");
+      return;
+    }
+    const owner = reservedIds[trimmed.toLowerCase()];
+    if (owner && trimmed !== initial?.id) {
+      setErr(modelTakenLine(trimmed, owner));
       return;
     }
     onSubmit({
