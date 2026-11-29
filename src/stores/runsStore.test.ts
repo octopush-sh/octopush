@@ -547,6 +547,34 @@ describe("runsStore", () => {
     expect("w1" in (useRunsStore.getState() as any).selectedRunIdByWs).toBe(false);
   });
 
+  it("beginFirstBuild asks for the posture, starts on the promised budget and shows the run (#1318)", async () => {
+    (ipc.createRun as any).mockResolvedValue("rFirst");
+    (ipc.startRun as any).mockResolvedValue(undefined);
+    (ipc.listRuns as any).mockResolvedValue([]);
+    const began = await useRunsStore.getState().beginFirstBuild("w1", "fb", "a page", [[0, "m"]], [[0, "api"]], 2);
+    expect(began).toEqual({ started: true, runId: "rFirst" });
+    expect(ipc.createRun).toHaveBeenCalledWith("w1", "fb", "a page", undefined, undefined, [[0, "m"]], [[0, "api"]], "first_build");
+    expect(ipc.startRun).toHaveBeenCalledWith("rFirst", 2);
+    expect(useRunsStore.getState().getViewedRunId("w1")).toBe("rFirst");
+  });
+
+  it("beginFirstBuild says why the posture was refused, and starts nothing", async () => {
+    (ipc.createRun as any).mockRejectedValue("other: A first build runs only on a new project, and this one already has another run.");
+    const began = await useRunsStore.getState().beginFirstBuild("w1", "fb", "t", [], undefined, 2);
+    expect(began).toEqual({ started: false, reason: "A first build runs only on a new project, and this one already has another run." });
+    expect(ipc.startRun).not.toHaveBeenCalled();
+  });
+
+  it("beginFirstBuild drops a run whose start was refused", async () => {
+    (ipc.createRun as any).mockResolvedValue("rFirst");
+    (ipc.startRun as any).mockRejectedValue(new Error("A first build needs a budget."));
+    (ipc.abortRun as any).mockResolvedValue(undefined);
+    const began = await useRunsStore.getState().beginFirstBuild("w1", "fb", "t", [], undefined, 2);
+    expect(began).toEqual({ started: false, reason: "A first build needs a budget." });
+    expect(ipc.abortRun).toHaveBeenCalledWith("rFirst");
+    expect("w1" in (useRunsStore.getState() as any).selectedRunIdByWs).toBe(false);
+  });
+
   it("updateStage patches the stage optimistically before the IPC call resolves", async () => {
     useRunsStore.setState({ detailByRun: { r1: { run: RUN, stages: [STAGE] } } });
     let resolveIpc: () => void = () => {};

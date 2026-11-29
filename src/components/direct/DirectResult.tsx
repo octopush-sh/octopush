@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
-import type { Run, RunStage } from "../../lib/ipc";
+import type { Run, RunDetail, RunStage } from "../../lib/ipc";
 import { ipc } from "../../lib/ipc";
 import { navigate } from "../../lib/tour/surfaces";
 import { useMissionsStore } from "../../stores/missionsStore";
@@ -10,6 +10,7 @@ import { Reveal } from "../primitives/Reveal";
 import { ResultCard } from "../ResultCard";
 import { briefTitle, costRow, crewNotes, diffFileCount, opensAs, placeRow, type CrewNotes } from "../../lib/resultCard";
 import type { RunRecipe } from "../../lib/runRecipe";
+import { firstBuildRanIn } from "../../lib/promise";
 
 const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
@@ -42,6 +43,7 @@ function useCrewNotes(workspacePath: string, runId: string, status: string): Cre
 export function DirectResult({
   run,
   stages,
+  detail = null,
   workspaceId,
   workspacePath,
   focusTitle,
@@ -49,6 +51,9 @@ export function DirectResult({
 }: {
   run: Run;
   stages: RunStage[];
+  /** The run's detail: a First build that ran on its own keeps its promise
+   *  on the receipt (#1318), where it ran and what its boundary refused. */
+  detail?: RunDetail | null;
   workspaceId: string;
   workspacePath: string;
   /** The reveal happened while the canvas was on screen: focus the title. */
@@ -60,17 +65,20 @@ export function DirectResult({
   const gitIsolation = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.gitIsolation ?? null);
   const notes = useCrewNotes(workspacePath, run.id, run.status);
   const completed = run.status === "completed";
+  // The promise strip comes back as the receipt: a First build that ran on
+  // its own to its end ran in its proven sandbox.
+  const ranIn = firstBuildRanIn(detail);
 
   return (
     <ResultCard
       workspaceId={workspaceId}
       workspacePath={workspacePath}
       variant="full"
-      eyebrow="The build"
+      eyebrow={ranIn ? "First build" : "The build"}
       title={briefTitle(run.task)}
       files={diffFileCount(stages)}
       onReadDiff={() => navigate({ kind: "mode", mode: "review" })}
-      rows={[costRow(run, stages), placeRow(stages, execIsolation, gitIsolation)]}
+      rows={[costRow(run, stages), ranIn ?? placeRow(stages, execIsolation, gitIsolation)]}
       notes={notes}
       focusTitle={focusTitle}
       foot={(recipe) => (

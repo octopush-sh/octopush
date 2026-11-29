@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { ChevronLeft, ChevronRight, SlidersHorizontal, RotateCcw } from "lucide-react";
+import { ChevronLeft, ChevronRight, SlidersHorizontal, RotateCcw, Shield } from "lucide-react";
 import type { LiveEntry, Run, RunStage, RunStagePatch, StageIteration } from "../lib/ipc";
 import { ipc } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
@@ -96,9 +96,12 @@ interface Props {
   /** Re-run the shown stage — and everything downstream — in place. The
    *  patch carries the director's edits ("re-run after changes"). */
   onRerunFromStage?: (patch?: RunStagePatch) => Promise<void>;
+  /** A First build's boundary is being proven before this, its first stage,
+   *  starts (#1318): the pane says so until the proof lands in its journal. */
+  boundaryPending?: boolean;
 }
 
-export function StageFocus({ stage, workspacePath, run = null, runBlocked = false, onUpdateStage, onRerunFromStage }: Props) {
+export function StageFocus({ stage, workspacePath, run = null, runBlocked = false, onUpdateStage, onRerunFromStage, boundaryPending = false }: Props) {
   const [diff, setDiff] = useState<string>("");
   const [diffLoading, setDiffLoading] = useState(false);
   // D5 — archived attempts + the persisted log split into per-attempt segments.
@@ -594,6 +597,14 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
             <>{journal}</>
           ) : journal.length > 0 ? (
             <div className="flex flex-col gap-2">{journal}</div>
+          ) : boundaryPending ? (
+            <div data-tour="first-build-boundary" className="octo-fade-in flex flex-col gap-1.5 py-1" role="status">
+              <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
+                <Shield size={11} strokeWidth={1.75} aria-hidden />
+                Boundary
+              </span>
+              <span className="text-octo-mute">testing the sandbox before the crew starts…</span>
+            </div>
           ) : (
             <span className="text-octo-mute">Nothing produced yet.</span>
           )}

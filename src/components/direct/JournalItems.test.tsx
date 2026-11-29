@@ -57,4 +57,49 @@ describe("JournalItems", () => {
     // Any other notice keeps the brass eyebrow.
     expect(c.firstElementChild?.lastElementChild?.className).toContain("text-octo-brass");
   });
+
+  it("draws a First build's boundary proof, each check with how it came out (#1318, moment 5a)", () => {
+    const at = "2026-11-29T14:02:11Z";
+    const c = renderItems([
+      {
+        kind: "boundary", proven: true, at, profile: "ab12",
+        probes: [
+          { probe: "write_outside", label: "write a file outside the project", outcome: "refused", at },
+          { probe: "connect", label: "connect to the internet", outcome: "refused", at },
+        ],
+      },
+    ]);
+    const block = c.querySelector('[data-tour="first-build-boundary"]')!;
+    expect(block).toHaveAttribute("data-proven", "true");
+    expect(block.textContent).toContain("Proven before the crew starts.");
+    const rows = block.querySelectorAll("li");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toBe("write a file outside the projectrefused ✓");
+    expect(rows[0].lastElementChild?.className).toContain("text-octo-verdigris");
+    expect(block.textContent).toMatch(/The crew runs with exactly this profile\. \d\d:\d\d:\d\d/);
+  });
+
+  it("a proof that didn't hold says the build won't run on its own and shows what got through first", () => {
+    const at = "2026-11-29T14:02:11Z";
+    const c = renderItems([
+      {
+        kind: "boundary", proven: false, at, profile: "ab12",
+        probes: [
+          { probe: "write_outside", label: "write a file outside the project", outcome: "refused", at },
+          { probe: "connect", label: "connect to the internet", outcome: "allowed", at },
+          { probe: "resolve", label: "look up a hostname", outcome: "unproven", at, detail: "this Mac is offline" },
+        ],
+      },
+    ]);
+    const block = c.querySelector('[data-tour="first-build-boundary"]')!;
+    expect(block.textContent).toContain("The sandbox couldn't be proven, so this build won't run on its own.");
+    const shown = Array.from(block.querySelectorAll("li")).slice(0, 2);
+    expect(shown[0].textContent).toBe("connect to the internetallowed ✕");
+    expect(shown[0].lastElementChild?.className).toContain("text-octo-rouge");
+    expect(shown[1].textContent).toBe("look up a hostnamenot proven");
+    expect(shown[1]).toHaveAttribute("title", "look up a hostname: this Mac is offline");
+    const read = Array.from(block.querySelectorAll("button")).find((b) => b.textContent === "Read what was tested")!;
+    expect(read).toHaveAttribute("aria-expanded", "false");
+    read.click();
+  });
 });

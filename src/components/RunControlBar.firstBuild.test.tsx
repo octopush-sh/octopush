@@ -83,4 +83,22 @@ describe("RunControlBar · First build (#1318)", () => {
     expect(screen.queryByText("Take it step by step")).not.toBeInTheDocument();
     expect(screen.getByText("⟜ checkpoint")).toBeInTheDocument();
   });
+
+  it("a boundary that couldn't be proven offers to begin it step by step, and nothing else but Abort", () => {
+    const first = stage({ status: "awaiting_checkpoint", position: 0, role: "plan", customName: "Choose the stack", error: null, startedAt: null });
+    const h = handlers();
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={first} loopTargetRole={null} loopState={null} beacon firstBuildUnproven {...h} />,
+    );
+    expect(container.querySelector('[data-tour="first-build-unproven"]')).not.toBeNull();
+    expect(screen.getByText("The sandbox couldn't be proven, so this build won't run on its own.")).toBeInTheDocument();
+    const begin = screen.getByRole("button", { name: "Begin it step by step" });
+    expect(begin).toHaveClass("octo-stage-pulse");
+    fireEvent.click(begin);
+    expect(h.onApprove).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("⟜ checkpoint")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Abort" }));
+    expect(h.onAbort).not.toHaveBeenCalled();
+    expect(screen.getByText("End this run here?")).toBeInTheDocument();
+  });
 });

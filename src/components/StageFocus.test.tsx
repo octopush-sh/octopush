@@ -55,6 +55,20 @@ describe("StageFocus live journal", () => {
     expect(document.body.textContent).not.toContain("§");          // the glyph is retired
   });
 
+  it("a First build's first stage says its boundary is being proven, then shows the proof (#1318)", () => {
+    const pending = { ...baseStage, status: "pending" };
+    const { rerender } = render(<StageFocus stage={pending} workspacePath="/tmp" boundaryPending />);
+    expect(screen.getByText("testing the sandbox before the crew starts…")).toBeInTheDocument();
+    useRunsStore.setState({ liveByStage: { st1: [
+      { kind: "boundary", proven: true, at: "2026-11-29T14:02:11Z", profile: "ab", probes: [
+        { probe: "connect", label: "connect to the internet", outcome: "refused", at: "2026-11-29T14:02:11Z" },
+      ] },
+    ] } });
+    rerender(<StageFocus stage={pending} workspacePath="/tmp" boundaryPending={false} />);
+    expect(screen.getByText("Proven before the crew starts.")).toBeInTheDocument();
+    expect(screen.queryByText("testing the sandbox before the crew starts…")).not.toBeInTheDocument();
+  });
+
   it("shows one waiting indicator before the first entry: the inline Player", () => {
     render(<StageFocus stage={baseStage} workspacePath="/tmp" />);
     // No second, mono waiting row — the run-track card's live line says it (#586).

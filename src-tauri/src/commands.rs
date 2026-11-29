@@ -874,11 +874,11 @@ pub(crate) fn create_project_at(
     // A template's seed files (the data script's sample data) are part of
     // the baseline. When one can't be written, nothing is kept.
     if let Some(plan) = plan {
-        if let Err(e) = crate::project_template::write_seeds(&full_path, &plan.files) {
+        if let Err(e) = seed_baseline(&full_path, &plan.files) {
             if made_folder {
                 let _ = std::fs::remove_dir_all(&full_path);
             }
-            return Err(AppError::Other(e));
+            return Err(e);
         }
     }
     // Commit a baseline so the default branch has a tree (otherwise the main
@@ -898,6 +898,17 @@ pub(crate) fn create_project_at(
         return Err(e);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
+}
+
+/// Write a template's seed `files` into the new repository at `path` and
+/// stage them for its baseline commit (#1320), even when an ignore rule
+/// matches one, the user's global gitignore included (as `git add -f`): the
+/// baseline holds every seed file, so a First build's newness check (#1318)
+/// finds the folder as its first commit left it.
+pub(crate) fn seed_baseline(path: &std::path::Path, files: &[crate::project_template::SeedFile]) -> AppResult<()> {
+    crate::project_template::write_seeds(path, files).map_err(AppError::Other)?;
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    crate::git_ops::stage_forced(path, &paths)
 }
 
 /// The bundled project templates (#1320), each with whether its toolchain
@@ -3194,12 +3205,20 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal) = {
+    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with) = {
         let db = state.db.lock();
         let run = db.get_run(&run_id)?;
         let first_build = match &run {
             Some(r) => db.is_first_build_pipeline(&r.pipeline_id)?,
             None => false,
+        };
+        // A First build's promise (#1318, B3): how its template ends, when
+        // its project came from one.
+        let ends_with = match &run {
+            Some(r) if first_build => db
+                .meta_get(&crate::run_recipe::expected_key(&r.workspace_id))?
+                .and_then(|row| crate::run_recipe::promised_ends_with(&row)),
+            _ => None,
         };
         (
             run,
@@ -3211,6 +3230,7 @@ pub async fn get_run(
             db.run_posture(&run_id)?,
             first_build,
             if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
+            ends_with,
         )
     };
     // Flag stages whose model has no price (resolved after the DB lock), and
@@ -3274,6 +3294,7 @@ pub async fn get_run(
         "boundaryRefusals": tally.boundary_refusals,
         "boundaryProof": tally.proof,
         "projectFiles": project_files,
+        "endsWith": ends_with,
     }))
 }
 

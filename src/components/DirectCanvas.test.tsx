@@ -22,13 +22,16 @@ vi.mock("./RunFlow", () => ({
     </>
   ),
 }));
-vi.mock("./StageFocus", () => ({ StageFocus: () => <div>STAGEFOCUS</div> }));
+vi.mock("./StageFocus", () => ({
+  StageFocus: ({ boundaryPending }: any) => <div>{boundaryPending ? "STAGEFOCUS proving" : "STAGEFOCUS"}</div>,
+}));
 vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</div> }));
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
-  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove }: any) => (
+  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove, firstBuildUnproven }: any) => (
     <div>
+      {firstBuildUnproven && <div>UNPROVEN</div>}
       {blockedStage && <div>CHECKPOINT</div>}
       {blockedStage && <div>decides:{blockedStage.id}</div>}
       <div>decision-beacon:{String(!!beacon)}</div>
@@ -250,5 +253,66 @@ describe("DirectCanvas result card (#1321)", () => {
     fireEvent.click(screen.getByText("pick s2"));
     act(() => { vi.advanceTimersByTime(130); });
     expect(screen.getByText("RESULTCARD")).toBeInTheDocument();
+  });
+});
+
+describe("DirectCanvas · a First build before any stage started (#1318, moment 5a)", () => {
+  beforeEach(() => {
+    useRunsStore.setState({
+      runsByWs: {}, activeRunIdByWs: {}, detailByRun: {}, selectedStageByRun: {},
+      selectedRunIdByWs: {}, liveByStage: {},
+      loadRuns: vi.fn(async () => {}),
+      refreshDetail: vi.fn(async () => {}),
+    });
+  });
+
+  it("says the boundary is being proven, then offers to begin step by step when it didn't hold", () => {
+    const first = mkStage("s1", 0, "pending");
+    const next = mkStage("s2", 1, "pending");
+    useRunsStore.setState({
+      detailByRun: { r1: { run: { ...run, budgetUsd: 2 }, stages: [first, next], firstBuild: true, posture: "first_build", boundaryProof: null } },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    expect(screen.getByText("STAGEFOCUS proving")).toBeInTheDocument();
+    expect(screen.queryByText("UNPROVEN")).not.toBeInTheDocument();
+    // The promise rides in the run header.
+    expect(document.querySelector('[data-tour="first-build-chip"]')).toHaveTextContent("ends with a first working slice");
+
+    act(() => {
+      useRunsStore.setState({
+        detailByRun: {
+          r1: {
+            run: { ...run, status: "paused", budgetUsd: 2 },
+            stages: [{ ...first, status: "awaiting_checkpoint" }, next],
+            firstBuild: true,
+            posture: null,
+            boundaryProof: { kind: "boundary", proven: false, at: "t", profile: null, probes: [] },
+          },
+        },
+      });
+    });
+    expect(screen.getByText("UNPROVEN")).toBeInTheDocument();
+    expect(screen.getByText("STAGEFOCUS")).toBeInTheDocument();
+  });
+
+  it("once a stage started, a later park is the gated run's own", () => {
+    const first = { ...mkStage("s1", 0, "done"), startedAt: "t" };
+    const next = mkStage("s2", 1, "awaiting_checkpoint");
+    useRunsStore.setState({
+      detailByRun: {
+        r1: {
+          run: { ...run, status: "paused" },
+          stages: [first, next],
+          firstBuild: true,
+          posture: null,
+          boundaryProof: { kind: "boundary", proven: false, at: "t", profile: null, probes: [] },
+        },
+      },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    expect(screen.queryByText("UNPROVEN")).not.toBeInTheDocument();
+    expect(screen.getByText("CHECKPOINT")).toBeInTheDocument();
   });
 });

@@ -101,11 +101,11 @@ On success the panel folds away (`<Reveal>`) into one mono line, and The Octo gi
 | An environment key exists | `ANTHROPIC_API_KEY is set in your shell` + serif **Use that key**, `title="Copies the key into Octopush's settings on this Mac"` |
 | Only a CLI connected, user clicks "or think it through first" | `Talking it through needs an API key or a local model. Building works with Claude Code.` |
 
-**Interim, before the egress gate (B5).** A Claude Code or Codex sign-in connects exactly the same way, but the connection line is honest about what it gets today:
+**A CLI sign-in builds step by step.** A Claude Code or Codex sign-in connects exactly the same way, but the connection line is honest about what it gets. This is the standing behaviour, not an interim: an unattended CLI stage would need Octopush to collect or hold the CLI's sign-in inside the boundary, which the provider's terms don't allow a third-party app to do (#1318, #1334; slice B5 was dropped). The copy never says "yet" or "for now", and never promises a later unattended mode:
 
 > `crew runs on Claude Code · step by step · change`
 
-`step by step` carries a `title`: "With a CLI sign-in the crew stops at each stage for you. An API key or a local model can build unattended." It states what is true now and promises nothing.
+`step by step` carries a `title`: "With a CLI sign-in the crew stops at each stage for you. An API key or a local model can build unattended." It states what is true and promises nothing.
 
 **Why it is memorable.** A developer who uses Claude Code daily connects with one click and never sees a key field. The provenance line tells them exactly how Octopush knew, which is the question a careful developer asks next.
 
@@ -162,13 +162,15 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 - **Runs in** opens a disclosure (`<Reveal>`, chevron rotates through `transition`), which is the whole consent text:
 
   > Writes stay in the project folder, temp files and the build's cache.
-  > It can't read your keys, tokens or keychains.
-  > Its commands have no network except localhost. Model calls go to <the connection's provider>, as always.
+  > It can't read your keys, tokens or keychains outside the project folder.
+  > Its commands have no network except services on this Mac (localhost). If you run a local proxy or Docker's TCP API, they can reach it. Model calls go to <the connection's provider>, as always.
   > Nothing is pushed, published or deployed.
   > If the crew needs a credential or anything outside this, it stops and asks you.
   > Octopush tests this boundary before the crew starts, and shows you the result.
 
-- The quota line reads the real cap and count. On Pro it is not shown.
+  The second and third lines carry the security reviews of #1324 and #1333 (the crew can read files inside the project folder; commands can reach services on loopback). `<the connection's provider>` is Anthropic, OpenAI, DeepSeek, `Ollama on this Mac`, or an added provider's name. With a template chosen, a seventh line: `This template needs no downloads.`
+
+- The quota line reads the real cap and count: the run this CTA starts, of the plan's cap (`FREE_DIRECT_RUNS_PER_MONTH`), so a first launch reads `1 of your 25 Free runs this month`. On Pro it is not shown.
 - **Set a crew on it** is the consent. It starts the run; there is no second screen. Enter does the same.
 
 **States:**
@@ -178,11 +180,13 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 | Budget empty or zero | the field takes the rouge border; CTA disabled, `title="A first build needs a budget"` |
 | Budget under the estimate's low end | amber line under the field: `Under the estimate. The crew will stop when it is spent and ask you.` The CTA stays enabled: it is the user's money |
 | Estimate unavailable | `est. unavailable` in mute; the default budget falls back to the floor |
-| A stage's model is unpriced | the strip's third clause becomes `step by step`, with the line: `Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.` |
+| A stage's model is unpriced | the strip's first line becomes `A crew builds it step by step. You approve each stage.`, `AT MOST` reads `no budget`, the third clause becomes `step by step` (no disclosure), with the line: `Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.` The CTA stages Greenfield at the launcher |
+| Not a new project | the backend refuses the posture (a First build runs only on a project born from a prompt or a template, with no other run, no commits past its genesis baseline and no file its first commit doesn't hold); the block can't know this before the click, so the CTA stages Greenfield at the launcher with the budget in its field, and a toast says `This build goes step by step` with the reason |
 | Local model | `AT MOST` reads `$ [1.00]` with `local model · est. $0.00` under it |
-| Free quota used up | CTA disabled; the existing quota copy and upgrade route, unchanged |
+| Free quota used up | for a First build the CTA is disabled; the quota line reads the launcher's existing `Monthly Direct runs are used up.` and opens the existing upgrade sheet on its click. A step-by-step promise still creates the project and stages its crew, whose Begin says the same |
 | Not connected yet | the strip is not shown; the connect panel is in its place and the CTA is receded |
-| **Interim (CLI connection before B5)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what is true of today's sandbox: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` / `With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today |
+| A key typed in the panel (nothing connected, or **add an API key…** from a CLI sign-in) | the CTA saves the key and stops; the strip appears, and only the next click, made on the promise and its budget, starts the build |
+| **CLI connection (step by step, for good)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what its sandbox holds: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` (on Codex: `Writes stay in the project folder, temp files and the build's cache.`, its session records being in the build's cache) / `With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today, with the budget in the launcher's field |
 
 **Motion.** The strip enters with `.octo-fade-in` when the connection becomes ready. When the first clause changes (template chosen or cleared) only that value crossfades (`<FadeSwap>`, 120ms out, 220ms in). The budget field has no motion.
 
@@ -192,24 +196,29 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 
 **Surface:** the shell mounts in Direct on the running run (`<FadeSwap>` from the Welcome screen). Nothing new at the top level: Rail, ContextHeader, ModeSwitcher, canvas (run track, focus pane, decision bar, ledger strip), Companion.
 
-**5a. The boundary proves itself (first 1 to 2 seconds).** Before the first stage, the focus pane shows `Boundary::self_test` as it really runs (`data-tour="first-build-boundary"`). Header: `Shield` icon + mono eyebrow `BOUNDARY` in brass, then a serif line, then four journal rows that appear as each real probe returns (`.octo-rise-in`; order and timing are the probes' own):
+**5a. The boundary proves itself (first 1 to 2 seconds).** Before the first stage, the focus pane shows `Boundary::self_test` as it really runs (`data-tour="first-build-boundary"`). While it runs: `Shield` icon + mono eyebrow `BOUNDARY` in brass over the mute line `testing the sandbox before the crew starts…`. Then the proof, as the journal's first entry: the same header, a serif line, and one row per check, in the order they ran (`.octo-rise-in`). B1 journals the proof once every check returned, so the rows arrive together; each check's own time is in the proof.
 
 > **Proven before the crew starts.**
 >
-> `write a file beside the project       refused ✓`
-> `read Octopush's own keys              refused ✓`
-> `connect to the internet               refused ✓`
-> `look up a hostname                    refused ✓`
+> `write a file outside the project            refused ✓`
+> `read Octopush's own keys                    refused ✓`
+> `connect to the internet                     refused ✓`
+> `look up a hostname                          refused ✓`
+> `start a background job outside the sandbox  refused ✓`
+> `change an app's settings                    refused ✓`
+> `read another program's environment          refused ✓`
 >
-> The crew runs with exactly this profile. `14:02:11`
+> The crew runs with exactly this profile. `14:02:11` (the time the last check returned)
 
 `refused ✓` is verdigris; the word carries the meaning, the tick only repeats it. The rows stay in the run's journal as its first entry, so the proof is part of the audit trail and can be reread later.
 
 If a probe **succeeds** (the boundary leaked) or can't run, the build does not start unattended:
 
 > **The sandbox couldn't be proven, so this build won't run on its own.**
-> `connect to the internet      allowed ✕` (rouge)
-> Serif CTA (brass, beacon): **Begin it step by step** · serif link: **Read what was tested**
+> `connect to the internet      allowed ✕` (rouge; a check that couldn't run reads `not proven` in amber, its reason as the title)
+> Serif link: **Read what was tested** (reveals every check)
+
+The decision bar holds the serif CTA (brass, beacon) **Begin it step by step**, which approves the parked first stage, beside Abort (`data-tour="first-build-unproven"`). The CTA sits on the bar, not in the journal entry, because the entry stays in the audit trail after the decision.
 
 **5b. The run header.** The promise strip, compact, on the run header's right (replaces #1318's chip; `data-tour="first-build-chip"` is kept on it):
 
@@ -306,7 +315,7 @@ Open it · Read the diff · 7 files                THE CREW CHECKED            (
 | Unknown kind | the window, in sans sage: `Octopush couldn't find a way to run this.` then mono: `looked for · an index.html · a dev script with a known framework · a declared program · a test script`. Serif CTA: **Tell it how to run it** (the Open it dialog) · link: **Open the folder** |
 | The page fails to load in the window | `The preview stopped answering.` + **Serve it again** |
 | Reviewer still had notes at the loop cap | a fourth, amber line under the receipt: `the reviewer still had 2 notes` (expands to them) |
-| **Interim (gated run)** | the same card at the last gate. Eyebrow `THE BUILD`; third receipt row `RAN IN  a sandbox for writes · ✓ you approved each stage`; no refusal count, because nothing was confined beyond writes. The bar is the gate's own: **Keep it** approves the last gate, **Ask for changes** is the gate's send-back |
+| **A gated run (a CLI sign-in, or the director's choice)** | the same card at the last gate. Eyebrow `THE BUILD`; third receipt row `RAN IN  a sandbox for writes · ✓ you approved each stage`; no refusal count, because nothing was confined beyond writes. The bar is the gate's own: **Keep it** approves the last gate, **Ask for changes** is the gate's send-back |
 | Budget ran out before Verify (user chose "Stop and look") | the receipt's second row reads `$2.00 of $2.00 · stopped at First increment`; the bar offers **Keep what exists** and **Raise the budget and continue** |
 
 **Motion.** The card's two columns enter with `.octo-fade-in`; receipt rows `.octo-rise-in` on the shared stagger. No sweep, no halo: the run is not finished until the user decides.
@@ -425,14 +434,14 @@ These are design targets to hold the slices to. They are not measurements, and t
 2. **Detecting state.** Add the fixed-slot line `looking at what is on this Mac…` and set the Welcome Octo to the existing `search` role while `detect()` is pending; `idle` after. #1319 currently has no pending state.
 3. **Provenance line** under the panel: `Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.` It must stay true: if detection ever reads anything else, the line changes in the same PR.
 4. **Sign-in check slot:** `checking the sign-in…`, with an elapsed count from 3 s. One `pushed-beat` on the Welcome Octo when a connection becomes ready.
-5. **Connected line** gains the interim marker: `crew runs on Claude Code · step by step · change`, with the `title` above, until B5 ships. Remove the marker in B5's PR.
+5. **Connected line** gains the marker `crew runs on Claude Code · step by step · change`, with the `title` above. It stays: a CLI sign-in builds step by step for good.
 6. **Collapse** of the panel into the connection line uses `<Reveal>`; the promise strip (B3) fades in under it.
-7. `connectionStore` exposes `unattendedCapable: boolean` (API or local today; CLI after B5) so `GenesisPrompt` picks the First build or the Greenfield wording without knowing why.
+7. `connectionStore` exposes `unattendedCapable: boolean` (an API key or a local model; never a CLI sign-in) so `GenesisPrompt` picks the First build or the Greenfield wording without knowing why.
 8. Add `data-tour="connect-provenance"`.
 
 ### #1318 · B, the First build crew
 
-1. **B3: replace the two-line pre-flight with the promise strip** (`PromiseStrip`, new small component, three clauses; props: `endsWith`, `budget`, `estimate`, `runsIn`, `mode: "promised" | "live" | "kept"`). `GENESIS_PROMISE_FIRST_BUILD` becomes `A crew builds it on its own. You decide at the end.` The `sandboxed` `title` text moves into the **Runs in** disclosure, with the six lines in moment 4.
+1. **B3: replace the two-line pre-flight with the promise strip** (`PromiseStrip`, new small component, three clauses; `mode: "promised"` under the prompt with `endsWith`, `budget`, `estimate`, `runsIn` and the disclosure, `mode: "live"` in the run header; the `kept` form is the result card's receipt rows, `lib/promise.ts` `firstBuildRanIn`: `RAN IN a sandbox on this Mac · ✓ held · N attempts refused`). `GENESIS_PROMISE_FIRST_BUILD` becomes `A crew builds it on its own. You decide at the end.` The `sandboxed` `title` text moves into the **Runs in** disclosure, with the six lines in moment 4.
 2. **B3: quota line** `1 of your 25 Free runs this month` from the entitlement, beside **or direct every gate**.
 3. **B1: make the self-test visible.** `Boundary::self_test` returns the four probe results individually (name, refused or allowed, timestamp) and writes them to the run's journal as its first entry. The focus pane renders them as in 5a (`data-tour="first-build-boundary"`). A failed proof renders the rouge variant with **Begin it step by step**. Re-runs after a park append a new entry.
 4. **B2: run header.** Replace the chip `first build · sandboxed · $0.31 of $2.00` with the compact strip `ends with … · $0.31 of $2.00 · sandbox proven 14:02` (keep `data-tour="first-build-chip"`).
@@ -443,7 +452,7 @@ These are design targets to hold the slices to. They are not measurements, and t
 9. **B4: final bar.** Line: `First build · 5 stages · 1 review loop · 3 steps continued on their own · $0.62 of $2.00`. **Keep it** triggers the existing completion moment with the phrase `Kept. $0.62 spent; $1.38 of your budget untouched.` and sets the top-bar mascot to `pushed`.
 10. **B4: Ask for changes** shows the reviewer's open notes as toggle rows and the per-round estimate warning.
 11. **Notification text** for the final gate of a First build: `Your first build is ready to look at.`
-12. **Interim wording** (until B5): strip first line `A crew builds it step by step. You approve each stage.`, third clause `a sandbox for writes` + `N approvals` (N = gated stages of the pipeline that will run), the three-line disclosure of moment 4's interim row, and the link **add an API key to let it build on its own**. The six-line consent text must never be shown for a run that the first-build boundary does not cover.
+12. **CLI wording** (the standing behaviour; B5 was dropped): strip first line `A crew builds it step by step. You approve each stage.`, third clause `a sandbox for writes` + `N approvals` (N = gated stages of the pipeline that will run), the three-line disclosure of moment 4's CLI row, and the link **add an API key to let it build on its own**. The six-line consent text must never be shown for a run that the first-build boundary does not cover.
 
 ### #1320 · D, templates
 
@@ -494,12 +503,12 @@ No change. This design reads `RecipeReport.preview`, `saved`, `inferred` and #13
 - **First build on an existing repository,** and user-made templates.
 - **Rewriting the crew's notes** into Octopush's voice, and any generated "next ideas" that the crew did not write.
 - **Telemetry.** TTFL exists only in dev builds and the clip recorder.
-- **A second onboarding for the interim.** Before B5, a CLI connection gets the same screens with honest wording and Greenfield's gates.
+- **A second onboarding for CLI sign-ins.** A CLI connection gets the same screens with honest wording and Greenfield's gates.
 
 ## 8. Open points for the builders (not owner decisions)
 
 - The window's frame posture (section 5, A2 item 2) needs the high-risk review A2's PR would get anyway.
-- For a CLI connection in the end state, the **At most** clause must say what the number means on a subscription. Suggested: `$2.00 · as Claude Code reports it`. B3 should confirm against how the ledger prices CLI stages today.
+- For a CLI connection, the **At most** clause is the gated crew's budget, checked at every stage against what the CLI reports. B3 shows the field and the estimate as for any crew; saying what the number means on a subscription (suggested: `$2.00 · as Claude Code reports it`) is left to a follow-up once the ledger's CLI pricing is confirmed.
 - For a local-model lineup, the budget is still required by the posture; the strip shows `local model · est. $0.00`. B3 may prefer to pre-fill the floor silently.
 - Lucide icon names (`Route`, `Shield`, the ticket icons) are to be checked against the installed version.
 
