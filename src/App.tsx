@@ -83,6 +83,7 @@ import { OpenItHost } from "./components/OpenItDialog";
 import { useRunRecipeStore } from "./stores/runRecipeStore";
 import { Settings } from "./components/Settings";
 import { useProjectStore } from "./stores/projectStore";
+import type { TemplateChoice } from "./lib/projectTemplate";
 import { useCollisionStore } from "./stores/collisionStore";
 import { useWorkspaceStore } from "./stores/workspaceStore";
 import { useMissionsStore } from "./stores/missionsStore";
@@ -2132,14 +2133,22 @@ function App() {
   // handoff FirstRunInvite uses. Genesis projects live in a visible ~/Octopush —
   // "it's mine, on my disk" is the whole point.
   const genesisInFlight = useRef(false);
-  const handleGenesis = useCallback(async (promptText: string, name: string, location = "~/Octopush", model: string | null = null) => {
+  const handleGenesis = useCallback(async (
+    promptText: string,
+    name: string,
+    location = "~/Octopush",
+    model: string | null = null,
+    template: TemplateChoice | null = null,
+  ) => {
     // Reentrancy guard: a second submit (double Enter, key-repeat) mid-genesis
     // must not spawn a duplicate project or let one call's error suppress the
     // other's crew staging (they share projectStore.error).
     if (genesisInFlight.current) return;
     genesisInFlight.current = true;
     try {
-    await useProjectStore.getState().create(location, name, promptText);
+    // With a template (#1320) only its id and the user's words go: the
+    // backend writes the brief, which becomes the main workspace's task.
+    await useProjectStore.getState().create(location, name, template ? null : promptText, template);
     const proj = useProjectStore.getState().current;
     if (!proj || useProjectStore.getState().error) return; // Welcome shows the error; no navigation.
     // Read workspaces fresh — the project effect also loads them, but the direct
@@ -2168,7 +2177,7 @@ function App() {
       // replaces every API stage's (the launcher keys both by position).
       const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, model);
       useRunsStore.getState().setLauncherPrefill({
-        task: promptText,
+        task: template ? main.task : promptText,
         pipelineId: flagship.pipeline.id,
         ...lineup,
         workspaceId: main.id,
@@ -2506,7 +2515,7 @@ function App() {
       <div className="flex h-screen w-screen bg-octo-bg text-octo-ivory">
         <WelcomeScreen
           onNewProject={() => setAppView("new-project")}
-          onGenesis={(p, n, model) => handleGenesis(p, n, "~/Octopush", model)}
+          onGenesis={(p, n, model, template) => handleGenesis(p, n, "~/Octopush", model, template)}
           onSketch={handleSketch}
         />
         <ToastContainer />

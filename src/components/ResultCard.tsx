@@ -19,6 +19,8 @@ import {
 import {
   LOOKED_FOR,
   endsWith,
+  templateMissed,
+  templatePromise,
   filesWord,
   oneClick,
   primaryRecipe,
@@ -405,8 +407,23 @@ export function ResultCard({ workspaceId, workspacePath, variant, title, eyebrow
 function endsRow(w: ReturnType<typeof useResultWindow>): ReceiptRow {
   const kind = w.recipe?.kind ?? "unknown";
   const s = w.state;
-  const value = w.report ? endsWith(kind) : "not known yet";
-  const row = (how: string, tone: ReceiptRow["tone"]): ReceiptRow => ({ label: "Ends with", value, how, tone });
+  // A project from a template (#1320): the clause is the template's own, and
+  // a build that doesn't end that way says so in amber, with no tick.
+  const promise = templatePromise(w.report, w.recipe);
+  const value = promise ? promise.endsWith : w.report ? endsWith(kind) : "not known yet";
+  if (promise && !promise.kept) {
+    return { label: "Ends with", value, how: templateMissed(kind), tone: "warning", title: promise.why ?? undefined };
+  }
+  const row = (how: string, tone: ReceiptRow["tone"]): ReceiptRow =>
+    promise
+      ? {
+          label: "Ends with",
+          value,
+          how: `${how} · from the template`,
+          tone,
+          title: `The ${promise.name} template promised it, and Octopush checked it against what the crew built`,
+        }
+      : { label: "Ends with", value, how, tone };
   if (s.at === "reading") return row("reading the workspace…", "plain");
   if (s.at === "unreadable") return row("the workspace couldn't be read", "warning");
   if (kind === "unknown") return row("Octopush found no way to run it", "warning");

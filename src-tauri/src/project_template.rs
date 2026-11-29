@@ -314,6 +314,11 @@ pub fn load(files: &[(&str, &str)]) -> (Vec<ProjectTemplate>, Vec<String>) {
     (loaded, refused)
 }
 
+/// The "ends with" line of the bundled template `id`, when it is bundled.
+pub fn ends_with_of(id: &str) -> Option<String> {
+    bundled().into_iter().find(|t| t.id == id).map(|t| t.ends_with)
+}
+
 /// The bundled templates that load.
 pub fn bundled() -> Vec<ProjectTemplate> {
     let (loaded, refused) = load(BUNDLED);
@@ -874,6 +879,8 @@ mod tests {
                 let r = with_expected(report(ws.path(), "w-template", None, None, None), ws.path(), Some(promised(&t.id, n).as_str()));
                 let expected = r.expected.unwrap_or_else(|| panic!("{} {n}: {:?}", t.id, r.expected_mismatch));
                 assert!(r.expected_mismatch.is_none());
+                let named = r.template.as_ref().unwrap();
+                assert_eq!((named.id.as_str(), named.name.as_str(), named.ends_with.as_deref()), (t.id.as_str(), t.name.as_str(), Some(t.ends_with.as_str())));
                 assert_eq!((expected.kind, expected.command.as_deref(), expected.target.as_deref()), (v.recipe.kind, v.recipe.command.as_deref(), v.recipe.target.as_deref()));
                 assert!(expected.print.is_some(), "it carries what it runs, like any recipe the report shows");
                 assert!(expected.evidence.iter().any(|e| e.contains(&format!("the {} template promised it", t.name))), "{:?}", expected.evidence);
@@ -912,6 +919,8 @@ mod tests {
             let ws = tree(&files);
             let r = with_expected(report(ws.path(), "w-miss", None, None, None), ws.path(), Some(promised(id, 0).as_str()));
             assert!(r.expected.is_none(), "{id} {files:?}");
+            // The card still names the template it was made from.
+            assert_eq!(r.template.as_ref().map(|t| t.id.as_str()), Some(id));
             let missed = r.expected_mismatch.unwrap();
             assert!(missed.contains(why), "{missed:?} doesn't say {why:?}");
             assert!(!missed.contains('\n'), "one line: {missed:?}");
@@ -999,7 +1008,13 @@ mod tests {
         assert_eq!(after, before);
         assert!(after.expected.is_none() && after.expected_mismatch.is_none());
         let json = serde_json::to_value(&after).unwrap();
-        assert_eq!((json["expected"].clone(), json["expectedMismatch"].clone()), (Value::Null, Value::Null));
+        assert_eq!((json["expected"].clone(), json["expectedMismatch"].clone(), json["template"].clone()), (Value::Null, Value::Null, Value::Null));
+        // A row naming a template this build no longer bundles still reads, without its line.
+        let gone = r#"{"template":"retired-template","name":"Retired","recipe":{"version":1,"kind":"static","target":"index.html","cwd":"."}}"#;
+        let r = with_expected(before.clone(), ws.path(), Some(gone));
+        let named = r.template.unwrap();
+        assert_eq!((named.name.as_str(), named.ends_with), ("Retired", None));
+        assert!(r.expected.is_some(), "{:?}", r.expected_mismatch);
     }
 
     #[test]

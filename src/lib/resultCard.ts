@@ -53,6 +53,40 @@ export function windowCta(kind: RecipeKind): string {
   }
 }
 
+/** The template a project was made from (#1320), as the receipt's first
+ *  clause names it: the template's own "ends with", and whether the build
+ *  kept it, which is when the card offers the template's recipe. `null` with
+ *  no template, or when the card offers another recipe the user chose. */
+export function templatePromise(
+  report: RecipeReport | null,
+  recipe: RunRecipe | null,
+): { name: string; endsWith: string; kept: boolean; why: string | null } | null {
+  const t = report?.template;
+  if (!report || !t?.endsWith) return null;
+  if (report.expected) {
+    if (!recipe || !sameRecipe(recipe, report.expected)) return null;
+    return { name: t.name, endsWith: t.endsWith, kept: true, why: null };
+  }
+  return { name: t.name, endsWith: t.endsWith, kept: false, why: report.expectedMismatch ?? null };
+}
+
+/** What the receipt says when the build doesn't end the way its template
+ *  promised, by what Octopush found instead. */
+export function templateMissed(kind: RecipeKind): string {
+  switch (kind) {
+    case "static":
+      return "the crew built a static page instead";
+    case "web-dev":
+      return "the crew built a dev server instead";
+    case "cli":
+      return "the crew built a command line instead";
+    case "tests":
+      return "the crew built tests instead";
+    default:
+      return "Octopush found no way to run what the crew built";
+  }
+}
+
 /** The receipt's "Ends with" value: what the build ends with, by its kind. */
 export function endsWith(kind: RecipeKind): string {
   switch (kind) {

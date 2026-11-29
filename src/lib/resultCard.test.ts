@@ -9,6 +9,8 @@ import {
   opensAs,
   placeRow,
   primaryRecipe,
+  templateMissed,
+  templatePromise,
   runAtEnd,
   servesWithoutClick,
   windowUrl,
@@ -47,6 +49,26 @@ const run = (over: Partial<Run> = {}): Run => ({
   id: "r1", workspaceId: "w1", pipelineId: "p", task: "A landing page for a sample shop\nwith a menu", status: "running",
   costUsd: 0.62, baselineUsd: 1.1, referenceModel: null, linkedIssueKey: null, createdAt: "", finishedAt: null,
   budgetUsd: 2, detached: false, ...over,
+});
+
+describe("a template's clause on the receipt (#1320)", () => {
+  const t = { id: "rest-api", name: "REST API", endsWith: "a local server you can call" };
+  const api: RunRecipe = { kind: "web-dev", label: "REST API", command: "npm run dev", cwd: ".", port: "workspace", evidence: [] };
+  it("is the template's own end, kept when the card offers its recipe", () => {
+    expect(templatePromise(report({ expected: api, template: t }), api)).toEqual({ name: "REST API", endsWith: "a local server you can call", kept: true, why: null });
+    // The user chose another recipe here: the card's clause is that one's, not the template's.
+    expect(templatePromise(report({ expected: api, template: t, saved: cli }), cli)).toBeNull();
+    // A mismatch carries its one line.
+    expect(templatePromise(report({ expectedMismatch: "x", template: t }), vite)).toEqual({ name: "REST API", endsWith: "a local server you can call", kept: false, why: "x" });
+    // No template, or one this build no longer bundles: the card's own words.
+    expect(templatePromise(report(), vite)).toBeNull();
+    expect(templatePromise(report({ template: { ...t, endsWith: null } }), vite)).toBeNull();
+  });
+  it("says what was built instead, by kind", () => {
+    expect(templateMissed("web-dev")).toBe("the crew built a dev server instead");
+    expect(templateMissed("static")).toBe("the crew built a static page instead");
+    expect(templateMissed("unknown")).toBe("Octopush found no way to run what the crew built");
+  });
 });
 
 describe("what the card offers and what one click may run", () => {

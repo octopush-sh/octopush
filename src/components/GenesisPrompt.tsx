@@ -1,6 +1,10 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { Copy } from "lucide-react";
-import { deriveProjectName, GENESIS_PROMISE } from "../lib/genesis";
+import { Copy, X } from "lucide-react";
+import { deriveProjectName, genesisPromise } from "../lib/genesis";
+import { templateChip, templateNameSeed, templatePlaceholder, type TemplateChoice } from "../lib/projectTemplate";
+import { useProjectTemplateStore } from "../stores/projectTemplateStore";
+import { TemplateTickets } from "./TemplateTickets";
+import { FadeSwap } from "./primitives/FadeSwap";
 import { shortModel } from "../lib/modelLabel";
 import { ipc, type KeyCheck, type KeyProvider } from "../lib/ipc";
 import {
@@ -25,9 +29,11 @@ import { GENESIS_LINK_CLASS } from "./genesisStyles";
 interface Props {
   /** While the project is being created — disables input + submit. */
   loading?: boolean;
-  /** Fires with the prompt, the (editable, never-empty) derived name, and the
-   *  chosen model (null = the connection's lineup as it is). */
-  onSubmit: (prompt: string, name: string, model: string | null) => void;
+  /** Fires with the prompt, the (editable, never-empty) derived name, the
+   *  chosen model (null = the connection's lineup as it is) and, when a
+   *  template was chosen (#1320), its id and the user's words (the prompt
+   *  may then be empty: the template's sample subject is used). */
+  onSubmit: (prompt: string, name: string, model: string | null, template: TemplateChoice | null) => void;
   /** "Think it through first": open the Sketchbook with this prompt instead of
    *  building. A secondary action; omit to hide it. */
   onSketch?: (prompt: string) => void;
@@ -51,8 +57,19 @@ interface Props {
 export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] }: Props) {
   const [prompt, setPrompt] = useState("");
   const [nameOverride, setNameOverride] = useState<string | null>(null);
-  const effectiveName = nameOverride?.trim() ? nameOverride.trim() : deriveProjectName(prompt);
-  const canGenesis = prompt.trim().length > 0;
+  // A template (#1320) primes the block; it never navigates.
+  const templateStatus = useProjectTemplateStore((s) => s.status);
+  const templateCards = useProjectTemplateStore((s) => s.cards);
+  const [templateId, setTemplateId] = useState<string | null>(null);
+  const template = templateCards.find((c) => c.id === templateId && c.ready) ?? null;
+  const gallery = templateStatus !== "failed";
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const effectiveName = nameOverride?.trim()
+    ? nameOverride.trim()
+    : deriveProjectName(template ? templateNameSeed(template, prompt) : prompt);
+  const canSketch = prompt.trim().length > 0;
+  // With a template, an empty prompt is fine: its sample subject is used.
+  const canGenesis = canSketch || !!template;
 
   const report = useConnectionStore((s) => s.report);
   const active = useConnectionStore((s) => s.active);
@@ -72,9 +89,16 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   const panelRef = useRef<HTMLDivElement>(null);
 
   // Detection runs on mount, never cached: a CLI installed a minute ago shows.
+  // So do the templates' toolchains.
   useEffect(() => {
     void useConnectionStore.getState().detect();
+    void useProjectTemplateStore.getState().load();
   }, []);
+
+  function chooseTemplate(id: string | null) {
+    setTemplateId(id);
+    if (id) promptRef.current?.focus();
+  }
 
   // A click in the panel connected: it folds back into the line.
   useEffect(() => {
@@ -179,11 +203,11 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
       focusPanel();
       return;
     }
-    onSubmit(prompt.trim(), effectiveName, model);
+    onSubmit(prompt.trim(), effectiveName, model, template ? { id: template.id, subject: prompt.trim() } : null);
   }
 
   async function sketch() {
-    if (!canGenesis || !onSketch) return;
+    if (!canSketch || !onSketch) return;
     await ensureDetected();
     // The Sketchbook is a git project too.
     if (useConnectionStore.getState().report?.git === "missing") return;
@@ -206,9 +230,9 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
       <button
         type="button"
         onClick={() => void sketch()}
-        disabled={!canGenesis}
+        disabled={!canSketch}
         data-tour="genesis-sketch"
-        title={canGenesis ? undefined : "Describe it above first"}
+        title={canSketch ? undefined : "Describe it above first"}
         className={GENESIS_LINK_CLASS}
       >
         or think it through first
@@ -221,21 +245,57 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
 
   return (
     <div className="w-full">
-      <textarea
-        value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            void (wakeOnly ? saveKeys() : submit());
-          }
-        }}
-        rows={2}
-        disabled={loading}
-        placeholder="Describe what you want to build…"
-        className="w-full resize-none rounded-lg border border-octo-border-strong bg-octo-onyx px-4 py-3 text-[13px] leading-[1.5] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:font-serif placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60"
-      />
-      <p className="mt-2 text-[12px] leading-[1.4] text-octo-sage">{GENESIS_PROMISE}</p>
+      {/* The prompt comes first in the tab order, then the template chip
+          drawn above it. The chip's row keeps its height while the gallery
+          is there, so choosing a template moves nothing. */}
+      <div className="flex flex-col">
+        <textarea
+          ref={promptRef}
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void (wakeOnly ? saveKeys() : submit());
+            }
+            if (e.key === "Escape" && template) {
+              e.preventDefault();
+              e.stopPropagation();
+              setTemplateId(null);
+            }
+          }}
+          rows={2}
+          disabled={loading}
+          aria-label="What do you want to build"
+          placeholder={template ? templatePlaceholder(template) : "Describe what you want to build…"}
+          className="w-full resize-none rounded-lg border border-octo-border-strong bg-octo-onyx px-4 py-3 text-[13px] leading-[1.5] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:font-serif placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60"
+        />
+        {gallery && (
+          <div className="order-first flex h-6 items-center">
+            {template && (
+              <span
+                key={template.id}
+                data-tour="genesis-template-chip"
+                className="octo-pop-in inline-flex items-center gap-2 rounded-md border border-octo-hairline px-2 py-0.5 font-mono text-[11px] text-octo-sage"
+              >
+                <span>{templateChip(template)}</span>
+                <button
+                  type="button"
+                  onClick={() => chooseTemplate(null)}
+                  title="Clear the template"
+                  aria-label="Clear the template"
+                  className="inline-flex items-center rounded text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                >
+                  <X size={11} aria-hidden />
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+      <FadeSwap swapKey={template?.id ?? "open"} className="mt-2">
+        <p className="m-0 text-[12px] leading-[1.4] text-octo-sage">{genesisPromise(template?.endsWith)}</p>
+      </FadeSwap>
 
       {/* Nothing connected: the connect panel. Connected: it folds into the
           connection line. Both grow and fold on the grid-rows idiom. */}
@@ -357,6 +417,11 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
             </Fragment>
           ))}
         </div>
+      )}
+
+      {/* Or start from a template (#1320): one row, under the quiet links. */}
+      {gallery && (
+        <TemplateTickets status={templateStatus} cards={templateCards} chosen={template?.id ?? null} onChoose={chooseTemplate} disabled={loading} />
       )}
     </div>
   );

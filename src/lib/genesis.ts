@@ -7,6 +7,13 @@
 export const GENESIS_PROMISE =
   "A crew scaffolds it and ships a first working slice — you direct every gate.";
 
+/** The promise line once a template is chosen (#1320): the template's own end
+ *  ("a page you can open") takes the place of "a first working slice", which
+ *  is what the build is checked against when it ends. */
+export function genesisPromise(endsWith?: string | null): string {
+  return endsWith ? `A crew scaffolds it and it ends with ${endsWith} — you direct every gate.` : GENESIS_PROMISE;
+}
+
 /** Filler words dropped when deriving a project name from a prompt. Exported so
  *  the test pins the list. */
 export const GENESIS_STOPWORDS = new Set([
