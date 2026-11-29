@@ -3194,12 +3194,20 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal) = {
+    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with) = {
         let db = state.db.lock();
         let run = db.get_run(&run_id)?;
         let first_build = match &run {
             Some(r) => db.is_first_build_pipeline(&r.pipeline_id)?,
             None => false,
+        };
+        // A First build's promise (#1318, B3): how its template ends, when
+        // its project came from one.
+        let ends_with = match &run {
+            Some(r) if first_build => db
+                .meta_get(&crate::run_recipe::expected_key(&r.workspace_id))?
+                .and_then(|row| crate::run_recipe::promised_ends_with(&row)),
+            _ => None,
         };
         (
             run,
@@ -3211,6 +3219,7 @@ pub async fn get_run(
             db.run_posture(&run_id)?,
             first_build,
             if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
+            ends_with,
         )
     };
     // Flag stages whose model has no price (resolved after the DB lock), and
@@ -3274,6 +3283,7 @@ pub async fn get_run(
         "boundaryRefusals": tally.boundary_refusals,
         "boundaryProof": tally.proof,
         "projectFiles": project_files,
+        "endsWith": ends_with,
     }))
 }
 

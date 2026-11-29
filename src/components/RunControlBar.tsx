@@ -42,6 +42,9 @@ interface Props {
   beacon?: boolean;
   /** Set while the run is a First build that runs on its own (#1318). */
   firstBuild?: FirstBuildBar | null;
+  /** A First build whose boundary couldn't be proven, parked before any
+   *  stage started (#1318): its bar begins it step by step. */
+  firstBuildUnproven?: boolean;
   /** Launch a STAGED (draft) run — e.g. one authored via octopush-mcp. */
   onStart: () => void;
   onPause: () => void;
@@ -163,6 +166,11 @@ export function RunControlBar(props: Props) {
         />
       );
     }
+    // A First build whose sandbox couldn't be proven (#1318, spec moment
+    // 5a): nothing ran; approving the parked stage begins it step by step.
+    if (props.firstBuildUnproven && blockedStage.status === "awaiting_checkpoint") {
+      return <FirstBuildUnprovenBar beacon={props.beacon ?? false} onBegin={() => props.onApprove()} onAbort={props.onAbort} />;
+    }
     // A First build's halt (#1318): its own bar, which can also end the
     // posture. A transient fault keeps the amber retry bar.
     if (props.firstBuild && blockedStage.status === "failed" && !isTransientHalt(blockedStage.error)) {
@@ -190,6 +198,32 @@ export function RunControlBar(props: Props) {
   // While the run simply runs, the bar yields: pause / stop / abort live in
   // the run header (DirectCanvas) and the beacon is on the running card.
   return null;
+}
+
+/** A First build whose boundary couldn't be proven (#1318): the build won't
+ *  run on its own. **Begin it step by step** approves the parked first stage;
+ *  every stage after it waits for the director. The checks that didn't hold
+ *  are in the journal above (`direct/BoundaryProof.tsx`). */
+function FirstBuildUnprovenBar({ beacon, onBegin, onAbort }: { beacon: boolean; onBegin: () => void; onAbort: () => void }) {
+  const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  return (
+    <div data-tour="first-build-unproven" className="octo-fade-in flex items-center gap-3 border-t border-octo-rouge bg-[var(--rouge-ghost)] px-4 py-2.5">
+      <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">boundary</span>
+      <span className="min-w-0 flex-1 truncate text-sm text-octo-sage">
+        The sandbox couldn&apos;t be proven, so this build won&apos;t run on its own.
+      </span>
+      <button type="button" onClick={onBegin}
+        title="Nothing has run yet. The first stage begins, and every stage waits for you"
+        className={`${beacon ? "octo-stage-pulse " : ""}shrink-0 rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]`}>
+        Begin it step by step
+      </button>
+      <button type="button" onClick={requestAbort}
+        className="shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
+        Abort
+      </button>
+      {abortDialog}
+    </div>
+  );
 }
 
 /** A First build's stage that halted (#1318, spec "A build that fails"): the

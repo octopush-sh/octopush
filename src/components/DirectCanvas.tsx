@@ -17,7 +17,7 @@ import { BriefModal } from "./BriefModal";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { nextStages } from "../lib/gateComments";
 import { firstBuildOnItsOwn, isFirstBuild } from "../lib/firstBuild";
-import { FirstBuildStrip } from "./direct/FirstBuildStrip";
+import { PromiseStrip } from "./PromiseStrip";
 import { ipc } from "../lib/ipc";
 import { runAtEnd } from "../lib/resultCard";
 import { DirectResult } from "./direct/DirectResult";
@@ -164,6 +164,17 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
       : followers.length === 1 ? labelForRole(followers[0].role)
       : `${followers.length} stages`;
 
+    // A First build before any stage started (#1318, spec moment 5a): while
+    // its boundary is being proven the first stage's pane says so, and when
+    // the proof didn't hold the bar offers to begin it step by step.
+    const nothingStarted = stages.every((s) => s.startedAt == null);
+    const firstBuildProving =
+      !!detail && firstBuildOnItsOwn(detail) && run.status === "running" && !blockedStage && nothingStarted &&
+      !detail.boundaryProof && !!shownStage && shownStage.id === stages[0]?.id;
+    const firstBuildUnproven =
+      !!detail && isFirstBuild(detail) && !firstBuildOnItsOwn(detail) && nothingStarted &&
+      detail.boundaryProof != null && !detail.boundaryProof.proven;
+
     const doneCount = stages.filter((s) => s.status === "done").length;
     const onRunAgain = () => {
       // Seed the launcher with this run's brief, pipeline, and crew — the
@@ -199,7 +210,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             </div>
             <Maximize2 size={12} className="shrink-0 text-octo-mute transition-colors duration-[180ms] group-hover:text-octo-brass" />
           </button>
-          {detail && isFirstBuild(detail) && <FirstBuildStrip run={run} detail={detail} />}
+          {detail && isFirstBuild(detail) && <PromiseStrip mode="live" run={run} detail={detail} />}
           {(() => {
             const showRunControls = run.status === "running" && !blockedStage;
             return (
@@ -239,6 +250,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             <DirectResult
               run={run}
               stages={stages}
+              detail={detail ?? null}
               workspaceId={workspaceId}
               workspacePath={workspacePath}
               focusTitle={revealFocus.title}
@@ -250,6 +262,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
               workspacePath={workspacePath}
               run={run}
               runBlocked={blockedStage !== null}
+              boundaryPending={firstBuildProving}
               onUpdateStage={(patch) => (shownStage ? updateStage(run.id, shownStage.id, patch) : Promise.resolve())}
               onRerunFromStage={(patch) => (shownStage ? rerunFromStage(run.id, shownStage.id, patch) : Promise.resolve())}
             />
@@ -262,6 +275,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
           loopTargetRole={loopTargetRole}
           loopState={loopState}
           beacon={anchor?.kind === "decision"}
+          firstBuildUnproven={firstBuildUnproven}
           firstBuild={
             detail && firstBuildOnItsOwn(detail)
               ? {

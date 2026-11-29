@@ -47,7 +47,14 @@ export interface LauncherPrefill {
    *  holds instead of replacing it, so text the user typed is never lost.
    *  Absent = replace (Run it again). */
   append?: boolean;
+  /** The budget the launcher's field starts with (a genesis promise's, #1318).
+   *  Absent or null = the field as it is. */
+  budgetUsd?: number | null;
 }
+
+/** How `beginFirstBuild` came out: started, or refused with the reason
+ *  (null when the upgrade sheet said it: Free's Direct runs are used up). */
+export type FirstBuildBegin = { started: true; runId: string } | { started: false; reason: string | null };
 
 /** The launcher brief after a prefill lands on `current`: the prefill's task,
  *  or with `append`, `current` + a blank line + the task — unchanged when it
@@ -138,6 +145,18 @@ interface RunsState {
     budgetUsd?: number | null,
     stageSubstrates?: [number, StageSubstrate][],
   ) => Promise<void>;
+  /** Create and start a new project's First build (#1318): the posture is
+   *  asked of the backend, which refuses it with the reason when it can't
+   *  hold; a start refused after it was made drops the run. Started, it is
+   *  the workspace's shown run. Never throws. */
+  beginFirstBuild: (
+    workspaceId: string,
+    pipelineId: string,
+    task: string,
+    stageOverrides: [number, string][],
+    stageSubstrates: [number, StageSubstrate][] | undefined,
+    budgetUsd: number,
+  ) => Promise<FirstBuildBegin>;
   /** Start a STAGED (draft) run — e.g. one authored by octopush-mcp for the
    *  user to launch from DIRECT. Unlike `begin`, there is nothing to create,
    *  and the draft is prior user data: a refused start (over quota / the
@@ -597,6 +616,39 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       useFirstRunStore.getState().noteRunStarted();
       await get().loadRuns(workspaceId);
       get().selectRun(workspaceId, runId);
+    } finally {
+      beginningWs.delete(workspaceId);
+    }
+  },
+
+  beginFirstBuild: async (workspaceId, pipelineId, task, stageOverrides, stageSubstrates, budgetUsd) => {
+    const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/^other: /, "");
+    if (beginningWs.has(workspaceId)) return { started: false, reason: "A run is already being started here." };
+    beginningWs.add(workspaceId);
+    try {
+      let runId: string;
+      try {
+        runId = await ipc.createRun(workspaceId, pipelineId, task, undefined, undefined, stageOverrides, stageSubstrates, "first_build");
+      } catch (e) {
+        return { started: false, reason: reason(e) };
+      }
+      try {
+        await ipc.startRun(runId, budgetUsd);
+      } catch (e) {
+        await ipc.abortRun(runId).catch(() => {});
+        const upgrade = isUpgradeRequired(e);
+        if (upgrade) {
+          useUpgradeStore.getState().show(upgrade);
+          return { started: false, reason: null };
+        }
+        return { started: false, reason: reason(e) };
+      }
+      set((s) => ({ activeRunIdByWs: { ...s.activeRunIdByWs, [workspaceId]: runId } }));
+      const { useFirstRunStore } = await import("./firstRunStore");
+      useFirstRunStore.getState().noteRunStarted();
+      await get().loadRuns(workspaceId).catch(() => {});
+      get().selectRun(workspaceId, runId);
+      return { started: true, runId };
     } finally {
       beginningWs.delete(workspaceId);
     }

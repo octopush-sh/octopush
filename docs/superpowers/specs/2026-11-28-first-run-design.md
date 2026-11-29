@@ -162,13 +162,15 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 - **Runs in** opens a disclosure (`<Reveal>`, chevron rotates through `transition`), which is the whole consent text:
 
   > Writes stay in the project folder, temp files and the build's cache.
-  > It can't read your keys, tokens or keychains.
-  > Its commands have no network except localhost. Model calls go to <the connection's provider>, as always.
+  > It can't read your keys, tokens or keychains outside the project folder.
+  > Its commands have no network except services on this Mac (localhost). If you run a local proxy or Docker's TCP API, they can reach it. Model calls go to <the connection's provider>, as always.
   > Nothing is pushed, published or deployed.
   > If the crew needs a credential or anything outside this, it stops and asks you.
   > Octopush tests this boundary before the crew starts, and shows you the result.
 
-- The quota line reads the real cap and count. On Pro it is not shown.
+  The second and third lines carry the security reviews of #1324 and #1333 (the crew can read files inside the project folder; commands can reach services on loopback). `<the connection's provider>` is Anthropic, OpenAI, DeepSeek, `Ollama on this Mac`, or an added provider's name. With a template chosen, a seventh line: `This template needs no downloads.`
+
+- The quota line reads the real cap and count: the run this CTA starts, of the plan's cap (`FREE_DIRECT_RUNS_PER_MONTH`), so a first launch reads `1 of your 25 Free runs this month`. On Pro it is not shown.
 - **Set a crew on it** is the consent. It starts the run; there is no second screen. Enter does the same.
 
 **States:**
@@ -178,11 +180,12 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 | Budget empty or zero | the field takes the rouge border; CTA disabled, `title="A first build needs a budget"` |
 | Budget under the estimate's low end | amber line under the field: `Under the estimate. The crew will stop when it is spent and ask you.` The CTA stays enabled: it is the user's money |
 | Estimate unavailable | `est. unavailable` in mute; the default budget falls back to the floor |
-| A stage's model is unpriced | the strip's third clause becomes `step by step`, with the line: `Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.` |
+| A stage's model is unpriced | the strip's first line becomes `A crew builds it step by step. You approve each stage.`, `AT MOST` reads `no budget`, the third clause becomes `step by step` (no disclosure), with the line: `Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.` The CTA stages Greenfield at the launcher |
+| Not a new project | the backend refuses the posture (a First build runs only on a project born from a prompt or a template, with no other run, no commits past its genesis baseline and no file its first commit doesn't hold); the block can't know this before the click, so the CTA stages Greenfield at the launcher with the budget in its field, and a toast says `This build goes step by step` with the reason |
 | Local model | `AT MOST` reads `$ [1.00]` with `local model · est. $0.00` under it |
-| Free quota used up | CTA disabled; the existing quota copy and upgrade route, unchanged |
+| Free quota used up | CTA disabled; the quota line reads the launcher's existing `Monthly Direct runs are used up.` and opens the existing upgrade sheet on its click |
 | Not connected yet | the strip is not shown; the connect panel is in its place and the CTA is receded |
-| **Interim (CLI connection before B5)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what is true of today's sandbox: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` / `With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today |
+| **Interim (CLI connection before B5)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what is true of today's sandbox: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` (on Codex: `Writes stay in the project folder, temp files and the build's cache.`, its session records being in the build's cache) / `With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today, with the budget in the launcher's field |
 
 **Motion.** The strip enters with `.octo-fade-in` when the connection becomes ready. When the first clause changes (template chosen or cleared) only that value crossfades (`<FadeSwap>`, 120ms out, 220ms in). The budget field has no motion.
 
@@ -192,24 +195,29 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 
 **Surface:** the shell mounts in Direct on the running run (`<FadeSwap>` from the Welcome screen). Nothing new at the top level: Rail, ContextHeader, ModeSwitcher, canvas (run track, focus pane, decision bar, ledger strip), Companion.
 
-**5a. The boundary proves itself (first 1 to 2 seconds).** Before the first stage, the focus pane shows `Boundary::self_test` as it really runs (`data-tour="first-build-boundary"`). Header: `Shield` icon + mono eyebrow `BOUNDARY` in brass, then a serif line, then four journal rows that appear as each real probe returns (`.octo-rise-in`; order and timing are the probes' own):
+**5a. The boundary proves itself (first 1 to 2 seconds).** Before the first stage, the focus pane shows `Boundary::self_test` as it really runs (`data-tour="first-build-boundary"`). While it runs: `Shield` icon + mono eyebrow `BOUNDARY` in brass over the mute line `testing the sandbox before the crew starts…`. Then the proof, as the journal's first entry: the same header, a serif line, and one row per check, in the order they ran (`.octo-rise-in`). B1 journals the proof once every check returned, so the rows arrive together; each check's own time is in the proof.
 
 > **Proven before the crew starts.**
 >
-> `write a file beside the project       refused ✓`
-> `read Octopush's own keys              refused ✓`
-> `connect to the internet               refused ✓`
-> `look up a hostname                    refused ✓`
+> `write a file outside the project            refused ✓`
+> `read Octopush's own keys                    refused ✓`
+> `connect to the internet                     refused ✓`
+> `look up a hostname                          refused ✓`
+> `start a background job outside the sandbox  refused ✓`
+> `change an app's settings                    refused ✓`
+> `read another program's environment          refused ✓`
 >
-> The crew runs with exactly this profile. `14:02:11`
+> The crew runs with exactly this profile. `14:02:11` (the time the last check returned)
 
 `refused ✓` is verdigris; the word carries the meaning, the tick only repeats it. The rows stay in the run's journal as its first entry, so the proof is part of the audit trail and can be reread later.
 
 If a probe **succeeds** (the boundary leaked) or can't run, the build does not start unattended:
 
 > **The sandbox couldn't be proven, so this build won't run on its own.**
-> `connect to the internet      allowed ✕` (rouge)
-> Serif CTA (brass, beacon): **Begin it step by step** · serif link: **Read what was tested**
+> `connect to the internet      allowed ✕` (rouge; a check that couldn't run reads `not proven` in amber, its reason as the title)
+> Serif link: **Read what was tested** (reveals every check)
+
+The decision bar holds the serif CTA (brass, beacon) **Begin it step by step**, which approves the parked first stage, beside Abort (`data-tour="first-build-unproven"`). The CTA sits on the bar, not in the journal entry, because the entry stays in the audit trail after the decision.
 
 **5b. The run header.** The promise strip, compact, on the run header's right (replaces #1318's chip; `data-tour="first-build-chip"` is kept on it):
 
@@ -432,7 +440,7 @@ These are design targets to hold the slices to. They are not measurements, and t
 
 ### #1318 · B, the First build crew
 
-1. **B3: replace the two-line pre-flight with the promise strip** (`PromiseStrip`, new small component, three clauses; props: `endsWith`, `budget`, `estimate`, `runsIn`, `mode: "promised" | "live" | "kept"`). `GENESIS_PROMISE_FIRST_BUILD` becomes `A crew builds it on its own. You decide at the end.` The `sandboxed` `title` text moves into the **Runs in** disclosure, with the six lines in moment 4.
+1. **B3: replace the two-line pre-flight with the promise strip** (`PromiseStrip`, new small component, three clauses; `mode: "promised"` under the prompt with `endsWith`, `budget`, `estimate`, `runsIn` and the disclosure, `mode: "live"` in the run header; the `kept` form is the result card's receipt rows, `lib/promise.ts` `firstBuildRanIn`: `RAN IN a sandbox on this Mac · ✓ held · N attempts refused`). `GENESIS_PROMISE_FIRST_BUILD` becomes `A crew builds it on its own. You decide at the end.` The `sandboxed` `title` text moves into the **Runs in** disclosure, with the six lines in moment 4.
 2. **B3: quota line** `1 of your 25 Free runs this month` from the entitlement, beside **or direct every gate**.
 3. **B1: make the self-test visible.** `Boundary::self_test` returns the four probe results individually (name, refused or allowed, timestamp) and writes them to the run's journal as its first entry. The focus pane renders them as in 5a (`data-tour="first-build-boundary"`). A failed proof renders the rouge variant with **Begin it step by step**. Re-runs after a park append a new entry.
 4. **B2: run header.** Replace the chip `first build · sandboxed · $0.31 of $2.00` with the compact strip `ends with … · $0.31 of $2.00 · sandbox proven 14:02` (keep `data-tour="first-build-chip"`).

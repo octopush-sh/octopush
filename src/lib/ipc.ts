@@ -476,6 +476,9 @@ export interface RunDetail {
   /** How many files the project holds, read only while a First build
    *  stage is halted; null when not read or past the count's cap. */
   projectFiles?: number | null;
+  /** How a First build ends when its project came from a template (the
+   *  template's own end: `a page you can open`); null otherwise. */
+  endsWith?: string | null;
 }
 
 /** One check of a boundary proof (#1318): what it tried, and how it came out. */
@@ -569,6 +572,8 @@ export type LiveEntry = LiveEntryHierarchy &
     | { kind: "tool"; tool: string; hint: string }
     | { kind: "tool_result"; ok: boolean; detail: string }
     | { kind: "notice"; text: string; firstBuild?: "continued" | "refused" | "ended" }
+    // A First build's boundary proof (#1318), the first entry of its segment.
+    | BoundaryProofEntry
   );
 
 export type FileReadResult =

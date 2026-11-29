@@ -27,6 +27,12 @@ vi.mock("../lib/ipc", () => ({
     checkProviderKey: vi.fn(),
     chooseConnection: vi.fn(),
     listProjectTemplates: vi.fn(),
+    listPipelines: vi.fn(),
+    connectionLineup: vi.fn(),
+    estimateRunCost: vi.fn(),
+    getEntitlement: vi.fn(),
+    directRunUsage: vi.fn(),
+    onEntitlementChanged: vi.fn(),
   },
 }));
 vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
@@ -34,6 +40,9 @@ vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 import { ipc } from "../lib/ipc";
 import { useConnectionStore } from "../stores/connectionStore";
 import { useProjectTemplateStore } from "../stores/projectTemplateStore";
+import { usePipelineStore } from "../stores/pipelineStore";
+import { useEntitlementStore } from "../stores/entitlementStore";
+import { useUpgradeStore } from "../stores/upgradeStore";
 import type { ProjectTemplateCard } from "../lib/projectTemplate";
 const m = {
   listProviders: vi.mocked(ipc.listProviders),
@@ -48,6 +57,12 @@ const m = {
   checkProviderKey: vi.mocked(ipc.checkProviderKey),
   chooseConnection: vi.mocked(ipc.chooseConnection),
   listProjectTemplates: vi.mocked(ipc.listProjectTemplates),
+  listPipelines: vi.mocked(ipc.listPipelines),
+  connectionLineup: vi.mocked(ipc.connectionLineup),
+  estimateRunCost: vi.mocked(ipc.estimateRunCost),
+  getEntitlement: vi.mocked(ipc.getEntitlement),
+  directRunUsage: vi.mocked(ipc.directRunUsage),
+  onEntitlementChanged: vi.mocked(ipc.onEntitlementChanged),
 };
 
 const anthropic = (enabled: boolean) => ({
@@ -111,6 +126,17 @@ beforeEach(() => {
   // No templates unless a test asks: the read fails and no row is drawn.
   useProjectTemplateStore.setState({ status: "idle", cards: [] });
   m.listProjectTemplates.mockRejectedValue(new Error("not in this test"));
+  // No crews, no estimate, no plan read unless a test asks: the promise
+  // still stands, on the budget's floor.
+  usePipelineStore.setState({ pipelines: [], loaded: false });
+  m.listPipelines.mockResolvedValue([crew("fb", "First build", 1), crew("gf", "Greenfield", 4)] as never);
+  m.connectionLineup.mockRejectedValue(new Error("not in this test"));
+  m.estimateRunCost.mockRejectedValue(new Error("not in this test"));
+  useEntitlementStore.setState({ entitlement: { plan: "free", features: [], directRunsPerMonth: null }, usage: null, loaded: false });
+  m.getEntitlement.mockRejectedValue(new Error("not in this test"));
+  m.directRunUsage.mockRejectedValue(new Error("not in this test"));
+  m.onEntitlementChanged.mockResolvedValue(() => {});
+  useUpgradeStore.setState({ info: null });
 });
 
 describe("GenesisPrompt connect panel (#1319)", () => {
@@ -562,7 +588,9 @@ describe("GenesisPrompt templates (#1320)", () => {
     const prompt = screen.getByLabelText("What do you want to build");
     expect(prompt).toHaveAttribute("placeholder", "What is the page for? e.g. a neighbourhood bakery");
     expect(prompt).toHaveFocus();
-    expect(await screen.findByText("A crew scaffolds it and it ends with a page you can open — you direct every gate.")).toBeInTheDocument();
+    // Connected on a key: the template's end is the promise's first clause.
+    const promise = container.querySelector('[data-tour="first-build-promise"]')!;
+    await waitFor(() => expect(promise).toHaveTextContent("Ends witha page you can open"));
     expect(cta).toBeEnabled();
     expect(cta).toHaveAttribute("data-primed", "true");
     expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-neighbourhood-bakery");
@@ -623,7 +651,9 @@ describe("GenesisPrompt templates (#1320)", () => {
     fireEvent.click(await screen.findByRole("radio", { name: /REST API/ }));
     fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
-    expect(onSubmit.mock.calls[0]).toEqual(["", "rest-api-reading-list", null, { id: "rest-api", subject: "" }]);
+    expect(onSubmit.mock.calls[0]).toEqual([
+      "", "rest-api-reading-list", null, { id: "rest-api", subject: "" }, { kind: "first_build", budgetUsd: 1 },
+    ]);
     fireEvent.change(screen.getByLabelText("What do you want to build"), { target: { value: "a recipe box" } });
     fireEvent.keyDown(screen.getByLabelText("What do you want to build"), { key: "Enter" });
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
@@ -641,6 +671,181 @@ describe("GenesisPrompt templates (#1320)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][3]).toBeNull();
+    expect(container_promise()).toHaveTextContent("Ends witha first working slice");
+  });
+});
+
+const container_promise = () => document.querySelector('[data-tour="first-build-promise"]');
+
+/** A builtin crew as the catalog lists it: `gates` of its stages gated. */
+function crew(id: string, name: string, gates: number) {
+  const stages = Array.from({ length: 5 }, (_, i) => ({ position: i, substrate: "api", checkpoint: i < gates }));
+  return { pipeline: { id, name, isBuiltin: true }, stages };
+}
+const ESTIMATE = {
+  estimateUsd: 0.6, baselineUsd: 0, lowUsd: 0.3, highUsd: 0.9, confidence: "rough",
+  perStage: [{ position: 0, role: "plan", effort: null, model: "m", lowUsd: 0.3, highUsd: 0.9, samples: 0, rough: true }],
+};
+
+describe("GenesisPrompt promise strip (#1318, B3)", () => {
+
+  it("connected on a key, promises a First build: three clauses, a budget from the estimate, the consent behind Runs in", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    m.connectionLineup.mockResolvedValue([{ position: 0, model: "claude-sonnet-4-6", substrate: "api" }] as never);
+    m.estimateRunCost.mockResolvedValue(ESTIMATE as never);
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const budget = await screen.findByLabelText("Budget for this build, in dollars");
+    await waitFor(() => expect(budget).toHaveValue("2.00"));
+    expect(m.estimateRunCost).toHaveBeenCalledWith("fb", [[0, "claude-sonnet-4-6"]], [[0, "api"]]);
+    const promise = container.querySelector('[data-tour="first-build-promise"]')!;
+    expect(promise).toHaveClass("octo-fade-in");
+    expect(screen.getByText("A crew builds it on its own. You decide at the end.")).toBeInTheDocument();
+    for (const clause of ["Ends with", "At most", "Runs in"]) expect(screen.getByText(clause)).toBeInTheDocument();
+    expect(screen.getByText("a first working slice")).toHaveAttribute("title", "Octopush will look for a way to run it and say so plainly if it finds none.");
+    expect(screen.getByText("est. $0.30–$0.90")).toBeInTheDocument();
+    expect(screen.getByText("· rough")).toHaveAttribute("title", expect.stringContaining("Fewer than 3 past runs"));
+    // The consent is the disclosure behind Runs in.
+    const runsIn = screen.getByRole("button", { name: /a sandbox on this Mac/ });
+    expect(runsIn).toHaveAttribute("aria-expanded", "false");
+    const consent = container.querySelector('[data-tour="first-build-consent"]')!;
+    expect(consent.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+    fireEvent.click(runsIn);
+    expect(runsIn).toHaveAttribute("aria-expanded", "true");
+    expect(consent.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
+    expect(consent.querySelectorAll("li")).toHaveLength(6);
+    expect(consent).toHaveTextContent("It can't read your keys, tokens or keychains outside the project folder.");
+    expect(consent).toHaveTextContent("If you run a local proxy or Docker's TCP API, they can reach it. Model calls go to Anthropic, as always.");
+    // The gated promise line is folded away.
+    expect(screen.getByText(/you direct every gate/).closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("the budget is required; under the estimate it says the crew will stop and ask; the CTA starts a First build on it", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    m.estimateRunCost.mockResolvedValue(ESTIMATE as never);
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    const budget = await screen.findByLabelText("Budget for this build, in dollars");
+    await waitFor(() => expect(budget).toHaveValue("2.00"));
+    fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
+    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    fireEvent.change(budget, { target: { value: "" } });
+    expect(cta).toBeDisabled();
+    expect(cta).toHaveAttribute("title", "A first build needs a budget");
+    expect(budget).toHaveAttribute("aria-invalid", "true");
+    fireEvent.change(budget, { target: { value: "0.10" } });
+    expect(cta).toBeEnabled();
+    expect(screen.getByText("Under the estimate. The crew will stop when it is spent and ask you.")).toBeInTheDocument();
+    fireEvent.change(budget, { target: { value: "1.50" } });
+    expect(screen.queryByText(/Under the estimate/)).not.toBeInTheDocument();
+    fireEvent.click(cta);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "first_build", budgetUsd: 1.5 });
+  });
+
+  it("an estimate that can't be made says so, and the budget is the floor", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await screen.findByText("est. unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Budget for this build, in dollars")).toHaveValue("1.00");
+  });
+
+  it("a local model costs nothing to estimate, and the budget is the floor", async () => {
+    m.detect.mockResolvedValue(report({}, { active: { id: "ollama", model: "qwen2.5-coder:7b", unattendedCapable: true } }));
+    m.estimateRunCost.mockResolvedValue({ estimateUsd: 0, baselineUsd: 0, lowUsd: 0, highUsd: 0, perStage: [{ position: 0, role: "plan", effort: null, model: "q", lowUsd: 0, highUsd: 0, samples: 3, rough: false }] } as never);
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await screen.findByText("local model · est. $0.00")).toBeInTheDocument();
+    expect(screen.getByLabelText("Budget for this build, in dollars")).toHaveValue("1.00");
+    fireEvent.click(screen.getByRole("button", { name: /a sandbox on this Mac/ }));
+    expect(screen.getByText(/Model calls go to Ollama on this Mac, as always\./)).toBeInTheDocument();
+  });
+
+  it("or direct every gate stages the gated crew, with the budget", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    await screen.findByLabelText("Budget for this build, in dollars");
+    fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
+    fireEvent.click(screen.getByRole("button", { name: "or direct every gate" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
+  });
+
+  it("a model Octopush can't price makes the build step by step, with no budget", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    m.estimateRunCost.mockResolvedValue({ ...ESTIMATE, unpricedStages: 1, unpricedModels: ["mystery-1"] } as never);
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    expect(await screen.findByText("Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.")).toBeInTheDocument();
+    expect(await screen.findByText("A crew builds it step by step. You approve each stage.")).toBeInTheDocument();
+    expect(screen.getByText("step by step")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Budget for this build, in dollars")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /a sandbox on this Mac/ })).not.toBeInTheDocument();
+    fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: null });
+  });
+
+  it("a CLI sign-in gets the interim promise: step by step, a sandbox for writes, the gated crew's approvals, today's facts only", async () => {
+    m.detect.mockResolvedValue(cliActive);
+    const onSubmit = vi.fn();
+    const { container } = render(<GenesisPrompt onSubmit={onSubmit} />);
+    expect(await screen.findByText("A crew builds it step by step. You approve each stage.")).toBeInTheDocument();
+    expect(await screen.findByText("4 approvals")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /a sandbox for writes/ }));
+    const consent = container.querySelector('[data-tour="first-build-consent"]')!;
+    expect(consent.querySelectorAll("li")).toHaveLength(3);
+    expect(consent).toHaveTextContent("Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.");
+    expect(consent).toHaveTextContent("With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.");
+    expect(consent).not.toHaveTextContent("keychains");
+    expect(screen.queryByRole("button", { name: "or direct every gate" })).not.toBeInTheDocument();
+    // The link opens the connect panel.
+    fireEvent.click(screen.getByRole("button", { name: "add an API key to let it build on its own" }));
+    expect(panelHidden(container)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "keep Claude Code" }));
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
+  });
+
+  it("on Free, counts this run against the month's cap; used up, the CTA waits and the line opens the plans", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    m.getEntitlement.mockResolvedValue({ plan: "free", features: [], directRunsPerMonth: 25 } as never);
+    m.directRunUsage.mockResolvedValue({ used: 0, limit: 25, remaining: 25 } as never);
+    const { unmount } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await screen.findByText("1 of your 25 Free runs this month")).toBeInTheDocument();
+    unmount();
+
+    useEntitlementStore.setState({ loaded: false, usage: null });
+    m.directRunUsage.mockResolvedValue({ used: 25, limit: 25, remaining: 0 } as never);
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const usedUp = await screen.findByRole("button", { name: "Monthly Direct runs are used up." });
+    fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
+    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    expect(cta).toBeDisabled();
+    expect(cta).toHaveAttribute("title", "Monthly Direct runs are used up.");
+    fireEvent.click(usedUp);
+    expect(useUpgradeStore.getState().info).toEqual({ feature: "direct.unlimited", used: 25, limit: 25 });
+  });
+
+  it("with no First build crew in the catalog, the CTA stages the gated crew", async () => {
+    m.listPipelines.mockResolvedValue([crew("gf", "Greenfield", 4)] as never);
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    expect(await screen.findByText("4 approvals")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /a sandbox on this Mac/ })).not.toBeInTheDocument();
+    fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
+  });
+
+  it("with nothing connected, no promise strip: the gated promise line stays", async () => {
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    await screen.findByLabelText("Anthropic API key");
+    expect(document.querySelector('[data-tour="first-build-promise"]')).toBeNull();
     expect(screen.getByText("A crew scaffolds it and ships a first working slice — you direct every gate.")).toBeInTheDocument();
   });
 });

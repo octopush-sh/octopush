@@ -71,7 +71,8 @@ import { apiCapable } from "./lib/connections";
 import { initCrewNotifications } from "./lib/crewNotifications";
 import { initGenesisRename } from "./lib/genesisRename";
 import { resolveHelperModel } from "./lib/helperModels";
-import { deriveProjectName } from "./lib/genesis";
+import { deriveProjectName, type GenesisStart } from "./lib/genesis";
+import { FIRST_BUILD_PIPELINE } from "./lib/firstBuild";
 import { useSyncPrefsStore } from "./stores/syncPrefsStore";
 import { runSyncBackfill } from "./lib/syncBackfill";
 import { useEntitlementStore } from "./stores/entitlementStore";
@@ -2139,6 +2140,7 @@ function App() {
     location = "~/Octopush",
     model: string | null = null,
     template: TemplateChoice | null = null,
+    start: GenesisStart = { kind: "gated", budgetUsd: null },
   ) => {
     // Reentrancy guard: a second submit (double Enter, key-repeat) mid-genesis
     // must not spawn a duplicate project or let one call's error suppress the
@@ -2164,6 +2166,28 @@ function App() {
       await usePipelineStore.getState().load();
       pipelines = usePipelineStore.getState().pipelines;
     }
+    const task = template ? main.task : promptText;
+    // A First build (#1318): the promise the genesis block made, kept. The
+    // crew builds the first slice on its own inside the proven sandbox, under
+    // the budget the user saw; the backend refuses the posture with the
+    // reason when it can't hold, and the gated crew is staged instead.
+    if (start.kind === "first_build") {
+      const firstBuild = pipelines.find((p) => p.pipeline.isBuiltin && p.pipeline.name === FIRST_BUILD_PIPELINE);
+      if (firstBuild) {
+        const lineup = await connectionPrefill(firstBuild.pipeline.id, firstBuild.stages, model);
+        const began = await useRunsStore
+          .getState()
+          .beginFirstBuild(main.id, firstBuild.pipeline.id, task, lineup.overrides, lineup.substrates, start.budgetUsd);
+        if (began.started) {
+          setModePerWorkspace((p) => ({ ...p, [main.id]: "direct" }));
+          useFirstRunStore.getState().markUsed();
+          return;
+        }
+        if (began.reason) {
+          pushToast({ level: "info", title: "This build goes step by step", body: `${began.reason} The crew waits at each gate instead.` });
+        }
+      }
+    }
     // Genesis stages the Greenfield crew — it knows how to be BORN into an empty
     // repo (choose the stack → gate → scaffold → first increment → honest verify),
     // unlike Feature Factory which assumes an existing codebase.
@@ -2177,10 +2201,11 @@ function App() {
       // replaces every API stage's (the launcher keys both by position).
       const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, model);
       useRunsStore.getState().setLauncherPrefill({
-        task: template ? main.task : promptText,
+        task,
         pipelineId: flagship.pipeline.id,
         ...lineup,
         workspaceId: main.id,
+        budgetUsd: start.budgetUsd,
       });
     }
     setModePerWorkspace((p) => ({ ...p, [main.id]: "direct" }));
@@ -2515,7 +2540,7 @@ function App() {
       <div className="flex h-screen w-screen bg-octo-bg text-octo-ivory">
         <WelcomeScreen
           onNewProject={() => setAppView("new-project")}
-          onGenesis={(p, n, model, template) => handleGenesis(p, n, "~/Octopush", model, template)}
+          onGenesis={(p, n, model, template, start) => handleGenesis(p, n, "~/Octopush", model, template, start)}
           onSketch={handleSketch}
         />
         <ToastContainer />

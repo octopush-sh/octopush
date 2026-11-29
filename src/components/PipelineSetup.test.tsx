@@ -407,6 +407,16 @@ describe("PipelineSetup launcher prefill (R3)", () => {
     expect(onBegin).toHaveBeenCalledWith("p2", "run it back", [[0, "m2"]], null);
   });
 
+  it("a genesis promise's budget carries into the field (#1318)", () => {
+    storeState.pipelines = [PIPE, PIPE2];
+    useRunsStore.getState().setLauncherPrefill({ task: "a page", pipelineId: "p2", overrides: [], budgetUsd: 2 });
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    expect(screen.getByPlaceholderText("no budget")).toHaveValue("2.00");
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalledWith("p2", "a page", [], 2);
+  });
+
   it("falls back to task-only when the pipeline no longer exists", () => {
     useRunsStore.getState().setLauncherPrefill({
       task: "ghost pipeline run", pipelineId: "ghost", overrides: [[0, "m2"]],
