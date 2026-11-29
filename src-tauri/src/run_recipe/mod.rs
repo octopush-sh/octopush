@@ -56,6 +56,10 @@ pub const SUGGESTED_EVIDENCE: &str =
 /// Where the app keeps, per workspace, the fingerprint of the recipe the
 /// user chose (`app_meta`, outside the repo).
 pub const CONFIRMED_KEY_PREFIX: &str = "run_recipe:confirmed:";
+/// Where the app keeps, per workspace, when the user chose that recipe
+/// (Unix seconds, `app_meta`): the Welcome screen's Recent line says
+/// "kept yesterday" from it (#1321).
+pub const KEPT_AT_KEY_PREFIX: &str = "run_recipe:kept_at:";
 
 /// The longest command or setup line a recipe may hold.
 const MAX_COMMAND: usize = 1000;
@@ -1702,6 +1706,21 @@ pub fn confirmed_key(workspace_id: &str) -> String {
     format!("{CONFIRMED_KEY_PREFIX}{workspace_id}")
 }
 
+/// The key under which the app keeps when `workspace_id`'s recipe was chosen.
+pub fn kept_at_key(workspace_id: &str) -> String {
+    format!("{KEPT_AT_KEY_PREFIX}{workspace_id}")
+}
+
+/// The recipe a workspace keeps as saved, by the test [`report`] applies:
+/// its `run.json` read, the app's confirmation matching what it runs now,
+/// and everything it runs resolved. `None` otherwise. Reads, runs nothing.
+pub fn kept(root: &Path, confirmed: Option<&str>) -> Option<Recipe> {
+    let confirmed: Confirmation = serde_json::from_str(confirmed?).ok()?;
+    let recipe = load_saved(root).ok()??;
+    let matches = confirmation(root, &recipe).print == confirmed.print;
+    (matches && recipe_run(root, &recipe).resolved()).then_some(recipe)
+}
+
 /// Package-manager files that change what a line runs.
 const PM_CONFIGS: &[&str] = &[".npmrc", ".yarnrc.yml", ".yarnrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "pnpm-workspace.yaml", "bunfig.toml"];
 /// Lockfiles: which one is there picks the package manager and what it installs.
@@ -2643,6 +2662,27 @@ mod tests {
             change(&mut a);
             assert_ne!(fingerprint(root, &a), before);
         }
+    }
+
+    #[test]
+    fn a_kept_recipe_is_only_one_the_app_confirmed_and_nothing_changed_since() {
+        let ws = tree(&[("index.html", "x"), (RUN_FILE, r#"{"version":1,"kind":"static","label":"Page","target":"index.html"}"#)]);
+        let root = ws.path();
+        // The repo's own run.json, never chosen here, isn't kept.
+        assert!(kept(root, None).is_none());
+        assert!(kept(root, Some("not json")).is_none());
+        let saved = load_saved(root).unwrap().unwrap();
+        let confirmed = serde_json::to_string(&confirmation(root, &saved)).unwrap();
+        let recipe = kept(root, Some(confirmed.as_str())).unwrap();
+        assert_eq!(recipe.kind, RecipeKind::Static);
+        // The same test as the report's saved recipe.
+        assert_eq!(report(root, "w-kept", None, None, Some(confirmed.as_str())).saved.map(|r| r.kind), Some(RecipeKind::Static));
+        // What it runs changed since: no longer kept.
+        std::fs::write(root.join(RUN_FILE), r#"{"version":1,"kind":"static","label":"Page","target":"other.html"}"#).unwrap();
+        assert!(kept(root, Some(confirmed.as_str())).is_none());
+        std::fs::remove_file(root.join(RUN_FILE)).unwrap();
+        assert!(kept(root, Some(confirmed.as_str())).is_none());
+        assert_eq!(kept_at_key("w-kept"), "run_recipe:kept_at:w-kept");
     }
 
     #[test]

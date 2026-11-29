@@ -59,9 +59,10 @@ function ended(exitCode: number | null, stopped = false): string {
 /** Mounts the dialog while `runRecipeStore` holds a workspace. */
 export function OpenItHost() {
   const workspaceId = useRunRecipeStore((s) => s.openFor);
+  const beginKept = useRunRecipeStore((s) => s.beginKept);
   const close = useRunRecipeStore((s) => s.close);
   if (!workspaceId) return null;
-  return <OpenItDialog key={workspaceId} workspaceId={workspaceId} onClose={close} />;
+  return <OpenItDialog key={workspaceId} workspaceId={workspaceId} onClose={close} beginKept={beginKept} />;
 }
 
 /**
@@ -72,7 +73,18 @@ export function OpenItHost() {
  * CLI or the tests run once with their output here. Web kinds open in the
  * default browser. The full result card comes later.
  */
-export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+export function OpenItDialog({
+  workspaceId,
+  onClose,
+  beginKept = false,
+}: {
+  workspaceId: string;
+  onClose: () => void;
+  /** Run the kept recipe once the report confirms it is still the one
+   *  chosen in Octopush (#1321: the Recent list's Open it). Anything else
+   *  waits for the yes. */
+  beginKept?: boolean;
+}) {
   const [report, setReport] = useState<RecipeReport | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [chosen, setChosen] = useState(0);
@@ -175,6 +187,8 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
     }
     if (!alive.current) return;
     setPhase({ at: "done", outcome });
+    // A result card of this workspace shows what it came to (#1321).
+    useRunRecipeStore.getState().noteOutcome(workspaceId, outcome);
     // The project changed since the report: read it again, so what the
     // dialog shows is what would run.
     if (outcome.outcome === "refused" && outcome.message === CHANGED_SINCE) void load();
@@ -202,6 +216,16 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
       if (alive.current) setNote(`Couldn't stop it: ${firstLine(e)}`);
     }
   };
+
+  // The Recent list's Open it already was the click: a recipe still kept
+  // (`report.saved`, chosen first) runs once, through the same begin.
+  const began = useRef(false);
+  useEffect(() => {
+    if (!beginKept || began.current || !report || !recipe || !isSaved || chosen !== 0) return;
+    began.current = true;
+    void begin();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the report arrives
+  }, [beginKept, report]);
 
   const outcome = phase.at === "done" ? phase.outcome : null;
   const title = loadError ? "The workspace couldn't be read" : recipe ? recipe.label : "Reading the workspace…";
