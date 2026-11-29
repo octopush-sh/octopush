@@ -927,6 +927,57 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_would_download_a_crate_or_a_toolchain_is_a_mismatch() {
+        let cargo_toml = |extra: &str| format!("[package]\nname = \"tally\"\nversion = \"0.1.0\"\n\n[dependencies]\n\n{extra}");
+        let main_rs = ("src/main.rs", "fn main() {}");
+        for (variant, files, why) in [
+            (2, vec![("Cargo.toml", cargo_toml("[build-dependencies]\ncc = \"1\"\n")), main_rs_owned(main_rs)], "but Cargo.toml declares build dependencies (cc), and the template promised none."),
+            (2, vec![("Cargo.toml", cargo_toml("[dev-dependencies]\ninsta = \"1\"\n")), main_rs_owned(main_rs)], "but Cargo.toml declares dev dependencies (insta), and the template promised none."),
+            (2, vec![("Cargo.toml", cargo_toml("[dev_dependencies]\nproptest = \"1\"\n")), main_rs_owned(main_rs)], "but Cargo.toml declares dev dependencies (proptest), and the template promised none."),
+            (
+                2,
+                vec![("Cargo.toml", cargo_toml("[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n")), main_rs_owned(main_rs)],
+                "but Cargo.toml declares target dependencies (libc for cfg(unix)), and the template promised none.",
+            ),
+            (
+                2,
+                vec![("Cargo.toml", cargo_toml("")), main_rs_owned(main_rs), ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.80.0\"\n".to_string())],
+                "but rust-toolchain.toml pins a Rust toolchain, which rustup may download, and the template promised no downloads.",
+            ),
+            (
+                2,
+                vec![("Cargo.toml", cargo_toml("")), main_rs_owned(main_rs), ("rust-toolchain", "1.80.0\n".to_string())],
+                "but rust-toolchain pins a Rust toolchain, which rustup may download, and the template promised no downloads.",
+            ),
+            (
+                1,
+                vec![("go.mod", "module tally\n\ngo 1.22\n\ntoolchain go1.23.0\n".to_string()), ("main.go", "package main\n".to_string())],
+                "but go.mod names a toolchain (go1.23.0), which Go may download, and the template promised no downloads.",
+            ),
+            (
+                1,
+                vec![("go.mod", "module tally\n\ngo 1.22\n\nrequire example.invalid/x v1.0.0\n".to_string()), ("main.go", "package main\n".to_string())],
+                "but go.mod requires modules, and the template promised none.",
+            ),
+        ] {
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            let ws = tree(&files);
+            let r = with_expected(report(ws.path(), "w-fetch", None, None, None), ws.path(), Some(promised("cli-tool", variant).as_str()));
+            assert!(r.expected.is_none(), "{files:?}");
+            let missed = r.expected_mismatch.unwrap();
+            assert!(missed.ends_with(why), "{missed:?} doesn't end with {why:?}");
+        }
+        // An empty [dependencies] table, and no pinned toolchain, still keeps the promise.
+        let ws = tree(&[("Cargo.toml", cargo_toml("").as_str()), main_rs]);
+        let r = with_expected(report(ws.path(), "w-plain", None, None, None), ws.path(), Some(promised("cli-tool", 2).as_str()));
+        assert!(r.expected.is_some(), "{:?}", r.expected_mismatch);
+    }
+
+    fn main_rs_owned((path, text): (&'static str, &'static str)) -> (&'static str, String) {
+        (path, text.to_string())
+    }
+
+    #[test]
     fn a_project_without_a_template_reads_as_before() {
         let ws = built("landing-page", 0);
         let before = report(ws.path(), "w-old", None, None, None);

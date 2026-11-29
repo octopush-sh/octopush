@@ -2317,24 +2317,91 @@ fn missing_for_promise(root: &Path, recipe: &Recipe) -> Option<String> {
             return Some(format!("there is no {}", at(name)));
         }
     }
-    // A template promised no dependencies, and its recipe installs nothing.
-    if go && read_small(&dir.join("go.mod")).is_some_and(|m| m.lines().any(|l| l.trim().starts_with("require"))) {
-        return Some(format!("{} requires modules, and the template promised none", at("go.mod")));
+    // A template promised no dependencies and no downloads, and its recipe
+    // installs nothing: whatever its toolchain would fetch first is a mismatch.
+    let list = |names: &[String]| names.iter().take(5).map(|n| shown_name(n)).collect::<Vec<_>>().join(", ");
+    if node {
+        let declared: Vec<String> = pkg.as_ref().map(|p| node_deps(p).into_iter().map(str::to_string).collect()).unwrap_or_default();
+        if !declared.is_empty() {
+            return Some(format!("{} declares dependencies ({}), and the template promised none", at("package.json"), list(&declared)));
+        }
     }
-    let (manifest, declared): (&str, Vec<String>) = if node {
-        ("package.json", pkg.as_ref().map(|p| node_deps(p).into_iter().map(str::to_string).collect()).unwrap_or_default())
-    } else if cargo {
-        let manifest_toml = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok());
-        let deps = manifest_toml.as_ref().and_then(|c| c.get("dependencies")).and_then(toml::Value::as_table);
-        ("Cargo.toml", deps.map(|d| d.keys().cloned().collect()).unwrap_or_default())
-    } else {
-        ("", Vec::new())
+    if cargo {
+        let manifest = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok()).unwrap_or_default();
+        if let Some((what, names)) = cargo_declared(&manifest).into_iter().next() {
+            return Some(format!("{} declares {what} ({}), and the template promised none", at("Cargo.toml"), list(&names)));
+        }
+        // rustup reads a pinned toolchain from the folder it runs in and every
+        // folder above it, and fetches it when it isn't installed.
+        for (folder_at, rel) in config_dirs(root, recipe) {
+            for name in RUST_TOOLCHAIN_FILES {
+                if std::fs::symlink_metadata(folder_at.join(name)).is_ok() {
+                    return Some(format!("{rel}{name} pins a Rust toolchain, which rustup may download, and the template promised no downloads"));
+                }
+            }
+        }
+    }
+    if go {
+        let gomod = read_small(&dir.join("go.mod")).unwrap_or_default();
+        let directive = |line: &str, name: &str| line.split_whitespace().next() == Some(name);
+        if let Some(line) = gomod.lines().find(|l| directive(*l, "toolchain")) {
+            let version = shown_name(line.split_whitespace().nth(1).unwrap_or(""));
+            return Some(format!("{} names a toolchain ({version}), which Go may download, and the template promised no downloads", at("go.mod")));
+        }
+        if gomod.lines().any(|l| l.trim().starts_with("require")) {
+            return Some(format!("{} requires modules, and the template promised none", at("go.mod")));
+        }
+    }
+    None
+}
+
+/// The files rustup reads a pinned toolchain from.
+const RUST_TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
+
+/// Each kind of dependency table a `Cargo.toml` may hold, and what the
+/// mismatch line calls it (the underscore spellings are Cargo's older ones).
+const CARGO_DEPENDENCY_TABLES: &[(&str, &str)] = &[
+    ("dependencies", "dependencies"),
+    ("build-dependencies", "build dependencies"),
+    ("build_dependencies", "build dependencies"),
+    ("dev-dependencies", "dev dependencies"),
+    ("dev_dependencies", "dev dependencies"),
+];
+
+/// The crates `manifest` (a `Cargo.toml`) declares, which `cargo run`
+/// resolves and so fetches, dev and build ones included: per kind of table
+/// at the top, then every `[target.<cfg>.*dependencies]` as `<crate> for
+/// <cfg>`, each kind once, in that order. Pure.
+fn cargo_declared(manifest: &toml::Table) -> Vec<(&'static str, Vec<String>)> {
+    let names = |table: Option<&toml::Value>| -> Vec<String> { table.and_then(toml::Value::as_table).map(|t| t.keys().cloned().collect()).unwrap_or_default() };
+    let mut out: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let mut add = |what: &'static str, found: Vec<String>| {
+        if found.is_empty() {
+            return;
+        }
+        match out.iter_mut().find(|(w, _)| *w == what) {
+            Some((_, list)) => list.extend(found),
+            None => out.push((what, found)),
+        }
     };
-    if declared.is_empty() {
-        return None;
+    for (key, what) in CARGO_DEPENDENCY_TABLES {
+        add(*what, names(manifest.get(*key)));
     }
-    let names: Vec<&str> = declared.iter().map(String::as_str).take(5).collect();
-    Some(format!("{} declares dependencies ({}), and the template promised none", at(manifest), names.join(", ")))
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (target, spec) in targets {
+            for (key, _) in CARGO_DEPENDENCY_TABLES {
+                let found = names(spec.as_table().and_then(|t| t.get(*key)));
+                add("target dependencies", found.into_iter().map(|n| format!("{n} for {target}")).collect());
+            }
+        }
+    }
+    out
+}
+
+/// A name read from a manifest, as a mismatch line shows it: printable
+/// ASCII only, at most 60 characters. Pure.
+fn shown_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(60).collect()
 }
 
 /// Why `run` isn't resolved, in words for the template's line. Pure.
