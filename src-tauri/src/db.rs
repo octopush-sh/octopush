@@ -180,6 +180,20 @@ impl Db {
         Ok(Db { conn })
     }
 
+    /// Run `f` in one savepoint (#1318): what it writes is kept only when it
+    /// returns `Ok`, and on an error all of it is rolled back. Nests inside a
+    /// transaction or another savepoint; `f` must not begin a transaction of
+    /// its own.
+    pub fn in_savepoint<T>(&self, f: impl FnOnce(&Db) -> AppResult<T>) -> AppResult<T> {
+        self.conn.execute_batch("SAVEPOINT in_savepoint")?;
+        let result = f(self);
+        match &result {
+            Ok(_) => self.conn.execute_batch("RELEASE in_savepoint")?,
+            Err(_) => self.conn.execute_batch("ROLLBACK TO in_savepoint; RELEASE in_savepoint")?,
+        }
+        result
+    }
+
     /// Returns a reference to the underlying connection. Tests only — the
     /// `#[cfg(test)]` gate enforces the intent at compile time.
     #[cfg(test)]

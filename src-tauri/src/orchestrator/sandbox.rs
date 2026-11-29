@@ -1822,6 +1822,18 @@ pub fn restore_git_entry(workspace: &Path, before: &GitEntry) -> Option<String> 
 /// `(allow default)` keeps reads and network working — confinement is on
 /// writes only. Pure.
 fn render_profile(rules: &WriteRules) -> String {
+    let mut p = String::new();
+    p.push_str("(version 1)\n");
+    p.push_str("(allow default)\n");
+    p.push_str(&render_write_rules(rules));
+    p
+}
+
+/// The write rules of a profile, after its header: every write denied, then
+/// `rules`' allows and their trailing denies. The first-build profile
+/// renders the same rules under its own header ([`render_first_build`]).
+/// Pure.
+fn render_write_rules(rules: &WriteRules) -> String {
     fn filters(p: &mut String, kind: &str, values: &[String]) {
         for v in values {
             p.push_str("  (");
@@ -1832,8 +1844,6 @@ fn render_profile(rules: &WriteRules) -> String {
         }
     }
     let mut p = String::new();
-    p.push_str("(version 1)\n");
-    p.push_str("(allow default)\n");
     p.push_str("(deny file-write*)\n");
     // `file-link` isn't part of `file-write*`, and `(allow default)` would
     // otherwise let a stage hard-link a file from outside its roots into one
@@ -2314,17 +2324,13 @@ fn check_driver() -> AppResult<()> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Confinement {
     /// Writes only, as in every sandboxed mission ([`render_profile`]):
-    /// reads, the network and system services stay open.
+    /// `(allow default)`, so reads, the network and system services stay
+    /// open.
     #[default]
     Writes,
-    /// The first-build boundary (#1318, `boundary::Boundary`). Writes go
-    /// only to the project, the stage's own dirs and `/dev`, with the
-    /// project's git rules as in every sandboxed mission. Reads reach only
-    /// those, the toolchain folders ([`TOOLCHAIN_DIRS`]) and what
-    /// [`FirstBuildReads`] adds, and never a credentials location
-    /// (`secret_places`) or Octopush's own data ([`OCTOPUSH_DATA_DIRS`]).
-    /// There is no network but loopback, and none of the system services in
-    /// [`FIRST_BUILD_DENIED_SERVICES`].
+    /// The first-build boundary (#1318, `boundary::Boundary`): `(deny
+    /// default)`, then only what a crew's toolchain needs
+    /// ([`render_first_build`]).
     FirstBuild(FirstBuildReads),
 }
 
@@ -2332,14 +2338,63 @@ pub enum Confinement {
 /// stage's own dirs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FirstBuildReads {
-    /// The home folder whose contents the stage can't read (`$HOME`).
+    /// The user's home folder (`$HOME`): only its toolchain folders
+    /// ([`TOOLCHAIN_DIRS`]) are read.
     pub home: String,
-    /// Folders outside the project that its processes must still read, as
-    /// absolute paths: the process barrier's (`ship_barrier::Barrier::folders`).
+    /// Folders outside the project that its processes must still read and
+    /// run from, as absolute paths: the process barrier's
+    /// (`ship_barrier::Barrier::folders`).
     pub dirs: Vec<String>,
     /// Single files likewise: the barrier's helper, which every shim runs.
     pub files: Vec<String>,
 }
+
+/// The system folders a first-build stage reads, runs and loads code from
+/// (#1318), and why. Nothing else outside home is open to it.
+pub const SYSTEM_READ_DIRS: &[(&str, &str)] = &[
+    ("/System", "the operating system"),
+    ("/usr", "system programs, libraries and data, and /usr/local"),
+    ("/bin", "the shells and basic programs"),
+    ("/sbin", "system programs such as ping"),
+    ("/private/etc", "system settings: shells, hosts, the time zone link"),
+    ("/private/var/db/timezone", "time zone data"),
+    ("/private/var/select", "which shell /bin/sh starts"),
+    ("/Library/Developer/CommandLineTools", "Apple's command-line developer tools"),
+    ("/Library/Apple/usr/libexec/oah", "Rosetta, for Intel programs"),
+    ("/Library/Java/JavaVirtualMachines", "JDKs"),
+    ("/Library/Frameworks/Python.framework", "Python from python.org"),
+    ("/opt/homebrew", "Homebrew on Apple silicon"),
+];
+
+/// Single system files a first-build stage reads: the link that says which
+/// developer tools `/usr/bin/git` and the other tool shims run.
+const SYSTEM_READ_FILES: &[&str] = &["/private/var/db/xcode_select_link"];
+
+/// Xcode's app bundles, whatever their version suffix, as SBPL regexes.
+const SYSTEM_READ_REGEXES: &[&str] = &["^/Applications/Xcode[^/]*\\.app(/|$)"];
+
+/// The links at the root of the disk, read for their metadata only, so
+/// `/etc`, `/tmp` and `/var` paths resolve.
+const ROOT_LINKS: &[&str] = &["/", "/Applications", "/etc", "/tmp", "/var"];
+
+/// Folders inside [`SYSTEM_READ_DIRS`] that hold settings and data rather
+/// than toolchains, closed again after the allows (#1318).
+pub const TOOLCHAIN_DATA_DIRS: &[(&str, &str)] = &[
+    ("/opt/homebrew/etc", "the settings of Homebrew's services"),
+    ("/opt/homebrew/var", "the data of Homebrew's services: databases, logs"),
+    ("/usr/local/etc", "the settings of services installed in /usr/local"),
+    ("/usr/local/var", "the data of services installed in /usr/local"),
+];
+
+/// What a toolchain reads at start inside [`TOOLCHAIN_DATA_DIRS`], read
+/// again: its TLS settings and certificates.
+const TOOLCHAIN_DATA_READ_AGAIN: &[&str] = &[
+    "/opt/homebrew/etc/openssl@3",
+    "/opt/homebrew/etc/ca-certificates",
+    "/usr/local/etc/openssl@3",
+    "/usr/local/etc/openssl@1.1",
+    "/usr/local/etc/ca-certificates",
+];
 
 /// The folders under home a first-build stage may read (#1318), besides the
 /// project and its own dirs: where version managers and installers keep
@@ -2370,13 +2425,21 @@ pub const TOOLCHAIN_DIRS: &[(&str, &str)] = &[
     ("Library/Java/JavaVirtualMachines", "JDKs installed for this user"),
 ];
 
-/// What a first-build stage can't read at all, besides its home: every
-/// user's home, other volumes, and the temp dirs every app shares.
-const FIRST_BUILD_READ_DENIES: &[&str] = &["/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders"];
-
-/// Where the data volume's folders appear a second time on macOS. Every read
-/// deny is rendered under it too.
-const DATA_VOLUME: &str = "/System/Volumes/Data";
+/// The variables that tell a version manager where it lives, and the
+/// folder under home each one names. A first-build stage's `HOME` is a
+/// folder of its own, so each that exists is set to the real one.
+const TOOLCHAIN_HOMES: &[(&str, &str)] = &[
+    ("RUSTUP_HOME", ".rustup"),
+    ("NVM_DIR", ".nvm"),
+    ("VOLTA_HOME", ".volta"),
+    ("FNM_DIR", ".fnm"),
+    ("NODENV_ROOT", ".nodenv"),
+    ("BUN_INSTALL", ".bun"),
+    ("PYENV_ROOT", ".pyenv"),
+    ("RBENV_ROOT", ".rbenv"),
+    ("ASDF_DATA_DIR", ".asdf"),
+    ("MISE_DATA_DIR", ".local/share/mise"),
+];
 
 /// Octopush's own data under home: its settings and API keys, its database
 /// and the process barriers, plus the folder names from before the rename.
@@ -2390,56 +2453,88 @@ pub const OCTOPUSH_DATA_DIRS: &[&str] = &[
     "Library/Application Support/octopus-sh",
 ];
 
-/// The system services a first-build stage can't reach (#1318), and what
-/// each would do for it outside the profile's file and network rules.
+/// The only system services a first-build stage may look up (#1318): what
+/// the shells, git, node and npm need to start and run.
+pub const FIRST_BUILD_SERVICES: &[(&str, &str)] = &[
+    ("com.apple.system.opendirectoryd.libinfo", "user and group lookups"),
+    ("com.apple.system.opendirectoryd.membership", "group membership checks"),
+    ("com.apple.system.notification_center", "the system notifications the C library follows"),
+    ("com.apple.logd", "the system log"),
+    ("com.apple.system.logger", "the older system log"),
+];
+
+/// System services that would read a credential or reach the network for a
+/// process, named and denied after the allows so a later allow can't open
+/// them by accident.
 pub const FIRST_BUILD_DENIED_SERVICES: &[(&str, &str)] = &[
     ("com.apple.SecurityServer", "read keychain items"),
     ("com.apple.securityd", "read keychain items"),
+    ("com.apple.trustd", "check certificates online"),
+    ("com.apple.trustd.agent", "check certificates online"),
     ("com.apple.dnssd.service", "look up host names"),
     ("com.apple.nsurlsessiond", "download for the process"),
     ("com.apple.coreservices.launchservicesd", "open links and apps"),
     ("com.apple.coreservices.appleevents", "script other apps"),
     ("com.apple.pasteboard.1", "read the clipboard"),
+    ("com.apple.cfprefsd.daemon", "read or change any app's settings"),
+    ("com.apple.cfprefsd.agent", "read or change any app's settings"),
 ];
 
-/// The read rules of a first-build profile, in the order they render
-/// ([`render_reads`]): in SBPL the last matching rule wins.
+/// Operations named and denied after the allows, and why: each would act
+/// outside the sandbox on the process's behalf.
+pub const FIRST_BUILD_DENIED_OPERATIONS: &[(&str, &str)] = &[
+    ("job-creation", "start a background job, which runs unsandboxed"),
+    ("lsopen", "open an app or a link"),
+    ("user-preference-read", "read any app's settings"),
+    ("user-preference-write", "change any app's settings"),
+    ("authorization-right-obtain", "ask for an administrator right"),
+    ("appleevent-send", "script other apps"),
+];
+
+/// The device files a first-build stage may read and write, and why.
+const DEV_READ_WRITE: &[&str] = &["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"];
+
+/// The device files it may only read.
+const DEV_READ: &[&str] = &["/dev/random", "/dev/urandom"];
+
+/// A first-build profile's process, file and service rules before its write
+/// rules, in the order they render ([`render_first_build`]): in SBPL the
+/// last matching rule wins.
 #[derive(Debug, Default, PartialEq)]
 struct ReadRules {
-    /// Denied first: home and [`FIRST_BUILD_READ_DENIES`], each also under
-    /// [`DATA_VOLUME`].
+    /// Metadata only: [`ROOT_LINKS`] and every folder on the way to a path
+    /// read, so paths resolve.
+    metadata: Vec<String>,
+    /// Read, run and loaded as code: subtrees.
+    dirs: Vec<String>,
+    /// The same, single files.
+    files: Vec<String>,
+    /// The same, path regexes.
+    regexes: Vec<String>,
+    /// Then closed again: the credentials locations, Octopush's own data and
+    /// [`TOOLCHAIN_DATA_DIRS`].
     deny: Vec<String>,
-    /// Then allowed for metadata only: each ancestor, inside a denied place,
-    /// of an allowed path, so paths to them resolve.
-    ancestors: Vec<String>,
-    /// Then allowed: the stage's folders, the toolchains and the extra
-    /// folders (subtrees).
-    allow_dirs: Vec<String>,
-    /// And the extra single files.
-    allow_files: Vec<String>,
-    /// Then denied again: the credentials locations and Octopush's own data.
-    redeny: Vec<String>,
-    /// Then allowed last, for metadata only: each ancestor, inside a place
-    /// denied again, of an extra path that sits in one.
-    carve_ancestors: Vec<String>,
-    /// The extra folders that sit in a place denied again (the barrier's,
-    /// in Octopush's data).
-    carve_dirs: Vec<String>,
+    /// Then read again, last: the extra folders that sit in a place closed
+    /// again (the barrier's, in Octopush's data) and
+    /// [`TOOLCHAIN_DATA_READ_AGAIN`].
+    again_dirs: Vec<String>,
     /// The extra files that do.
-    carve_files: Vec<String>,
+    again_files: Vec<String>,
+    /// The metadata of the folders on the way to those.
+    again_metadata: Vec<String>,
 }
 
 impl ReadRules {
     fn dedup(&mut self) {
         for v in [
+            &mut self.metadata,
+            &mut self.dirs,
+            &mut self.files,
+            &mut self.regexes,
             &mut self.deny,
-            &mut self.ancestors,
-            &mut self.allow_dirs,
-            &mut self.allow_files,
-            &mut self.redeny,
-            &mut self.carve_ancestors,
-            &mut self.carve_dirs,
-            &mut self.carve_files,
+            &mut self.again_dirs,
+            &mut self.again_files,
+            &mut self.again_metadata,
         ] {
             v.sort();
             v.dedup();
@@ -2452,15 +2547,12 @@ fn inside_any(p: &Path, bases: &[String]) -> bool {
     bases.iter().any(|b| p.starts_with(b))
 }
 
-/// Every proper ancestor of each of `paths` that is one of `within` or sits
-/// inside one: the folders a path to them passes through in a denied place.
-/// Pure.
-fn ancestors_inside(paths: &[String], within: &[String]) -> Vec<String> {
+/// Every proper ancestor of each of `paths`. Pure.
+fn ancestors_of(paths: &[String]) -> Vec<String> {
     let mut v: Vec<String> = paths
         .iter()
-        .flat_map(|p| Path::new(p).ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>())
-        .filter(|a| inside_any(a, within))
-        .map(|a| a.to_string_lossy().into_owned())
+        .flat_map(|p| Path::new(p).ancestors().skip(1).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        .filter(|a| !a.is_empty())
         .collect();
     v.sort();
     v.dedup();
@@ -2475,70 +2567,66 @@ fn with_real(p: String, real: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     }
 }
 
-/// The read rules of a first-build stage (#1318) whose home is `home`, whose
-/// own folders are `dirs` (the project, the stage's cache root and its temp
-/// dir, each with its realpath) and which also reads `reads.dirs` and
+/// The read side of a first-build stage (#1318) whose home is `home`, whose
+/// own folders are `dirs` (the project, the stage's cache root, temp dir
+/// and home, each with its realpath) and which also reads `reads.dirs` and
 /// `reads.files`. `real` gives a path's realpath when it differs: seatbelt
-/// matches realpaths, so a home, toolchain or credentials location reached
+/// matches realpaths, so a toolchain or credentials location reached
 /// through a link gets a rule for both. Pure over its inputs.
 fn first_build_read_rules(home: &str, dirs: &[String], reads: &FirstBuildReads, real: &dyn Fn(&str) -> Option<String>) -> ReadRules {
     let home = home.trim_end_matches('/');
     let under_home = |rel: &str| format!("{home}/{rel}");
-    let mut deny = with_real(home.to_string(), real);
-    deny.push(format!("{DATA_VOLUME}{home}"));
-    for d in FIRST_BUILD_READ_DENIES {
-        deny.push(d.to_string());
-        deny.push(format!("{DATA_VOLUME}{d}"));
-    }
-    let mut allow_dirs = dirs.to_vec();
+    let mut read_dirs: Vec<String> = SYSTEM_READ_DIRS.iter().map(|(d, _)| d.to_string()).collect();
+    read_dirs.extend(dirs.iter().cloned());
     for (rel, _) in TOOLCHAIN_DIRS {
-        allow_dirs.extend(with_real(under_home(rel), real));
+        read_dirs.extend(with_real(under_home(rel), real));
     }
-    allow_dirs.extend(reads.dirs.iter().cloned());
-    let allow_files = reads.files.clone();
-    let mut redeny = Vec::new();
+    read_dirs.extend(reads.dirs.iter().cloned());
+    let mut files: Vec<String> = SYSTEM_READ_FILES.iter().map(|f| f.to_string()).collect();
+    files.extend(reads.files.iter().cloned());
+    let mut deny = Vec::new();
     for (rel, _) in crate::secret_places::HOME_SECRETS {
-        redeny.extend(with_real(under_home(rel), real));
+        deny.extend(with_real(under_home(rel), real));
     }
     for (path, _) in crate::secret_places::SYSTEM_SECRETS {
-        redeny.extend(with_real(path.to_string(), real));
+        deny.extend(with_real(path.to_string(), real));
     }
     for rel in OCTOPUSH_DATA_DIRS {
-        redeny.extend(with_real(under_home(rel), real));
+        deny.extend(with_real(under_home(rel), real));
     }
-    let carve_dirs: Vec<String> = reads.dirs.iter().filter(|d| inside_any(Path::new(d), &redeny)).cloned().collect();
-    let carve_files: Vec<String> = reads.files.iter().filter(|f| inside_any(Path::new(f), &redeny)).cloned().collect();
-    let granted: Vec<String> = allow_dirs.iter().chain(&allow_files).cloned().collect();
-    let carved: Vec<String> = carve_dirs.iter().chain(&carve_files).cloned().collect();
-    let ancestors = ancestors_inside(&granted, &deny);
-    let carve_ancestors = ancestors_inside(&carved, &redeny);
+    deny.extend(TOOLCHAIN_DATA_DIRS.iter().map(|(d, _)| d.to_string()));
+    let mut again_dirs: Vec<String> = reads.dirs.iter().filter(|d| inside_any(Path::new(d), &deny)).cloned().collect();
+    again_dirs.extend(TOOLCHAIN_DATA_READ_AGAIN.iter().map(|d| d.to_string()));
+    let again_files: Vec<String> = reads.files.iter().filter(|f| inside_any(Path::new(f), &deny)).cloned().collect();
+    let read: Vec<String> = read_dirs.iter().chain(&files).cloned().collect();
+    let mut metadata = ancestors_of(&read);
+    metadata.extend(ROOT_LINKS.iter().map(|l| l.to_string()));
+    let again: Vec<String> = again_dirs.iter().chain(&again_files).cloned().collect();
+    let again_metadata: Vec<String> = ancestors_of(&again).into_iter().filter(|a| inside_any(Path::new(a), &deny)).collect();
     let mut rules = ReadRules {
+        metadata,
+        dirs: read_dirs,
+        files,
+        regexes: SYSTEM_READ_REGEXES.iter().map(|r| r.to_string()).collect(),
         deny,
-        ancestors,
-        allow_dirs,
-        allow_files,
-        redeny,
-        carve_ancestors,
-        carve_dirs,
-        carve_files,
+        again_dirs,
+        again_files,
+        again_metadata,
     };
     rules.dedup();
     rules
 }
 
 /// The write rules of a first-build stage (#1318): the project
-/// (`mission_roots`, each with its realpath from `real`), the stage's own
-/// dirs (`own_dirs`, realpaths) and `/dev`, with each own dir and `/dev`
-/// denied as a path, as system roots are in [`profile_and_refusals_for`].
-/// Nothing else: not the shared temp dirs, not `~/.claude`. Pure over its
-/// inputs.
+/// (`mission_roots`, each with its realpath from `real`) and the stage's own
+/// dirs (`own_dirs`, realpaths), each own dir denied as a path so it can't
+/// be replaced, as system roots are in [`profile_and_refusals_for`].
+/// Nothing else: not the shared temp dirs, not `~/.claude`, and of `/dev`
+/// only what [`render_dev`] grants. Pure over its inputs.
 fn first_build_write_rules(mission_roots: &[String], own_dirs: &[String], real: &dyn Fn(&str) -> Option<String>) -> WriteRules {
     let mut subpaths: Vec<String> = mission_roots.iter().flat_map(|r| with_real(r.clone(), real)).collect();
     subpaths.extend(own_dirs.iter().cloned());
-    subpaths.push("/dev".to_string());
-    let mut deny_literals = own_dirs.to_vec();
-    deny_literals.push("/dev".to_string());
-    let mut rules = WriteRules { subpaths, deny_literals, ..WriteRules::default() };
+    let mut rules = WriteRules { subpaths, deny_literals: own_dirs.to_vec(), ..WriteRules::default() };
     rules.dedup();
     rules
 }
@@ -2585,7 +2673,7 @@ pub(crate) fn first_build_grant_problem(path: &str, home: &str, in_data_ok: bool
 }
 
 /// Render one SBPL rule, `(<head>` with each filter, then `)`; nothing when
-/// every list is empty, since a rule without filters matches every path.
+/// every list is empty, since a rule without filters matches everything.
 fn render_rule(p: &mut String, head: &str, filters: &[(&str, &[String])]) {
     if filters.iter().all(|(_, values)| values.is_empty()) {
         return;
@@ -2605,48 +2693,102 @@ fn render_rule(p: &mut String, head: &str, filters: &[(&str, &[String])]) {
     p.push_str(")\n");
 }
 
-/// A first-build profile's read rules (#1318), in the order SBPL needs:
-/// deny the places, allow the ancestors' metadata, allow the stage's
-/// folders and files, deny the credentials locations and Octopush's data
-/// again, then allow the extra paths that sit in those, with their
-/// ancestors' metadata. Pure.
-fn render_reads(r: &ReadRules) -> String {
-    let mut p = String::new();
-    render_rule(&mut p, "deny file-read*", &[("subpath", r.deny.as_slice())]);
-    render_rule(&mut p, "allow file-read-metadata", &[("literal", r.ancestors.as_slice())]);
-    render_rule(&mut p, "allow file-read*", &[("subpath", r.allow_dirs.as_slice()), ("literal", r.allow_files.as_slice())]);
-    render_rule(&mut p, "deny file-read*", &[("subpath", r.redeny.as_slice())]);
-    render_rule(&mut p, "allow file-read-metadata", &[("literal", r.carve_ancestors.as_slice())]);
-    render_rule(&mut p, "allow file-read*", &[("subpath", r.carve_dirs.as_slice()), ("literal", r.carve_files.as_slice())]);
+/// What a first-build process may do with processes and the system (#1318):
+/// fork, run what it can read ([`render_reads`]), signal its own sandbox
+/// (itself and the processes it started), learn about itself and nobody
+/// else, read system values, open sockets (the network rules decide where
+/// they go), use semaphores, and look up only [`FIRST_BUILD_SERVICES`].
+fn render_processes() -> String {
+    let mut p = String::from(
+        "(allow process-fork)\n\
+(allow signal (target same-sandbox))\n\
+(allow process-info* (target self))\n\
+(allow sysctl-read)\n\
+(allow system-socket)\n\
+(allow ipc-posix-sem)\n\
+(allow ipc-posix-shm-read* (ipc-posix-name \"apple.shm.notification_center\"))\n",
+    );
+    let services: Vec<String> = FIRST_BUILD_SERVICES.iter().map(|(name, _)| name.to_string()).collect();
+    render_rule(&mut p, "allow mach-lookup", &[("global-name", services.as_slice())]);
     p
 }
 
-/// A first-build profile's network rules (#1318): nothing in or out, except
+/// A first-build profile's file reads (#1318), in the order SBPL needs:
+/// the metadata of the folders on the way; then reading, running and
+/// loading code from the system folders, toolchains, the stage's folders
+/// and the extra paths; then the credentials locations, Octopush's data and
+/// the toolchains' data closed again; then the extra paths that sit in
+/// those read again, with their folders' metadata. Pure.
+fn render_reads(r: &ReadRules) -> String {
+    const READ: &str = "file-read* file-map-executable process-exec*";
+    let mut p = String::new();
+    render_rule(&mut p, "allow file-read-metadata", &[("literal", r.metadata.as_slice())]);
+    render_rule(
+        &mut p,
+        &format!("allow {READ}"),
+        &[("subpath", r.dirs.as_slice()), ("literal", r.files.as_slice()), ("regex", r.regexes.as_slice())],
+    );
+    render_rule(&mut p, &format!("deny {READ}"), &[("subpath", r.deny.as_slice())]);
+    render_rule(&mut p, "allow file-read-metadata", &[("literal", r.again_metadata.as_slice())]);
+    render_rule(&mut p, &format!("allow {READ}"), &[("subpath", r.again_dirs.as_slice()), ("literal", r.again_files.as_slice())]);
+    p
+}
+
+/// A first-build profile's devices (#1318): the null, zero, random and
+/// terminal devices, its own file descriptors, and pseudo-terminals it
+/// opens itself (`/dev/ptmx` and the `ttys` it is handed for them). Other
+/// terminals' devices stay closed. Pure.
+fn render_dev() -> String {
+    let rw: Vec<String> = DEV_READ_WRITE.iter().map(|d| d.to_string()).collect();
+    let ro: Vec<String> = DEV_READ.iter().map(|d| d.to_string()).collect();
+    let mut p = String::from("(allow file-read-metadata (literal \"/dev\"))\n");
+    render_rule(&mut p, "allow file-read* file-write* file-ioctl", &[("literal", rw.as_slice())]);
+    render_rule(&mut p, "allow file-read*", &[("literal", ro.as_slice())]);
+    p.push_str(
+        "(allow file-read* file-write* (subpath \"/dev/fd\"))\n\
+(allow pseudo-tty)\n\
+(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n\
+(allow file-read* file-write* file-ioctl (require-all (regex \"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n",
+    );
+    p
+}
+
+/// A first-build profile's network rules (#1318): nothing in or out except
 /// on this Mac's loopback, so a crew can start its own server and call it.
 /// The model's own requests leave from the app, not from a sandboxed
-/// process, and aren't affected.
-const FIRST_BUILD_NETWORK: &str = "(deny network*)\n\
-(allow network-outbound (remote ip \"localhost:*\"))\n\
+/// process, and aren't affected. Loopback is open as a whole: a command
+/// reaches any service on this Mac that listens on `localhost`, a local
+/// proxy or a local container engine's TCP API included (accepted, and said
+/// in the consent text and `docs/FEATURES.md`).
+const FIRST_BUILD_NETWORK: &str = "(allow network-outbound (remote ip \"localhost:*\"))\n\
 (allow network-bind network-inbound (local ip \"localhost:*\"))\n";
 
-/// A first-build profile's service rules (#1318): no lookup of the services
-/// in [`FIRST_BUILD_DENIED_SERVICES`], and no Apple Events to other apps.
-/// Pure.
-fn render_services() -> String {
+/// The services and operations named and denied last (#1318):
+/// [`FIRST_BUILD_DENIED_SERVICES`] and [`FIRST_BUILD_DENIED_OPERATIONS`].
+/// `(deny default)` denies them already; naming them keeps an allow added
+/// above from opening one. Pure.
+fn render_denied() -> String {
     let names: Vec<String> = FIRST_BUILD_DENIED_SERVICES.iter().map(|(name, _)| name.to_string()).collect();
     let mut p = String::new();
     render_rule(&mut p, "deny mach-lookup", &[("global-name", names.as_slice())]);
-    p.push_str("(deny appleevent-send)\n");
+    for (op, _) in FIRST_BUILD_DENIED_OPERATIONS {
+        p.push_str(&format!("(deny {op})\n"));
+    }
     p
 }
 
-/// The whole first-build profile (#1318): [`render_profile`]'s write rules,
-/// unchanged, then the read, network and service rules. Pure.
+/// The whole first-build profile (#1318): `(deny default)`, then the
+/// process and service rules, the reads, [`render_write_rules`]' write
+/// rules for the project (git's included), the devices, loopback, and the
+/// named denies. Pure.
 fn render_first_build(writes: &WriteRules, reads: &ReadRules) -> String {
-    let mut p = render_profile(writes);
+    let mut p = String::from("(version 1)\n(deny default)\n");
+    p.push_str(&render_processes());
     p.push_str(&render_reads(reads));
+    p.push_str(&render_write_rules(writes));
+    p.push_str(&render_dev());
     p.push_str(FIRST_BUILD_NETWORK);
-    p.push_str(&render_services());
+    p.push_str(&render_denied());
     p
 }
 
@@ -2657,15 +2799,16 @@ fn realpath_of(p: &str) -> Option<String> {
 }
 
 /// The first-build profile (#1318) for the project `mission_roots`, the
-/// stage's own dirs `own_dirs` (the realpaths `StageDirs::make` checked)
-/// and `reads`. Reads the filesystem (realpaths, git layouts). Fails closed:
-/// errors when the home isn't an absolute path, a path is one the boundary
-/// can't grant ([`first_build_grant_problem`]), or a project's git layout
-/// can't be resolved.
+/// stage's own dirs `own_dirs` (the realpaths `StageDirs::make` checked,
+/// plus the stage's home) and `reads`. Reads the filesystem (realpaths, git
+/// layouts). Fails closed: errors when the home isn't an absolute path, a
+/// path is one the boundary can't grant ([`first_build_grant_problem`]), or
+/// a project isn't a git repository whose layout resolves (its hooks and
+/// config must be kept out of reach).
 fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &FirstBuildReads) -> AppResult<String> {
     let home = reads.home.trim_end_matches('/');
     if home.is_empty() || !Path::new(home).is_absolute() {
-        return Err(AppError::Other("the first-build boundary needs the home folder it keeps the crew out of".into()));
+        return Err(AppError::Other("the first-build boundary needs the user's home folder".into()));
     }
     let checks = mission_roots
         .iter()
@@ -2680,9 +2823,12 @@ fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &Fi
     let mut writes = first_build_write_rules(mission_roots, own_dirs, &realpath_of);
     let write_roots = writes.subpaths.clone();
     for root in mission_roots {
-        if let Some(layout) = resolve_git_layout(root)? {
-            writes.extend(git_write_rules(&canonical_string(Path::new(root)), &layout, &write_roots));
-        }
+        let Some(layout) = resolve_git_layout(root)? else {
+            return Err(AppError::Other(format!(
+                "the first-build boundary can't be set up: {root} isn't a git repository, so its hooks couldn't be kept out of reach"
+            )));
+        };
+        writes.extend(git_write_rules(&canonical_string(Path::new(root)), &layout, &write_roots));
     }
     writes.dedup();
     let dirs: Vec<String> =
@@ -2695,29 +2841,48 @@ fn first_build_profile(mission_roots: &[String], own_dirs: &[String], reads: &Fi
     Ok(render_first_build(&writes, &first_build_read_rules(home, &dirs, &reads, &realpath_of)))
 }
 
-/// The env a first-build stage's processes get on top of the build-cache
-/// redirections and `TMPDIR` (#1318), so a tool's config lookups land in
-/// the stage's own cache root instead of a home it can't read:
-/// `XDG_CONFIG_HOME` and npm's user config there, and no global git config
-/// (`GIT_CONFIG_GLOBAL=/dev/null`), since git stops at a config file it
-/// can't read. Pure.
-fn first_build_env(cache_root: &str) -> Vec<(String, String)> {
+/// The variables a first-build stage's processes start with besides PATH,
+/// the barrier's and git's (#1318), for the stage whose cache root is
+/// `cache_root` and whose home is `stage_home`, on the user's home `home`:
+/// the build-cache redirections; `HOME` (and CoreFoundation's) at the
+/// stage's own home, so no tool reads or writes the user's; config lookups
+/// in the stage's dirs; no global or system git config, and git never
+/// looking above the project (`project`); and each version manager's home
+/// that `exists` ([`TOOLCHAIN_HOMES`]). `TMPDIR` comes from the stage's
+/// dirs. Pure over its inputs.
+fn first_build_env(cache_root: &str, stage_home: &str, project: &str, home: &str, exists: &dyn Fn(&Path) -> bool) -> Vec<(String, String)> {
     let base = cache_root.trim_end_matches('/');
-    vec![
-        ("XDG_CONFIG_HOME".into(), format!("{base}/xdg-config")),
-        ("npm_config_userconfig".into(), format!("{base}/npmrc")),
-        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-    ]
+    let mut env = sandbox_cache_env(cache_root);
+    env.extend([
+        ("HOME".to_string(), stage_home.to_string()),
+        ("CFFIXED_USER_HOME".to_string(), stage_home.to_string()),
+        ("XDG_CONFIG_HOME".to_string(), format!("{base}/xdg-config")),
+        ("npm_config_userconfig".to_string(), format!("{base}/npmrc")),
+        ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+    ]);
+    if let Some(parent) = Path::new(project).parent() {
+        env.push(("GIT_CEILING_DIRECTORIES".to_string(), parent.to_string_lossy().into_owned()));
+    }
+    let home = home.trim_end_matches('/');
+    for (var, rel) in TOOLCHAIN_HOMES {
+        let dir = format!("{home}/{rel}");
+        if exists(Path::new(&dir)) {
+            env.push((var.to_string(), dir));
+        }
+    }
+    env
 }
 
 /// [`prepare`] under `confinement`. [`Confinement::Writes`] is exactly
 /// [`prepare`]. [`Confinement::FirstBuild`] needs `cache_scope` (the
-/// project): it creates the stage's own cache root and temp dir
-/// ([`CacheTenant::FirstBuild`]), points `TMPDIR`, the build caches and the
-/// config lookups at them ([`first_build_env`]), and wraps the program in
-/// the first-build profile ([`first_build_profile`]). Errors, so nothing
-/// runs unconfined, when the sandbox can't run here, a dir can't be made or
-/// a path can't be granted.
+/// project): it creates the stage's own cache root, temp dir and home
+/// ([`CacheTenant::FirstBuild`]) and wraps the program in the first-build
+/// profile ([`first_build_profile`]); the returned env is the whole of the
+/// stage's own variables ([`first_build_env`] and `TMPDIR`), for a launch
+/// that starts from an empty environment (`boundary::Boundary::command`).
+/// Errors, so nothing runs unconfined, when the sandbox can't run here, a
+/// dir can't be made or a path can't be granted.
 pub fn prepare_confined(
     confinement: &Confinement,
     write_roots: &[String],
@@ -2732,15 +2897,31 @@ pub fn prepare_confined(
     check_driver()?;
     let scope = cache_scope
         .ok_or_else(|| AppError::Other("the first-build boundary needs the stage's own dirs, and no cache scope was given".into()))?;
+    let (cache_root, tmp, stage_home) = first_build_stage_dirs(write_roots, scope)?;
+    let own = vec![cache_root.clone(), tmp.clone()];
+    let profile = first_build_profile(write_roots, &own, reads)?;
+    let (prog, wrapped) = sandbox_argv(program, args, &profile);
+    let project = write_roots.first().map(String::as_str).unwrap_or("");
+    let mut env = first_build_env(&cache_root, &stage_home, project, &reads.home, &|p: &Path| p.is_dir());
+    env.push(("TMPDIR".to_string(), tmp));
+    Ok(Prepared { program: prog, args: wrapped, env, left_out: Vec::new() })
+}
+
+/// A first-build stage's own dirs on the project `scope` with
+/// `write_roots`: its cache root, its temp dir and its home (`home` in the
+/// cache root, 0700), created and checked as every stage's dirs are
+/// (`StageDirs::make`). Errors when one can't be made or isn't a real
+/// directory of the user's.
+fn first_build_stage_dirs(write_roots: &[String], scope: &str) -> AppResult<(String, String, String)> {
     let stage_dirs = StageDirs::make(write_roots, Some(scope), CacheTenant::FirstBuild, true)?;
-    let (Some(cache_root), Some(_)) = (stage_dirs.cache_root.as_deref(), stage_dirs.tmp.as_deref()) else {
+    let (Some(cache_root), Some(tmp)) = (stage_dirs.cache_root, stage_dirs.tmp) else {
         return Err(AppError::Other("the first-build boundary found no dirs of the stage's own".into()));
     };
-    let profile = first_build_profile(write_roots, &stage_dirs.dirs(), reads)?;
-    let (prog, wrapped) = sandbox_argv(program, args, &profile);
-    let mut env = stage_dirs.env();
-    env.extend(first_build_env(cache_root));
-    Ok(Prepared { program: prog, args: wrapped, env, left_out: Vec::new() })
+    let home = Path::new(&cache_root).join("home");
+    create_dir_0700(&home)
+        .and_then(|()| own_dir_0700(&home))
+        .map_err(|e| AppError::Other(format!("could not set up the stage's home: {e}")))?;
+    Ok((cache_root, tmp, home.to_string_lossy().into_owned()))
 }
 
 /// A first-build stage's own dirs on the project `scope` with `write_roots`
@@ -2749,7 +2930,8 @@ pub fn prepare_confined(
 /// tools may read (`boundary::Boundary::read_roots`). Errors when one can't
 /// be made or isn't a real directory of the user's.
 pub fn first_build_own_dirs(write_roots: &[String], scope: &str) -> AppResult<Vec<String>> {
-    Ok(StageDirs::make(write_roots, Some(scope), CacheTenant::FirstBuild, true)?.dirs())
+    let (cache_root, tmp, _) = first_build_stage_dirs(write_roots, scope)?;
+    Ok(vec![cache_root, tmp])
 }
 
 /// Collapse `.`/`..` components lexically (no filesystem access, so it works for
@@ -5611,7 +5793,7 @@ mod tests {
     const FB_CACHE: &str = "/Users/u/Library/Caches/octopush/build-cache/w/k";
     const FB_TMP: &str = "/Users/u/Library/Caches/octopush/tmp/k";
 
-    /// The read rules of a stage on `FB_PROJECT` in `FB_HOME`, nothing
+    /// The read side of a stage on `FB_PROJECT` in `FB_HOME`, nothing
     /// linked, with the extra folders and files given.
     fn fb_reads(extra_dirs: &[&str], extra_files: &[&str]) -> ReadRules {
         let reads = FirstBuildReads {
@@ -5623,8 +5805,24 @@ mod tests {
         first_build_read_rules(FB_HOME, &dirs, &reads, &|_| None)
     }
 
+    fn fb_writes() -> WriteRules {
+        first_build_write_rules(&[FB_PROJECT.to_string()], &[FB_CACHE.to_string(), FB_TMP.to_string()], &|_| None)
+    }
+
     fn has(v: &[String], s: &str) -> bool {
         v.iter().any(|x| x == s)
+    }
+
+    /// Whether `r` lets a process read `path` (before the denies after).
+    fn readable(r: &ReadRules, path: &str) -> bool {
+        let p = Path::new(path);
+        inside_any(p, &r.dirs) || has(&r.files, path) || r.regexes.iter().any(|re| regex::Regex::new(re).unwrap().is_match(path))
+    }
+
+    /// Whether `r` closes `path` again after the allows and doesn't read it again.
+    fn closed_again(r: &ReadRules, path: &str) -> bool {
+        let p = Path::new(path);
+        inside_any(p, &r.deny) && !inside_any(p, &r.again_dirs) && !has(&r.again_files, path)
     }
 
     #[test]
@@ -5690,100 +5888,136 @@ mod tests {
     }
 
     #[test]
-    fn a_first_build_launch_fails_closed_without_its_own_dirs_or_a_home() {
-        let roots = vec!["/Users/u/Octopush/proj".to_string()];
+    fn a_first_build_launch_fails_closed() {
+        let roots = vec![FB_PROJECT.to_string()];
         let args = vec!["-c".to_string(), "true".to_string()];
         let confinement = Confinement::FirstBuild(FirstBuildReads { home: FB_HOME.into(), ..FirstBuildReads::default() });
-        assert!(prepare_confined(&confinement, &roots, None, OsStr::new("bash"), &args).is_err());
+        assert!(prepare_confined(&confinement, &roots, None, OsStr::new("bash"), &args).is_err(), "no dirs of its own");
         for home in ["", "relative/home"] {
             let reads = FirstBuildReads { home: home.into(), ..FirstBuildReads::default() };
             assert!(first_build_profile(&roots, &[], &reads).is_err(), "home {home:?}");
         }
+        // A project that isn't a git repository: its hooks couldn't be kept closed.
+        let ws = tempfile::tempdir().unwrap();
+        let ws = canonical_string(ws.path());
+        let reads = FirstBuildReads { home: "/Users/nobody-1318".into(), ..FirstBuildReads::default() };
+        let err = first_build_profile(&[ws], &[], &reads).unwrap_err().to_string();
+        assert!(err.contains("isn't a git repository"), "{err}");
     }
 
     #[test]
-    fn the_first_build_writes_are_the_project_its_own_dirs_and_dev() {
-        let own = vec![FB_CACHE.to_string(), FB_TMP.to_string()];
-        let w = first_build_write_rules(&[FB_PROJECT.to_string()], &own, &|_| None);
-        let mut subpaths = vec![FB_PROJECT, FB_CACHE, FB_TMP, "/dev"];
+    fn the_first_build_writes_are_the_project_and_its_own_dirs() {
+        let w = fb_writes();
+        let mut subpaths = vec![FB_PROJECT, FB_CACHE, FB_TMP];
         subpaths.sort();
         assert_eq!(w.subpaths, subpaths);
-        let mut pinned = vec![FB_CACHE, FB_TMP, "/dev"];
+        let mut pinned = vec![FB_CACHE, FB_TMP];
         pinned.sort();
-        assert_eq!(w.deny_literals, pinned, "the own dirs and /dev can't be replaced");
-        assert!(w.literals.is_empty() && w.regexes.is_empty(), "no ~/.claude state files");
-        // A project reached through a link gets its realpath too.
-        let w = first_build_write_rules(&["/link/proj".to_string()], &own, &|p| (p == "/link/proj").then(|| "/real/proj".to_string()));
-        assert!(has(&w.subpaths, "/link/proj") && has(&w.subpaths, "/real/proj"));
+        assert_eq!(w.deny_literals, pinned, "the own dirs can't be replaced");
+        assert!(w.literals.is_empty() && w.regexes.is_empty(), "no ~/.claude state files, no /dev subtree");
+        let w = first_build_write_rules(&["/link/proj".to_string()], &[], &|p: &str| (p == "/link/proj").then(|| "/real/proj".to_string()));
+        assert!(has(&w.subpaths, "/link/proj") && has(&w.subpaths, "/real/proj"), "a linked project gets its realpath too");
     }
 
     #[test]
-    fn the_first_build_profile_adds_reads_network_and_services_after_the_writes() {
-        let w = first_build_write_rules(&[FB_PROJECT.to_string()], &[FB_CACHE.to_string(), FB_TMP.to_string()], &|_| None);
+    fn the_first_build_profile_denies_by_default_and_allows_in_order() {
+        let w = fb_writes();
         let p = render_first_build(&w, &fb_reads(&[], &[]));
-        assert!(p.starts_with(&render_profile(&w)), "the write rules are unchanged, first");
-        let deny = p.find("(deny file-read*\n").expect("reads are denied");
-        let meta = p.find("(allow file-read-metadata\n").expect("ancestors resolve");
-        let allow = p.find("(allow file-read*\n").expect("the stage's folders are read");
-        let redeny = p.rfind("(deny file-read*\n").unwrap();
-        assert!(deny < meta && meta < allow && allow < redeny, "deny, ancestors, allow, deny again");
-        let net = p.find("(deny network*)\n").expect("the network is denied");
-        assert!(redeny < net);
-        let loopback = [
-            "(allow network-outbound (remote ip \"localhost:*\"))\n",
-            "(allow network-bind network-inbound (local ip \"localhost:*\"))\n",
-        ];
-        for rule in loopback {
-            assert!(p.find(rule).is_some_and(|at| at > net), "{rule}");
+        assert!(p.starts_with("(version 1)\n(deny default)\n"), "{p}");
+        assert!(!p.contains("(allow default)"));
+        let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("{needle} is missing"));
+        let processes = at("(allow process-fork)\n");
+        let services = at("(allow mach-lookup\n");
+        let reads = at("(allow file-read* file-map-executable process-exec*\n");
+        let closed = at("(deny file-read* file-map-executable process-exec*\n");
+        let writes = at(&render_write_rules(&w));
+        let dev = at("(allow file-read-metadata (literal \"/dev\"))\n");
+        let net = at(FIRST_BUILD_NETWORK);
+        let denied = at("(deny mach-lookup\n");
+        assert!(processes < services && services < reads && reads < closed && closed < writes);
+        assert!(writes < dev && dev < net && net < denied);
+        // Only itself to inspect, only its own sandbox to signal.
+        assert_eq!(p.matches("(allow process-info").count(), 1);
+        assert!(p.contains("(allow process-info* (target self))\n"));
+        assert!(p.contains("(allow signal (target same-sandbox))\n"));
+        // Exactly the allowed services, and none of the denied ones.
+        let allowed = &p[services..reads];
+        for (name, _) in FIRST_BUILD_SERVICES {
+            assert!(allowed.contains(&format!("(global-name {})", sbpl_string(name))), "{name}");
         }
-        assert_eq!(p.matches("(allow network").count(), 2, "loopback is the only network allowed");
-        let mach = p.find("(deny mach-lookup\n").expect("services are denied");
-        assert!(net < mach);
+        assert_eq!(allowed.matches("(global-name ").count(), FIRST_BUILD_SERVICES.len());
+        assert_eq!(p.matches("(allow mach-lookup").count(), 1);
         for (name, _) in FIRST_BUILD_DENIED_SERVICES {
-            assert!(p[mach..].contains(&format!("  (global-name {})\n", sbpl_string(name))), "{name}");
+            assert!(!allowed.contains(&sbpl_string(name)), "{name} isn't allowed");
+            assert!(p[denied..].contains(&format!("(global-name {})", sbpl_string(name))), "{name} is denied last");
         }
-        assert!(p.ends_with("(deny appleevent-send)\n"));
-        // No rule renders without filters: it would match every path.
-        for head in ["(deny file-read*\n)", "(allow file-read*\n)", "(allow file-read-metadata\n)", "(deny mach-lookup\n)"] {
+        for (op, _) in FIRST_BUILD_DENIED_OPERATIONS {
+            assert!(p[denied..].contains(&format!("(deny {op})\n")), "{op}");
+            assert!(!p.contains(&format!("(allow {op}")), "{op} is never allowed");
+        }
+        // Loopback is the only network.
+        assert_eq!(p.matches("(allow network").count(), 2);
+        assert!(p.contains("(allow network-outbound (remote ip \"localhost:*\"))\n"));
+        assert!(p.contains("(allow network-bind network-inbound (local ip \"localhost:*\"))\n"));
+        assert!(!p.contains("(remote ip \"*"), "no remote but loopback");
+        // No rule renders without filters: it would match everything.
+        for head in ["(allow file-read*\n)", "(allow file-read-metadata\n)", "(allow mach-lookup\n)", "(deny mach-lookup\n)"] {
             assert!(!p.contains(head), "{head}");
         }
     }
 
     #[test]
-    fn the_first_build_reads_deny_home_and_shared_places_then_allow_the_stage_folders() {
+    fn the_first_build_reads_only_the_system_toolchains_and_its_own_folders() {
         let r = fb_reads(&[], &[]);
-        for d in [
-            FB_HOME,
-            "/Users",
-            "/Volumes",
-            "/private/tmp",
-            "/private/var/tmp",
-            "/private/var/folders",
-            "/System/Volumes/Data/Users",
-            "/System/Volumes/Data/Volumes",
-            "/System/Volumes/Data/private/var/folders",
-            "/System/Volumes/Data/Users/u",
-        ] {
-            assert!(has(&r.deny, d), "{d} is denied");
+        for (d, why) in SYSTEM_READ_DIRS {
+            assert!(!why.is_empty() && has(&r.dirs, d), "{d}");
         }
         for d in [FB_PROJECT, FB_CACHE, FB_TMP] {
-            assert!(has(&r.allow_dirs, d), "{d} is read");
+            assert!(has(&r.dirs, d), "{d} is read");
         }
         for (rel, _) in TOOLCHAIN_DIRS {
-            assert!(has(&r.allow_dirs, &format!("{FB_HOME}/{rel}")), "{rel} is read");
+            assert!(has(&r.dirs, &format!("{FB_HOME}/{rel}")), "{rel} is read");
         }
-        // Only the metadata of the folders on the way, and only inside the
-        // denied places.
-        for a in ["/Users", FB_HOME, "/Users/u/Octopush", "/Users/u/Library/Caches/octopush", "/Users/u/.cargo"] {
-            assert!(has(&r.ancestors, a), "{a}'s metadata");
+        assert!(readable(&r, "/Applications/Xcode_16.2.app/Contents/Developer/usr/bin/git"));
+        assert!(readable(&r, "/Applications/Xcode.app"));
+        assert!(!readable(&r, "/Applications/Xcode.app.old/x"));
+        assert!(!readable(&r, "/Applications/Safari.app/Contents/Info.plist"));
+        // Closed: everything else of home, and what lives outside it but
+        // isn't a toolchain.
+        for path in [
+            FB_HOME,
+            "/Users/u/Documents/notes.txt",
+            "/Users/u/Library/Caches/octopush/build-cache/other",
+            "/Users/other/file",
+            "/Users/Shared/file",
+            "/Volumes/Backup/file",
+            "/private/tmp/file",
+            "/private/var/folders/ab/cd/T/file",
+            "/Library/Application Support/SomeApp/token",
+            "/Library/Managed Preferences/com.example.plist",
+            "/Library/Preferences/com.example.plist",
+            "/Library/Keychains/System.keychain",
+            "/Applications/Safari.app",
+        ] {
+            assert!(!readable(&r, path), "{path} is closed");
         }
-        assert!(!has(&r.ancestors, "/"));
-        assert!(r.ancestors.iter().all(|a| !has(&r.allow_dirs, a)), "an ancestor isn't read as a folder");
-        assert!(!has(&r.allow_dirs, "/Users/u/.cargo"), "only ~/.cargo/bin, not its credentials");
+        // Inside a toolchain root, the services' settings and data are closed
+        // again, their TLS settings read again.
+        for path in ["/opt/homebrew/etc/redis.conf", "/opt/homebrew/var/postgresql@16/base", "/usr/local/etc/my.cnf", "/usr/local/var/db"] {
+            assert!(readable(&r, path) && closed_again(&r, path), "{path} is closed again");
+        }
+        for path in ["/opt/homebrew/etc/openssl@3/openssl.cnf", "/usr/local/etc/ca-certificates/cert.pem"] {
+            assert!(!closed_again(&r, path), "{path} is read again");
+        }
+        // The folders on the way are open for their metadata only.
+        for a in ["/", "/Users", FB_HOME, "/Users/u/Octopush", "/Users/u/.cargo", "/private", "/private/var", "/opt", "/etc", "/var"] {
+            assert!(has(&r.metadata, a), "{a}'s metadata");
+        }
+        assert!(!has(&r.dirs, FB_HOME) && !has(&r.dirs, "/Users/u/.cargo") && !has(&r.dirs, "/private/var"));
     }
 
     #[test]
-    fn the_first_build_reads_deny_credentials_and_octopush_data_after_every_allow() {
+    fn the_first_build_closes_credentials_and_octopush_data_after_every_allow() {
         let r = fb_reads(&[], &[]);
         let wanted = crate::secret_places::HOME_SECRETS
             .iter()
@@ -5791,58 +6025,90 @@ mod tests {
             .chain(crate::secret_places::SYSTEM_SECRETS.iter().map(|(p, _)| p.to_string()))
             .chain(OCTOPUSH_DATA_DIRS.iter().map(|rel| format!("{FB_HOME}/{rel}")));
         let p = render_reads(&r);
-        let redeny = p.rfind("(deny file-read*\n").unwrap();
-        assert!(p.rfind("(allow file-read*\n").is_some_and(|allow| allow < redeny), "no extra path sits in one here");
+        let closed = p.find("(deny file-read* file-map-executable process-exec*\n").unwrap();
+        assert!(p.find("(allow file-read* file-map-executable process-exec*\n").is_some_and(|allow| allow < closed));
         for place in wanted {
-            assert!(has(&r.redeny, &place), "{place}");
-            assert!(p[redeny..].contains(&format!("  (subpath {})\n", sbpl_string(&place))), "{place} is denied after the allows");
+            assert!(has(&r.deny, &place), "{place}");
+            assert!(p[closed..].contains(&format!("  (subpath {})\n", sbpl_string(&place))), "{place} is closed after the allows");
         }
-        assert!(r.carve_dirs.is_empty() && r.carve_files.is_empty() && r.carve_ancestors.is_empty());
+        assert!(r.again_files.is_empty());
+        assert_eq!(r.again_dirs.iter().filter(|d| !TOOLCHAIN_DATA_READ_AGAIN.contains(&d.as_str())).count(), 0);
     }
 
     #[test]
-    fn the_barrier_folders_are_read_again_after_octopush_data_is_denied() {
+    fn the_barrier_folders_are_read_again_after_octopush_data_is_closed() {
         let data = "/Users/u/Library/Application Support/octopush";
         let bin = format!("{data}/ship-nothing/ws-1");
         let helper = "/Applications/Octopush.app/Contents/MacOS/octopush-mcp";
         let r = fb_reads(&[bin.as_str()], &[helper]);
-        assert_eq!(r.carve_dirs, vec![bin.clone()]);
-        assert!(has(&r.allow_dirs, &bin));
-        assert!(r.carve_files.is_empty(), "the helper is in no place denied again");
-        assert_eq!(r.allow_files, vec![helper.to_string()]);
-        assert_eq!(r.carve_ancestors, vec![data.to_string(), format!("{data}/ship-nothing")]);
+        assert!(has(&r.again_dirs, &bin) && has(&r.dirs, &bin));
+        assert!(has(&r.files, helper) && r.again_files.is_empty(), "the helper is in no place closed again");
+        assert!(has(&r.again_metadata, data) && has(&r.again_metadata, &format!("{data}/ship-nothing")));
+        assert!(!has(&r.again_metadata, "/Users/u/Library/Application Support"), "outside the place closed again");
         let p = render_reads(&r);
-        let redeny = p.rfind("(deny file-read*\n").unwrap();
-        let carve = p.rfind("(allow file-read*\n").unwrap();
-        assert!(redeny < carve && p[carve..].contains(&format!("(subpath {})", sbpl_string(&bin))));
-        assert!(p.rfind("(allow file-read-metadata\n").is_some_and(|m| redeny < m && m < carve));
+        let closed = p.find("(deny file-read*").unwrap();
+        let again = p.rfind("(allow file-read* file-map-executable process-exec*\n").unwrap();
+        assert!(closed < again && p[again..].contains(&format!("(subpath {})", sbpl_string(&bin))));
         // A helper under home is read as a single file, never its folder.
         let dev = "/Users/u/dev/octopush/target/debug/octopush-mcp";
         let r = fb_reads(&[], &[dev]);
-        assert_eq!(r.allow_files, vec![dev.to_string()]);
-        assert!(!has(&r.allow_dirs, "/Users/u/dev/octopush/target/debug"));
-        assert!(has(&r.ancestors, "/Users/u/dev/octopush/target/debug"));
+        assert!(has(&r.files, dev) && !readable(&r, "/Users/u/dev/octopush/target/debug/other"));
+        assert!(has(&r.metadata, "/Users/u/dev/octopush/target/debug"));
+    }
+
+    #[test]
+    fn the_first_build_opens_only_its_own_devices() {
+        let d = render_dev();
+        for dev in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/random", "/dev/urandom", "/dev/ptmx"] {
+            assert!(d.contains(&format!("(literal {})", sbpl_string(dev))), "{dev}");
+        }
+        assert!(d.contains("(subpath \"/dev/fd\")"));
+        assert!(d.contains("(require-all (regex \"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\"))"), "only the ptys it opened");
+        let p = render_first_build(&fb_writes(), &fb_reads(&[], &[]));
+        assert!(!p.contains("(subpath \"/dev\")"), "never all of /dev");
+        assert_eq!(p.matches("ttys").count(), 1);
+        // Random devices are read, never written.
+        let ro = &d[d.find("(allow file-read*\n").unwrap()..];
+        assert!(ro.starts_with("(allow file-read*\n  (literal \"/dev/random\")\n  (literal \"/dev/urandom\")\n)\n"));
     }
 
     #[test]
     fn linked_places_get_rules_for_their_realpaths_too() {
         let reads = FirstBuildReads { home: FB_HOME.into(), ..FirstBuildReads::default() };
         let real = |p: &str| match p {
-            "/Users/u" => Some("/Volumes/Home/u".to_string()),
             "/Users/u/.nvm" => Some("/opt/nvm".to_string()),
             "/Users/u/.ssh" => Some("/Users/u/dotfiles/ssh".to_string()),
             _ => None,
         };
         let r = first_build_read_rules(FB_HOME, &[], &reads, &real);
-        assert!(has(&r.deny, "/Volumes/Home/u"));
-        assert!(has(&r.allow_dirs, "/Users/u/.nvm") && has(&r.allow_dirs, "/opt/nvm"));
-        assert!(has(&r.redeny, "/Users/u/.ssh") && has(&r.redeny, "/Users/u/dotfiles/ssh"));
+        assert!(has(&r.dirs, "/Users/u/.nvm") && has(&r.dirs, "/opt/nvm"));
+        assert!(has(&r.deny, "/Users/u/.ssh") && has(&r.deny, "/Users/u/dotfiles/ssh"));
+    }
+
+    #[test]
+    fn the_first_build_env_points_home_and_config_at_the_stage() {
+        let home_dirs = ["/Users/u/.rustup", "/Users/u/.nvm"];
+        let env = first_build_env(FB_CACHE, &format!("{FB_CACHE}/home"), FB_PROJECT, FB_HOME, &|p: &Path| home_dirs.iter().any(|d| Path::new(d) == p));
+        let get = |k: &str| env.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("HOME"), Some(format!("{FB_CACHE}/home").as_str()));
+        assert_eq!(get("CFFIXED_USER_HOME"), get("HOME"));
+        assert_eq!(get("GIT_CONFIG_GLOBAL"), Some("/dev/null"));
+        assert_eq!(get("GIT_CONFIG_NOSYSTEM"), Some("1"));
+        assert_eq!(get("GIT_CEILING_DIRECTORIES"), Some("/Users/u/Octopush"));
+        assert_eq!(get("XDG_CONFIG_HOME"), Some(format!("{FB_CACHE}/xdg-config").as_str()));
+        assert_eq!(get("CARGO_HOME"), Some(format!("{FB_CACHE}/cargo").as_str()));
+        assert_eq!(get("RUSTUP_HOME"), Some("/Users/u/.rustup"));
+        assert_eq!(get("NVM_DIR"), Some("/Users/u/.nvm"));
+        assert_eq!(get("PYENV_ROOT"), None, "only version managers that exist");
+        for (var, rel) in TOOLCHAIN_HOMES {
+            assert!(TOOLCHAIN_DIRS.iter().any(|(t, _)| Path::new(rel).starts_with(t) || Path::new(t).starts_with(rel)), "{var}: {rel} is read");
+        }
     }
 
     #[test]
     fn no_toolchain_folder_overlaps_a_credentials_location_or_octopush_data() {
-        let guarded = crate::secret_places::HOME_SECRETS.iter().map(|(rel, _)| *rel).chain(OCTOPUSH_DATA_DIRS.iter().copied());
-        let guarded: Vec<&str> = guarded.collect();
+        let guarded: Vec<&str> =
+            crate::secret_places::HOME_SECRETS.iter().map(|(rel, _)| *rel).chain(OCTOPUSH_DATA_DIRS.iter().copied()).collect();
         for (rel, what) in TOOLCHAIN_DIRS {
             assert!(!what.is_empty());
             let t = Path::new(rel);

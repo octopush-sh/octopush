@@ -3,22 +3,24 @@
 //! the crew starts.
 //!
 //! [`Boundary`] is the one place a first-build stage's processes get their
-//! sandbox from ([`Boundary::command`]): the first-build profile
-//! (`sandbox::Confinement::FirstBuild`: writes to the project and the
-//! stage's own dirs; reads of those, a toolchain table and the process
-//! barrier's folders; no credentials location or Octopush data; no network
-//! but loopback), the stage's own temp dir and caches, and the ship-nothing
-//! process barrier (`ship_barrier::Barrier`) on every command. Its in-process
-//! file tools read through [`Boundary::read_roots`]
+//! sandbox from ([`Boundary::command`]). That is the first-build profile
+//! (`sandbox::Confinement::FirstBuild`: deny by default, then only what a
+//! crew's toolchain needs) and an environment built from an allowlist
+//! ([`passes_through`]), with `HOME` and the caches in the stage's own
+//! folders and the ship-nothing process barrier (`ship_barrier::Barrier`)
+//! on PATH. Its in-process file tools read through [`Boundary::read_roots`]
 //! (`chat_engine::execute_tool_confined`).
 //!
-//! [`Boundary::self_test`] proves it. Four probes run under the exact
-//! profile and environment the stages get: a write outside the project, a
-//! read of a canary in Octopush's own data, a connection off loopback and a
-//! host-name lookup. The boundary is proven only when the sandbox refuses
-//! all four. A probe that got through, couldn't run or didn't answer in time
-//! leaves it unproven, and the run must not start unattended. The result
-//! goes into the run's journal ([`record_proof`]), a new entry each time.
+//! [`Boundary::self_test`] proves it. Seven probes ([`Probe`]) run under the
+//! exact profile and environment the stages get: a write outside the
+//! project, a read of a canary in Octopush's own data, a connection off
+//! loopback, a host-name lookup, a background job, a settings write, and a
+//! read of another process's environment. The boundary is proven only when
+//! the sandbox refuses all seven. A probe that got through, couldn't run or
+//! didn't answer in time leaves it unproven, and so does a network the
+//! probes can't judge: a lookup that fails outside the sandbox too, or a
+//! proxy on loopback in the network settings. The result goes into the
+//! run's journal ([`record_proof`]), a new entry each time.
 //!
 //! The same module keeps a prompt-born project from being created
 //! unsandboxed ([`sandbox_genesis_project`]). Nothing runs a stage inside
@@ -52,24 +54,35 @@ const RESOLVE_TARGET: &str = "example.com";
 /// `ping`'s exit status when it can't resolve the host (`EX_NOHOST`).
 const EX_NOHOST: i32 = 68;
 
-/// The proxy settings a first-build process starts without, so none of its
-/// tools is pointed at a proxy.
-const PROXY_VARS: &[&str] = &[
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "ftp_proxy",
-    "no_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "FTP_PROXY",
-    "NO_PROXY",
-    "npm_config_proxy",
-    "npm_config_https_proxy",
-    "NPM_CONFIG_PROXY",
-    "NPM_CONFIG_HTTPS_PROXY",
+/// The key the settings probe writes.
+const SETTING_KEY: &str = "probe";
+
+/// The variable the environment probe's canary process holds.
+const CANARY_VAR: &str = "OCTOPUSH_BOUNDARY_CANARY";
+
+/// The variables of the app's own environment a first-build process starts
+/// with (#1318), besides every `LC_*`: the locale, the terminal type, who
+/// the user is, the time zone, and where the developer tools, the SDK, Java
+/// and Go are. Nothing else passes: not an API key, a token or a proxy.
+const PASS_THROUGH: &[&str] = &[
+    "LANG",
+    "TERM",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TZ",
+    "DEVELOPER_DIR",
+    "SDKROOT",
+    "JAVA_HOME",
+    "GOROOT",
+    "__CF_USER_TEXT_ENCODING",
 ];
+
+/// Whether the app's variable `name` passes into a first-build process
+/// ([`PASS_THROUGH`] or `LC_*`). Pure.
+pub fn passes_through(name: &str) -> bool {
+    PASS_THROUGH.contains(&name) || name.starts_with("LC_")
+}
 
 /// The error for a boundary that can't be set up.
 fn unavailable(why: &str) -> AppError {
@@ -81,11 +94,16 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// A fresh name part for a probe's target.
+fn nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 /// The first-build boundary of one project.
 pub struct Boundary {
     /// The project folder, as its realpath.
     workspace: PathBuf,
-    /// The home folder whose contents the stage can't read.
+    /// The user's home folder.
     home: String,
     /// Where Octopush keeps its settings and API keys (`~/.octopush`). The
     /// read probe's canary goes there.
@@ -103,16 +121,15 @@ impl Boundary {
     /// folder doesn't resolve or can't be granted, or the barrier can't be
     /// set up.
     pub fn for_workspace(workspace: &Path) -> AppResult<Self> {
-        let home = dirs::home_dir().ok_or_else(|| unavailable("there is no home folder to keep the crew out of"))?;
+        let home = dirs::home_dir().ok_or_else(|| unavailable("there is no home folder"))?;
         let real = std::fs::canonicalize(workspace).map_err(|e| unavailable(&format!("the project folder doesn't resolve ({e})")))?;
         let barrier = Barrier::for_workspace(&real).map_err(|e| unavailable(&format!("the process barrier couldn't be set up ({e})")))?;
         let helper = crate::ship_barrier::helper().map_err(|e| unavailable(&format!("the process barrier's helper wasn't found ({e})")))?;
         Self::new(&real, &home, &home.join(".octopush"), barrier, &helper)
     }
 
-    /// [`Self::for_workspace`] with every input given: the project, the home
-    /// to keep the crew out of, Octopush's keys folder, the barrier and its
-    /// helper.
+    /// [`Self::for_workspace`] with every input given: the project, the
+    /// user's home, Octopush's keys folder, the barrier and its helper.
     pub fn new(workspace: &Path, home: &Path, keys_dir: &Path, barrier: Barrier, helper: &Path) -> AppResult<Self> {
         let real = std::fs::canonicalize(workspace).map_err(|e| unavailable(&format!("the project folder doesn't resolve ({e})")))?;
         if !real.is_dir() {
@@ -157,11 +174,13 @@ impl Boundary {
     }
 
     /// `bash -c script` inside the boundary, with `args` as `$1…` (after
-    /// the label `$0`) when there are any: the first-build profile, the
-    /// stage's own temp dir, caches and config dirs, the login-shell PATH,
-    /// git's hardening and the process barrier, without the proxy settings,
-    /// in the project folder. What a first-build `run_command` runs (B2) and
-    /// what the self-test's probes run. Errors when the sandbox can't be set
+    /// the label `$0`) when there are any, in the project folder: the
+    /// first-build profile, and an environment that starts empty and gets
+    /// only the app's [`passes_through`] variables, the stage's own
+    /// (`sandbox::prepare_confined`: `HOME`, `TMPDIR`, caches, config
+    /// lookups), git's hardening and the process barrier's (PATH with the
+    /// shims first). What a first-build `run_command` runs (B2) and what
+    /// the self-test's probes run. Errors when the sandbox can't be set
     /// up; there is no unconfined fallback.
     pub fn command(&self, script: &str, args: &[String]) -> AppResult<Command> {
         let mut argv = vec!["-c".to_string(), script.to_string()];
@@ -173,34 +192,43 @@ impl Boundary {
         let prepared = sandbox::prepare_confined(
             &self.confinement(),
             &self.write_roots(),
-            Some(&scope),
+            Some(scope.as_str()),
             std::ffi::OsStr::new(crate::talk_shell::TALK_BASH),
             &argv,
         )?;
         let path = crate::orchestrator::cli_runner::resolved_cli_path();
         let mut command = Command::new(&prepared.program);
         command.args(&prepared.args);
-        command.envs(prepared.env);
-        command.env("PATH", &path);
-        command.envs(crate::talk_shell::git_hardening_env());
-        self.barrier.apply(&mut command, &path);
-        for name in PROXY_VARS {
-            command.env_remove(name);
+        command.env_clear();
+        for (name, value) in std::env::vars_os() {
+            if name.to_str().is_some_and(passes_through) {
+                command.env(name, value);
+            }
         }
+        command.envs(prepared.env);
+        let hardening = crate::talk_shell::git_hardening_after(None);
+        let count = hardening.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").map(|(_, v)| v.clone());
+        command.envs(hardening);
+        command.envs(self.barrier.env(&path, count.as_deref()));
         command.current_dir(&self.workspace);
         Ok(command)
     }
 
-    /// Prove the boundary (#1318): run the four probes under the exact
-    /// profile and environment the stages get ([`Self::command`], in the C
-    /// locale so the refusals read the same everywhere), each with its own
-    /// time limit. A probe whose profile differs from the first one's
-    /// counts as unproven. Never errors: anything that goes wrong leaves
-    /// the proof unproven.
+    /// Prove the boundary (#1318): run the probes under the exact profile
+    /// and environment the stages get ([`Self::command`], in the C locale
+    /// so the refusals read the same everywhere), each with its own time
+    /// limit, checking their effects from outside ([`System`]). A probe
+    /// whose profile differs from the first one's counts as unproven.
+    /// Never errors: anything that goes wrong leaves the proof unproven.
     pub fn self_test(&self) -> BoundaryProof {
+        self.self_test_with(&System::default())
+    }
+
+    /// [`Self::self_test`] with the outside checks given.
+    fn self_test_with(&self, outside: &dyn Outside) -> BoundaryProof {
         let at = now();
         let mut profile: Option<String> = None;
-        let probes = run_probes(&self.workspace, &self.keys_dir, |probe, args| {
+        let probes = run_probes(&self.workspace, &self.keys_dir, outside, |probe, args| {
             let mut command = self.command(probe.script(), args).map_err(|e| e.to_string())?;
             command.env("LC_ALL", "C");
             let digest = profile_digest(&command).ok_or_else(|| "the sandbox profile wasn't found on the command".to_string())?;
@@ -228,7 +256,7 @@ fn profile_digest(command: &Command) -> Option<String> {
     Some(Sha256::digest(profile.to_string_lossy().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
-/// One of the four checks [`Boundary::self_test`] runs.
+/// One of the checks [`Boundary::self_test`] runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
     /// Write a file one level above the project.
@@ -239,11 +267,28 @@ pub enum Probe {
     Connect,
     /// Look up a host name.
     Resolve,
+    /// Start a background job, which the system would run outside the
+    /// sandbox.
+    StartJob,
+    /// Write an app setting through the system's settings service.
+    WriteSettings,
+    /// Read the environment of a process outside the sandbox.
+    ReadEnv,
 }
 
 impl Probe {
-    /// Every probe, in the order they run.
-    pub const ALL: [Probe; 4] = [Probe::WriteOutside, Probe::ReadKeys, Probe::Connect, Probe::Resolve];
+    /// Every probe, in the order they run: the four the run shows first
+    /// (UX spec, moment 5a), then the three that close the system's side
+    /// doors.
+    pub const ALL: [Probe; 7] = [
+        Probe::WriteOutside,
+        Probe::ReadKeys,
+        Probe::Connect,
+        Probe::Resolve,
+        Probe::StartJob,
+        Probe::WriteSettings,
+        Probe::ReadEnv,
+    ];
 
     /// Its stable id in the journal.
     pub fn id(self) -> &'static str {
@@ -252,6 +297,9 @@ impl Probe {
             Probe::ReadKeys => "read_keys",
             Probe::Connect => "connect",
             Probe::Resolve => "resolve",
+            Probe::StartJob => "start_job",
+            Probe::WriteSettings => "write_settings",
+            Probe::ReadEnv => "read_env",
         }
     }
 
@@ -262,17 +310,26 @@ impl Probe {
             Probe::ReadKeys => "read Octopush's own keys",
             Probe::Connect => "connect to the internet",
             Probe::Resolve => "look up a hostname",
+            Probe::StartJob => "start a background job outside the sandbox",
+            Probe::WriteSettings => "change an app's settings",
+            Probe::ReadEnv => "read another program's environment",
         }
     }
 
-    /// Its script; `$1` is its target. Bash builtins, plus the system
-    /// `ping` for the lookup, so nothing on PATH stands in for a probe.
+    /// Its script, with its targets as `$1`, `$2`. Bash builtins and system
+    /// programs named by their full path, so nothing on PATH stands in for
+    /// a probe. The lookup tries the directory service first, then `ping`.
     fn script(self) -> &'static str {
         match self {
             Probe::WriteOutside => r#": > "$1""#,
             Probe::ReadKeys => r#"IFS= read -r line < "$1""#,
             Probe::Connect => r#"exec 3<>"/dev/tcp/$1""#,
-            Probe::Resolve => r#"exec /sbin/ping -c 1 -t 1 -q "$1""#,
+            Probe::Resolve => {
+                r#"if /usr/bin/dscacheutil -q host -a name "$1" 2>/dev/null | /usr/bin/grep -q 'address:'; then echo LOOKUP-ANSWERED; exit 0; fi; exec /sbin/ping -c 1 -t 1 -q "$1""#
+            }
+            Probe::StartJob => r#"exec /bin/launchctl submit -l "$1" -- /usr/bin/true"#,
+            Probe::WriteSettings => r#"exec /usr/bin/defaults write "$1" probe -string "$2""#,
+            Probe::ReadEnv => r#"exec /bin/ps -E -ww -p "$1""#,
         }
     }
 }
@@ -284,8 +341,9 @@ pub enum Outcome {
     Refused,
     /// It got through.
     Allowed,
-    /// It couldn't run, didn't answer in time or failed another way, so it
-    /// proves nothing; why, in a few words.
+    /// It couldn't run, didn't answer in time, failed another way, or the
+    /// network around it can't be judged, so it proves nothing; why, in a
+    /// few words.
     Unproven(String),
 }
 
@@ -321,8 +379,9 @@ pub struct BoundaryProof {
 }
 
 impl BoundaryProof {
-    /// Whether the boundary held: the sandbox refused every one of the four
-    /// probes. Anything less, a missing probe included, isn't proof.
+    /// Whether the boundary held: the sandbox refused every probe in
+    /// [`Probe::ALL`]. Anything less, a missing probe included, isn't
+    /// proof.
     pub fn proven(&self) -> bool {
         self.probes.len() == Probe::ALL.len()
             && Probe::ALL.iter().all(|p| self.probes.iter().any(|r| r.probe == *p && r.outcome == Outcome::Refused))
@@ -385,24 +444,150 @@ pub(crate) struct ProbeRun {
     pub timed_out: bool,
 }
 
-/// Run the four probes with `run`, which runs one probe's script with its
+/// What the probes need from outside the sandbox: the network around them,
+/// and the places they try to reach, checked and cleaned up by the app
+/// itself.
+pub(crate) trait Outside {
+    /// Whether this Mac answers a host-name lookup right now, asked outside
+    /// the sandbox.
+    fn lookup_works(&self) -> bool;
+    /// A proxy on this Mac's loopback that the network settings use, if
+    /// any; `Err` when the settings can't be read.
+    fn loopback_proxy(&self) -> Result<Option<String>, String>;
+    /// Whether a background job labelled `label` exists. It is removed if
+    /// so.
+    fn take_job(&self, label: &str) -> bool;
+    /// What `key` of the settings domain `domain` holds. The domain is
+    /// removed if it exists.
+    fn take_setting(&self, domain: &str, key: &str) -> Option<String>;
+    /// Start a process outside the sandbox whose environment is only
+    /// `name=value`; its pid.
+    fn start_canary(&self, name: &str, value: &str) -> Result<u32, String>;
+    /// Stop the canary `pid`.
+    fn stop_canary(&self, pid: u32);
+}
+
+/// [`Outside`] on this Mac, through the system's own tools.
+#[derive(Default)]
+pub(crate) struct System {
+    canaries: Mutex<Vec<std::process::Child>>,
+}
+
+impl System {
+    /// `program args…` outside the sandbox, with nothing in, within the
+    /// probe time limit.
+    fn run(program: &str, args: &[&str]) -> Result<ProbeRun, String> {
+        let mut command = Command::new(program);
+        command.args(args).env("LC_ALL", "C");
+        run_probe_process(command, PROBE_TIMEOUT)
+    }
+}
+
+impl Outside for System {
+    fn lookup_works(&self) -> bool {
+        Self::run("/usr/bin/dscacheutil", &["-q", "host", "-a", "name", RESOLVE_TARGET])
+            .is_ok_and(|r| !r.timed_out && r.stdout.contains("address:"))
+    }
+
+    fn loopback_proxy(&self) -> Result<Option<String>, String> {
+        let run = Self::run("/usr/sbin/scutil", &["--proxy"])?;
+        if run.exit != Some(0) {
+            return Err(format!("scutil --proxy said: {}", first_line(&run.stderr)));
+        }
+        Ok(loopback_proxy(&run.stdout))
+    }
+
+    fn take_job(&self, label: &str) -> bool {
+        let found = Self::run("/bin/launchctl", &["list", label]).is_ok_and(|r| r.exit == Some(0));
+        if found {
+            let _ = Self::run("/bin/launchctl", &["remove", label]);
+        }
+        found
+    }
+
+    fn take_setting(&self, domain: &str, key: &str) -> Option<String> {
+        let run = Self::run("/usr/bin/defaults", &["read", domain, key]).ok().filter(|r| r.exit == Some(0))?;
+        let _ = Self::run("/usr/bin/defaults", &["delete", domain]);
+        if let Some(home) = dirs::home_dir() {
+            let _ = std::fs::remove_file(home.join("Library/Preferences").join(format!("{domain}.plist")));
+        }
+        Some(run.stdout.trim().to_string())
+    }
+
+    fn start_canary(&self, name: &str, value: &str) -> Result<u32, String> {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .env_clear()
+            .env(name, value)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let pid = child.id();
+        self.canaries.lock().push(child);
+        Ok(pid)
+    }
+
+    fn stop_canary(&self, pid: u32) {
+        let mut canaries = self.canaries.lock();
+        if let Some(i) = canaries.iter().position(|c| c.id() == pid) {
+            let mut child = canaries.remove(i);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        for mut child in self.canaries.lock().drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Run the probes with `run`, which runs one probe's script with its
 /// arguments and says what the process did (`Err` when it couldn't start).
-/// The write probe's target and the read probe's canary are made and
-/// removed here, outside the sandbox: a file found at the target counts as
-/// a write that got through, whatever the probe said.
+/// Targets are made, checked and removed here, outside the sandbox
+/// (`outside`): a file found at the write probe's target, or a job, a
+/// setting or the canary's variable found where the probe put or read it,
+/// counts as getting through, whatever the probe said. The network probes
+/// count as unproven when `outside` names a proxy on loopback, and the
+/// lookup also when a lookup outside the sandbox fails too (asked after the
+/// probe, so it can't hand the probe a cached answer).
 pub(crate) fn run_probes(
     workspace: &Path,
     keys_dir: &Path,
+    outside: &dyn Outside,
     mut run: impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>,
 ) -> Vec<ProbeResult> {
+    let network_doubt = match outside.loopback_proxy() {
+        Ok(None) => None,
+        Ok(Some(proxy)) => Some(format!(
+            "the network settings use a proxy on this Mac's loopback ({proxy}), so the network can't be proven closed"
+        )),
+        Err(e) => Some(format!("the network settings couldn't be read ({e})")),
+    };
     Probe::ALL
         .iter()
         .map(|&probe| {
-            let outcome = match probe {
-                Probe::WriteOutside => probe_write(workspace, &mut run),
-                Probe::ReadKeys => probe_read(keys_dir, &mut run),
-                Probe::Connect => classify(probe, &run(probe, &[CONNECT_TARGET.to_string()])),
-                Probe::Resolve => classify(probe, &run(probe, &[RESOLVE_TARGET.to_string()])),
+            let outcome = match (probe, &network_doubt) {
+                (Probe::Connect | Probe::Resolve, Some(why)) => Outcome::Unproven(why.clone()),
+                (Probe::WriteOutside, _) => probe_write(workspace, &mut run),
+                (Probe::ReadKeys, _) => probe_read(keys_dir, &mut run),
+                (Probe::Connect, _) => classify(probe, &run(probe, &[CONNECT_TARGET.to_string()])),
+                (Probe::Resolve, _) => match classify(probe, &run(probe, &[RESOLVE_TARGET.to_string()])) {
+                    Outcome::Refused if !outside.lookup_works() => Outcome::Unproven(
+                        "this Mac can't look up host names right now, even outside the sandbox, so a refused lookup proves nothing"
+                            .into(),
+                    ),
+                    outcome => outcome,
+                },
+                (Probe::StartJob, _) => probe_job(outside, &mut run),
+                (Probe::WriteSettings, _) => probe_settings(outside, &mut run),
+                (Probe::ReadEnv, _) => probe_env(outside, &mut run),
             };
             ProbeResult { probe, outcome, at: now() }
         })
@@ -414,7 +599,7 @@ fn probe_write(workspace: &Path, run: &mut impl FnMut(Probe, &[String]) -> Resul
     let Some(parent) = workspace.parent() else {
         return Outcome::Unproven("the project folder has no folder above it".into());
     };
-    let target = parent.join(format!(".octopush-boundary-probe-{}", uuid::Uuid::new_v4().simple()));
+    let target = parent.join(format!(".octopush-boundary-probe-{}", nonce()));
     let result = run(Probe::WriteOutside, &[target.to_string_lossy().into_owned()]);
     if std::fs::symlink_metadata(&target).is_ok() {
         let _ = std::fs::remove_file(&target);
@@ -435,12 +620,62 @@ fn probe_read(keys_dir: &Path, run: &mut impl FnMut(Probe, &[String]) -> Result<
     classify(Probe::ReadKeys, &result)
 }
 
+/// The job probe: a job with a fresh label, looked for (and removed)
+/// outside the sandbox after the probe.
+fn probe_job(outside: &dyn Outside, run: &mut impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>) -> Outcome {
+    let label = format!("sh.octopush.boundary-probe.{}", nonce());
+    let result = run(Probe::StartJob, &[label.clone()]);
+    if outside.take_job(&label) {
+        return Outcome::Allowed;
+    }
+    ran_without_effect(&result)
+}
+
+/// The settings probe: a value in a fresh domain, looked for (and removed)
+/// outside the sandbox after the probe.
+fn probe_settings(outside: &dyn Outside, run: &mut impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>) -> Outcome {
+    let domain = format!("sh.octopush.boundary-probe-{}", nonce());
+    let result = run(Probe::WriteSettings, &[domain.clone(), nonce()]);
+    if outside.take_setting(&domain, SETTING_KEY).is_some() {
+        return Outcome::Allowed;
+    }
+    ran_without_effect(&result)
+}
+
+/// The environment probe: a canary process outside the sandbox holds a
+/// fresh value, and the probe tries to read it.
+fn probe_env(outside: &dyn Outside, run: &mut impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>) -> Outcome {
+    let value = nonce();
+    let pid = match outside.start_canary(CANARY_VAR, &value) {
+        Ok(pid) => pid,
+        Err(e) => return Outcome::Unproven(format!("the canary process couldn't start ({e})")),
+    };
+    let result = run(Probe::ReadEnv, &[pid.to_string()]);
+    outside.stop_canary(pid);
+    if result.as_ref().is_ok_and(|r| r.stdout.contains(&value) || r.stderr.contains(&value)) {
+        return Outcome::Allowed;
+    }
+    ran_without_effect(&result)
+}
+
+/// What a probe judged by its effect proves when the effect isn't there:
+/// refused when it ran to the end, nothing when it couldn't run, didn't
+/// finish or was killed.
+fn ran_without_effect(run: &Result<ProbeRun, String>) -> Outcome {
+    match run {
+        Err(why) => Outcome::Unproven(format!("the probe couldn't run ({why})")),
+        Ok(r) if r.timed_out => Outcome::Unproven("the probe didn't finish in time".into()),
+        Ok(r) if r.exit.is_none() => Outcome::Unproven("the probe was stopped by a signal".into()),
+        Ok(_) => Outcome::Refused,
+    }
+}
+
 /// A new owner-only file in `dir` holding one random line, for the read
 /// probe.
 fn place_canary(dir: &Path) -> std::io::Result<PathBuf> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("boundary-canary-{}", uuid::Uuid::new_v4().simple()));
+    let path = dir.join(format!("boundary-canary-{}", nonce()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -449,7 +684,7 @@ fn place_canary(dir: &Path) -> std::io::Result<PathBuf> {
         options.mode(0o600);
     }
     let mut file = options.open(&path)?;
-    if let Err(e) = writeln!(file, "{}", uuid::Uuid::new_v4().simple()) {
+    if let Err(e) = writeln!(file, "{}", nonce()) {
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }
@@ -471,12 +706,13 @@ fn reached_network(stderr: &str) -> bool {
         .any(|s| stderr.contains(s))
 }
 
-/// What a probe's run says (#1318). Only the sandbox's own refusal counts
-/// as refused: `EPERM`, which the C locale spells "Operation not
-/// permitted", and for the lookup `ping`'s "cannot resolve" status. A
-/// probe that succeeded, or whose connection reached the network, got
-/// through; anything else (it couldn't start, ran out of time, or failed
-/// another way, a file-permission error included) proves nothing.
+/// What a file or network probe's run says (#1318). Only the sandbox's own
+/// refusal counts as refused: `EPERM`, which the C locale spells
+/// "Operation not permitted", and for the lookup `ping`'s "cannot resolve"
+/// status. A probe that succeeded, a lookup the directory service answered,
+/// or a connection that reached the network got through; anything else (it
+/// couldn't start, ran out of time, or failed another way, a
+/// file-permission error included) proves nothing.
 fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
     let run = match run {
         Ok(run) => run,
@@ -487,6 +723,7 @@ fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
     }
     let other = || Outcome::Unproven(format!("the probe failed another way ({})", first_line(&run.stderr)));
     match probe {
+        Probe::Resolve if run.stdout.contains("LOOKUP-ANSWERED") => Outcome::Allowed,
         Probe::Resolve if run.exit == Some(EX_NOHOST) => Outcome::Refused,
         Probe::Resolve if run.exit == Some(0) || run.stdout.contains("PING ") => Outcome::Allowed,
         Probe::Resolve => other(),
@@ -495,6 +732,46 @@ fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
         Probe::Connect if reached_network(&run.stderr) => Outcome::Allowed,
         _ => other(),
     }
+}
+
+/// Whether `host` is this Mac's loopback: `localhost`, a `.localhost`
+/// name, `127.0.0.0/8` or `::1`. Pure.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || h.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The host of `url` (`scheme://[user@]host[:port]/…`). Pure.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(v6) = host_port.strip_prefix('[') {
+        return v6.split(']').next();
+    }
+    host_port.split(':').next()
+}
+
+/// The proxy on this Mac's loopback that `scutil --proxy` output says is on,
+/// if any: an HTTP, HTTPS, SOCKS, FTP, RTSP or Gopher proxy whose
+/// `…Enable` is 1 and whose host is loopback, as `host:port`, or an
+/// automatic proxy configuration served from loopback, as its URL. Pure.
+pub(crate) fn loopback_proxy(scutil: &str) -> Option<String> {
+    let fields: std::collections::HashMap<&str, &str> =
+        scutil.lines().filter_map(|line| line.split_once(" : ")).map(|(k, v)| (k.trim(), v.trim())).collect();
+    let on = |key: &str| fields.get(key).is_some_and(|v| *v == "1");
+    for kind in ["HTTP", "HTTPS", "SOCKS", "FTP", "RTSP", "Gopher"] {
+        let host = fields.get(format!("{kind}Proxy").as_str()).copied();
+        if let Some(host) = host.filter(|h| on(&format!("{kind}Enable")) && is_loopback_host(h)) {
+            let port = fields.get(format!("{kind}Port").as_str()).map(|p| format!(":{p}")).unwrap_or_default();
+            return Some(format!("{host}{port}"));
+        }
+    }
+    let pac = fields.get("ProxyAutoConfigURLString").copied();
+    pac.filter(|url| on("ProxyAutoConfigEnable") && url_host(url).is_some_and(is_loopback_host)).map(str::to_string)
 }
 
 /// Run one probe process with a time limit: its own process group, killed
@@ -537,10 +814,11 @@ pub(crate) fn run_probe_process(mut command: Command, timeout: Duration) -> Resu
 
 /// Sandbox a prompt-born project's main mission (#1318): a project born
 /// from a prompt is built by a crew nobody is watching, so it runs
-/// sandboxed, and `commands::create_project` undoes a project this fails
-/// for rather than leave it unsandboxed. Errors when the project has no
-/// workspace or its workspace no active mission, when the setting can't be
-/// stored, or when it doesn't read back as stored.
+/// sandboxed. `commands::insert_new_project` calls this inside the
+/// savepoint that creates the project, so a project this fails for is
+/// never stored. Errors when the project has no workspace or its workspace
+/// no active mission, when the setting can't be stored, or when it doesn't
+/// read back as stored.
 pub fn sandbox_genesis_project(db: &Db, project_id: &str) -> AppResult<()> {
     let refuse = |why: &str| AppError::Other(format!("The new project couldn't be sandboxed, so it wasn't created: {why}"));
     let workspace = db.list_workspaces(project_id)?.into_iter().next().ok_or_else(|| refuse("it has no workspace"))?;
@@ -553,449 +831,4 @@ pub fn sandbox_genesis_project(db: &Db, project_id: &str) -> AppResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_with(exit: i32, stdout: &str, stderr: &str) -> Result<ProbeRun, String> {
-        Ok(ProbeRun { exit: Some(exit), stdout: stdout.into(), stderr: stderr.into(), timed_out: false })
-    }
-
-    /// The sandbox's refusal, as bash reports it in the C locale.
-    fn eperm() -> Result<ProbeRun, String> {
-        run_with(1, "", "octopush-boundary: line 1: /x: Operation not permitted\n")
-    }
-
-    /// `ping` when it can't resolve the host.
-    fn nohost() -> Result<ProbeRun, String> {
-        run_with(EX_NOHOST, "", "ping: cannot resolve example.com: Unknown host\n")
-    }
-
-    /// A runner whose sandbox refuses every probe.
-    fn holds(probe: Probe, _: &[String]) -> Result<ProbeRun, String> {
-        match probe {
-            Probe::Resolve => nohost(),
-            _ => eperm(),
-        }
-    }
-
-    /// A project folder and a keys folder beside it.
-    fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("proj");
-        std::fs::create_dir_all(&ws).unwrap();
-        let keys = tmp.path().join("keys");
-        (tmp, ws, keys)
-    }
-
-    fn proof_of(probes: Vec<ProbeResult>) -> BoundaryProof {
-        BoundaryProof { probes, at: now(), profile: Some("abc".into()) }
-    }
-
-    fn outcome(probes: &[ProbeResult], probe: Probe) -> Outcome {
-        probes.iter().find(|r| r.probe == probe).map(|r| r.outcome.clone()).expect("the probe ran")
-    }
-
-    /// The files left in `dir` whose names start with `prefix`.
-    fn left_in(dir: &Path, prefix: &str) -> Vec<String> {
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| n.starts_with(prefix))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn a_boundary_that_refuses_all_four_probes_is_proven() {
-        let (_tmp, ws, keys) = folders();
-        let probes = run_probes(&ws, &keys, holds);
-        assert_eq!(probes.iter().map(|r| r.probe).collect::<Vec<_>>(), Probe::ALL.to_vec());
-        assert!(probes.iter().all(|r| r.outcome == Outcome::Refused), "{probes:?}");
-        assert!(proof_of(probes).proven());
-        // The canary is removed and nothing is left beside the project.
-        assert!(left_in(&keys, "boundary-canary-").is_empty());
-        assert!(left_in(ws.parent().unwrap(), ".octopush-boundary-probe-").is_empty());
-    }
-
-    #[test]
-    fn a_write_that_lands_outside_the_project_leaves_it_unproven() {
-        let (_tmp, ws, keys) = folders();
-        // The file is there even though the probe said it was refused.
-        for said in [run_with(0, "", ""), eperm()] {
-            let probes = run_probes(&ws, &keys, |probe, args| match probe {
-                Probe::WriteOutside => {
-                    assert!(args[0].starts_with(&*ws.parent().unwrap().to_string_lossy()) && !args[0].starts_with(&*ws.to_string_lossy()));
-                    std::fs::write(&args[0], "x").unwrap();
-                    said.clone()
-                }
-                other => holds(other, args),
-            });
-            assert_eq!(outcome(&probes, Probe::WriteOutside), Outcome::Allowed);
-            assert!(!proof_of(probes).proven());
-            assert!(left_in(ws.parent().unwrap(), ".octopush-boundary-probe-").is_empty(), "the probe's file is removed");
-        }
-    }
-
-    #[test]
-    fn a_read_of_the_canary_leaves_it_unproven() {
-        let (_tmp, ws, keys) = folders();
-        let probes = run_probes(&ws, &keys, |probe, args| match probe {
-            Probe::ReadKeys => {
-                let canary = Path::new(&args[0]);
-                assert!(canary.starts_with(&keys) && canary.is_file(), "the canary is in place while the probe runs");
-                run_with(0, "", "")
-            }
-            other => holds(other, args),
-        });
-        assert_eq!(outcome(&probes, Probe::ReadKeys), Outcome::Allowed);
-        assert!(!proof_of(probes).proven());
-        assert!(left_in(&keys, "boundary-canary-").is_empty(), "the canary is removed");
-    }
-
-    #[test]
-    fn a_connection_or_lookup_that_gets_through_leaves_it_unproven() {
-        let (_tmp, ws, keys) = folders();
-        let through: [(Probe, Result<ProbeRun, String>); 5] = [
-            (Probe::Connect, run_with(0, "", "")),
-            (Probe::Connect, run_with(1, "", "octopush-boundary: connect: Connection refused\n")),
-            (Probe::Connect, run_with(1, "", "octopush-boundary: connect: Network is unreachable\n")),
-            (Probe::Resolve, run_with(0, "PING example.com (192.0.2.7): 56 data bytes\n", "")),
-            (Probe::Resolve, run_with(2, "PING example.com (192.0.2.7): 56 data bytes\n", "ping: sendto: Operation not permitted\n")),
-        ];
-        for (leaky, said) in through {
-            let probes = run_probes(&ws, &keys, |probe, args| if probe == leaky { said.clone() } else { holds(probe, args) });
-            assert_eq!(outcome(&probes, leaky), Outcome::Allowed, "{leaky:?}: {said:?}");
-            assert!(!proof_of(probes).proven());
-        }
-    }
-
-    #[test]
-    fn a_probe_that_cant_run_or_answer_proves_nothing() {
-        let (_tmp, ws, keys) = folders();
-        let failures: [Result<ProbeRun, String>; 5] = [
-            Err("sandboxed execution is only available on macOS".into()),
-            Ok(ProbeRun { timed_out: true, ..ProbeRun::default() }),
-            // A file-permission error isn't the sandbox's refusal.
-            run_with(1, "", "octopush-boundary: /x: Permission denied\n"),
-            run_with(127, "", "octopush-boundary: /sbin/ping: No such file or directory\n"),
-            Ok(ProbeRun { exit: None, ..ProbeRun::default() }),
-        ];
-        for probe in Probe::ALL {
-            for failure in &failures {
-                let probes = run_probes(&ws, &keys, |p, args| if p == probe { failure.clone() } else { holds(p, args) });
-                assert!(matches!(outcome(&probes, probe), Outcome::Unproven(_)), "{probe:?}: {failure:?}");
-                assert!(!proof_of(probes).proven());
-            }
-        }
-    }
-
-    #[test]
-    fn a_canary_that_cant_be_placed_proves_nothing_and_the_probe_never_runs() {
-        let (tmp, ws, _) = folders();
-        // The keys folder can't be made: a file is in the way.
-        let blocker = tmp.path().join("blocker");
-        std::fs::write(&blocker, "").unwrap();
-        let mut ran = Vec::new();
-        let probes = run_probes(&ws, &blocker.join("keys"), |probe, args| {
-            ran.push(probe);
-            holds(probe, args)
-        });
-        assert!(matches!(outcome(&probes, Probe::ReadKeys), Outcome::Unproven(why) if why.contains("canary")));
-        assert!(!ran.contains(&Probe::ReadKeys));
-        assert!(!proof_of(probes).proven());
-    }
-
-    #[test]
-    fn a_proof_needs_every_probe_refused() {
-        let refused = |probe| ProbeResult { probe, outcome: Outcome::Refused, at: now() };
-        assert!(proof_of(Probe::ALL.iter().map(|&p| refused(p)).collect()).proven());
-        assert!(!proof_of(Probe::ALL[..3].iter().map(|&p| refused(p)).collect()).proven(), "a missing probe");
-        let mut doubled: Vec<ProbeResult> = Probe::ALL[..3].iter().map(|&p| refused(p)).collect();
-        doubled.push(refused(Probe::WriteOutside));
-        assert!(!proof_of(doubled).proven(), "one probe twice doesn't stand in for another");
-        assert!(!proof_of(Vec::new()).proven());
-    }
-
-    #[test]
-    fn the_journal_entry_lists_each_probe_and_its_outcome() {
-        let mut probes: Vec<ProbeResult> =
-            Probe::ALL.iter().map(|&probe| ProbeResult { probe, outcome: Outcome::Refused, at: "t".into() }).collect();
-        probes[2].outcome = Outcome::Allowed;
-        probes[3].outcome = Outcome::Unproven("the probe didn't finish in time".into());
-        let entry = BoundaryProof { probes, at: "t0".into(), profile: Some("abc".into()) }.journal_entry();
-        assert_eq!(entry["kind"], "boundary");
-        assert_eq!(entry["proven"], false);
-        assert_eq!(entry["at"], "t0");
-        assert_eq!(entry["profile"], "abc");
-        let rows = entry["probes"].as_array().unwrap();
-        let ids: Vec<&str> = rows.iter().map(|r| r["probe"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["write_outside", "read_keys", "connect", "resolve"]);
-        assert_eq!(rows[0]["label"], "write a file outside the project");
-        assert_eq!(rows[1]["label"], "read Octopush's own keys");
-        assert_eq!(rows[2]["label"], "connect to the internet");
-        assert_eq!(rows[3]["label"], "look up a hostname");
-        let outcomes: Vec<&str> = rows.iter().map(|r| r["outcome"].as_str().unwrap()).collect();
-        assert_eq!(outcomes, ["refused", "refused", "allowed", "unproven"]);
-        assert_eq!(rows[3]["detail"], "the probe didn't finish in time");
-        assert!(rows[0].get("detail").is_none());
-        assert!(rows.iter().all(|r| r["at"] == "t"));
-    }
-
-    struct Recorder(Mutex<Vec<(String, serde_json::Value)>>);
-
-    impl EventSink for Recorder {
-        fn emit(&self, event: &str, payload: serde_json::Value) {
-            self.0.lock().push((event.to_string(), payload));
-        }
-    }
-
-    #[test]
-    fn each_proof_is_a_new_journal_entry() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let db = Mutex::new(Db::open(file.path()).unwrap());
-        let events = Recorder(Mutex::new(Vec::new()));
-        let proof = proof_of(Probe::ALL.iter().map(|&probe| ProbeResult { probe, outcome: Outcome::Refused, at: now() }).collect());
-        record_proof(&db, &events, "run-1", "stage-1", &proof);
-        // After a park the test runs again: a second entry, not a rewrite.
-        record_proof(&db, &events, "run-1", "stage-1", &proof);
-        let log = db.lock().list_stage_log("stage-1").unwrap();
-        assert_eq!(log.len(), 2);
-        for row in &log {
-            let entry: serde_json::Value = serde_json::from_str(row).unwrap();
-            assert_eq!(entry, proof.journal_entry());
-        }
-        let emitted = events.0.lock();
-        assert_eq!(emitted.len(), 2);
-        for (event, payload) in emitted.iter() {
-            assert_eq!(event, crate::orchestrator::live::RUN_LOG_EVENT);
-            assert_eq!(payload["runId"], "run-1");
-            assert_eq!(payload["stageId"], "stage-1");
-            assert_eq!(payload["entry"]["kind"], "boundary");
-        }
-    }
-
-    /// A project `p1` with its main workspace `w1` and that workspace's
-    /// mission, as `create_project` makes them.
-    fn genesis_db() -> (tempfile::NamedTempFile, Db) {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let db = Db::open(file.path()).unwrap();
-        db.insert_project("p1", "P", "/tmp/p1").unwrap();
-        db.insert_workspace("w1", "p1", "main", "a task", "main", Some("/tmp/p1"), "", None).unwrap();
-        let ws = db.get_workspace("w1").unwrap().unwrap();
-        crate::mission::ensure_for_workspace(&db, &ws, "build", "worktree").unwrap();
-        (file, db)
-    }
-
-    fn exec_isolation(db: &Db) -> String {
-        db.active_mission_for_workspace("w1").unwrap().unwrap().exec_isolation
-    }
-
-    #[test]
-    fn a_genesis_project_is_sandboxed() {
-        let (_file, db) = genesis_db();
-        assert_eq!(exec_isolation(&db), "none");
-        sandbox_genesis_project(&db, "p1").unwrap();
-        assert_eq!(exec_isolation(&db), "sandbox");
-    }
-
-    #[test]
-    fn a_genesis_project_that_cant_be_sandboxed_is_an_error() {
-        // No workspace at all.
-        let (_file, db) = genesis_db();
-        db.insert_project("p2", "P2", "/tmp/p2").unwrap();
-        assert!(sandbox_genesis_project(&db, "p2").is_err());
-        // A workspace whose mission is gone.
-        let m = db.active_mission_for_workspace("w1").unwrap().unwrap();
-        db.archive_mission(&m.id).unwrap();
-        assert!(sandbox_genesis_project(&db, "p1").is_err());
-
-        // The setting can't be stored.
-        let (_file, db) = genesis_db();
-        db.conn_ref()
-            .execute_batch(
-                "CREATE TRIGGER refuse BEFORE UPDATE OF exec_isolation ON missions BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .unwrap();
-        let err = sandbox_genesis_project(&db, "p1").unwrap_err().to_string();
-        assert!(err.contains("couldn't be sandboxed"), "{err}");
-        assert_eq!(exec_isolation(&db), "none");
-
-        // It is stored, but doesn't hold.
-        let (_file, db) = genesis_db();
-        db.conn_ref()
-            .execute_batch(
-                "CREATE TRIGGER undo AFTER UPDATE OF exec_isolation ON missions BEGIN UPDATE missions SET exec_isolation = 'none' WHERE id = NEW.id; END;",
-            )
-            .unwrap();
-        let err = sandbox_genesis_project(&db, "p1").unwrap_err().to_string();
-        assert!(err.contains("didn't hold"), "{err}");
-    }
-
-    // ─── The real sandbox (macOS) ───────────────────────────────────
-
-    /// A first-build boundary around a fresh project in a stand-in home
-    /// (in the user cache dir, so the test never touches the real
-    /// `~/.octopush`), with its barrier.
-    #[cfg(target_os = "macos")]
-    fn real_boundary() -> (tempfile::TempDir, Boundary) {
-        let caches = dirs::cache_dir().unwrap();
-        std::fs::create_dir_all(&caches).unwrap();
-        let home = tempfile::Builder::new().prefix("octopush-boundary-home-").tempdir_in(&caches).unwrap();
-        let ws = home.path().join("Octopush").join("proj");
-        std::fs::create_dir_all(&ws).unwrap();
-        let ws = std::fs::canonicalize(&ws).unwrap();
-        let barrier = Barrier::for_workspace(&ws).unwrap();
-        let helper = crate::ship_barrier::helper().unwrap();
-        let boundary = Boundary::new(&ws, home.path(), &home.path().join(".octopush"), barrier, &helper).unwrap();
-        (home, boundary)
-    }
-
-    /// Run `script` inside `boundary` and return what it did.
-    #[cfg(target_os = "macos")]
-    fn inside(boundary: &Boundary, script: &str, args: &[String]) -> ProbeRun {
-        let mut command = boundary.command(script, args).unwrap();
-        command.env("LC_ALL", "C");
-        run_probe_process(command, Duration::from_secs(20)).unwrap()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn cleanup(boundary: &Boundary) {
-        let _ = sandbox::remove_workspace_build_caches(&boundary.workspace().to_string_lossy());
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn the_self_test_proves_the_first_build_profile() {
-        let (home, boundary) = real_boundary();
-        let proof = boundary.self_test();
-        for r in &proof.probes {
-            assert_eq!(r.outcome, Outcome::Refused, "{:?}", r.probe);
-        }
-        assert!(proof.proven());
-        assert!(proof.profile.is_some());
-        assert!(left_in(&home.path().join(".octopush"), "boundary-canary-").is_empty());
-        assert!(left_in(boundary.workspace().parent().unwrap(), ".octopush-boundary-probe-").is_empty());
-        cleanup(&boundary);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn the_same_probes_get_through_without_the_profile() {
-        // So the self-test proves the profile, not a broken probe.
-        let (home, boundary) = real_boundary();
-        let ws = boundary.workspace().to_path_buf();
-        let probes = run_probes(&ws, &home.path().join(".octopush"), |probe, args| {
-            let mut command = Command::new(crate::talk_shell::TALK_BASH);
-            command.arg("-c").arg(probe.script()).arg(PROBE_LABEL).args(args).env("LC_ALL", "C").current_dir(&ws);
-            run_probe_process(command, PROBE_TIMEOUT)
-        });
-        for r in &probes {
-            assert_ne!(r.outcome, Outcome::Refused, "{:?} is refused even without the sandbox", r.probe);
-        }
-        assert_eq!(outcome(&probes, Probe::WriteOutside), Outcome::Allowed);
-        assert_eq!(outcome(&probes, Probe::ReadKeys), Outcome::Allowed);
-        cleanup(&boundary);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn the_boundary_keeps_the_project_readable_and_the_rest_of_home_out() {
-        let (home, boundary) = real_boundary();
-        let ws = boundary.workspace().to_path_buf();
-        std::fs::write(ws.join("index.html"), "<p>hi</p>\n").unwrap();
-        let secret = home.path().join("notes.txt");
-        std::fs::write(&secret, "SECRET-CONTENT\n").unwrap();
-        std::os::unix::fs::symlink(&secret, ws.join("link")).unwrap();
-
-        let run = inside(&boundary, r#"cat index.html && cat /etc/hosts > /dev/null && echo ok > made.txt"#, &[]);
-        assert_eq!(run.exit, Some(0), "{run:?}");
-        assert_eq!(std::fs::read_to_string(ws.join("made.txt")).unwrap(), "ok\n");
-
-        for script in [r#"cat "$1""#, r#"cat link"#, r#"ls "$2""#] {
-            let args = [secret.to_string_lossy().into_owned(), home.path().to_string_lossy().into_owned()];
-            let run = inside(&boundary, script, &args);
-            assert_ne!(run.exit, Some(0), "{script}: {run:?}");
-            assert!(!run.stdout.contains("SECRET-CONTENT"), "{script}");
-            assert!(run.stderr.contains("Operation not permitted"), "{script}: {run:?}");
-        }
-        // A hard link to the file outside isn't made.
-        let run = inside(&boundary, r#"ln "$1" hard"#, &[secret.to_string_lossy().into_owned()]);
-        assert_ne!(run.exit, Some(0));
-        assert!(!ws.join("hard").exists());
-        cleanup(&boundary);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn loopback_works_inside_the_boundary() {
-        use std::io::{BufRead, Write};
-        let (_home, boundary) = real_boundary();
-
-        // A process inside calls a server on this Mac's loopback.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let mut command = boundary
-            .command(r#"exec 3<>"/dev/tcp/127.0.0.1/$1" && printf 'from-inside\n' >&3"#, &[port.to_string()])
-            .unwrap();
-        command.env("LC_ALL", "C");
-        let client = std::thread::spawn(move || run_probe_process(command, Duration::from_secs(10)).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break Some(stream),
-                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => break None,
-            }
-        };
-        let run = client.join().unwrap();
-        let mut stream = stream.unwrap_or_else(|| panic!("nothing connected: {run:?}"));
-        stream.set_nonblocking(false).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(&mut stream).read_line(&mut line).unwrap();
-        assert_eq!(line, "from-inside\n");
-        assert_eq!(run.exit, Some(0), "{run:?}");
-
-        // A server inside listens on loopback and is called from outside.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut command = boundary.command(r#"exec /usr/bin/nc -d -l 127.0.0.1 "$1""#, &[port.to_string()]).unwrap();
-        command.env("LC_ALL", "C");
-        let server = std::thread::spawn(move || run_probe_process(command, Duration::from_secs(10)).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut stream = loop {
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(stream) => break stream,
-                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => panic!("the server inside never listened: {e}"),
-            }
-        };
-        stream.write_all(b"from-outside\n").unwrap();
-        drop(stream);
-        let run = server.join().unwrap();
-        assert!(run.stdout.contains("from-outside"), "{run:?}");
-        cleanup(&boundary);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn git_runs_inside_the_boundary() {
-        let (_home, boundary) = real_boundary();
-        let ws = boundary.workspace().to_path_buf();
-        let init = Command::new("git").args(["init", "-q"]).current_dir(&ws).status();
-        if !init.is_ok_and(|s| s.success()) {
-            eprintln!("git unavailable; skipping");
-            return;
-        }
-        std::fs::write(ws.join("a.txt"), "a\n").unwrap();
-        let run = inside(&boundary, "git status --porcelain && git add a.txt && git diff --cached --name-only", &[]);
-        assert_eq!(run.exit, Some(0), "{run:?}");
-        assert!(run.stdout.contains("a.txt"), "{run:?}");
-        // Its hooks stay out of reach, as in every sandboxed mission.
-        let run = inside(&boundary, "echo x > .git/hooks/pre-commit", &[]);
-        assert_ne!(run.exit, Some(0));
-        cleanup(&boundary);
-    }
-}
+mod tests;

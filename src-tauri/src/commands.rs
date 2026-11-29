@@ -708,6 +708,32 @@ fn ensure_main_workspace(
     Ok(())
 }
 
+/// The rows of a new project at `path`: the project, its main workspace and
+/// that workspace's mission, and, for a prompt-born project (`task`), the
+/// mission's sandbox and the genesis marker, all in one savepoint
+/// (`Db::in_savepoint`, #1318). When any of it fails none of it is stored,
+/// so a prompt-born project never exists unsandboxed.
+///
+/// A project created WITH a task is a prompt-genesis project: the marker
+/// lets the one-shot post-build rename (G6) offer a name once its first crew
+/// ships (the heuristic slug is anonymous; the built thing knows what it
+/// is). Genesis runs SANDBOXED by default (B3): a brand-new project built by
+/// a crew you're not watching should be write-confined. The build-capable
+/// seatbelt profile covers common toolchains; if a stack needs something
+/// outside it the failure is legible and the sandbox is a one-click toggle
+/// in the launcher.
+pub(crate) fn insert_new_project(db: &crate::db::Db, id: &str, name: &str, path: &str, task: Option<&str>) -> AppResult<()> {
+    db.in_savepoint(|db| {
+        db.insert_project(id, name, path)?;
+        ensure_main_workspace(db, id, path, task)?;
+        if let Some(t) = task.map(str::trim).filter(|t| !t.is_empty()) {
+            crate::orchestrator::boundary::sandbox_genesis_project(db, id)?;
+            let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
+        }
+        Ok(())
+    })
+}
+
 #[tauri::command]
 pub async fn create_project(
     state: State<'_, AppState>,
@@ -743,29 +769,14 @@ pub async fn create_project(
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
     let db = state.db.lock();
-    db.insert_project(&id, &name, &full_path_str)?;
-    ensure_main_workspace(&db, &id, &full_path_str, task.as_deref())?;
-    // A project created WITH a task is a prompt-genesis project — mark it so the
-    // one-shot post-build rename (G6) can offer a name once its first crew ships
-    // (the heuristic slug is anonymous; the built thing knows what it is).
-    if let Some(t) = task.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        // Genesis runs SANDBOXED by default (B3): a brand-new project built by a
-        // crew you're not watching should be write-confined. The build-capable
-        // seatbelt profile covers common toolchains; if a stack needs something
-        // outside it the failure is legible and the sandbox is a one-click toggle
-        // in the launcher. Sets it on the main workspace's just-paired mission,
-        // and fails closed (#1318): a prompt-born project that can't be
-        // sandboxed isn't created. Its rows are removed, and its folder too
-        // when this call made it.
-        if let Err(e) = crate::orchestrator::boundary::sandbox_genesis_project(&db, &id) {
-            let _ = db.delete_project(&id);
-            drop(db);
-            if made_folder {
-                let _ = std::fs::remove_dir_all(&full_path);
-            }
-            return Err(e);
+    // One savepoint for every row (#1318): a prompt-born project that can't
+    // be sandboxed is never stored, and the folder this call made goes too.
+    if let Err(e) = insert_new_project(&db, &id, &name, &full_path_str, task.as_deref()) {
+        drop(db);
+        if made_folder {
+            let _ = std::fs::remove_dir_all(&full_path);
         }
-        let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
+        return Err(e);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
 }
