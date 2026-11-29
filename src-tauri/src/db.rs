@@ -7945,6 +7945,35 @@ impl Db {
         cost_usd: f64,
         artifact_json: Option<&str>,
     ) -> AppResult<()> {
+        self.complete_run_stage_with_peers(
+            stage_id,
+            status,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cost_usd,
+            artifact_json,
+            &[],
+        )
+    }
+
+    /// [`complete_run_stage`](Self::complete_run_stage) for a stage whose
+    /// totals include `ask_stage` consultations: `peer_spend` is that part,
+    /// per peer model, booked on the ledger at each peer's model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_run_stage_with_peers(
+        &self,
+        stage_id: &str,
+        status: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_creation_tokens: i64,
+        cost_usd: f64,
+        artifact_json: Option<&str>,
+        peer_spend: &[crate::orchestrator::types::PeerSpend],
+    ) -> AppResult<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE run_stages
@@ -7970,6 +7999,7 @@ impl Db {
                 cache_read_tokens,
                 cache_creation_tokens,
                 cost_usd,
+                peer_spend,
             ) {
                 tracing::warn!(stage_id, error = %e, "failed to mirror DIRECT stage spend to the ledger");
             }
@@ -8099,8 +8129,12 @@ impl Db {
         Ok(samples.into_iter().map(|(_, s)| s).collect())
     }
 
-    /// Resolve a stage's workspace/project/model and append a `direct` spend
-    /// event. `finished_at`-derived idempotency key = one row per completion.
+    /// Resolve a stage's workspace/project/model and append its `direct`
+    /// spend events. `finished_at`-derived idempotency key = one row per
+    /// completion, plus one per peer model its `ask_stage` consultations
+    /// used: the totals include `peer_spend`, which is booked at each peer's
+    /// model (so a re-price uses that model's rate), and the stage model's
+    /// row keeps the rest.
     #[allow(clippy::too_many_arguments)]
     fn record_direct_spend(
         &self,
@@ -8111,6 +8145,7 @@ impl Db {
         cache_read_tokens: i64,
         cache_creation_tokens: i64,
         cost_usd: f64,
+        peer_spend: &[crate::orchestrator::types::PeerSpend],
     ) -> AppResult<()> {
         type Attr = (String, Option<String>, String, Option<String>, bool, Option<String>);
         let attr: Option<Attr> = self
@@ -8131,7 +8166,48 @@ impl Db {
         };
         // Logbook: a stage that burned spend is active DIRECT work on the mission.
         let _ = self.record_activity(&workspace_id, "direct", "stage");
+        for peer in peer_spend {
+            let tokens = (peer.input_tokens + peer.output_tokens) as i64;
+            self.insert_spend_event(&SpendEvent {
+                ts_utc: ts_utc.to_string(),
+                surface: "direct".into(),
+                project_id: project_id.clone(),
+                workspace_id: Some(workspace_id.clone()),
+                mission_id: mission_id.clone(),
+                source_id: Some(stage_id.to_string()),
+                attempt: 1,
+                model_raw: peer.model.clone(),
+                model: peer.model.clone(),
+                input_tokens: peer.input_tokens as i64,
+                output_tokens: peer.output_tokens as i64,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                provider_cost_usd: None,
+                computed_cost_usd: Some(peer.cost_usd),
+                cost_usd: peer.cost_usd,
+                cost_basis: crate::token_engine::ledger_cost_basis(&peer.model, peer.cost_usd, tokens).into(),
+                idempotency_key: Some(match &peer.inference_geo {
+                    Some(geo) => format!("direct:{stage_id}:{ts_utc}:ask_stage:{}:{geo}", peer.model),
+                    None => format!("direct:{stage_id}:{ts_utc}:ask_stage:{}", peer.model),
+                }),
+                thread_id: None,
+                origin: None,
+                speed: None,
+                // The geo the peer's answers ran at, already in their cost.
+                inference_geo: peer.inference_geo.clone(),
+            })?;
+        }
+        // The stage model's own share: the totals less what the peers spent.
+        let input_tokens = (input_tokens - peer_spend.iter().map(|p| p.input_tokens as i64).sum::<i64>()).max(0);
+        let output_tokens = (output_tokens - peer_spend.iter().map(|p| p.output_tokens as i64).sum::<i64>()).max(0);
+        // A float residue is not spend: an unpriced stage model's share stays
+        // at exactly $0, so it keeps its 'unpriced' basis.
+        let own_cost = cost_usd - peer_spend.iter().map(|p| p.cost_usd).sum::<f64>();
+        let cost_usd = if own_cost > 1e-9 { own_cost } else { 0.0 };
         let tokens = input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens;
+        if !peer_spend.is_empty() && tokens == 0 && cost_usd == 0.0 {
+            return Ok(());
+        }
         // $0 with tokens on an attempt flagged `usage_unreported` (its
         // streamed tokens were all on message models with no price, e.g. an
         // unknown subagent model under a priced stage model): unknown, never
@@ -8178,6 +8254,33 @@ impl Db {
     /// re-pricer bills it at that geo once the model has a price, or leaves
     /// a geo it can't price unpriced. Attributed like the stage's own row.
     pub fn record_direct_unpriced(&self, stage_id: &str, rows: &[crate::token_engine::UnpricedRequests]) -> AppResult<()> {
+        let rows: Vec<(Option<&str>, &crate::token_engine::UnpricedRequests)> = rows.iter().map(|u| (None, u)).collect();
+        self.insert_direct_unpriced(stage_id, &rows, "direct-unpriced")
+    }
+
+    /// An API stage attempt's `ask_stage` answers with no price
+    /// (`CliOutcomeMeta::peer_unpriced_rows`): each its own $0 `'unpriced'`
+    /// DIRECT row on the PEER's model, carrying its geo, so the re-pricer
+    /// bills it at that model's rate and geo once it has a price, never at
+    /// the stage model's. Attributed to the stage like its own row.
+    pub fn record_direct_peer_unpriced(
+        &self,
+        stage_id: &str,
+        rows: &[crate::orchestrator::types::PeerUnpriced],
+    ) -> AppResult<()> {
+        let rows: Vec<(Option<&str>, &crate::token_engine::UnpricedRequests)> =
+            rows.iter().map(|p| (Some(p.model.as_str()), &p.unpriced)).collect();
+        self.insert_direct_unpriced(stage_id, &rows, "direct-unpriced:ask_stage")
+    }
+
+    /// $0 `'unpriced'` DIRECT rows for `stage_id`, each on its own model
+    /// (`None`: the stage's), keyed under `key_prefix`.
+    fn insert_direct_unpriced(
+        &self,
+        stage_id: &str,
+        rows: &[(Option<&str>, &crate::token_engine::UnpricedRequests)],
+        key_prefix: &str,
+    ) -> AppResult<()> {
         let attr: Option<(String, Option<String>, String, Option<String>)> = self
             .conn
             .query_row(
@@ -8194,7 +8297,8 @@ impl Db {
             return Ok(());
         };
         let now = Utc::now().to_rfc3339();
-        for (i, u) in rows.iter().enumerate().filter(|(_, u)| u.tokens() > 0) {
+        for (i, (row_model, u)) in rows.iter().enumerate().filter(|(_, (_, u))| u.tokens() > 0) {
+            let model = row_model.map(str::to_string).unwrap_or_else(|| model.clone());
             self.insert_spend_event(&SpendEvent {
                 ts_utc: now.clone(),
                 surface: "direct".into(),
@@ -8204,7 +8308,7 @@ impl Db {
                 source_id: Some(stage_id.to_string()),
                 attempt: 1,
                 model_raw: model.clone(),
-                model: model.clone(),
+                model,
                 input_tokens: u.input_tokens as i64,
                 output_tokens: u.output_tokens as i64,
                 cache_read_tokens: u.cache_read_tokens as i64,
@@ -8213,7 +8317,7 @@ impl Db {
                 computed_cost_usd: Some(0.0),
                 cost_usd: 0.0,
                 cost_basis: "unpriced".into(),
-                idempotency_key: Some(format!("direct-unpriced:{stage_id}:{now}:{i}")),
+                idempotency_key: Some(format!("{key_prefix}:{stage_id}:{now}:{i}")),
                 thread_id: None,
                 origin: None,
                 speed: None,

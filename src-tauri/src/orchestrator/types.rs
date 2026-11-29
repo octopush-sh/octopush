@@ -413,6 +413,83 @@ pub struct CliOutcomeMeta {
     /// so a later price re-prices it at that geo, or an unknown geo keeps it
     /// unpriced.
     pub unpriced_rows: Vec<crate::token_engine::UnpricedRequests>,
+    /// An API stage's `ask_stage` answers with no price, per peer model and
+    /// geo, that its own figures leave out: the drive records each as its own
+    /// $0 unpriced DIRECT row on the PEER's model with its geo
+    /// (`Db::record_direct_peer_unpriced`), so a later price re-prices it at
+    /// that model's rate, never the stage model's.
+    pub peer_unpriced_rows: Vec<PeerUnpriced>,
+}
+
+/// `ask_stage` answers from one PEER model at one inference geo that came
+/// back with no price (the peer's model has none, or the geo can't be
+/// priced). Their tokens are counted; their cost is in no figure.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerUnpriced {
+    pub model: String,
+    pub unpriced: crate::token_engine::UnpricedRequests,
+}
+
+impl PeerUnpriced {
+    /// Add one answer to `list`, merged into the entry for `model` at `geo`.
+    /// One that reported no tokens still counts as a request, as it does in
+    /// `AgenticResult::peer_unpriced`, so the journal names the peer's model
+    /// for it, never the stage's; the ledger writes no row without tokens.
+    pub fn add(list: &mut Vec<PeerUnpriced>, model: &str, geo: Option<&str>, input_tokens: u64, output_tokens: u64) {
+        let i = match list.iter().position(|p| p.model == model && p.unpriced.inference_geo.as_deref() == geo) {
+            Some(i) => i,
+            None => {
+                list.push(PeerUnpriced { model: model.to_string(), ..Default::default() });
+                list.len() - 1
+            }
+        };
+        list[i].unpriced.add(input_tokens, output_tokens, 0, 0, geo);
+    }
+}
+
+/// What a stage's `ask_stage` consultations spent on one PEER model at one
+/// inference geo (API substrate). Already part of the stage's totals; the
+/// ledger books it on its own row at the peer's model and geo, so a later
+/// re-price uses that model's rate, not the stage model's. The answers are
+/// uncached, so there is no cache split.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerSpend {
+    pub model: String,
+    pub inference_geo: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl PeerSpend {
+    /// Add one consultation to `list`, merged into the entry for `model` at
+    /// `geo`. One that burned nothing adds nothing.
+    pub fn add(
+        list: &mut Vec<PeerSpend>,
+        model: &str,
+        geo: Option<&str>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) {
+        if input_tokens == 0 && output_tokens == 0 && cost_usd == 0.0 {
+            return;
+        }
+        match list.iter_mut().find(|p| p.model == model && p.inference_geo.as_deref() == geo) {
+            Some(p) => {
+                p.input_tokens += input_tokens;
+                p.output_tokens += output_tokens;
+                p.cost_usd += cost_usd;
+            }
+            None => list.push(PeerSpend {
+                model: model.to_string(),
+                inference_geo: geo.map(str::to_string),
+                input_tokens,
+                output_tokens,
+                cost_usd,
+            }),
+        }
+    }
 }
 
 /// What a runner returns for one stage.
@@ -448,6 +525,9 @@ pub struct StageOutcome {
     pub blocked_transcript: Option<String>,
     /// CLI-only bookkeeping (Codex resume baseline, unknown spend).
     pub cli: CliOutcomeMeta,
+    /// The part of the totals above that `ask_stage` consultations spent,
+    /// per peer model (API substrate; empty otherwise).
+    pub peer_spend: Vec<PeerSpend>,
 }
 
 /// What the user chose at a checkpoint.

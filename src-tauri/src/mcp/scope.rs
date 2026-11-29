@@ -384,15 +384,19 @@ done
         let wt = tempfile::tempdir().unwrap();
         let log = one_server(wt.path(), &skills_server(r#","ttlMs":0"#, ""));
         let reg = McpRegistry::trusting_projects();
+        // The server logs a page when it reads the request, before the
+        // listing has read the answer and ended; a discovery while it runs
+        // rightly starts none. So each step waits for the listing to end.
+        let ended = || reg.conns.lock().get("docs").is_some_and(|e| e.skills.due(std::time::Instant::now()));
         reg.list_tools_except(wt.path(), &HashSet::new());
-        wait_until("the first listing", || of(&reg.status(wt.path()), "docs").skills.len() == 2);
+        wait_until("the first listing", || ended() && of(&reg.status(wt.path()), "docs").skills.len() == 2);
         assert_eq!(count(&log, "listed"), 2);
         // A TTL of 0 has passed: each discovery starts one more listing.
         reg.list_tools_except(wt.path(), &HashSet::new());
-        wait_until("the second listing", || count(&log, "listed") == 4);
+        wait_until("the second listing", || count(&log, "listed") == 4 && ended());
         reg.list_tools_except(wt.path(), &HashSet::new());
-        wait_until("the third listing", || count(&log, "listed") == 6);
-        wait_until("its skills", || of(&reg.status(wt.path()), "docs").skills.len() == 2);
+        wait_until("the third listing", || count(&log, "listed") == 6 && ended());
+        assert_eq!(of(&reg.status(wt.path()), "docs").skills.len(), 2, "its skills");
     }
 
     #[test]

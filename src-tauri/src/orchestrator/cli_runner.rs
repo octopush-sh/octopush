@@ -1411,6 +1411,7 @@ fn outcome_of_result(
         let error = if tail.is_empty() { error } else { format!("{error}\n— stderr —\n{tail}") };
         return StageOutcome {
             cli: Default::default(),
+            peer_spend: Vec::new(),
             artifact: StageArtifact {
                 kind: ArtifactKind::Note,
                 text: String::new(),
@@ -1451,6 +1452,7 @@ fn outcome_of_result(
         let error = if tail.is_empty() { error } else { format!("{error}\n— stderr —\n{tail}") };
         return StageOutcome {
             cli: Default::default(),
+            peer_spend: Vec::new(),
             artifact: StageArtifact {
                 kind,
                 text: parsed.result.clone(),
@@ -1485,6 +1487,7 @@ fn outcome_of_result(
         {
             return StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: ArtifactKind::Note,
                     text: String::new(),
@@ -1526,6 +1529,7 @@ fn outcome_of_result(
         let error = if tail.is_empty() { error } else { format!("{error}\n— stderr —\n{tail}") };
         return StageOutcome {
             cli: Default::default(),
+            peer_spend: Vec::new(),
             artifact: StageArtifact {
                 kind: ArtifactKind::Note,
                 text: String::new(),
@@ -1550,6 +1554,7 @@ fn outcome_of_result(
 
     StageOutcome {
         cli: Default::default(),
+        peer_spend: Vec::new(),
         artifact: StageArtifact {
             kind,
             text: parsed.result.clone(),
@@ -2913,6 +2918,7 @@ pub(crate) fn build_codex_outcome(
             let refs_worktree = matches!(artifact_kind, ArtifactKind::Diff | ArtifactKind::Tests);
             StageOutcome {
                 cli: Default::default(),
+                peer_spend: Vec::new(),
                 artifact: StageArtifact {
                     kind: artifact_kind,
                     text: text.to_string(),
@@ -3642,6 +3648,7 @@ fn stage_is_read_only(stage: &StageSpec) -> bool {
 pub fn fail_keeping_usage(outcome: StageOutcome, msg: &str) -> StageOutcome {
     StageOutcome {
         cli: Default::default(),
+        peer_spend: outcome.peer_spend,
         input_tokens: outcome.input_tokens,
         output_tokens: outcome.output_tokens,
         cache_read_tokens: outcome.cache_read_tokens,
@@ -4992,6 +4999,7 @@ pub(crate) fn claude_no_result_stage(
 fn failed_stage(msg: &str) -> StageOutcome {
     StageOutcome {
         cli: Default::default(),
+        peer_spend: Vec::new(),
         artifact: StageArtifact {
             kind: ArtifactKind::Note,
             text: String::new(),
