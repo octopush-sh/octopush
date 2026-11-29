@@ -3,6 +3,7 @@ import { Shield, ShieldOff } from "lucide-react";
 import { ModalShell } from "./ModalShell";
 import { pushToast } from "./Toasts";
 import { useMissionsStore } from "../stores/missionsStore";
+import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
 import { sandboxOnBody } from "../lib/shareWithMissions";
 
 /** The Shield's titles, one per state. Pure copy, so it is tested. */
@@ -20,7 +21,16 @@ const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring
  * **Keep the sandbox** takes the focus, Esc cancels, nothing outside or Enter
  * confirms, and the CTA is an upright-serif phrase.
  */
-export function SandboxOffDialog({ onConfirm, onCancel }: { onConfirm: () => void; onCancel: () => void }) {
+export function SandboxOffDialog({
+  onConfirm,
+  onCancel,
+  endsFirstBuild = false,
+}: {
+  onConfirm: () => void;
+  onCancel: () => void;
+  /** A First build runs on its own in this workspace (#1318). */
+  endsFirstBuild?: boolean;
+}) {
   const keep = useRef<HTMLButtonElement | null>(null);
   return (
     <ModalShell onClose={onCancel} closeOnBackdrop={false} ariaLabel="Turn off the sandbox" initialFocus={keep} panelClassName="w-full max-w-[440px]">
@@ -30,6 +40,11 @@ export function SandboxOffDialog({ onConfirm, onCancel }: { onConfirm: () => voi
           This mission's agents will be able to write outside the workspace: anywhere your account can, such as your home folder and
           other projects. A command already running finishes as it is; the change applies from the next Talk turn or stage.
         </p>
+        {endsFirstBuild && (
+          <p data-tour="header-sandbox-first-build" className="mt-2 text-[12px] leading-relaxed text-octo-sage">
+            This also ends the unattended first build: every next stage will wait for you.
+          </p>
+        )}
         <div className="mt-6 flex items-center justify-end gap-3">
           <button
             ref={keep}
@@ -72,6 +87,10 @@ interface Props {
  */
 export function HeaderSandbox({ missionId, execIsolation, gitIsolation }: Props) {
   const setExecIsolation = useMissionsStore((s) => s.setExecIsolation);
+  const workspaceId = useMissionsStore(
+    (s) => Object.entries(s.missionByWorkspaceId).find(([, m]) => m.id === missionId)?.[0] ?? null,
+  );
+  const endsFirstBuild = useFirstBuildOnItsOwn(workspaceId);
   // The mission the dialog was opened on: it shows only while that mission
   // is still the one on screen, still sandboxed and not forced, and closes
   // on a switch, so a confirmation never reaches another mission.
@@ -123,7 +142,13 @@ export function HeaderSandbox({ missionId, execIsolation, gitIsolation }: Props)
       >
         <Icon size={10} aria-hidden />
       </button>
-      {confirming && <SandboxOffDialog onCancel={() => setConfirmFor(null)} onConfirm={() => confirmFor && void change(confirmFor, "none")} />}
+      {confirming && (
+        <SandboxOffDialog
+          endsFirstBuild={endsFirstBuild}
+          onCancel={() => setConfirmFor(null)}
+          onConfirm={() => confirmFor && void change(confirmFor, "none")}
+        />
+      )}
     </>
   );
 }

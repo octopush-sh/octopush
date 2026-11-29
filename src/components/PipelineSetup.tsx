@@ -13,6 +13,7 @@ import { prefilledTask, useRunsStore } from "../stores/runsStore";
 import { usePerfStore } from "../stores/perfStore";
 import { lowDiskLine } from "../lib/diskSpace";
 import { beaconAnchor } from "../lib/beacon";
+import { launchablePipelines } from "../lib/firstBuild";
 import { useEntitlement } from "../hooks/useEntitlement";
 import { PipelineTicket } from "./direct/PipelineTicket";
 import { StageFlow } from "./direct/StageFlow";
@@ -83,7 +84,9 @@ function runsTone(used: number, limit: number | null): string {
  * are all satisfied; until then the CTA is a ghost.
  */
 export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline }: Props) {
-  const pipelines = usePipelineStore((s) => s.pipelines);
+  // The First build crew runs only as a new project's first build (#1318).
+  const allPipelines = usePipelineStore((s) => s.pipelines);
+  const pipelines = useMemo(() => launchablePipelines(allPipelines), [allPipelines]);
   const loaded = usePipelineStore((s) => s.loaded);
   const load = usePipelineStore((s) => s.load);
   const error = usePipelineStore((s) => s.error);

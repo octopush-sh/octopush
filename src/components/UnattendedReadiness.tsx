@@ -6,6 +6,7 @@ import { useUpgradeStore } from "../stores/upgradeStore";
 import { pushToast } from "./Toasts";
 import { sandboxOnBody } from "../lib/shareWithMissions";
 import { SandboxOffDialog } from "./HeaderSandbox";
+import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
 
 /**
  * The unattended-readiness + sandbox affordance in the Direct launcher foot.
@@ -25,6 +26,7 @@ export function UnattendedReadiness({ workspaceId }: { workspaceId: string }) {
   const execIso = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.execIsolation ?? null);
   const gitIso = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.gitIsolation ?? null);
   const setExecIsolation = useMissionsStore((s) => s.setExecIsolation);
+  const endsFirstBuild = useFirstBuildOnItsOwn(workspaceId);
   const [enabling, setEnabling] = useState(false);
 
   const sandboxed = execIso === "sandbox";
@@ -106,7 +108,13 @@ export function UnattendedReadiness({ workspaceId }: { workspaceId: string }) {
           {enabling ? "…" : sandboxed ? "sandboxed" : "sandbox it"}
         </button>
       ) : null}
-      {confirming && <SandboxOffDialog onCancel={() => setConfirmFor(null)} onConfirm={() => confirmFor && void change(confirmFor, "none")} />}
+      {confirming && (
+        <SandboxOffDialog
+          endsFirstBuild={endsFirstBuild}
+          onCancel={() => setConfirmFor(null)}
+          onConfirm={() => confirmFor && void change(confirmFor, "none")}
+        />
+      )}
     </div>
   );
 }

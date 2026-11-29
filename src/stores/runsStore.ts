@@ -19,6 +19,8 @@ import { pushToast } from "../components/Toasts";
 import { labelForRole } from "../lib/stageMeta";
 import { gateKey, nextStages, withGuidance, withoutGuidance, type GateComment } from "../lib/gateComments";
 import { useGateCommentsStore } from "./gateCommentsStore";
+import { useFirstBuildStore } from "./firstBuildStore";
+import { firstBuildOnItsOwn } from "../lib/firstBuild";
 
 export const EMPTY_RUNS: Run[] = [];
 const EMPTY_ENTRIES: LiveEntry[] = [];
@@ -183,6 +185,9 @@ interface RunsState {
   abort: (runId: string) => Promise<void>;
   /** Turn off a plan-parked run's automatic resume (#731). */
   cancelPlanResume: (runId: string) => Promise<void>;
+  /** End a First build's posture ("Take it step by step", #1318): every
+   *  stage left waits for the director. A refusal is a toast. */
+  endFirstBuild: (runId: string) => Promise<void>;
   /** Stop the in-flight stage (fire-and-forget — run:// events carry the fallout). */
   stopStage: (runId: string) => Promise<void>;
   /** Ask the run to pause at its next stage boundary (parks the next stage). */
@@ -540,6 +545,13 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     inflightDetail.add(runId);
     try {
       const detail = await ipc.getRun(runId);
+      // Whether it is a First build that still runs on its own (#1318), for
+      // the Shield's dialog.
+      if (detail.run) {
+        useFirstBuildStore
+          .getState()
+          .note(runId, detail.run.workspaceId, firstBuildOnItsOwn(detail) && !TERMINAL.has(detail.run.status));
+      }
       set((s) => {
         const next: any = { detailByRun: { ...s.detailByRun, [runId]: detail } };
         if (detail.run) {
@@ -694,6 +706,15 @@ export const useRunsStore = create<RunsState>((set, get) => ({
 
   cancelPlanResume: async (runId) => {
     await ipc.cancelPlanResume(runId);
+    await get().refreshDetail(runId);
+  },
+
+  endFirstBuild: async (runId) => {
+    try {
+      await ipc.endFirstBuild(runId);
+    } catch (e) {
+      pushToast({ level: "error", title: "Couldn't take it step by step", body: String(e).split("\n")[0] });
+    }
     await get().refreshDetail(runId);
   },
 

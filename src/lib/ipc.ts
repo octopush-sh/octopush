@@ -461,6 +461,38 @@ export interface RunStage {
 export interface RunDetail {
   run: Run | null;
   stages: RunStage[];
+  /** The run is of the First build crew (#1318). Absent from older builds. */
+  firstBuild?: boolean;
+  /** `first_build` while the First build runs on its own; null once its
+   *  posture ended (or for any other run). */
+  posture?: string | null;
+  /** Decisions the First build made on its own, each counted once. */
+  autoDecisions?: number;
+  /** What the first-build boundary refused, each counted once. */
+  boundaryRefusals?: number;
+  /** The run's latest boundary proof, as journaled. */
+  boundaryProof?: BoundaryProofEntry | null;
+  /** How many files the project holds, read only while a First build
+   *  stage is halted; null when not read or past the count's cap. */
+  projectFiles?: number | null;
+}
+
+/** One check of a boundary proof (#1318): what it tried, and how it came out. */
+export interface BoundaryProbeEntry {
+  probe: string;
+  label: string;
+  outcome: "refused" | "allowed" | "unproven";
+  at: string;
+  detail?: string;
+}
+
+/** A boundary proof as the journal holds it (`kind: "boundary"`). */
+export interface BoundaryProofEntry {
+  kind: "boundary";
+  proven: boolean;
+  at: string;
+  profile: string | null;
+  probes: BoundaryProbeEntry[];
 }
 
 /** A hot-edit to a pending, not-yet-started run stage. Every field is
@@ -535,7 +567,7 @@ export type LiveEntry = LiveEntryHierarchy &
     | { kind: "text"; text: string }
     | { kind: "tool"; tool: string; hint: string }
     | { kind: "tool_result"; ok: boolean; detail: string }
-    | { kind: "notice"; text: string }
+    | { kind: "notice"; text: string; firstBuild?: "continued" | "refused" | "ended" }
   );
 
 export type FileReadResult =
@@ -1924,6 +1956,9 @@ export const ipc = {
     stageOverrides?: [number, string][],
     /** Per-position `api` | `cli`, from a connection's lineup (#1319). */
     stageSubstrates?: [number, StageSubstrate][],
+    /** `first_build`: the run starts as a First build (#1318), refused with
+     *  the reason when its posture can't hold. */
+    posture?: "first_build",
   ) =>
     invoke<string>("create_run", {
       workspaceId,
@@ -1933,7 +1968,12 @@ export const ipc = {
       linkedIssueKey: linkedIssueKey ?? null,
       stageOverrides: stageOverrides ?? null,
       stageSubstrates: stageSubstrates ?? null,
+      posture: posture ?? null,
     }),
+
+  /** End a First build's posture for good ("Take it step by step"): every
+   *  stage left waits for the director. False when it had none. */
+  endFirstBuild: (runId: string) => invoke<boolean>("end_first_build", { runId }),
 
   startRun: (runId: string, budgetUsd?: number | null) =>
     invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null }),
