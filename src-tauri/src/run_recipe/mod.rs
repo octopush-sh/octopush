@@ -3546,7 +3546,7 @@ mod tests {
         // A hidden character in a script, or in a settings file, is caught too.
         // Shown and confirmed every time, never kept; a script the line
         // reaches is refused outright.
-        let ws = tree(&[("package.json", r#"{"scripts":{"dev":"vite","lint":"eslint‮ ."}}"#)]);
+        let ws = tree(&[("package.json", r#"{"scripts":{"dev":"vite","lint":"eslint\u202e ."}}"#)]);
         let run = recipe_run(ws.path(), &page);
         assert_eq!(run.hidden, ["package.json has a script that holds a character that can hide what runs"]);
         assert!(!run.resolved() && risky_scripts(&run).is_none());
