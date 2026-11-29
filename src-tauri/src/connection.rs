@@ -301,7 +301,8 @@ pub struct KeyFact {
 /// What `GET /api/tags` on Ollama's loopback address said.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OllamaProbe {
-    /// The Ollama provider is off, or its base URL isn't on this Mac: never asked.
+    /// The Ollama provider is off, its base URL isn't on this Mac, or no
+    /// client that refuses redirects could be built: never asked.
     NotProbed,
     /// Nothing answered there.
     NotRunning { url: String },
@@ -428,8 +429,10 @@ pub async fn ask_ollama(base: &str, timeout: Duration) -> OllamaProbe {
     if crate::readiness::loopback_addr(base).is_none() {
         return OllamaProbe::NotProbed;
     }
+    // No client that refuses redirects: nothing is asked (fail closed).
+    let Some(client) = no_redirect_client(base) else { return OllamaProbe::NotProbed };
     let url = ollama_tags_url(base);
-    match no_redirect_client(base).get(&url).timeout(timeout).send().await {
+    match client.get(&url).timeout(timeout).send().await {
         Err(e) if e.is_timeout() => OllamaProbe::TimedOut { url },
         Err(_) => OllamaProbe::NotRunning { url },
         Ok(resp) => {
@@ -450,8 +453,9 @@ pub async fn ask_ollama(base: &str, timeout: Duration) -> OllamaProbe {
 /// builder (`tls::client_builder`), never following a redirect. A key would
 /// go along with one (reqwest drops only `Authorization` and cookies on a
 /// cross-host hop, and follows https to http), and a loopback answer could
-/// send detection off the Mac. No proxy for a server on this Mac.
-fn no_redirect_client(base: &str) -> reqwest::Client {
+/// send detection off the Mac. No proxy for a server on this Mac. `None`
+/// when no such client can be built: nothing is sent then (fail closed).
+fn no_redirect_client(base: &str) -> Option<reqwest::Client> {
     let local = crate::providers::is_loopback_base(base);
     let shape = |b: reqwest::ClientBuilder| {
         let b = b.redirect(reqwest::redirect::Policy::none()).connect_timeout(crate::tls::CONNECT_TIMEOUT);
@@ -461,11 +465,27 @@ fn no_redirect_client(base: &str) -> reqwest::Client {
             b
         }
     };
-    shape(crate::tls::client_builder()).build().unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "connection: could not build the hardened HTTP client; using reqwest's default TLS");
-        shape(reqwest::Client::builder()).build().unwrap_or_default()
-    })
+    first_built(shape(crate::tls::client_builder()), || shape(reqwest::Client::builder()))
 }
+
+/// The first of `primary` and `fallback` that builds; `None` when neither
+/// does. Never `reqwest::Client::default()`, which follows redirects.
+fn first_built(primary: reqwest::ClientBuilder, fallback: impl FnOnce() -> reqwest::ClientBuilder) -> Option<reqwest::Client> {
+    match primary.build() {
+        Ok(client) => Some(client),
+        Err(e) => {
+            tracing::warn!(error = %e, "connection: could not build the hardened HTTP client; trying reqwest's default TLS, still without redirects");
+            fallback()
+                .build()
+                .map_err(|e| tracing::warn!(error = %e, "connection: could not build a client that refuses redirects; nothing is sent"))
+                .ok()
+        }
+    }
+}
+
+/// Why a key check sent nothing: no client that refuses redirects could be
+/// built ([`no_redirect_client`]).
+pub const NO_CLIENT_REASON: &str = "couldn't build a client that refuses redirects, so nothing was sent";
 
 /// `claude --version`, `codex --version` and `git --version`, in parallel,
 /// each bounded by `CHECK_TIMEOUT`. Blocking: call it off the async runtime.
@@ -963,7 +983,9 @@ async fn bounded_text(resp: reqwest::Response, cap: usize) -> String {
 /// may go to ([`key_target`]).
 pub async fn check_key(target: &KeyTarget, key: &str, timeout: Duration) -> KeyCheck {
     let key = key.trim();
-    let client = no_redirect_client(&target.base);
+    let Some(client) = no_redirect_client(&target.base) else {
+        return KeyCheck { verdict: KeyVerdict::Unchecked, reason: Some(NO_CLIENT_REASON.into()), status: None, saved: false };
+    };
     let mut req = client.get(models_url(&target.protocol, &target.base)).timeout(timeout);
     req = if target.protocol == "anthropic" {
         req.header("x-api-key", key).header("anthropic-version", "2023-06-01")
@@ -1810,6 +1832,30 @@ mod tests {
             assert_eq!(got.reason.as_deref(), Some("HTTP 302: a redirect, not followed with a key"));
         }
         assert!(!was_asked(elsewhere_seen, Duration::from_millis(500)).await, "the key went along with a redirect");
+    }
+
+    /// A builder that can't build: a TLS backend reqwest doesn't know.
+    fn unbuildable() -> reqwest::ClientBuilder {
+        reqwest::Client::builder().tls_backend_preconfigured(0_u8)
+    }
+
+    #[tokio::test]
+    async fn no_client_that_follows_redirects_is_ever_the_fallback() {
+        assert!(unbuildable().build().is_err(), "the test needs a builder that fails");
+        // Both fail: none, never reqwest's default client (which follows redirects).
+        assert!(first_built(unbuildable(), unbuildable).is_none());
+        // The hardened one fails: the fallback is shaped the same way, so it
+        // still refuses the redirect.
+        let no_redirects = || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy();
+        let client = first_built(unbuildable(), no_redirects).expect("the fallback builds");
+        let (elsewhere, elsewhere_seen) = serve(vec![http("200 OK", "{}")]).await;
+        let (addr, _seen) = serve(vec![redirect(&format!("http://127.0.0.1:{}/", elsewhere.port()))]).await;
+        let resp = client.get(format!("http://127.0.0.1:{}/", addr.port())).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 302);
+        assert!(!was_asked(elsewhere_seen, Duration::from_millis(300)).await);
+        // The real one builds, for a server on this Mac and a remote one.
+        assert!(no_redirect_client("http://127.0.0.1:11434").is_some());
+        assert!(no_redirect_client("https://api.anthropic.com").is_some());
     }
 
     #[test]

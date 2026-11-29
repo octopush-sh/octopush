@@ -11,6 +11,7 @@ import {
   type CheckpointOptions,
   type RunStagePatch,
   type AnswerSource,
+  type StageSubstrate,
 } from "../lib/ipc";
 import { useUpgradeStore } from "./upgradeStore";
 import { isUpgradeRequired } from "../lib/upgradeError";
@@ -33,6 +34,9 @@ export interface LauncherPrefill {
   pipelineId: string;
   /** [stage position, agent model] for every stage of the source run. */
   overrides: [number, string][];
+  /** [stage position, substrate] from a connection's lineup (#1319): the
+   *  launcher runs those stages on that substrate. Absent = the crew's own. */
+  substrates?: [number, StageSubstrate][];
   /** When set, only THIS workspace's launcher may consume the prefill — a
    *  prefill parked while another workspace's launcher mounts must never
    *  leak someone else's brief into it. Absent = any launcher (legacy). */
@@ -130,6 +134,7 @@ interface RunsState {
     stageOverrides: [number, string][],
     linkedIssueKey?: string,
     budgetUsd?: number | null,
+    stageSubstrates?: [number, StageSubstrate][],
   ) => Promise<void>;
   /** Start a STAGED (draft) run — e.g. one authored by octopush-mcp for the
    *  user to launch from DIRECT. Unlike `begin`, there is nothing to create,
@@ -556,11 +561,11 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     }
   },
 
-  begin: async (workspaceId, pipelineId, task, stageOverrides, linkedIssueKey, budgetUsd) => {
+  begin: async (workspaceId, pipelineId, task, stageOverrides, linkedIssueKey, budgetUsd, stageSubstrates) => {
     if (beginningWs.has(workspaceId)) return; // guard against double-click double-start
     beginningWs.add(workspaceId);
     try {
-      const runId = await ipc.createRun(workspaceId, pipelineId, task, undefined, linkedIssueKey, stageOverrides);
+      const runId = await ipc.createRun(workspaceId, pipelineId, task, undefined, linkedIssueKey, stageOverrides, stageSubstrates);
       try {
         await ipc.startRun(runId, budgetUsd ?? null);
       } catch (e) {

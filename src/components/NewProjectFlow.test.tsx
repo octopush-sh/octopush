@@ -42,8 +42,16 @@ vi.mock("../lib/ipc", () => ({
     openProject: openProjectMock,
     saveGitCredentials: saveGitCredentialsMock,
     getSettings: getSettingsMock,
+    listModels: vi.fn().mockResolvedValue([]),
+    // Connected to a key Octopush holds (#1319): genesis may proceed.
+    detectConnections: vi.fn().mockResolvedValue({
+      providers: [],
+      active: { id: "anthropic-key", model: null, unattendedCapable: true },
+      git: "found",
+    }),
   },
 }));
+vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
 // Mock the tauri dialog plugin
 const openDialogMock = vi.fn();
@@ -130,7 +138,7 @@ describe("NewProjectFlow — Step I (type selection)", () => {
     // (it would make the backend scaffold at a relative/cwd path).
     fireEvent.change(screen.getByDisplayValue("~/Octopush"), { target: { value: "" } });
     fireEvent.click(screen.getByText("Set a crew on it"));
-    expect(onGenesis).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onGenesis).toHaveBeenCalledTimes(1));
     const [prompt, name, location] = onGenesis.mock.calls[0];
     expect(prompt).toBe("a todo cli in rust");
     expect(name).toBe("todo-cli-rust");
