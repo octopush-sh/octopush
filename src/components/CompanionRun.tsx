@@ -2,6 +2,7 @@ import { useRef } from "react";
 import { GitCompare, Maximize2 } from "lucide-react";
 import type { FileChange, GitStatus, SessionUsage } from "../lib/types";
 import { useTerminalsStore } from "../stores/terminalsStore";
+import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useSessionUsage } from "../hooks/useSessionUsage";
 import { useMissionLogbook } from "../hooks/useMissionLogbook";
 import { fmtHours } from "../lib/logbook";
@@ -73,6 +74,7 @@ export function CompanionRun({
           of its own: the one above it belongs to Context and folds with it. */}
       <div className="flex flex-col">
         <ChangesSection
+          workspaceId={workspaceId}
           gitStatus={gitStatus}
           stats={changeStats}
           ahead={ahead}
@@ -200,12 +202,14 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
 // ─── Changes ──────────────────────────────────────────────────────
 
 function ChangesSection({
+  workspaceId,
   gitStatus,
   stats,
   ahead: aheadOfBase,
   onJumpToFile,
   onReadDiff,
 }: {
+  workspaceId: string;
   gitStatus: GitStatus | null;
   stats: ChangeStats;
   ahead: CommitsAhead | null;
@@ -267,17 +271,30 @@ function ChangesSection({
             </span>
           </div>
         )}
-        {readable && onReadDiff && (
+        <div className="mt-2.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+          {readable && onReadDiff && (
+            <button
+              type="button"
+              onClick={onReadDiff}
+              data-tour="companion-run-read-diff"
+              title="Open Review"
+              className="octo-fade-in rounded font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            >
+              Read the diff
+            </button>
+          )}
+          {/* What the workspace builds, run or previewed (#1310). Sage, so
+              the section keeps one brass link. */}
           <button
             type="button"
-            onClick={onReadDiff}
-            data-tour="companion-run-read-diff"
-            title="Open Review"
-            className="octo-fade-in mt-2.5 rounded font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            onClick={() => useRunRecipeStore.getState().open(workspaceId)}
+            data-tour="companion-run-open-it"
+            title="Run or preview what this workspace builds"
+            className="octo-fade-in rounded font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
           >
-            Read the diff
+            Open it
           </button>
-        )}
+        </div>
       </div>
     </CompanionSection>
   );
