@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate } from "../lib/ipc";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import { repoHooksItems, repoHooksLine, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
@@ -50,6 +50,9 @@ interface Props {
     task: string,
     stageOverrides: [number, string][],
     budgetUsd: number | null,
+    /** Per-position substrates a connection's lineup gave the crew (#1319),
+     *  only where they differ from the crew's own; absent when none do. */
+    stageSubstrates?: [number, StageSubstrate][],
   ) => void;
   executingRun: boolean;
   onEditPipeline: (pipelineId: string | null) => void;
@@ -91,6 +94,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const [task, setTask] = useState(defaultTask);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Record<number, string>>({});
+  // A connection's lineup (#1319), from the genesis/first-run prefill: the
+  // substrate each stage runs on. Reset with the overrides.
+  const [substrates, setSubstrates] = useState<Record<number, StageSubstrate>>({});
   const [budgetText, setBudgetText] = useState("");
   const [showIssuePicker, setShowIssuePicker] = useState(false);
   const [estimate, setEstimate] = useState<RunEstimate | null>(null);
@@ -127,7 +133,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       // The selection is being REPLACED (first load, or the selected pipeline
       // was deleted externally) — position-keyed overrides must not carry
       // onto a different pipeline's stages.
-      setOverrides({});
+      setOverrides({}); setSubstrates({});
     }
   }, [pipelines, selectedId, missionIntent]);
   // "Run it again" (R3): consume the one-shot launcher prefill once the pipeline
@@ -149,6 +155,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     if (pipelines.some((p) => p.pipeline.id === prefill.pipelineId)) {
       setSelectedId(prefill.pipelineId);
       setOverrides(Object.fromEntries(prefill.overrides));
+      setSubstrates(Object.fromEntries(prefill.substrates ?? []));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- consume exactly once per prefill
   }, [loaded, pendingPrefill]);
@@ -161,8 +168,13 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setEstimateFailed(false);
     const tuples: [number, string][] = Object.entries(overrides)
       .map(([pos, model]) => [Number(pos), model] as [number, string]);
+    const subs: [number, StageSubstrate][] = Object.entries(substrates)
+      .map(([pos, sub]) => [Number(pos), sub] as [number, StageSubstrate]);
     let cancelled = false;
-    ipc.estimateRunCost(selectedId, tuples.length > 0 ? tuples : undefined)
+    const estimating = subs.length > 0
+      ? ipc.estimateRunCost(selectedId, tuples.length > 0 ? tuples : undefined, subs)
+      : ipc.estimateRunCost(selectedId, tuples.length > 0 ? tuples : undefined);
+    estimating
       .then((e) => { if (!cancelled) setEstimate(e); })
       // The kept figure priced the previous models — never leave it standing.
       .catch(() => {
@@ -171,9 +183,14 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
         setEstimateFailed(true);
       });
     return () => { cancelled = true; };
-  }, [selectedId, overrides]);
+  }, [selectedId, overrides, substrates]);
 
   const selected: PipelineWithStages | undefined = pipelines.find((p) => p.pipeline.id === selectedId);
+  // The stages as they will run: a connection's substrate in place of the crew's own.
+  const effectiveStages = useMemo(
+    () => (selected?.stages ?? []).map((s) => (substrates[s.position] ? { ...s, substrate: substrates[s.position] } : s)),
+    [selected, substrates],
+  );
 
   // Crews committed under .octopush/crews/, re-read each time the launcher opens.
   const [repoCrews, setRepoCrews] = useState<RepoCrew[]>([]);
@@ -215,16 +232,16 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   useEffect(() => {
     const prev = prevSig.current;
     if (prev.id === selectedId && prev.sig !== null && stageSig !== null && prev.sig !== stageSig) {
-      setOverrides({});
+      setOverrides({}); setSubstrates({});
     }
     prevSig.current = { id: selectedId, sig: stageSig };
   }, [selectedId, stageSig]);
   // Preflight: a crew with a Claude Code CLI stage on an old CLI gets an
   // amber note under the foot. Informational only — it never gates Begin.
-  const usesClaudeCode = !!selected && crewUsesClaudeCode(selected.stages, overrides);
+  const usesClaudeCode = !!selected && crewUsesClaudeCode(effectiveStages, overrides);
   // Every model that will run on Claude Code, escalations included — a Codex
   // stage escalating to a Claude model still needs the version read below.
-  const claudeModels = selected ? crewClaudeModels(selected.stages, overrides) : [];
+  const claudeModels = selected ? crewClaudeModels(effectiveStages, overrides) : [];
   const claudeModelsKey = claudeModels.join("\n");
   const needsCliVersion = usesClaudeCode || claudeModels.length > 0;
   const [cli, setCli] = useState<ClaudeCliVersion | null>(null);
@@ -266,7 +283,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   }, [knownBad, claudeModelsKey]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
-  const usesCodex = !!selected && crewUsesCodex(selected.stages, overrides);
+  const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
   const [codexTrust, setCodexTrust] = useState<CodexTrustNote | null>(null);
   useEffect(() => {
     setCodexTrust(null);
@@ -308,11 +325,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const skillShellOpt = usesClaudeCode && (skillShellOff || (repoHooks?.skillShells.length ?? 0) > 0);
   const sandboxed = execIsolation === "sandbox" || gitIsolation === "readonly";
   // An Action stage on Codex outside a sandboxed mission can't commit.
-  const codexCommitLine = selected ? codexCommitNote(selected.stages, overrides, roles, execIsolation) : null;
+  const codexCommitLine = selected ? codexCommitNote(effectiveStages, overrides, roles, execIsolation) : null;
   // A read-only Codex stage in a sandboxed (or readonly) mission is refused
   // at launch: Codex's own read-only sandbox can't run inside Octopush's.
   const codexReadOnlyLine = selected
-    ? codexReadOnlySandboxNote(selected.stages, overrides, roles, execIsolation, gitIsolation)
+    ? codexReadOnlySandboxNote(effectiveStages, overrides, roles, execIsolation, gitIsolation)
     : null;
 
   const estimateRange = estimate ? estimateRangeText(estimate) : "";
@@ -333,9 +350,28 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const beacon =
     beaconAnchor({ run: null, blockedStage: null, runningStage: null, launcherReady: ready })?.kind === "launcher";
 
+  // A connection's lineup changed where stages run: say so under the crew.
+  const changedSubstrates = selected
+    ? selected.stages.filter((s) => substrates[s.position] && substrates[s.position] !== s.substrate).length
+    : 0;
+  const connectionLine = !selected || changedSubstrates === 0
+    ? null
+    : effectiveStages.every((s) => s.substrate === "cli")
+      ? "every stage runs on the CLI, as your connection does"
+      : `${changedSubstrates} of ${selected.stages.length} stages run as your connection does`;
+
+  const substrateTuples = (): [number, StageSubstrate][] =>
+    selected
+      ? selected.stages
+          .filter((s) => substrates[s.position] && substrates[s.position] !== s.substrate)
+          .map((s) => [s.position, substrates[s.position]] as [number, StageSubstrate])
+      : [];
+
   const beginNow = () => {
     if (!ready || !selected) return;
-    onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText));
+    const subs = substrateTuples();
+    if (subs.length > 0) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs);
+    else onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText));
   };
 
   return (
@@ -411,7 +447,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   // A selection change keeps overrides by design (stageSig
                   // effect skips it) — but a stale position-keyed override
                   // from the PREVIOUS crew must not retarget onto this one.
-                  setOverrides({});
+                  setOverrides({}); setSubstrates({});
                 } else {
                   pushToast({
                     level: "warning",
@@ -477,7 +513,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   <PipelineTicket
                     pipeline={p}
                     selected={p.pipeline.id === selectedId}
-                    onSelect={() => { setSelectedId(p.pipeline.id); setOverrides({}); }}
+                    onSelect={() => { setSelectedId(p.pipeline.id); setOverrides({}); setSubstrates({}); }}
                     onEdit={() => onEditPipeline(p.pipeline.id)}
                   />
                 </div>
@@ -510,10 +546,15 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 )}
                 <StageFlow
                   key={selected.pipeline.id}
-                  stages={selected.stages}
+                  stages={effectiveStages}
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
                 />
+                {connectionLine && (
+                  <p className="octo-fade-in mt-2 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">
+                    {connectionLine}
+                  </p>
+                )}
               </div>
             )}
           </div>
