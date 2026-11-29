@@ -509,6 +509,11 @@ pub fn catalog() -> Option<Arc<crate::provider_router::ProviderRouter>> {
 /// names a **local** catalog provider is free even when the model itself is
 /// not listed. Then the builtin table; `None` means genuinely unknown.
 ///
+/// A catalog entry marked `unpriced` (a model the connect panel added for a
+/// server off this Mac, or one given a key, before Settings › Models sets
+/// its prices) is `None`: its `$0` columns mean "not set", so it shows and
+/// books as unpriced, never as free (VISION §3.2).
+///
 /// A catalog entry with a `$0` cache-write price but a non-zero input price
 /// (a user-added model: Settings → Models saves `cacheCreationCostPerM: 0`)
 /// prices its cache writes at the input rate, the way OpenAI-compatible
@@ -519,6 +524,9 @@ pub fn catalog() -> Option<Arc<crate::provider_router::ProviderRouter>> {
 pub fn prices_in(router: Option<&crate::provider_router::ProviderRouter>, model: &str) -> Option<ModelPrices> {
     if let Some(router) = router {
         if let Some((_, mi)) = router.find_model(model) {
+            if mi.unpriced {
+                return None;
+            }
             let write_per_m = effective_write_per_m(mi.input_cost_per_m, mi.cache_creation_cost_per_m);
             return Some(ModelPrices {
                 input_per_m: mi.input_cost_per_m,

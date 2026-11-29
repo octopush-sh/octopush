@@ -5754,6 +5754,8 @@ pub async fn refresh_pricing(state: State<'_, AppState>) -> AppResult<RefreshPri
             if let Some(entry) = prices.get(&model.id) {
                 model.input_cost_per_m = entry.input_cost_per_token * 1_000_000.0;
                 model.output_cost_per_m = entry.output_cost_per_token * 1_000_000.0;
+                // A price now set: a model the connect panel left unpriced has one.
+                model.unpriced = false;
                 if entry.cache_read_input_token_cost > 0.0 {
                     model.cache_read_cost_per_m = entry.cache_read_input_token_cost * 1_000_000.0;
                 }
@@ -6388,7 +6390,7 @@ pub async fn check_provider_key(
 ///
 /// Ollama with a model the catalog can't place on it gets that model added
 /// to Ollama's entry (`connection::list_model`), so the crew's stages route
-/// to it.
+/// to it; never one another provider lists by that id.
 #[tauri::command]
 pub async fn choose_connection(state: State<'_, AppState>, connection: Option<String>, model: Option<String>) -> AppResult<()> {
     use crate::connection::ConnectionId;
@@ -6412,7 +6414,7 @@ pub async fn choose_connection(state: State<'_, AppState>, connection: Option<St
         let mut list: Vec<crate::provider_router::ProviderConfig> =
             state.router.lock().list_providers().into_iter().cloned().collect();
         let placed = state.router.lock().find_model(m).is_some_and(|(p, _)| p.name == "ollama");
-        if !placed && crate::connection::list_model(&mut list, "ollama", m) {
+        if !placed && crate::connection::list_model(&mut list, "ollama", m).map_err(AppError::Other)? {
             apply_provider_catalog(&state, &list)?;
         }
     }
@@ -6422,7 +6424,8 @@ pub async fn choose_connection(state: State<'_, AppState>, connection: Option<St
 /// The connect panel's OpenAI-compatible form: add a provider for the server
 /// at `base_url` that runs `model`, with `key` when it takes one
 /// (`connection::compatible_plan`: a key only over https or to this Mac, no
-/// key only for a server on this Mac). A key is checked against the
+/// key only for a server on this Mac; `compatible_model_free`: a model id no
+/// provider lists yet). A key is checked against the
 /// server's model list first (`check_key`, built from the provider being
 /// added, so it goes only where its calls will); refused, nothing is added.
 /// Otherwise the provider is added through `save_providers`' path, the key
@@ -6449,6 +6452,9 @@ pub async fn add_compatible_connection(
             .collect()
     };
     let plan = crate::connection::compatible_plan(&base_url, key.is_some(), &model, &taken(&providers())).map_err(AppError::Other)?;
+    // Never an id another provider lists: the added server would take its
+    // calls and prices (an OpenAI key's `gpt-4o` stages, at no price).
+    crate::connection::compatible_model_free(&providers(), &plan.model).map_err(AppError::Other)?;
     let provider = crate::connection::compatible_provider(&plan);
     let check = match &key {
         Some(k) => {
@@ -6466,6 +6472,7 @@ pub async fn add_compatible_connection(
     if list.iter().any(|p| p.name.eq_ignore_ascii_case(&plan.name)) {
         return Err(AppError::Other(format!("A provider named {} was just added. Try again.", plan.name)));
     }
+    crate::connection::compatible_model_free(&list, &plan.model).map_err(AppError::Other)?;
     list.push(provider);
     apply_provider_catalog(&state, &list)?;
     if let Some(k) = &key {

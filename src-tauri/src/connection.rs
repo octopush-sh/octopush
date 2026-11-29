@@ -900,12 +900,14 @@ pub struct KeyTarget {
 }
 
 /// Whether a key may be sent to `base`: over https, or over http only to
-/// this Mac (`providers::is_loopback_base`). Anything else, a URL without a
-/// scheme included, is refused before a request is built.
+/// `localhost`, `127.0.0.1` or `::1` (`providers::is_loopback_literal`). A
+/// `*.localhost` name is resolved through DNS, so plain http to it could
+/// carry the key anywhere DNS answers. Anything else, a URL without a scheme
+/// included, is refused before a request is built.
 pub fn key_may_go_to(base: &str) -> bool {
     match reqwest::Url::parse(base.trim()) {
         Ok(url) if url.scheme() == "https" => true,
-        Ok(url) if url.scheme() == "http" => crate::providers::is_loopback_base(base),
+        Ok(url) if url.scheme() == "http" => crate::providers::is_loopback_literal(base),
         _ => false,
     }
 }
@@ -1148,7 +1150,9 @@ pub fn compatible_plan(base_url: &str, has_key: bool, model: &str, taken: &[Stri
     if url.query().is_some() || url.fragment().is_some() {
         return Err("A base URL has no ? or # part.".into());
     }
-    let on_this_mac = crate::providers::is_loopback_base(&base);
+    // `localhost`, `127.0.0.1` or `::1` only: a `*.localhost` name goes
+    // wherever DNS sends it, so here it is a server off this Mac.
+    let on_this_mac = crate::providers::is_loopback_literal(&base);
     if has_key && !key_may_go_to(&base) {
         return Err("Octopush sends a key only over https, or to this Mac.".into());
     }
@@ -1175,9 +1179,12 @@ pub fn compatible_plan(base_url: &str, has_key: bool, model: &str, taken: &[Stri
     Ok(CompatiblePlan { name, base, local: !has_key, model: model.to_string() })
 }
 
-/// A catalog entry for a model the user named, not one Octopush ships: no
-/// prices (Settings › Models sets them), tools assumed (a crew needs them),
-/// the 200,000-token context Settings' model dialog starts from.
+/// A catalog entry for a model the user named, not one Octopush ships: tools
+/// assumed (a crew needs them), the 200,000-token context Settings' model
+/// dialog starts from. On a `local` provider (a model server on this Mac that
+/// takes no key) it is free; anywhere else it has no price (`unpriced`), so
+/// the estimate and the ledger say unpriced, never `$0`, until Settings ›
+/// Models sets its prices (VISION §3.2).
 pub fn named_model(id: &str, local: bool) -> crate::provider_router::ModelInfo {
     crate::provider_router::ModelInfo {
         id: id.to_string(),
@@ -1192,6 +1199,42 @@ pub fn named_model(id: &str, local: bool) -> crate::provider_router::ModelInfo {
         tags: if local { vec!["local".into()] } else { Vec::new() },
         superseded_by: None,
         max_output: None,
+        unpriced: !local,
+    }
+}
+
+/// The provider other than `except` that already lists `model` (ids compared
+/// without case): one in `list`, the live catalog, else a builtin. A model
+/// the panel adds under an id another provider lists would take that
+/// provider's calls and prices, or lose its own to it:
+/// `ProviderRouter::find_model` returns the first provider that lists an id,
+/// the user's own before the builtins, so a server added with `gpt-4o` would
+/// run, and price, every OpenAI-key crew's `gpt-4o` stages. Pure.
+pub fn model_listed_elsewhere(list: &[ProviderConfig], except: &str, model: &str) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let mut builtins: Vec<ProviderConfig> = builtin_providers().into_values().collect();
+    builtins.sort_by(|a, b| a.name.cmp(&b.name));
+    list.iter()
+        .chain(builtins.iter())
+        .filter(|p| p.name != except)
+        .find(|p| p.models.iter().any(|m| m.id.trim().eq_ignore_ascii_case(model)))
+        .map(|p| p.name.clone())
+}
+
+/// Why `model` can't be added beside the one `owner` lists.
+fn model_taken_line(model: &str, owner: &str) -> String {
+    format!("Octopush already has a model named {}, from {owner}, and a second by that name would take its calls.", model.trim())
+}
+
+/// The OpenAI-compatible form's model must be one no provider lists yet
+/// ([`model_listed_elsewhere`]); else the line the form shows. Pure.
+pub fn compatible_model_free(list: &[ProviderConfig], model: &str) -> Result<(), String> {
+    match model_listed_elsewhere(list, "", model) {
+        Some(owner) => Err(format!("{} Add this server in Settings › Models instead.", model_taken_line(model, &owner))),
+        None => Ok(()),
     }
 }
 
@@ -1212,16 +1255,21 @@ pub fn compatible_provider(plan: &CompatiblePlan) -> ProviderConfig {
 
 /// Add `model` to `provider`'s catalog entry in `list` when that entry
 /// lacks it, so a crew's API stages can route to it (a stage's model is
-/// found through the catalog). `true` when the list changed. Pure.
-pub fn list_model(list: &mut [ProviderConfig], provider: &str, model: &str) -> bool {
+/// found through the catalog). `Ok(true)` when the list changed; an error
+/// when another provider already lists that id ([`model_listed_elsewhere`]),
+/// as the two would take each other's calls. Pure.
+pub fn list_model(list: &mut [ProviderConfig], provider: &str, model: &str) -> Result<bool, String> {
     let model = model.trim();
-    let Some(p) = list.iter_mut().find(|p| p.name == provider) else { return false };
-    if model.is_empty() || p.models.iter().any(|m| m.id == model) {
-        return false;
+    let Some(at) = list.iter().position(|p| p.name == provider) else { return Ok(false) };
+    if model.is_empty() || list[at].models.iter().any(|m| m.id == model) {
+        return Ok(false);
     }
-    let local = p.local;
-    p.models.push(named_model(model, local));
-    true
+    if let Some(owner) = model_listed_elsewhere(list, provider, model) {
+        return Err(model_taken_line(model, &owner));
+    }
+    let local = list[at].local;
+    list[at].models.push(named_model(model, local));
+    Ok(true)
 }
 
 // ─── Lineup (pure) ─────────────────────────────────────────────────────────
@@ -2235,6 +2283,15 @@ mod tests {
         for refused in ["http://api.example.com/v1", "http://192.168.1.10:1234/v1", "api.example.com", "ftp://api.example.com", "", "http://localhost.example.com"] {
             assert!(!key_may_go_to(refused), "{refused:?}");
         }
+        // Over http, only `localhost`, `127.0.0.1` and `::1`, however written:
+        // a `*.localhost` name is resolved through DNS, so a key in cleartext
+        // could go wherever it answers.
+        for ok in ["http://LOCALHOST:4000/v1", "http://127.1:8000", "http://[0:0:0:0:0:0:0:1]:8080", "https://x.localhost:8443"] {
+            assert!(key_may_go_to(ok), "{ok}");
+        }
+        for refused in ["http://x.localhost:8080", "http://ollama.localhost:11434/v1", "http://localhost.:4000", "http://127.0.0.2:8080", "http://[::ffff:127.0.0.1]:8080"] {
+            assert!(!key_may_go_to(refused), "{refused:?}");
+        }
         let providers = crate::provider_router::default_providers_list();
         let plain: HashMap<String, String> = [("openai".to_string(), "http://api.example.com/v1".to_string())].into_iter().collect();
         let err = key_target(&providers, &plain, "openai").unwrap_err();
@@ -2491,6 +2548,82 @@ mod tests {
         assert!(est.per_stage.iter().all(|s| s.low_usd.is_none() && s.high_usd.is_none()), "unknown, never $0");
     }
 
+    #[test]
+    fn a_keyed_servers_model_is_unpriced_in_the_estimate_and_a_keyless_local_ones_free() {
+        use crate::orchestrator::cost::{estimate_run, StagePlan, TokenSample};
+        use crate::token_engine::{prices_in, ModelPrices};
+        // The form's two kinds of server: one given a key, whose prices
+        // Octopush doesn't know (off this Mac, or a gateway on it), and a
+        // keyless one on this Mac, which is free.
+        let keyed = compatible_plan("https://api.example.com/v1", true, "my-model", &[]).unwrap();
+        let gateway = compatible_plan("http://127.0.0.1:4000/v1", true, "gw-model", &[]).unwrap();
+        let on_mac = compatible_plan("http://localhost:1234/v1", false, "local-model", &[]).unwrap();
+        let mut map = builtin_providers();
+        for plan in [&keyed, &gateway, &on_mac] {
+            let p = compatible_provider(plan);
+            assert_eq!(p.models[0].unpriced, !plan.local, "{}", plan.name);
+            map.insert(p.name.clone(), p);
+        }
+        let router = ProviderRouter::from_map(map);
+        assert_eq!(prices_in(Some(&router), "my-model"), None, "no price, never $0");
+        assert_eq!(prices_in(Some(&router), "gw-model"), None);
+        assert_eq!(prices_in(Some(&router), "local-model"), Some(ModelPrices::FREE));
+        let price = |m: &str| prices_in(Some(&router), m);
+        let stages = crew("Feature Factory");
+        let estimate = |model: &str| {
+            let plan: Vec<StagePlan> = lineup(ConnectionId::Compatible, &stages, &builtin(), &HashMap::new(), Some(model))
+                .unwrap()
+                .iter()
+                .map(|c| StagePlan {
+                    position: c.position,
+                    role: "implement".into(),
+                    effort: None,
+                    model: c.model.clone(),
+                    samples: vec![],
+                    prior: TokenSample { input: 4000, output: 1000, ..Default::default() },
+                })
+                .collect();
+            estimate_run(&plan, &price, None)
+        };
+        let est = estimate("my-model");
+        assert_eq!(est.unpriced_stages, stages.len());
+        assert_eq!(est.unpriced_models, ["my-model"]);
+        assert!(est.per_stage.iter().all(|s| s.low_usd.is_none() && s.high_usd.is_none()), "unpriced, never $0");
+        let free = estimate("local-model");
+        assert_eq!(free.unpriced_stages, 0);
+        assert!(free.per_stage.iter().all(|s| s.low_usd == Some(0.0) && s.high_usd == Some(0.0)), "free, and priced as such");
+    }
+
+    #[test]
+    fn the_form_never_adds_a_model_another_provider_lists() {
+        let list = crate::provider_router::default_providers_list();
+        // A builtin id, in any case: the added server would take an OpenAI
+        // (or Claude, or DeepSeek) key's calls for it, at no price.
+        for (id, owner) in [("gpt-4o", "openai"), (" GPT-4o ", "openai"), ("claude-sonnet-5-5", "anthropic"), ("deepseek-chat", "deepseek")] {
+            let err = compatible_model_free(&list, id).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "Octopush already has a model named {}, from {owner}, and a second by that name would take its calls. Add this server in Settings › Models instead.",
+                    id.trim()
+                )
+            );
+        }
+        // A builtin still counts when the stored list lacks its provider.
+        let without: Vec<ProviderConfig> = list.iter().filter(|p| p.name != "openai").cloned().collect();
+        assert!(compatible_model_free(&without, "gpt-4o").unwrap_err().contains("from openai"));
+        // So does a model a provider the user added lists.
+        let mut mine = list.clone();
+        mine.push(compatible_provider(&compatible_plan("https://api.example.com/v1", true, "my-model", &[]).unwrap()));
+        assert!(compatible_model_free(&mine, "my-model").unwrap_err().contains("from example.com"));
+        assert_eq!(compatible_model_free(&mine, "my-other-model"), Ok(()));
+        assert_eq!(compatible_model_free(&mine, "  "), Ok(()), "the plan says a model is missing");
+        // Refused, the builtin keeps its calls and its price.
+        let router = ProviderRouter::from_map(mine.into_iter().map(|p| (p.name.clone(), p)).collect());
+        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "openai");
+        assert!(crate::token_engine::prices_in(Some(&router), "gpt-4o").is_some_and(|p| p.input_per_m > 0.0));
+    }
+
     // ─── An OpenAI-compatible server, added from the panel ────────────────
 
     #[test]
@@ -2507,6 +2640,10 @@ mod tests {
         let keyed = compatible_plan("http://127.0.0.1:8000/v1", true, "qwen", &none).unwrap();
         assert_eq!((keyed.name.as_str(), keyed.local), ("localhost-8000", false));
         assert!(compatible_plan("http://[::1]:8080", false, "qwen", &none).is_ok());
+        // A `*.localhost` name goes where DNS sends it: off this Mac, so it
+        // takes no key over http and isn't keyless either.
+        assert!(compatible_plan("http://x.localhost:8080/v1", true, "qwen", &none).unwrap_err().contains("only over https, or to this Mac"));
+        assert!(compatible_plan("http://x.localhost:8080/v1", false, "qwen", &none).unwrap_err().contains("needs its API key"));
 
         let refused = |base: &str, key: bool, model: &str| compatible_plan(base, key, model, &none).unwrap_err();
         assert!(refused("http://gpu-box.example:8000/v1", true, "m").contains("only over https, or to this Mac"));
@@ -2553,14 +2690,21 @@ mod tests {
     fn a_chosen_model_is_listed_once_so_its_stages_route() {
         let mut list = crate::provider_router::default_providers_list();
         let before = list.iter().find(|p| p.name == "ollama").unwrap().models.len();
-        assert!(list_model(&mut list, "ollama", "mistral-small:24b"));
-        assert!(!list_model(&mut list, "ollama", "mistral-small:24b"), "already listed");
-        assert!(!list_model(&mut list, "ollama", "  "));
-        assert!(!list_model(&mut list, "no-such-provider", "m"));
+        assert_eq!(list_model(&mut list, "ollama", "mistral-small:24b"), Ok(true));
+        assert_eq!(list_model(&mut list, "ollama", "mistral-small:24b"), Ok(false), "already listed");
+        assert_eq!(list_model(&mut list, "ollama", "  "), Ok(false));
+        assert_eq!(list_model(&mut list, "no-such-provider", "m"), Ok(false));
+        // Never an id another provider lists, in any case: the two would take
+        // each other's calls (and an OpenAI key's gpt-4o stages would run free).
+        for id in ["gpt-4o", "GPT-4o", "deepseek-chat"] {
+            let err = list_model(&mut list, "ollama", id).unwrap_err();
+            assert!(err.starts_with(&format!("Octopush already has a model named {id}, from ")), "{err}");
+        }
         let ollama = list.iter().find(|p| p.name == "ollama").unwrap();
         assert_eq!(ollama.models.len(), before + 1);
         let added = ollama.models.last().unwrap();
         assert_eq!((added.id.as_str(), added.input_cost_per_m, added.supports_tools), ("mistral-small:24b", 0.0, true));
+        assert!(!added.unpriced, "a model on Ollama is free, and priced as such");
         crate::provider_router::validate_providers(&list).unwrap();
         // Without it, the builtin catalog couldn't place it (not even by its
         // base name, as it places `qwen2.5-coder:7b`).

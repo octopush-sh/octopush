@@ -505,7 +505,9 @@ function ModelRow({
   // comparing providers, not a live cost estimator. The inline preview
   // below the chat input handles "what does THIS prompt cost?" because
   // there you can edit text and see the number update in place.
-  const meta = `${formatCost(model.inputCostPerM)}/${formatCost(model.outputCostPerM)} · ${formatContextTokens(model.maxContext)} ctx`;
+  // A model Octopush has no price for reads "unpriced", never "free/free".
+  const rates = model.unpriced ? "unpriced" : `${formatCost(model.inputCostPerM)}/${formatCost(model.outputCostPerM)}`;
+  const meta = `${rates} · ${formatContextTokens(model.maxContext)} ctx`;
 
   return (
     <button

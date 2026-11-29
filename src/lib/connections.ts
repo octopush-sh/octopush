@@ -202,9 +202,10 @@ export function ollamaNote(o: OllamaOffer): string | null {
 /** The OpenAI-compatible form's base URL hint (AddProviderDialog's step 2). */
 export const COMPATIBLE_BASE_HINT = "Requests go to base URL + /chat/completions. Most providers' base ends in /v1.";
 
-/** Under the form once a key is typed: the model it adds has no prices yet. */
+/** Under the form once a key is typed: the model it adds has no prices yet,
+ *  so it shows and books as unpriced (never free) until they are set. */
 export const COMPATIBLE_PRICES_NOTE =
-  "Octopush doesn't know this server's prices: the cost estimate counts it as free until you set them in Settings › Models.";
+  "Octopush doesn't know this server's prices: its cost reads unpriced until you set them in Settings › Models.";
 
 /** What the form must hold before it is sent; the backend checks the rest
  *  (a key only over https or to this Mac) and says why it refuses. */

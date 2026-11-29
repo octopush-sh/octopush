@@ -19,6 +19,14 @@ describe("ComposerEstimate", () => {
     expect(slot).toHaveAttribute("data-tour", "talk-composer-estimate");
   });
 
+  it("says unpriced for a model Octopush has no price for, never free (#1319 C3)", () => {
+    render(<ComposerEstimate cost={0} tokens={3200} modelName="my-model" unpriced />);
+    const slot = screen.getByTestId("composer-estimate");
+    expect(slot.textContent).toBe("unpriced\u00a0·\u00a03k\u00a0tokens");
+    expect(slot.textContent).not.toContain("free");
+    expect(slot).toHaveAttribute("title", expect.stringContaining("Octopush has no price for my-model"));
+  });
+
   it("keeps the slot, empty and with the same metrics, when there is nothing to estimate", () => {
     const { rerender } = render(<ComposerEstimate cost={0.02} tokens={3200} modelName="Sonnet" />);
     const full = screen.getByTestId("composer-estimate").className;

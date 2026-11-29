@@ -1073,6 +1073,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
             cost={inlineCost}
             tokens={estimatedTokens}
             modelName={activeModelInfo ? activeModelInfo.displayName || activeModelInfo.id : ""}
+            unpriced={activeModelInfo?.unpriced === true}
           />
 
           {/* Send while idle, Stop while streaming — crossfades in one slot so

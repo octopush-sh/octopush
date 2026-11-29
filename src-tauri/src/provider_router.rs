@@ -78,6 +78,21 @@ pub struct ModelInfo {
     /// metadata, re-applied on every load ([`backfill_max_output`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output: Option<u32>,
+    /// Octopush has no price for this model (#1319 C3): one the user named
+    /// in the connect panel for a provider that isn't local (a server given
+    /// a key, off this Mac or on it), whose `$0` columns mean "not set", not
+    /// free. [`crate::token_engine::prices_in`] reads it as no price, so the
+    /// estimate shows it unpriced and the ledger books its tokens
+    /// `'unpriced'`, out of every saving (VISION §3.2). Setting a price
+    /// clears it (Settings › Models' model dialog, a LiteLLM refresh).
+    /// Additive: absent in older files, so every model stored before keeps
+    /// its price, a deliberate `$0` included; written only when set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unpriced: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `asked` output tokens bounded by `cap`, the model's
@@ -663,6 +678,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-fable-5-2".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Fable 5.2".into(),
                     input_cost_per_m: 8.0,
@@ -677,6 +693,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-opus-5-5".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Opus 5.5".into(),
                     input_cost_per_m: 4.0,
@@ -691,6 +708,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-sonnet-5-5".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Sonnet 5.5".into(),
                     input_cost_per_m: 2.0,
@@ -708,6 +726,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                     // (`token_engine::request_prices`).
                     id: "claude-haiku-5-5".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Haiku 5.5".into(),
                     input_cost_per_m: 0.10,
@@ -722,6 +741,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-fable-5-1".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     // Same prices × 0.8 on every column (token_engine).
                     superseded_by: Some("claude-fable-5-2".into()),
                     display_name: "Claude Fable 5.1".into(),
@@ -737,6 +757,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-fable-5".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Fable 5".into(),
                     input_cost_per_m: 10.0,
@@ -751,6 +772,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-opus-4-8".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Opus 4.8".into(),
                     input_cost_per_m: 5.0,
@@ -765,6 +787,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-sonnet-5".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Sonnet 5".into(),
                     input_cost_per_m: 2.0,
@@ -779,6 +802,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-haiku-4-5".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Haiku 4.5".into(),
                     input_cost_per_m: 1.0,
@@ -794,6 +818,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-opus-4-6".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Opus 4.6".into(),
                     input_cost_per_m: 5.0,
@@ -808,6 +833,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "claude-sonnet-4-6".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Sonnet 4.6".into(),
                     input_cost_per_m: 3.0,
@@ -845,6 +871,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "gpt-6.2-astra".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "GPT-6.2 Astra".into(),
                     input_cost_per_m: 8.0,
@@ -859,6 +886,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "gpt-6.2-sol".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "GPT-6.2 Sol".into(),
                     input_cost_per_m: 2.0,
@@ -876,6 +904,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "gpt-6.1-terra".into(),
                     max_output: Some(128_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "GPT-6.1 Terra".into(),
                     input_cost_per_m: 1.0,
@@ -891,6 +920,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "gpt-4o".into(),
                     max_output: Some(16_384),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "GPT-4o".into(),
                     input_cost_per_m: 2.50,
@@ -907,6 +937,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "gpt-4o-mini".into(),
                     max_output: Some(16_384),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "GPT-4o mini".into(),
                     input_cost_per_m: 0.15,
@@ -937,6 +968,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "deepseek-chat".into(),
                     max_output: Some(8_192),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "DeepSeek Chat".into(),
                     input_cost_per_m: 0.14,
@@ -951,6 +983,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "deepseek-reasoner".into(),
                     max_output: Some(64_000),
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "DeepSeek Reasoner".into(),
                     input_cost_per_m: 0.55,
@@ -982,6 +1015,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "llama3.3".into(),
                     max_output: None,
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Llama 3.3".into(),
                     input_cost_per_m: 0.0,
@@ -996,6 +1030,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "qwen2.5-coder".into(),
                     max_output: None,
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "Qwen 2.5 Coder".into(),
                     input_cost_per_m: 0.0,
@@ -1010,6 +1045,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                 ModelInfo {
                     id: "deepseek-r1".into(),
                     max_output: None,
+                    unpriced: false,
                     superseded_by: None,
                     display_name: "DeepSeek R1".into(),
                     input_cost_per_m: 0.0,

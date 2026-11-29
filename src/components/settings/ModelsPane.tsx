@@ -556,7 +556,7 @@ function ProviderDetail({
                     <span className="ml-2 font-sans text-[10px] text-octo-sage">{m.displayName}</span>
                   )}
                   <span className="octo-tabular ml-2 font-mono text-[9px] text-octo-mute">
-                    ${m.inputCostPerM}/{m.outputCostPerM} · {formatContextTokens(m.maxContext)} ctx
+                    {m.unpriced ? "unpriced" : `$${m.inputCostPerM}/${m.outputCostPerM}`} · {formatContextTokens(m.maxContext)} ctx
                   </span>
                 </div>
                 <div

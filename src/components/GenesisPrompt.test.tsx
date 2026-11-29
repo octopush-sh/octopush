@@ -395,7 +395,8 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(screen.queryByText(/doesn't know this server's prices/)).toBeNull();
     fireEvent.change(screen.getByLabelText("Its API key"), { target: { value: "sk-test-0000" } });
     // A key means a server Octopush can't price: it says so before the click.
-    expect(screen.getByText(/doesn't know this server's prices: the cost estimate counts it as free/)).toBeInTheDocument();
+    expect(screen.getByText(/doesn't know this server's prices: its cost reads unpriced until you set them/)).toBeInTheDocument();
+    expect(screen.queryByText(/as free/)).toBeNull();
     fireEvent.change(screen.getByLabelText("The model it runs"), { target: { value: "my-model" } });
     fireEvent.click(screen.getByRole("button", { name: "Use this server" }));
     await waitFor(() => expect(m.addCompatibleConnection).toHaveBeenCalledWith("https://api.example.com/v1", "sk-test-0000", "my-model"));

@@ -14,4 +14,4 @@ steps:
     caption: Add your own server by its base URL, key and model. A key goes only over https, or to this Mac.
     action: click
 ---
-Under **Other providers**, Ollama offers only the models that take tools, and says plainly when it can't tell. An OpenAI-compatible server connects from its base URL, key and model. With Codex or an OpenAI key, each stage takes the model Settings › Models sets for its tier, else the tier's default; on Codex, one the Codex CLI lists.
+Under **Other providers**, Ollama offers only the models that take tools, and says plainly when it can't tell. An OpenAI-compatible server connects from its base URL, key and model; its cost reads unpriced, never free, until you set its prices. With Codex or an OpenAI key, each stage takes the model Settings › Models sets for its tier, else the tier's default; on Codex, one the Codex CLI lists.
