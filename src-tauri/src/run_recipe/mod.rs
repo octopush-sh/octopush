@@ -2109,6 +2109,12 @@ pub struct Report {
     pub ports: Option<crate::workspace_ports::PortBlock>,
     pub preview: Option<PreviewView>,
     pub posture: Option<PostureView>,
+    /// The recipe the project's template promised (#1320), when the tree as
+    /// built runs it that way ([`with_expected`]). Never chosen: only the
+    /// user's yes saves it, as for any recipe.
+    pub expected: Option<Recipe>,
+    /// Why the template's recipe isn't offered, in one line, when it isn't.
+    pub expected_mismatch: Option<String>,
 }
 
 /// `recipe` with what it runs besides its line: every package script it
@@ -2205,7 +2211,208 @@ pub fn report(
         ports,
         preview: preview::serving(workspace_id).map(|s| PreviewView { url: s.url, port: s.port }),
         posture: posture.as_ref().map(PostureView::of),
+        expected: None,
+        expected_mismatch: None,
     }
+}
+
+// ─── A template's promise (#1320) ───────────────────────────────────
+
+/// Where the app keeps, per workspace, the recipe its project's template
+/// promised (`app_meta`, outside the repo). `create_project` writes it.
+pub const EXPECTED_KEY_PREFIX: &str = "template_recipe:";
+
+/// The key under which the app keeps `workspace_id`'s promised recipe.
+pub fn expected_key(workspace_id: &str) -> String {
+    format!("{EXPECTED_KEY_PREFIX}{workspace_id}")
+}
+
+/// A recipe a project's template promised, as the app keeps it: the
+/// template's id and name, and the variant's recipe in the `run.json`
+/// schema. It is never a choice: the report offers it only when the tree
+/// as built runs it that way ([`expected`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promised {
+    pub template: String,
+    pub name: String,
+    pub recipe: RunFile,
+}
+
+/// What a template expected, in a few words: "a static page, index.html
+/// at the workspace root", "a local server started with npm run dev". Pure.
+fn promise_words(recipe: &Recipe) -> String {
+    let command = recipe.command.as_deref().unwrap_or("");
+    match recipe.kind {
+        RecipeKind::Static => format!("a static page, {} {}", recipe.target.as_deref().unwrap_or(""), place(&recipe.cwd)),
+        RecipeKind::WebDev => format!("a local server started with {command}"),
+        RecipeKind::Cli => format!("a program run with {command}"),
+        RecipeKind::Tests => format!("tests run with {command}"),
+        RecipeKind::Unknown => "something to run".to_string(),
+    }
+}
+
+/// What a template's recipe needs that the tree at `root` lacks, or `None`:
+/// its folder; a static page's file, served as it is (no package.json that
+/// builds it); the `package.json` and the script a package manager call
+/// names; a toolchain's manifest (`Cargo.toml`, `go.mod`, `main.go`,
+/// `pyproject.toml`); and no dependencies, since a template promised none
+/// and its recipe installs nothing. Reads files, runs nothing.
+fn missing_for_promise(root: &Path, recipe: &Recipe) -> Option<String> {
+    let dir = folder(root, recipe);
+    let at = |name: &str| if recipe.cwd == "." { name.to_string() } else { format!("{}/{name}", recipe.cwd) };
+    if recipe.cwd != "." && !is_dir(&dir) {
+        return Some(format!("there is no {} folder", recipe.cwd));
+    }
+    let pkg = package_in(&dir);
+    if recipe.kind == RecipeKind::Static {
+        let target = recipe.target.as_deref().unwrap_or("");
+        if !is_file(&dir.join(target)) {
+            return Some(format!("there is no {}", at(target)));
+        }
+        if pkg.as_ref().is_some_and(node_tooling) {
+            return Some(format!("{} has scripts or a framework that build it, so the page isn't served as it is", at("package.json")));
+        }
+        return None;
+    }
+    let command = recipe.command.as_deref().unwrap_or("");
+    let mut node = false;
+    let mut cargo = false;
+    let mut go = false;
+    for part in command.split("&&") {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let manifest = match words.as_slice() {
+            ["npm" | "pnpm" | "yarn", rest @ ..] => {
+                node = true;
+                let Some(pkg) = pkg.as_ref() else { return Some(format!("there is no {}", at("package.json"))) };
+                let script = match rest {
+                    ["run", script, ..] => Some(*script),
+                    [script @ ("test" | "start"), ..] => Some(*script),
+                    _ => None,
+                };
+                if let Some(script) = script.filter(|s| node_script(pkg, s).is_none()) {
+                    return Some(format!("{} has no \"{script}\" script", at("package.json")));
+                }
+                None
+            }
+            ["node" | "tsx", ..] => {
+                node = true;
+                None
+            }
+            ["cargo", ..] => {
+                cargo = true;
+                Some("Cargo.toml")
+            }
+            ["go", "run", "main.go", ..] => {
+                go = true;
+                Some("main.go")
+            }
+            ["go", ..] => {
+                go = true;
+                Some("go.mod")
+            }
+            ["uv" | "poetry", ..] => Some("pyproject.toml"),
+            _ => None,
+        };
+        if let Some(name) = manifest.filter(|name| !is_file(&dir.join(name))) {
+            return Some(format!("there is no {}", at(name)));
+        }
+    }
+    // A template promised no dependencies, and its recipe installs nothing.
+    if go && read_small(&dir.join("go.mod")).is_some_and(|m| m.lines().any(|l| l.trim().starts_with("require"))) {
+        return Some(format!("{} requires modules, and the template promised none", at("go.mod")));
+    }
+    let (manifest, declared): (&str, Vec<String>) = if node {
+        ("package.json", pkg.as_ref().map(|p| node_deps(p).into_iter().map(str::to_string).collect()).unwrap_or_default())
+    } else if cargo {
+        let toml = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok());
+        let deps = toml.as_ref().and_then(|c| c.get("dependencies")).and_then(toml::Value::as_table);
+        ("Cargo.toml", deps.map(|d| d.keys().cloned().collect()).unwrap_or_default())
+    } else {
+        ("", Vec::new())
+    };
+    if declared.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = declared.iter().map(String::as_str).take(5).collect();
+    Some(format!("{} declares dependencies ({}), and the template promised none", at(manifest), names.join(", ")))
+}
+
+/// Why `run` isn't resolved, in words for the template's line. Pure.
+fn unresolved_words(run: &ScriptRun) -> String {
+    if let Some((name, why)) = run.unfollowed.first() {
+        return match name.as_str() {
+            "" => format!("its line runs {why}"),
+            name => format!("its \"{name}\" script runs {why}"),
+        };
+    }
+    if let Some(file) = &run.pm_config {
+        return format!("{file} has package-manager settings that can change what runs or where");
+    }
+    if let Some(odd) = run.links.first().or(run.hidden.first()) {
+        return odd.clone();
+    }
+    "Octopush can't resolve everything it runs".to_string()
+}
+
+/// The recipe `promised` names, against the tree at `root` as built, or
+/// why it isn't offered, in one line. It meets what a chosen recipe meets
+/// and more: the `run.json` version and [`validate`]; no setup; what it
+/// names is there ([`missing_for_promise`], and every project file its
+/// line and scripts give an interpreter); and the one scope check
+/// ([`recipe_run`]): every line and body followed, nothing risky, linked or
+/// hidden. It is never taken as saved, and it carries what it runs and its
+/// fingerprint like any recipe the report shows ([`with_scripts`]). Reads
+/// files, runs nothing.
+pub fn expected(root: &Path, promised: &Promised) -> Result<Recipe, String> {
+    let name = promised.name.as_str();
+    if promised.recipe.version != SCHEMA_VERSION {
+        return Err(format!("The {name} template's recipe was kept by another version of Octopush, so it isn't read."));
+    }
+    let mut recipe = promised.recipe.clone().recipe();
+    let missed = |why: &str| format!("The {name} template expected {}, but {why}.", promise_words(&recipe));
+    if recipe.setup.is_some() {
+        return Err(missed("it would install first, and a template's recipe never does"));
+    }
+    if let Err(why) = validate(&recipe) {
+        return Err(format!("The {name} template's recipe can't be run: {why}"));
+    }
+    if let Some(why) = missing_for_promise(root, &recipe) {
+        return Err(missed(&why));
+    }
+    let run = recipe_run(root, &recipe);
+    let dir = folder(root, &recipe);
+    if let Some(file) = run.files.iter().find(|f| !is_file(&dir.join(f))) {
+        let at = if recipe.cwd == "." { file.clone() } else { format!("{}/{file}", recipe.cwd) };
+        return Err(missed(&format!("there is no {at}")));
+    }
+    if let Some(why) = risky_scripts(&run) {
+        let why = why.strip_prefix("Not run: ").unwrap_or(&why);
+        let why = why.split(" Run it yourself").next().unwrap_or(why).trim_end_matches('.');
+        return Err(missed(&format!("Octopush wouldn't run it: {why}")));
+    }
+    if !run.resolved() {
+        return Err(missed(&unresolved_words(&run)));
+    }
+    recipe.evidence.push(format!("the {name} template promised it, and the project as built has what it needs"));
+    Ok(with_scripts(root, recipe))
+}
+
+/// `report` with the recipe the project's template promised (#1320):
+/// `expected` when the tree as built runs it that way ([`expected`]), else
+/// the one-line reason in `expected_mismatch`. `row` is what the app keeps
+/// under [`expected_key`]; a workspace without one (every project made
+/// without a template, and every project from before templates) reads as
+/// before. Reads files, runs nothing.
+pub fn with_expected(mut report: Report, root: &Path, row: Option<&str>) -> Report {
+    let Some(row) = row else { return report };
+    match serde_json::from_str::<Promised>(row) {
+        Ok(promised) => match expected(root, &promised) {
+            Ok(recipe) => report.expected = Some(recipe),
+            Err(why) => report.expected_mismatch = Some(why),
+        },
+        Err(_) => report.expected_mismatch = Some("The template's recipe couldn't be read, so it isn't offered.".to_string()),
+    }
+    report
 }
 
 #[cfg(test)]

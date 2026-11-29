@@ -708,14 +708,47 @@ fn ensure_main_workspace(
     Ok(())
 }
 
+/// Create a project: a fresh folder with `git init`, a baseline commit and
+/// its main workspace. With `task` (prompt genesis) it seeds the main
+/// workspace and its mission. With `template` (#1320) the template is
+/// resolved first, so an unknown one, or one whose toolchain isn't on this
+/// Mac, fails with nothing made: its brief becomes the task, its seed
+/// files go in before the baseline commit, and its recipe is kept outside
+/// the repo for the report (`project_template::record`), never as chosen.
 #[tauri::command]
 pub async fn create_project(
     state: State<'_, AppState>,
     path: String,
     name: String,
     task: Option<String>,
+    template: Option<crate::project_template::TemplateChoice>,
 ) -> AppResult<ProjectInfo> {
-    let path = expand_tilde(&path);
+    let plan = match template {
+        Some(choice) => Some(
+            tokio::task::spawn_blocking(move || crate::project_template::plan(&choice))
+                .await
+                .map_err(|e| AppError::Other(format!("checking the template failed: {e}")))?
+                .map_err(AppError::Other)?,
+        ),
+        None => None,
+    };
+    create_project_at(&state.db, &path, &name, task, plan.as_ref())
+}
+
+/// [`create_project`]'s work, after its template is resolved.
+pub(crate) fn create_project_at(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    path: &str,
+    name: &str,
+    task: Option<String>,
+    plan: Option<&crate::project_template::Plan>,
+) -> AppResult<ProjectInfo> {
+    // A template's brief is the task; the frontend never sends one.
+    let task = match plan {
+        Some(plan) => Some(plan.brief.clone()),
+        None => task,
+    };
+    let path = expand_tilde(path);
     let base = std::path::Path::new(&path);
     // The location must be an absolute path. An editable field feeds this, and an
     // empty/relative base would make `Path::join` yield a RELATIVE project path —
@@ -731,22 +764,28 @@ pub async fn create_project(
     // exists with content, pick a free `<name>-2`, `-3`, … (an empty dir is
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
     // real (two "task tracker" ideas → two projects, not one clobbered).
-    let (full_path, name) = resolve_free_project_dir(base, &name)?;
+    let (full_path, name) = resolve_free_project_dir(base, name)?;
     std::fs::create_dir_all(&full_path)?;
     crate::git_ops::init_repo(&full_path)?;
+    // A template's seed files (the data script's sample data) are part of
+    // the baseline.
+    if let Some(plan) = plan {
+        crate::project_template::write_seeds(&full_path, &plan.files).map_err(AppError::Other)?;
+    }
     // Commit a baseline so the default branch has a tree (otherwise the main
     // workspace we create below would also be empty).
     crate::git_ops::ensure_initial_commit(&full_path)?;
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
-    let db = state.db.lock();
+    let db = db.lock();
     db.insert_project(&id, &name, &full_path_str)?;
     ensure_main_workspace(&db, &id, &full_path_str, task.as_deref())?;
     // A project created WITH a task is a prompt-genesis project — mark it so the
     // one-shot post-build rename (G6) can offer a name once its first crew ships
-    // (the heuristic slug is anonymous; the built thing knows what it is).
+    // (the heuristic slug is anonymous; the built thing knows what it is). A
+    // template's project offers it from the template's name and the subject.
     if let Some(t) = task.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
+        let _ = db.meta_set(&format!("genesis_prompt:{id}"), plan.map_or(t, |p| p.title.as_str()));
         // Genesis runs SANDBOXED by default (B3): a brand-new project built by a
         // crew you're not watching should be write-confined. The build-capable
         // seatbelt profile covers common toolchains; if a stack needs something
@@ -758,7 +797,20 @@ pub async fn create_project(
             let _ = db.update_mission_exec_isolation(&m.id, "sandbox");
         }
     }
+    if let Some(plan) = plan {
+        crate::project_template::record(&db, &id, plan)?;
+    }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
+}
+
+/// The bundled project templates (#1320), each with whether its toolchain
+/// is on this Mac: one version probe per distinct program, 3 s each, in
+/// parallel. A card carries no brief and no recipe.
+#[tauri::command]
+pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::ProjectTemplateCard>> {
+    tokio::task::spawn_blocking(crate::project_template::list)
+        .await
+        .map_err(|e| AppError::Other(format!("checking the templates failed: {e}")))
 }
 
 /// The canonical Sketchbook path (expanded, no side effect — does NOT provision
@@ -1609,6 +1661,7 @@ pub async fn delete_workspace(
     state.chat.close_procs(&threads).await;
     stop_workspace_recipes(&workspace_id);
     let _ = state.db.lock().meta_delete(&crate::run_recipe::confirmed_key(&workspace_id));
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::expected_key(&workspace_id));
     let project_path = expand_tilde(&project_path);
     let is_main = worktree_path
         .as_deref()
@@ -8453,9 +8506,15 @@ pub async fn run_recipes(
     // The recipe the user chose here, by its fingerprint, kept by the app
     // and never in the repo: a `run.json` the repo carries is a suggestion.
     let confirmed = state.db.lock().meta_get(&crate::run_recipe::confirmed_key(&workspace_id))?;
-    tokio::task::spawn_blocking(move || crate::run_recipe::report(&root, &workspace_id, ports, posture, confirmed.as_deref()))
-        .await
-        .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
+    // The recipe its project's template promised (#1320), kept by the app:
+    // offered only when the tree as built runs it that way, never as chosen.
+    let promised = state.db.lock().meta_get(&crate::run_recipe::expected_key(&workspace_id))?;
+    tokio::task::spawn_blocking(move || {
+        let report = crate::run_recipe::report(&root, &workspace_id, ports, posture, confirmed.as_deref());
+        crate::run_recipe::with_expected(report, &root, promised.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))
 }
 
 /// The user chose a recipe in "Open it": save it as the workspace's
