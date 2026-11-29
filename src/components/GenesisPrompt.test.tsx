@@ -263,20 +263,30 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     await waitFor(() => expect(m.connectEnvKey).toHaveBeenCalledWith("anthropic"));
   });
 
-  it("a typed key is checked, saved through the shared provider path, chosen, then genesis proceeds", async () => {
+  it("a typed key is checked, saved through the shared provider path and chosen; the promise appears, and the next click starts on it", async () => {
     const onSubmit = vi.fn();
     m.checkProviderKey.mockResolvedValue({ verdict: "accepted", reason: null, status: 200, saved: false } as never);
     render(<GenesisPrompt onSubmit={onSubmit} />);
     fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-yyy" } });
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     m.detect.mockResolvedValue(keyActive());
+    // No promise is on screen yet, so this click only saves the key (#1318):
+    // a First build never starts on a budget the user hasn't seen.
+    expect(document.querySelector('[data-tour="first-build-promise"]')).toBeNull();
     fireEvent.click(screen.getByText("Set a crew on it"));
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("anthropic-key"));
     expect(m.checkProviderKey).toHaveBeenCalledWith("anthropic", "sk-ant-yyy");
     expect(m.saveProviders.mock.calls[0][0].find((p) => p.name === "anthropic")?.enabled).toBe(true);
     expect(m.saveSettings.mock.calls[0][0].providerKeys.anthropic).toBe("sk-ant-yyy");
-    expect(m.chooseConnection).toHaveBeenCalledWith("anthropic-key");
+    const budget = await screen.findByLabelText("Budget for this build, in dollars");
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(brief()).toHaveValue("a todo cli");
+    // The second click is made on the promise and its budget.
+    expect(budget).toHaveValue("1.00");
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0]).toBe("a todo cli");
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "first_build", budgetUsd: 1 });
   });
 
   it("a refused key is never saved, keeps the field and the brief, and says why", async () => {
@@ -805,6 +815,55 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     fireEvent.click(screen.getByRole("button", { name: "keep Claude Code" }));
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
+  });
+
+  it("a key added from a CLI sign-in's promise is saved first; the First build starts only on the next click", async () => {
+    m.detect.mockResolvedValue(cliActive);
+    m.checkProviderKey.mockResolvedValue({ verdict: "accepted", reason: null, status: 200, saved: false } as never);
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    fireEvent.click(await screen.findByRole("button", { name: "add an API key to let it build on its own" }));
+    // Claude's row offers the CLI first; its key field is one click away.
+    fireEvent.click(screen.getAllByRole("button", { name: "or paste a key" })[0]);
+    fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-zzz" } });
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    m.detect.mockResolvedValue(keyActive());
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("anthropic-key"));
+    expect(await screen.findByText("A crew builds it on its own. You decide at the end.")).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "first_build", budgetUsd: 1 });
+  });
+
+  it("a promise made for another connection never starts a First build", async () => {
+    // The strip showed a CLI's step-by-step promise; the connection changed
+    // under the click (detection answered): the gated crew is staged.
+    m.detect.mockResolvedValue(cliActive);
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    await screen.findByText("4 approvals");
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    useConnectionStore.setState({ active: { id: "anthropic-key", model: null, unattendedCapable: true } });
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4].kind).toBe("gated");
+  });
+
+  it("with Free's runs used up, a step-by-step crew can still be staged at the launcher", async () => {
+    m.detect.mockResolvedValue(cliActive);
+    m.getEntitlement.mockResolvedValue({ plan: "free", features: [], directRunsPerMonth: 25 } as never);
+    m.directRunUsage.mockResolvedValue({ used: 25, limit: 25, remaining: 0 } as never);
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    expect(await screen.findByRole("button", { name: "Monthly Direct runs are used up." })).toBeInTheDocument();
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    expect(cta).toBeEnabled();
+    fireEvent.click(cta);
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
   });

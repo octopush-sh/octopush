@@ -1122,6 +1122,25 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_file_an_ignore_rule_matches_is_still_in_the_baseline() {
+        // A seed `.gitignore` stands in for the user's global one: either way
+        // the sample data is in the first commit, and the project reads as new.
+        let (_file, db) = test_db();
+        let base = TempDir::new().unwrap();
+        let location = base.path().to_string_lossy().to_string();
+        let choice = TemplateChoice { id: "data-script".to_string(), subject: String::new() };
+        let mut plan = plan_from(&bundled(), &choice, |_| true).unwrap();
+        plan.files.push(SeedFile { path: ".gitignore".to_string(), content: "*.csv\ndata/\n".to_string() });
+        let project = crate::commands::create_project_at(&db, &location, "data-script-ignored", None, Some(&plan)).unwrap();
+        let root = Path::new(&project.path);
+        let repo = git2::Repository::open(root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("data/sample.csv")).is_ok(), "the ignored seed is in the baseline");
+        assert!(tree.get_path(Path::new(".gitignore")).is_ok());
+        assert_eq!(crate::orchestrator::first_build::grown_since_genesis(root), None);
+    }
+
+    #[test]
     fn a_template_project_is_stored_whole_in_the_genesis_savepoint_or_not_at_all() {
         let (_file, db) = test_db();
         let plan = plan_from(&bundled(), &TemplateChoice { id: "rest-api".to_string(), subject: String::new() }, |_| true).unwrap();

@@ -251,6 +251,23 @@ pub fn resolve_base(from_branch: &str, default: Option<String>) -> AppResult<Str
     default.ok_or_else(|| AppError::Other("repository has no branches yet".into()))
 }
 
+/// Stage `paths` (relative to the repository at `path`, matched literally)
+/// even when an ignore rule matches them, the user's global one included, as
+/// `git add -f` does. Genesis stages a template's seed files this way before
+/// the baseline commit (#1318), so the baseline always holds them.
+pub fn stage_forced(path: &Path, paths: &[&str]) -> AppResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let repo = open_repo(path)?;
+    let mut index = repo.index().map_err(|e| AppError::Other(format!("open index: {e}")))?;
+    index
+        .add_all(paths.iter(), git2::IndexAddOption::FORCE | git2::IndexAddOption::DISABLE_PATHSPEC_MATCH, None)
+        .map_err(|e| AppError::Other(format!("add seed files: {e}")))?;
+    index.write().map_err(|e| AppError::Other(format!("write index: {e}")))?;
+    Ok(())
+}
+
 /// Ensure the repo has at least one commit AND that commit captures whatever
 /// files live in the working tree. Handles three scenarios:
 ///   (a) No HEAD yet → stage everything, create the initial commit.

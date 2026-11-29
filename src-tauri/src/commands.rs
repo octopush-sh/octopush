@@ -874,11 +874,18 @@ pub(crate) fn create_project_at(
     // A template's seed files (the data script's sample data) are part of
     // the baseline. When one can't be written, nothing is kept.
     if let Some(plan) = plan {
-        if let Err(e) = crate::project_template::write_seeds(&full_path, &plan.files) {
+        // Staged even when an ignore rule matches one (the user's global
+        // gitignore included): the baseline holds every seed file, so a First
+        // build's newness check finds the folder as its first commit left it.
+        let paths: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
+        let seeded = crate::project_template::write_seeds(&full_path, &plan.files)
+            .map_err(AppError::Other)
+            .and_then(|()| crate::git_ops::stage_forced(&full_path, &paths));
+        if let Err(e) = seeded {
             if made_folder {
                 let _ = std::fs::remove_dir_all(&full_path);
             }
-            return Err(AppError::Other(e));
+            return Err(e);
         }
     }
     // Commit a baseline so the default branch has a tree (otherwise the main

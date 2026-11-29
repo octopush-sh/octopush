@@ -20,7 +20,6 @@ import {
   modelCallsGoTo,
   NEEDS_BUDGET,
   parseBudget,
-  promiseKind,
   quotaLine,
   RUNS_IN_SANDBOX,
   RUNS_IN_WRITES,
@@ -235,12 +234,14 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   }
 
   // The promise strip's facts (#1318): a First build needs a budget, and
-  // Free's Direct runs must not be used up.
+  // Free's Direct runs must not be used up. A crew that stops at each gate is
+  // only staged at the launcher, so a used-up quota doesn't stop the block:
+  // the launcher's Begin says so.
   const kind = promise.kind;
   const parsedBudget = parseBudget(budget);
   const quota = quotaLine(usage);
   const budgetMissing = kind === "first_build" && parsedBudget == null;
-  const promiseHolds = !active || (!budgetMissing && !quota?.usedUp);
+  const promiseHolds = !active || kind !== "first_build" || (!budgetMissing && !quota?.usedUp);
 
   // One primary CTA for the whole block. With a key typed but no brief yet it
   // saves the key ("Wake the crew"); otherwise it sets the crew on the brief.
@@ -250,23 +251,31 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
   // it stays clickable but receded, and points at the panel.
   const primed = !gitMissing && (wakeOnly || (canGenesis && promiseHolds && (ready || typed.length > 0)));
 
-  /** How the build starts: the CTA starts a First build where the promise
-   *  is one (judged on the connection as it is once keys are saved; the
-   *  backend has the last word and falls back to the gated crew); **or
-   *  direct every gate** always stages the gated crew. */
-  function startFor(route: "promise" | "gated"): GenesisStart {
+  /** How the build starts. The CTA starts a First build only when the
+   *  promise on screen at the click was one, its strip and budget shown,
+   *  on the connection it was made for (the backend still has the last
+   *  word, and falls back to the gated crew); anything else stages the
+   *  gated crew, as **or direct every gate** always does. */
+  function startFor(route: "promise" | "gated", shown: { kind: typeof kind; connection: string | null }): GenesisStart {
     const now = useConnectionStore.getState().active;
-    const fresh = now ? promiseKind(now, !!promise.firstBuild, now.id === active?.id ? promise.estimate : null) : null;
-    if (route === "promise" && fresh === "first_build" && parsedBudget != null) {
+    const same = !!now && now.id === shown.connection;
+    if (route === "promise" && same && shown.kind === "first_build" && parsedBudget != null) {
       return { kind: "first_build", budgetUsd: parsedBudget };
     }
-    return { kind: "gated", budgetUsd: fresh === "unpriced" ? null : parsedBudget };
+    return { kind: "gated", budgetUsd: shown.kind === "unpriced" ? null : parsedBudget };
   }
 
   async function submit(route: "promise" | "gated" = "promise") {
     if (!canGenesis || loading || savingKey || gitMissing) return;
     if (route === "promise" && !promiseHolds) return;
+    // The promise this click answers: the one on screen now, before any key
+    // is saved or detection answers.
+    const shown = { kind: active ? kind : null, connection: active?.id ?? null };
+    const savedKeys = typed.length > 0;
     if (!(await saveKeys())) return;
+    // A key saved by this click changes the promise: it appears, and the
+    // next click, made on it, starts the build.
+    if (savedKeys) return;
     // Pressed before detection answered: wait for it rather than drop the
     // press, then read what it found (this render's `gitMissing` predates it).
     await ensureDetected();
@@ -280,7 +289,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
       effectiveName,
       model,
       template ? { id: template.id, subject: prompt.trim() } : null,
-      startFor(route),
+      startFor(route, shown),
     );
   }
 
