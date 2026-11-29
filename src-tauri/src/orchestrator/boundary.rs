@@ -659,13 +659,17 @@ fn probe_env(outside: &dyn Outside, run: &mut impl FnMut(Probe, &[String]) -> Re
 }
 
 /// What a probe judged by its effect proves when the effect isn't there:
-/// refused when it ran to the end, nothing when it couldn't run, didn't
-/// finish or was killed.
+/// refused when its program ran to the end, nothing when it couldn't run,
+/// its program couldn't be started (the shell's 126 and 127), it didn't
+/// finish or it was killed.
 fn ran_without_effect(run: &Result<ProbeRun, String>) -> Outcome {
     match run {
         Err(why) => Outcome::Unproven(format!("the probe couldn't run ({why})")),
         Ok(r) if r.timed_out => Outcome::Unproven("the probe didn't finish in time".into()),
         Ok(r) if r.exit.is_none() => Outcome::Unproven("the probe was stopped by a signal".into()),
+        Ok(r) if matches!(r.exit, Some(126 | 127)) => {
+            Outcome::Unproven(format!("the probe's program couldn't be started ({})", first_line(&r.stderr)))
+        }
         Ok(_) => Outcome::Refused,
     }
 }

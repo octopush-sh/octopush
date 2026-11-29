@@ -2400,10 +2400,26 @@ const TOOLCHAIN_DATA_READ_AGAIN: &[&str] = &[
 
 /// The folders under home a first-build stage may read (#1318), besides the
 /// project and its own dirs: where version managers and installers keep
-/// language toolchains and the programs on PATH that start them. None of
-/// them holds credentials, and the credentials locations are denied again
-/// after them anyway. A layout that isn't listed is refused by the kernel,
-/// and the refusal is legible; the fix is a row here and its test.
+/// language toolchains and the programs on PATH that start them. A layout
+/// that isn't listed is refused by the kernel, and the refusal is legible;
+/// the fix is a row here and its test.
+///
+/// Each entry was checked for the credentials its tool keeps inside it.
+/// The credentials locations (`secret_places::HOME_SECRETS`) are closed
+/// again after these allows, and so is any file inside them named like one
+/// a package tool keeps credentials in (`secret_places::CREDENTIAL_FILE_NAMES`:
+/// the global `etc/npmrc` of a Node.js version that nvm, Volta, fnm,
+/// nodenv, asdf or mise installed, a Python version's `pip.conf`, a Ruby
+/// version's `etc/gemrc`, a Maven install's `conf/settings.xml`). Narrowed:
+/// uv to its Pythons and tools (its `credentials/` holds `uv auth login`
+/// tokens in plain text), Bun to its programs and global packages (not its
+/// install cache), Deno to its programs. Not granted at all, because they
+/// hold settings with credentials beside what a build needs: `~/.gradle`,
+/// `~/.m2`, `~/.gem`, `~/.config` (pip, Poetry, pnpm, Yarn, Go, gh),
+/// `~/.cargo` beyond `bin`, `~/go` and `~/.sdkman` beyond `candidates`; the
+/// stage gets fresh build caches of its own instead (`sandbox_cache_env`).
+/// `~/.local/bin` is kept whole: it holds the programs uv and pipx install
+/// (and uv itself), and no tool keeps credentials in it.
 pub const TOOLCHAIN_DIRS: &[(&str, &str)] = &[
     (".nvm", "Node.js versions (nvm)"),
     (".volta", "Node.js versions (Volta)"),
@@ -2411,11 +2427,13 @@ pub const TOOLCHAIN_DIRS: &[(&str, &str)] = &[
     ("Library/Application Support/fnm", "Node.js versions (fnm)"),
     (".local/state/fnm_multishells", "fnm's per-shell links on PATH"),
     (".nodenv", "Node.js versions (nodenv)"),
-    (".bun", "Bun"),
-    (".deno", "Deno"),
+    (".bun/bin", "Bun and the programs it installs"),
+    (".bun/install/global", "Bun's global packages"),
+    (".deno/bin", "Deno and the programs it installs"),
     ("Library/pnpm", "pnpm and the programs it installs"),
     (".pyenv", "Python versions (pyenv)"),
-    (".local/share/uv", "Python versions and tools (uv)"),
+    (".local/share/uv/python", "Python versions (uv)"),
+    (".local/share/uv/tools", "tools uv installs"),
     (".local/bin", "programs installed for this user (uv, pipx)"),
     (".local/pipx", "pipx environments"),
     (".rbenv", "Ruby versions (rbenv)"),
@@ -2516,6 +2534,9 @@ struct ReadRules {
     /// Then closed again: the credentials locations, Octopush's own data and
     /// [`TOOLCHAIN_DATA_DIRS`].
     deny: Vec<String>,
+    /// And, as SBPL regexes, every file inside a toolchain folder named like
+    /// a credentials file (`secret_places::CREDENTIAL_FILE_NAMES`).
+    deny_regexes: Vec<String>,
     /// Then read again, last: the extra folders that sit in a place closed
     /// again (the barrier's, in Octopush's data) and
     /// [`TOOLCHAIN_DATA_READ_AGAIN`].
@@ -2534,6 +2555,7 @@ impl ReadRules {
             &mut self.files,
             &mut self.regexes,
             &mut self.deny,
+            &mut self.deny_regexes,
             &mut self.again_dirs,
             &mut self.again_files,
             &mut self.again_metadata,
@@ -2569,6 +2591,13 @@ fn with_real(p: String, real: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     }
 }
 
+/// An SBPL regex for every file under `dir` named like a credentials file
+/// (`secret_places::CREDENTIAL_FILE_NAMES`). Pure.
+fn credential_files_in(dir: &str) -> String {
+    let names: Vec<String> = crate::secret_places::CREDENTIAL_FILE_NAMES.iter().map(|n| regex_escape(n)).collect();
+    format!("^{}/(.*/)?({})$", regex_escape(dir.trim_end_matches('/')), names.join("|"))
+}
+
 /// The read side of a first-build stage (#1318) whose home is `home`, whose
 /// own folders are `dirs` (the project, the stage's cache root, temp dir
 /// and home, each with its realpath) and which also reads `reads.dirs` and
@@ -2580,9 +2609,8 @@ fn first_build_read_rules(home: &str, dirs: &[String], reads: &FirstBuildReads, 
     let under_home = |rel: &str| format!("{home}/{rel}");
     let mut read_dirs: Vec<String> = SYSTEM_READ_DIRS.iter().map(|(d, _)| d.to_string()).collect();
     read_dirs.extend(dirs.iter().cloned());
-    for (rel, _) in TOOLCHAIN_DIRS {
-        read_dirs.extend(with_real(under_home(rel), real));
-    }
+    let toolchains: Vec<String> = TOOLCHAIN_DIRS.iter().flat_map(|(rel, _)| with_real(under_home(rel), real)).collect();
+    read_dirs.extend(toolchains.iter().cloned());
     read_dirs.extend(reads.dirs.iter().cloned());
     let mut files: Vec<String> = SYSTEM_READ_FILES.iter().map(|f| f.to_string()).collect();
     files.extend(reads.files.iter().cloned());
@@ -2611,6 +2639,7 @@ fn first_build_read_rules(home: &str, dirs: &[String], reads: &FirstBuildReads, 
         files,
         regexes: SYSTEM_READ_REGEXES.iter().map(|r| r.to_string()).collect(),
         deny,
+        deny_regexes: toolchains.iter().map(|dir| credential_files_in(dir)).collect(),
         again_dirs,
         again_files,
         again_metadata,
@@ -2730,7 +2759,7 @@ fn render_reads(r: &ReadRules) -> String {
         &format!("allow {READ}"),
         &[("subpath", r.dirs.as_slice()), ("literal", r.files.as_slice()), ("regex", r.regexes.as_slice())],
     );
-    render_rule(&mut p, &format!("deny {READ}"), &[("subpath", r.deny.as_slice())]);
+    render_rule(&mut p, &format!("deny {READ}"), &[("subpath", r.deny.as_slice()), ("regex", r.deny_regexes.as_slice())]);
     render_rule(&mut p, "allow file-read-metadata", &[("literal", r.again_metadata.as_slice())]);
     render_rule(&mut p, &format!("allow {READ}"), &[("subpath", r.again_dirs.as_slice()), ("literal", r.again_files.as_slice())]);
     p
@@ -5824,7 +5853,8 @@ mod tests {
     /// Whether `r` closes `path` again after the allows and doesn't read it again.
     fn closed_again(r: &ReadRules, path: &str) -> bool {
         let p = Path::new(path);
-        inside_any(p, &r.deny) && !inside_any(p, &r.again_dirs) && !has(&r.again_files, path)
+        let denied = inside_any(p, &r.deny) || r.deny_regexes.iter().any(|re| regex::Regex::new(re).unwrap().is_match(path));
+        denied && !inside_any(p, &r.again_dirs) && !has(&r.again_files, path)
     }
 
     #[test]
@@ -6035,6 +6065,86 @@ mod tests {
         }
         assert!(r.again_files.is_empty());
         assert_eq!(r.again_dirs.iter().filter(|d| !TOOLCHAIN_DATA_READ_AGAIN.contains(&d.as_str())).count(), 0);
+    }
+
+    #[test]
+    fn the_toolchain_folders_keep_their_credentials_closed() {
+        let r = fb_reads(&[], &[]);
+        // Narrowed or never granted: uv's tokens and caches, Bun's install
+        // cache, Deno's own files, and the build tools' settings.
+        for path in [
+            "/Users/u/.local/share/uv/credentials/credentials.toml",
+            "/Users/u/.local/share/uv/cache/x",
+            "/Users/u/.bun/install/cache/x",
+            "/Users/u/.deno/deps/x",
+            "/Users/u/.gradle/gradle.properties",
+            "/Users/u/.m2/settings.xml",
+            "/Users/u/.m2/settings-security.xml",
+            "/Users/u/.gem/credentials",
+            "/Users/u/.config/pip/pip.conf",
+            "/Users/u/.config/pypoetry/auth.toml",
+            "/Users/u/.config/go/env",
+            "/Users/u/.config/pnpm/rc",
+            "/Users/u/.yarnrc.yml",
+            "/Users/u/.bunfig.toml",
+            "/Users/u/.cargo/credentials.toml",
+            "/Users/u/.sdkman/etc/config",
+        ] {
+            assert!(!readable(&r, path) || closed_again(&r, path), "{path} is closed");
+        }
+        // Still read: what the tools run.
+        for path in [
+            "/Users/u/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3",
+            "/Users/u/.local/share/uv/tools/ruff/bin/ruff",
+            "/Users/u/.bun/bin/bun",
+            "/Users/u/.bun/install/global/node_modules/x/index.js",
+            "/Users/u/.deno/bin/deno",
+            "/Users/u/.nvm/versions/node/v22.1.0/bin/node",
+            "/Users/u/.sdkman/candidates/maven/3.9.6/bin/mvn",
+            "/Users/u/.cargo/bin/cargo",
+        ] {
+            assert!(readable(&r, path) && !closed_again(&r, path), "{path} is read");
+        }
+        // Inside a toolchain folder, a file named like a credentials file is
+        // closed again.
+        for path in [
+            "/Users/u/.nvm/versions/node/v22.1.0/etc/npmrc",
+            "/Users/u/.volta/tools/image/node/22.1.0/etc/npmrc",
+            "/Users/u/.fnm/node-versions/v22.1.0/installation/etc/npmrc",
+            "/Users/u/.asdf/installs/nodejs/22.1.0/.npmrc",
+            "/Users/u/.local/share/mise/installs/node/22/etc/npmrc",
+            "/Users/u/Library/pnpm/.npmrc",
+            "/Users/u/.pyenv/versions/3.12.1/pip.conf",
+            "/Users/u/.local/pipx/venvs/black/pip.conf",
+            "/Users/u/.local/share/uv/tools/ruff/pip.conf",
+            "/Users/u/.rbenv/versions/3.3.0/etc/gemrc",
+            "/Users/u/.sdkman/candidates/maven/3.9.6/conf/settings.xml",
+            "/Users/u/.sdkman/candidates/gradle/8.7/gradle.properties",
+            "/Users/u/.local/bin/credentials.json",
+            "/Users/u/.bun/install/global/bunfig.toml",
+        ] {
+            assert!(readable(&r, path) && closed_again(&r, path), "{path} is closed again");
+        }
+        for (rel, _) in TOOLCHAIN_DIRS {
+            assert!(has(&r.deny_regexes, &credential_files_in(&format!("{FB_HOME}/{rel}"))), "{rel}");
+        }
+        let p = render_reads(&r);
+        let closed = p.find("(deny file-read* file-map-executable process-exec*\n").unwrap();
+        assert!(p[closed..].contains(&format!("(regex {})", sbpl_string(&credential_files_in(&format!("{FB_HOME}/.nvm"))))));
+        // The locations found are Talk's too: one list.
+        for rel in [
+            ".local/share/uv/credentials",
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+            ".config/pypoetry/auth.toml",
+            ".config/go/env",
+            ".yarnrc.yml",
+            ".config/pnpm/rc",
+            ".bunfig.toml",
+        ] {
+            assert!(crate::secret_places::HOME_SECRETS.iter().any(|(r, _)| *r == rel), "{rel}");
+        }
     }
 
     #[test]

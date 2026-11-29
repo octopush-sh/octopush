@@ -225,10 +225,13 @@ fn a_file_or_network_probe_that_cant_run_or_answer_proves_nothing() {
 #[test]
 fn an_effect_probe_that_cant_run_or_finish_proves_nothing() {
     let (_tmp, ws, keys) = folders();
-    let failures: [Result<ProbeRun, String>; 3] = [
+    let failures: [Result<ProbeRun, String>; 5] = [
         Err("the sandbox couldn't be set up".into()),
         Ok(ProbeRun { timed_out: true, ..ProbeRun::default() }),
         Ok(ProbeRun { exit: None, ..ProbeRun::default() }),
+        // Its program couldn't be started: the shell's own codes.
+        run_with(126, "", "octopush-boundary: line 1: /bin/launchctl: Operation not permitted\n"),
+        run_with(127, "", "octopush-boundary: line 1: /usr/bin/defaults: No such file or directory\n"),
     ];
     for probe in EFFECT_PROBES {
         for failure in &failures {
