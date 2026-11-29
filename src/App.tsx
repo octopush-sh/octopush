@@ -66,6 +66,8 @@ import { MissionControl } from "./components/MissionControl";
 import { LogbookRoom } from "./components/LogbookRoom";
 import { FirstRunInvite } from "./components/FirstRunInvite";
 import { useFirstRunStore, crewProviderReady } from "./stores/firstRunStore";
+import { connectionPrefill, ensureDetected, useConnectionStore } from "./stores/connectionStore";
+import { apiCapable } from "./lib/connections";
 import { initCrewNotifications } from "./lib/crewNotifications";
 import { initGenesisRename } from "./lib/genesisRename";
 import { resolveHelperModel } from "./lib/helperModels";
@@ -2082,8 +2084,8 @@ function App() {
       setSettingsTab("models");
       pushToast({
         level: "info",
-        title: "Add your Anthropic key first",
-        body: "The crew runs on Claude — one key in Settings · Models and they're ready to work.",
+        title: "Connect a model first",
+        body: "Settings · Models finds what this Mac has: one click with a signed-in Claude Code or Codex, or a key.",
       });
       return;
     }
@@ -2099,10 +2101,12 @@ function App() {
       pushToast({ level: "error", title: "Couldn't load the crew's pipeline" });
       return;
     }
+    // The connection's lineup: a signed-in CLI runs every stage on the CLI.
+    const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, null);
     useRunsStore.getState().setLauncherPrefill({
       task: ws?.task ?? "",
       pipelineId: flagship.pipeline.id,
-      overrides: [],
+      ...lineup,
       workspaceId: wsId,
     });
     useFirstRunStore.getState().markUsed();
@@ -2157,29 +2161,21 @@ function App() {
       pipelines.find((p) => p.pipeline.isBuiltin && p.pipeline.name === "Feature Factory") ??
       pipelines.find((p) => p.pipeline.isBuiltin);
     if (flagship) {
-      // A chosen model overrides every api stage of the staged pipeline (the
-      // launcher keys overrides by stage position; cli stages keep their own).
-      const overrides: [number, string][] = model
-        ? flagship.stages.filter((s) => s.substrate === "api").map((s) => [s.position, model])
-        : [];
+      // The connection's lineup (#1319): each stage's model and substrate, a
+      // signed-in CLI on the CLI; a model picked on the connection line
+      // replaces every API stage's (the launcher keys both by position).
+      const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, model);
       useRunsStore.getState().setLauncherPrefill({
         task: promptText,
         pipelineId: flagship.pipeline.id,
-        overrides,
+        ...lineup,
         workspaceId: main.id,
       });
     }
     setModePerWorkspace((p) => ({ ...p, [main.id]: "direct" }));
-    if (await crewProviderReady()) {
-      useFirstRunStore.getState().markUsed();
-    } else {
-      setSettingsTab("models");
-      pushToast({
-        level: "info",
-        title: "Add your Anthropic key first",
-        body: "Your crew is staged and waiting — one key in Settings · Models.",
-      });
-    }
+    // The genesis block only submits once something is connected, so there
+    // is no Settings detour here any more: the panel was already on screen.
+    if (await crewProviderReady()) useFirstRunStore.getState().markUsed();
     } finally {
       genesisInFlight.current = false;
     }
@@ -2193,18 +2189,11 @@ function App() {
   const sketchInFlight = useRef(false);
   const handleSketch = useCallback(async (promptText: string) => {
     if (sketchInFlight.current) return;
-    // A sketch is a real BYOK Talk turn. If there's no key, keep the user on the
-    // Welcome with their prompt still in the textarea (never lost) and point them
-    // to Settings — mirrors genesis's keyless path.
-    if (!(await crewProviderReady())) {
-      setSettingsTab("models");
-      pushToast({
-        level: "info",
-        title: "Add your Anthropic key first",
-        body: "Thinking it through is a Talk turn on Claude — one key in Settings · Models.",
-      });
-      return;
-    }
+    // A sketch is a real Talk turn: it needs an API key or a local model. The
+    // genesis block checks first and says so in place (the prompt stays in the
+    // textarea); this guard only keeps a stray call from opening the Sketchbook.
+    await ensureDetected();
+    if (!apiCapable(useConnectionStore.getState().active)) return;
     sketchInFlight.current = true;
     useProjectStore.setState({ loading: true }); // disables the genesis block meanwhile
     try {

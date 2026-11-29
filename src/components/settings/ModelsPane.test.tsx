@@ -1,7 +1,8 @@
 /** Settings › Models — brass marks the selection only; the add actions are ghost buttons. */
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 
+const { detect } = vi.hoisted(() => ({ detect: vi.fn(async () => null as unknown) }));
 vi.mock("../../lib/ipc", () => ({
   ipc: {
     listProviders: vi.fn(async () => [
@@ -15,12 +16,15 @@ vi.mock("../../lib/ipc", () => ({
       { name: "openai", apiBase: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", models: [], enabled: true, protocol: "openai-compatible", local: false },
     ]),
     getSettings: vi.fn(async () => ({})),
+    detectConnections: detect,
   },
 }));
+vi.mock("../../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 vi.mock("./ModelTiersSection", () => ({ ModelTiersSection: () => <div /> }));
 
 const { ModelsPane } = await import("./ModelsPane");
+const { useConnectionStore } = await import("../../stores/connectionStore");
 
 describe("ModelsPane — brass budget", () => {
   it("renders the add actions as ghost buttons, keeping brass on the selected provider", async () => {
@@ -73,5 +77,37 @@ describe("ModelsPane — model rows", () => {
     expect(actions.className).toContain("group-hover:opacity-100");
     expect(actions.className).toContain("focus-within:opacity-100");
     expect(actions.closest("li")?.className).toMatch(/(^|\s)group(\s|$)/);
+  });
+});
+
+describe("ModelsPane — connect rows in the empty state (#1319)", () => {
+  const empty = (active: unknown) => ({
+    providers: [
+      { provider: "claude", label: "Claude", other: false, candidates: [
+        { id: "claude-code", state: "detected", detail: "2.1.330", source: "cli", foundBy: "claude --version", unattendedCapable: false, updateTo: null, timedOut: false, models: null },
+        { id: "anthropic-key", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ] },
+    ],
+    active,
+    git: "found",
+  });
+
+  it("offers the genesis block's rows while nothing is connected", async () => {
+    useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false });
+    detect.mockResolvedValue(empty(null));
+    const { container } = render(<ModelsPane />);
+    expect(await screen.findByRole("button", { name: "Use Claude Code" })).toBeInTheDocument();
+    const panel = container.querySelector('[data-tour="connect-panel"]')!;
+    expect(panel.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
+  });
+
+  it("folds them away once something is connected", async () => {
+    useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false });
+    detect.mockResolvedValue(empty({ id: "anthropic-key", model: null, unattendedCapable: true }));
+    const { container } = render(<ModelsPane />);
+    await screen.findByText("claude-sonnet-5-5");
+    await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
+    const panel = container.querySelector('[data-tour="connect-panel"]')!;
+    expect(panel.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import {
   GENESIS_CTA_INK_PRIMED,
   GENESIS_CTA_INK_RECEDED,
@@ -7,6 +7,8 @@ import {
   GenesisPrompt,
 } from "./GenesisPrompt";
 import { composite, contrastRatio, hexToRgb } from "../lib/contrast";
+import { PROVENANCE_LINE, STEP_BY_STEP_TITLE, USE_THAT_KEY_TITLE } from "../lib/connections";
+import type { ConnectionCandidate, ConnectionId, Connections } from "../lib/ipc";
 // `?raw`, as in lib/themePalette.drift.test.ts: the real palettes, not a copy.
 import themeRs from "../../src-tauri/src/theme.rs?raw";
 
@@ -18,10 +20,18 @@ vi.mock("../lib/ipc", () => ({
     saveSettings: vi.fn(),
     getDefaultProviders: vi.fn(),
     listModels: vi.fn(),
+    detectConnections: vi.fn(),
+    connectClaudeCli: vi.fn(),
+    connectCodexCli: vi.fn(),
+    connectEnvKey: vi.fn(),
+    checkProviderKey: vi.fn(),
+    chooseConnection: vi.fn(),
   },
 }));
+vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
 import { ipc } from "../lib/ipc";
+import { useConnectionStore } from "../stores/connectionStore";
 const m = {
   listProviders: vi.mocked(ipc.listProviders),
   getSettings: vi.mocked(ipc.getSettings),
@@ -29,97 +39,252 @@ const m = {
   saveSettings: vi.mocked(ipc.saveSettings),
   getDefaultProviders: vi.mocked(ipc.getDefaultProviders),
   listModels: vi.mocked(ipc.listModels),
+  detect: vi.mocked(ipc.detectConnections),
+  connectClaudeCli: vi.mocked(ipc.connectClaudeCli),
+  connectEnvKey: vi.mocked(ipc.connectEnvKey),
+  checkProviderKey: vi.mocked(ipc.checkProviderKey),
+  chooseConnection: vi.mocked(ipc.chooseConnection),
 };
 
 const anthropic = (enabled: boolean) => ({
   name: "anthropic", apiBase: "", apiKeyEnv: "", models: [], enabled, protocol: "anthropic", local: false,
 });
 
-function settings(key?: string) {
-  return { providerKeys: key ? { anthropic: key } : {} } as never;
+function cand(id: ConnectionId, state: ConnectionCandidate["state"], extra: Partial<ConnectionCandidate> = {}): ConnectionCandidate {
+  return {
+    id, state, detail: null, source: null, foundBy: null,
+    unattendedCapable: id !== "claude-code" && id !== "codex",
+    updateTo: null, timedOut: false, models: null, ...extra,
+  };
+}
+
+/** A detection report; every candidate absent unless given. */
+function report(found: Partial<Record<ConnectionId, ConnectionCandidate>> = {}, extra: Partial<Connections> = {}): Connections {
+  const c = (id: ConnectionId) => found[id] ?? cand(id, "absent");
+  return {
+    providers: [
+      { provider: "claude", label: "Claude", other: false, candidates: [c("claude-code"), c("anthropic-key")] },
+      { provider: "openai", label: "OpenAI", other: false, candidates: [c("codex"), c("openai-key")] },
+      { provider: "ollama", label: "Ollama", other: true, candidates: [c("ollama")] },
+      { provider: "deepseek", label: "DeepSeek", other: true, candidates: [c("deepseek-key")] },
+      { provider: "compatible", label: "OpenAI-compatible", other: true, candidates: [c("compatible")] },
+    ],
+    active: null,
+    git: "found",
+    ...extra,
+  };
+}
+
+const claudeInstalled = { "claude-code": cand("claude-code", "detected", { detail: "2.1.330", source: "cli", foundBy: "claude --version" }) };
+const keyActive = (id: ConnectionId = "anthropic-key") =>
+  report({ [id]: cand(id, "ready", { source: "settings" }) }, { active: { id, model: null, unattendedCapable: true } });
+const cliActive = report(claudeInstalled, { active: { id: "claude-code", model: null, unattendedCapable: false } });
+
+const brief = () => screen.getByPlaceholderText(/Describe what you want to build/i);
+/** Whether the connect panel is folded away (its Reveal is aria-hidden). */
+function panelHidden(container: HTMLElement): boolean {
+  const panel = container.querySelector('[data-tour="connect-panel"]');
+  return panel?.closest("[aria-hidden]")?.getAttribute("aria-hidden") === "true";
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
+  useConnectionStore.setState({
+    phase: "idle", report: null, active: null, ready: false, unattendedCapable: false, pending: null, error: null, connectedAt: null,
+  });
   m.saveProviders.mockResolvedValue(undefined);
   m.saveSettings.mockResolvedValue(undefined);
+  m.chooseConnection.mockResolvedValue(undefined);
+  m.listProviders.mockResolvedValue([anthropic(false)] as never);
+  m.getSettings.mockResolvedValue({ providerKeys: {} } as never);
   m.listModels.mockResolvedValue([
     { provider: "anthropic", model: { id: "claude-opus-4-8" } },
     { provider: "anthropic", model: { id: "claude-sonnet-4-6" } },
     { provider: "openai", model: { id: "gpt-5" } },
   ] as never);
+  m.detect.mockResolvedValue(report());
+});
+
+describe("GenesisPrompt connect panel (#1319)", () => {
+  it("says it is looking while detection runs, then shows Claude first, OpenAI second, the others folded", async () => {
+    let answer!: (r: Connections) => void;
+    m.detect.mockReturnValueOnce(new Promise<Connections>((r) => (answer = r)));
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(screen.getByRole("status")).toHaveTextContent("looking at what is on this Mac…");
+    await act(async () => answer(report()));
+    const rows = Array.from(container.querySelectorAll("[data-provider]")).map((r) => r.getAttribute("data-provider"));
+    expect(rows.slice(0, 2)).toEqual(["anthropic", "openai"]);
+    // Nothing found: a normal Mac, each provider shows its key field.
+    expect(screen.getByLabelText("Anthropic API key")).toBeInTheDocument();
+    expect(screen.getByLabelText("OpenAI API key")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Other providers/ })).toHaveAttribute("aria-expanded", "false");
+    expect(container.querySelector('[data-tour="connect-provenance"]')).toHaveTextContent(PROVENANCE_LINE);
+    expect(container.textContent).toContain("Keys stay on this Mac, in ~/.octopush. No account needed.");
+    expect(panelHidden(container)).toBe(false);
+  });
+
+  it("a key Octopush already holds: no panel, the connection line with the model picker", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    await screen.findByLabelText("Crew model");
+    expect(panelHidden(container)).toBe(true);
+    expect(container.querySelector('[data-tour="genesis-connection"]')).toHaveTextContent("crew runs on");
+    // change reopens the panel; nothing is lost.
+    fireEvent.click(screen.getByRole("button", { name: "change" }));
+    expect(panelHidden(container)).toBe(false);
+  });
+
+  it("Use Claude Code runs the sign-in check once, then folds into the step-by-step line", async () => {
+    m.detect.mockResolvedValueOnce(report(claudeInstalled)).mockResolvedValue(cliActive);
+    let signedIn!: (r: unknown) => void;
+    m.connectClaudeCli.mockReturnValue(new Promise((r) => (signedIn = r)) as never);
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await screen.findByText("Claude Code is installed · 2.1.330")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use Claude Code" }));
+    expect(await screen.findByText("checking the sign-in…")).toBeInTheDocument();
+    await act(async () =>
+      signedIn({ id: "claude-code", installed: true, signIn: "signedIn", version: "2.1.330", updateTo: null, timedOut: false, signInCommand: null }),
+    );
+    await waitFor(() => expect(panelHidden(container)).toBe(true));
+    expect(m.connectClaudeCli).toHaveBeenCalledTimes(1);
+    const line = container.querySelector('[data-tour="genesis-connection"]')!;
+    // The pieces sit on one line with gaps between them (no text spaces).
+    expect(line.textContent?.replace(/\s+/g, "")).toBe("crewrunsonClaudeCode·stepbystep·change");
+    expect(screen.getByText("· step by step")).toHaveAttribute("title", STEP_BY_STEP_TITLE);
+    expect(useConnectionStore.getState().connectedAt).not.toBeNull();
+  });
+
+  it("a CLI that isn't signed in says the exact next step, and Check again runs the check again", async () => {
+    m.detect.mockResolvedValue(report(claudeInstalled));
+    m.connectClaudeCli.mockResolvedValue({
+      id: "claude-code", installed: true, signIn: "signedOut", version: "2.1.330", updateTo: null, timedOut: false, signInCommand: "claude",
+    } as never);
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Use Claude Code" }));
+    await waitFor(() =>
+      expect(container.textContent).toContain("Claude Code isn't signed in. Run claude in a terminal and sign in, then check again."),
+    );
+    expect(screen.getByRole("button", { name: "Copy the command claude" })).toHaveAttribute("title", "Copy the command");
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(m.connectClaudeCli).toHaveBeenCalledTimes(2));
+    expect(panelHidden(container)).toBe(false);
+  });
+
+  it("a key in the shell is offered by name, and copied only on its click", async () => {
+    m.detect.mockResolvedValue(
+      report({ "anthropic-key": cand("anthropic-key", "detected", { detail: "ANTHROPIC_API_KEY", source: "env" }) }),
+    );
+    m.connectEnvKey.mockResolvedValue({ verdict: "accepted", reason: null, status: 200, saved: true } as never);
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const use = await screen.findByRole("button", { name: "Use that key" });
+    expect(container.textContent).toContain("ANTHROPIC_API_KEY is set in your shell");
+    expect(use).toHaveAttribute("title", USE_THAT_KEY_TITLE);
+    expect(m.connectEnvKey).not.toHaveBeenCalled();
+    fireEvent.click(use);
+    await waitFor(() => expect(m.connectEnvKey).toHaveBeenCalledWith("anthropic"));
+  });
+
+  it("a typed key is checked, saved through the shared provider path, chosen, then genesis proceeds", async () => {
+    const onSubmit = vi.fn();
+    m.checkProviderKey.mockResolvedValue({ verdict: "accepted", reason: null, status: 200, saved: false } as never);
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-yyy" } });
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    m.detect.mockResolvedValue(keyActive());
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(m.checkProviderKey).toHaveBeenCalledWith("anthropic", "sk-ant-yyy");
+    expect(m.saveProviders.mock.calls[0][0].find((p) => p.name === "anthropic")?.enabled).toBe(true);
+    expect(m.saveSettings.mock.calls[0][0].providerKeys.anthropic).toBe("sk-ant-yyy");
+    expect(m.chooseConnection).toHaveBeenCalledWith("anthropic-key");
+    expect(onSubmit.mock.calls[0][0]).toBe("a todo cli");
+  });
+
+  it("a refused key is never saved, keeps the field and the brief, and says why", async () => {
+    const onSubmit = vi.fn();
+    m.checkProviderKey.mockResolvedValue({ verdict: "refused", reason: "invalid x-api-key", status: 401, saved: false } as never);
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-bad" } });
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Anthropic refused this key: invalid x-api-key.");
+    expect(m.saveProviders).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Anthropic API key")).toHaveValue("sk-ant-bad");
+    expect(brief()).toHaveValue("a todo cli");
+  });
+
+  it("a key that couldn't be checked is saved, and the block says so", async () => {
+    m.checkProviderKey.mockResolvedValue({ verdict: "unchecked", reason: "no answer in 10 s", status: null, saved: false } as never);
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-zzz" } });
+    m.detect.mockResolvedValue(keyActive());
+    fireEvent.click(screen.getByRole("button", { name: "Wake the crew" }));
+    expect(await screen.findByText("Saved. Couldn't check it right now.")).toBeInTheDocument();
+    expect(m.saveSettings).toHaveBeenCalled();
+  });
+
+  it("with nothing connected, the CTA starts nothing: it points at the panel and keeps the brief", async () => {
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    const field = await screen.findByLabelText("Anthropic API key");
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(brief()).toHaveValue("a todo cli");
+  });
+
+  it("thinking it through with only a CLI connected says Talk needs an API key; building still works", async () => {
+    m.detect.mockResolvedValue(cliActive);
+    const onSketch = vi.fn();
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} onSketch={onSketch} />);
+    await screen.findByText("Claude Code");
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByRole("button", { name: /think it through first/i }));
+    expect(
+      await screen.findByText("Talking it through needs an API key or a local model. Building works with Claude Code."),
+    ).toBeInTheDocument();
+    expect(onSketch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+  });
+
+  it("git missing is said plainly, and the CTA waits for it", async () => {
+    m.detect.mockResolvedValue({ ...keyActive(), git: "missing" });
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    await screen.findByText(/git isn't installed/);
+    expect(screen.getByText("xcode-select --install")).toBeInTheDocument();
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    const cta = screen.getByText("Set a crew on it");
+    expect(cta).toBeDisabled();
+    expect(cta).toHaveAttribute("title", "A project needs git");
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(m.detect).toHaveBeenCalledTimes(2));
+  });
+
+  it("Other providers unfolds, names a detection in its header, and connects Ollama on its model", async () => {
+    m.detect.mockResolvedValue(
+      report({ ollama: cand("ollama", "detected", { detail: "2 models", source: "loopback", models: ["qwen2.5-coder:7b", "llama3.3:latest"] }) }),
+    );
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const header = await screen.findByRole("button", { name: /Other providers.*Ollama is running/ });
+    fireEvent.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Ollama is running · 2 models")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use Ollama" }));
+    await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("ollama", "qwen2.5-coder:7b"));
+  });
 });
 
 describe("GenesisPrompt pre-flight", () => {
-  it("a cold user (no key) sees the inline key field; saving it goes through the shared provider path", async () => {
-    m.listProviders.mockResolvedValue([anthropic(false)] as never);
-    m.getSettings.mockResolvedValue(settings());
-    render(<GenesisPrompt onSubmit={vi.fn()} />);
-    const field = await screen.findByLabelText("Anthropic API key");
-    fireEvent.change(field, { target: { value: "sk-ant-xxx" } });
-    // Once saved, crewProviderReady re-check must see the enabled provider + key.
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-xxx"));
-    fireEvent.click(screen.getByText("Wake the crew"));
-    await waitFor(() => expect(m.saveProviders).toHaveBeenCalled());
-    // Enabled anthropic persisted + the key merged into settings.
-    expect(m.saveProviders.mock.calls[0][0].find((p) => p.name === "anthropic")?.enabled).toBe(true);
-    expect(m.saveSettings.mock.calls[0][0].providerKeys.anthropic).toBe("sk-ant-xxx");
-    // The key field goes away once ready.
-    await waitFor(() =>
-      expect(screen.queryByLabelText("Anthropic API key")).not.toBeInTheDocument(),
-    );
-  });
-
-  it("a cold user who typed a key but pressed the CTA gets it saved BEFORE genesis proceeds", async () => {
-    m.listProviders.mockResolvedValue([anthropic(false)] as never);
-    m.getSettings.mockResolvedValue(settings());
-    const onSubmit = vi.fn();
-    render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Anthropic API key");
-    fireEvent.change(screen.getByPlaceholderText(/Describe what you want to build/i), {
-      target: { value: "a todo cli" },
-    });
-    fireEvent.change(screen.getByLabelText("Anthropic API key"), { target: { value: "sk-ant-yyy" } });
-    // After the save the re-check should be ready.
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-yyy"));
-    // Press the CTA WITHOUT clicking "Wake the crew" — the key must persist first.
-    fireEvent.click(screen.getByText("Set a crew on it"));
-    await waitFor(() => expect(m.saveProviders).toHaveBeenCalled());
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
-    // Order: key saved, THEN genesis proceeds (no Settings detour).
-    expect(m.saveSettings.mock.calls[0][0].providerKeys.anthropic).toBe("sk-ant-yyy");
-  });
-
-  it("a cold user with NO key still proceeds (the honest Settings fallback path)", async () => {
-    m.listProviders.mockResolvedValue([anthropic(false)] as never);
-    m.getSettings.mockResolvedValue(settings());
-    const onSubmit = vi.fn();
-    render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Anthropic API key");
-    fireEvent.change(screen.getByPlaceholderText(/Describe what you want to build/i), {
-      target: { value: "a todo cli" },
-    });
-    fireEvent.click(screen.getByText("Set a crew on it"));
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
-    expect(m.saveProviders).not.toHaveBeenCalled(); // nothing to save
-  });
-
-  it("a cold user gets ONE primary CTA, in the ceremonial recipe in every state (#758)", async () => {
-    m.listProviders.mockResolvedValue([anthropic(false)] as never);
-    m.getSettings.mockResolvedValue(settings());
+  it("one primary CTA, in the ceremonial recipe in every state (#758)", async () => {
     render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
     await screen.findByLabelText("Anthropic API key");
-    // Exactly one action button beside the field and the brief (the sketch link aside).
-    const buttons = () =>
-      screen.getAllByRole("button").filter((b) => !/think it through first/i.test(b.textContent ?? ""));
-    expect(buttons()).toHaveLength(1);
-    const cta = buttons()[0];
-    expect(cta).toHaveTextContent("Set a crew on it");
-    // The frame is the same in every state; only the ink moves.
+    const cta = screen.getByText("Set a crew on it");
     const frame = ["font-serif", "border-[var(--brass-dim)]", "bg-[var(--brass-ghost)]"];
-    // Receded: sage at rest (AA, #818), brass/50 only while disabled.
     const receded = () => {
       expect(cta).toHaveClass(...frame, "text-octo-sage", "disabled:text-octo-brass/50");
       expect(cta).not.toHaveClass("text-octo-brass");
@@ -130,43 +295,32 @@ describe("GenesisPrompt pre-flight", () => {
       expect(cta).not.toHaveClass("text-octo-sage");
       expect(cta).toHaveAttribute("data-primed", "true");
     };
-    // Disabled with nothing to do: the frame, receded ink. No opacity on the
-    // whole button (#585).
     expect(cta).toBeDisabled();
     receded();
     expect(cta.className).not.toMatch(/uppercase|font-mono|(^|\s)(disabled:)?opacity/);
-
-    // A brief without a key: the honest fallback stays clickable, but receded.
-    fireEvent.change(screen.getByPlaceholderText(/Describe what you want to build/i), {
-      target: { value: "a todo cli" },
-    });
+    // A brief with nothing connected: clickable, receded.
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
     expect(cta).toBeEnabled();
     receded();
-
     // Brief + a typed key: full brass ink.
     fireEvent.change(screen.getByLabelText("Anthropic API key"), { target: { value: "sk-ant-zzz" } });
-    expect(buttons()).toHaveLength(1);
     expect(cta).toHaveTextContent("Set a crew on it");
     primed();
   });
 
-  it("with a stored key, a brief alone gives the CTA full brass ink", async () => {
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-xxx"));
+  it("connected, a brief alone gives the CTA full brass ink", async () => {
+    m.detect.mockResolvedValue(keyActive());
     render(<GenesisPrompt onSubmit={vi.fn()} />);
     await screen.findByLabelText("Crew model");
     const cta = screen.getByRole("button", { name: "Set a crew on it" });
     expect(cta).toHaveClass("text-octo-sage"); // no brief yet
-    fireEvent.change(screen.getByPlaceholderText(/Describe what you want to build/i), {
-      target: { value: "a todo cli" },
-    });
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
     expect(cta).toHaveClass("border-[var(--brass-dim)]", "bg-[var(--brass-ghost)]", "text-octo-brass");
     expect(cta).not.toHaveClass("text-octo-sage");
   });
 
   it("a disabled genesis link drops to mute ink", async () => {
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-xxx"));
+    m.detect.mockResolvedValue(keyActive());
     render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
     await screen.findByLabelText("Crew model");
     const link = screen.getByRole("button", { name: /think it through first/i });
@@ -182,17 +336,14 @@ describe("GenesisPrompt pre-flight", () => {
   });
 
   it("with a key but no brief, the same CTA reads 'Wake the crew' and only saves the key", async () => {
-    m.listProviders.mockResolvedValue([anthropic(false)] as never);
-    m.getSettings.mockResolvedValue(settings());
     const onSubmit = vi.fn();
+    m.checkProviderKey.mockResolvedValue({ verdict: "accepted", reason: null, status: 200, saved: false } as never);
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Anthropic API key");
-    fireEvent.change(screen.getByLabelText("Anthropic API key"), { target: { value: "sk-ant-zzz" } });
+    fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-zzz" } });
     const cta = screen.getByRole("button", { name: "Wake the crew" });
     expect(cta).toHaveClass("bg-[var(--brass-ghost)]", "text-octo-brass");
     expect(cta).toHaveAttribute("data-primed", "true");
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-zzz"));
+    m.detect.mockResolvedValue(keyActive());
     fireEvent.click(cta);
     await waitFor(() => expect(m.saveProviders).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByRole("button", { name: "Set a crew on it" })).toBeInTheDocument());
@@ -200,8 +351,6 @@ describe("GenesisPrompt pre-flight", () => {
   });
 
   it("host links share one quiet line with 'or think it through first'", async () => {
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-xxx"));
     render(
       <GenesisPrompt
         onSubmit={vi.fn()}
@@ -212,32 +361,26 @@ describe("GenesisPrompt pre-flight", () => {
     const sketch = screen.getByRole("button", { name: /think it through first/i });
     const study = screen.getByRole("button", { name: "Begin a new study" });
     expect(sketch.parentElement).toBe(study.parentElement);
-    await screen.findByLabelText("Crew model");
+    await screen.findByLabelText("Anthropic API key");
   });
 
   it("'or think it through first' reads as a link, like its siblings", async () => {
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-xxx"));
     render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
     const link = screen.getByRole("button", { name: /think it through first/i });
     expect(link).toHaveClass("underline", "text-octo-sage");
     expect(link).not.toHaveClass("text-octo-mute", "text-octo-ivory");
-    await screen.findByLabelText("Crew model");
+    await screen.findByLabelText("Anthropic API key");
   });
 
-  it("a ready user can pick a model, which is passed to onSubmit", async () => {
-    m.listProviders.mockResolvedValue([anthropic(true)] as never);
-    m.getSettings.mockResolvedValue(settings("sk-ant-xxx"));
+  it("a connected user can pick a model, which is passed to onSubmit", async () => {
+    m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    // Model picker appears (anthropic models only).
     await screen.findByLabelText("Crew model");
-    fireEvent.change(screen.getByPlaceholderText(/Describe what you want to build/i), {
-      target: { value: "a todo cli" },
-    });
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
     fireEvent.click(screen.getByText("Set a crew on it"));
-    expect(onSubmit).toHaveBeenCalledTimes(1);
-    // Default (no explicit pick) → null model.
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    // Default (no explicit pick) → null model: the lineup as it is.
     expect(onSubmit.mock.calls[0][2]).toBeNull();
   });
 });

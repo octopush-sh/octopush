@@ -772,3 +772,38 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(screen.queryByTestId("launcher-claude-cli-update")).not.toBeInTheDocument();
   });
 });
+
+describe("PipelineSetup on a connection's lineup (#1319)", () => {
+  it("a prefill's substrates show on the stages, are estimated, and reach Begin", async () => {
+    useRunsStore.setState({
+      launcherPrefill: {
+        task: "a todo cli",
+        pipelineId: "p1",
+        overrides: [[0, "m"], [1, "m"]],
+        substrates: [[0, "cli"], [1, "cli"]],
+        workspaceId: "w1",
+      },
+    });
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    await waitFor(() => expect(estimateMock).toHaveBeenLastCalledWith("p1", [[0, "m"], [1, "m"]], [[0, "cli"], [1, "cli"]]));
+    expect(screen.getByText("every stage runs on the CLI, as your connection does")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalledWith("p1", "a todo cli", [], null, [[0, "cli"], [1, "cli"]]);
+  });
+
+  it("choosing another crew drops the connection's substrates with the overrides", async () => {
+    storeState.pipelines = [PIPE, PERF];
+    useRunsStore.setState({
+      launcherPrefill: { task: "t", pipelineId: "p1", overrides: [], substrates: [[0, "cli"]], workspaceId: "w1" },
+    });
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    expect(await screen.findByText("1 of 2 stages run as your connection does")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Perf probe"));
+    fireEvent.click(screen.getByText("Feature Factory"));
+    await waitFor(() => expect(screen.queryByText(/as your connection does/)).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalledWith("p1", "t", [], null);
+  });
+});

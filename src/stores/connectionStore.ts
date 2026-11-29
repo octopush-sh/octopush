@@ -7,9 +7,12 @@ import {
   type Connections,
   type KeyCheck,
   type KeyProvider,
+  type StageSubstrate,
 } from "../lib/ipc";
 import { saveProviderKey } from "../lib/providerKey";
 import { resetClaudeCliVersionCache } from "../lib/claudeCli";
+import { lineupPrefill } from "../lib/connections";
+import { pushToast } from "../components/Toasts";
 
 /** The key connection that stores each builtin provider's key. */
 export const KEY_CONNECTION: Record<KeyProvider, ConnectionId> = {
@@ -47,6 +50,9 @@ interface ConnectionState {
   pending: { id: ConnectionId; startedAt: number } | null;
   /** The detection command itself failed (not a probe). */
   error: string | null;
+  /** When a connect click last made a connection ready (epoch ms): the
+   *  Welcome Octo's one happy beat. Detection alone never sets it. */
+  connectedAt: number | null;
   /** Detect again (on mount, or Check again). Never cached. */
   detect: () => Promise<void>;
   /** "Use Claude Code" / "Use Codex": the CLI's sign-in check. */
@@ -61,6 +67,31 @@ interface ConnectionState {
 
 // Detections can overlap (mount, then Check again); only the latest may write.
 let latestDetect = 0;
+let inflight: Promise<void> | null = null;
+
+/** localStorage: whether the last detection found a connection, so the
+ *  Welcome screen sizes The Octo and skips the panel before detection
+ *  answers (the size changes only between launches). */
+export const CONNECTED_FLAG_KEY = "octo-connected";
+
+export function wasConnected(): boolean {
+  try {
+    return localStorage.getItem(CONNECTED_FLAG_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** A backend answer that isn't the report (an older build, a demo fixture)
+ *  reads as nothing found, never a crash. */
+function normalize(raw: unknown): Connections {
+  const r = raw as Partial<Connections> | null;
+  return {
+    providers: Array.isArray(r?.providers) ? r.providers : [],
+    active: r?.active ?? null,
+    git: r?.git === "missing" || r?.git === "found" ? r.git : "unknown",
+  };
+}
 
 function fromReport(report: Connections) {
   const active = report.active ?? null;
@@ -68,13 +99,41 @@ function fromReport(report: Connections) {
 }
 
 export const useConnectionStore = create<ConnectionState>()((set, get) => {
-  /** Run `action` as the click on `id`, clearing the pending slot after. */
-  async function asClick<T>(id: ConnectionId, action: () => Promise<T>): Promise<T> {
+  /** Run `action` as the click on `id`, clearing the pending slot after.
+   *  A click that connected (`connected`) and left a connection ready gives
+   *  The Octo its beat. */
+  async function asClick<T>(id: ConnectionId, action: () => Promise<T>, connected: (result: T) => boolean): Promise<T> {
     set({ pending: { id, startedAt: Date.now() } });
     try {
-      return await action();
+      const result = await action();
+      if (connected(result) && get().ready) set({ connectedAt: Date.now() });
+      return result;
     } finally {
       if (get().pending?.id === id) set({ pending: null });
+    }
+  }
+
+  async function runDetect(): Promise<void> {
+    const request = ++latestDetect;
+    set({ phase: "detecting", error: null });
+    try {
+      const report = normalize(await ipc.detectConnections());
+      if (request !== latestDetect) return;
+      const next = fromReport(report);
+      set({ ...next, phase: "done" });
+      try {
+        localStorage.setItem(CONNECTED_FLAG_KEY, next.ready ? "1" : "0");
+      } catch {
+        // No storage: The Octo keeps its cold-install size.
+      }
+    } catch (e) {
+      if (request !== latestDetect) return;
+      // Keep the last good rows; the panel still offers its key fields.
+      set({ phase: "done", error: String(e) });
+    } finally {
+      // Detection re-asked `claude --version` and cleared the backend's
+      // cached version: the launcher reads it again on its next open.
+      resetClaudeCliVersionCache();
     }
   }
 
@@ -86,23 +145,15 @@ export const useConnectionStore = create<ConnectionState>()((set, get) => {
     unattendedCapable: false,
     pending: null,
     error: null,
+    connectedAt: null,
 
-    detect: async () => {
-      const request = ++latestDetect;
-      set({ phase: "detecting", error: null });
-      try {
-        const report = await ipc.detectConnections();
-        if (request !== latestDetect) return;
-        set({ ...fromReport(report), phase: "done" });
-      } catch (e) {
-        if (request !== latestDetect) return;
-        // Keep the last good rows; the panel still offers its key fields.
-        set({ phase: "done", error: String(e) });
-      } finally {
-        // Detection re-asked `claude --version` and cleared the backend's
-        // cached version: the launcher reads it again on its next open.
-        resetClaudeCliVersionCache();
-      }
+    detect: () => {
+      const run = runDetect();
+      inflight = run;
+      void run.finally(() => {
+        if (inflight === run) inflight = null;
+      });
+      return run;
     },
 
     connectCli: (id) =>
@@ -111,14 +162,14 @@ export const useConnectionStore = create<ConnectionState>()((set, get) => {
         // Signed in, the backend remembered the choice: read it back.
         if (result.signIn === "signedIn") await get().detect();
         return result;
-      }),
+      }, (r) => r.signIn === "signedIn"),
 
     connectEnvKey: (provider) =>
       asClick(KEY_CONNECTION[provider], async () => {
         const result = await ipc.connectEnvKey(provider);
         if (result.saved) await get().detect();
         return result;
-      }),
+      }, (r) => r.saved),
 
     connectKey: (provider, key) =>
       asClick(KEY_CONNECTION[provider], async () => {
@@ -130,11 +181,51 @@ export const useConnectionStore = create<ConnectionState>()((set, get) => {
         await ipc.chooseConnection(KEY_CONNECTION[provider]);
         await get().detect();
         return { ...check, saved: true };
-      }),
+      }, (r) => r.saved),
 
     choose: async (id, model = null) => {
       await ipc.chooseConnection(id, model);
       await get().detect();
+      if (id && get().ready) set({ connectedAt: Date.now() });
     },
   };
 });
+
+/** The connections as last detected, detecting once first if nothing has
+ *  been asked yet this session (or waiting for the detection in flight). */
+export async function ensureDetected(): Promise<void> {
+  const s = useConnectionStore.getState();
+  if (s.phase === "done") return;
+  await (inflight ?? s.detect());
+}
+
+/**
+ * The launcher prefill for a crew on the active connection: each stage's model
+ * and substrate from its lineup (`connection_lineup`), `model` (picked on the
+ * connection line) on its API stages. With nothing connected, or a lineup the
+ * backend can't make (it says why), the crew as authored with `model` on its
+ * API stages, the genesis model line's long-standing rule.
+ */
+export async function connectionPrefill(
+  pipelineId: string,
+  stages: { position: number; substrate: string }[],
+  model: string | null,
+): Promise<{ overrides: [number, string][]; substrates?: [number, StageSubstrate][] }> {
+  const authored = {
+    overrides: model
+      ? stages.filter((s) => s.substrate === "api").map((s) => [s.position, model] as [number, string])
+      : [],
+  };
+  const active = useConnectionStore.getState().active;
+  if (!active) return authored;
+  try {
+    return lineupPrefill(await ipc.connectionLineup(active.id, pipelineId, active.model), model);
+  } catch (e) {
+    pushToast({
+      level: "info",
+      title: "The crew keeps its own models",
+      body: String(e).split("\n")[0].replace(/^other: /, ""),
+    });
+    return authored;
+  }
+}

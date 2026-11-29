@@ -25,6 +25,7 @@ import {
   QUIET_ENV,
   QUIET_LABEL,
   QUIET_OFF_NOTE,
+  SETUP_DETECTION,
 } from "./PrivacyPane";
 
 const BASE_SETTINGS = { providerKeys: {}, providerBaseUrls: {}, gitCredentials: {} };
@@ -35,6 +36,17 @@ beforeEach(() => {
 });
 
 describe("PrivacyPane", () => {
+  it("says what first-run setup looks at, and that an environment key is copied only on a click (#1319)", () => {
+    render(<PrivacyPane />);
+    const item = screen.getByTestId("privacy-setup");
+    expect(item).toHaveTextContent(SETUP_DETECTION);
+    expect(SETUP_DETECTION).toContain("asks each CLI for its version and Ollama for its models");
+    expect(item).toHaveTextContent(
+      "Use that key copies a key from your shell into ~/.octopush/settings.json, and only when you click it.",
+    );
+    expect(item.querySelector("code")).toHaveClass(...PATH_CHIP_CLASS.split(" "));
+  });
+
   it("lists every outbound destination", () => {
     render(<PrivacyPane />);
     const list = screen.getByTestId("privacy-outbound");
@@ -96,6 +108,8 @@ const APPROVED_INVENTORY = [
     "Integrations you connect — Jira, Epiku, GitHub, a LiteLLM gateway, MCP servers — and your git remotes." +
     "Update checks — octopush.sh/update/latest.json and GitHub releases." +
     "LiteLLM's public pricing table on GitHub, when you refresh pricing.",
+  // #1319 (PM decision: the Privacy pane's two sentences ship with C2).
+  "Setup: Setup looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac. Use that key copies a key from your shell into ~/.octopush/settings.json, and only when you click it.",
   "No analytics, no telemetry.",
   "Agent CLIs Octopush launches for you (Claude Code, Codex) talk to their own services and follow their own telemetry policies.",
 ];
@@ -110,7 +124,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
     expect(items().map((li) => li.textContent)).toEqual(APPROVED_INVENTORY);
     expect(list.textContent).not.toContain("·");
     expect(OUTBOUND.join("")).toBe(APPROVED_INVENTORY[2].slice("Outbound traffic, only to:".length));
-    expect(AGENT_CLI_NOTE).toBe(APPROVED_INVENTORY[4]);
+    expect(AGENT_CLI_NOTE).toBe(APPROVED_INVENTORY[5]);
   });
 
   it("gives every item the same native marker and a hanging indent", () => {
@@ -119,7 +133,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
     expect(list.tagName).toBe("UL");
     expect(list).toHaveClass("list-disc", "pl-4");
     expect(list).not.toHaveClass("list-inside");
-    expect(items()).toHaveLength(5);
+    expect(items()).toHaveLength(6);
     for (const li of items()) expect(li.tagName).toBe("LI");
   });
 
@@ -136,6 +150,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
       "Stored on this Mac:",
       "API keys:",
       "Outbound traffic, only to:",
+      "Setup:",
       "No analytics, no telemetry.",
       AGENT_CLI_LEAD_IN,
     ]);
@@ -171,10 +186,11 @@ describe("PrivacyPane — inline paths (#560)", () => {
       "~/.mcp-auth",
       ".claude/mcp.json",
     ]) {
-      const chip = screen.getByText(path);
-      expect(chip.tagName).toBe("CODE");
-      expect(chip).toHaveClass(...PATH_CHIP_CLASS.split(" "));
-      expect(chip).not.toHaveClass("text-octo-brass");
+      for (const chip of screen.getAllByText(path)) {
+        expect(chip.tagName).toBe("CODE");
+        expect(chip).toHaveClass(...PATH_CHIP_CLASS.split(" "));
+        expect(chip).not.toHaveClass("text-octo-brass");
+      }
     }
     // Brass survives only on the eyebrow.
     expect(Array.from(container.querySelectorAll(".text-octo-brass")).map((e) => e.textContent)).toEqual(["Privacy"]);
