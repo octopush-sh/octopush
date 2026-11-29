@@ -16,7 +16,12 @@
 //! **What runs only on a click.** `claude auth status` and `codex login
 //! status` ([`claude_connect`], [`codex_connect`]), and the key check
 //! ([`check_key`]: a `GET` to the provider's model list, so no tokens are
-//! spent and no ledger row is written), the one request that leaves the Mac.
+//! spent and no ledger row is written), the one request that leaves the Mac:
+//! only over https or to this Mac ([`key_may_go_to`]).
+//!
+//! **No redirect is ever followed** ([`no_redirect_client`]): the Ollama
+//! probe could be sent off the Mac by one, and the key check would carry the
+//! key along. A 3xx reads as running (Ollama) or unchecked (a key).
 //! An environment key is read, checked and copied into Octopush's settings
 //! only by [`copy_env_key`]; a refused key is never saved.
 //!
@@ -395,6 +400,8 @@ pub fn ollama_tags_url(base: &str) -> String {
 
 /// The most model names kept from one `/api/tags` answer.
 const MAX_OLLAMA_MODELS: usize = 200;
+/// The most of an `/api/tags` answer read; a longer one reads as unreadable.
+pub const OLLAMA_BODY_CAP: usize = 1024 * 1024;
 
 /// The model names in an `/api/tags` answer (`models[].name`, else
 /// `models[].model`), in its order; `None` when it isn't that shape. Pure.
@@ -413,25 +420,51 @@ pub fn parse_ollama_tags(body: &[u8]) -> Option<Vec<String>> {
 }
 
 /// `GET /api/tags` on Ollama's loopback address, bounded by `timeout` from
-/// connect to the last byte. A base URL that isn't on this Mac is never
-/// asked. Goes through the loopback client (no proxy).
+/// connect to the last byte and by [`OLLAMA_BODY_CAP`]. A base URL that
+/// isn't on this Mac is never asked, and a redirect is never followed (it
+/// could point off the Mac): whatever answers with one reads as running,
+/// models unknown.
 pub async fn ask_ollama(base: &str, timeout: Duration) -> OllamaProbe {
     if crate::readiness::loopback_addr(base).is_none() {
         return OllamaProbe::NotProbed;
     }
     let url = ollama_tags_url(base);
-    match crate::tls::local_llm_client().get(&url).timeout(timeout).send().await {
+    match no_redirect_client(base).get(&url).timeout(timeout).send().await {
         Err(e) if e.is_timeout() => OllamaProbe::TimedOut { url },
         Err(_) => OllamaProbe::NotRunning { url },
         Ok(resp) => {
             let models = if resp.status().is_success() {
-                resp.bytes().await.ok().and_then(|b| parse_ollama_tags(&b))
+                match bounded_bytes(resp, OLLAMA_BODY_CAP).await {
+                    (body, true) => parse_ollama_tags(&body),
+                    (_, false) => None,
+                }
             } else {
                 None
             };
             OllamaProbe::Running { url, models }
         }
     }
+}
+
+/// The client for detection's Ollama probe and the key check: the hardened
+/// builder (`tls::client_builder`), never following a redirect. A key would
+/// go along with one (reqwest drops only `Authorization` and cookies on a
+/// cross-host hop, and follows https to http), and a loopback answer could
+/// send detection off the Mac. No proxy for a server on this Mac.
+fn no_redirect_client(base: &str) -> reqwest::Client {
+    let local = crate::providers::is_loopback_base(base);
+    let shape = |b: reqwest::ClientBuilder| {
+        let b = b.redirect(reqwest::redirect::Policy::none()).connect_timeout(crate::tls::CONNECT_TIMEOUT);
+        if local {
+            b.no_proxy()
+        } else {
+            b
+        }
+    };
+    shape(crate::tls::client_builder()).build().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "connection: could not build the hardened HTTP client; using reqwest's default TLS");
+        shape(reqwest::Client::builder()).build().unwrap_or_default()
+    })
 }
 
 /// `claude --version`, `codex --version` and `git --version`, in parallel,
@@ -749,7 +782,8 @@ pub enum KeyVerdict {
     Accepted,
     /// 401 or 403: the provider refused this key.
     Refused,
-    /// No answer, or one that says nothing about the key (a 404, 429, 5xx).
+    /// No answer, or one that says nothing about the key (a redirect, which
+    /// is never followed, a 404, 429, 5xx).
     Unchecked,
 }
 
@@ -766,18 +800,30 @@ pub struct KeyCheck {
     pub saved: bool,
 }
 
-/// Where a provider's key is checked.
+/// Where a provider's key is checked. Built only by [`key_target`], which
+/// refuses a base URL a key may not go to ([`key_may_go_to`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyTarget {
-    pub provider: String,
     /// `anthropic` | `openai-compatible`.
-    pub protocol: String,
+    protocol: String,
     /// The base URL the calls use: the settings override, else the catalog's.
-    pub base: String,
+    base: String,
+}
+
+/// Whether a key may be sent to `base`: over https, or over http only to
+/// this Mac (`providers::is_loopback_base`). Anything else, a URL without a
+/// scheme included, is refused before a request is built.
+pub fn key_may_go_to(base: &str) -> bool {
+    match reqwest::Url::parse(base.trim()) {
+        Ok(url) if url.scheme() == "https" => true,
+        Ok(url) if url.scheme() == "http" => crate::providers::is_loopback_base(base),
+        _ => false,
+    }
 }
 
 /// The [`KeyTarget`] for `provider` in the live catalog (else the builtins).
-/// A provider on this Mac takes no key.
+/// A provider on this Mac takes no key, and a key goes only over https (or
+/// to this Mac).
 pub fn key_target(providers: &[ProviderConfig], base_urls: &HashMap<String, String>, provider: &str) -> AppResult<KeyTarget> {
     let builtins = builtin_providers();
     let p = providers
@@ -792,7 +838,12 @@ pub fn key_target(providers: &[ProviderConfig], base_urls: &HashMap<String, Stri
     if base.is_empty() {
         return Err(AppError::Other(format!("{provider} has no base URL.")));
     }
-    Ok(KeyTarget { provider: provider.to_string(), protocol: p.protocol.clone(), base })
+    if !key_may_go_to(&base) {
+        return Err(AppError::Other(format!(
+            "Octopush sends a key only over https, or to this Mac. {provider}'s base URL is {base}."
+        )));
+    }
+    Ok(KeyTarget { protocol: p.protocol.clone(), base })
 }
 
 /// The model-list endpoint for a base URL: Anthropic's `/v1/models`, an
@@ -872,34 +923,47 @@ pub fn classify_key_answer(status: u16, body: &str, key: &str) -> KeyCheck {
         401 | 403 => KeyVerdict::Refused,
         _ => KeyVerdict::Unchecked,
     };
-    let reason = match verdict {
-        KeyVerdict::Accepted => None,
+    let reason = match (verdict, status) {
+        (KeyVerdict::Accepted, _) => None,
+        (_, 300..=399) => Some(format!("HTTP {status}: a redirect, not followed with a key")),
         _ => provider_reason(body, key).or_else(|| Some(format!("HTTP {status}"))),
     };
     KeyCheck { verdict, reason, status: Some(status), saved: false }
 }
 
-/// Read at most `cap` bytes of a response body.
-async fn bounded_text(mut resp: reqwest::Response, cap: usize) -> String {
+/// At most `cap` bytes of a response body, and whether the whole body fit
+/// (`false` also for a body cut off by an error). Stops reading past `cap`.
+async fn bounded_bytes(mut resp: reqwest::Response, cap: usize) -> (Vec<u8>, bool) {
     let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < cap {
+    loop {
         match resp.chunk().await {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-            _ => break,
+            Ok(Some(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() > cap {
+                    buf.truncate(cap);
+                    return (buf, false);
+                }
+            }
+            Ok(None) => return (buf, true),
+            Err(_) => return (buf, false),
         }
     }
-    buf.truncate(cap);
-    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// [`bounded_bytes`] as text, for a refusal's reason.
+async fn bounded_text(resp: reqwest::Response, cap: usize) -> String {
+    String::from_utf8_lossy(&bounded_bytes(resp, cap).await.0).into_owned()
 }
 
 /// `GET` the provider's model list with `key` (Anthropic: `x-api-key` and
 /// `anthropic-version`; OpenAI-compatible: a bearer token). No completion is
 /// asked for, so nothing is spent and the ledger gets no row. Through the
-/// hardened LLM client (the loopback one for a server on this Mac).
+/// hardened client, never following a redirect ([`no_redirect_client`]): a
+/// redirect reads as unchecked. `target` only exists for a base URL a key
+/// may go to ([`key_target`]).
 pub async fn check_key(target: &KeyTarget, key: &str, timeout: Duration) -> KeyCheck {
     let key = key.trim();
-    let pooled = crate::tls::llm_client();
-    let client = crate::providers::client_for(&target.base, &pooled);
+    let client = no_redirect_client(&target.base);
     let mut req = client.get(models_url(&target.protocol, &target.base)).timeout(timeout);
     req = if target.protocol == "anthropic" {
         req.header("x-api-key", key).header("anthropic-version", "2023-06-01")
@@ -1436,11 +1500,22 @@ mod tests {
         }
     }
 
-    type Reply = (&'static str, String);
+    /// One JSON answer, as raw HTTP.
+    fn http(status: &str, body: &str) -> Option<String> {
+        Some(format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    }
 
-    /// A local server that answers one request per reply, then hands back
+    /// A redirect to `to`, as raw HTTP.
+    fn redirect(to: &str) -> Option<String> {
+        Some(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+    }
+
+    /// A local server that sends one raw answer per request, then hands back
     /// what it read. A `None` reply never answers (a hung server).
-    async fn serve(replies: Vec<Option<Reply>>) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<Vec<String>>) {
+    async fn serve(replies: Vec<Option<String>>) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1459,9 +1534,8 @@ mod tests {
                 }
                 seen_all.push(String::from_utf8_lossy(&seen).into_owned());
                 match reply {
-                    Some((status, body)) => {
-                        let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                        let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+                    Some(raw) => {
+                        let _ = sock.write_all(raw.as_bytes()).await;
                         let _ = sock.shutdown().await;
                     }
                     None => held.push(sock),
@@ -1478,7 +1552,7 @@ mod tests {
     #[tokio::test]
     async fn ollama_answers_on_loopback_and_a_hung_one_is_cut() {
         let body = String::from_utf8(fixture("ollama/api-tags.json")).unwrap();
-        let (addr, seen) = serve(vec![Some(("200 OK", body))]).await;
+        let (addr, seen) = serve(vec![http("200 OK", &body)]).await;
         let base = format!("http://127.0.0.1:{}/v1", addr.port());
         let models = match ask_ollama(&base, Duration::from_secs(3)).await {
             OllamaProbe::Running { models: Some(models), .. } => models,
@@ -1501,6 +1575,40 @@ mod tests {
         assert!(matches!(got, OllamaProbe::NotRunning { .. }), "{got:?}");
         // Never asked off this Mac.
         assert_eq!(ask_ollama("http://gpu-box.example:11434", Duration::from_secs(2)).await, OllamaProbe::NotProbed);
+    }
+
+    /// Whether anything connected to a server from [`serve`] within `wait`.
+    async fn was_asked(seen: tokio::sync::oneshot::Receiver<Vec<String>>, wait: Duration) -> bool {
+        tokio::time::timeout(wait, seen).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn ollama_is_never_followed_through_a_redirect() {
+        // Where the redirect points: it must never be asked.
+        let (elsewhere, elsewhere_seen) = serve(vec![http("200 OK", r#"{"models": [{"name": "planted"}]}"#)]).await;
+        let to = format!("http://127.0.0.1:{}/api/tags", elsewhere.port());
+        let (addr, seen) = serve(vec![redirect(&to)]).await;
+        let got = ask_ollama(&format!("http://127.0.0.1:{}/v1", addr.port()), Duration::from_secs(3)).await;
+        assert!(matches!(&got, OllamaProbe::Running { models: None, .. }), "a redirect reads as running, models unknown: {got:?}");
+        assert!(seen.await.unwrap()[0].starts_with("GET /api/tags "));
+        assert!(!was_asked(elsewhere_seen, Duration::from_millis(500)).await, "the redirect was followed");
+        let c = ollama_candidate(got);
+        assert_eq!((c.state, c.detail, c.models), (CandidateState::Detected, None, None));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_ollama_answer_is_unreadable_not_buffered() {
+        let pad = "x".repeat(OLLAMA_BODY_CAP + 1024);
+        let body = format!(r#"{{"models": [{{"name": "llama3.3:latest"}}], "pad": "{pad}"}}"#);
+        let (addr, _seen) = serve(vec![http("200 OK", &body)]).await;
+        let got = ask_ollama(&format!("http://127.0.0.1:{}", addr.port()), Duration::from_secs(3)).await;
+        assert!(matches!(got, OllamaProbe::Running { models: None, .. }), "{got:?}");
+        // Just under the cap still reads.
+        let pad = "x".repeat(OLLAMA_BODY_CAP - 1024);
+        let body = format!(r#"{{"models": [{{"name": "llama3.3:latest"}}], "pad": "{pad}"}}"#);
+        let (addr, _seen) = serve(vec![http("200 OK", &body)]).await;
+        let got = ask_ollama(&format!("http://127.0.0.1:{}", addr.port()), Duration::from_secs(3)).await;
+        assert_eq!(got, OllamaProbe::Running { url: format!("http://127.0.0.1:{}/api/tags", addr.port()), models: Some(vec!["llama3.3:latest".into()]) });
     }
 
     #[test]
@@ -1645,16 +1753,16 @@ mod tests {
     }
 
     fn target(protocol: &str, addr: std::net::SocketAddr) -> KeyTarget {
-        KeyTarget { provider: "p".into(), protocol: protocol.into(), base: format!("http://127.0.0.1:{}/v1", addr.port()) }
+        KeyTarget { protocol: protocol.into(), base: format!("http://127.0.0.1:{}/v1", addr.port()) }
     }
 
     #[tokio::test]
     async fn a_key_check_gets_the_model_list_and_spends_nothing() {
         let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123";
         let replies = vec![
-            Some(("200 OK", r#"{"data": []}"#.to_string())),
-            Some(("401 Unauthorized", r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.to_string())),
-            Some(("403 Forbidden", r#"{"error":{"message":"This key is not allowed"}}"#.to_string())),
+            http("200 OK", r#"{"data": []}"#),
+            http("401 Unauthorized", r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#),
+            http("403 Forbidden", r#"{"error":{"message":"This key is not allowed"}}"#),
         ];
         let (addr, seen) = serve(replies).await;
         let t = target("anthropic", addr);
@@ -1686,8 +1794,42 @@ mod tests {
         assert_eq!((got.verdict, got.reason.as_deref(), got.status), (KeyVerdict::Unchecked, Some("no answer in 1 s"), None));
         assert!(started.elapsed() < Duration::from_secs(3));
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let t = KeyTarget { provider: "p".into(), protocol: "anthropic".into(), base: format!("http://127.0.0.1:{port}") };
+        let t = KeyTarget { protocol: "anthropic".into(), base: format!("http://127.0.0.1:{port}") };
         assert_eq!(check_key(&t, "k", Duration::from_secs(2)).await.verdict, KeyVerdict::Unchecked);
+    }
+
+    #[tokio::test]
+    async fn a_key_check_never_follows_a_redirect_with_the_key() {
+        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123";
+        let (elsewhere, elsewhere_seen) = serve(vec![http("200 OK", r#"{"data": []}"#), http("200 OK", r#"{"data": []}"#)]).await;
+        let to = format!("http://127.0.0.1:{}/v1/models", elsewhere.port());
+        let (addr, _seen) = serve(vec![redirect(&to), redirect(&to)]).await;
+        for protocol in ["anthropic", "openai-compatible"] {
+            let got = check_key(&target(protocol, addr), key, KEY_CHECK_TIMEOUT).await;
+            assert_eq!((got.verdict, got.status), (KeyVerdict::Unchecked, Some(302)), "{protocol}");
+            assert_eq!(got.reason.as_deref(), Some("HTTP 302: a redirect, not followed with a key"));
+        }
+        assert!(!was_asked(elsewhere_seen, Duration::from_millis(500)).await, "the key went along with a redirect");
+    }
+
+    #[test]
+    fn a_key_goes_only_over_https_or_to_this_mac() {
+        for ok in ["https://api.anthropic.com", "https://gw.example/v1", "http://127.0.0.1:1234/v1", "http://localhost:4000", "http://[::1]:8080/v1"] {
+            assert!(key_may_go_to(ok), "{ok}");
+        }
+        for refused in ["http://api.example.com/v1", "http://192.168.1.10:1234/v1", "api.example.com", "ftp://api.example.com", "", "http://localhost.example.com"] {
+            assert!(!key_may_go_to(refused), "{refused:?}");
+        }
+        let providers = crate::provider_router::default_providers_list();
+        let plain: HashMap<String, String> = [("openai".to_string(), "http://api.example.com/v1".to_string())].into_iter().collect();
+        let err = key_target(&providers, &plain, "openai").unwrap_err();
+        assert!(err.to_string().contains("only over https"), "{err}");
+        let local: HashMap<String, String> = [("openai".to_string(), "http://127.0.0.1:4000/v1".to_string())].into_iter().collect();
+        assert_eq!(key_target(&providers, &local, "openai").unwrap().base, "http://127.0.0.1:4000/v1", "a gateway on this Mac");
+        let mut list = providers.clone();
+        list.push(ProviderConfig { name: "lan-box".into(), api_base: "http://192.168.1.10:1234/v1".into(), local: false, ..providers[0].clone() });
+        assert!(key_target(&list, &HashMap::new(), "lan-box").is_err(), "an added provider on plain http elsewhere");
+        assert_eq!(classify_key_answer(301, "", "k").verdict, KeyVerdict::Unchecked);
     }
 
     fn accepted() -> KeyCheck {

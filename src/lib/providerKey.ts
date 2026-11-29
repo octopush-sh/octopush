@@ -10,9 +10,9 @@ import { useProvidersStore } from "../stores/providersStore";
  *
  * Enables `provider` (adding it from the default catalog if the user's list
  * doesn't have it yet) and merges the key into `providerKeys` without
- * clobbering the rest of settings. A key that must not reach the frontend (an
- * environment key) is copied by the backend instead (`connect_env_key`), into
- * the same two places.
+ * clobbering the rest of settings. An environment key is copied by the backend
+ * instead (`connect_env_key`), into the same two places, so its value doesn't
+ * pass through the webview on the way in.
  */
 export async function saveProviderKey(provider: string, key: string): Promise<void> {
   const trimmed = key.trim();

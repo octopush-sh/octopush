@@ -5995,12 +5995,14 @@ fn apply_provider_catalog(state: &AppState, providers: &[crate::provider_router:
     Ok(())
 }
 
-/// The backend half of the one key writer, for a key that must not travel
-/// to the frontend (an environment key, `connect_env_key`): the same two
-/// writes the genesis key field makes through `lib/providerKey.ts` — the
-/// provider turned on in the catalog (`save_providers`' path), then the key
-/// merged into `settings.providerKeys` under the settings write lock. The
-/// value is never logged or returned.
+/// The backend half of the one key writer, for a key read in the backend
+/// (an environment key, `connect_env_key`), so its value doesn't pass
+/// through the webview on the way in: the same two writes the genesis key
+/// field makes through `lib/providerKey.ts` — the provider turned on in the
+/// catalog (`save_providers`' path), then the key merged into
+/// `settings.providerKeys` under the settings write lock. Once stored it is
+/// a key like any other (`get_settings` returns `providerKeys`). The value
+/// is never logged or returned by this path.
 fn store_provider_key(state: &AppState, provider: &str, key: &str) -> AppResult<()> {
     let mut list: Vec<crate::provider_router::ProviderConfig> =
         state.router.lock().list_providers().into_iter().cloned().collect();

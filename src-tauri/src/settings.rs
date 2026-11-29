@@ -661,8 +661,9 @@ pub fn set_preferred_connection(choice: Option<PreferredConnection>) -> AppResul
 
 /// Merge one provider's key into `providerKeys`, read-modify-write under the
 /// settings write lock: the field the genesis key field and Settings › Models
-/// write (`save_settings`). Used where the value must not travel to the
-/// frontend (`connect_env_key`). The value is never logged or returned.
+/// write (`save_settings`). Used where the value is read in the backend
+/// (`connect_env_key`), so it doesn't pass through the webview on the way
+/// in. The value is never logged or returned here.
 pub fn set_provider_key(provider: &str, key: &str) -> AppResult<()> {
     let key = key.trim();
     if key.is_empty() {
