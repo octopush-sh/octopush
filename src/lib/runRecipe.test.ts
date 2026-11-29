@@ -81,6 +81,39 @@ describe("run recipes", () => {
     expect(recipeOrigin(saved, report({ saved }))).toBe("saved");
   });
 
+  it("offers the template's recipe after the user's own choice, names it, and never takes it as saved (#1320)", () => {
+    const expected: RunRecipe = {
+      kind: "web-dev",
+      label: "REST API",
+      command: "npm run dev",
+      cwd: ".",
+      port: "workspace",
+      evidence: ["the REST API template promised it, and the project as built has what it needs"],
+    };
+    const r = report({ expected });
+    expect(recipeChoices(r)).toEqual([expected, vite, tests]);
+    expect(recipeOrigin(expected, r)).toBe("template");
+    expect(recipeOrigin(vite, r)).toBeNull();
+    // One that runs what an inferred recipe runs is offered once, as the template's.
+    const same = { ...tests, evidence: ["the template promised it"] };
+    expect(recipeChoices(report({ expected: same }))).toEqual([same, vite]);
+    // The user's own choice comes first; once it is the template's, it is offered once, as saved.
+    const saved = { ...vite, evidence: ["You chose it in Octopush"] };
+    expect(recipeChoices(report({ expected, saved }))).toEqual([saved, expected, tests]);
+    const chosen = { ...expected, evidence: ["You chose it in Octopush"] };
+    const kept = report({ expected, saved: chosen });
+    expect(recipeChoices(kept)).toEqual([chosen, vite, tests]);
+    expect(recipeOrigin(chosen, kept)).toBe("saved");
+    // When inference names nothing (a bare dev script), it is what the dialog shows.
+    expect(recipeChoices(report({ inferred: [unknown], expected }))).toEqual([expected]);
+    // The repo's own run.json still comes last, and isn't offered twice.
+    const suggested = { ...expected, evidence: ["Suggested by the repo's .octopush/run.json"] };
+    expect(recipeChoices(report({ expected, suggested }))).toEqual([expected, vite, tests]);
+    // A mismatch, or a report from before templates, offers what it did before.
+    expect(recipeChoices(report({ expected: null, expectedMismatch: "The template expected a static page" }))).toEqual([vite, tests]);
+    expect(recipeOrigin(vite, report())).toBeNull();
+  });
+
   it("names each kind's action as a phrase and says what it will do", () => {
     expect(ctaFor("static")).toBe("Serve it and open it");
     expect(ctaFor("web-dev")).toBe("Start it and open it");

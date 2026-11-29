@@ -45,8 +45,9 @@ type Live = { state: "waiting" } | { state: "open"; url: string } | { state: "en
 type Phase = { at: "idle" } | { at: "running" } | { at: "done"; outcome: RecipeOutcome };
 
 /** How a choice row names a recipe that isn't plainly inferred. */
-function originWord(origin: "saved" | "suggested" | null): string | null {
+function originWord(origin: ReturnType<typeof recipeOrigin>): string | null {
   if (origin === "saved") return "saved";
+  if (origin === "template") return "from the template";
   if (origin === "suggested") return "suggested by the repo";
   return null;
 }
@@ -250,6 +251,10 @@ export function OpenItDialog({
           <p role="alert" className="octo-fade-in mt-3 text-[12px] text-octo-rouge">
             {loadError}
           </p>
+        )}
+
+        {report?.expectedMismatch && (
+          <p className="octo-fade-in m-0 mt-3 text-[12px] leading-relaxed text-octo-warning">{report.expectedMismatch}</p>
         )}
 
         {choices.length > 1 && (
