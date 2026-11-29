@@ -5,6 +5,7 @@ import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useChatStore } from "../stores/chatStore";
 import { useBackgroundProcessStore } from "../stores/backgroundProcessStore";
 import {
+  CHANGED_SINCE,
   RUN_FILE,
   ctaFor,
   kindWord,
@@ -84,13 +85,17 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
   const foreground = useRef(false);
   const confirm = useRef<HTMLButtonElement | null>(null);
 
-  useEffect(() => {
-    alive.current = true;
+  const load = () => {
     const threadId = useChatStore.getState().getActiveThread(workspaceId);
-    ipc
+    return ipc
       .runRecipes(workspaceId, threadId)
       .then((r) => alive.current && setReport(r))
       .catch((e) => alive.current && setLoadError(firstLine(e)));
+  };
+
+  useEffect(() => {
+    alive.current = true;
+    void load();
     return () => {
       alive.current = false;
       if (foreground.current) void ipc.stopRunRecipe(workspaceId).catch(() => {});
@@ -170,6 +175,9 @@ export function OpenItDialog({ workspaceId, onClose }: { workspaceId: string; on
     }
     if (!alive.current) return;
     setPhase({ at: "done", outcome });
+    // The project changed since the report: read it again, so what the
+    // dialog shows is what would run.
+    if (outcome.outcome === "refused" && outcome.message === CHANGED_SINCE) void load();
     if (outcome.outcome === "serving") open(outcome.url);
     if (outcome.outcome === "started") {
       void useBackgroundProcessStore.getState().loadWorkspace(workspaceId);

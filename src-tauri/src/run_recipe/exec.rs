@@ -349,6 +349,10 @@ pub async fn start(app: &tauri::AppHandle, state: &crate::state::AppState, works
     if let Err(why) = super::validate(recipe) {
         return refused(why);
     }
+    // What runs is what the dialog showed: the project unchanged since.
+    if let Err(why) = super::check_print(root, recipe) {
+        return refused(why);
+    }
     if recipe.kind == RecipeKind::Static {
         return serve_static(&state.db, workspace_id, root, recipe);
     }

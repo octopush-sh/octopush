@@ -8271,17 +8271,22 @@ pub async fn save_run_recipe(
     recipe: crate::run_recipe::Recipe,
 ) -> AppResult<()> {
     let root = recipe_folder(&state.db.lock(), &workspace_id)?;
-    crate::run_recipe::save(&root, &recipe).map_err(AppError::Other)?;
-    // Bound to everything that decides what it runs (its scripts, followed,
-    // the files they run, the package manager's settings), kept with the
-    // lines themselves so a later change can be shown.
-    // None when a file in scope is a link or odd: such a recipe is never
-    // kept as chosen, and an older choice is forgotten.
+    // What is remembered is what the dialog showed: the project unchanged
+    // since (`check_print`). Bound to everything that decides what it runs
+    // (its scripts, followed, the files they run, the package manager's
+    // settings), kept with the lines themselves so a later change can be
+    // shown. None when a file in scope is a link or odd: such a recipe is
+    // never kept as chosen, and an older choice is forgotten.
     let kept = {
         let (root, recipe) = (root.clone(), recipe.clone());
-        tokio::task::spawn_blocking(move || crate::run_recipe::confirmation_for(&root, &recipe))
-            .await
-            .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            crate::run_recipe::check_print(&root, &recipe)?;
+            crate::run_recipe::save(&root, &recipe)?;
+            Ok::<_, String>(crate::run_recipe::confirmation_for(&root, &recipe))
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("reading the workspace failed: {e}")))?
+        .map_err(AppError::Other)?
     };
     let key = crate::run_recipe::confirmed_key(&workspace_id);
     let Some(kept) = kept else { return state.db.lock().meta_delete(&key) };

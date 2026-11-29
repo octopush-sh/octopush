@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
-import type { RecipeOutcome, RecipeReport, RunRecipe } from "../lib/runRecipe";
+import { CHANGED_SINCE, type RecipeOutcome, type RecipeReport, type RunRecipe } from "../lib/runRecipe";
 
 const runRecipes = vi.fn();
 const saveRunRecipe = vi.fn();
@@ -163,6 +163,19 @@ describe("OpenItDialog", () => {
     await mount(report());
     fireEvent.click(screen.getByRole("button", { name: "Start it and open it" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Plan only");
+    expect(openFileInSystem).not.toHaveBeenCalled();
+  });
+
+  it("sends back the fingerprint it was shown, and reads the workspace again when the project changed", async () => {
+    const shown = { ...vite, print: "1a2b3c4d" };
+    startRunRecipe.mockResolvedValue({ outcome: "refused", message: CHANGED_SINCE });
+    await mount(report({ inferred: [shown] }));
+    expect(runRecipes).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Start it and open it" }));
+    await waitFor(() => expect(startRunRecipe).toHaveBeenCalledWith(WS, "t-1", shown));
+    expect(saveRunRecipe).toHaveBeenCalledWith(WS, shown);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The project changed since you looked; review it again.");
+    await waitFor(() => expect(runRecipes).toHaveBeenCalledTimes(2));
     expect(openFileInSystem).not.toHaveBeenCalled();
   });
 

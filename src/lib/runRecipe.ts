@@ -33,7 +33,13 @@ export interface RunRecipe {
   reads?: string[];
   /** It reaches a package manager: the user's own global settings apply too, unread. */
   usesPackageManager?: boolean;
+  /** The fingerprint of what it runs as the report showed it: start and save
+   *  send it back and are refused when the project changed since. */
+  print?: string;
 }
+
+/** What start and save answer when the project changed since the report. */
+export const CHANGED_SINCE = "The project changed since you looked; review it again.";
 
 /** The mode, sandbox and ship-nothing posture a recipe would run under. */
 export interface RecipePosture {
