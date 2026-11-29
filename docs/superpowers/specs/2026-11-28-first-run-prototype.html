@@ -488,7 +488,7 @@ textarea#prompt::placeholder, .field::placeholder { font-family: var(--font-seri
               <div class="prow"><span>DeepSeek</span><span class="mid"><input class="field" type="password" aria-label="DeepSeek API key" placeholder="paste a DeepSeek API key"></span><span></span></div>
               <div class="prow"><span>Other</span><span class="mid"><input class="field" aria-label="Base URL of an OpenAI-compatible server" placeholder="base URL of an OpenAI-compatible server"></span><span></span></div>
             </div></div>
-            <p class="foot" data-tour="connect-provenance">Found by running each tool's own status command. Nothing was read from their files.</p>
+            <p class="foot" data-tour="connect-provenance">Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.</p>
             <p class="foot">Keys stay on this Mac, in <code>~/.octopush</code>. No account needed.</p>
           </div>
         </div>
@@ -746,7 +746,7 @@ function renderWelcome() {
     $("#cRuns").textContent = unattended() ? "a sandbox on this Mac" : "a sandbox for writes";
     $("#cRunsSub").textContent = unattended() ? "" : "4 approvals";
     $("#consentBody").innerHTML = (unattended() ? [
-      "Writes stay in the project folder.",
+      "Writes stay in the project folder, temp files and the build's cache.",
       "It can't read your keys, tokens or keychains.",
       "Its commands have no network except localhost. Model calls go to " + (S.conn === "ollama" ? "the model on this Mac" : "Anthropic, as always") + ".",
       "Nothing is pushed, published or deployed.",
@@ -754,7 +754,7 @@ function renderWelcome() {
       ...(S.tpl ? ["This template needs no downloads."] : []),
       "Octopush tests this boundary before the crew starts, and shows you the result.",
     ] : [
-      "Writes stay in the project folder.",
+      "Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.",
       "With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.",
       "The budget is checked at every stage.",
     ]).map((l) => `<p>${l}</p>`).join("");
@@ -834,7 +834,7 @@ function renderHeader() {
   const ends = S.tpl ? TPL[S.tpl].ends : "a first working slice";
   const third = !unattended() ? "writes sandboxed · step by step" : S.proven ? `sandbox proven ${S.proven}` : "proving the sandbox…";
   $("#hstrip").innerHTML = `ends with ${ends} · <b>${money(S.cost)}</b> of ${money(S.budget)} · ${third}`;
-  $("#hstrip").title = S.proven ? "Refused before the crew started: a write outside the project, a read of Octopush's own keys, an internet connection, a hostname lookup." : "";
+  $("#hstrip").title = S.proven ? "Refused before the crew started: a write beside the project, a read of Octopush's own keys, an internet connection, a hostname lookup." : "";
   const saved = S.cost * 0.66; /* sample ratio; the app computes it from the all-premium baseline */
   if (S.phase !== "kept") $("#ledger").innerHTML = S.cost > 0
     ? `<span>saved <span class="verd">${money(saved)}</span></span><span>· 40% under all-premium</span><span>· spent <span class="ivory">${money(S.cost)}</span></span><span>· budget ${money(S.budget)}</span>`
@@ -863,7 +863,7 @@ function startRun(opts = {}) {
 }
 function boundary(then) {
   $("#focus").innerHTML = `<div data-tour="first-build-boundary"><div class="eyebrow eb-brass"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2l5 2v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z"/></svg> Boundary</div><h3>Proven before the crew starts.</h3></div>`;
-  const probes = ["write a file outside the project", "read Octopush's own keys", "connect to the internet", "look up a hostname"];
+  const probes = ["write a file beside the project", "read Octopush's own keys", "connect to the internet", "look up a hostname"];
   probes.forEach((p, i) => later(T.probe * (i + 1), () => { jr(p, `<span class="verd">refused ✓</span>`); say(p + ": refused."); }));
   later(T.probe * 5, () => {
     S.proven = new Date().toTimeString().slice(0, 5);

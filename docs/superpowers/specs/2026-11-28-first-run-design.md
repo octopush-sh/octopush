@@ -71,7 +71,7 @@ CONNECT A MODEL                                               (mono eyebrow, mut
 Claude    Claude Code is installed · 2.1.330    or paste a key      Use Claude Code
 OpenAI    [ paste an OpenAI API key                             ]
 ▸ Other providers · Ollama is running
-Found by running each tool's own status command. Nothing was read from their files.
+Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.
 Keys stay on this Mac, in ~/.octopush. No account needed.
 ```
 
@@ -161,9 +161,9 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 - **At most** is an inline editable amount (the launcher's budget field pattern), `aria-label="Budget for this build, in dollars"`. Default per #1318. The estimate sits under it in sage; `rough` keeps its cold-start `title`.
 - **Runs in** opens a disclosure (`<Reveal>`, chevron rotates through `transition`), which is the whole consent text:
 
-  > Writes stay in the project folder.
+  > Writes stay in the project folder, temp files and the build's cache.
   > It can't read your keys, tokens or keychains.
-  > Its commands have no network except localhost. Model calls go to Anthropic, as always.
+  > Its commands have no network except localhost. Model calls go to <the connection's provider>, as always.
   > Nothing is pushed, published or deployed.
   > If the crew needs a credential or anything outside this, it stops and asks you.
   > Octopush tests this boundary before the crew starts, and shows you the result.
@@ -182,7 +182,7 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 | Local model | `AT MOST` reads `$ [1.00]` with `local model · est. $0.00` under it |
 | Free quota used up | CTA disabled; the existing quota copy and upgrade route, unchanged |
 | Not connected yet | the strip is not shown; the connect panel is in its place and the CTA is receded |
-| **Interim (CLI connection before B5)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what is true of today's sandbox: `Writes stay in the project folder.` / `With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today |
+| **Interim (CLI connection before B5)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what is true of today's sandbox: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` / `With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today |
 
 **Motion.** The strip enters with `.octo-fade-in` when the connection becomes ready. When the first clause changes (template chosen or cleared) only that value crossfades (`<FadeSwap>`, 120ms out, 220ms in). The budget field has no motion.
 
@@ -196,7 +196,7 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 
 > **Proven before the crew starts.**
 >
-> `write a file outside the project      refused ✓`
+> `write a file beside the project       refused ✓`
 > `read Octopush's own keys              refused ✓`
 > `connect to the internet               refused ✓`
 > `look up a hostname                    refused ✓`
@@ -423,7 +423,7 @@ These are design targets to hold the slices to. They are not measurements, and t
 
 1. **One row per provider.** Each provider is a single 36px row: name, detection, `or paste a key`, the serif action. The key field replaces the row's middle (`<FadeSwap>`) instead of adding a second line. The panel must stay under 160px so the Welcome screen fits 760px tall with the template row.
 2. **Detecting state.** Add the fixed-slot line `looking at what is on this Mac…` and set the Welcome Octo to the existing `search` role while `detect()` is pending; `idle` after. #1319 currently has no pending state.
-3. **Provenance line** under the panel: `Found by running each tool's own status command. Nothing was read from their files.` It must stay true: if detection ever reads anything else, the line changes in the same PR.
+3. **Provenance line** under the panel: `Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.` It must stay true: if detection ever reads anything else, the line changes in the same PR.
 4. **Sign-in check slot:** `checking the sign-in…`, with an elapsed count from 3 s. One `pushed-beat` on the Welcome Octo when a connection becomes ready.
 5. **Connected line** gains the interim marker: `crew runs on Claude Code · step by step · change`, with the `title` above, until B5 ships. Remove the marker in B5's PR.
 6. **Collapse** of the panel into the connection line uses `<Reveal>`; the promise strip (B3) fades in under it.
