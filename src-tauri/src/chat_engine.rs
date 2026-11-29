@@ -3853,6 +3853,93 @@ pub(crate) fn execute_tool_checked(
     }
 }
 
+/// The refusal a confined read gives for a path outside its roots (#1318).
+/// It names the path as asked and nothing else: not what is there, and not
+/// whether anything is.
+// The first-build posture (#1318, slice B2) is its first caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read_refusal(path: &str) -> String {
+    format!("Refused by the sandbox: {path} is outside the folders this stage can read.")
+}
+
+/// Where a confined read of `path` (joined to `workspace` unless absolute)
+/// lands, when that is under one of `roots`: the path with every link
+/// resolved (#1318). A path that doesn't exist yet resolves through its
+/// nearest existing ancestor, so a file missing from the project still reads
+/// as missing. A link that doesn't resolve on the way (dangling, a loop, a
+/// folder that can't be searched) or a `..` after the part that exists is
+/// refused like any path outside, so the answer never tells what exists
+/// outside the roots. `roots` are realpaths; each is also resolved here.
+/// Reads the filesystem (metadata only).
+// The first-build posture (#1318, slice B2) is its first caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn confined_read_target(workspace: &Path, path: &str, roots: &[String]) -> Result<std::path::PathBuf, String> {
+    let full = workspace.join(path);
+    let mut existing = full.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let resolved = loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            break real;
+        }
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return Err(read_refusal(path));
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Err(read_refusal(path));
+        };
+        tail.push(name);
+        existing = parent;
+    };
+    let mut target = resolved;
+    for name in tail.iter().rev() {
+        target.push(name);
+    }
+    let inside = roots.iter().any(|r| {
+        target.starts_with(r) || std::fs::canonicalize(r).is_ok_and(|real| target.starts_with(real))
+    });
+    if inside { Ok(target) } else { Err(read_refusal(path)) }
+}
+
+/// [`execute_tool_checked`] with the in-process file tools' reads confined
+/// to `read_roots` (#1318: the first-build boundary's
+/// `boundary::Boundary::read_roots`). `read_file`, `list_files`, `grep` and
+/// `edit_file` resolve their `path` ([`confined_read_target`]) and run on
+/// the resolved path only when it lands under a root; anything else gets
+/// [`read_refusal`]. `glob` walks the workspace, which is a root, and the
+/// walkers never follow a link. `None` is [`execute_tool_checked`]
+/// unchanged.
+// The first-build posture (#1318, slice B2) is its first caller.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_tool_confined(
+    workspace_path: &Path,
+    name: &str,
+    input: &serde_json::Value,
+    sandbox_roots: Option<&[String]>,
+    read_roots: Option<&[String]>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    check: Option<&crate::talk_guard::WriteCheck>,
+    ships_nothing: bool,
+) -> (String, bool) {
+    let default_path = match (read_roots, name) {
+        (Some(_), "read_file" | "edit_file") => "",
+        (Some(_), "list_files" | "grep") => ".",
+        _ => return execute_tool_checked(workspace_path, name, input, sandbox_roots, cancel, check, ships_nothing),
+    };
+    let roots = read_roots.unwrap_or_default();
+    let path = input.get("path").and_then(|p| p.as_str()).unwrap_or(default_path);
+    let target = match confined_read_target(workspace_path, path, roots) {
+        Ok(target) => target,
+        Err(refusal) => return (refusal, false),
+    };
+    let mut input = input.clone();
+    let Some(fields) = input.as_object_mut() else {
+        return (format!("{name} needs its arguments as an object"), false);
+    };
+    fields.insert("path".to_string(), serde_json::Value::String(target.to_string_lossy().into_owned()));
+    execute_tool_checked(workspace_path, name, &input, sandbox_roots, cancel, check, ships_nothing)
+}
+
 // ─── Provider helpers ─────────────────────────────────────────────
 
 /// Process-wide pooled HTTP client. `reqwest::Client` holds an internal
@@ -10358,5 +10445,133 @@ mod director_reliability_tests {
         assert_eq!(v["threadId"], "t");
         assert_eq!(v["delaySecs"], 2);
         assert_eq!(TURN_NOTICE_EVENT, "chat://notice");
+    }
+}
+
+/// The first-build boundary's in-process reads (#1318): with read roots,
+/// the file tools read only under them, and a refusal never tells what is
+/// outside.
+#[cfg(test)]
+mod confined_read_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A project with files, a folder beside it holding a secret, links from
+    /// the project out to it, and a cache root of the stage's own. Every
+    /// path is a realpath.
+    struct Layout {
+        _tmp: tempfile::TempDir,
+        ws: PathBuf,
+        outside: PathBuf,
+        cache: PathBuf,
+    }
+
+    fn layout() -> Layout {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (ws, outside, cache) = (base.join("proj"), base.join("outside"), base.join("cache"));
+        for dir in [ws.join("sub"), outside.clone(), cache.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(ws.join("sub").join("b.txt"), "beta\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "SECRET-CONTENT\n").unwrap();
+        std::fs::write(cache.join("c.txt"), "cached\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing.txt"), ws.join("dangling")).unwrap();
+        Layout { _tmp: tmp, ws, outside, cache }
+    }
+
+    fn roots(l: &Layout) -> Vec<String> {
+        vec![l.ws.to_string_lossy().into_owned(), l.cache.to_string_lossy().into_owned()]
+    }
+
+    fn confined(l: &Layout, name: &str, input: serde_json::Value) -> (String, bool) {
+        let roots = roots(l);
+        execute_tool_confined(&l.ws, name, &input, None, Some(roots.as_slice()), None, None, false)
+    }
+
+    #[test]
+    fn reads_inside_the_roots_work() {
+        let l = layout();
+        let (out, ok) = confined(&l, "read_file", serde_json::json!({ "path": "a.txt" }));
+        assert!(ok && out.contains("alpha"), "{out}");
+        let cached = l.cache.join("c.txt").to_string_lossy().into_owned();
+        let (out, ok) = confined(&l, "read_file", serde_json::json!({ "path": cached }));
+        assert!(ok && out.contains("cached"), "a file in the stage's own cache root: {out}");
+        let (out, ok) = confined(&l, "list_files", serde_json::json!({ "path": "sub" }));
+        assert!(ok && out.contains("b.txt"), "{out}");
+        let (out, ok) = confined(&l, "grep", serde_json::json!({ "pattern": "alpha" }));
+        assert!(ok && out.contains("a.txt:1:alpha"), "{out}");
+        // The walkers never follow the links out.
+        let (out, _) = confined(&l, "grep", serde_json::json!({ "pattern": "SECRET" }));
+        assert!(!out.contains("SECRET-CONTENT"), "{out}");
+        let (out, ok) = confined(&l, "glob", serde_json::json!({ "pattern": "**/*.txt" }));
+        assert!(ok && out.contains("a.txt") && !out.contains("secret"), "{out}");
+        // A file missing from the project still reads as missing.
+        let (out, ok) = confined(&l, "read_file", serde_json::json!({ "path": "missing.txt" }));
+        assert!(!ok && out.starts_with("Error reading") && out != read_refusal("missing.txt"), "{out}");
+        let (out, ok) = confined(&l, "edit_file", serde_json::json!({ "path": "a.txt", "old_string": "alpha", "new_string": "gamma" }));
+        assert!(ok, "{out}");
+        assert_eq!(std::fs::read_to_string(l.ws.join("a.txt")).unwrap(), "gamma\n");
+    }
+
+    #[test]
+    fn reads_outside_the_roots_are_refused() {
+        let l = layout();
+        let secret = l.outside.join("secret.txt").to_string_lossy().into_owned();
+        let missing = l.outside.join("missing.txt").to_string_lossy().into_owned();
+        let paths = [
+            secret.as_str(),
+            missing.as_str(),
+            "../outside/secret.txt",
+            "link",
+            "dir",
+            "dir/secret.txt",
+            "dir/missing.txt",
+            "dangling",
+            "nothing/../../outside/secret.txt",
+        ];
+        for path in paths {
+            for (name, input) in [
+                ("read_file", serde_json::json!({ "path": path })),
+                ("read_file", serde_json::json!({ "path": path, "offset": 1, "limit": 5 })),
+                ("list_files", serde_json::json!({ "path": path })),
+                ("grep", serde_json::json!({ "pattern": "SECRET", "path": path })),
+                ("edit_file", serde_json::json!({ "path": path, "old_string": "SECRET", "new_string": "x" })),
+            ] {
+                let (out, ok) = confined(&l, name, input);
+                assert!(!ok, "{name} {path}: {out}");
+                assert_eq!(out, read_refusal(path), "{name} {path}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET-CONTENT\n", "nothing was edited");
+    }
+
+    #[test]
+    fn a_refusal_reads_the_same_whether_or_not_the_path_exists() {
+        let l = layout();
+        let there = l.outside.join("secret.txt").to_string_lossy().into_owned();
+        let not_there = l.outside.join("missing.txt").to_string_lossy().into_owned();
+        let (a, _) = confined(&l, "read_file", serde_json::json!({ "path": there }));
+        let (b, _) = confined(&l, "read_file", serde_json::json!({ "path": not_there }));
+        assert_eq!(a.replace(&there, "P"), b.replace(&not_there, "P"));
+        let (a, _) = confined(&l, "read_file", serde_json::json!({ "path": "link" }));
+        let (b, _) = confined(&l, "read_file", serde_json::json!({ "path": "dangling" }));
+        assert_eq!(a.replace("link", "P"), b.replace("dangling", "P"));
+    }
+
+    #[test]
+    fn without_read_roots_the_tools_are_unchanged() {
+        let l = layout();
+        for (name, input) in [
+            ("read_file", serde_json::json!({ "path": "link" })),
+            ("list_files", serde_json::json!({ "path": "dir" })),
+            ("grep", serde_json::json!({ "pattern": "alpha" })),
+        ] {
+            let open = execute_tool_confined(&l.ws, name, &input, None, None, None, None, false);
+            assert_eq!(open, execute_tool_checked(&l.ws, name, &input, None, None, None, false), "{name}");
+        }
     }
 }

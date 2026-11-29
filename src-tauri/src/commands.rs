@@ -732,6 +732,9 @@ pub async fn create_project(
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
     // real (two "task tracker" ideas → two projects, not one clobbered).
     let (full_path, name) = resolve_free_project_dir(base, &name)?;
+    // Whether this call makes the folder, so a genesis that fails closed
+    // below removes only a folder it made.
+    let made_folder = std::fs::symlink_metadata(&full_path).is_err();
     std::fs::create_dir_all(&full_path)?;
     crate::git_ops::init_repo(&full_path)?;
     // Commit a baseline so the default branch has a tree (otherwise the main
@@ -746,17 +749,23 @@ pub async fn create_project(
     // one-shot post-build rename (G6) can offer a name once its first crew ships
     // (the heuristic slug is anonymous; the built thing knows what it is).
     if let Some(t) = task.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
         // Genesis runs SANDBOXED by default (B3): a brand-new project built by a
         // crew you're not watching should be write-confined. The build-capable
         // seatbelt profile covers common toolchains; if a stack needs something
         // outside it the failure is legible and the sandbox is a one-click toggle
-        // in the launcher. Sets it on the main workspace's just-paired mission.
-        if let Some(m) = db.active_mission_for_workspace(
-            db.list_workspaces(&id)?.first().map(|w| w.id.as_str()).unwrap_or(""),
-        )? {
-            let _ = db.update_mission_exec_isolation(&m.id, "sandbox");
+        // in the launcher. Sets it on the main workspace's just-paired mission,
+        // and fails closed (#1318): a prompt-born project that can't be
+        // sandboxed isn't created. Its rows are removed, and its folder too
+        // when this call made it.
+        if let Err(e) = crate::orchestrator::boundary::sandbox_genesis_project(&db, &id) {
+            let _ = db.delete_project(&id);
+            drop(db);
+            if made_folder {
+                let _ = std::fs::remove_dir_all(&full_path);
+            }
+            return Err(e);
         }
+        let _ = db.meta_set(&format!("genesis_prompt:{id}"), t);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
 }
