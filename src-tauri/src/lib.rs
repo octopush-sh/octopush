@@ -349,6 +349,7 @@ pub fn run() {
             commands::read_repo_crew,
             commands::create_run,
             commands::start_run,
+            commands::end_first_build,
             commands::get_run,
             commands::list_runs,
             commands::list_active_runs,

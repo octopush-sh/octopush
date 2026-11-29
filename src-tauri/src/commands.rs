@@ -1212,6 +1212,7 @@ pub struct UpdatedMission {
 #[tauri::command]
 pub async fn update_mission(
     state: State<'_, AppState>,
+    orch: State<'_, Arc<Orchestrator>>,
     mission_id: String,
     title: Option<String>,
     status: Option<String>,
@@ -1249,6 +1250,13 @@ pub async fn update_mission(
     {
         if let Some(ws_id) = updated.workspace_id.as_deref() {
             archive_workspace_internal(&state, ws_id)?;
+        }
+    }
+    // Turning the sandbox off ends a First build's posture in this
+    // workspace for good (#1318): every next stage waits for the director.
+    if exec_isolation.as_deref().is_some_and(|e| e != "sandbox") {
+        if let Some(ws) = updated.workspace_id.as_deref() {
+            end_first_builds_in(&orch, &state.db, ws, crate::orchestrator::first_build::SANDBOX_OFF)?;
         }
     }
     let done = if exec_isolation.as_deref() == Some("sandbox") {
@@ -2971,6 +2979,7 @@ pub async fn create_run(
     linked_issue_key: Option<String>,
     stage_overrides: Option<Vec<(i64, String)>>,
     stage_substrates: Option<Vec<(i64, String)>>,
+    posture: Option<String>,
 ) -> AppResult<String> {
     let overrides = stage_overrides.unwrap_or_default();
     // A connection's lineup (#1319): per-position `api` | `cli`, checked
@@ -2980,17 +2989,60 @@ pub async fn create_run(
     // they are now (#1134), never a worktree's `.claude/mcp.json`.
     let user_servers = tokio::task::spawn_blocking(crate::mcp::load_user_servers).await.unwrap_or_default();
     let db = state.db.lock();
-    let run_id = db.create_run_on(
-        &workspace_id,
-        &pipeline_id,
-        &task,
-        reference_model.as_deref(),
-        linked_issue_key.as_deref(),
-        &overrides,
-        &substrates,
-    )?;
+    let run_id = match posture.as_deref() {
+        None => db.create_run_on(
+            &workspace_id,
+            &pipeline_id,
+            &task,
+            reference_model.as_deref(),
+            linked_issue_key.as_deref(),
+            &overrides,
+            &substrates,
+        )?,
+        // A First build (#1318): made only when every fact of its posture
+        // but the budget (given at start) holds; otherwise the reason is the
+        // error and nothing is stored, so the caller falls back to
+        // Greenfield.
+        Some(crate::orchestrator::first_build::POSTURE) => {
+            let run_id = db.create_first_build_run(&workspace_id, &pipeline_id, &task, reference_model.as_deref(), &overrides, &substrates)?;
+            match crate::orchestrator::first_build::refusal_for_run(&db, &run_id, false, None) {
+                Ok(None) => run_id,
+                Ok(Some(why)) => {
+                    db.delete_run(&run_id)?;
+                    return Err(AppError::Other(why));
+                }
+                Err(e) => {
+                    db.delete_run(&run_id)?;
+                    return Err(e);
+                }
+            }
+        }
+        Some(other) => return Err(AppError::Other(format!("unknown posture: {other}"))),
+    };
     db.pin_run_mcp_servers(&run_id, &user_servers)?;
     Ok(run_id)
+}
+
+/// End the First build posture of every run of workspace `workspace_id`
+/// that still carries it (#1318), with `reason` in each one's journal.
+fn end_first_builds_in(orch: &Arc<Orchestrator>, db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str, reason: &str) -> AppResult<()> {
+    let runs = db.lock().list_runs(workspace_id)?;
+    for run in runs {
+        let carries = db.lock().run_posture(&run.id)?.is_some();
+        if carries {
+            orch.end_first_build(&run.id, None, reason)?;
+        }
+    }
+    Ok(())
+}
+
+/// End a First build's posture for good (#1318): the director's "Take it
+/// step by step". Every stage left waits for the director from then on; a
+/// stage that is running finishes inside the boundary it started in, and
+/// the drive parks before the next one.
+#[tauri::command]
+pub async fn end_first_build(orch: State<'_, Arc<Orchestrator>>, run_id: String) -> AppResult<bool> {
+    orch.end_first_build(&run_id, None, crate::orchestrator::first_build::STEP_BY_STEP)
 }
 
 #[tauri::command]
@@ -3010,15 +3062,23 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, contexts) = {
+    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal) = {
         let db = state.db.lock();
+        let run = db.get_run(&run_id)?;
+        let first_build = match &run {
+            Some(r) => db.is_first_build_pipeline(&r.pipeline_id)?,
+            None => false,
+        };
         (
-            db.get_run(&run_id)?,
+            run,
             db.list_run_stages(&run_id)?,
             db.usage_unreported_stage_ids(&run_id)?,
             db.ran_models(&run_id)?,
             db.refused_call_counts(&run_id)?,
             db.stage_contexts(&run_id)?,
+            db.run_posture(&run_id)?,
+            first_build,
+            if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
         )
     };
     // Flag stages whose model has no price (resolved after the DB lock), and
@@ -3051,7 +3111,38 @@ pub async fn get_run(
             }
         }
     }
-    Ok(serde_json::json!({ "run": run, "stages": stages_json }))
+    // A First build (#1318): its posture (null once it ended), the
+    // decisions it made on its own and its boundary's refusals (each
+    // counted once), its latest boundary proof, and, when a stage halted,
+    // how many files the project holds.
+    let tally = crate::orchestrator::first_build::tally(&journal);
+    let halted = first_build && stages.iter().any(|s| s.status == "failed");
+    let workspace = run.as_ref().map(|r| r.workspace_id.clone());
+    let project_files = match (halted, workspace) {
+        (true, Some(ws)) => {
+            let path = state.db.lock().conn_ref_path(&ws)?;
+            match path {
+                Some(path) => tokio::task::spawn_blocking(move || {
+                    crate::orchestrator::first_build::project_files(std::path::Path::new(&path), 10_000)
+                })
+                .await
+                .ok()
+                .flatten(),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    Ok(serde_json::json!({
+        "run": run,
+        "stages": stages_json,
+        "firstBuild": first_build,
+        "posture": posture,
+        "autoDecisions": tally.auto_decisions,
+        "boundaryRefusals": tally.boundary_refusals,
+        "boundaryProof": tally.proof,
+        "projectFiles": project_files,
+    }))
 }
 
 #[tauri::command]

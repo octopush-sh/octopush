@@ -8,6 +8,7 @@ pub mod cli_runner;
 pub mod cost;
 pub mod crew_report;
 pub mod events;
+pub mod first_build;
 pub mod launch;
 pub mod git_baseline;
 pub mod live;
@@ -346,6 +347,10 @@ pub struct Orchestrator {
     /// Set by the app only (`with_mcp`): the detached worker never reads the
     /// Keychain, so its stages run without MCP and say so.
     mcp: Option<Arc<crate::mcp::McpRegistry>>,
+    /// Drive tests: the proof a First build's boundary gets instead of the
+    /// real self-test (`first_build::prove_boundary`). Not in the app.
+    #[cfg(test)]
+    test_boundary_proof: Mutex<Option<crate::orchestrator::boundary::BoundaryProof>>,
 }
 
 impl Orchestrator {
@@ -379,6 +384,8 @@ impl Orchestrator {
             bridge_watch: Mutex::new(std::collections::HashMap::new()),
             transcripts_root: crate::transcripts::projects_root(),
             mcp: None,
+            #[cfg(test)]
+            test_boundary_proof: Mutex::new(None),
         }
     }
 
@@ -430,6 +437,8 @@ impl Orchestrator {
                 .join(format!("octopush-test-transcripts-{}", std::process::id()))
                 .join("none"),
             mcp: None,
+            #[cfg(test)]
+            test_boundary_proof: Mutex::new(None),
         }
     }
 
@@ -618,6 +627,43 @@ impl Orchestrator {
         if !preserve_transcript && stage.blocked_transcript.is_some() {
             self.db.lock().set_stage_blocked_transcript(&stage.id, None)?;
         }
+        Ok(())
+    }
+
+    /// Resume the FAILED stage `s` (its fresh row): archive the attempt,
+    /// retire its spend, and reset it to pending so the drive re-runs it. A
+    /// CLI stage whose session can be continued resumes it; an API stage
+    /// that stopped unfinished keeps its conversation (`reset_run_stage`
+    /// leaves `blocked_transcript`) and continues it with a fresh turn
+    /// budget. Shared by the director's Resume and a First build's one
+    /// automatic resume (#1318).
+    pub(crate) fn resume_failed_stage(
+        &self,
+        run_id: &str,
+        s: &crate::db::RunStageRow,
+        max_turns_override: Option<i64>,
+        drop_deferred: bool,
+    ) -> AppResult<()> {
+        if s.artifact.is_some() || s.error.is_some() {
+            self.db.lock().archive_stage_attempt(s, None)?;
+        }
+        self.db.lock().retire_stage_cost(run_id, s.cost_usd, s.input_tokens, s.output_tokens)?;
+        if let Some(mt) = max_turns_override {
+            self.db.lock().set_stage_max_iterations(&s.id, mt)?;
+        }
+        // Resume only when the stage's CLI session can be continued
+        // (`cli_session_resumable`).
+        let can_resume = self.cli_session_resumable(s)?;
+        self.db.lock().set_stage_resume_pending(&s.id, can_resume)?;
+        // Drop the call (#973) on this resume only; a plain Resume never
+        // inherits an earlier choice.
+        self.db.lock().set_stage_drop_deferred(&s.id, drop_deferred && can_resume)?;
+        // The session's spend so far, taken from THIS row: the resumed run's
+        // budget cap sits on top of it.
+        self.db.lock().set_stage_resume_prior_cost(&s.id, if can_resume { s.cost_usd } else { 0.0 })?;
+        self.db.lock().keep_stage_resume_context(&s.id)?;
+        self.db.lock().reset_run_stage(&s.id, None, None)?;
+        self.recompute_run_cost(run_id)?;
         Ok(())
     }
 
@@ -1062,6 +1108,10 @@ impl Orchestrator {
         // This stage's share of the remaining run budget (already divided
         // across the batch by the drive). `None` ⇒ unmetered.
         spend_limit: Option<f64>,
+        // The First build boundary this drive segment proved (#1318): the
+        // stage runs inside it, ships nothing, and gets no MCP server and
+        // no peer consultation.
+        first_build: Option<&Arc<first_build::Session>>,
     ) -> AppResult<(StageStatus, Option<ReviewVerdict>)> {
         let substrate = match AgentSubstrate::from_db(&stage.substrate) {
             Some(s) => s,
@@ -1189,7 +1239,7 @@ impl Orchestrator {
         // asking stage consults that model, not just its paper trail.
         // API-substrate only: CliRunner never reads `ctx.peers`, and building
         // the digests is O(prior stages) of journal reads per stage start.
-        let peers: Vec<crate::orchestrator::agentic::PeerStage> = if !matches!(spec.substrate, AgentSubstrate::Api) {
+        let peers: Vec<crate::orchestrator::agentic::PeerStage> = if first_build.is_some() || !matches!(spec.substrate, AgentSubstrate::Api) {
             Vec::new()
         } else {
             let all = self.db.lock().list_run_stages(&run.id)?;
@@ -1281,8 +1331,24 @@ impl Orchestrator {
             // forced on with temp-only write roots regardless of its exec choice.
             let mission = self.db.lock().active_mission_for_workspace(&run.workspace_id)?;
             // A mission that ships nothing (#1238): its CLI stages start
-            // behind the process barrier.
-            let ships_nothing = mission.as_ref().is_some_and(|m| crate::mission::ships_nothing(&m.intent, &m.git_isolation));
+            // behind the process barrier. A First build ships nothing too
+            // (#1318), whatever its mission.
+            let ships_nothing =
+                first_build.is_some() || mission.as_ref().is_some_and(|m| crate::mission::ships_nothing(&m.intent, &m.git_isolation));
+            // A First build runs API stages only, each on the tools bound to
+            // the proven boundary. (A drive test's stand-in proof has none.)
+            let first_build_tools = match first_build {
+                Some(session) => {
+                    if !matches!(spec.substrate, AgentSubstrate::Api) {
+                        return Err(AppError::Other("A first build runs API stages only.".into()));
+                    }
+                    if session.tools.is_none() && !cfg!(test) {
+                        return Err(AppError::Other("The first-build boundary has no tools bound to its proof.".into()));
+                    }
+                    session.tools.clone()
+                }
+                None => None,
+            };
             // Every stage is checked again right before it launches (#1275):
             // the drive's own check ran when it started, and a pending stage
             // can be edited since (a model that runs on Codex).
@@ -1323,7 +1389,7 @@ impl Orchestrator {
             // tools. A Routine's run is known by the `routine_id` stamped at
             // dispatch, which outlives the Routine and its later fires.
             let mcp_servers = self.db.lock().get_stage_mcp_servers(&stage.id)?;
-            let mcp = if mcp_servers.is_empty() {
+            let mcp = if mcp_servers.is_empty() || first_build.is_some() {
                 None
             } else {
                 let routine = self.db.lock().run_routine_id(&run.id)?.is_some();
@@ -1364,6 +1430,7 @@ impl Orchestrator {
                 mcp,
                 skill_shell_off,
                 ships_nothing,
+                first_build: first_build_tools,
             };
             match &self.test_runner {
                 Some(r) => r.run(&spec, &input, &ctx).await,
@@ -2101,6 +2168,13 @@ impl Orchestrator {
             }
         }
 
+        // A First build (#1318): a drive that begins in the posture proves
+        // its boundary before its first stage, and checks the posture again
+        // before every stage (`first_build_gate`). The proof holds for this
+        // segment only: the next drive, after any park, proves it again.
+        let first_build_drive = self.first_build_posture(run_id)?;
+        let mut first_build: Option<Arc<first_build::Session>> = None;
+
         loop {
             let run = self
                 .db
@@ -2234,6 +2308,13 @@ impl Orchestrator {
                 return Ok(RunStatus::Paused);
             }
 
+            // A First build's posture and boundary (#1318): parked when the
+            // posture ended, a fact no longer holds, or the boundary isn't
+            // proven for this segment.
+            if first_build_drive && self.first_build_gate(&run, &batch[0], &mut first_build).await? {
+                return Ok(RunStatus::Paused);
+            }
+
             // Intra-stage budget headroom, SHARED across the batch: the
             // remaining run budget divided by the batch size, so N concurrent
             // stages can't each spend the whole remainder (the serial drive
@@ -2256,11 +2337,12 @@ impl Orchestrator {
             // (#1275): its stages carry none of the posture's gates, so the
             // run pauses for recovery and its next drive meets them.
             let tightened = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let watch = self.watch_posture(&run.workspace_id, &cancel, &tightened);
+            // A First build's stages already ship nothing (#1318).
+            let watch = if first_build.is_some() { None } else { self.watch_posture(&run.workspace_id, &cancel, &tightened) };
             let results = futures_util::future::join_all(
                 batch
                     .iter()
-                    .map(|s| self.run_stage_once(&run, s, Arc::clone(&cancel), spend_limit)),
+                    .map(|s| self.run_stage_once(&run, s, Arc::clone(&cancel), spend_limit, first_build.as_ref())),
             )
             .await;
             if let Some(watch) = watch {
@@ -2296,6 +2378,9 @@ impl Orchestrator {
             let mut must_pause = false;
             let mut first_err: Option<AppError> = None;
             let mut looped_targets: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            // The posture decides on its own only while it still holds: one
+            // ended mid-batch leaves every outcome to the director (#1318).
+            let first_build_now = first_build.is_some() && self.first_build_posture(run_id).unwrap_or(false);
             // Plan-limited stages fire their checkpoint after every sibling is
             // handled: a sibling's gate or halt decides whether the park is
             // calm (`park_reason`), and it may only be marked below.
@@ -2308,7 +2393,7 @@ impl Orchestrator {
                         must_pause = true;
                     }
                     Ok((status, verdict)) => {
-                        match self.handle_stage_outcome(run_id, stage, status, verdict, &mut looped_targets) {
+                        match self.handle_stage_outcome(run_id, stage, status, verdict, &mut looped_targets, first_build_now) {
                             Ok(pause) => must_pause |= pause,
                             Err(e) => {
                                 if first_err.is_none() {
@@ -2434,6 +2519,9 @@ impl Orchestrator {
         status: StageStatus,
         verdict: Option<ReviewVerdict>,
         looped_targets: &mut std::collections::HashSet<i64>,
+        // The run is a First build whose posture holds (#1318): the few
+        // parks `first_build::auto_decision` lists continue on their own.
+        first_build: bool,
     ) -> AppResult<bool> {
         match status {
             StageStatus::Failed => {
@@ -2445,6 +2533,11 @@ impl Orchestrator {
                 // run never escalate.
                 if self.try_escalate(run_id, stage)? {
                     self.emit_run_update(run_id);
+                    return Ok(false);
+                }
+                // A First build's stage that used its tool turns resumes once
+                // with a fresh turn budget; a second halt parks.
+                if first_build && self.first_build_auto_resume(run_id, stage)? {
                     return Ok(false);
                 }
                 // A plan-parked stage with a scheduled resume needs nobody.
@@ -2470,6 +2563,14 @@ impl Orchestrator {
                         }
                         Some(ReviewVerdict::ChangesRequested) if remaining => {
                             self.loop_back_or_merge(run_id, stage, looped_targets, true)?;
+                            if first_build {
+                                let reason = format!(
+                                    "the reviewer asked for changes, so the crew makes them (loop {} of {})",
+                                    stage.loop_iterations + 1,
+                                    stage.loop_max_iterations
+                                );
+                                self.first_build_note(run_id, &stage.id, &first_build::continued_entry(&reason, "loop"));
+                            }
                             self.emit_run_update(run_id);
                             return Ok(false);
                         }
@@ -2485,6 +2586,16 @@ impl Orchestrator {
                                 self.emit_run_update(run_id);
                                 return Ok(false);
                             }
+                            // A First build carries on to the next stage, the
+                            // reviewer's open notes in that stage's input.
+                            let reason = format!(
+                                "the reviewer still asked for changes after {} of {} loops; its notes go on to the next stage",
+                                stage.loop_iterations, stage.loop_max_iterations
+                            );
+                            if first_build && self.first_build_continue(run_id, stage, first_build::Park::LoopCapReached, &reason) {
+                                self.emit_run_update(run_id);
+                                return Ok(false);
+                            }
                             self.journal_notice(run_id, &stage.id, &format!(
                                 "auto loop: changes requested but the loop cap is reached ({} of {} iterations used) — pausing at a gate for your decision",
                                 stage.loop_iterations, stage.loop_max_iterations
@@ -2494,6 +2605,11 @@ impl Orchestrator {
                             return Ok(true);
                         }
                         None => {
+                            let reason = "the review gave no verdict a machine can read; its notes go on to the next stage";
+                            if first_build && self.first_build_continue(run_id, stage, first_build::Park::NoVerdict, reason) {
+                                self.emit_run_update(run_id);
+                                return Ok(false);
+                            }
                             // Unparseable verdict → gate. Say WHY in the
                             // journal — a silent downgrade from autonomous
                             // to gated reads as a hang to the director.
@@ -2901,34 +3017,7 @@ impl Orchestrator {
                 };
                 for s in targets {
                     if s.status == "failed" {
-                        if s.artifact.is_some() || s.error.is_some() {
-                            self.db.lock().archive_stage_attempt(s, None)?;
-                        }
-                        self.db.lock().retire_stage_cost(
-                            run_id,
-                            s.cost_usd,
-                            s.input_tokens,
-                            s.output_tokens,
-                        )?;
-                        if let Some(mt) = max_turns_override {
-                            self.db.lock().set_stage_max_iterations(&s.id, mt)?;
-                        }
-                        // Resume only when the stage's CLI session can be
-                        // continued (`cli_session_resumable`).
-                        let can_resume = self.cli_session_resumable(s)?;
-                        self.db.lock().set_stage_resume_pending(&s.id, can_resume)?;
-                        // Drop the call (#973) on this resume only; a plain
-                        // Resume never inherits an earlier choice.
-                        self.db.lock().set_stage_drop_deferred(&s.id, drop_deferred && can_resume)?;
-                        // The session's spend so far, taken from THIS row: the
-                        // resumed run's budget cap sits on top of it.
-                        self.db.lock().set_stage_resume_prior_cost(
-                            &s.id,
-                            if can_resume { s.cost_usd } else { 0.0 },
-                        )?;
-                        self.db.lock().keep_stage_resume_context(&s.id)?;
-                        self.db.lock().reset_run_stage(&s.id, None, None)?;
-                        self.recompute_run_cost(run_id)?;
+                        self.resume_failed_stage(run_id, s, max_turns_override, drop_deferred)?;
                     }
                 }
             }
@@ -2987,6 +3076,9 @@ impl Orchestrator {
                                 (None, None) => None,
                             };
                             self.loop_back(run_id, review, composed.as_deref(), true)?;
+                        } else if self.first_build_send_back(run_id, review, feedback.as_deref())? {
+                            // A First build's last gate: Ask for changes sends
+                            // the run back to First increment (#1318, F).
                         } else {
                             // No usable loop (no/invalid target or cap reached) → accept the review.
                             self.db.lock().set_run_stage_status(&review.id, "done")?;

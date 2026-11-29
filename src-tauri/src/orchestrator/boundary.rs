@@ -23,8 +23,10 @@
 //! run's journal ([`record_proof`]), a new entry each time.
 //!
 //! The same module keeps a prompt-born project from being created
-//! unsandboxed ([`sandbox_genesis_project`]). Nothing runs a stage inside
-//! the boundary yet: the First build posture that does is #1318's slice B2.
+//! unsandboxed ([`sandbox_genesis_project`]). The First build posture
+//! (`orchestrator::first_build`, slice B2) runs its stages inside the
+//! boundary: each drive segment proves it, and every stage command is bound
+//! to the profile that proof proved ([`Boundary::proven_command`]).
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -212,6 +214,23 @@ impl Boundary {
         command.envs(self.barrier.env(&path, count.as_deref()));
         command.current_dir(&self.workspace);
         Ok(command)
+    }
+
+    /// [`Self::command`] bound to `proof` (#1318, B2): what a first-build
+    /// stage's `run_command` runs. Refused, so nothing runs, unless `proof`
+    /// proved this boundary and the profile this command runs under has the
+    /// digest of the one the proof's probes ran under.
+    pub fn proven_command(&self, script: &str, proof: &BoundaryProof) -> AppResult<Command> {
+        if !proof.proven() {
+            return Err(AppError::Other("Not run: the sandbox wasn't proven for this build.".into()));
+        }
+        let command = self.command(script, &[])?;
+        match (profile_digest(&command), proof.profile.as_deref()) {
+            (Some(now), Some(proven)) if now == proven => Ok(command),
+            _ => Err(AppError::Other(
+                "Not run: this command's sandbox profile isn't the one the boundary test proved.".into(),
+            )),
+        }
     }
 
     /// Prove the boundary (#1318): run the probes under the exact profile

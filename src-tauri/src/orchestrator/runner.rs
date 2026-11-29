@@ -71,6 +71,10 @@ pub struct StageContext {
     /// when the stage starts: a CLI stage's process then starts behind the
     /// process barrier (`cli_runner::apply_stage_env`, `ship_barrier`).
     pub ships_nothing: bool,
+    /// A First build's stage (#1318): its workspace tools, bound to the
+    /// boundary proof of this drive segment. An API stage runs every
+    /// workspace tool call through them (`first_build::FirstBuildGate`).
+    pub first_build: Option<Arc<crate::orchestrator::first_build::StageTools>>,
 }
 
 /// An API stage's MCP servers, resolved in the app process: the registry
@@ -148,6 +152,12 @@ pub async fn stage_mcp_tools(
         tools: kept.iter().map(crate::chat_agents::mcp_llm_tool).collect(),
         turnstiles: crate::chat_agents::mcp_turnstiles(&kept),
     })
+}
+
+/// Whether a stage's error is [`unfinished_stage_error`]'s for iteration
+/// exhaustion (not a director stop). Pure.
+pub fn is_turn_cap_error(error: &str) -> bool {
+    error.starts_with("agentic loop hit ") && error.contains(" iterations without finishing")
 }
 
 /// The error message for a stage whose agentic work ended without a final
@@ -461,10 +471,13 @@ impl AgentRunner for ApiRunner {
         // clamp defensively so a corrupt row can never yield a zero-turn loop.
         let max_iterations = stage.max_iterations.max(1) as usize;
         let read_only_tools = read_only.then(|| crate::orchestrator::read_only::read_only_api_tools(stage.tools.as_deref()));
+        // A First build (#1318) is offered only the workspace file tools and
+        // run_command, and runs them inside its proven boundary.
+        let first_build_tools = ctx.first_build.as_ref().map(|_| crate::orchestrator::first_build::offered_tools(read_only, stage.tools.as_deref()));
         // The stage's chosen MCP servers (#1134), on top of the workspace set.
         let mcp_tools = match &ctx.mcp {
-            Some(mcp) => stage_mcp_tools(mcp, &emitter).await,
-            None => None,
+            Some(mcp) if ctx.first_build.is_none() => stage_mcp_tools(mcp, &emitter).await,
+            _ => None,
         };
         // A mission that ships nothing (#1275): every call meets Talk's
         // ship-nothing rules, and its commands start behind the process
@@ -473,10 +486,20 @@ impl AgentRunner for ApiRunner {
             mcp_read_only: mcp_tools.as_ref().map(|t| t.tools.iter().map(|d| d.name.clone()).collect()).unwrap_or_default(),
             read_only,
         });
-        let gate: Option<&dyn crate::orchestrator::agentic::ToolGate> = match &ship_gate {
-            Some(g) => Some(g),
-            None if read_only => Some(&crate::orchestrator::read_only::ReadOnlyGitGate),
-            None => None,
+        let first_build_gate = ctx.first_build.as_ref().map(|tools| crate::orchestrator::first_build::FirstBuildGate {
+            ship: crate::orchestrator::read_only::ShipNothingGate { mcp_read_only: Default::default(), read_only },
+            tools: Arc::clone(tools),
+        });
+        let gate: Option<&dyn crate::orchestrator::agentic::ToolGate> = match (&first_build_gate, &ship_gate) {
+            (Some(g), _) => Some(g),
+            (None, Some(g)) => Some(g),
+            (None, None) if read_only => Some(&crate::orchestrator::read_only::ReadOnlyGitGate),
+            (None, None) => None,
+        };
+        let allowed_tools = match &first_build_tools {
+            Some(tools) => Some(tools.as_slice()),
+            None if read_only => read_only_tools.as_deref(),
+            None => stage.tools.as_deref(),
         };
         let result = run_agentic_loop_billed(
             provider.as_ref(),
@@ -490,7 +513,7 @@ impl AgentRunner for ApiRunner {
             max_iterations,
             &ctx.cancel,
             &emitter,
-            if read_only { read_only_tools.as_deref() } else { stage.tools.as_deref() },
+            allowed_tools,
             stage.effort,
             if ctx.exec_isolation == "sandbox" {
                 Some(ctx.allowed_write_roots.as_slice())

@@ -2864,7 +2864,7 @@ pub(crate) fn thread_posture(db: &Mutex<Db>, thread_id: &str) -> crate::talk_pro
 
 /// A `run_command` call's wall-clock limit in seconds: its `timeout_secs`,
 /// else [`RUN_COMMAND_TIMEOUT_SECS`], within 1..=[`RUN_COMMAND_TIMEOUT_MAX`].
-fn run_command_timeout(input: &serde_json::Value) -> u64 {
+pub(crate) fn run_command_timeout(input: &serde_json::Value) -> u64 {
     input
         .get("timeout_secs")
         .and_then(|v| v.as_u64())
@@ -2946,7 +2946,7 @@ impl MergedOutput {
 /// are drained on threads (a full pipe buffer would deadlock the child).
 /// On timeout/cancel the whole process GROUP is killed and whatever output was
 /// captured so far is returned as evidence.
-fn wait_command_bounded(
+pub(crate) fn wait_command_bounded(
     mut command: std::process::Command,
     timeout_secs: u64,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -3198,7 +3198,7 @@ fn open_without_links(dir: &Path, name: &std::ffi::OsStr, check: Option<&crate::
 
 /// Where the open `file` is now, as the system has it, links resolved.
 #[cfg(target_os = "macos")]
-fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     let mut buf = vec![0u8; libc::MAXPATHLEN as usize];
@@ -3211,7 +3211,7 @@ fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
@@ -3907,15 +3907,12 @@ fn edit_file_tool(
 /// The refusal a confined read gives for a path outside its roots (#1318).
 /// It names the path as asked and nothing else: not what is there, and not
 /// whether anything is.
-// The first-build posture (#1318, slice B2) is its first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_refusal(path: &str) -> String {
     format!("Refused by the sandbox: {path} is outside the folders this stage can read.")
 }
 
 /// A confined tool's read roots: each as given and as its realpath.
-#[cfg_attr(not(test), allow(dead_code))]
-fn confined_roots(roots: &[String]) -> Vec<std::path::PathBuf> {
+pub(crate) fn confined_roots(roots: &[String]) -> Vec<std::path::PathBuf> {
     roots
         .iter()
         .flat_map(|r| std::iter::once(std::path::PathBuf::from(r)).chain(std::fs::canonicalize(r).ok()))
@@ -3923,8 +3920,7 @@ fn confined_roots(roots: &[String]) -> Vec<std::path::PathBuf> {
 }
 
 /// Whether `real` is one of `roots` or sits inside one.
-#[cfg_attr(not(test), allow(dead_code))]
-fn under_roots(real: &Path, roots: &[std::path::PathBuf]) -> bool {
+pub(crate) fn under_roots(real: &Path, roots: &[std::path::PathBuf]) -> bool {
     roots.iter().any(|r| real.starts_with(r))
 }
 
@@ -3938,7 +3934,6 @@ fn under_roots(real: &Path, roots: &[std::path::PathBuf]) -> bool {
 /// part that exists is refused like any path outside, so the answer never
 /// tells what exists outside the roots. Reads the filesystem (metadata
 /// only).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn confined_read_target(workspace: &Path, path: &str, roots: &[std::path::PathBuf]) -> Result<std::path::PathBuf, String> {
     let full = workspace.join(path);
     let mut existing = full.as_path();
@@ -3964,7 +3959,6 @@ pub(crate) fn confined_read_target(workspace: &Path, path: &str, roots: &[std::p
 }
 
 /// What opening a path for a confined tool found.
-#[cfg_attr(not(test), allow(dead_code))]
 enum ConfinedOpen {
     /// Open, under the roots: the descriptor and where the system says it
     /// is.
@@ -3982,7 +3976,6 @@ enum ConfinedOpen {
 /// nothing else, so a link swapped in after the check can't lead the read
 /// out. A path that can't be opened is worded by [`confined_read_target`].
 #[cfg(unix)]
-#[cfg_attr(not(test), allow(dead_code))]
 fn open_confined(workspace: &Path, path: &str, roots: &[std::path::PathBuf], folder: bool) -> ConfinedOpen {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = libc::O_NONBLOCK | if folder { libc::O_DIRECTORY } else { 0 };
@@ -4008,7 +4001,6 @@ fn open_confined(_workspace: &Path, _path: &str, _roots: &[std::path::PathBuf], 
 /// link (the walk listed it as no link) and checked where the system says
 /// the descriptor is, so a link swapped in after the listing reads nothing.
 #[cfg(unix)]
-#[cfg_attr(not(test), allow(dead_code))]
 fn read_confined_entry(p: &Path, roots: &[std::path::PathBuf]) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -4035,7 +4027,6 @@ fn read_confined_entry(_p: &Path, _roots: &[std::path::PathBuf]) -> Option<Vec<u
 /// from its descriptor (`fdopendir`), so they are those of the folder that
 /// was checked.
 #[cfg(unix)]
-#[cfg_attr(not(test), allow(dead_code))]
 fn read_dir_entries(dir: std::fs::File) -> std::io::Result<Vec<(String, bool)>> {
     use std::os::fd::IntoRawFd;
     let fd = dir.into_raw_fd();
@@ -4086,8 +4077,6 @@ fn read_dir_entries(_dir: std::fs::File) -> std::io::Result<Vec<(String, bool)>>
 /// through the kernel-enforced sandboxed write when `sandbox_roots` is set.
 /// `glob` lists the workspace, which is a root, and never follows a link.
 /// `None` is [`execute_tool_checked`] unchanged.
-// The first-build posture (#1318, slice B2) is its first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_tool_confined(
     workspace_path: &Path,
