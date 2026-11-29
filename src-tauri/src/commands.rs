@@ -2938,19 +2938,24 @@ pub async fn create_run(
     reference_model: Option<String>,
     linked_issue_key: Option<String>,
     stage_overrides: Option<Vec<(i64, String)>>,
+    stage_substrates: Option<Vec<(i64, String)>>,
 ) -> AppResult<String> {
     let overrides = stage_overrides.unwrap_or_default();
+    // A connection's lineup (#1319): per-position `api` | `cli`, checked
+    // before the run is written (`db::validate_substrate_overrides`).
+    let substrates = stage_substrates.unwrap_or_default();
     // The stages' chosen MCP servers run with their Settings configs as
     // they are now (#1134), never a worktree's `.claude/mcp.json`.
     let user_servers = tokio::task::spawn_blocking(crate::mcp::load_user_servers).await.unwrap_or_default();
     let db = state.db.lock();
-    let run_id = db.create_run(
+    let run_id = db.create_run_on(
         &workspace_id,
         &pipeline_id,
         &task,
         reference_model.as_deref(),
         linked_issue_key.as_deref(),
         &overrides,
+        &substrates,
     )?;
     db.pin_run_mcp_servers(&run_id, &user_servers)?;
     Ok(run_id)
@@ -3984,8 +3989,13 @@ pub async fn estimate_run_cost(
     state: State<'_, AppState>,
     pipeline_id: String,
     stage_overrides: Option<Vec<(i64, String)>>,
+    stage_substrates: Option<Vec<(i64, String)>>,
 ) -> AppResult<serde_json::Value> {
     let overrides = stage_overrides.unwrap_or_default();
+    // The substrates a connection's lineup runs (#1319), so the estimate
+    // prices what will run; one that isn't `api` | `cli` is ignored here
+    // (`create_run` refuses it).
+    let substrates = stage_substrates.unwrap_or_default();
     // Gather each stage's model, this Mac's token history for its
     // (role, effort) and the role's prior under the DB lock, then price
     // them without it.
@@ -4008,11 +4018,15 @@ pub async fn estimate_run_cost(
                 .find(|(pos, _)| *pos == s.position)
                 .map(|(_, m)| m.clone())
                 .unwrap_or_else(|| s.agent_model.clone());
+            let substrate = substrates
+                .iter()
+                .find(|(pos, v)| *pos == s.position && crate::orchestrator::AgentSubstrate::from_db(v).is_some())
+                .map_or(s.substrate.as_str(), |(_, v)| v.as_str());
             // Effort keys the history only where it reaches the agent (API, or
             // a CLI stage: Claude Code's `--effort`, Codex's `-c` override).
             let effort = s
                 .effort
-                .filter(|_| crate::orchestrator::cli_runner::effort_applies(&s.substrate, &model))
+                .filter(|_| crate::orchestrator::cli_runner::effort_applies(substrate, &model))
                 .map(|e| e.as_str().to_string());
             let samples = db.stage_token_samples(
                 &s.role,
@@ -5964,16 +5978,201 @@ pub async fn save_providers(
     state: State<'_, AppState>,
     providers: Vec<crate::provider_router::ProviderConfig>,
 ) -> AppResult<()> {
-    crate::provider_router::validate_providers(&providers)
-        .map_err(crate::error::AppError::Other)?;
-    crate::provider_router::write_providers(&providers)?;
-    // Reload the in-memory router so `list_providers`/`list_models` reflect the
-    // write immediately (else a just-enabled provider stays invisible until an
-    // app restart — which strands genesis's inline-key readiness check).
+    apply_provider_catalog(&state, &providers)
+}
+
+/// Validate and write the provider catalog, then reload the in-memory router
+/// so `list_providers`/`list_models` reflect the write immediately (else a
+/// just-enabled provider stays invisible until an app restart — which
+/// strands genesis's inline-key readiness check). `save_providers` and the
+/// backend key writer ([`store_provider_key`]) share it.
+fn apply_provider_catalog(state: &AppState, providers: &[crate::provider_router::ProviderConfig]) -> AppResult<()> {
+    crate::provider_router::validate_providers(providers).map_err(crate::error::AppError::Other)?;
+    crate::provider_router::write_providers(providers)?;
     let updated = crate::provider_router::ProviderRouter::load()?;
     *state.router.lock() = updated;
     state.gateways.invalidate();
     Ok(())
+}
+
+/// The backend half of the one key writer, for a key read in the backend
+/// (an environment key, `connect_env_key`), so its value doesn't pass
+/// through the webview on the way in: the same two writes the genesis key
+/// field makes through `lib/providerKey.ts` — the provider turned on in the
+/// catalog (`save_providers`' path), then the key merged into
+/// `settings.providerKeys` under the settings write lock. Once stored it is
+/// a key like any other (`get_settings` returns `providerKeys`). The value
+/// is never logged or returned by this path.
+fn store_provider_key(state: &AppState, provider: &str, key: &str) -> AppResult<()> {
+    let mut list: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    if crate::provider_router::enable_provider(&mut list, provider).map_err(AppError::Other)? {
+        apply_provider_catalog(state, &list)?;
+    }
+    crate::settings::set_provider_key(provider, key)?;
+    state.gateways.invalidate();
+    Ok(())
+}
+
+// ─── First-run connections (#1319) ────────────────────────────────
+
+/// The connect panel's rows: what this Mac already has to run a crew on. It
+/// asks each CLI for its version, asks Ollama for its models on its loopback
+/// address, checks the app's and the login shell's environment for key
+/// variables (presence only) and reads which keys Octopush's settings hold.
+/// No sign-in check, no other application's files or Keychain items, nothing
+/// sent off the Mac, never a key's value (`connection::detect`). Never
+/// cached: each call probes again.
+#[tauri::command]
+pub async fn detect_connections(state: State<'_, AppState>) -> AppResult<crate::connection::Connections> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let (keys, base_urls, preferred) = {
+        let s = crate::settings::load_settings().unwrap_or_default();
+        (s.provider_keys, s.provider_base_urls, s.preferred_connection)
+    };
+    Ok(crate::connection::detect(providers, keys, base_urls, preferred).await)
+}
+
+/// "Use Claude Code": `claude auth status --json` (only on this click; up to
+/// 15 s, since it may refresh the sign-in) and `claude --version`. The
+/// sign-in end it reports is stored like Readiness's Check again; signed in,
+/// the choice is remembered (`settings.preferredConnection`).
+#[tauri::command]
+pub async fn connect_claude_cli(app: AppHandle, state: State<'_, AppState>) -> AppResult<crate::connection::CliConnect> {
+    let (sign_in, version) = tokio::task::spawn_blocking(crate::connection::probe_claude_connect)
+        .await
+        .map_err(|e| AppError::Other(format!("sign-in check failed: {e}")))?;
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Ok(Some(expires_at)) = crate::claude_login::apply_probe(&state.db.lock(), sign_in.login, &now) {
+        let _ = app.emit(crate::claude_login::LOGIN_EVENT, serde_json::json!({ "expiresAt": expires_at }));
+    }
+    let result = crate::connection::claude_connect(&sign_in, version);
+    if result.sign_in == crate::connection::SignIn::SignedIn {
+        crate::connection::remember(crate::connection::ConnectionId::ClaudeCode, None)?;
+    }
+    Ok(result)
+}
+
+/// "Use Codex": `codex login status` (only on this click; its exit code only,
+/// what it prints is never read) and `codex --version`. Signed in, the
+/// choice is remembered.
+#[tauri::command]
+pub async fn connect_codex_cli() -> AppResult<crate::connection::CliConnect> {
+    let (login, version) = tokio::task::spawn_blocking(crate::connection::probe_codex_connect)
+        .await
+        .map_err(|e| AppError::Other(format!("sign-in check failed: {e}")))?;
+    let result = crate::connection::codex_connect(login, version);
+    if result.sign_in == crate::connection::SignIn::SignedIn {
+        crate::connection::remember(crate::connection::ConnectionId::Codex, None)?;
+    }
+    Ok(result)
+}
+
+/// "Use that key": read `provider`'s key variable (only on this click), check
+/// it against the provider's model list, and unless the provider refused it,
+/// copy it into Octopush's settings through the key writer
+/// ([`store_provider_key`]) and remember the choice. Returns the check, never
+/// the value.
+#[tauri::command]
+pub async fn connect_env_key(state: State<'_, AppState>, provider: String) -> AppResult<crate::connection::KeyCheck> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let base_urls = crate::settings::load_settings().map(|s| s.provider_base_urls).unwrap_or_default();
+    let target = crate::connection::key_target(&providers, &base_urls, &provider)?;
+    let check = move |key: String| async move {
+        crate::connection::check_key(&target, &key, crate::connection::KEY_CHECK_TIMEOUT).await
+    };
+    let write = |p: &str, k: &str| store_provider_key(&state, p, k);
+    let result = crate::connection::copy_env_key(&provider, crate::connection::env_value, check, write).await?;
+    if result.saved {
+        if let Some(id) = crate::connection::ConnectionId::for_key_provider(&provider) {
+            crate::connection::remember(id, None)?;
+        }
+    }
+    Ok(result)
+}
+
+/// Check a key against the provider's model list (a `GET`: no tokens, no
+/// ledger row), on the base URL the calls use. `key` is a key the user just
+/// typed, checked before it is saved; `None` checks the one Octopush holds.
+/// The one request first-run setup sends off the Mac, and only on a click.
+#[tauri::command]
+pub async fn check_provider_key(
+    state: State<'_, AppState>,
+    provider: String,
+    key: Option<String>,
+) -> AppResult<crate::connection::KeyCheck> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let (target, key) = {
+        let s = crate::settings::load_settings().unwrap_or_default();
+        let target = crate::connection::key_target(&providers, &s.provider_base_urls, &provider)?;
+        let key = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+            Some(k) => k,
+            None => s
+                .provider_keys
+                .get(&provider)
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| AppError::Other(format!("No key is saved for {provider}.")))?,
+        };
+        (target, key)
+    };
+    Ok(crate::connection::check_key(&target, &key, crate::connection::KEY_CHECK_TIMEOUT).await)
+}
+
+/// Remember (or, with `None`, forget) the connection crews run on, with the
+/// one model a single-model connection runs. A CLI is remembered only by its
+/// sign-in check (`connect_claude_cli`, `connect_codex_cli`), and a key
+/// connection only once Octopush holds that key.
+#[tauri::command]
+pub async fn choose_connection(connection: Option<String>, model: Option<String>) -> AppResult<()> {
+    use crate::connection::ConnectionId;
+    let Some(raw) = connection else {
+        return crate::settings::set_preferred_connection(None);
+    };
+    let id = ConnectionId::parse(&raw).ok_or_else(|| AppError::Other(format!("Unknown connection '{raw}'.")))?;
+    if id.is_cli() {
+        return Err(AppError::Other("A CLI connects through its sign-in check.".into()));
+    }
+    if let Some(provider) = id.key_provider() {
+        if crate::settings::get_provider_key(provider).is_none() {
+            return Err(AppError::Other(format!("Octopush holds no {provider} key yet.")));
+        }
+    }
+    let model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if matches!(id, ConnectionId::Ollama | ConnectionId::Compatible) && model.is_none() {
+        return Err(AppError::Other("Pick a model for this connection first.".into()));
+    }
+    crate::connection::remember(id, model.as_deref())
+}
+
+/// What each stage of a crew runs on under a connection: the model and
+/// substrate overrides for `create_run` (`stage_overrides`,
+/// `stage_substrates`) and `estimate_run_cost`. `model` is the one model a
+/// single-model connection runs (or a tier's last fallback).
+#[tauri::command]
+pub async fn connection_lineup(
+    state: State<'_, AppState>,
+    connection: String,
+    pipeline_id: String,
+    model: Option<String>,
+) -> AppResult<Vec<crate::connection::StageChoice>> {
+    use crate::connection::{lineup, ConnectionId, LineupStage, LiveCatalog};
+    let id = ConnectionId::parse(&connection).ok_or_else(|| AppError::Other(format!("Unknown connection '{connection}'.")))?;
+    let stages: Vec<LineupStage> = state
+        .db
+        .lock()
+        .get_pipeline_stages(&pipeline_id)?
+        .into_iter()
+        .map(|s| LineupStage { position: s.position, model: s.agent_model })
+        .collect();
+    if stages.is_empty() {
+        return Err(AppError::Other(format!("pipeline '{pipeline_id}' not found or has no stages")));
+    }
+    let tiers = crate::settings::load_settings().map(|s| s.model_tiers).unwrap_or_default();
+    lineup(id, &stages, &LiveCatalog::load(), &tiers, model.as_deref()).map_err(|e| AppError::Other(e.message()))
 }
 
 /// Return the built-in provider defaults (for "reset to defaults" in the UI).

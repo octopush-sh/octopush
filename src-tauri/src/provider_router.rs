@@ -372,14 +372,36 @@ impl ProviderRouter {
 /// never to a hardcoded id that can go stale. The built-in crews seed from it
 /// too (`db::seed_builtin_pipelines`).
 pub(crate) fn builtin_anthropic_model_tagged(tag: &str) -> String {
-    let providers = builtin_providers();
-    let models = providers.get("anthropic").map(|p| p.models.as_slice()).unwrap_or_default();
-    models
-        .iter()
-        .find(|m| m.tags.iter().any(|t| t == tag))
-        .or_else(|| models.first())
-        .map(|m| m.id.clone())
+    builtin_model_tagged("anthropic", tag)
+        .or_else(|| builtin_providers().get("anthropic").and_then(|p| p.models.first()).map(|m| m.id.clone()))
         .unwrap_or_default()
+}
+
+/// The first builtin model of `provider` carrying `tag`, in builtin order
+/// (current lineup first); `None` when the provider has none so tagged, so
+/// the caller picks its own fallback (`connection::lineup` goes on to
+/// Settings › Models' tiers, then the user's pick).
+pub(crate) fn builtin_model_tagged(provider: &str, tag: &str) -> Option<String> {
+    let providers = builtin_providers();
+    let models = providers.get(provider).map(|p| p.models.as_slice()).unwrap_or_default();
+    models.iter().find(|m| m.tags.iter().any(|t| t == tag)).map(|m| m.id.clone())
+}
+
+/// Turn `name` on in a provider list, adding it from the builtins when the
+/// list lacks it: what the genesis key field does before it stores a key
+/// (`lib/providerKey.ts`), for the backend writer (`connect_env_key`).
+/// `Ok(true)` when the list changed; an error when there is no such
+/// provider anywhere.
+pub fn enable_provider(list: &mut Vec<ProviderConfig>, name: &str) -> Result<bool, String> {
+    if let Some(p) = list.iter_mut().find(|p| p.name == name) {
+        let changed = !p.enabled;
+        p.enabled = true;
+        return Ok(changed);
+    }
+    let mut def = builtin_providers().remove(name).ok_or_else(|| format!("No provider named {name}."))?;
+    def.enabled = true;
+    list.push(def);
+    Ok(true)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1160,6 +1182,37 @@ mod tests {
     fn untagged_suggestion_falls_back_to_first_anthropic_builtin() {
         let first = builtin_providers()["anthropic"].models[0].id.clone();
         assert_eq!(builtin_anthropic_model_tagged("no such tag"), first);
+    }
+
+    #[test]
+    fn tagged_lookup_works_for_any_builtin_provider() {
+        assert_eq!(builtin_model_tagged("anthropic", "fast").as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(builtin_model_tagged("anthropic", "balanced").as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(builtin_model_tagged("openai", "fast").as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(builtin_model_tagged("openai", "balanced").as_deref(), Some("gpt-6.1-terra"));
+        // No fallback of its own: the caller decides.
+        assert_eq!(builtin_model_tagged("openai", "best reasoning"), None);
+        assert_eq!(builtin_model_tagged("no-such-provider", "fast"), None);
+        // The Anthropic wrapper still falls back to the first builtin.
+        assert_eq!(builtin_anthropic_model_tagged("no such tag"), builtin_providers()["anthropic"].models[0].id);
+    }
+
+    #[test]
+    fn enabling_a_provider_turns_it_on_or_adds_it_from_the_builtins() {
+        let mut list: Vec<ProviderConfig> = builtin_providers().into_values().filter(|p| p.name != "deepseek").collect();
+        for p in &mut list {
+            p.enabled = false;
+        }
+        assert_eq!(enable_provider(&mut list, "openai"), Ok(true));
+        assert!(list.iter().find(|p| p.name == "openai").unwrap().enabled);
+        assert!(!list.iter().find(|p| p.name == "anthropic").unwrap().enabled, "only the one named");
+        assert_eq!(enable_provider(&mut list, "openai"), Ok(false), "already on: nothing to write");
+        assert_eq!(enable_provider(&mut list, "deepseek"), Ok(true));
+        let deepseek: Vec<_> = list.iter().filter(|p| p.name == "deepseek").collect();
+        assert_eq!(deepseek.len(), 1);
+        assert!(deepseek[0].enabled);
+        assert!(validate_providers(&list).is_ok());
+        assert!(enable_provider(&mut list, "nope").is_err());
     }
 
     #[test]

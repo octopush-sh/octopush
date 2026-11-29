@@ -1900,6 +1900,8 @@ export const ipc = {
     referenceModel?: string,
     linkedIssueKey?: string,
     stageOverrides?: [number, string][],
+    /** Per-position `api` | `cli`, from a connection's lineup (#1319). */
+    stageSubstrates?: [number, StageSubstrate][],
   ) =>
     invoke<string>("create_run", {
       workspaceId,
@@ -1908,6 +1910,7 @@ export const ipc = {
       referenceModel: referenceModel ?? null,
       linkedIssueKey: linkedIssueKey ?? null,
       stageOverrides: stageOverrides ?? null,
+      stageSubstrates: stageSubstrates ?? null,
     }),
 
   startRun: (runId: string, budgetUsd?: number | null) =>
@@ -2004,10 +2007,15 @@ export const ipc = {
   listStageIterations: (stageId: string) =>
     invoke<StageIteration[]>("list_stage_iterations", { stageId }),
 
-  estimateRunCost: (pipelineId: string, stageOverrides?: [number, string][]) =>
+  estimateRunCost: (
+    pipelineId: string,
+    stageOverrides?: [number, string][],
+    stageSubstrates?: [number, StageSubstrate][],
+  ) =>
     invoke<RunEstimate>("estimate_run_cost", {
       pipelineId,
       stageOverrides: stageOverrides ?? null,
+      stageSubstrates: stageSubstrates ?? null,
     }),
   /** Per-stage outcomes of this Mac's latest runs of a pipeline, and the
    *  right-sizing suggestions they support (#983). Read-only. */
@@ -2161,7 +2169,126 @@ export const ipc = {
    *  `askClaude` (an explicit Check again) also runs `claude auth status`. */
   readinessCheck: (askClaude = false) =>
     invoke<ReadinessCheck[]>("readiness_check", { askClaude }),
+
+  // ─── First-run connections (#1319) ────────────────────────────────
+  /** What this Mac already has to run a crew on: each CLI's version, Ollama's
+   *  models (loopback), key variables (presence only) and the keys Octopush
+   *  holds. No sign-in check, nothing sent off the Mac, never a key value. */
+  detectConnections: () => invoke<Connections>("detect_connections"),
+  /** "Use Claude Code": runs `claude auth status` (up to 15 s). Signed in,
+   *  the choice is remembered. */
+  connectClaudeCli: () => invoke<CliConnect>("connect_claude_cli"),
+  /** "Use Codex": runs `codex login status` (exit code only). Signed in, the
+   *  choice is remembered. */
+  connectCodexCli: () => invoke<CliConnect>("connect_codex_cli"),
+  /** "Use that key": reads the provider's key variable, checks it, and copies
+   *  it into Octopush's settings unless the provider refused it. Never
+   *  returns the value. */
+  connectEnvKey: (provider: KeyProvider) => invoke<KeyCheck>("connect_env_key", { provider }),
+  /** Check a key against the provider's model list (no tokens spent): `key`
+   *  just typed, before it is saved, or the one Octopush holds (null). */
+  checkProviderKey: (provider: string, key: string | null = null) =>
+    invoke<KeyCheck>("check_provider_key", { provider, key }),
+  /** Remember (or, with null, forget) the connection crews run on. CLIs are
+   *  remembered only by their sign-in check. */
+  chooseConnection: (connection: ConnectionId | null, model: string | null = null) =>
+    invoke<void>("choose_connection", { connection, model }),
+  /** Each stage's model and substrate under a connection, for `createRun` and
+   *  `estimateRunCost`. */
+  connectionLineup: (connection: ConnectionId, pipelineId: string, model: string | null = null) =>
+    invoke<StageChoice[]>("connection_lineup", { connection, pipelineId, model }),
 };
+
+export type StageSubstrate = "api" | "cli";
+
+/** One way to run a crew (mirrors Rust `connection::ConnectionId`). */
+export type ConnectionId =
+  | "claude-code"
+  | "anthropic-key"
+  | "codex"
+  | "openai-key"
+  | "ollama"
+  | "deepseek-key"
+  | "compatible";
+
+/** The builtin providers whose key a key connection stores. */
+export type KeyProvider = "anthropic" | "openai" | "deepseek";
+
+/** One way to connect, as detection found it (mirrors Rust
+ *  `connection::Candidate`). Never holds a key. */
+export interface ConnectionCandidate {
+  id: ConnectionId;
+  /** `ready`: usable now; `detected`: one click connects it; `absent`. */
+  state: "ready" | "detected" | "absent";
+  /** A version, a variable name, a model count or a provider's name. */
+  detail: string | null;
+  source: "settings" | "env" | "cli" | "loopback" | null;
+  /** Exactly what was asked or read to find it (`claude --version`, …). */
+  foundBy: string | null;
+  unattendedCapable: boolean;
+  /** Set only when the installed CLI is older than Octopush suggests. */
+  updateTo: string | null;
+  timedOut: boolean;
+  /** Ollama: the models it listed; null when not asked or unreadable. */
+  models: string[] | null;
+}
+
+/** One provider's row (mirrors Rust `connection::ProviderRow`). */
+export interface ConnectionRow {
+  provider: "claude" | "openai" | "ollama" | "deepseek" | "compatible";
+  label: string;
+  /** Shown under "Other providers" (collapsed). */
+  other: boolean;
+  candidates: ConnectionCandidate[];
+}
+
+export interface ActiveConnection {
+  id: ConnectionId;
+  /** The one model a single-model connection runs. */
+  model: string | null;
+  unattendedCapable: boolean;
+}
+
+/** What `detect_connections` returns (mirrors Rust `connection::Connections`). */
+export interface Connections {
+  /** Claude, OpenAI, then the other providers. */
+  providers: ConnectionRow[];
+  /** null: nothing is connected, so the connect panel shows. */
+  active: ActiveConnection | null;
+  /** `unknown`: git didn't answer in time; nothing is blocked. */
+  git: "found" | "missing" | "unknown";
+}
+
+/** What a CLI's sign-in check found (mirrors Rust `connection::CliConnect`). */
+export interface CliConnect {
+  id: "claude-code" | "codex";
+  installed: boolean;
+  signIn: "signedIn" | "signedOut" | "unknown";
+  version: string | null;
+  updateTo: string | null;
+  timedOut: boolean;
+  /** What to run in a terminal to sign in; null once signed in. */
+  signInCommand: string | null;
+}
+
+/** A key check's outcome (mirrors Rust `connection::KeyCheck`). Never holds
+ *  the key or any part of it. */
+export interface KeyCheck {
+  /** `unchecked`: no answer, or one that says nothing about the key. */
+  verdict: "accepted" | "refused" | "unchecked";
+  /** The provider's one-line reason, scrubbed of the key. */
+  reason: string | null;
+  status: number | null;
+  /** The key was copied into Octopush's settings (`connectEnvKey`). */
+  saved: boolean;
+}
+
+/** What one stage runs on under a connection (mirrors Rust `connection::StageChoice`). */
+export interface StageChoice {
+  position: number;
+  model: string;
+  substrate: StageSubstrate;
+}
 
 /** One row of the readiness card (mirrors Rust `readiness::ReadinessCheck`). */
 export interface ReadinessCheck {
