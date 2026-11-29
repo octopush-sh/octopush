@@ -44,3 +44,34 @@ export interface TemplateChoice {
   id: string;
   subject: string;
 }
+
+/** The prompt's placeholder once a template is chosen: its question, then
+ *  the sample subject it uses when the prompt is empty, so nothing is hidden. */
+export function templatePlaceholder(card: ProjectTemplateCard): string {
+  return `${card.question} e.g. ${card.sampleSubject}`;
+}
+
+/** The chip above the prompt: `template · landing page`. */
+export function templateChip(card: ProjectTemplateCard): string {
+  return `template · ${card.name.toLowerCase()}`;
+}
+
+/** A ticket's second line: how it ends, or what it needs when this Mac
+ *  can't build it. */
+export function ticketLine(card: ProjectTemplateCard): string {
+  return card.ready ? `ends with ${card.endsWith}` : (card.needsLine ?? "not available on this Mac");
+}
+
+/** A ticket's tooltip. A missing toolchain says what is missing. */
+export function ticketTitle(card: ProjectTemplateCard): string {
+  if (card.ready) return `Start from the ${card.name} template: it ends with ${card.endsWith}`;
+  const needs = card.needsLine ? card.needsLine.charAt(0).toUpperCase() + card.needsLine.slice(1) : "Needs a toolchain";
+  const one = card.variants.length === 1 && card.variants[0].needs.length === 1;
+  return `${needs}, ${one ? "which isn't installed" : "and none of them is installed"}`;
+}
+
+/** The project name a template's project is derived from: its name, then
+ *  the user's words or the sample subject. */
+export function templateNameSeed(card: ProjectTemplateCard, prompt: string): string {
+  return `${card.name} ${prompt.trim() || card.sampleSubject}`;
+}

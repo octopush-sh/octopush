@@ -263,4 +263,55 @@ describe("ResultCard", () => {
     expect(document.querySelector('[data-tour="result-receipt"]')).not.toBeNull();
     expect(document.querySelector('[data-tour="result-window"]')).not.toBeNull();
   });
+
+  it("names the template's own end when the build kept it, from the template (#1320)", async () => {
+    startRunRecipe.mockResolvedValue(serving);
+    const landing = { ...page, label: "Landing page", evidence: ["the Landing page template promised it"] };
+    runRecipes.mockResolvedValue(
+      report({ inferred: [page], expected: landing, template: { id: "landing-page", name: "Landing page", endsWith: "a page you can open" } }),
+    );
+    render(<ResultCard workspaceId={WS} workspacePath="/ws" variant="full" title="Landing page: a sample shop" />);
+    const how = await screen.findByText("✓ serving now · from the template");
+    expect(how).toHaveClass("text-octo-verdigris");
+    const value = screen.getByText("a page you can open");
+    expect(value).toHaveAttribute("title", "The Landing page template promised it, and Octopush checked it against what the crew built");
+  });
+
+  it("says in amber, with no tick, when the build doesn't end the way its template promised (#1320)", async () => {
+    const why = "The Landing page template expected a static page, index.html at the workspace root, but package.json has scripts or a framework that build it, so the page isn't served as it is.";
+    runRecipes.mockResolvedValue(
+      report({
+        inferred: [vite],
+        expected: null,
+        expectedMismatch: why,
+        template: { id: "landing-page", name: "Landing page", endsWith: "a page you can open", kind: "static" },
+      }),
+    );
+    render(<ResultCard workspaceId={WS} workspacePath="/ws" variant="full" title="Landing page: a sample shop" />);
+    const how = await screen.findByText("the crew built something else: Vite dev server");
+    expect(how).toHaveClass("text-octo-warning");
+    expect(how.textContent).not.toContain("✓");
+    expect(screen.getByText("a page you can open")).toHaveAttribute("title", why);
+    // The window offers what was inferred instead, with its exact line.
+    expect(await screen.findByText("npm run dev -- --port 40020")).toBeInTheDocument();
+    expect(startRunRecipe).not.toHaveBeenCalled();
+  });
+
+  it("gives the reason, not 'something else', when what was built is the promised kind somewhere else (#1320)", async () => {
+    startRunRecipe.mockResolvedValue(serving);
+    const why = "The Landing page template expected a static page, index.html at the workspace root, but there is no index.html.";
+    const docs: RunRecipe = { ...page, label: "Static page: docs/index.html", cwd: "docs" };
+    runRecipes.mockResolvedValue(
+      report({
+        inferred: [docs],
+        expected: null,
+        expectedMismatch: why,
+        template: { id: "landing-page", name: "Landing page", endsWith: "a page you can open", kind: "static" },
+      }),
+    );
+    render(<ResultCard workspaceId={WS} workspacePath="/ws" variant="full" title="Landing page: a sample shop" />);
+    const how = await screen.findByText(why);
+    expect(how).toHaveClass("text-octo-warning");
+    expect(screen.queryByText(/static page instead/)).toBeNull();
+  });
 });

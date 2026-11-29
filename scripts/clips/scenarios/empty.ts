@@ -2,6 +2,7 @@
 import type { Scenario } from "./types";
 import type { AuthStatus, Connections, Entitlement } from "../../../src/lib/ipc";
 import type { AppSettings, PerfStats, SyncPrefs, TokenReport } from "../../../src/lib/types";
+import type { ProjectTemplateCard } from "../../../src/lib/projectTemplate";
 import { ATELIER, BUILTIN_THEMES } from "./shared";
 
 const MB = 1024 * 1024;
@@ -57,6 +58,16 @@ const CONNECTIONS: Connections = {
   git: "found",
 };
 
+/** The bundled templates (#1320) as this demo Mac reads them: Node.js is
+ *  installed, Go and Rust aren't, so every template can be chosen. */
+const variant = (needs: string[], previewKind: "page" | "server" | "output", ready = true) => ({ needs, ready, previewKind });
+const TEMPLATES = [
+  { id: "landing-page", name: "Landing page", endsWith: "a page you can open", question: "What is the page for?", sampleSubject: "a neighbourhood bakery", icon: "panel-top", variants: [variant([], "page")], ready: true, needsLine: null },
+  { id: "cli-tool", name: "CLI tool", endsWith: "its help, run for you", question: "What should the tool do?", sampleSubject: "tally the lines, words and characters of a text file", icon: "square-terminal", variants: [variant(["node"], "output"), variant(["go"], "output", false), variant(["cargo"], "output", false)], ready: true, needsLine: "needs Node.js, Go or Rust" },
+  { id: "rest-api", name: "REST API", endsWith: "a local server you can call", question: "What does the API serve?", sampleSubject: "a reading list: books with a title, an author and a status", icon: "server", variants: [variant(["node"], "server")], ready: true, needsLine: "needs Node.js" },
+  { id: "data-script", name: "Data script", endsWith: "a report from sample data", question: "What should the report show?", sampleSubject: "sales by category and by month, and the best-selling product", icon: "table", variants: [variant(["node"], "output")], ready: true, needsLine: "needs Node.js" },
+] satisfies ProjectTemplateCard[];
+
 export const empty: Scenario = {
   name: "empty",
   description: "Fresh install — no projects, signed out, free plan.",
@@ -76,6 +87,7 @@ export const empty: Scenario = {
     has_ever_started_run: false,
     list_providers: [],
     detect_connections: CONNECTIONS,
+    list_project_templates: TEMPLATES,
     list_models: [],
     sketchbook_path: "/Users/dev/.octopush/sketchbook",
     get_token_report: {

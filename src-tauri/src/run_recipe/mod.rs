@@ -2134,6 +2134,22 @@ pub struct Report {
     pub expected: Option<Recipe>,
     /// Why the template's recipe isn't offered, in one line, when it isn't.
     pub expected_mismatch: Option<String>,
+    /// The template the project was made from, when it was (#1320): what the
+    /// result card's "Ends with" names, kept or not.
+    pub template: Option<TemplateView>,
+}
+
+/// The template a project was made from, as the result card names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateView {
+    pub id: String,
+    pub name: String,
+    /// The template's own "ends with" line, when this build still bundles it.
+    pub ends_with: Option<String>,
+    /// The kind of recipe it promised, so a card can tell "something else
+    /// was built" from "the same kind, not where it was promised".
+    pub kind: RecipeKind,
 }
 
 /// `recipe` with what it runs besides its line: every package script it
@@ -2232,6 +2248,7 @@ pub fn report(
         posture: posture.as_ref().map(PostureView::of),
         expected: None,
         expected_mismatch: None,
+        template: None,
     }
 }
 
@@ -2494,17 +2511,26 @@ pub fn expected(root: &Path, promised: &Promised) -> Result<Recipe, String> {
 
 /// `report` with the recipe the project's template promised (#1320):
 /// `expected` when the tree as built runs it that way ([`expected`]), else
-/// the one-line reason in `expected_mismatch`. `row` is what the app keeps
+/// the one-line reason in `expected_mismatch`, and the template itself in
+/// `template` either way. `row` is what the app keeps
 /// under [`expected_key`]; a workspace without one (every project made
 /// without a template, and every project from before templates) reads as
 /// before. Reads files, runs nothing.
 pub fn with_expected(mut report: Report, root: &Path, row: Option<&str>) -> Report {
     let Some(row) = row else { return report };
     match serde_json::from_str::<Promised>(row) {
-        Ok(promised) => match expected(root, &promised) {
-            Ok(recipe) => report.expected = Some(recipe),
-            Err(why) => report.expected_mismatch = Some(why),
-        },
+        Ok(promised) => {
+            report.template = Some(TemplateView {
+                id: promised.template.clone(),
+                name: promised.name.clone(),
+                ends_with: crate::project_template::ends_with_of(&promised.template),
+                kind: promised.recipe.kind,
+            });
+            match expected(root, &promised) {
+                Ok(recipe) => report.expected = Some(recipe),
+                Err(why) => report.expected_mismatch = Some(why),
+            }
+        }
         Err(_) => report.expected_mismatch = Some("The template's recipe couldn't be read, so it isn't offered.".to_string()),
     }
     report

@@ -80,6 +80,7 @@ Current anchors:
 | `welcome-recent-open-it` | Welcome, Recent: a project's "Open it" beside `kept … · opens as …` (only for a project that keeps a recipe, #1321) | `WelcomeScreen.tsx` |
 | `connect-panel` · `connect-claude-code` · `connect-codex` · `connect-other` · `connect-provenance` | The connect panel (genesis block with nothing connected, and Settings › Models' empty state): the panel · "Use Claude Code" (only when Claude Code is installed) · "Use Codex" (only when Codex is installed) · the "Other providers" header · the provenance line | `connect/ConnectRows.tsx` |
 | `genesis-connection` | Genesis block, connected: the line "crew runs on … · change" | `GenesisPrompt.tsx` |
+| `genesis-templates` · `genesis-template-chip` | Genesis block (Welcome / New-project "From a prompt"): the template row, "or start from a template" and its four tickets (only once the templates could be read; four placeholders while they are) · the chip above the prompt, "template · landing page" and its clear button (only while a template is chosen) | `TemplateTickets.tsx` · `GenesisPrompt.tsx` |
 | `direct-launcher-connection` | Direct launcher, only when a connection's lineup changed where stages run: "every stage runs on the CLI, as your connection does" | `PipelineSetup.tsx` |
 | `direct-launcher-brief` | Direct launcher: the brief | `PipelineSetup.tsx` |
 | `direct-launcher-begin` | Direct launcher: "Begin the run" | `PipelineSetup.tsx` |
