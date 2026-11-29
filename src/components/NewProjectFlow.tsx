@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { TemplateChoice } from "../lib/projectTemplate";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { Folder, Globe, Sparkles } from "lucide-react";
@@ -13,7 +14,7 @@ interface Props {
   onBack: () => void;
   /** Prompt genesis from the wizard: describe → a project is born + a crew is
    *  staged. Location comes from the wizard's own field. */
-  onGenesis: (prompt: string, name: string, location: string, model: string | null) => void;
+  onGenesis: (prompt: string, name: string, location: string, model: string | null, template: TemplateChoice | null) => void;
   /** "Think it through first" from the wizard — open the Sketchbook. */
   onSketch: (prompt: string) => void;
 }
@@ -756,8 +757,8 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
             <div className="mt-8 max-w-[520px] space-y-5">
               <GenesisPrompt
                 loading={createLoading}
-                onSubmit={(prompt, name, model) =>
-                  onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model)
+                onSubmit={(prompt, name, model, template) =>
+                  onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model, template)
                 }
                 onSketch={onSketch}
               />

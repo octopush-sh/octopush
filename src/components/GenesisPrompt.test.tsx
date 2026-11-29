@@ -26,12 +26,15 @@ vi.mock("../lib/ipc", () => ({
     connectEnvKey: vi.fn(),
     checkProviderKey: vi.fn(),
     chooseConnection: vi.fn(),
+    listProjectTemplates: vi.fn(),
   },
 }));
 vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
 import { ipc } from "../lib/ipc";
 import { useConnectionStore } from "../stores/connectionStore";
+import { useProjectTemplateStore } from "../stores/projectTemplateStore";
+import type { ProjectTemplateCard } from "../lib/projectTemplate";
 const m = {
   listProviders: vi.mocked(ipc.listProviders),
   getSettings: vi.mocked(ipc.getSettings),
@@ -44,6 +47,7 @@ const m = {
   connectEnvKey: vi.mocked(ipc.connectEnvKey),
   checkProviderKey: vi.mocked(ipc.checkProviderKey),
   chooseConnection: vi.mocked(ipc.chooseConnection),
+  listProjectTemplates: vi.mocked(ipc.listProjectTemplates),
 };
 
 const anthropic = (enabled: boolean) => ({
@@ -104,6 +108,9 @@ beforeEach(() => {
     { provider: "openai", model: { id: "gpt-5" } },
   ] as never);
   m.detect.mockResolvedValue(report());
+  // No templates unless a test asks: the read fails and no row is drawn.
+  useProjectTemplateStore.setState({ status: "idle", cards: [] });
+  m.listProjectTemplates.mockRejectedValue(new Error("not in this test"));
 });
 
 describe("GenesisPrompt connect panel (#1319)", () => {
@@ -491,5 +498,167 @@ describe("GenesisPrompt CTA contrast (#818)", () => {
     expect(disabled).not.toBeNull();
     const { token, alpha } = restingInk(GENESIS_CTA_INK_RECEDED);
     expect(disabled![1]).not.toBe(alpha === 1 ? token : `${token}/${alpha * 100}`);
+  });
+});
+
+/** The four bundled templates as the gallery reads them; Node.js absent. */
+function cards(node = false): ProjectTemplateCard[] {
+  const card = (
+    id: string, name: string, endsWith: string, question: string, sampleSubject: string, icon: ProjectTemplateCard["icon"],
+    needs: string[][], needsLine: string | null,
+  ): ProjectTemplateCard => {
+    const variants = needs.map((n) => ({ needs: n, ready: n.every((p) => p !== "node" || node), previewKind: "output" as const }));
+    return { id, name, endsWith, question, sampleSubject, icon, variants, ready: variants.some((v) => v.ready), needsLine };
+  };
+  return [
+    card("landing-page", "Landing page", "a page you can open", "What is the page for?", "a neighbourhood bakery", "panel-top", [[]], null),
+    card("cli-tool", "CLI tool", "its help, run for you", "What should the tool do?", "tally the lines of a text file", "square-terminal", [["node"]], "needs Node.js"),
+    card("rest-api", "REST API", "a local server you can call", "What does the API serve?", "a reading list", "server", [["node"]], "needs Node.js"),
+    card("data-script", "Data script", "a report from sample data", "What should the report show?", "sales by month", "table", [["node"]], "needs Node.js"),
+  ];
+}
+
+const ticket = (name: RegExp) => screen.getByRole("radio", { name });
+
+describe("GenesisPrompt templates (#1320)", () => {
+  it("draws four tickets in order under one eyebrow; a missing toolchain is mute, out of reach, and says what it needs", async () => {
+    m.listProjectTemplates.mockResolvedValue(cards(false));
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const group = await screen.findByRole("radiogroup", { name: "or start from a template" });
+    expect(container.querySelector('[data-tour="genesis-templates"]')).toContainElement(group);
+    const radios = screen.getAllByRole("radio");
+    expect(radios.map((r) => r.getAttribute("data-template"))).toEqual(["landing-page", "cli-tool", "rest-api", "data-script"]);
+    expect(ticket(/Landing page/)).toHaveTextContent("ends with a page you can open");
+    expect(ticket(/Landing page/)).toHaveAttribute("tabindex", "0");
+    const api = ticket(/REST API/);
+    expect(api).toHaveTextContent("needs Node.js");
+    expect(api).toHaveAttribute("aria-disabled", "true");
+    expect(api).toHaveAttribute("tabindex", "-1");
+    expect(api).toHaveAttribute("title", "Needs Node.js, which isn't installed");
+    expect(api).toHaveClass("text-octo-mute");
+    fireEvent.click(api);
+    expect(api).toHaveAttribute("aria-checked", "false");
+    expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
+    // No ticket wears the selected skin until one is chosen.
+    for (const r of radios) expect(r).not.toHaveClass("bg-[var(--brass-ghost)]", "border-[color:var(--brass-dim)]");
+    // Every ticket's icon is drawn for its name, and the ticket says it in words.
+    expect(ticket(/Landing page/)).toHaveAttribute("title", "Start from the Landing page template: it ends with a page you can open");
+  });
+
+  it("holds four placeholders while the tickets are read, and draws no row when the read fails", async () => {
+    let answer!: (c: ProjectTemplateCard[]) => void;
+    m.listProjectTemplates.mockReturnValueOnce(new Promise((r) => (answer = r)));
+    const { container, unmount } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const group = await screen.findByRole("radiogroup");
+    expect(group).toHaveAttribute("aria-busy", "true");
+    expect(group.querySelectorAll('[aria-hidden="true"]')).toHaveLength(4);
+    await act(async () => answer(cards(true)));
+    expect(screen.getAllByRole("radio")).toHaveLength(4);
+    unmount();
+    useProjectTemplateStore.setState({ status: "idle", cards: [] });
+    m.listProjectTemplates.mockRejectedValue(new Error("unreadable"));
+    const again = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    await waitFor(() => expect(useProjectTemplateStore.getState().status).toBe("failed"));
+    expect(again.container.querySelector('[data-tour="genesis-templates"]')).toBeNull();
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(container.querySelector('[data-tour="genesis-templates"]')).toBeNull();
+  });
+
+  it("a ticket primes the block: chip, question, the template's end in the promise, the CTA ready with no words; clearing keeps what was typed", async () => {
+    m.listProjectTemplates.mockResolvedValue(cards(true));
+    m.detect.mockResolvedValue(keyActive());
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    await screen.findByLabelText("Crew model");
+    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    expect(cta).toBeDisabled();
+    fireEvent.click(await screen.findByRole("radio", { name: /Landing page/ }));
+    expect(ticket(/Landing page/)).toHaveAttribute("aria-checked", "true");
+    expect(ticket(/Landing page/)).toHaveClass("border-[color:var(--brass-dim)]", "bg-[var(--brass-ghost)]");
+    const chip = container.querySelector('[data-tour="genesis-template-chip"]');
+    expect(chip).toHaveTextContent("template · landing page");
+    expect(chip).toHaveClass("octo-pop-in");
+    const prompt = screen.getByLabelText("What do you want to build");
+    expect(prompt).toHaveAttribute("placeholder", "What is the page for? e.g. a neighbourhood bakery");
+    expect(prompt).toHaveFocus();
+    expect(await screen.findByText("A crew scaffolds it and it ends with a page you can open — you direct every gate.")).toBeInTheDocument();
+    expect(cta).toBeEnabled();
+    expect(cta).toHaveAttribute("data-primed", "true");
+    expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-neighbourhood-bakery");
+    fireEvent.change(prompt, { target: { value: "a sample shop" } });
+    expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-sample-shop");
+    const clear = screen.getByRole("button", { name: "Clear the template" });
+    clear.focus();
+    fireEvent.click(clear);
+    expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
+    // The chip goes, and focus goes back to the prompt rather than the page.
+    expect(prompt).toHaveFocus();
+    expect(prompt).toHaveValue("a sample shop");
+    expect(prompt).toHaveAttribute("placeholder", "Describe what you want to build…");
+    expect(ticket(/Landing page/)).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("Escape clears the template from the prompt or the tickets; the arrows move between tickets that can be chosen", async () => {
+    m.listProjectTemplates.mockResolvedValue(cards(false));
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const landing = await screen.findByRole("radio", { name: /Landing page/ });
+    // Only the landing page can be chosen here: the arrows stay on it.
+    landing.focus();
+    fireEvent.keyDown(landing, { key: "ArrowRight" });
+    expect(landing).toHaveFocus();
+    fireEvent.click(landing);
+    const prompt = screen.getByLabelText("What do you want to build");
+    fireEvent.keyDown(prompt, { key: "Escape" });
+    expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
+    fireEvent.click(landing);
+    expect(container.querySelector('[data-tour="genesis-template-chip"]')).not.toBeNull();
+    fireEvent.keyDown(landing, { key: "Escape" });
+    expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
+    // Choosing the chosen ticket again clears it too.
+    fireEvent.click(landing);
+    fireEvent.click(landing);
+    expect(landing).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("the arrows wrap across every ticket that can be chosen", async () => {
+    m.listProjectTemplates.mockResolvedValue(cards(true));
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const landing = await screen.findByRole("radio", { name: /Landing page/ });
+    landing.focus();
+    fireEvent.keyDown(landing, { key: "ArrowRight" });
+    expect(ticket(/CLI tool/)).toHaveFocus();
+    expect(ticket(/CLI tool/)).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(ticket(/CLI tool/), { key: "ArrowLeft" });
+    fireEvent.keyDown(landing, { key: "ArrowLeft" });
+    expect(ticket(/Data script/)).toHaveFocus();
+  });
+
+  it("submits the template's id and the user's words, even none, and never a brief", async () => {
+    m.listProjectTemplates.mockResolvedValue(cards(true));
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    await screen.findByLabelText("Crew model");
+    fireEvent.click(await screen.findByRole("radio", { name: /REST API/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0]).toEqual(["", "rest-api-reading-list", null, { id: "rest-api", subject: "" }]);
+    fireEvent.change(screen.getByLabelText("What do you want to build"), { target: { value: "a recipe box" } });
+    fireEvent.keyDown(screen.getByLabelText("What do you want to build"), { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit.mock.calls[1][3]).toEqual({ id: "rest-api", subject: "a recipe box" });
+  });
+
+  it("without a template, the block submits as before", async () => {
+    m.listProjectTemplates.mockResolvedValue(cards(true));
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    await screen.findByLabelText("Crew model");
+    await screen.findByRole("radio", { name: /Landing page/ });
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][3]).toBeNull();
+    expect(screen.getByText("A crew scaffolds it and ships a first working slice — you direct every gate.")).toBeInTheDocument();
   });
 });
