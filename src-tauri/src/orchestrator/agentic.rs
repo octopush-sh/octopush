@@ -151,9 +151,17 @@ pub struct AgenticResult {
     /// stage-model pricing stays correct).
     pub peer_input_tokens: u64,
     pub peer_output_tokens: u64,
+    /// The priced part of that peer spend per peer model and geo, so the
+    /// ledger books each on its own row at its own model. Consultations with
+    /// no price are in `peer_unpriced` instead.
+    pub peer_spend: Vec<crate::orchestrator::types::PeerSpend>,
     /// `ask_stage` consultations that came back with no price: their tokens
     /// are in the peer counts, their cost isn't in `peer_cost_usd`.
     pub peer_unpriced: crate::token_engine::UnpricedRequests,
+    /// The part of `peer_unpriced` whose peer model is known, per model and
+    /// geo, so the ledger books it unpriced on the PEER's model
+    /// (`runner::api_stage_booking`) and a later price re-prices it there.
+    pub peer_unpriced_by_model: Vec<crate::orchestrator::types::PeerUnpriced>,
     /// The loop's own provider responses.
     pub requests: u32,
     /// The `inference_geo` its first response reported.
@@ -442,6 +450,17 @@ fn ask_stage_tool(peers: &[PeerStage]) -> LlmTool {
     }
 }
 
+/// The 1-based `step` an `ask_stage` call names (0 when missing).
+fn ask_stage_step(u: &LlmToolUse) -> i64 {
+    u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// The peer an `ask_stage` call asks, if its `step` names one.
+fn peer_at<'a>(peers: &'a [PeerStage], u: &LlmToolUse) -> Option<&'a PeerStage> {
+    let step = ask_stage_step(u);
+    peers.iter().find(|p| p.position + 1 == step)
+}
+
 /// Answer an `ask_stage` call: a one-shot, tool-less completion against the
 /// PEER's model, seeded with the peer's archived artifact + journal. Returns
 /// `(answer_text, cost_usd, input_tokens, output_tokens)`; errors come back
@@ -454,9 +473,9 @@ async fn answer_ask_stage(
     cancel: &AtomicBool,
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
 ) -> (String, bool, Option<f64>, u64, u64, Option<String>) {
-    let step = u.input.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
+    let step = ask_stage_step(u);
     let question = u.input.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let Some(peer) = peers.iter().find(|p| p.position + 1 == step) else {
+    let Some(peer) = peer_at(peers, u) else {
         let roster = peers.iter().map(|p| (p.position + 1).to_string()).collect::<Vec<_>>().join(", ");
         return (
             format!("ERROR: no completed stage at step {step} — available steps: {roster}"),
@@ -1169,7 +1188,8 @@ pub async fn run_agentic_loop_billed(
                 let (answer, ok, cost, itok, otok, peer_geo) =
                     answer_ask_stage(peers, u, client, cancel, emitter).await;
                 emitter.tool_result(ok, &crate::orchestrator::live::summarize(&answer));
-                add_peer_usage(&mut out, cost, itok, otok, peer_geo.as_deref());
+                let peer_model = peer_at(peers, u).map(|p| p.model.as_str());
+                add_peer_consultation(&mut out, peer_model, cost, itok, otok, peer_geo.as_deref());
                 out.tool_calls.push(ToolCallLog {
                     name: u.name.clone(),
                     input: u.input.clone(),
@@ -1432,6 +1452,30 @@ pub(crate) fn add_peer_usage(out: &mut AgenticResult, cost: Option<f64>, input: 
     }
     out.peer_input_tokens += input;
     out.peer_output_tokens += output;
+}
+
+/// [`add_peer_usage`] for a consultation of the peer on `model`, also kept
+/// per peer model and geo, so the ledger books it at the peer's model: in
+/// `peer_spend` when priced, else also in `peer_unpriced_by_model`
+/// (`runner::api_stage_booking` books it unpriced on the peer's model).
+pub(crate) fn add_peer_consultation(
+    out: &mut AgenticResult,
+    model: Option<&str>,
+    cost: Option<f64>,
+    input: u64,
+    output: u64,
+    geo: Option<&str>,
+) {
+    add_peer_usage(out, cost, input, output, geo);
+    match (model, cost) {
+        (Some(model), Some(cost)) => {
+            crate::orchestrator::types::PeerSpend::add(&mut out.peer_spend, model, geo, input, output, cost)
+        }
+        (Some(model), None) => {
+            crate::orchestrator::types::PeerUnpriced::add(&mut out.peer_unpriced_by_model, model, geo, input, output)
+        }
+        (None, _) => {}
+    }
 }
 
 /// The conversation plus the model's final answer as an assistant turn, so
