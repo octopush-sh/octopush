@@ -318,7 +318,7 @@ pub fn grown_since_genesis(folder: &Path) -> Option<Grown> {
         Err(_) => return Some(Grown::Unreadable),
     };
     let finder_note = |path: &str| path.trim_end_matches('/').rsplit('/').next() == Some(".DS_Store");
-    statuses.iter().any(|entry| !entry.path().is_some_and(finder_note)).then_some(Grown::ChangedFiles)
+    statuses.iter().any(|entry| !entry.path().is_ok_and(finder_note)).then_some(Grown::ChangedFiles)
 }
 
 /// [`refusal`] for run `run_id` as stored now, priced by the model catalog.
