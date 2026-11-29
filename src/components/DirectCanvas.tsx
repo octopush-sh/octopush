@@ -16,6 +16,9 @@ import { RunLedger } from "./RunLedger";
 import { BriefModal } from "./BriefModal";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { nextStages } from "../lib/gateComments";
+import { firstBuildOnItsOwn, isFirstBuild } from "../lib/firstBuild";
+import { FirstBuildStrip } from "./direct/FirstBuildStrip";
+import { ipc } from "../lib/ipc";
 import { runAtEnd } from "../lib/resultCard";
 import { DirectResult } from "./direct/DirectResult";
 
@@ -48,6 +51,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
   const rerunFromStage = useRunsStore((s) => s.rerunFromStage);
   const selectRun = useRunsStore((s) => s.selectRun);
   const setLauncherPrefill = useRunsStore((s) => s.setLauncherPrefill);
+  const endFirstBuild = useRunsStore((s) => s.endFirstBuild);
 
   // Builder: undefined = closed; null = compose new; a pipelineId = edit that one.
   const [builder, setBuilder] = useState<undefined | null | string>(undefined);
@@ -195,6 +199,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             </div>
             <Maximize2 size={12} className="shrink-0 text-octo-mute transition-colors duration-[180ms] group-hover:text-octo-brass" />
           </button>
+          {detail && isFirstBuild(detail) && <FirstBuildStrip run={run} detail={detail} />}
           {(() => {
             const showRunControls = run.status === "running" && !blockedStage;
             return (
@@ -257,6 +262,15 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
           loopTargetRole={loopTargetRole}
           loopState={loopState}
           beacon={anchor?.kind === "decision"}
+          firstBuild={
+            detail && firstBuildOnItsOwn(detail)
+              ? {
+                  projectFiles: detail.projectFiles ?? null,
+                  onStepByStep: () => void endFirstBuild(run.id),
+                  onOpenFolder: () => void ipc.revealInFinder(workspacePath).catch(console.error),
+                }
+              : null
+          }
           onStart={() => void start(run.id)}
           onPause={() => void pauseRun(run.id)}
           onStopStage={() => void stopStage(run.id)}

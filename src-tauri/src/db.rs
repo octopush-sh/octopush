@@ -1063,6 +1063,10 @@ impl Db {
         // Plan-limit reports in a row whose reset was already past (#1109):
         // Claude Code before 2.1.332 can report a limit that already reset.
         add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN plan_stale_count INTEGER NOT NULL DEFAULT 0")?;
+        // The run's posture (#1318, B2): `first_build` while a First build
+        // runs on its own, NULL otherwise. Older rows read NULL, which is
+        // how every run behaved before this column.
+        add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN posture TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE chat_threads ADD COLUMN mission_id TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE terminals ADD COLUMN mission_id TEXT")?;
         // One-shot re-parenting: every existing workspace becomes a 'build'
@@ -6115,6 +6119,7 @@ impl Db {
         // carries per-stage instructions the simple `defs` shape can't express,
         // so it seeds separately (still idempotent on the builtin name).
         self.seed_greenfield_pipeline()?;
+        self.seed_first_build_pipeline()?;
         self.seed_perf_probe_pipeline()?;
 
         // Backfill: existing installs seeded the builtins before loop config existed.
@@ -6218,6 +6223,104 @@ impl Db {
             )?;
         }
         Ok(())
+    }
+
+    /// Seed the "First build" builtin (#1318, B2): Greenfield's five roles
+    /// and tiers for a First build, the one crew that runs on its own. No
+    /// gate until the last stage, an automatic review loop back to First
+    /// increment, and a tool allowlist of the workspace file tools and
+    /// `run_command` only. Idempotent (keyed on the name); Greenfield is not
+    /// touched. A run of it starts only with the posture
+    /// (`Db::create_first_build_run`).
+    fn seed_first_build_pipeline(&self) -> AppResult<()> {
+        use crate::orchestrator::first_build::{PIPELINE_NAME, REVIEW_TOOLS, STAGE_RULES, STAGE_TOOLS};
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pipelines WHERE name = ?1 AND is_builtin = 1",
+            params![PIPELINE_NAME],
+            |r| r.get(0),
+        )?;
+        if exists > 0 {
+            return Ok(());
+        }
+        let pid = self.insert_pipeline(
+            PIPELINE_NAME,
+            "From a new project's prompt to a first working slice, built on its own inside a proven sandbox.",
+            true,
+        )?;
+        let fast = crate::provider_router::builtin_anthropic_model_tagged("fast");
+        let balanced = crate::provider_router::builtin_anthropic_model_tagged("balanced");
+        let (fast, balanced) = (fast.as_str(), balanced.as_str());
+        let all = serde_json::to_string(&STAGE_TOOLS)?;
+        let review = serde_json::to_string(&REVIEW_TOOLS)?;
+        let (all, review) = (all.as_str(), review.as_str());
+        // (role, custom_name, model, checkpoint, loop_target, loop_max, loop_mode, tools, instructions)
+        type Seed<'a> = (&'a str, &'a str, &'a str, bool, Option<i64>, i64, Option<&'a str>, &'a str, &'a str);
+        let stages: &[Seed<'_>] = &[
+            (
+                "plan", "Choose the stack", balanced, false, None, 0, None, all,
+                "This is a new project and the repository is empty. Read the brief and choose the simplest \
+                 language, framework and structure that really satisfy it, preferring what a standard \
+                 toolchain on this Mac already provides. Propose the directory structure and a first working \
+                 increment: the smallest slice that actually runs. Say plainly what this first slice will not \
+                 attempt. Don't write code yet: the next stages build from this plan without a gate, so make \
+                 it concrete.",
+            ),
+            (
+                "implement", "Scaffold", balanced, false, None, 0, None, all,
+                "Scaffold only the structure the plan chose: directories, manifests, configuration and a \
+                 sensible .gitignore. Don't implement features yet. Create a skeleton that builds cleanly, in \
+                 the standard layout for the chosen stack.",
+            ),
+            (
+                "implement", "First increment", balanced, false, None, 0, None, all,
+                "Implement the first working increment from the plan: the smallest slice that actually runs, \
+                 such as a passing test, a server that responds, a command that does one thing, or a page that \
+                 loads. Keep it small and real: it is a starting point a developer builds on.",
+            ),
+            (
+                "code_review", "Review the increment", fast, false, Some(2), 2, Some("auto"), review,
+                "Review the increment for correctness and obvious problems. Hold it to the bar of a competent \
+                 first slice, not production code. When you ask for changes, list each one so the crew can act \
+                 on it.",
+            ),
+            (
+                "test", "Verify honestly", balanced, true, None, 0, None, all,
+                "Run whatever can be run here to verify the increment. Then write a README.md that is honest: \
+                 how to run it, what you actually verified (for example 'the tests pass' or 'the server \
+                 answers on localhost:3000'), and what you could not verify in this environment. Never claim \
+                 more than you verified. The director reads this README first when the build ends.",
+            ),
+        ];
+        for (i, (role, custom_name, model, checkpoint, lt, lm, lmode, tools, instructions)) in stages.iter().enumerate() {
+            let id = Uuid::new_v4().to_string();
+            let instructions = format!("{instructions}\n\n{STAGE_RULES}");
+            self.conn.execute(
+                "INSERT INTO pipeline_stages
+                    (id, pipeline_id, position, role, agent_model, substrate, checkpoint,
+                     loop_target_position, loop_max_iterations, loop_mode, max_iterations,
+                     custom_name, instructions, tools)
+                 VALUES (?1,?2,?3,?4,?5,'api',?6,?7,?8,?9,25,?10,?11,?12)",
+                params![id, pid, i as i64, role, model, *checkpoint as i64, lt, lm, lmode, custom_name, instructions, tools],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The id of the "First build" builtin, if it is seeded.
+    pub fn first_build_pipeline_id(&self) -> AppResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM pipelines WHERE name = ?1 AND is_builtin = 1 ORDER BY created_at LIMIT 1",
+                params![crate::orchestrator::first_build::PIPELINE_NAME],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Whether `pipeline_id` is the "First build" builtin.
+    pub fn is_first_build_pipeline(&self, pipeline_id: &str) -> AppResult<bool> {
+        Ok(self.first_build_pipeline_id()?.as_deref() == Some(pipeline_id))
     }
 
     /// Seed the "Perf probe" builtin — the crew a `perf` (Chase a regression)
@@ -6419,8 +6522,120 @@ impl Db {
     /// written. Stages without one keep the template's substrate. The run's
     /// own stage copy carries the result, so every run-time guard (the
     /// ship-nothing refusal of a Codex stage, the launch checks) reads it.
+    ///
+    /// The "First build" builtin is refused here: it has no gate before its
+    /// last stage, so it runs only with the first-build posture
+    /// ([`Db::create_first_build_run`], #1318).
     #[allow(clippy::too_many_arguments)]
     pub fn create_run_on(
+        &self,
+        workspace_id: &str,
+        pipeline_id: &str,
+        task: &str,
+        reference_model: Option<&str>,
+        linked_issue_key: Option<&str>,
+        stage_model_overrides: &[(i64, String)],
+        stage_substrate_overrides: &[(i64, String)],
+    ) -> AppResult<String> {
+        if self.is_first_build_pipeline(pipeline_id)? {
+            return Err(crate::error::AppError::Other(crate::orchestrator::first_build::NEEDS_POSTURE.into()));
+        }
+        self.insert_run(workspace_id, pipeline_id, task, reference_model, linked_issue_key, stage_model_overrides, stage_substrate_overrides)
+    }
+
+    /// A run of the "First build" builtin with the first-build posture
+    /// (#1318, B2), in one savepoint: the run, its stages and `posture =
+    /// first_build`. Whether it may run on its own is checked by the caller
+    /// (`first_build::refusal_for_run`) and again at launch and at every
+    /// stage boundary. Errors for any other pipeline.
+    pub fn create_first_build_run(
+        &self,
+        workspace_id: &str,
+        pipeline_id: &str,
+        task: &str,
+        reference_model: Option<&str>,
+        stage_model_overrides: &[(i64, String)],
+        stage_substrate_overrides: &[(i64, String)],
+    ) -> AppResult<String> {
+        if !self.is_first_build_pipeline(pipeline_id)? {
+            return Err(crate::error::AppError::Other("A first build runs only the First build crew.".into()));
+        }
+        self.in_savepoint(|db| {
+            let id = db.insert_run(workspace_id, pipeline_id, task, reference_model, None, stage_model_overrides, stage_substrate_overrides)?;
+            db.conn.execute(
+                "UPDATE runs SET posture = ?2 WHERE id = ?1",
+                params![id, crate::orchestrator::first_build::POSTURE],
+            )?;
+            Ok(id)
+        })
+    }
+
+    /// The run's posture (`first_build`), or `None`: no posture, an older
+    /// row, or a run that isn't there.
+    pub fn run_posture(&self, run_id: &str) -> AppResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT posture FROM runs WHERE id = ?1", params![run_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// End the run's posture for good (#1318): it is cleared and nothing
+    /// sets it again. `true` when it was set.
+    pub fn end_run_posture(&self, run_id: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE runs SET posture = NULL WHERE id = ?1 AND posture IS NOT NULL",
+            params![run_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Put a gate on every stage of the run that hasn't finished, and make
+    /// its automatic loops wait for the director too: what a run whose
+    /// first-build posture ended does from then on (#1318).
+    pub fn gate_unfinished_stages(&self, run_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET checkpoint = 1 WHERE run_id = ?1 AND status != 'done'",
+            params![run_id],
+        )?;
+        self.conn.execute(
+            "UPDATE run_stages SET loop_mode = 'gated' WHERE run_id = ?1 AND loop_mode = 'auto'",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether project `project_id` holds a run other than `run_id`, in any
+    /// of its workspaces and in any state (#1318): a first build runs only
+    /// on a project with no other run.
+    pub fn project_has_other_run(&self, project_id: &str, run_id: &str) -> AppResult<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM runs r JOIN workspaces w ON w.id = r.workspace_id
+             WHERE w.project_id = ?1 AND r.id != ?2",
+            params![project_id, run_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The run's journal entries a first build reads back (#1318): its
+    /// boundary proofs and its own notices (`firstBuild`), oldest first. A
+    /// match is checked again by the parser, so a crew's text that happens
+    /// to hold the words counts for nothing.
+    pub fn first_build_journal(&self, run_id: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entry FROM stage_log
+             WHERE run_id = ?1 AND (entry LIKE '%\"firstBuild\":%' OR entry LIKE '%\"kind\":\"boundary\"%')
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// The rows of a new run of `pipeline_id`, for [`Db::create_run_on`] and
+    /// [`Db::create_first_build_run`].
+    #[allow(clippy::too_many_arguments)]
+    fn insert_run(
         &self,
         workspace_id: &str,
         pipeline_id: &str,

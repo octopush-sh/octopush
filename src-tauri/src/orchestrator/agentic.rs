@@ -795,6 +795,15 @@ pub trait ToolGate: Send + Sync {
     fn ships_nothing(&self) -> bool {
         false
     }
+
+    /// A First build's stage tools (#1318): when `Some`, every workspace
+    /// tool call this gate lets through runs on them (confined reads,
+    /// writes and edits, commands under the proven profile) instead of
+    /// `execute_tool_checked`, and the loop journals what the boundary
+    /// refused.
+    fn first_build(&self) -> Option<std::sync::Arc<crate::orchestrator::first_build::StageTools>> {
+        None
+    }
 }
 
 /// Tools the loop offers and executes on the caller's behalf, beyond the
@@ -1256,7 +1265,11 @@ pub async fn run_agentic_loop_billed(
             // Outside, the gate's card comes first: the refusal would tell
             // the model whether a file exists there.
             let inside = || crate::talk_guard::Reach::of_workspace(workspace_path, None).outside_card(None, &u.name, &u.input, false, &[]).is_none();
-            let blind = if crate::file_seen::guards(&u.name) && inside() {
+            // A First build's tools check where a write lands before they
+            // look at what is there (#1318), so its overwrite check runs
+            // inside them, after the boundary's.
+            let first_build = gate.and_then(|g| g.first_build());
+            let blind = if first_build.is_none() && crate::file_seen::guards(&u.name) && inside() {
                 crate::file_seen::refusal_off_thread(std::sync::Arc::clone(&file_seen), workspace_path, &u.name, &u.input).await
             } else {
                 None
@@ -1266,10 +1279,10 @@ pub async fn run_agentic_loop_billed(
                 _ => None,
             };
             let denied = denial.is_some();
-            let (result, _) = if let Some(msg) = denial {
-                (msg, false)
+            let (result, _, refused) = if let Some(msg) = denial {
+                (msg, false, None)
             } else if let Some(refusal) = blind {
-                (refusal, false)
+                (refusal, false, None)
             } else {
                 let wp = workspace_path.to_path_buf();
                 let name = u.name.clone();
@@ -1282,19 +1295,28 @@ pub async fn run_agentic_loop_billed(
                 let ships_nothing = gate.is_some_and(|g| g.ships_nothing());
                 let seen = std::sync::Arc::clone(&file_seen);
                 tokio::task::spawn_blocking(move || {
+                    if let Some(tools) = &first_build {
+                        let done = tools.execute(&wp, &name, &input, &cancel_flag, &seen);
+                        return (done.text, done.ok, done.refused);
+                    }
                     // A write over a file this loop hasn't read, or that
                     // changed since, is refused (#1165).
                     if let Some(refusal) = crate::file_seen::refusal(&seen, &wp, &name, &input) {
-                        return (refusal, false);
+                        return (refusal, false, None);
                     }
                     let (result, ok) =
                         execute_tool_checked(&wp, &name, &input, roots.as_deref(), Some(&cancel_flag), check.as_ref(), ships_nothing);
                     crate::file_seen::note(&seen, &wp, &name, &input, ok);
-                    (result, ok)
+                    (result, ok, None)
                 })
                 .await
-                .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), false))
+                .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), false, None))
             };
+            // What the first-build boundary refused goes into the journal,
+            // counted for the build's receipt (#1318).
+            if let Some(action) = refused {
+                emitter.emit_raw_entry(crate::orchestrator::first_build::refused_entry(&action));
+            }
             emitter.tool_result(!denied && !crate::orchestrator::live::looks_like_error(&result), &crate::orchestrator::live::summarize(&result));
             // The journal keeps the FULL result as evidence; only the copy fed
             // back to the model is capped, to bound input-token growth.
