@@ -193,7 +193,7 @@ export function NewSessionDialog({ open, onClose }: Props) {
                 { value: "", label: "Default (agent decides)" },
                 ...models.map((m) => ({
                   value: m.model.id,
-                  label: `${m.model.displayName} — ${m.provider} ($${m.model.inputCostPerM}/M in)`,
+                  label: `${m.model.displayName} — ${m.provider} (${m.model.unpriced ? "unpriced" : `$${m.model.inputCostPerM}/M in`})`,
                 })),
               ]}
             />

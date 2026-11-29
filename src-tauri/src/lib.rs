@@ -529,6 +529,7 @@ pub fn run() {
             commands::connect_env_key,
             commands::check_provider_key,
             commands::choose_connection,
+            commands::add_compatible_connection,
             commands::connection_lineup,
             commands::claude_cli_version,
             commands::managed_model_pricing,

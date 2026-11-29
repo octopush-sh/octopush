@@ -1558,7 +1558,8 @@ mod retry {
 
 mod cancellable {
     use super::super::{
-        anthropic::AnthropicProvider, client_for, complete_cancellable, final_failure_text, is_loopback_base, retry_notice,
+        anthropic::AnthropicProvider, client_for, complete_cancellable, final_failure_text, is_loopback_base, is_loopback_literal,
+        retry_notice,
         Completion, LlmProvider, LlmRequest, LlmResponse, LlmStopReason, DEFAULT_MAX_RETRIES, LOCAL_CONNECT_RETRIES,
     };
     use crate::error::{AppError, AppResult, ProviderErrorKind};
@@ -2041,6 +2042,41 @@ mod cancellable {
         }
         for base in ["https://api.anthropic.com", "http://192.168.1.10:11434", "http://localhost.example.com", "not a url", ""] {
             assert!(!is_loopback_base(base), "{base}");
+        }
+    }
+
+    #[test]
+    fn only_three_hosts_are_this_mac_by_name_alone() {
+        // `localhost`, `127.0.0.1` and `::1`, however the URL writes them.
+        for base in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:1234",
+            " http://localhost:4000/anthropic ",
+            "http://127.0.0.1:8080/v1",
+            "http://127.1:8080",
+            "http://[::1]:11434/v1",
+            "http://[0:0:0:0:0:0:0:1]:8080",
+            "https://localhost:8443",
+        ] {
+            assert!(is_loopback_literal(base), "{base}");
+        }
+        // A `*.localhost` name is resolved through DNS, so it can answer from
+        // anywhere; the rest of 127.0.0.0/8 and a mapped address aren't these
+        // three either.
+        for base in [
+            "http://x.localhost:8080",
+            "http://ollama.localhost:11434",
+            "http://localhost.:4000",
+            "http://localhost.example.com",
+            "http://127.0.0.2:8080",
+            "http://127.1.2.3",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://192.168.1.10:11434",
+            "https://api.anthropic.com",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_loopback_literal(base), "{base}");
         }
     }
 

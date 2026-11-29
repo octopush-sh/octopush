@@ -4,7 +4,11 @@ import {
   checkingLine,
   cliInstalledLine,
   connectionName,
+  compatibleFormError,
   lineupPrefill,
+  modelCount,
+  ollamaNote,
+  ollamaOffer,
   PROVENANCE_LINE,
   refusedLine,
   signInNote,
@@ -84,5 +88,49 @@ describe("connection copy", () => {
       substrates: [[0, "cli"], [1, "api"]],
     });
     expect(lineupPrefill(choices, "claude-opus-5-5").overrides).toEqual([[0, "claude-haiku-5-5"], [1, "claude-opus-5-5"]]);
+  });
+});
+
+describe("Ollama's offer (#1319 C3)", () => {
+  const ollama = (models: string[] | null, takesTools?: Record<string, boolean> | null): ConnectionCandidate => ({
+    id: "ollama", state: "detected", detail: null, source: "loopback", foundBy: null,
+    unattendedCapable: true, updateTo: null, timedOut: false, models, takesTools,
+  });
+
+  it("offers the models that take tools and the ones Ollama didn't say about, never one that takes none", () => {
+    const o = ollamaOffer(ollama(["a", "b", "c"], { a: true, b: false }));
+    expect(o).toEqual({ listed: true, total: 3, offered: ["a", "c"], unknown: ["c"], withoutTools: 1 });
+    expect(ollamaNote(o)).toBe("Only models that take tools are offered: 1 of 3 doesn't. Tool support isn't known for 1 of them: Ollama didn't say.");
+    // Every answer read, every model takes tools: nothing to add.
+    expect(ollamaNote(ollamaOffer(ollama(["a", "b"], { a: true, b: true })))).toBeNull();
+    expect(ollamaNote(ollamaOffer(ollama(["a", "b", "c"], { a: false, b: false, c: true })))).toBe(
+      "Only models that take tools are offered: 2 of 3 don't.",
+    );
+  });
+
+  it("says plainly when tool support isn't known, from an older build too", () => {
+    for (const tools of [undefined, null, {}]) {
+      const o = ollamaOffer(ollama(["a", "b"], tools));
+      expect(o.offered).toEqual(["a", "b"]);
+      expect(ollamaNote(o)).toBe("Tool support isn't known: Ollama didn't say which models take tools.");
+    }
+    // A model named like an Object prototype key is still just a model.
+    expect(ollamaOffer(ollama(["constructor"], {})).unknown).toEqual(["constructor"]);
+  });
+
+  it("names what to do when nothing can be offered", () => {
+    expect(ollamaNote(ollamaOffer(ollama([], {})))).toBe("Ollama has no models yet. Pull one that takes tools, then check again.");
+    expect(ollamaNote(ollamaOffer(ollama(["e"], { e: false })))).toBe(
+      "Its one model doesn't take tools, and a crew needs them. Pull one that does, then check again.",
+    );
+    expect(ollamaNote(ollamaOffer(ollama(["e", "f"], { e: false, f: false })))).toMatch(/^None of its 2 models take tools/);
+    expect(ollamaNote(ollamaOffer(ollama(null)))).toBe("Ollama answered, but not with its models. Check again in a moment.");
+    expect([modelCount(1), modelCount(2)]).toEqual(["1 model", "2 models"]);
+  });
+
+  it("the OpenAI-compatible form needs a base URL and a model before it is sent", () => {
+    expect(compatibleFormError("  ", "m")).toBe("Enter the server's base URL.");
+    expect(compatibleFormError("https://api.example.com/v1", " ")).toBe("Name the model it runs.");
+    expect(compatibleFormError("https://api.example.com/v1", "m")).toBeNull();
   });
 });

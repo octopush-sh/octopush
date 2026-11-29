@@ -49,6 +49,9 @@ export function ModelDialog({
       inputCostPerM: Number(inC) || 0,
       outputCostPerM: Number(outC) || 0,
       maxContext: Number(ctx) || 200000,
+      // A model with no price (the connect panel's, #1319 C3) stays
+      // unpriced until a price is set here; then it is priced.
+      unpriced: initial?.unpriced === true && !(Number(inC) > 0) && !(Number(outC) > 0) ? true : undefined,
     });
   }
 

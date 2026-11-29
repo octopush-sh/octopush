@@ -21,20 +21,26 @@ export function ComposerEstimate({
   cost,
   tokens,
   modelName,
+  unpriced = false,
 }: {
   cost: number | null;
   tokens: number;
   modelName: string;
+  /** The model has no price (`ModelInfo.unpriced`): "unpriced", never "free". */
+  unpriced?: boolean;
 }) {
   if (cost === null) {
     return <span className={SLOT} aria-hidden data-testid="composer-estimate" />;
   }
-  const costText = formatPerMessageCost(cost);
+  const costText = unpriced ? "unpriced" : formatPerMessageCost(cost);
   const countText = formatTokenCount(tokens);
+  const title = unpriced
+    ? `unpriced · ${countText} tokens. Octopush has no price for ${modelName}; set one in Settings › Models`
+    : `${costText} · ${countText} tokens. Estimate for ${modelName}; assumes 30% output ratio`;
   return (
     <span
       className={SLOT}
-      title={`${costText} · ${countText} tokens. Estimate for ${modelName}; assumes 30% output ratio`}
+      title={title}
       data-testid="composer-estimate"
       data-tour="talk-composer-estimate"
     >

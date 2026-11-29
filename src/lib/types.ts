@@ -1210,6 +1210,10 @@ export interface ModelInfo {
   /** The most output tokens one request may ask for; every request is
    *  clamped to it. Absent for a custom model, which isn't clamped. */
   maxOutput?: number | null;
+  /** Octopush has no price for it (#1319 C3: a model the connect panel added
+   *  for a server given a key): its $0 columns mean "not set", so it reads
+   *  "unpriced", never "free" or "$0". Setting a price clears it. */
+  unpriced?: boolean;
 }
 
 export interface ModelWithProvider {

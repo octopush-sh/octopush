@@ -3044,6 +3044,7 @@ mod provider_catalog_tests {
             max_context: 200_000, supports_vision: false, supports_tools: true, tags: vec![],
             superseded_by: None,
             max_output: None,
+            unpriced: false,
         }
     }
 
@@ -4863,6 +4864,43 @@ mod run_crud_tests {
         db.complete_run_stage(&stage, "done", 2_000, 200, 0, 0, 0.0, None).unwrap();
         assert_eq!(bases(), vec!["unpriced".to_string(), "computed".to_string()]);
         assert!(db.usage_unreported_stage_ids(&run).unwrap().contains(&stage), "the stage stays flagged");
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_keyed_servers_model_books_unpriced_in_the_ledger_and_a_keyless_local_ones_free() {
+        // #1319 C3: the connect panel's OpenAI-compatible form adds a model
+        // with no prices. Given a key, its tokens are booked 'unpriced', never
+        // as a free 'computed' $0; a keyless server on this Mac is free.
+        use crate::connection::{compatible_plan, compatible_provider};
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let keyed = compatible_plan("https://api.example.com/v1", true, "my-model", &[]).unwrap();
+        let on_mac = compatible_plan("http://localhost:1234/v1", false, "local-model", &[]).unwrap();
+        let mut list = crate::provider_router::default_providers_list();
+        list.push(compatible_provider(&keyed));
+        list.push(compatible_provider(&on_mac));
+        crate::provider_router::write_providers(&list).unwrap();
+        assert!(crate::token_engine::prices_for("my-model").is_none());
+        assert_eq!(crate::token_engine::cost_for("my-model", 2_000, 200, 0, 0), 0.0);
+        assert_eq!(crate::token_engine::ledger_cost_basis("my-model", 0.0, 2_200), "unpriced");
+        assert_eq!(crate::token_engine::prices_for("local-model"), Some(crate::token_engine::ModelPrices::FREE));
+
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "my-model", "api", false, None, 0, None, 25).unwrap();
+        db.insert_pipeline_stage(&pid, 1, "review", "local-model", "api", false, None, 0, None, 25).unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let st = db.list_run_stages(&run).unwrap();
+        let row = |stage: &str| -> (f64, String) {
+            db.conn_ref()
+                .query_row("SELECT cost_usd, cost_basis FROM spend_events WHERE source_id = ?1", [stage], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        db.complete_run_stage(&st[0].id, "done", 2_000, 200, 0, 0, 0.0, None).unwrap();
+        assert_eq!(row(&st[0].id), (0.0, "unpriced".to_string()), "paid tokens, no price: unpriced");
+        db.complete_run_stage(&st[1].id, "done", 2_000, 200, 0, 0, 0.0, None).unwrap();
+        assert_eq!(row(&st[1].id), (0.0, "computed".to_string()), "free, not unknown");
     }
 
     #[test]
@@ -20416,6 +20454,48 @@ mod pricing_table_tests {
         assert_eq!(prices_in(Some(&router), "ollama/mistral-nemo").unwrap().output_per_m, 0.0);
         // Unknown cloud ids stay unpriced.
         assert!(prices_in(Some(&router), "openai/gpt-9").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_catalog_stored_before_the_unpriced_mark_loads_with_every_price_kept() {
+        // #1319 C3 is additive: a providers.json from before `unpriced` (no
+        // such field) loads every model at its stored price, a deliberate $0
+        // included, and a gateway the user added in Settings that lists a
+        // builtin id still loads and still takes it (only the connect panel
+        // refuses such an id). A model is written with the mark only when set.
+        use crate::provider_router::{validate_providers, ModelInfo, ProviderConfig, ProviderRouter, TestConfigDir};
+        use crate::token_engine::prices_in;
+        let cfg = TestConfigDir::new();
+        let old = serde_json::json!([{
+            "name": "corp-gateway",
+            "apiBase": "https://gw.example/v1",
+            "apiKeyEnv": "",
+            "enabled": true,
+            "protocol": "openai-compatible",
+            "models": [
+                { "id": "gpt-4o", "displayName": "GPT-4o", "inputCostPerM": 1.5, "outputCostPerM": 6.0, "maxContext": 128000 },
+                { "id": "house-free", "displayName": "House", "inputCostPerM": 0.0, "outputCostPerM": 0.0, "maxContext": 200000 }
+            ]
+        }]);
+        std::fs::write(cfg.path().join("providers.json"), old.to_string()).unwrap();
+        let router = ProviderRouter::load().unwrap();
+        let list: Vec<ProviderConfig> = router.list_providers().into_iter().cloned().collect();
+        validate_providers(&list).unwrap();
+        assert!(list.iter().flat_map(|p| p.models.iter()).all(|m| !m.unpriced), "nothing stored before is unpriced");
+        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "corp-gateway");
+        assert_eq!(prices_in(Some(&router), "gpt-4o").unwrap().input_per_m, 1.5);
+        assert_eq!(prices_in(Some(&router), "house-free"), Some(ModelPrices::FREE));
+
+        // Written back by this version, an unmarked model stays as it was…
+        let gw = list.iter().find(|p| p.name == "corp-gateway").unwrap();
+        let json = serde_json::to_value(&gw.models[1]).unwrap();
+        assert!(json.get("unpriced").is_none(), "{json}");
+        // …and a marked one keeps its mark through a save.
+        let marked = ModelInfo { unpriced: true, ..gw.models[1].clone() };
+        let json = serde_json::to_value(&marked).unwrap();
+        assert_eq!(json["unpriced"], serde_json::json!(true));
+        assert!(serde_json::from_value::<ModelInfo>(json).unwrap().unpriced);
     }
 
     #[test]

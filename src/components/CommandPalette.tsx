@@ -292,7 +292,7 @@ export function CommandPalette({
                   keywords={[m.model.displayName, m.provider]}
                   glyph="◇"
                   label={m.model.displayName}
-                  detail={`${m.provider} · $${m.model.inputCostPerM}/M in`}
+                  detail={`${m.provider} · ${m.model.unpriced ? "unpriced" : `$${m.model.inputCostPerM}/M in`}`}
                   onSelect={() =>
                     run(async () => {
                       if (activeId) {

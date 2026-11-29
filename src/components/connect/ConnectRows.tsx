@@ -11,8 +11,14 @@ import {
   checkingLine,
   CLI_LABEL,
   cliInstalledLine,
+  COMPATIBLE_BASE_HINT,
+  COMPATIBLE_PRICES_NOTE,
+  compatibleFormError,
   CONNECT_EYEBROW,
   DETECTING_LINE,
+  modelCount,
+  ollamaNote,
+  ollamaOffer,
   PROVENANCE_LINE,
   PROVIDER_LABEL,
   refusedLine,
@@ -21,7 +27,6 @@ import {
   USE_THAT_KEY_TITLE,
 } from "../../lib/connections";
 import { copyToClipboard } from "../../lib/clipboard";
-import { navigate } from "../../lib/tour/surfaces";
 import { tourId } from "../../lib/tour/ids";
 import { KEY_CONNECTION, useConnectionStore } from "../../stores/connectionStore";
 import { useProvidersStore } from "../../stores/providersStore";
@@ -120,8 +125,13 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
   const [otherOpen, setOtherOpen] = useState(false);
   const [ollamaModel, setOllamaModel] = useState<string | null>(null);
   const [compatModel, setCompatModel] = useState<string | null>(null);
+  // The OpenAI-compatible form (#1319 C3): base URL, key, model.
+  const [compatFormOpen, setCompatFormOpen] = useState(false);
+  const [compatForm, setCompatForm] = useState({ base: "", key: "", model: "" });
+  const [compatNote, setCompatNote] = useState<Note | null>(null);
   const now = useNow(!!pending);
   const otherId = useId();
+  const compatFormId = useId();
 
   useEffect(() => {
     if (!providersLoaded) void useProvidersStore.getState().refresh();
@@ -156,6 +166,58 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
       // The variable may be gone since detection: show what is there now.
       void useConnectionStore.getState().detect();
     }
+  }
+
+  /** The form's one action: the backend checks the key (if any) and adds
+   *  the server unless it refused it; the key never shows again. */
+  async function addCompatibleServer() {
+    const invalid = compatibleFormError(compatForm.base, compatForm.model);
+    if (invalid) {
+      setCompatNote({ tone: "rouge", text: invalid });
+      return;
+    }
+    setCompatNote(null);
+    try {
+      const key = compatForm.key.trim() || null;
+      const result = await useConnectionStore.getState().addCompatible(compatForm.base.trim(), key, compatForm.model.trim());
+      if (!result.saved) {
+        setCompatNote({ tone: "rouge", text: refusedLine(result.name, result.check?.reason ?? null) });
+        return;
+      }
+      setCompatForm({ base: "", key: "", model: "" });
+      setCompatFormOpen(false);
+      setCompatNote(result.check?.verdict === "unchecked" ? { tone: "sage", text: SAVED_UNCHECKED } : null);
+    } catch (e) {
+      setCompatNote({ tone: "rouge", text: errorText(e) });
+    }
+  }
+
+  function compatField(field: "base" | "key" | "model", label: string, placeholder: string, title?: string): ReactNode {
+    const busyHere = pending?.id === "compatible";
+    return (
+      <input
+        type={field === "key" ? "password" : "text"}
+        value={compatForm[field]}
+        onChange={(e) => {
+          const value = e.target.value;
+          setCompatForm((f) => ({ ...f, [field]: value }));
+          setCompatNote(null);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            if (!busyHere) void addCompatibleServer();
+          }
+        }}
+        disabled={busyHere}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={label}
+        title={title}
+        placeholder={placeholder}
+        className={FIELD_CLASS}
+      />
+    );
   }
 
   function pasteInstead(provider: KeyProvider) {
@@ -317,19 +379,25 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
   const ollama = candidate(report, "ollama");
   const deepseek = candidate(report, "deepseek-key");
   const compat = candidate(report, "compatible");
-  const ollamaModels = ollama?.models ?? [];
-  const ollamaPick = ollamaModel ?? ollamaModels[0] ?? null;
+  const ollamaRunning = ollama?.state === "detected";
+  // Only models that take tools, or whose tool support Ollama didn't say.
+  const offer = ollamaOffer(ollama);
+  const ollamaPick = (ollamaModel && offer.offered.includes(ollamaModel) ? ollamaModel : null) ?? offer.offered[0] ?? null;
+  const ollamaLine = ollamaRunning ? ollamaNote(offer) : null;
+  const compatReady = compat?.state === "ready" && !!compat.detail;
   const compatModels = compat?.detail
     ? providers.find((p) => p.name === compat.detail)?.models.map((m) => m.id) ?? []
     : [];
   const compatPick = compatModel ?? compatModels[0] ?? null;
-  const otherFound =
-    ollama?.state === "detected"
-      ? "Ollama is running"
-      : deepseek?.state === "detected" && deepseek.detail
-        ? `${deepseek.detail} is set`
-        : compat?.state === "ready" && compat.detail
-          ? `${compat.detail} is set up`
+  const compatChecking = pending?.id === "compatible" && compatForm.key.trim().length > 0;
+  const otherFound = ollamaRunning
+    ? "Ollama is running"
+    : deepseek?.state === "detected" && deepseek.detail
+      ? `${deepseek.detail} is set`
+      : deepseek?.state === "ready"
+        ? "DeepSeek key saved"
+        : compatReady
+          ? `${compat?.detail} is set up`
           : null;
 
   const deepseekPath = keyPath("deepseek");
@@ -365,19 +433,21 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
           </button>
           <Reveal open={otherOpen}>
             <div id={otherId}>
-              <div className={ROW_CLASS}>
+              <div className={ROW_CLASS} data-provider="ollama" data-tour="connect-ollama">
                 <span className={NAME_CLASS}>Ollama</span>
                 <div className={`${MIDDLE_CLASS} flex-1`}>
-                  {ollama?.state === "detected" ? (
+                  {ollamaRunning ? (
                     <>
-                      <span className="shrink-0">Ollama is running{ollama.detail ? ` · ${ollama.detail}` : ""}</span>
-                      {ollamaModels.length > 0 && (
+                      <span className="shrink-0">
+                        Ollama is running{offer.offered.length > 0 ? ` · ${modelCount(offer.offered.length)}` : ""}
+                      </span>
+                      {offer.offered.length > 0 && (
                         <div className="min-w-0 max-w-[180px]">
                           <Listbox
                             ariaLabel="Ollama model"
                             value={ollamaPick}
                             onChange={(v) => setOllamaModel(v)}
-                            options={ollamaModels.map((m) => ({ value: m, label: m }))}
+                            options={offer.offered.map((m) => ({ value: m, label: m }))}
                           />
                         </div>
                       )}
@@ -387,15 +457,22 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                   )}
                 </div>
                 <span className="shrink-0">
-                  {ollama?.state === "detected" ? (
+                  {ollamaRunning && ollamaPick ? (
                     <button
                       type="button"
-                      disabled={!ollamaPick}
-                      title={ollamaPick ? undefined : "Ollama listed no models"}
-                      onClick={() => ollamaPick && void useConnectionStore.getState().choose("ollama", ollamaPick)}
+                      onClick={() => void useConnectionStore.getState().choose("ollama", ollamaPick)}
                       className={GENESIS_LINK_CLASS}
                     >
                       Use Ollama
+                    </button>
+                  ) : ollamaRunning ? (
+                    <button
+                      type="button"
+                      title="Asks Ollama for its models again"
+                      onClick={() => void useConnectionStore.getState().detect()}
+                      className={GENESIS_LINK_CLASS}
+                    >
+                      Check again
                     </button>
                   ) : (
                     <span className="inline-flex items-center gap-1">
@@ -405,6 +482,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                   )}
                 </span>
               </div>
+              <RowNote note={ollamaLine ? { tone: "sage", text: ollamaLine } : null} />
 
               <div className={ROW_CLASS} data-provider="deepseek">
                 <span className={NAME_CLASS}>DeepSeek</span>
@@ -415,10 +493,10 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
               </div>
               <RowNote note={keyNote("deepseek")} />
 
-              <div className={ROW_CLASS}>
+              <div className={ROW_CLASS} data-provider="compatible">
                 <span className={NAME_CLASS}>Other</span>
                 <div className={`${MIDDLE_CLASS} flex-1`}>
-                  {compat?.state === "ready" && compat.detail ? (
+                  {compatReady && compat?.detail ? (
                     <>
                       <span className="shrink-0">{compat.detail} is set up</span>
                       {compatModels.length > 0 && (
@@ -437,7 +515,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                   )}
                 </div>
                 <span className="shrink-0">
-                  {compat?.state === "ready" && compat.detail ? (
+                  {compatReady && compat?.detail ? (
                     <button
                       type="button"
                       disabled={!compatPick}
@@ -450,15 +528,57 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                   ) : (
                     <button
                       type="button"
-                      title="Opens Settings › Models"
-                      onClick={() => navigate({ kind: "settings", tab: "models" })}
+                      data-tour="connect-compatible"
+                      aria-expanded={compatFormOpen}
+                      aria-controls={compatFormId}
+                      onClick={() => {
+                        setCompatFormOpen((o) => !o);
+                        setCompatNote(null);
+                      }}
                       className={GENESIS_LINK_CLASS}
                     >
-                      Add one in Settings
+                      {compatFormOpen ? "Not now" : "Add its base URL"}
                     </button>
                   )}
                 </span>
               </div>
+              {/* The server's base URL, its key (none for one on this Mac) and
+                  the model it runs, on the grid-rows idiom. */}
+              <Reveal open={!compatReady && compatFormOpen}>
+                <div id={compatFormId}>
+                  <div className={ROW_CLASS}>
+                    <span className={NAME_CLASS}>Base URL</span>
+                    {compatField("base", "Base URL", "https://api.example.com/v1", COMPATIBLE_BASE_HINT)}
+                  </div>
+                  <div className={ROW_CLASS}>
+                    <span className={NAME_CLASS}>Key</span>
+                    {compatField("key", "Its API key", "its API key, none for a server on this Mac")}
+                  </div>
+                  <div className={ROW_CLASS}>
+                    <span className={NAME_CLASS}>Model</span>
+                    {compatField("model", "The model it runs", "the model it runs")}
+                    <span className="shrink-0">
+                      {compatChecking ? (
+                        <span className="font-mono text-[11px] text-octo-mute">{checkingLine(elapsed, "the key")}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={pending?.id === "compatible"}
+                          onClick={() => void addCompatibleServer()}
+                          className={GENESIS_LINK_CLASS}
+                        >
+                          Use this server
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                  <p className="pb-1.5 pl-[76px] pt-1 text-[11px] leading-[1.45] text-octo-mute">
+                    {COMPATIBLE_BASE_HINT} A key goes only over https, or to this Mac.
+                    {compatForm.key.trim() ? ` ${COMPATIBLE_PRICES_NOTE}` : ""}
+                  </p>
+                </div>
+              </Reveal>
+              <RowNote note={compatNote} />
             </div>
           </Reveal>
 

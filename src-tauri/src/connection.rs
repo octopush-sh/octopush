@@ -36,7 +36,7 @@ use crate::readiness::{local_command, run_probe, Probe, CHECK_TIMEOUT};
 use crate::settings::PreferredConnection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -194,6 +194,10 @@ pub struct Candidate {
     /// Ollama: the models `/api/tags` listed; `None` when it wasn't asked or
     /// the answer couldn't be read.
     pub models: Option<Vec<String>>,
+    /// Ollama: whether each model takes tools, by name, as `/api/show`
+    /// said; a listed model missing here is not known. `None` when
+    /// `/api/show` wasn't asked (no model listed).
+    pub takes_tools: Option<BTreeMap<String, bool>>,
 }
 
 impl Candidate {
@@ -208,6 +212,7 @@ impl Candidate {
             update_to: None,
             timed_out: false,
             models: None,
+            takes_tools: None,
         }
     }
 }
@@ -308,8 +313,10 @@ pub enum OllamaProbe {
     /// Nothing answered there.
     NotRunning { url: String },
     TimedOut { url: String },
-    /// It answered; `models` is what it listed (`None`: unreadable).
-    Running { url: String, models: Option<Vec<String>> },
+    /// It answered; `models` is what it listed (`None`: unreadable), and
+    /// `tools` whether each model takes tools, for the models whose
+    /// `/api/show` answer said (a model missing from it: not known).
+    Running { url: String, models: Option<Vec<String>>, tools: BTreeMap<String, bool> },
 }
 
 /// Everything detection learned, before it is read into rows.
@@ -371,17 +378,18 @@ pub fn key_facts(providers: &[ProviderConfig], keys: &HashMap<String, String>, e
         .collect()
 }
 
-/// The first enabled provider the user added (not a builtin name) that has a
-/// key or runs on this Mac, by name. Pure.
-pub fn compatible_fact(providers: &[ProviderConfig], keys: &HashMap<String, String>) -> Option<String> {
-    let mut names: Vec<&str> = providers
+/// The enabled provider the user added (not a builtin name) that has a key
+/// or runs on this Mac: the one listing `model` (the compatible connection's
+/// chosen model) when there is one, else the first by name. Pure.
+pub fn compatible_fact(providers: &[ProviderConfig], keys: &HashMap<String, String>, model: Option<&str>) -> Option<String> {
+    let mut usable: Vec<&ProviderConfig> = providers
         .iter()
         .filter(|p| p.enabled && !BUILTIN_PROVIDERS.contains(&p.name.as_str()))
         .filter(|p| p.local || keys.get(&p.name).is_some_and(|k| !k.trim().is_empty()))
-        .map(|p| p.name.as_str())
         .collect();
-    names.sort_unstable();
-    names.first().map(|n| n.to_string())
+    usable.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let lists = |p: &&ProviderConfig| model.is_some_and(|m| p.models.iter().any(|x| x.id == m));
+    usable.iter().copied().find(lists).or(usable.first().copied()).map(|p| p.name.clone())
 }
 
 /// Ollama's base URL when its provider is on and the URL is on this Mac
@@ -392,12 +400,23 @@ pub fn ollama_base(providers: &[ProviderConfig], base_urls: &HashMap<String, Str
     crate::readiness::loopback_addr(&base).map(|_| base)
 }
 
+/// Ollama's own API endpoint `name` for a base URL (`http://localhost:11434/v1`,
+/// `tags` → `http://localhost:11434/api/tags`).
+fn ollama_api_url(base: &str, name: &str) -> String {
+    let b = base.trim().trim_end_matches('/');
+    let b = b.strip_suffix("/v1").unwrap_or(b);
+    format!("{b}/api/{name}")
+}
+
 /// Ollama's model list for a base URL (`http://localhost:11434/v1` →
 /// `http://localhost:11434/api/tags`).
 pub fn ollama_tags_url(base: &str) -> String {
-    let b = base.trim().trim_end_matches('/');
-    let b = b.strip_suffix("/v1").unwrap_or(b);
-    format!("{b}/api/tags")
+    ollama_api_url(base, "tags")
+}
+
+/// Where Ollama says what one model can do (`POST` with `{"model": …}`).
+pub fn ollama_show_url(base: &str) -> String {
+    ollama_api_url(base, "show")
 }
 
 /// The most model names kept from one `/api/tags` answer.
@@ -421,17 +440,35 @@ pub fn parse_ollama_tags(body: &[u8]) -> Option<Vec<String>> {
     )
 }
 
-/// `GET /api/tags` on Ollama's loopback address, bounded by `timeout` from
-/// connect to the last byte and by [`OLLAMA_BODY_CAP`]. A base URL that
+/// The most models one detection asks `/api/show` about; the rest read as
+/// not known.
+pub const MAX_OLLAMA_SHOWS: usize = 24;
+
+/// Whether an `/api/show` answer says the model takes tools: its
+/// `capabilities` lists `tools`. `None` when the answer has no
+/// `capabilities` (an Ollama from before them) or isn't that shape: not
+/// known. Nothing else in the answer is read. Pure.
+pub fn parse_ollama_tools(body: &[u8]) -> Option<bool> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let caps = v.get("capabilities")?.as_array()?;
+    Some(caps.iter().any(|c| c.as_str() == Some("tools")))
+}
+
+/// `GET /api/tags` on Ollama's loopback address, then `POST /api/show` for
+/// each of the first [`MAX_OLLAMA_SHOWS`] models it listed, together: what
+/// detection asks Ollama, and all of it is done by `timeout` (each answer
+/// read to its last byte, at most [`OLLAMA_BODY_CAP`]). A base URL that
 /// isn't on this Mac is never asked, and a redirect is never followed (it
-/// could point off the Mac): whatever answers with one reads as running,
-/// models unknown.
+/// could point off the Mac): whatever answers `/api/tags` with one reads as
+/// running, models unknown; a model whose `/api/show` answer is missing,
+/// late, too long or without `capabilities` reads as not known.
 pub async fn ask_ollama(base: &str, timeout: Duration) -> OllamaProbe {
     if crate::readiness::loopback_addr(base).is_none() {
         return OllamaProbe::NotProbed;
     }
     // No client that refuses redirects: nothing is asked (fail closed).
     let Some(client) = no_redirect_client(base) else { return OllamaProbe::NotProbed };
+    let deadline = tokio::time::Instant::now() + timeout;
     let url = ollama_tags_url(base);
     match client.get(&url).timeout(timeout).send().await {
         Err(e) if e.is_timeout() => OllamaProbe::TimedOut { url },
@@ -445,9 +482,32 @@ pub async fn ask_ollama(base: &str, timeout: Duration) -> OllamaProbe {
             } else {
                 None
             };
-            OllamaProbe::Running { url, models }
+            let tools = match &models {
+                Some(names) => ask_ollama_tools(&client, &ollama_show_url(base), names, deadline).await,
+                None => BTreeMap::new(),
+            };
+            OllamaProbe::Running { url, models, tools }
         }
     }
+}
+
+/// [`ask_ollama`]'s `/api/show` round, every request bounded by `deadline`.
+async fn ask_ollama_tools(client: &reqwest::Client, url: &str, names: &[String], deadline: tokio::time::Instant) -> BTreeMap<String, bool> {
+    let asks = names.iter().take(MAX_OLLAMA_SHOWS).map(|name| async move {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let resp = client.post(url).json(&serde_json::json!({ "model": name })).timeout(left).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        match bounded_bytes(resp, OLLAMA_BODY_CAP).await {
+            (body, true) => parse_ollama_tools(&body).map(|tools| (name.clone(), tools)),
+            (_, false) => None,
+        }
+    });
+    futures_util::future::join_all(asks).await.into_iter().flatten().collect()
 }
 
 /// The client for detection's Ollama probe and the key check: the hardened
@@ -513,7 +573,8 @@ pub async fn detect(
     preferred: Option<PreferredConnection>,
 ) -> Connections {
     let ollama_at = ollama_base(&providers, &base_urls);
-    let compatible = compatible_fact(&providers, &keys);
+    let compatible_model = preferred.as_ref().filter(|p| p.id == ConnectionId::Compatible.as_str()).and_then(|p| p.model.clone());
+    let compatible = compatible_fact(&providers, &keys, compatible_model.as_deref());
     let blocking = tokio::task::spawn_blocking(move || {
         let clis = probe_clis();
         let keys = key_facts(&providers, &keys, &env_presence);
@@ -597,11 +658,19 @@ fn ollama_candidate(probe: OllamaProbe) -> Candidate {
             c.found_by = Some(format!("GET {url}"));
             c.timed_out = true;
         }
-        OllamaProbe::Running { url, models } => {
+        OllamaProbe::Running { url, models, tools } => {
             c.state = CandidateState::Detected;
             c.source = Some(Source::Loopback);
-            c.found_by = Some(format!("GET {url}"));
+            // `/api/show` was asked when `/api/tags` listed a model.
+            let asked_show = models.as_ref().is_some_and(|m| !m.is_empty());
+            c.found_by = Some(if asked_show {
+                let show = url.strip_suffix("/api/tags").map_or_else(|| url.clone(), |b| format!("{b}/api/show"));
+                format!("GET {url}, then POST {show} for each model")
+            } else {
+                format!("GET {url}")
+            });
             c.detail = models.as_ref().map(|m| model_count(m.len()));
+            c.takes_tools = asked_show.then_some(tools);
             c.models = models;
         }
     }
@@ -832,12 +901,14 @@ pub struct KeyTarget {
 }
 
 /// Whether a key may be sent to `base`: over https, or over http only to
-/// this Mac (`providers::is_loopback_base`). Anything else, a URL without a
-/// scheme included, is refused before a request is built.
+/// `localhost`, `127.0.0.1` or `::1` (`providers::is_loopback_literal`). A
+/// `*.localhost` name is resolved through DNS, so plain http to it could
+/// carry the key anywhere DNS answers. Anything else, a URL without a scheme
+/// included, is refused before a request is built.
 pub fn key_may_go_to(base: &str) -> bool {
     match reqwest::Url::parse(base.trim()) {
         Ok(url) if url.scheme() == "https" => true,
-        Ok(url) if url.scheme() == "http" => crate::providers::is_loopback_base(base),
+        Ok(url) if url.scheme() == "http" => crate::providers::is_loopback_literal(base),
         _ => false,
     }
 }
@@ -1034,6 +1105,174 @@ where
     Ok(KeyCheck { saved: true, ..checked })
 }
 
+// ─── An OpenAI-compatible server, added from the panel ────────────────────
+
+/// What the connect panel's OpenAI-compatible form adds, once its fields hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompatiblePlan {
+    /// The provider's name: the server's host (a leading `api.` dropped) and
+    /// any port, made unique; `localhost-<port>` for a server on this Mac.
+    pub name: String,
+    pub base: String,
+    /// On this Mac and given no key: a local provider, which takes none.
+    pub local: bool,
+    pub model: String,
+}
+
+/// What `add_compatible_connection` did. Never holds the key.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibleAdded {
+    pub name: String,
+    /// The key's check; `None` when no key was given (a server on this Mac).
+    pub check: Option<KeyCheck>,
+    /// The provider was added (false only when the server refused the key).
+    pub saved: bool,
+}
+
+/// The form's fields as a provider to add, or why not (the line the form
+/// shows): an http(s) base URL with a host and no credentials, query or
+/// fragment in it; a key only over https or to this Mac ([`key_may_go_to`]);
+/// no key only for a server on this Mac; a model. `taken` holds the names in
+/// use (providers, and names the settings still hold a key or base URL for),
+/// compared without case, as are the builtin names. Pure.
+pub fn compatible_plan(base_url: &str, has_key: bool, model: &str, taken: &[String]) -> Result<CompatiblePlan, String> {
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err("Enter the server's base URL.".into());
+    }
+    let url = reqwest::Url::parse(&base)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()))
+        .ok_or("A base URL starts with https://, or http:// for a server on this Mac.")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Put the key in its own field, not in the URL.".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("A base URL has no ? or # part.".into());
+    }
+    // `localhost`, `127.0.0.1` or `::1` only: a `*.localhost` name goes
+    // wherever DNS sends it, so here it is a server off this Mac.
+    let on_this_mac = crate::providers::is_loopback_literal(&base);
+    if has_key && !key_may_go_to(&base) {
+        return Err("Octopush sends a key only over https, or to this Mac.".into());
+    }
+    if !has_key && !on_this_mac {
+        return Err("A server off this Mac needs its API key.".into());
+    }
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("Name the model it runs.".into());
+    }
+    let stem = if on_this_mac {
+        format!("localhost-{}", url.port_or_known_default().unwrap_or(80))
+    } else {
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let host = host.strip_prefix("api.").filter(|h| h.contains('.')).unwrap_or(&host).to_string();
+        match url.port() {
+            Some(port) => format!("{host}-{port}"),
+            None => host,
+        }
+    };
+    let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
+    let used = |n: &str| BUILTIN_PROVIDERS.iter().any(|b| b.eq_ignore_ascii_case(n)) || taken.iter().any(|t| t.trim().eq_ignore_ascii_case(n));
+    let name = std::iter::once(stem.clone()).chain((2..).map(|i| format!("{stem}-{i}"))).find(|n| !used(n)).unwrap_or(stem);
+    Ok(CompatiblePlan { name, base, local: !has_key, model: model.to_string() })
+}
+
+/// A catalog entry for a model the user named, not one Octopush ships: tools
+/// assumed (a crew needs them), the 200,000-token context Settings' model
+/// dialog starts from. On a `local` provider (a model server on this Mac that
+/// takes no key) it is free; anywhere else it has no price (`unpriced`), so
+/// the estimate and the ledger say unpriced, never `$0`, until Settings ›
+/// Models sets its prices (VISION §3.2).
+pub fn named_model(id: &str, local: bool) -> crate::provider_router::ModelInfo {
+    crate::provider_router::ModelInfo {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        input_cost_per_m: 0.0,
+        output_cost_per_m: 0.0,
+        cache_read_cost_per_m: 0.0,
+        cache_creation_cost_per_m: 0.0,
+        max_context: 200_000,
+        supports_vision: false,
+        supports_tools: true,
+        tags: if local { vec!["local".into()] } else { Vec::new() },
+        superseded_by: None,
+        max_output: None,
+        unpriced: !local,
+    }
+}
+
+/// The provider other than `except` that already lists `model` (ids compared
+/// without case): one in `list`, the live catalog, else a builtin. A model
+/// the panel adds under an id another provider lists would take that
+/// provider's calls and prices, or lose its own to it:
+/// `ProviderRouter::find_model` returns the first provider that lists an id,
+/// the user's own before the builtins, so a server added with `gpt-4o` would
+/// run, and price, every OpenAI-key crew's `gpt-4o` stages. Pure.
+pub fn model_listed_elsewhere(list: &[ProviderConfig], except: &str, model: &str) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let mut builtins: Vec<ProviderConfig> = builtin_providers().into_values().collect();
+    builtins.sort_by(|a, b| a.name.cmp(&b.name));
+    list.iter()
+        .chain(builtins.iter())
+        .filter(|p| p.name != except)
+        .find(|p| p.models.iter().any(|m| m.id.trim().eq_ignore_ascii_case(model)))
+        .map(|p| p.name.clone())
+}
+
+/// Why `model` can't be added beside the one `owner` lists.
+fn model_taken_line(model: &str, owner: &str) -> String {
+    format!("Octopush already has a model named {}, from {owner}, and a second by that name would take its calls.", model.trim())
+}
+
+/// The OpenAI-compatible form's model must be one no provider lists yet
+/// ([`model_listed_elsewhere`]); else the line the form shows. Pure.
+pub fn compatible_model_free(list: &[ProviderConfig], model: &str) -> Result<(), String> {
+    match model_listed_elsewhere(list, "", model) {
+        Some(owner) => Err(format!("{} Add this server in Settings › Models instead.", model_taken_line(model, &owner))),
+        None => Ok(()),
+    }
+}
+
+/// The provider a [`CompatiblePlan`] adds: OpenAI-compatible, on, with its
+/// one model.
+pub fn compatible_provider(plan: &CompatiblePlan) -> ProviderConfig {
+    ProviderConfig {
+        name: plan.name.clone(),
+        api_base: plan.base.clone(),
+        api_key_env: String::new(),
+        models: vec![named_model(&plan.model, plan.local)],
+        rate_limits: Default::default(),
+        enabled: true,
+        protocol: "openai-compatible".into(),
+        local: plan.local,
+    }
+}
+
+/// Add `model` to `provider`'s catalog entry in `list` when that entry
+/// lacks it, so a crew's API stages can route to it (a stage's model is
+/// found through the catalog). `Ok(true)` when the list changed; an error
+/// when another provider already lists that id ([`model_listed_elsewhere`]),
+/// as the two would take each other's calls. Pure.
+pub fn list_model(list: &mut [ProviderConfig], provider: &str, model: &str) -> Result<bool, String> {
+    let model = model.trim();
+    let Some(at) = list.iter().position(|p| p.name == provider) else { return Ok(false) };
+    if model.is_empty() || list[at].models.iter().any(|m| m.id == model) {
+        return Ok(false);
+    }
+    if let Some(owner) = model_listed_elsewhere(list, provider, model) {
+        return Err(model_taken_line(model, &owner));
+    }
+    let local = list[at].local;
+    list[at].models.push(named_model(model, local));
+    Ok(true)
+}
+
 // ─── Lineup (pure) ─────────────────────────────────────────────────────────
 
 /// A stage's model tier, read from its model's curated tags.
@@ -1063,6 +1302,16 @@ impl Tier {
         }
     }
 
+    /// The other tiers, nearest first: where a Codex stage looks when its own
+    /// tier's default is a model the Codex CLI doesn't list.
+    fn neighbours(self) -> [Tier; 2] {
+        match self {
+            Tier::Fast => [Tier::Balanced, Tier::Strong],
+            Tier::Balanced => [Tier::Fast, Tier::Strong],
+            Tier::Strong => [Tier::Balanced, Tier::Fast],
+        }
+    }
+
     /// The tier `tags` mark; a model with none of them (or unknown) is balanced.
     pub fn of(tags: &[String]) -> Self {
         let has = |t: &str| tags.iter().any(|x| x == t);
@@ -1082,8 +1331,8 @@ pub trait LineupCatalog {
     fn provider_of(&self, model: &str) -> Option<String>;
     /// `model`'s curated tags; empty for a model the catalog doesn't know.
     fn tags_of(&self, model: &str) -> Vec<String>;
-    /// The first builtin model of `provider` carrying `tag`.
-    fn tagged(&self, provider: &str, tag: &str) -> Option<String>;
+    /// The builtin models of `provider` carrying `tag`, in builtin order.
+    fn tagged(&self, provider: &str, tag: &str) -> Vec<String>;
     /// The first builtin model of `provider`.
     fn first_model(&self, provider: &str) -> Option<String>;
 }
@@ -1124,8 +1373,9 @@ impl LineupCatalog for LiveCatalog {
         self.builtin_model(model).map(|(_, m)| m.tags.clone()).unwrap_or_default()
     }
 
-    fn tagged(&self, provider: &str, tag: &str) -> Option<String> {
-        self.builtins.get(provider)?.models.iter().find(|m| m.tags.iter().any(|t| t == tag)).map(|m| m.id.clone())
+    fn tagged(&self, provider: &str, tag: &str) -> Vec<String> {
+        let Some(p) = self.builtins.get(provider) else { return Vec::new() };
+        p.models.iter().filter(|m| m.tags.iter().any(|t| t == tag)).map(|m| m.id.clone()).collect()
     }
 
     fn first_model(&self, provider: &str) -> Option<String> {
@@ -1183,17 +1433,30 @@ fn runs_on(conn: ConnectionId, model: &str) -> bool {
     }
 }
 
+/// Whether the Codex CLI's own model catalog lists `model`
+/// (`cli_runner::codex_effort_levels`): a model a Codex sign-in is known to
+/// run. A tier's default on Codex is one it lists.
+fn codex_lists(model: &str) -> bool {
+    crate::orchestrator::cli_runner::codex_effort_levels(model).is_some()
+}
+
 /// The stages of a crew on `conn`:
 ///
 /// - `anthropic-key` / `claude-code`: a stage already on a Claude model keeps
-///   it (the seeded tiers, unchanged); any other takes the Claude model of its
-///   tier. Claude Code puts every stage on the CLI substrate.
-/// - `openai-key` / `codex`: the same with OpenAI's models; a tier the
-///   builtins don't tag falls back to Settings › Models' tier (`tiers`), then
-///   to `picked`. Codex stages run on the CLI substrate, on models Codex runs.
+///   it (the seeded tiers, unchanged); any other takes its tier's model.
+///   Claude Code puts every stage on the CLI substrate.
+/// - `openai-key` / `codex`: the same with OpenAI's models. Codex stages run
+///   on the CLI substrate, on models Codex runs.
 /// - `ollama` / `compatible`: every stage on API, on `picked`.
 /// - `deepseek-key`: every stage on API, on `picked`, else DeepSeek's first
 ///   builtin model.
+///
+/// A tier's model is the one Settings › Models sets for it (`tiers`) when
+/// that is a model of the connection's provider that runs on it; else the
+/// tier's default, the first builtin model its tags mark (`fast`;
+/// `balanced`, `coding`; `best reasoning`, `most capable`). On Codex the
+/// default is one the Codex CLI's catalog lists ([`codex_lists`]), and a
+/// tier with none takes the nearest tier's. Then `picked`.
 ///
 /// Escalation models stay as authored. Pure.
 pub fn lineup(
@@ -1219,6 +1482,16 @@ pub fn lineup(
         ConnectionId::Codex | ConnectionId::OpenaiKey => "openai",
     };
     let fits = |model: &str| catalog.provider_of(model).as_deref() == Some(family) && runs_on(conn, model);
+    let codex = conn == ConnectionId::Codex;
+    // Settings › Models' choice for a tier, when it fits this connection.
+    let chosen = |tier: Tier| tiers.get(tier.key()).map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && fits(m));
+    // A tier's default: its first tagged builtin this connection runs.
+    let tag_default = |tier: Tier| {
+        tier.tags()
+            .iter()
+            .flat_map(|t| catalog.tagged(family, t))
+            .find(|m| runs_on(conn, m) && (!codex || codex_lists(m)))
+    };
     stages
         .iter()
         .map(|s| -> Result<StageChoice, LineupError> {
@@ -1226,11 +1499,9 @@ pub fn lineup(
                 return Ok(choice(s.position, &s.model));
             }
             let tier = Tier::of(&catalog.tags_of(&s.model));
-            let model = tier
-                .tags()
-                .iter()
-                .find_map(|t| catalog.tagged(family, t).filter(|m| runs_on(conn, m)))
-                .or_else(|| tiers.get(tier.key()).map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && fits(m)))
+            let model = chosen(tier)
+                .or_else(|| tag_default(tier))
+                .or_else(|| if codex { tier.neighbours().into_iter().find_map(&tag_default) } else { None })
                 .or_else(|| picked.filter(|m| runs_on(conn, m)).map(str::to_string))
                 .ok_or(LineupError::NoModel { position: s.position, tier })?;
             Ok(choice(s.position, &model))
@@ -1442,7 +1713,7 @@ mod tests {
         let env = |var: &str| (var == "DEEPSEEK_API_KEY").then_some(EnvWhere::Shell);
         let mut f = facts();
         f.keys = key_facts(&providers, &keys, &env);
-        f.compatible = compatible_fact(&providers, &keys);
+        f.compatible = compatible_fact(&providers, &keys, None);
         f.claude = exited("2.1.330 (Claude Code)");
         let json = serde_json::to_string(&assemble(f)).unwrap();
         for secret in keys.values() {
@@ -1457,11 +1728,17 @@ mod tests {
         let base = crate::provider_router::default_providers_list();
         let custom = |name: &str, enabled: bool, local: bool| ProviderConfig { name: name.into(), enabled, local, ..base[0].clone() };
         let keys: HashMap<String, String> = [("with-key".to_string(), "k".to_string())].into_iter().collect();
-        assert_eq!(compatible_fact(&base, &keys), None, "builtins never count");
+        assert_eq!(compatible_fact(&base, &keys, None), None, "builtins never count");
         let list = vec![custom("zz-no-key", true, false), custom("with-key", true, false)];
-        assert_eq!(compatible_fact(&list, &keys).as_deref(), Some("with-key"));
+        assert_eq!(compatible_fact(&list, &keys, None).as_deref(), Some("with-key"));
         let list = vec![custom("lm-studio", true, true), custom("off", false, true)];
-        assert_eq!(compatible_fact(&list, &HashMap::new()).as_deref(), Some("lm-studio"));
+        assert_eq!(compatible_fact(&list, &HashMap::new(), None).as_deref(), Some("lm-studio"));
+        // The one listing the chosen model wins over the first by name.
+        let mut later = custom("zz-server", true, true);
+        later.models = vec![named_model("my-model", true)];
+        let list = vec![custom("lm-studio", true, true), later];
+        assert_eq!(compatible_fact(&list, &HashMap::new(), Some("my-model")).as_deref(), Some("zz-server"));
+        assert_eq!(compatible_fact(&list, &HashMap::new(), Some("elsewhere")).as_deref(), Some("lm-studio"));
         let mut f = facts();
         f.compatible = Some("lm-studio".into());
         let c = assemble(f);
@@ -1501,12 +1778,38 @@ mod tests {
         for junk in [&b""[..], b"[]", b"{\"error\": \"nope\"}", b"<html>"] {
             assert_eq!(parse_ollama_tags(junk), None);
         }
+        let tools = BTreeMap::from([("qwen2.5-coder:7b".to_string(), true), ("nomic-embed-text:latest".to_string(), false)]);
         let mut f = facts();
-        f.ollama = OllamaProbe::Running { url: "http://localhost:11434/api/tags".into(), models: Some(names.clone()) };
+        f.ollama = OllamaProbe::Running { url: "http://localhost:11434/api/tags".into(), models: Some(names.clone()), tools: tools.clone() };
         let c = candidate(&assemble(f), ConnectionId::Ollama);
         assert_eq!((c.state, c.source, c.detail.as_deref()), (CandidateState::Detected, Some(Source::Loopback), Some("3 models")));
-        assert_eq!(c.found_by.as_deref(), Some("GET http://localhost:11434/api/tags"));
+        assert_eq!(
+            c.found_by.as_deref(),
+            Some("GET http://localhost:11434/api/tags, then POST http://localhost:11434/api/show for each model")
+        );
         assert_eq!(c.models, Some(names));
+        // `llama3.3:latest` is missing: its tool support is not known.
+        assert_eq!(c.takes_tools, Some(tools));
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["takesTools"]["qwen2.5-coder:7b"], serde_json::json!(true));
+
+        // No model listed: `/api/show` was never asked.
+        let mut f = facts();
+        f.ollama = OllamaProbe::Running { url: "http://localhost:11434/api/tags".into(), models: Some(vec![]), tools: BTreeMap::new() };
+        let c = candidate(&assemble(f), ConnectionId::Ollama);
+        assert_eq!((c.found_by.as_deref(), c.takes_tools), (Some("GET http://localhost:11434/api/tags"), None));
+    }
+
+    #[test]
+    fn ollama_tool_support_is_read_from_capabilities_only() {
+        assert_eq!(parse_ollama_tools(&fixture("ollama/api-show.json")), Some(true));
+        assert_eq!(parse_ollama_tools(br#"{"capabilities": ["completion", "vision"]}"#), Some(false));
+        assert_eq!(parse_ollama_tools(br#"{"capabilities": []}"#), Some(false));
+        // An Ollama from before `capabilities`, or not that shape: not known.
+        for unknown in [&b""[..], b"{}", br#"{"details": {"family": "llama"}}"#, br#"{"capabilities": "tools"}"#, b"<html>"] {
+            assert_eq!(parse_ollama_tools(unknown), None, "{}", String::from_utf8_lossy(unknown));
+        }
+        assert_eq!(ollama_show_url("http://localhost:11434/v1/"), "http://localhost:11434/api/show");
     }
 
     #[test]
@@ -1575,7 +1878,9 @@ mod tests {
     #[tokio::test]
     async fn ollama_answers_on_loopback_and_a_hung_one_is_cut() {
         let body = String::from_utf8(fixture("ollama/api-tags.json")).unwrap();
-        let (addr, seen) = serve(vec![http("200 OK", &body)]).await;
+        // Then one `/api/show` per model, each refused here (not known).
+        let shows = (0..3).map(|_| http("404 Not Found", "{}"));
+        let (addr, seen) = serve(std::iter::once(http("200 OK", &body)).chain(shows).collect()).await;
         let base = format!("http://127.0.0.1:{}/v1", addr.port());
         let models = match ask_ollama(&base, Duration::from_secs(3)).await {
             OllamaProbe::Running { models: Some(models), .. } => models,
@@ -1629,9 +1934,121 @@ mod tests {
         // Just under the cap still reads.
         let pad = "x".repeat(OLLAMA_BODY_CAP - 1024);
         let body = format!(r#"{{"models": [{{"name": "llama3.3:latest"}}], "pad": "{pad}"}}"#);
-        let (addr, _seen) = serve(vec![http("200 OK", &body)]).await;
+        let (addr, _seen) = serve(vec![http("200 OK", &body), http("404 Not Found", "{}")]).await;
         let got = ask_ollama(&format!("http://127.0.0.1:{}", addr.port()), Duration::from_secs(3)).await;
-        assert_eq!(got, OllamaProbe::Running { url: format!("http://127.0.0.1:{}/api/tags", addr.port()), models: Some(vec!["llama3.3:latest".into()]) });
+        let url = format!("http://127.0.0.1:{}/api/tags", addr.port());
+        assert_eq!(got, OllamaProbe::Running { url, models: Some(vec!["llama3.3:latest".into()]), tools: BTreeMap::new() });
+    }
+
+    /// Every request a [`serve_ollama`] server read, whole.
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A local Ollama: `GET /api/tags` answers `tags`, `POST /api/show`
+    /// answers `show(model)` (`None`: never answers).
+    async fn serve_ollama(tags: String, show: fn(&str) -> Option<String>) -> (std::net::SocketAddr, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (tags, log) = (tags.clone(), log.clone());
+                tokio::spawn(async move {
+                    let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
+                    // The head, then as much body as it says.
+                    loop {
+                        let text = String::from_utf8_lossy(&got).into_owned();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            if got.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&got).into_owned();
+                    log.lock().unwrap().push(req.clone());
+                    let reply = if req.starts_with("GET /api/tags ") {
+                        http("200 OK", &tags)
+                    } else if req.starts_with("POST /api/show ") {
+                        let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                        let model = serde_json::from_str::<Value>(body).ok().and_then(|v| v["model"].as_str().map(str::to_string)).unwrap_or_default();
+                        show(&model)
+                    } else {
+                        http("404 Not Found", "{}")
+                    };
+                    match reply {
+                        Some(raw) => {
+                            let _ = sock.write_all(raw.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        }
+                        None => tokio::time::sleep(Duration::from_secs(5)).await,
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn ollama_says_which_models_take_tools() {
+        let tags = String::from_utf8(fixture("ollama/api-tags.json")).unwrap();
+        let show = |model: &str| match model {
+            "qwen2.5-coder:7b" => http("200 OK", &String::from_utf8(fixture("ollama/api-show.json")).unwrap()),
+            // An Ollama from before `capabilities`: not known.
+            "llama3.3:latest" => http("200 OK", r#"{"details": {"family": "llama"}}"#),
+            "nomic-embed-text:latest" => http("200 OK", r#"{"capabilities": ["embedding"]}"#),
+            _ => http("404 Not Found", "{}"),
+        };
+        let (addr, seen) = serve_ollama(tags, show).await;
+        let port = addr.port();
+        let got = ask_ollama(&format!("http://127.0.0.1:{port}/v1"), Duration::from_secs(3)).await;
+        let OllamaProbe::Running { models: Some(models), tools, .. } = &got else { panic!("{got:?}") };
+        assert_eq!(models.len(), 3);
+        assert_eq!(tools, &BTreeMap::from([("nomic-embed-text:latest".to_string(), false), ("qwen2.5-coder:7b".to_string(), true)]));
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].starts_with("GET /api/tags "), "{seen:?}");
+        let shows: Vec<&String> = seen.iter().filter(|r| r.starts_with("POST /api/show ")).collect();
+        assert_eq!((seen.len(), shows.len()), (4, 3), "{seen:?}");
+        for model in models {
+            assert!(shows.iter().any(|r| r.contains(&format!(r#""model":"{model}""#))), "{model} was asked about: {shows:?}");
+        }
+        assert!(seen.iter().all(|r| !r.to_ascii_lowercase().contains("authorization")), "no credential goes to Ollama");
+        let c = ollama_candidate(got.clone());
+        let want = format!("GET http://127.0.0.1:{port}/api/tags, then POST http://127.0.0.1:{port}/api/show for each model");
+        assert_eq!(c.found_by, Some(want));
+        assert_eq!(c.takes_tools.as_ref(), Some(tools));
+    }
+
+    #[tokio::test]
+    async fn ollama_tool_questions_are_capped_and_end_with_the_probe() {
+        let names: Vec<String> = (0..MAX_OLLAMA_SHOWS + 6).map(|i| format!("m{i}:latest")).collect();
+        let tags = serde_json::json!({ "models": names.iter().map(|n| serde_json::json!({ "name": n })).collect::<Vec<_>>() }).to_string();
+        let show = |model: &str| match model {
+            // Hangs.
+            "m0:latest" => None,
+            // Never followed.
+            "m1:latest" => redirect("http://127.0.0.1:9/api/show"),
+            _ => http("200 OK", r#"{"capabilities": ["completion", "tools"]}"#),
+        };
+        let (addr, seen) = serve_ollama(tags, show).await;
+        let started = std::time::Instant::now();
+        let got = ask_ollama(&format!("http://127.0.0.1:{}", addr.port()), Duration::from_millis(1500)).await;
+        assert!(started.elapsed() < Duration::from_secs(3), "the hung answer waited only for the probe's own deadline");
+        let OllamaProbe::Running { models: Some(models), tools, .. } = &got else { panic!("{got:?}") };
+        assert_eq!(models.len(), MAX_OLLAMA_SHOWS + 6);
+        assert_eq!(tools.len(), MAX_OLLAMA_SHOWS - 2, "the hung one, the redirected one and those past the cap are not known");
+        assert!(!tools.contains_key("m0:latest") && !tools.contains_key("m1:latest"));
+        assert!(!tools.contains_key(&format!("m{}:latest", MAX_OLLAMA_SHOWS)), "past the cap: never asked");
+        let shows = seen.lock().unwrap().iter().filter(|r| r.starts_with("POST /api/show ")).count();
+        assert_eq!(shows, MAX_OLLAMA_SHOWS);
     }
 
     #[test]
@@ -1661,7 +2078,7 @@ mod tests {
         assert_eq!(assemble(f).active.map(|a| a.id), Some(ConnectionId::AnthropicKey));
         // Ollama with its model still listed; a model it no longer has doesn't hold.
         let running = |f: &mut Facts| {
-            f.ollama = OllamaProbe::Running { url: "u".into(), models: Some(vec!["llama3.3:latest".into()]) };
+            f.ollama = OllamaProbe::Running { url: "u".into(), models: Some(vec!["llama3.3:latest".into()]), tools: BTreeMap::new() };
         };
         let mut f = facts();
         running(&mut f);
@@ -1867,6 +2284,15 @@ mod tests {
         for refused in ["http://api.example.com/v1", "http://192.168.1.10:1234/v1", "api.example.com", "ftp://api.example.com", "", "http://localhost.example.com"] {
             assert!(!key_may_go_to(refused), "{refused:?}");
         }
+        // Over http, only `localhost`, `127.0.0.1` and `::1`, however written:
+        // a `*.localhost` name is resolved through DNS, so a key in cleartext
+        // could go wherever it answers.
+        for ok in ["http://LOCALHOST:4000/v1", "http://127.1:8000", "http://[0:0:0:0:0:0:0:1]:8080", "https://x.localhost:8443"] {
+            assert!(key_may_go_to(ok), "{ok}");
+        }
+        for refused in ["http://x.localhost:8080", "http://ollama.localhost:11434/v1", "http://localhost.:4000", "http://127.0.0.2:8080", "http://[::ffff:127.0.0.1]:8080"] {
+            assert!(!key_may_go_to(refused), "{refused:?}");
+        }
         let providers = crate::provider_router::default_providers_list();
         let plain: HashMap<String, String> = [("openai".to_string(), "http://api.example.com/v1".to_string())].into_iter().collect();
         let err = key_target(&providers, &plain, "openai").unwrap_err();
@@ -1941,8 +2367,8 @@ mod tests {
         fn tags_of(&self, model: &str) -> Vec<String> {
             self.0.iter().find(|(_, m, _)| *m == model).map(|(_, _, t)| t.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
         }
-        fn tagged(&self, provider: &str, tag: &str) -> Option<String> {
-            self.0.iter().find(|(p, _, t)| *p == provider && t.contains(&tag)).map(|(_, m, _)| m.to_string())
+        fn tagged(&self, provider: &str, tag: &str) -> Vec<String> {
+            self.0.iter().filter(|(p, _, t)| *p == provider && t.contains(&tag)).map(|(_, m, _)| m.to_string()).collect()
         }
         fn first_model(&self, provider: &str) -> Option<String> {
             self.0.iter().find(|(p, _, _)| *p == provider).map(|(_, m, _)| m.to_string())
@@ -1993,20 +2419,20 @@ mod tests {
         let none = HashMap::new();
         let fast = crate::provider_router::builtin_model_tagged("openai", "fast").unwrap();
         let balanced = crate::provider_router::builtin_model_tagged("openai", "balanced").unwrap();
+        // The builtin fast model isn't one the Codex CLI lists; the balanced one is.
+        assert!(!codex_lists(&fast) && codex_lists(&balanced), "{fast} / {balanced}");
         for name in ["Greenfield", "Feature Factory"] {
             let stages = crew(name);
-            for conn in [ConnectionId::OpenaiKey, ConnectionId::Codex] {
-                let got = lineup(conn, &stages, &cat, &none, None).unwrap();
-                assert_eq!(got.len(), stages.len());
-                for (s, c) in stages.iter().zip(&got) {
-                    let tier = Tier::of(&cat.tags_of(&s.model));
-                    let want = if tier == Tier::Fast { &fast } else { &balanced };
-                    assert_eq!(&c.model, want, "{name} {conn:?} stage {}", s.position);
-                    assert_eq!(c.substrate, conn.substrate());
-                    if conn == ConnectionId::Codex {
-                        assert!(crate::readiness::stage_runs_codex(&c.substrate, &c.model), "{name}: every Codex stage runs codex");
-                    }
-                }
+            let api = lineup(ConnectionId::OpenaiKey, &stages, &cat, &none, None).unwrap();
+            let cli = lineup(ConnectionId::Codex, &stages, &cat, &none, None).unwrap();
+            assert_eq!((api.len(), cli.len()), (stages.len(), stages.len()));
+            for ((s, a), c) in stages.iter().zip(&api).zip(&cli) {
+                let tier = Tier::of(&cat.tags_of(&s.model));
+                let want = if tier == Tier::Fast { &fast } else { &balanced };
+                assert_eq!((&a.model, a.substrate.as_str()), (want, "api"), "{name} stage {}: the tier's tag default", s.position);
+                // Codex: its fast stages take the nearest tier's default it lists.
+                assert_eq!((&c.model, c.substrate.as_str()), (&balanced, "cli"), "{name} stage {}", s.position);
+                assert!(crate::readiness::stage_runs_codex(&c.substrate, &c.model), "{name}: every Codex stage runs codex");
             }
         }
         // A stage already on an OpenAI model keeps it.
@@ -2032,11 +2458,54 @@ mod tests {
         // A Settings tier on another provider's model doesn't fit.
         let wrong: HashMap<String, String> = [("strong".to_string(), "claude-opus-x".to_string())].into_iter().collect();
         assert_eq!(lineup(ConnectionId::OpenaiKey, &strong, &cat, &wrong, Some("gpt-small")).unwrap()[0].model, "gpt-small", "then the pick");
-        // Codex never takes a model its CLI doesn't run.
+        // Codex never takes a model its CLI doesn't run, nor a default its
+        // catalog doesn't list (none here).
         let custom = [LineupStage { position: 3, model: "my-finetune".into() }];
         assert_eq!(lineup(ConnectionId::OpenaiKey, &custom, &cat, &HashMap::new(), None).unwrap()[0].model, "my-finetune");
-        assert_eq!(lineup(ConnectionId::Codex, &custom, &cat, &HashMap::new(), None).unwrap()[0].model, "gpt-mid");
+        assert_eq!(
+            lineup(ConnectionId::Codex, &custom, &cat, &HashMap::new(), None),
+            Err(LineupError::NoModel { position: 3, tier: Tier::Balanced })
+        );
         assert!(LineupError::NoModel { position: 0, tier: Tier::Strong }.message().contains("stage 1's strong tier"));
+    }
+
+    #[test]
+    fn settings_tiers_win_over_the_tag_defaults_and_codex_steps_to_a_tier_it_lists() {
+        // `gpt-small-x` and `gpt-big-x` are missing from the Codex CLI's
+        // catalog; `gpt-6.1-terra` and `gpt-5.5` are in it.
+        let cat = Fake(vec![
+            ("anthropic", "claude-small", vec!["fast"]),
+            ("anthropic", "claude-big", vec!["most capable"]),
+            ("openai", "gpt-small-x", vec!["fast"]),
+            ("openai", "gpt-big-x", vec!["most capable"]),
+            ("openai", "gpt-vision-x", vec!["balanced"]),
+            ("openai", "gpt-6.1-terra", vec!["balanced"]),
+            ("openai", "gpt-5.5", vec!["coding"]),
+        ]);
+        assert!(!codex_lists("gpt-small-x") && !codex_lists("gpt-big-x") && !codex_lists("gpt-vision-x"));
+        assert!(codex_lists("gpt-6.1-terra") && codex_lists("gpt-5.5"));
+        let fast = [LineupStage { position: 0, model: "claude-small".into() }];
+        let strong = [LineupStage { position: 1, model: "claude-big".into() }];
+        let model = |conn, stages: &[LineupStage], tiers: &HashMap<String, String>| lineup(conn, stages, &cat, tiers, None).unwrap()[0].model.clone();
+        let none = HashMap::new();
+
+        // The defaults: the first builtin each tier's tags mark.
+        assert_eq!(model(ConnectionId::OpenaiKey, &fast, &none), "gpt-small-x");
+        assert_eq!(model(ConnectionId::OpenaiKey, &strong, &none), "gpt-big-x");
+        // Codex: the first one its CLI lists (past `gpt-vision-x`), and a tier
+        // with none takes the nearest tier's.
+        assert_eq!(model(ConnectionId::Codex, &fast, &none), "gpt-6.1-terra");
+        assert_eq!(model(ConnectionId::Codex, &strong, &none), "gpt-6.1-terra");
+
+        // Settings › Models' tier wins when it is a model of the provider…
+        let tiers: HashMap<String, String> =
+            [("fast", "gpt-5.5"), ("strong", "claude-big")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(model(ConnectionId::OpenaiKey, &fast, &tiers), "gpt-5.5");
+        assert_eq!(model(ConnectionId::Codex, &fast, &tiers), "gpt-5.5");
+        // …and is passed over when it isn't.
+        assert_eq!(model(ConnectionId::OpenaiKey, &strong, &tiers), "gpt-big-x");
+        // A Claude connection keeps a stage already on a Claude model.
+        assert_eq!(model(ConnectionId::AnthropicKey, &strong, &tiers), "claude-big");
     }
 
     #[test]
@@ -2078,5 +2547,169 @@ mod tests {
         assert_eq!(est.unpriced_stages, stages.len());
         assert_eq!(est.unpriced_models, ["my-own-model"]);
         assert!(est.per_stage.iter().all(|s| s.low_usd.is_none() && s.high_usd.is_none()), "unknown, never $0");
+    }
+
+    #[test]
+    fn a_keyed_servers_model_is_unpriced_in_the_estimate_and_a_keyless_local_ones_free() {
+        use crate::orchestrator::cost::{estimate_run, StagePlan, TokenSample};
+        use crate::token_engine::{prices_in, ModelPrices};
+        // The form's two kinds of server: one given a key, whose prices
+        // Octopush doesn't know (off this Mac, or a gateway on it), and a
+        // keyless one on this Mac, which is free.
+        let keyed = compatible_plan("https://api.example.com/v1", true, "my-model", &[]).unwrap();
+        let gateway = compatible_plan("http://127.0.0.1:4000/v1", true, "gw-model", &[]).unwrap();
+        let on_mac = compatible_plan("http://localhost:1234/v1", false, "local-model", &[]).unwrap();
+        let mut map = builtin_providers();
+        for plan in [&keyed, &gateway, &on_mac] {
+            let p = compatible_provider(plan);
+            assert_eq!(p.models[0].unpriced, !plan.local, "{}", plan.name);
+            map.insert(p.name.clone(), p);
+        }
+        let router = ProviderRouter::from_map(map);
+        assert_eq!(prices_in(Some(&router), "my-model"), None, "no price, never $0");
+        assert_eq!(prices_in(Some(&router), "gw-model"), None);
+        assert_eq!(prices_in(Some(&router), "local-model"), Some(ModelPrices::FREE));
+        let price = |m: &str| prices_in(Some(&router), m);
+        let stages = crew("Feature Factory");
+        let estimate = |model: &str| {
+            let plan: Vec<StagePlan> = lineup(ConnectionId::Compatible, &stages, &builtin(), &HashMap::new(), Some(model))
+                .unwrap()
+                .iter()
+                .map(|c| StagePlan {
+                    position: c.position,
+                    role: "implement".into(),
+                    effort: None,
+                    model: c.model.clone(),
+                    samples: vec![],
+                    prior: TokenSample { input: 4000, output: 1000, ..Default::default() },
+                })
+                .collect();
+            estimate_run(&plan, &price, None)
+        };
+        let est = estimate("my-model");
+        assert_eq!(est.unpriced_stages, stages.len());
+        assert_eq!(est.unpriced_models, ["my-model"]);
+        assert!(est.per_stage.iter().all(|s| s.low_usd.is_none() && s.high_usd.is_none()), "unpriced, never $0");
+        let free = estimate("local-model");
+        assert_eq!(free.unpriced_stages, 0);
+        assert!(free.per_stage.iter().all(|s| s.low_usd == Some(0.0) && s.high_usd == Some(0.0)), "free, and priced as such");
+    }
+
+    #[test]
+    fn the_form_never_adds_a_model_another_provider_lists() {
+        let list = crate::provider_router::default_providers_list();
+        // A builtin id, in any case: the added server would take an OpenAI
+        // (or Claude, or DeepSeek) key's calls for it, at no price.
+        for (id, owner) in [("gpt-4o", "openai"), (" GPT-4o ", "openai"), ("claude-sonnet-5-5", "anthropic"), ("deepseek-chat", "deepseek")] {
+            let err = compatible_model_free(&list, id).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "Octopush already has a model named {}, from {owner}, and a second by that name would take its calls. Add this server in Settings › Models instead.",
+                    id.trim()
+                )
+            );
+        }
+        // A builtin still counts when the stored list lacks its provider.
+        let without: Vec<ProviderConfig> = list.iter().filter(|p| p.name != "openai").cloned().collect();
+        assert!(compatible_model_free(&without, "gpt-4o").unwrap_err().contains("from openai"));
+        // So does a model a provider the user added lists.
+        let mut mine = list.clone();
+        mine.push(compatible_provider(&compatible_plan("https://api.example.com/v1", true, "my-model", &[]).unwrap()));
+        assert!(compatible_model_free(&mine, "my-model").unwrap_err().contains("from example.com"));
+        assert_eq!(compatible_model_free(&mine, "my-other-model"), Ok(()));
+        assert_eq!(compatible_model_free(&mine, "  "), Ok(()), "the plan says a model is missing");
+        // Refused, the builtin keeps its calls and its price.
+        let router = ProviderRouter::from_map(mine.into_iter().map(|p| (p.name.clone(), p)).collect());
+        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "openai");
+        assert!(crate::token_engine::prices_in(Some(&router), "gpt-4o").is_some_and(|p| p.input_per_m > 0.0));
+    }
+
+    // ─── An OpenAI-compatible server, added from the panel ────────────────
+
+    #[test]
+    fn a_compatible_server_takes_a_key_only_over_https_or_on_this_mac() {
+        let none: Vec<String> = Vec::new();
+        let plan = compatible_plan(" https://api.example.com/v1/ ", true, " my-model ", &none).unwrap();
+        assert_eq!(
+            plan,
+            CompatiblePlan { name: "example.com".into(), base: "https://api.example.com/v1".into(), local: false, model: "my-model".into() }
+        );
+        // On this Mac: with no key it is local; with one, the key may go there over http.
+        let local = compatible_plan("http://localhost:1234/v1", false, "qwen", &none).unwrap();
+        assert_eq!((local.name.as_str(), local.local), ("localhost-1234", true));
+        let keyed = compatible_plan("http://127.0.0.1:8000/v1", true, "qwen", &none).unwrap();
+        assert_eq!((keyed.name.as_str(), keyed.local), ("localhost-8000", false));
+        assert!(compatible_plan("http://[::1]:8080", false, "qwen", &none).is_ok());
+        // A `*.localhost` name goes where DNS sends it: off this Mac, so it
+        // takes no key over http and isn't keyless either.
+        assert!(compatible_plan("http://x.localhost:8080/v1", true, "qwen", &none).unwrap_err().contains("only over https, or to this Mac"));
+        assert!(compatible_plan("http://x.localhost:8080/v1", false, "qwen", &none).unwrap_err().contains("needs its API key"));
+
+        let refused = |base: &str, key: bool, model: &str| compatible_plan(base, key, model, &none).unwrap_err();
+        assert!(refused("http://gpu-box.example:8000/v1", true, "m").contains("only over https, or to this Mac"));
+        assert!(refused("https://api.example.com/v1", false, "m").contains("needs its API key"));
+        assert!(refused("http://gpu-box.example:8000/v1", false, "m").contains("needs its API key"));
+        assert!(refused("", true, "m").contains("base URL"));
+        for bad in ["api.example.com/v1", "ftp://example.com", "https://", "file:///tmp/x"] {
+            assert!(refused(bad, true, "m").contains("starts with https://"), "{bad}");
+        }
+        assert!(refused("https://user:pass@api.example.com/v1", true, "m").contains("not in the URL"));
+        assert!(refused("https://api.example.com/v1?api_key=x", true, "m").contains("no ? or #"));
+        assert!(refused("https://api.example.com/v1", true, "  ").contains("Name the model"));
+    }
+
+    #[test]
+    fn a_compatible_servers_name_is_unique_and_never_a_builtin() {
+        let taken = vec!["example.com".to_string(), "EXAMPLE.COM-2".to_string()];
+        assert_eq!(compatible_plan("https://api.example.com/v1", true, "m", &taken).unwrap().name, "example.com-3");
+        assert_eq!(compatible_plan("https://gw.example.com:8443/v1", true, "m", &[]).unwrap().name, "gw.example.com-8443");
+        // A host that is only `api.` keeps it; a builtin's name is never taken.
+        assert_eq!(compatible_plan("https://api.internal/v1", true, "m", &[]).unwrap().name, "api.internal");
+        assert_eq!(compatible_plan("https://ollama/v1", true, "m", &[]).unwrap().name, "ollama-2");
+        let plan = compatible_plan("http://localhost:1234/v1", false, "qwen2.5-coder:7b", &[]).unwrap();
+        let p = compatible_provider(&plan);
+        assert_eq!((p.protocol.as_str(), p.enabled, p.local, p.api_key_env.as_str()), ("openai-compatible", true, true, ""));
+        assert_eq!(p.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["qwen2.5-coder:7b"]);
+        crate::provider_router::validate_providers(&[p]).unwrap();
+    }
+
+    #[test]
+    fn a_compatible_provider_takes_a_key_check_where_its_calls_go() {
+        // The key check is built from the provider the form adds, so it goes
+        // only where its calls will.
+        let plan = compatible_plan("https://api.example.com/v1", true, "m", &[]).unwrap();
+        let list = vec![compatible_provider(&plan)];
+        let target = key_target(&list, &HashMap::new(), &plan.name).unwrap();
+        assert_eq!(models_url(&target.protocol, &target.base), "https://api.example.com/v1/models");
+        // A local one takes no key.
+        let plan = compatible_plan("http://localhost:1234/v1", false, "m", &[]).unwrap();
+        assert!(key_target(&[compatible_provider(&plan)], &HashMap::new(), &plan.name).is_err());
+    }
+
+    #[test]
+    fn a_chosen_model_is_listed_once_so_its_stages_route() {
+        let mut list = crate::provider_router::default_providers_list();
+        let before = list.iter().find(|p| p.name == "ollama").unwrap().models.len();
+        assert_eq!(list_model(&mut list, "ollama", "mistral-small:24b"), Ok(true));
+        assert_eq!(list_model(&mut list, "ollama", "mistral-small:24b"), Ok(false), "already listed");
+        assert_eq!(list_model(&mut list, "ollama", "  "), Ok(false));
+        assert_eq!(list_model(&mut list, "no-such-provider", "m"), Ok(false));
+        // Never an id another provider lists, in any case: the two would take
+        // each other's calls (and an OpenAI key's gpt-4o stages would run free).
+        for id in ["gpt-4o", "GPT-4o", "deepseek-chat"] {
+            let err = list_model(&mut list, "ollama", id).unwrap_err();
+            assert!(err.starts_with(&format!("Octopush already has a model named {id}, from ")), "{err}");
+        }
+        let ollama = list.iter().find(|p| p.name == "ollama").unwrap();
+        assert_eq!(ollama.models.len(), before + 1);
+        let added = ollama.models.last().unwrap();
+        assert_eq!((added.id.as_str(), added.input_cost_per_m, added.supports_tools), ("mistral-small:24b", 0.0, true));
+        assert!(!added.unpriced, "a model on Ollama is free, and priced as such");
+        crate::provider_router::validate_providers(&list).unwrap();
+        // Without it, the builtin catalog couldn't place it (not even by its
+        // base name, as it places `qwen2.5-coder:7b`).
+        let base = crate::token_engine::normalize_model_id("mistral-small:24b");
+        assert!(!builtin_providers().values().any(|p| p.models.iter().any(|m| m.id == base)), "{base}");
     }
 }

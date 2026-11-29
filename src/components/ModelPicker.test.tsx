@@ -290,6 +290,28 @@ describe("ModelPicker", () => {
     // The per-million rate shape ($X/$Y · Nk ctx) is what we DO render.
     expect(screen.getAllByText(/\$\d+\/\$\d+ · \d+k ctx/i).length).toBeGreaterThan(0);
   });
+
+  it("says unpriced for a model Octopush has no price for, never free (#1319 C3)", async () => {
+    listProvidersMock.mockResolvedValue([
+      ...twoProviders,
+      {
+        name: "example.com",
+        enabled: true,
+        models: [
+          { id: "my-model", displayName: "my-model", inputCostPerM: 0, outputCostPerM: 0, maxContext: 200000, supportsVision: false, supportsTools: true, unpriced: true },
+        ],
+        apiBase: "https://api.example.com/v1",
+        apiKeyEnv: "",
+        protocol: "openai-compatible",
+        local: false,
+      },
+    ]);
+    render(<ModelPicker activeModel="claude-opus-4-6" onSelectModel={vi.fn()} />);
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: /Opus 4\.6/i }));
+    expect(screen.getByText("unpriced · 200k ctx")).toBeInTheDocument();
+    expect(screen.queryByText(/free\/free/)).not.toBeInTheDocument();
+  });
 });
 
 describe("ModelPicker dropdown escapes clipping containers", () => {

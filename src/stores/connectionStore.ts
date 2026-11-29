@@ -3,6 +3,7 @@ import {
   ipc,
   type ActiveConnection,
   type CliConnect,
+  type CompatibleAdded,
   type ConnectionId,
   type Connections,
   type KeyCheck,
@@ -13,6 +14,7 @@ import { saveProviderKey } from "../lib/providerKey";
 import { resetClaudeCliVersionCache } from "../lib/claudeCli";
 import { lineupPrefill } from "../lib/connections";
 import { pushToast } from "../components/Toasts";
+import { useProvidersStore } from "./providersStore";
 
 /** The key connection that stores each builtin provider's key. */
 export const KEY_CONNECTION: Record<KeyProvider, ConnectionId> = {
@@ -64,6 +66,10 @@ interface ConnectionState {
   connectKey: (provider: KeyProvider, key: string) => Promise<KeyCheck>;
   /** Choose a key, local or added connection (with its one model), or forget the choice. */
   choose: (id: ConnectionId | null, model?: string | null) => Promise<void>;
+  /** The OpenAI-compatible form: the backend checks the key (if any), adds
+   *  the server as a provider running `model` unless the key was refused,
+   *  and chooses it. A form the backend refuses rejects with its reason. */
+  addCompatible: (baseUrl: string, key: string | null, model: string) => Promise<CompatibleAdded>;
 }
 
 // Detections can overlap (mount, then Check again); only the latest may write.
@@ -186,9 +192,22 @@ export const useConnectionStore = create<ConnectionState>()((set, get) => {
 
     choose: async (id, model = null) => {
       await ipc.chooseConnection(id, model);
+      // An Ollama model the catalog lacked was just added to it.
+      if (id === "ollama") void useProvidersStore.getState().refresh();
       await get().detect();
       if (id && get().ready) set({ connectedAt: Date.now() });
     },
+
+    addCompatible: (baseUrl, key, model) =>
+      asClick("compatible", async () => {
+        const result = await ipc.addCompatibleConnection(baseUrl, key, model);
+        if (result.saved) {
+          // The provider list changed under Settings › Models and the Other row.
+          await useProvidersStore.getState().refresh();
+          await get().detect();
+        }
+        return result;
+      }, (r) => r.saved),
   };
 });
 
