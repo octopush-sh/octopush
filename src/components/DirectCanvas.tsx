@@ -16,6 +16,8 @@ import { RunLedger } from "./RunLedger";
 import { BriefModal } from "./BriefModal";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { nextStages } from "../lib/gateComments";
+import { runAtEnd } from "../lib/resultCard";
+import { DirectResult } from "./direct/DirectResult";
 
 interface Props {
   active: boolean;
@@ -84,6 +86,25 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
     watchedStage.current = { stageId, status };
   }, [selectedStageId, detail, viewedId, selectStage]); // eslint-disable-line react-hooks/exhaustive-deps -- stages derives from detail
 
+  // The result card (#1321): once the run is at its end, the focus pane shows
+  // it unless a stage is picked. It takes the focus (its title, never a CTA)
+  // only when the end comes while the canvas is on screen, and its foot's
+  // CTA when the run completes there.
+  const atEnd = runAtEnd(detail?.run, stages);
+  const wasAtEnd = useRef<{ runId: string | null; atEnd: boolean; status: string | null }>({ runId: null, atEnd: false, status: null });
+  const [revealFocus, setRevealFocus] = useState<{ title: boolean; next: boolean }>({ title: false, next: false });
+  useEffect(() => {
+    const prev = wasAtEnd.current;
+    const runId = detail?.run?.id ?? null;
+    const status = detail?.run?.status ?? null;
+    const same = prev.runId === runId && runId !== null;
+    setRevealFocus({
+      title: same && active && !prev.atEnd && atEnd,
+      next: same && active && prev.status !== "completed" && status === "completed",
+    });
+    wasAtEnd.current = { runId, atEnd, status };
+  }, [atEnd, detail?.run?.id, detail?.run?.status, active]);
+
   // Key the builder on its target so switching which pipeline is edited
   // remounts the canvas (its node/edge state is seeded once on mount).
   const canvasKey =
@@ -119,6 +140,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
       null;
     const shownStageId = selectedStageId ?? activeStage?.id ?? null;
     const shownStage = stages.find((s) => s.id === shownStageId) ?? null;
+    const showResult = atEnd && !selectedStageId;
 
     const runningStage = stages.find((s) => s.status === "running") ?? null;
     // Law 2 — one beacon per canvas: decision CTA → running card → calm.
@@ -199,20 +221,35 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
         <div className="border-b border-octo-hairline bg-octo-panel px-4 py-2">
           <RunFlow
             stages={stages}
-            selectedStageId={shownStageId}
+            selectedStageId={showResult ? null : shownStageId}
             beaconStageId={anchor?.kind === "stage" ? anchor.stageId : null}
             runAborted={run.status === "aborted"}
-            onSelectStage={(id) => selectStage(run.id, id)}
+            // At the run's end, picking the stage on show again goes back to
+            // the result card.
+            onSelectStage={(id) => selectStage(run.id, atEnd && id === selectedStageId ? null : id)}
           />
         </div>
-        <StageFocus
-          stage={shownStage}
-          workspacePath={workspacePath}
-          run={run}
-          runBlocked={blockedStage !== null}
-          onUpdateStage={(patch) => (shownStage ? updateStage(run.id, shownStage.id, patch) : Promise.resolve())}
-          onRerunFromStage={(patch) => (shownStage ? rerunFromStage(run.id, shownStage.id, patch) : Promise.resolve())}
-        />
+        <FadeSwap swapKey={showResult ? "result" : "stage"} className="flex min-h-0 flex-1 flex-col">
+          {showResult ? (
+            <DirectResult
+              run={run}
+              stages={stages}
+              workspaceId={workspaceId}
+              workspacePath={workspacePath}
+              focusTitle={revealFocus.title}
+              focusNext={revealFocus.next}
+            />
+          ) : (
+            <StageFocus
+              stage={shownStage}
+              workspacePath={workspacePath}
+              run={run}
+              runBlocked={blockedStage !== null}
+              onUpdateStage={(patch) => (shownStage ? updateStage(run.id, shownStage.id, patch) : Promise.resolve())}
+              onRerunFromStage={(patch) => (shownStage ? rerunFromStage(run.id, shownStage.id, patch) : Promise.resolve())}
+            />
+          )}
+        </FadeSwap>
         <RunLedger run={run} stages={stages} />
         <RunControlBar
           run={run}

@@ -23,6 +23,9 @@
 //! - It refuses a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`,
 //!   so a page elsewhere can't reach it through a name that resolves here
 //!   (DNS rebinding).
+//! - A page asked for with [`WINDOW_QUERY`] (the result card's window, #1321)
+//!   is served under [`FRAMED_CSP`]: it runs no script and loads nothing but
+//!   its own folder's styles, images, fonts and media, whatever frames it.
 //!
 //! Std only but for the two name lists, so its confinement can be tested on its own.
 
@@ -298,6 +301,28 @@ pub struct Request {
     /// `HEAD`: the headers, no body.
     pub head_only: bool,
     pub target: String,
+    /// Asked for with [`WINDOW_QUERY`]: a page is served under [`FRAMED_CSP`].
+    pub framed: bool,
+}
+
+/// The query the result card's window (#1321) asks for a page with. The page
+/// is then served under [`FRAMED_CSP`], so the policy comes from this server,
+/// not from the page or the frame around it.
+pub const WINDOW_QUERY: &str = "octopush-window=1";
+
+/// The policy a page is served under in the result card's window: the
+/// response sandboxes itself (no scripts, forms, popups or navigation of
+/// other frames; its own origin kept, so its own styles and images load past
+/// `Cross-Origin-Resource-Policy: same-origin`), and it loads styles, images,
+/// fonts and media from this server only. No script, fetch, frame, object,
+/// worker or form target is allowed anywhere.
+pub const FRAMED_CSP: &str = "sandbox allow-same-origin; default-src 'none'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; font-src 'self' data:; media-src 'self'; form-action 'none'; base-uri 'none'";
+
+/// Whether a request target's query asks for the window's policy. Pure.
+pub fn framed(target: &str) -> bool {
+    let query = target.split('#').next().unwrap_or("").split_once('?').map(|(_, q)| q).unwrap_or("");
+    query.split('&').any(|part| part == WINDOW_QUERY)
 }
 
 /// Read a request's head (`GET`/`HEAD`, HTTP/1.x, a `Host` naming this
@@ -333,7 +358,7 @@ pub fn parse_request(head: &str, port: u16) -> Result<Request, u16> {
     if !host.is_some_and(ours) {
         return Err(421);
     }
-    Ok(Request { head_only, target: target.to_string() })
+    Ok(Request { head_only, target: target.to_string(), framed: framed(target) })
 }
 
 fn reason(status: u16) -> &'static str {
@@ -434,11 +459,21 @@ fn handle(mut stream: TcpStream, root: &Path, port: u16) -> io::Result<()> {
     // page's relative links resolve inside it. Built from the checked
     // segments, so it always starts with exactly one `/`.
     if matches!(found, Found::Index(_)) && !path_of(&request.target).ends_with('/') {
-        let location = format!("/{}/", segments.iter().map(|s| percent_encode(s)).collect::<Vec<_>>().join("/"));
+        let mut location = format!("/{}/", segments.iter().map(|s| percent_encode(s)).collect::<Vec<_>>().join("/"));
+        // The window's page keeps its policy past the redirect.
+        if request.framed {
+            location = format!("{location}?{WINDOW_QUERY}");
+        }
         return answer(&mut stream, 301, head_only, &[("Location", location)]);
     }
     let Some((file, length)) = open_confined(root, found.path()) else { return answer(&mut stream, 404, head_only, &[]) };
-    stream.write_all(head_of(200, content_type(found.path()), length, &[]).as_bytes())?;
+    let kind = content_type(found.path());
+    let window: Vec<(&str, String)> = if request.framed && kind.starts_with("text/html") {
+        vec![("Content-Security-Policy", FRAMED_CSP.to_string()), ("X-DNS-Prefetch-Control", "off".to_string())]
+    } else {
+        Vec::new()
+    };
+    stream.write_all(head_of(200, kind, length, &window).as_bytes())?;
     if !head_only {
         io::copy(&mut file.take(length), &mut stream)?;
     }
@@ -702,9 +737,11 @@ mod tests {
     #[test]
     fn only_get_and_head_for_this_host_are_answered() {
         let ok = "GET /a.html HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n\r\n";
-        assert_eq!(parse_request(ok, 40000), Ok(Request { head_only: false, target: "/a.html".into() }));
+        assert_eq!(parse_request(ok, 40000), Ok(Request { head_only: false, target: "/a.html".into(), framed: false }));
         let head = "HEAD / HTTP/1.1\r\nhost: LOCALHOST:40000\r\n\r\n";
-        assert_eq!(parse_request(head, 40000), Ok(Request { head_only: true, target: "/".into() }));
+        assert_eq!(parse_request(head, 40000), Ok(Request { head_only: true, target: "/".into(), framed: false }));
+        let window = "GET /?octopush-window=1 HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n\r\n";
+        assert_eq!(parse_request(window, 40000), Ok(Request { head_only: false, target: "/?octopush-window=1".into(), framed: true }));
         assert_eq!(parse_request("POST / HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n\r\n", 40000), Err(405));
         assert_eq!(parse_request("GET / HTTP/1.1\r\nHost: evil.example:40000\r\n\r\n", 40000), Err(421));
         assert_eq!(parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:40001\r\n\r\n", 40000), Err(421));
@@ -713,6 +750,22 @@ mod tests {
         assert_eq!(parse_request(twice, 40000), Err(400));
         assert_eq!(parse_request("GET / SPDY/3\r\nHost: 127.0.0.1:40000\r\n\r\n", 40000), Err(400));
         assert_eq!(parse_request("GET  / HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n\r\n", 40000), Err(400));
+    }
+
+    #[test]
+    fn only_the_exact_window_query_asks_for_the_window_policy() {
+        assert!(framed("/?octopush-window=1"));
+        assert!(framed("/site/a.html?x=2&octopush-window=1#top"));
+        assert!(!framed("/"));
+        assert!(!framed("/octopush-window=1"));
+        assert!(!framed("/?octopush-window=0"));
+        assert!(!framed("/?octopush-window=1x"));
+        assert!(!framed("/#?octopush-window=1"));
+        // The policy runs nothing and loads nothing from anywhere else.
+        assert!(FRAMED_CSP.starts_with("sandbox allow-same-origin;"), "{FRAMED_CSP}");
+        assert!(!FRAMED_CSP.contains("allow-scripts") && !FRAMED_CSP.contains("script-src"), "{FRAMED_CSP}");
+        assert!(FRAMED_CSP.contains("default-src 'none'") && FRAMED_CSP.contains("form-action 'none'"), "{FRAMED_CSP}");
+        assert!(!FRAMED_CSP.contains('*') && !FRAMED_CSP.contains("http"), "{FRAMED_CSP}");
     }
 
     #[test]
@@ -757,6 +810,17 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 OK") && head.contains("Content-Length: 14") && head.ends_with("\r\n\r\n"), "{head}");
         let folder = req("GET /sub?x=1 HTTP/1.1");
         assert!(folder.starts_with("HTTP/1.1 301") && folder.contains("Location: /sub/\r\n"), "{folder}");
+        // The result card's window: the page is served under the window's
+        // policy, and keeps it past a folder's redirect.
+        let framed_page = req("GET /?octopush-window=1 HTTP/1.1");
+        assert!(framed_page.starts_with("HTTP/1.1 200 OK"), "{framed_page}");
+        assert!(framed_page.contains(&format!("Content-Security-Policy: {FRAMED_CSP}\r\n")), "{framed_page}");
+        assert!(framed_page.contains("X-DNS-Prefetch-Control: off\r\n") && framed_page.ends_with("<h1>hello</h1>"), "{framed_page}");
+        let framed_folder = req("GET /sub?octopush-window=1 HTTP/1.1");
+        assert!(framed_folder.contains("Location: /sub/?octopush-window=1\r\n"), "{framed_folder}");
+        // A script or a stylesheet asked for by the window's page keeps its own headers.
+        let framed_script = req("GET /app.js?octopush-window=1 HTTP/1.1");
+        assert!(framed_script.starts_with("HTTP/1.1 200") && !framed_script.contains("Content-Security-Policy"), "{framed_script}");
 
         assert!(req("GET /../secret.txt HTTP/1.1").starts_with("HTTP/1.1 400"));
         assert!(req("GET /%2e%2e/secret.txt HTTP/1.1").starts_with("HTTP/1.1 400"));

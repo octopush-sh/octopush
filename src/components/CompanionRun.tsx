@@ -1,7 +1,7 @@
 import { useRef } from "react";
 import { GitCompare, Maximize2 } from "lucide-react";
 import type { FileChange, GitStatus, SessionUsage } from "../lib/types";
-import { useTerminalsStore } from "../stores/terminalsStore";
+import { runBuildEndedAt, useTerminalsStore } from "../stores/terminalsStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useSessionUsage } from "../hooks/useSessionUsage";
 import { useMissionLogbook } from "../hooks/useMissionLogbook";
@@ -23,11 +23,15 @@ import { ContextMeter, contextTone } from "./ContextMeter";
 import { usd } from "./CompanionContext";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { Reveal } from "./primitives/Reveal";
+import { ResultCard } from "./ResultCard";
+import { FadeSwap } from "./primitives/FadeSwap";
 
 export type { CommitsAhead };
 
 interface Props {
   workspaceId: string;
+  /** The workspace's folder (the result card's "Open the folder"). */
+  workspacePath?: string;
   /** The workspace's git status, from App's own poll (Review reads the same). */
   gitStatus: GitStatus | null;
   /** Lines added and removed per uncommitted file, from the working diff App
@@ -60,6 +64,7 @@ interface Props {
  */
 export function CompanionRun({
   workspaceId,
+  workspacePath,
   gitStatus,
   changeStats = NO_CHANGE_STATS,
   ahead = null,
@@ -75,6 +80,7 @@ export function CompanionRun({
       <div className="flex flex-col">
         <ChangesSection
           workspaceId={workspaceId}
+          workspacePath={workspacePath}
           gitStatus={gitStatus}
           stats={changeStats}
           ahead={ahead}
@@ -203,6 +209,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
 
 function ChangesSection({
   workspaceId,
+  workspacePath,
   gitStatus,
   stats,
   ahead: aheadOfBase,
@@ -210,6 +217,7 @@ function ChangesSection({
   onReadDiff,
 }: {
   workspaceId: string;
+  workspacePath?: string;
   gitStatus: GitStatus | null;
   stats: ChangeStats;
   ahead: CommitsAhead | null;
@@ -225,6 +233,10 @@ function ChangesSection({
   const more = files.length - rows.length;
   // Review has something to read: the working diff, or what was committed.
   const readable = files.length > 0 || !!ahead;
+  // A Run session ended a build and left something to look at: the result
+  // card (#1321) takes the place of the section's two links.
+  const endedAt = useTerminalsStore((s) => runBuildEndedAt(s.terminalsByWs[workspaceId]));
+  const card = endedAt != null && readable;
 
   return (
     <CompanionSection
@@ -271,30 +283,44 @@ function ChangesSection({
             </span>
           </div>
         )}
-        <div className="mt-2.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          {readable && onReadDiff && (
-            <button
-              type="button"
-              onClick={onReadDiff}
-              data-tour="companion-run-read-diff"
-              title="Open Review"
-              className="octo-fade-in rounded font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
-              Read the diff
-            </button>
+        <FadeSwap swapKey={card ? `card:${endedAt}` : "links"}>
+          {card ? (
+            <div className="mt-2.5">
+              <ResultCard
+                workspaceId={workspaceId}
+                workspacePath={workspacePath ?? ""}
+                variant="compact"
+                files={files.length > 0 ? files.length : null}
+                onReadDiff={onReadDiff}
+              />
+            </div>
+          ) : (
+            <div className="mt-2.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+              {readable && onReadDiff && (
+                <button
+                  type="button"
+                  onClick={onReadDiff}
+                  data-tour="companion-run-read-diff"
+                  title="Open Review"
+                  className="octo-fade-in rounded font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                >
+                  Read the diff
+                </button>
+              )}
+              {/* What the workspace builds, run or previewed (#1310). Sage, so
+                  the section keeps one brass link. */}
+              <button
+                type="button"
+                onClick={() => useRunRecipeStore.getState().open(workspaceId)}
+                data-tour="companion-run-open-it"
+                title="Run or preview what this workspace builds"
+                className="octo-fade-in rounded font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              >
+                Open it
+              </button>
+            </div>
           )}
-          {/* What the workspace builds, run or previewed (#1310). Sage, so
-              the section keeps one brass link. */}
-          <button
-            type="button"
-            onClick={() => useRunRecipeStore.getState().open(workspaceId)}
-            data-tour="companion-run-open-it"
-            title="Run or preview what this workspace builds"
-            className="octo-fade-in rounded font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
-            Open it
-          </button>
-        </div>
+        </FadeSwap>
       </div>
     </CompanionSection>
   );

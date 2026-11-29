@@ -641,10 +641,66 @@ pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectI
     }
 }
 
+/// What a recent project's kept recipe opens as (#1321): the workspace that
+/// keeps it, its kind and when it was chosen (Unix seconds, when known).
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptRecipe {
+    pub workspace_id: String,
+    pub kind: crate::run_recipe::RecipeKind,
+    pub kept_at: Option<u64>,
+}
+
+/// A project on the Welcome screen's Recent list: the project, and the
+/// recipe it keeps, if any.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProject {
+    #[serde(flatten)]
+    pub info: ProjectInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<KeptRecipe>,
+}
+
+/// How many recent projects are looked at for a kept recipe: the ones the
+/// Welcome screen shows.
+const RECENT_RECIPE_PROBES: usize = 5;
+
 #[tauri::command]
-pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<ProjectInfo>> {
+pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<RecentProject>> {
     let rows = state.db.lock().list_projects()?;
-    Ok(rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect())
+    let infos: Vec<ProjectInfo> = rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect();
+    // For the first few: the first workspace of each that keeps a recipe the
+    // user chose here, with its confirmation and when it was chosen.
+    let mut probes: Vec<Option<(String, std::path::PathBuf, String, Option<u64>)>> = Vec::new();
+    {
+        let db = state.db.lock();
+        for info in infos.iter().take(RECENT_RECIPE_PROBES) {
+            let workspaces = db.list_workspaces(&info.id).unwrap_or_default();
+            let probe = workspaces.into_iter().find_map(|w| {
+                let confirmed = db.meta_get(&crate::run_recipe::confirmed_key(&w.id)).ok().flatten()?;
+                let at = db.meta_get(&crate::run_recipe::kept_at_key(&w.id)).ok().flatten().and_then(|v| v.parse::<u64>().ok());
+                let folder = recipe_folder(&db, &w.id).ok()?;
+                Some((w.id, folder, confirmed, at))
+            });
+            probes.push(probe);
+        }
+    }
+    // Reading each recipe and what it runs touches the disk: off the async thread.
+    let kept: Vec<Option<KeptRecipe>> = tokio::task::spawn_blocking(move || {
+        probes
+            .into_iter()
+            .map(|probe| {
+                let (workspace_id, root, confirmed, kept_at) = probe?;
+                let recipe = crate::run_recipe::kept(&root, Some(confirmed.as_str()))?;
+                Some(KeptRecipe { workspace_id, kind: recipe.kind, kept_at })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    let mut kept = kept.into_iter();
+    Ok(infos.into_iter().map(|info| RecentProject { info, recipe: kept.next().flatten() }).collect())
 }
 
 #[tauri::command]
@@ -1609,6 +1665,7 @@ pub async fn delete_workspace(
     state.chat.close_procs(&threads).await;
     stop_workspace_recipes(&workspace_id);
     let _ = state.db.lock().meta_delete(&crate::run_recipe::confirmed_key(&workspace_id));
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::kept_at_key(&workspace_id));
     let project_path = expand_tilde(&project_path);
     let is_main = worktree_path
         .as_deref()
@@ -8489,9 +8546,16 @@ pub async fn save_run_recipe(
         .map_err(AppError::Other)?
     };
     let key = crate::run_recipe::confirmed_key(&workspace_id);
-    let Some(kept) = kept else { return state.db.lock().meta_delete(&key) };
+    let at_key = crate::run_recipe::kept_at_key(&workspace_id);
+    let Some(kept) = kept else {
+        let db = state.db.lock();
+        let _ = db.meta_delete(&at_key);
+        return db.meta_delete(&key);
+    };
     let kept = serde_json::to_string(&kept).map_err(|e| AppError::Other(e.to_string()))?;
-    state.db.lock().meta_set(&key, &kept)
+    // When it was chosen, for the Welcome screen's Recent line (#1321).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    state.db.lock().meta_set_many(&[(key, kept), (at_key, now.to_string())])
 }
 
 /// Run a recipe the user confirmed: a static site on the preview server, a

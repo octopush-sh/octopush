@@ -379,6 +379,8 @@ export function ChatCanvas({
         ask={askById.get(ask) ?? ""}
         onRewind={setRewindAt}
         disabled={streaming || resolving}
+        resultCard={ask === lastUserId}
+        workspacePath={workspacePath}
       />
     );
   };

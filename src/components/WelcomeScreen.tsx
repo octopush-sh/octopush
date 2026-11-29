@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useProjectStore } from "../stores/projectStore";
+import { useRunRecipeStore } from "../stores/runRecipeStore";
 import type { ProjectInfo } from "../lib/types";
+import { keptWhen, opensAs } from "../lib/resultCard";
 import { OctoMark } from "./icons/OctoMark";
 import { GENESIS_LINK_CLASS, GenesisPrompt } from "./GenesisPrompt";
 
@@ -185,7 +187,7 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
               </div>
               <ul className="flex items-stretch gap-3">
                 {recent.slice(0, 5).map((project: ProjectInfo) => (
-                  <li key={project.id}>
+                  <li key={project.id} className="flex flex-col items-start">
                     <button
                       type="button"
                       onClick={() => open(project.path)}
@@ -205,6 +207,7 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
                         {project.name}
                       </span>
                     </button>
+                    {project.recipe && <RecentRecipe project={project} onOpen={open} />}
                   </li>
                 ))}
               </ul>
@@ -233,6 +236,37 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * A recent project's kept recipe (#1321): `kept yesterday · opens as a page`
+ * and **Open it**, which opens the project and runs that recipe through the
+ * "Open it" dialog, which runs it at once only while it is still the one the
+ * user chose (a static page serves at once) and otherwise asks, as always.
+ */
+function RecentRecipe({ project, onOpen }: { project: ProjectInfo; onOpen: (path: string) => Promise<void> }) {
+  const recipe = project.recipe;
+  if (!recipe) return null;
+  const openIt = async () => {
+    await onOpen(project.path);
+    if (useProjectStore.getState().current) useRunRecipeStore.getState().open(recipe.workspaceId, { beginKept: true });
+  };
+  return (
+    <div className="octo-fade-in -mt-1 flex items-baseline gap-2 pl-[50px] pr-3">
+      <span className="font-mono text-[10px] text-octo-mute">
+        {keptWhen(recipe.keptAt)} · opens as {opensAs(recipe.kind)}
+      </span>
+      <button
+        type="button"
+        onClick={() => void openIt()}
+        data-tour="welcome-recent-open-it"
+        title="Opens the project and runs the recipe you kept"
+        className="rounded font-serif text-[12px] text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+      >
+        Open it
+      </button>
     </div>
   );
 }
