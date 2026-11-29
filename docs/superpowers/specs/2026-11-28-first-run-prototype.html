@@ -1,0 +1,1125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Octopush first run · clickable prototype (#1310)</title>
+<!--
+  PROTOTYPE, NOT THE APP.
+
+  - Self-contained: no external requests. Spectral, Fraunces and JetBrains Mono are
+    bundled with the app, not with this file, so the token font stacks fall back to
+    whatever serif / mono this machine has.
+  - Token values in :root are copied from src/styles.css at main 62c88d2b.
+  - FAKE TIMING: every delay in the script (detection, the sign-in check, the four
+    boundary probes, stage durations, journal lines, cost ticks, the preview start)
+    is invented so the flow can be clicked through in about half a minute. A real
+    build takes minutes; real probes return in their own order and time.
+  - SAMPLE VALUES: versions, prices, estimates, ports, times, file names, journal
+    lines, the crew's notes and the savings figure are samples. In the app each one
+    comes from detect_connections, estimate_run_cost, the ledger, the run journal,
+    the README the crew wrote and FREE_DIRECT_RUNS_PER_MONTH (25).
+  - THE WINDOW on the result card is a hand-drawn stand-in here. In the app it is
+    the real page the crew built, served from the loopback preview.
+  - The dashed bar at the top is prototype chrome and is not part of the design.
+  - In the interim scenario the CTA goes straight to the gated run. In the app it
+    stages the crew at the Direct launcher first, as today; that screen is not drawn.
+  - In the "not signed in" scenario, "Check again" succeeds on the first try.
+    A key typed as "bad" is refused; anything else is accepted.
+-->
+<style>
+:root {
+  /* ── copied from src/styles.css (@theme + :root) ── */
+  --font-serif: "Spectral", "Iowan Old Style", "Times New Roman", serif;
+  --font-sans: -apple-system, "Helvetica Neue", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Consolas, monospace;
+
+  --color-octo-onyx:      #0c0a08;
+  --color-octo-panel:     #14110d;
+  --color-octo-panel-2:   #1a160f;
+  --color-octo-hairline:  #2a2419;
+  --color-octo-brass:     #d4a574;
+  --color-octo-brass-hi:  #e8c39a;
+  --color-octo-ivory:     #f4ecdb;
+  --color-octo-sage:      #95897a;
+  --color-octo-mute:      #8c7f6c;
+  --color-octo-verdigris: #8fc9a8;
+  --color-octo-rouge:     #d18b8b;
+  --color-octo-state-blue:   #7a9cb8;
+  --color-octo-state-purple: #a888b8;
+  --color-octo-bg:         #0c0a08;
+  --color-octo-border-strong: #786747;
+  --color-octo-warning:    #dfae4a;
+
+  --brass-line:     rgba(212, 165, 116, 0.55);
+  --brass-dim:      rgba(212, 165, 116, 0.4);
+  --brass-ghost:    rgba(212, 165, 116, 0.08);
+  --brass-faint:    rgba(212, 165, 116, 0.04);
+  --verdigris-ghost:   rgba(143, 201, 168, 0.08);
+  --verdigris-strong:  rgba(143, 201, 168, 0.30);
+  --rouge-ghost:       rgba(209, 139, 139, 0.08);
+  --rouge-border:      rgba(209, 139, 139, 0.3);
+  --warning-ghost:     rgba(223, 174, 74, 0.08);
+  --warning-border:    rgba(223, 174, 74, 0.3);
+
+  --ease-octo:    cubic-bezier(0.2, 0.8, 0.3, 1);
+  --dur-quick:    220ms;
+  --dur-standard: 280ms;
+  --dur-slow:     320ms;
+  --dur-reveal:   600ms;
+  --stagger-step: 45ms;
+
+  color-scheme: dark;
+  font-synthesis: none;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--color-octo-panel);
+  color: var(--color-octo-ivory);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  min-width: 1080px;
+}
+em, i { font-style: normal; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+button:disabled { cursor: default; }
+input, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 1px solid var(--color-octo-brass); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.serif { font-family: var(--font-serif); }
+.mono { font-family: var(--font-mono); }
+.tab { font-variant-numeric: tabular-nums; }
+.sage { color: var(--color-octo-sage); }
+.mute { color: var(--color-octo-mute); }
+.ivory { color: var(--color-octo-ivory); }
+.verd { color: var(--color-octo-verdigris); }
+.rouge { color: var(--color-octo-rouge); }
+.amber { color: var(--color-octo-warning); }
+.eyebrow { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.2em; text-transform: uppercase; color: var(--color-octo-mute); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ── motion primitives (src/styles.css) ── */
+@keyframes octo-enter-fade { from { opacity: 0; } }
+@keyframes octo-enter-pop  { from { opacity: 0; transform: scale(0.97); } }
+@keyframes octo-enter-rise { from { opacity: 0; transform: translateY(4px); } }
+.octo-fade-in { animation: octo-enter-fade var(--dur-quick) var(--ease-octo) both; }
+.octo-pop-in  { animation: octo-enter-pop var(--dur-quick) var(--ease-octo) both; }
+.octo-rise-in { animation: octo-enter-rise var(--dur-standard) var(--ease-octo) backwards; }
+@keyframes octo-stage-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  50%      { box-shadow: 0 0 0 3px var(--pulse-ink, var(--brass-ghost)); }
+}
+.octo-stage-pulse { animation: octo-stage-pulse 2.4s var(--ease-octo) infinite; }
+.octo-stage-pulse-running { --pulse-ink: var(--verdigris-ghost); --pulse-halo: var(--verdigris-strong); }
+.octo-stage-pulse-warning { --pulse-ink: var(--warning-ghost); --pulse-halo: var(--warning-border); }
+@keyframes octo-sweep { from { width: 0; } to { width: 100%; } }
+.octo-sweep { animation: octo-sweep var(--dur-reveal) var(--ease-octo) both; }
+/* <Reveal>: grid-rows 0fr ↔ 1fr */
+.reveal { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--dur-standard) var(--ease-octo); }
+.reveal.open { grid-template-rows: 1fr; }
+.reveal > div { overflow: hidden; min-height: 0; }
+
+/* ── The Octo (rig and keyframes from OctoMark.tsx / styles.css) ── */
+.octo-mascot .octo-m-eye, .octo-mascot .octo-m-eyes,
+.octo-mascot .octo-m-f1, .octo-mascot .octo-m-f2, .octo-mascot .octo-m-f3, .octo-mascot .octo-m-f4,
+.octo-mascot .octo-m-b1, .octo-mascot .octo-m-b2, .octo-mascot .octo-m-b3, .octo-mascot .octo-m-b4 {
+  transform-box: fill-box; transform-origin: center;
+}
+.octo-mascot .octo-m-happy { opacity: 0; }
+.octo-mascot .octo-m-ring { opacity: 0; }
+@keyframes octo-m-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-1.6px); } }
+@keyframes octo-m-blink { 0%, 91.5%, 95.5%, 100% { transform: scaleY(1); } 93.5% { transform: scaleY(0.07); } }
+@keyframes octo-m-slowblink { 0%, 88%, 100% { transform: scaleY(0.45) translateY(0.6px); } 92% { transform: scaleY(0.07) translateY(0.6px); } }
+@keyframes octo-m-scan { 0%, 12% { transform: translateX(0); } 20%, 42% { transform: translateX(-2.4px); } 52%, 78% { transform: translateX(2.4px); } 88%, 100% { transform: translateX(0); } }
+@keyframes octo-m-rise { 0% { transform: translateY(0); } 30% { transform: translateY(-2.4px); } 100% { transform: translateY(0); } }
+@keyframes octo-m-halo { 0% { r: 13px; opacity: 0; } 20% { r: 15px; opacity: 0.45; } 100% { r: 30px; opacity: 0; } }
+@keyframes octo-m-darty {
+  0%, 14% { transform: translate(-2.2px, -1.2px); } 18%, 34% { transform: translate(2.2px, -1px); }
+  38%, 56% { transform: translate(-1.6px, 1.4px); } 60%, 78% { transform: translate(2px, 1.2px); } 82%, 100% { transform: translate(0, 0); }
+}
+.octo-mascot--idle .octo-m-body { animation: octo-m-float 6s ease-in-out infinite; }
+.octo-mascot--idle .octo-m-f1 { animation: octo-m-float 3.4s ease-in-out infinite; }
+.octo-mascot--idle .octo-m-f2 { animation: octo-m-float 3.4s ease-in-out 0.45s infinite; }
+.octo-mascot--idle .octo-m-f3 { animation: octo-m-float 3.4s ease-in-out 0.9s infinite; }
+.octo-mascot--idle .octo-m-f4 { animation: octo-m-float 3.4s ease-in-out 1.35s infinite; }
+.octo-mascot--idle .octo-m-eye { animation: octo-m-blink 5.6s infinite; }
+.octo-mascot--working .octo-m-body { animation: octo-m-float 4.2s ease-in-out infinite; }
+.octo-mascot--working .octo-m-f1 { animation: octo-m-float 1.7s ease-in-out infinite; }
+.octo-mascot--working .octo-m-f2 { animation: octo-m-float 1.7s ease-in-out 0.22s infinite; }
+.octo-mascot--working .octo-m-f3 { animation: octo-m-float 1.7s ease-in-out 0.44s infinite; }
+.octo-mascot--working .octo-m-f4 { animation: octo-m-float 1.7s ease-in-out 0.66s infinite; }
+.octo-mascot--working .octo-m-eyes { animation: octo-m-scan 4.8s ease-in-out infinite; }
+.octo-mascot--working .octo-m-eye { animation: octo-m-blink 7s infinite; }
+.octo-mascot--search .octo-m-f1 { animation: octo-m-float 2.4s ease-in-out infinite; }
+.octo-mascot--search .octo-m-f2 { animation: octo-m-float 2.4s ease-in-out 0.3s infinite; }
+.octo-mascot--search .octo-m-f3 { animation: octo-m-float 2.4s ease-in-out 0.6s infinite; }
+.octo-mascot--search .octo-m-f4 { animation: octo-m-float 2.4s ease-in-out 0.9s infinite; }
+.octo-mascot--search .octo-m-eyes { animation: octo-m-darty 2.6s infinite; }
+.octo-mascot--pushed .octo-m-body { animation: octo-m-rise 900ms var(--ease-octo) 1; }
+.octo-mascot--pushed .octo-m-eye, .octo-mascot--pushed-beat .octo-m-eye { opacity: 0; animation: none; }
+.octo-mascot--pushed .octo-m-happy, .octo-mascot--pushed-beat .octo-m-happy { opacity: 1; }
+.octo-mascot--pushed .octo-m-ring { animation: octo-m-halo 1200ms var(--ease-octo) 1 forwards; }
+.octo-mascot--blocked .octo-m-eye { animation: octo-m-slowblink 7s infinite; }
+
+/* ── prototype chrome (not part of the design) ── */
+.proto {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px;
+  padding: 8px 14px; border-bottom: 1px dashed var(--color-octo-border-strong);
+  font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-sage);
+}
+.proto b { font-weight: 400; color: var(--color-octo-mute); letter-spacing: 0.14em; text-transform: uppercase; font-size: 9px; }
+.proto .steps { display: flex; gap: 4px; }
+.proto .steps button, .proto .again {
+  padding: 3px 8px; border: 1px solid var(--color-octo-hairline); border-radius: 6px; color: var(--color-octo-sage);
+}
+.proto .steps button[aria-current="true"] { border-color: var(--color-octo-border-strong); color: var(--color-octo-ivory); }
+.proto select {
+  background: var(--color-octo-onyx); color: var(--color-octo-ivory); border: 1px solid var(--color-octo-hairline);
+  border-radius: 6px; padding: 3px 6px; font: inherit;
+}
+.proto label { display: flex; align-items: center; gap: 6px; }
+
+/* ── app window ── */
+.win {
+  flex: 1; min-height: 0; margin: 12px auto; width: min(1280px, calc(100% - 24px));
+  border: 1px solid var(--color-octo-hairline); border-radius: 14px; overflow: hidden;
+  background: var(--color-octo-onyx); display: flex; flex-direction: column;
+}
+.screen { flex: 1; min-height: 0; }
+
+/* ── Welcome ── */
+#welcome {
+  display: flex; flex-direction: column; align-items: center; overflow: auto; padding: 36px 24px 28px;
+  background: radial-gradient(ellipse at center top, color-mix(in srgb, var(--color-octo-brass) 6%, transparent), transparent 55%), var(--color-octo-onyx);
+}
+.brand-wordmark { font-family: "Fraunces", "Spectral", Georgia, serif; font-weight: 560; letter-spacing: -0.02em; font-size: 32px; line-height: 1.05; margin: 20px 0 0; }
+.tagline { margin-top: 8px; font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.35em; text-transform: uppercase; color: var(--color-octo-mute); }
+.genesis { width: 100%; max-width: 560px; margin-top: 28px; }
+.chiprow { height: 24px; display: flex; align-items: center; }
+.chip {
+  display: inline-flex; align-items: center; gap: 8px; padding: 2px 8px; border: 1px solid var(--color-octo-hairline);
+  border-radius: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-sage);
+}
+.chip button { color: var(--color-octo-mute); padding: 0 2px; }
+.chip button:hover { color: var(--color-octo-ivory); }
+textarea#prompt {
+  display: block; width: 100%; resize: none; border-radius: 10px; border: 1px solid var(--color-octo-border-strong);
+  background: var(--color-octo-onyx); padding: 12px 16px; font-size: 13px; line-height: 1.5; outline: none;
+  transition: border-color 180ms var(--ease-octo);
+}
+textarea#prompt:focus, .field:focus { border-color: var(--color-octo-brass); }
+textarea#prompt::placeholder, .field::placeholder { font-family: var(--font-serif); color: var(--color-octo-mute); }
+.field {
+  width: 100%; border-radius: 6px; border: 1px solid var(--color-octo-border-strong); background: var(--color-octo-onyx);
+  padding: 5px 10px; font-family: var(--font-mono); font-size: 12px; outline: none; transition: border-color 180ms var(--ease-octo);
+}
+.field.bad { border-color: var(--color-octo-rouge); }
+.link {
+  font-family: var(--font-serif); font-size: 12px; color: var(--color-octo-sage); text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--color-octo-brass) 40%, transparent); text-underline-offset: 2px;
+  transition: color 180ms var(--ease-octo), text-decoration-color 180ms var(--ease-octo);
+}
+.link:hover:not(:disabled) { color: var(--color-octo-ivory); text-decoration-color: var(--color-octo-brass); }
+.link:disabled { color: var(--color-octo-mute); }
+.link.lg { font-size: 13px; }
+
+/* connect panel */
+.panel-slot { margin-top: 12px; }
+.slotline { height: 36px; display: flex; align-items: center; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-mute); }
+.prow {
+  display: grid; grid-template-columns: 64px 1fr auto; align-items: center; gap: 12px; min-height: 36px;
+  border-top: 1px solid var(--color-octo-hairline); padding: 4px 0;
+}
+.prow .mid { display: flex; align-items: center; gap: 10px; min-width: 0; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-sage); }
+.prow .note { font-family: var(--font-sans); font-size: 12px; }
+.prow code, .foot code { font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-ivory); }
+.other-h { display: flex; align-items: center; gap: 8px; height: 36px; width: 100%; text-align: left; border-top: 1px solid var(--color-octo-hairline); font-size: 12px; color: var(--color-octo-sage); }
+.chev { display: inline-block; width: 8px; transition: transform var(--dur-quick) var(--ease-octo); color: var(--color-octo-mute); }
+[aria-expanded="true"] > .chev { transform: rotate(90deg); }
+.foot { margin: 6px 0 0; font-size: 11px; color: var(--color-octo-mute); }
+.connline { margin-top: 12px; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-mute); display: flex; gap: 6px; align-items: baseline; }
+
+/* the promise strip */
+.promise { margin-top: 12px; }
+.promise > p { margin: 0 0 8px; font-size: 12px; color: var(--color-octo-sage); }
+.strip { display: grid; grid-template-columns: 1.15fr 1fr 1.15fr; border: 1px solid var(--color-octo-hairline); border-radius: 10px; background: var(--color-octo-panel); }
+.clause { padding: 9px 12px 10px; min-width: 0; }
+.clause + .clause { border-left: 1px solid var(--color-octo-hairline); }
+.clause .val { margin-top: 4px; font-family: var(--font-mono); font-size: 12px; color: var(--color-octo-ivory); min-height: 20px; display: flex; align-items: center; gap: 6px; }
+.clause .sub { margin-top: 2px; font-family: var(--font-mono); font-size: 10px; color: var(--color-octo-sage); min-height: 15px; }
+.budget { width: 64px; padding: 1px 6px; }
+.disc { display: flex; align-items: center; gap: 6px; text-align: left; font-family: var(--font-mono); font-size: 12px; color: var(--color-octo-ivory); }
+.consent { margin: 8px 0 0; padding: 10px 12px; border-left: 1px solid var(--color-octo-hairline); font-size: 12px; color: var(--color-octo-sage); }
+.consent p { margin: 0 0 3px; }
+.quota { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-mute); }
+
+.ctarow { margin-top: 12px; display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.pname { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.pname input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-sage); }
+.cta {
+  flex: none; border-radius: 6px; border: 1px solid var(--brass-dim); background: var(--brass-ghost); padding: 8px 16px;
+  font-family: var(--font-serif); font-size: 14px; color: var(--color-octo-sage); transition: color 180ms var(--ease-octo);
+}
+.cta.primed { color: var(--color-octo-brass); }
+.cta.primed:hover { color: var(--color-octo-brass-hi); }
+.cta:disabled { color: color-mix(in srgb, var(--color-octo-brass) 50%, transparent); }
+.cta.sm { padding: 6px 12px; font-size: 13px; }
+.cta.amber-cta { border-color: var(--warning-border); background: var(--warning-ghost); color: var(--color-octo-warning); }
+.links { margin-top: 8px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 8px; font-size: 12px; color: var(--color-octo-mute); }
+
+.tpl { margin-top: 20px; }
+.tickets { margin-top: 8px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.ticket {
+  text-align: left; padding: 10px 10px 9px; border: 1px solid var(--color-octo-hairline); border-radius: 10px; background: var(--color-octo-panel);
+  color: var(--color-octo-sage); display: flex; flex-direction: column; gap: 4px; min-height: 76px;
+  transition: border-color 180ms var(--ease-octo), background-color 180ms var(--ease-octo), color 180ms var(--ease-octo);
+}
+.ticket:hover:not([aria-disabled="true"]) { color: var(--color-octo-ivory); }
+.ticket[aria-checked="true"] { border-color: var(--brass-dim); background: var(--brass-ghost); color: var(--color-octo-ivory); }
+.ticket[aria-disabled="true"] { color: var(--color-octo-mute); cursor: default; }
+.ticket .nm { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.ticket .ends { font-size: 11px; color: var(--color-octo-mute); line-height: 1.35; }
+.ticket svg { flex: none; }
+
+.recent { margin-top: 20px; }
+.recent .item { margin-top: 10px; display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 6px; }
+.mono-gram { width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 6px; border: 1px solid var(--brass-dim); background: var(--brass-ghost); font-family: var(--font-serif); font-size: 14px; color: var(--color-octo-brass); }
+
+/* ── Shell ── */
+#shell { display: flex; flex-direction: column; }
+.topbar { flex: none; height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--color-octo-hairline); font-size: 12px; color: var(--color-octo-sage); }
+.topbar .sp { flex: 1; }
+.shellbody { flex: 1; min-height: 0; display: grid; grid-template-columns: 180px 1fr 230px; }
+.rail { border-right: 1px solid var(--color-octo-hairline); padding: 12px 10px; }
+.rail .ws { margin-top: 10px; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--color-octo-panel); font-size: 12px; }
+.main { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 8px 8px 8px; gap: 8px; }
+.ctxh { flex: none; display: flex; align-items: baseline; gap: 16px; padding: 4px 6px 0; }
+.ctxh h2 { margin: 0; font-family: var(--font-serif); font-weight: 400; font-size: 18px; letter-spacing: -0.005em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+.hstrip { flex: none; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-sage); white-space: nowrap; }
+.hstrip b { font-weight: 400; color: var(--color-octo-ivory); }
+.modes { flex: none; display: flex; gap: 18px; padding: 0 6px 6px; border-bottom: 1px solid var(--color-octo-hairline); font-size: 12px; color: var(--color-octo-mute); }
+.modes span[aria-current="true"] { color: var(--color-octo-ivory); box-shadow: 0 7px 0 -6px var(--color-octo-brass); }
+.track { flex: none; display: flex; align-items: stretch; overflow-x: auto; padding: 4px 2px; }
+.conn { flex: none; align-self: center; width: 14px; height: 1px; background: var(--color-octo-hairline); transition: background-color var(--dur-standard) var(--ease-octo); }
+.conn.done { background: var(--brass-line); }
+.card {
+  flex: none; width: 136px; opacity: 0.38; text-align: left; padding: 10px 12px; border: 1px solid var(--color-octo-hairline); border-radius: 10px;
+  background: var(--color-octo-panel-2); display: flex; flex-direction: column; gap: 5px;
+  transition: width var(--dur-standard) var(--ease-octo), opacity var(--dur-standard) var(--ease-octo), border-color var(--dur-standard) var(--ease-octo);
+}
+.card:hover { opacity: 0.7; }
+.card.subject { width: 204px; opacity: 1; }
+.card.running { border-color: var(--color-octo-verdigris); }
+.card.await { border-color: var(--color-octo-brass); }
+.card.failed { border-color: var(--rouge-border); }
+.card.stalled { border-color: var(--warning-border); }
+.card .t { display: flex; align-items: center; gap: 6px; font-family: var(--font-serif); font-size: 14px; white-space: nowrap; overflow: hidden; }
+.card .t .gate, .card .loop { color: var(--color-octo-brass); font-family: var(--font-mono); font-size: 11px; }
+.card .st { display: flex; gap: 8px; font-family: var(--font-mono); font-size: 10px; color: var(--color-octo-sage); }
+.card .st .tm { width: 5ch; text-align: right; margin-left: auto; }
+.card .live { height: 16px; font-size: 11px; color: var(--color-octo-sage); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .meta { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 10px; color: var(--color-octo-mute); }
+.pill { font-size: 8px; letter-spacing: 0.18em; padding: 1px 5px; border-radius: 3px; color: var(--color-octo-state-blue); border: 1px solid color-mix(in srgb, var(--color-octo-state-blue) 40%, transparent); }
+.pill.cli { color: var(--color-octo-state-purple); border-color: color-mix(in srgb, var(--color-octo-state-purple) 40%, transparent); }
+.card:not(.subject) .st, .card:not(.subject) .live { display: none; }
+
+.focus { flex: 1; min-height: 0; border: 1px solid var(--color-octo-hairline); border-radius: 10px; background: var(--color-octo-panel); overflow: auto; padding: 16px 18px; }
+.focus h3 { margin: 6px 0 12px; font-family: var(--font-serif); font-weight: 400; font-size: 18px; }
+.eb-brass { color: var(--color-octo-brass); display: flex; align-items: center; gap: 6px; }
+.jr { display: flex; gap: 10px; align-items: baseline; padding: 3px 0 3px 12px; border-left: 1px solid var(--color-octo-hairline); font-family: var(--font-mono); font-size: 12px; color: var(--color-octo-sage); }
+.jr .k { color: var(--color-octo-ivory); min-width: 270px; }
+.jr.notice { color: var(--color-octo-ivory); font-family: var(--font-sans); }
+.jr.refuse .k { color: var(--color-octo-sage); min-width: 0; }
+.after { margin: 12px 0 0; font-size: 12px; color: var(--color-octo-sage); }
+
+/* result card */
+.result { display: grid; grid-template-columns: 55fr 45fr; gap: 22px; align-items: start; }
+.window { aspect-ratio: 16 / 10; border: 1px solid var(--color-octo-hairline); border-radius: 10px; overflow: hidden; background: var(--color-octo-onyx); display: flex; }
+.window .wait { margin: auto; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-mute); }
+.window .out { flex: 1; padding: 14px 16px; font-family: var(--font-mono); font-size: 11.5px; color: var(--color-octo-sage); white-space: pre-wrap; overflow: auto; }
+.window .ask { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; text-align: center; }
+/* the stand-in page: ivory ground, onyx ink, both tokens */
+.page { flex: 1; background: var(--color-octo-ivory); color: var(--color-octo-onyx); padding: 22px 26px; font-family: var(--font-serif); overflow: hidden; pointer-events: none; }
+.page h4 { margin: 0; font-weight: 500; font-size: 22px; line-height: 1.15; }
+.page p { margin: 8px 0 0; font-family: var(--font-sans); font-size: 11px; max-width: 34ch; color: var(--color-octo-panel-2); }
+.page .btn { display: inline-block; margin-top: 12px; padding: 5px 10px; border: 1px solid var(--color-octo-onyx); border-radius: 6px; font-family: var(--font-sans); font-size: 10px; }
+.page .cols { margin-top: 16px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.page .cols div { border-top: 1px solid var(--color-octo-onyx); padding-top: 6px; font-family: var(--font-sans); font-size: 10px; }
+.page .hours { margin-top: 12px; padding-top: 6px; border-top: 1px solid var(--color-octo-onyx); font-family: var(--font-sans); font-size: 10px; }
+.wcap { margin-top: 8px; font-family: var(--font-mono); font-size: 10px; color: var(--color-octo-mute); }
+.wlinks { margin-top: 8px; display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--color-octo-mute); }
+.result h3 { font-size: 22px; line-height: 1.2; letter-spacing: -0.005em; margin: 6px 0 14px; }
+.rc { display: grid; grid-template-columns: 74px 1fr; gap: 2px 10px; padding: 7px 0; border-top: 1px solid var(--color-octo-hairline); font-family: var(--font-mono); font-size: 12px; }
+.rc .how { grid-column: 2; font-size: 11px; color: var(--color-octo-verdigris); }
+.rc .how.amber { color: var(--color-octo-warning); }
+.notes { margin-top: 14px; }
+.notes ul { margin: 4px 0 10px; padding: 0 0 0 14px; font-size: 12px; color: var(--color-octo-sage); }
+.cardfoot { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--color-octo-hairline); }
+.cardfoot .big { margin: 10px 0 2px; font-family: var(--font-serif); font-size: 18px; }
+.cardfoot ul { margin: 4px 0 12px; padding: 0 0 0 14px; font-size: 12px; color: var(--color-octo-sage); }
+
+/* decision bar + ledger */
+.bar { flex: none; border: 1px solid var(--color-octo-hairline); border-radius: 10px; background: var(--color-octo-panel); padding: 10px 14px; min-height: 46px; }
+.bar.rougebar { border-color: var(--rouge-border); }
+.bar.amberbar { border-color: var(--warning-border); }
+.bar .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.bar .msg { flex: 1; min-width: 240px; font-size: 12px; color: var(--color-octo-sage); }
+.bar .msg strong { display: block; font-family: var(--font-serif); font-weight: 400; font-size: 15px; color: var(--color-octo-ivory); }
+.ghost { padding: 5px 10px; border: 1px solid var(--color-octo-hairline); border-radius: 6px; font-size: 12px; color: var(--color-octo-sage); transition: color 180ms var(--ease-octo); }
+.ghost:hover { color: var(--color-octo-ivory); }
+.fb { margin-top: 10px; }
+.fb textarea { display: block; width: 100%; resize: none; border-radius: 6px; border: 1px solid var(--color-octo-border-strong); background: var(--color-octo-onyx); padding: 8px 12px; font-size: 13px; outline: none; }
+.fb textarea::placeholder { font-family: var(--font-serif); color: var(--color-octo-mute); }
+.fb textarea:focus { border-color: var(--color-octo-brass); }
+.tog { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12px; color: var(--color-octo-sage); text-align: left; }
+.tog i { width: 12px; height: 12px; border: 1px solid var(--color-octo-border-strong); border-radius: 3px; flex: none; }
+.tog[aria-pressed="true"] { color: var(--color-octo-ivory); }
+.tog[aria-pressed="true"] i { background: var(--color-octo-sage); }
+.ledger { flex: none; position: relative; padding: 6px 8px 7px; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-mute); display: flex; gap: 10px; align-items: baseline; }
+.ledger .phrase { font-family: var(--font-serif); font-size: 14px; color: var(--color-octo-ivory); }
+.ledger .line { position: absolute; left: 0; bottom: 0; height: 1px; background: var(--color-octo-brass); }
+
+.comp { border-left: 1px solid var(--color-octo-hairline); padding: 12px; overflow: auto; }
+.comp .sec { margin-bottom: 18px; }
+.file { padding: 2px 0; font-family: var(--font-mono); font-size: 11px; color: var(--color-octo-sage); }
+.dots { display: flex; gap: 4px; margin-top: 8px; }
+.dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--color-octo-hairline); }
+.dots i.done, .dots i.running { background: var(--color-octo-verdigris); }
+.dots i.running { box-shadow: 0 0 0 1px var(--verdigris-strong); }
+.dots i.await { background: var(--color-octo-brass); }
+.dots i.failed { background: var(--color-octo-rouge); }
+.dots i.stalled { background: var(--color-octo-warning); }
+
+@media (max-width: 1180px) { .result { grid-template-columns: 1fr; } }
+
+/* reduced motion: the app-wide neutralizer, the static halo, still Octo poses */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .octo-stage-pulse { animation: none; box-shadow: 0 0 0 1px var(--pulse-halo, var(--brass-dim)); }
+  .octo-mascot--blocked .octo-m-eye { transform: scaleY(0.45) translateY(0.6px); }
+}
+</style>
+</head>
+<body>
+
+<!-- ───────── prototype chrome: not part of the design ───────── -->
+<div class="proto" role="region" aria-label="Prototype controls, not part of the app">
+  <b>prototype controls · not the app</b>
+  <div class="steps" id="steps">
+    <button data-m="1" title="First launch">1 launch</button>
+    <button data-m="2" title="Connect a model">2 connect</button>
+    <button data-m="3" title="Choose a prompt or a template">3 choose</button>
+    <button data-m="4" title="Consent and budget">4 consent</button>
+    <button data-m="5" title="Watching the crew work">5 watch</button>
+    <button data-m="6" title="The reveal">6 reveal</button>
+    <button data-m="7" title="Keep it or ask for changes">7 decide</button>
+    <button data-m="8" title="After keeping it">8 after</button>
+    <button data-m="9" title="The second launch">8b second launch</button>
+  </div>
+  <label>this Mac
+    <select id="sMac">
+      <option value="cc">Claude Code, signed in</option>
+      <option value="ccout">Claude Code, not signed in</option>
+      <option value="nonode">Claude Code, no Node.js</option>
+      <option value="none">nothing installed</option>
+    </select>
+  </label>
+  <label>egress gate (B5)
+    <select id="sGate">
+      <option value="end">shipped (end state)</option>
+      <option value="interim">not yet (interim)</option>
+    </select>
+  </label>
+  <label>the build
+    <select id="sOut">
+      <option value="ok">goes well</option>
+      <option value="budget">hits the budget</option>
+      <option value="fail">a stage fails</option>
+      <option value="offline">loses the network</option>
+    </select>
+  </label>
+  <span>timing is fake</span>
+</div>
+
+<div class="win">
+  <div class="sr" aria-live="polite" id="live"></div>
+
+  <!-- ═════════════ WELCOME (moments 1 to 4, and the second launch) ═════════════ -->
+  <section class="screen" id="welcome" aria-label="Welcome">
+    <span id="heroOcto"></span>
+    <h1 class="brand-wordmark">Octopush</h1>
+    <div class="tagline">an atelier for agentic developers</div>
+
+    <div class="genesis">
+      <div class="chiprow"><span class="chip octo-pop-in" id="chip" hidden><span id="chipText"></span><button id="chipX" title="Clear the template" aria-label="Clear the template">✕</button></span></div>
+      <textarea id="prompt" rows="2" aria-label="What do you want to build" placeholder="Describe what you want to build…"></textarea>
+
+      <!-- moment 2: the connect panel -->
+      <div class="reveal" id="panelWrap"><div>
+        <div class="panel-slot" data-tour="connect-panel">
+          <div class="eyebrow">Connect a model</div>
+          <div class="slotline" id="detecting">looking at what is on this Mac…</div>
+          <div id="rows" hidden>
+            <div class="prow octo-rise-in" id="rowClaude">
+              <span>Claude</span>
+              <span class="mid" id="claudeMid"></span>
+              <span id="claudeAct"></span>
+            </div>
+            <div class="prow octo-rise-in" style="animation-delay: var(--stagger-step)">
+              <span>OpenAI</span>
+              <span class="mid"><input class="field" id="keyOpenAI" type="password" aria-label="OpenAI API key" placeholder="paste an OpenAI API key"></span>
+              <span></span>
+            </div>
+            <button class="other-h octo-rise-in" id="otherH" aria-expanded="false" aria-controls="otherBody" style="animation-delay: calc(var(--stagger-step) * 2)">
+              <span class="chev" aria-hidden="true">▸</span><span id="otherLabel">Other providers</span>
+            </button>
+            <div class="reveal" id="otherBody"><div>
+              <div class="prow"><span>Ollama</span><span class="mid" id="ollamaMid"></span><span id="ollamaAct"></span></div>
+              <div class="prow"><span>DeepSeek</span><span class="mid"><input class="field" type="password" aria-label="DeepSeek API key" placeholder="paste a DeepSeek API key"></span><span></span></div>
+              <div class="prow"><span>Other</span><span class="mid"><input class="field" aria-label="Base URL of an OpenAI-compatible server" placeholder="base URL of an OpenAI-compatible server"></span><span></span></div>
+            </div></div>
+            <p class="foot" data-tour="connect-provenance">Found by running each tool's own status command. Nothing was read from their files.</p>
+            <p class="foot">Keys stay on this Mac, in <code>~/.octopush</code>. No account needed.</p>
+          </div>
+        </div>
+      </div></div>
+
+      <div class="connline" id="connline" hidden>
+        <span>crew runs on</span><span class="ivory" id="connName"></span><span id="connMode"></span><span>·</span>
+        <button class="link" id="connChange">change</button>
+      </div>
+
+      <!-- moment 4: the promise strip -->
+      <div class="promise octo-fade-in" id="promise" data-tour="first-build-promise" hidden>
+        <p id="promiseLine"></p>
+        <div class="strip">
+          <div class="clause">
+            <div class="eyebrow">Ends with</div>
+            <div class="val" id="cEnds"></div>
+          </div>
+          <div class="clause">
+            <div class="eyebrow">At most</div>
+            <div class="val tab">$ <input class="field budget tab" id="budget" value="2.00" inputmode="decimal" aria-label="Budget for this build, in dollars"></div>
+            <div class="sub tab" id="cEst" title="A first estimate: Octopush has no history for this crew yet">est. $0.30–$0.90 · rough</div>
+          </div>
+          <div class="clause">
+            <div class="eyebrow">Runs in</div>
+            <div class="val"><button class="disc" id="discBtn" aria-expanded="false" aria-controls="consent"><span id="cRuns"></span><span class="chev" aria-hidden="true">▸</span></button></div>
+            <div class="sub" id="cRunsSub"></div>
+          </div>
+        </div>
+        <div class="reveal" id="consent"><div>
+          <div class="consent" id="consentBody"></div>
+        </div></div>
+        <div class="quota"><span class="tab" id="quotaText">1 of your 25 Free runs this month</span><span>·</span><span id="quotaLink"></span></div>
+        <p class="foot amber" id="budgetNote" hidden></p>
+      </div>
+
+      <p class="foot" id="gitLine" hidden></p>
+
+      <div class="ctarow">
+        <div class="pname octo-fade-in" id="pname" hidden><span class="eyebrow">project</span><input id="pnameIn" aria-label="Project name"></div>
+        <button class="cta" id="cta" data-tour="genesis-begin" disabled>Set a crew on it</button>
+      </div>
+      <div class="links">
+        <button class="link" id="sketch" disabled title="Describe it above first">or think it through first</button><span aria-hidden="true">·</span>
+        <button class="link">Begin a new study</button><span aria-hidden="true">·</span>
+        <button class="link" title="Or drop a folder anywhere on this window">open one from disk</button>
+      </div>
+      <p class="foot" id="sketchNote" hidden style="text-align:right">Talking it through needs an API key or a local model. Building works with Claude Code.</p>
+
+      <!-- moment 8c: the second launch (Recent; at the foot of the screen in the app) -->
+      <div class="recent octo-rise-in" id="recent" hidden>
+        <div class="eyebrow" style="text-align:center">Recent</div>
+        <div class="item">
+          <span class="mono-gram" aria-hidden="true">B</span>
+          <span style="flex:1;min-width:0">
+            <span class="serif ivory" id="recName">landing-page-neighbourhood-bakery</span><br>
+            <span class="mono mute" style="font-size:11px" id="recMeta">kept yesterday · opens as a page</span>
+          </span>
+          <button class="link lg" id="recOpen" title="Opens the project and serves the page you kept">Open it</button>
+        </div>
+      </div>
+
+      <!-- moment 3: templates -->
+      <div class="tpl" data-tour="genesis-templates">
+        <div class="eyebrow">or start from a template</div>
+        <div class="tickets" id="tickets" role="radiogroup" aria-label="Templates"></div>
+      </div>
+    </div>
+
+  </section>
+
+  <!-- ═════════════ SHELL · Direct (moments 5 to 8) ═════════════ -->
+  <section class="screen" id="shell" aria-label="Workspace" hidden>
+    <div class="topbar">
+      <span id="barOcto"></span>
+      <span class="ivory" id="tbProject">landing-page-neighbourhood-bakery</span>
+      <span class="sp"></span>
+      <span class="mono" style="font-size:11px;display:flex;align-items:center;gap:5px" title="The sandbox is on for this project"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><path d="M8 2l5 2v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z"/></svg>sandboxed</span>
+    </div>
+    <div class="shellbody">
+      <aside class="rail" aria-label="Workspaces">
+        <div class="eyebrow">Projects</div>
+        <div class="ws"><span class="mono-gram" style="width:22px;height:22px;font-size:12px" aria-hidden="true">B</span><span id="railName">landing-page-neighbourhood-bakery</span></div>
+        <div class="ws" style="background:transparent;margin-top:2px;padding-left:38px"><span class="sage">main</span></div>
+      </aside>
+
+      <main class="main">
+        <div class="ctxh">
+          <h2 id="runTitle" tabindex="-1">A landing page for a neighbourhood bakery</h2>
+          <div class="hstrip tab" id="hstrip" data-tour="first-build-chip"></div>
+        </div>
+        <div class="modes" aria-label="Workspace mode"><span>Talk</span><span aria-current="true">Direct</span><span>Run</span><span>Review</span></div>
+
+        <div class="track" id="track" aria-label="Stages"></div>
+
+        <div class="focus" id="focus"></div>
+
+        <div class="reveal open" id="barWrap"><div>
+          <div class="bar" id="bar"></div>
+        </div></div>
+
+        <div class="ledger tab" id="ledger"></div>
+      </main>
+
+      <aside class="comp" aria-label="Companion">
+        <div class="sec">
+          <div class="eyebrow">This run</div>
+          <div class="dots" id="dots" aria-hidden="true"></div>
+          <div class="mono sage" style="font-size:11px;margin-top:6px" id="dotsText"></div>
+        </div>
+        <div class="sec">
+          <div class="eyebrow">Files</div>
+          <div id="files" style="margin-top:6px"></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+</div>
+
+<script>
+/* ════════════════════════════════════════════════════════════════════════
+   FAKE TIMING. Every number below is invented for the prototype. Real
+   detection is bounded at 3 s per probe, the real sign-in check at 15 s,
+   and a real build takes minutes.
+   ════════════════════════════════════════════════════════════════════════ */
+const T = { detect: 1100, signin: 1300, probe: 420, line: 520, tick: 260, preview: 800, beat: 900 };
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const money = (n) => "$" + n.toFixed(2);
+let tok = 0;
+const later = (ms, fn) => { const t = tok; setTimeout(() => { if (t === tok) fn(); }, ms); };
+const say = (t) => { $("#live").textContent = t; };
+
+/* The Octo: the rig from src/components/icons/OctoMark.tsx */
+function octo(size, state) {
+  const h = Math.round(size * 66 / 64), back = size >= 20, r = size < 24 ? 3.6 : 3;
+  return `<svg width="${size}" height="${h}" viewBox="0 0 64 66" aria-hidden="true" focusable="false" class="octo-mascot octo-mascot--${state}">
+    <circle class="octo-m-ring" cx="32" cy="30" r="13" fill="none" stroke="var(--color-octo-brass)" stroke-width="1.5"/>
+    <g class="octo-m-body">
+      ${back ? `<g fill="var(--brass-line)"><circle class="octo-m-b1" cx="10" cy="48.5" r="5"/><circle class="octo-m-b2" cx="21" cy="50" r="5"/><circle class="octo-m-b3" cx="43" cy="50" r="5"/><circle class="octo-m-b4" cx="54" cy="48.5" r="5"/></g>` : ""}
+      <path fill="var(--color-octo-brass)" d="M10 30 C10 17.8 19.8 8 32 8 C44.2 8 54 17.8 54 30 L54 47 L10 47 Z"/>
+      <g fill="var(--color-octo-brass)"><ellipse class="octo-m-f1" cx="15.5" cy="47" rx="5.5" ry="5.2"/><ellipse class="octo-m-f2" cx="26.5" cy="47" rx="5.5" ry="5.2"/><ellipse class="octo-m-f3" cx="37.5" cy="47" rx="5.5" ry="5.2"/><ellipse class="octo-m-f4" cx="48.5" cy="47" rx="5.5" ry="5.2"/></g>
+      <g class="octo-m-eyes"><ellipse class="octo-m-eye" cx="25" cy="27" rx="${r}" ry="${r}" fill="var(--color-octo-bg)"/><ellipse class="octo-m-eye" cx="39" cy="27" rx="${r}" ry="${r}" fill="var(--color-octo-bg)"/></g>
+      <g class="octo-m-happy" stroke="var(--color-octo-bg)" stroke-width="2.4" stroke-linecap="round" fill="none"><path d="M21.8 28 Q25 24.8 28.2 28"/><path d="M35.8 28 Q39 24.8 42.2 28"/></g>
+    </g></svg>`;
+}
+const hero = (state) => { $("#heroOcto").innerHTML = octo(S.second ? 116 : 96, state); };
+const barOcto = (state) => { $("#barOcto").innerHTML = octo(20, state); };
+
+/* Ticket icons: plain strokes drawn for this prototype (the app uses lucide-react). */
+const ico = (d) => `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">${d}</svg>`;
+const TPL = {
+  landing: { name: "Landing page", ends: "a page you can open", q: "What is the page for?", sample: "a neighbourhood bakery", kind: "page", opens: "a page",
+    title: (s) => "A landing page for " + s, icon: ico('<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 6h12"/>') },
+  cli: { name: "CLI tool", ends: "its help, run for you", q: "What should the tool do?", sample: "count the words in a text file", kind: "output", opens: "a command",
+    line: "node bin/tally.js --help", title: (s) => "A CLI tool to " + s, needs: true, icon: ico('<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5 7l2 1.5L5 10M9 10h2"/>') },
+  api: { name: "REST API", ends: "a local server you can call", q: "What does the API serve?", sample: "a reading list of books", kind: "server", opens: "a local server",
+    line: "npm run dev", title: (s) => "A REST API for " + s, needs: true, icon: ico('<rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/><path d="M5 5h.5M5 11h.5"/>') },
+  data: { name: "Data script", ends: "a report from sample data", q: "What should the report show?", sample: "orders by month", kind: "output", opens: "a report",
+    line: "npm run report", title: (s) => "A report of " + s, needs: true, icon: ico('<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 6.5h12M2 10h12M6.5 3v10"/>') },
+};
+const STAGES = [
+  { name: "Choose the stack", model: "sonnet" },
+  { name: "Scaffold", model: "haiku" },
+  { name: "First increment", model: "sonnet" },
+  { name: "Review the increment", model: "sonnet" },
+  { name: "Verify honestly", model: "haiku" },
+];
+/* Sample journal lines. In the app these are the crew's real tool calls. */
+const LINES = [
+  [["read_file", "the brief"], ["decided", "one index.html with its CSS, no build step"], ["write_file", "PLAN.md"]],
+  [["write_file", "index.html"], ["write_file", "styles.css"], ["write_file", ".gitignore"], ["run_command", "git add -A"]],
+  [["edit_file", "index.html · hero, menu, visit"], ["REFUSE", "connect cdn.example.com:443"], ["write_file", "assets/mark.svg"], ["write_file", "script.js"]],
+  [["read_file", "index.html"], ["grep", "alt="], ["REFUSE", "read ~/.npmrc"], ["verdict", "changes requested · 2 notes"]],
+  [["run_command", "serve on localhost, GET / → 200"], ["write_file", "README.md · checked / not checked"]],
+];
+const FILES = [["PLAN.md"], ["index.html", "styles.css", ".gitignore"], ["assets/mark.svg", "script.js"], [], ["README.md"]];
+
+let S;
+function fresh() {
+  return { mac: $("#sMac").value, gate: $("#sGate").value, out: $("#sOut").value,
+    detect: "pending", conn: null, signin: null, keyRow: false, tpl: null, second: false,
+    budget: 2, cost: 0, st: STAGES.map(() => "pending"), tm: STAGES.map(() => 0), loop: 0, refusals: 0, auto: 0,
+    proven: null, phase: "welcome", round: 0, files: [], used: { fail: false, offline: false, budget: false } };
+}
+const unattended = () => S.conn && !(S.conn === "cc" && S.gate === "interim");
+const hasNode = () => S.mac === "cc" || S.mac === "ccout";
+const hasCli = () => S.mac !== "none";
+const subject = () => $("#prompt").value.trim() || (S.tpl ? TPL[S.tpl].sample : "");
+const title = () => S.tpl ? TPL[S.tpl].title(subject()) : subject();
+const STOP = new Set("a an the i me my we our you your it its this that to of in into on for from and or with so as at by is are be build make create write want would like need please help some new app project tool thing something".split(" "));
+function slug() {
+  const w = ((S.tpl ? TPL[S.tpl].name + " " : "") + subject()).toLowerCase().split(/\s+/).map((t) => t.replace(/[^a-z0-9]+/g, "")).filter(Boolean);
+  const sig = w.filter((t) => !STOP.has(t));
+  return (sig.length ? sig : w).slice(0, 4).join("-") || "new-project";
+}
+
+/* ───────────────────────── Welcome ───────────────────────── */
+const mark = (m) => $$("#steps button").forEach((b) => b.setAttribute("aria-current", String(+b.dataset.m === m)));
+function show(id) { $("#welcome").hidden = id !== "welcome"; $("#shell").hidden = id !== "shell"; }
+
+function renderTickets() {
+  $("#tickets").innerHTML = Object.entries(TPL).map(([id, t], i) => {
+    const off = t.needs && !hasNode();
+    return `<button class="ticket octo-rise-in" style="animation-delay: calc(var(--stagger-step) * ${i})" role="radio" data-t="${id}"
+      aria-checked="${S.tpl === id}" ${off ? 'aria-disabled="true" tabindex="-1" title="Needs Node.js, which isn\'t installed"' : ""}>
+      <span class="nm">${t.icon}<span>${t.name}</span></span>
+      <span class="ends">${off ? "needs Node.js" : "ends with " + t.ends}</span></button>`;
+  }).join("");
+}
+
+function renderWelcome() {
+  const p = $("#prompt"), brief = p.value.trim().length > 0 || !!S.tpl;
+  const keyTyped = !!($("#keyClaude") && $("#keyClaude").value.trim()) || !!$("#keyOpenAI").value.trim();
+
+  // connect panel
+  $("#panelWrap").classList.toggle("open", !S.conn && !S.second);
+  $("#detecting").hidden = S.detect !== "pending";
+  $("#rows").hidden = S.detect === "pending";
+  $("#otherLabel").textContent = hasCli() ? "Other providers · Ollama is running" : "Other providers";
+  $("#ollamaMid").textContent = hasCli() ? "Ollama is running · 3 models" : "Ollama isn't running";
+  $("#ollamaAct").innerHTML = hasCli() ? `<button class="link lg" data-use="ollama">Use Ollama</button>` : `<code>ollama serve</code>`;
+
+  const mid = $("#claudeMid"), act = $("#claudeAct");
+  if (S.signin === "checking") {
+    mid.innerHTML = `<span>checking the sign-in…</span>`; act.innerHTML = "";
+  } else if (S.signin === "out") {
+    mid.innerHTML = `<span class="note">Claude Code isn't signed in. Run <code>claude</code> in a terminal and sign in, then check again.</span>`;
+    act.innerHTML = `<button class="link lg" data-use="cc">Check again</button>`;
+  } else if (hasCli() && !S.keyRow) {
+    mid.innerHTML = `<span>Claude Code is installed · 2.1.330</span><button class="link" id="orKey">or paste a key</button>`;
+    act.innerHTML = `<button class="link lg" data-use="cc" data-tour="connect-claude-code">Use Claude Code</button>`;
+  } else if (!$("#keyClaude")) {
+    mid.innerHTML = `<input class="field octo-fade-in" id="keyClaude" type="password" aria-label="Anthropic API key" placeholder="paste an Anthropic API key">`;
+    act.innerHTML = "";
+  }
+
+  // connection line
+  $("#connline").hidden = !S.conn;
+  if (S.conn) {
+    $("#connName").textContent = S.conn === "cc" ? "Claude Code" : S.conn === "ollama" ? "qwen3-coder, on this Mac" : "Claude Sonnet 5.5";
+    const m = $("#connMode");
+    m.textContent = unattended() ? "" : "· step by step";
+    m.title = unattended() ? "" : "With a CLI sign-in the crew stops at each stage for you. An API key or a local model can build unattended.";
+  }
+
+  // promise strip
+  $("#promise").hidden = !S.conn;
+  if (S.conn) {
+    const ends = S.tpl ? TPL[S.tpl].ends : "a first working slice";
+    if ($("#cEnds").textContent !== ends) { $("#cEnds").textContent = ends; $("#cEnds").classList.remove("octo-fade-in"); void $("#cEnds").offsetWidth; $("#cEnds").classList.add("octo-fade-in"); }
+    $("#cEnds").title = S.tpl ? "" : "Octopush will look for a way to run it and say so plainly if it finds none.";
+    $("#promiseLine").textContent = unattended() ? "A crew builds it on its own. You decide at the end." : "A crew builds it step by step. You approve each stage.";
+    $("#cRuns").textContent = unattended() ? "a sandbox on this Mac" : "a sandbox for writes";
+    $("#cRunsSub").textContent = unattended() ? "" : "4 approvals";
+    $("#consentBody").innerHTML = (unattended() ? [
+      "Writes stay in the project folder.",
+      "It can't read your keys, tokens or keychains.",
+      "Its commands have no network except localhost. Model calls go to " + (S.conn === "ollama" ? "the model on this Mac" : "Anthropic, as always") + ".",
+      "Nothing is pushed, published or deployed.",
+      "If the crew needs a credential or anything outside this, it stops and asks you.",
+      ...(S.tpl ? ["This template needs no downloads."] : []),
+      "Octopush tests this boundary before the crew starts, and shows you the result.",
+    ] : [
+      "Writes stay in the project folder.",
+      "With a CLI sign-in, reads and the network are not confined yet. So the crew stops after each stage and you approve it.",
+      "The budget is checked at every stage.",
+    ]).map((l) => `<p>${l}</p>`).join("");
+    $("#cEst").textContent = S.conn === "ollama" ? "local model · est. $0.00" : "est. $0.30–$0.90 · rough";
+    $("#quotaLink").innerHTML = unattended()
+      ? `<button class="link" title="Stages the same crew with a gate after every stage">or direct every gate</button>`
+      : `<button class="link" id="addKey">add an API key to let it build on its own</button>`;
+  }
+  const b = parseFloat($("#budget").value), okBudget = b > 0;
+  $("#budget").classList.toggle("bad", !!S.conn && !okBudget);
+  const low = okBudget && b < 0.3 && S.conn !== "ollama";
+  $("#budgetNote").hidden = !low;
+  if (low) $("#budgetNote").textContent = "Under the estimate. The crew will stop when it is spent and ask you.";
+
+  // placeholder, chip, name
+  p.placeholder = S.tpl ? `${TPL[S.tpl].q} e.g. ${TPL[S.tpl].sample}` : "Describe what you want to build…";
+  $("#chip").hidden = !S.tpl;
+  if (S.tpl) $("#chipText").textContent = "template · " + TPL[S.tpl].name.toLowerCase();
+  $("#pname").hidden = !brief;
+  if (brief && document.activeElement !== $("#pnameIn")) $("#pnameIn").value = slug();
+
+  // the one CTA
+  const cta = $("#cta"), wakeOnly = !S.conn && keyTyped && !brief;
+  cta.textContent = wakeOnly ? "Wake the crew" : "Set a crew on it";
+  cta.disabled = S.detect === "pending" || !(brief || wakeOnly) || (!!S.conn && !okBudget) || S.signin === "checking";
+  cta.title = S.conn && !okBudget ? "A first build needs a budget" : "";
+  cta.classList.toggle("primed", wakeOnly || (brief && (!!S.conn || keyTyped) && okBudget));
+  $("#sketch").disabled = !p.value.trim();
+  $("#sketch").title = p.value.trim() ? "" : "Describe it above first";
+
+  $("#recent").hidden = !S.second;
+  $$("#tickets .ticket").forEach((t) => t.setAttribute("aria-checked", String(t.dataset.t === S.tpl)));
+}
+
+function detect(instant) {
+  S.detect = "pending"; hero("search"); renderWelcome();
+  const done = () => { S.detect = "done"; hero("idle"); renderWelcome(); say(hasCli() ? "Claude Code is installed." : "Nothing was detected. Paste a key to connect."); };
+  instant ? done() : later(T.detect, done);
+}
+function connect(kind, instant) {
+  const ok = () => {
+    S.signin = null; S.conn = kind; hero("pushed-beat"); renderWelcome();
+    say("Connected. The crew runs on " + $("#connName").textContent + ".");
+    later(T.beat, () => { if (S.phase === "welcome") hero("idle"); });
+  };
+  if (kind !== "cc" || instant) return ok();
+  const wasOut = S.signin === "out";
+  S.signin = "checking"; renderWelcome();
+  later(T.signin, () => {
+    if (S.mac === "ccout" && !wasOut) { S.signin = "out"; renderWelcome(); say("Claude Code isn't signed in."); }
+    else ok();
+  });
+}
+
+/* ───────────────────────── Direct ───────────────────────── */
+function renderTrack() {
+  const interim = !unattended();
+  const subjectIdx = (() => { const i = S.st.findIndex((s) => ["running", "await", "failed", "stalled"].includes(s)); return i < 0 ? -1 : i; })();
+  $("#track").innerHTML = STAGES.map((g, i) => {
+    const s = S.st[i], gate = interim ? [0, 2, 3, 4].includes(i) : i === 4;
+    const word = { pending: "waiting", running: "working", done: "done ✓", await: "needs you", failed: "halted ✕", stalled: "⟳ paused" }[s];
+    const beacon = s === "running" ? "octo-stage-pulse octo-stage-pulse-running" : "";
+    const mm = String(Math.floor(S.tm[i] / 60)).padStart(1, "0") + ":" + String(S.tm[i] % 60).padStart(2, "0");
+    return (i ? `<span class="conn ${S.st[i - 1] === "done" ? "done" : ""}"></span>` : "") +
+      `<div class="card ${i === subjectIdx ? "subject" : ""} ${s} ${beacon}" title="${g.name}: ${word}">
+        <div class="t">${gate ? '<span class="gate" title="Pauses for your decision">⟜</span>' : ""}<span>${g.name}</span></div>
+        <div class="st"><span class="${s === "failed" ? "rouge" : s === "stalled" ? "amber" : s === "await" ? "" : "verd"}">${word}</span>${i === 3 && S.loop ? `<span class="loop" title="Review loop">⟲ ${S.loop}/2</span>` : ""}<span class="tm tab">${mm}</span></div>
+        <div class="live" id="live${i}">${S.liveText && i === subjectIdx ? S.liveText : ""}</div>
+        <div class="meta tab"><span>${i + 1} · ${S.conn === "ollama" ? "qwen3" : g.model}</span><span class="pill ${S.conn === "cc" ? "cli" : ""}">${S.conn === "cc" ? "CLI" : "API"}</span></div>
+      </div>`;
+  }).join("");
+  $("#dots").innerHTML = S.st.map((s) => `<i class="${s}"></i>`).join("");
+  const done = S.st.filter((s) => s === "done").length;
+  $("#dotsText").textContent = S.phase === "kept" ? "5 of 5 · kept" : `stage ${Math.min(done + 1, 5)} of 5`;
+}
+function renderHeader() {
+  const ends = S.tpl ? TPL[S.tpl].ends : "a first working slice";
+  const third = !unattended() ? "writes sandboxed · step by step" : S.proven ? `sandbox proven ${S.proven}` : "proving the sandbox…";
+  $("#hstrip").innerHTML = `ends with ${ends} · <b>${money(S.cost)}</b> of ${money(S.budget)} · ${third}`;
+  $("#hstrip").title = S.proven ? "Refused before the crew started: a write outside the project, a read of Octopush's own keys, an internet connection, a hostname lookup." : "";
+  const saved = S.cost * 0.66; /* sample ratio; the app computes it from the all-premium baseline */
+  if (S.phase !== "kept") $("#ledger").innerHTML = S.cost > 0
+    ? `<span>saved <span class="verd">${money(saved)}</span></span><span>· 40% under all-premium</span><span>· spent <span class="ivory">${money(S.cost)}</span></span><span>· budget ${money(S.budget)}</span>`
+    : `<span>spent <span class="ivory">$0.00</span></span><span>· budget ${money(S.budget)}</span>`;
+}
+function renderFiles() { $("#files").innerHTML = S.files.length ? S.files.map((f) => `<div class="file octo-rise-in">${f}</div>`).join("") : `<div class="file mute">an empty repository</div>`; }
+function setBar(html, cls) { const b = $("#bar"); b.className = "bar " + (cls || ""); b.innerHTML = html; $("#barWrap").classList.add("open"); }
+const idleBar = () => setBar(`<div class="row"><div class="msg">Nothing to approve. You can leave this window; Octopush will tell you when there is something to look at.</div><button class="ghost" title="Pause after this stage">Pause</button><button class="ghost" title="Stop the run">Stop</button></div>`);
+function jr(k, v, cls) { const d = document.createElement("div"); d.className = "jr octo-rise-in " + (cls || ""); d.innerHTML = `<span class="k">${k}</span><span>${v || ""}</span>`; $("#focus").appendChild(d); $("#focus").scrollTo({ top: 1e6, behavior: "smooth" }); return d; }
+function stageHead(i) { $("#focus").innerHTML = `<div class="eyebrow eb-brass">${["Planner", "Implementer", "Implementer", "Reviewer", "Tester"][i]}</div><h3>${STAGES[i].name}</h3>`; }
+
+function startRun(opts = {}) {
+  tok++; S.phase = "run"; S.budget = parseFloat($("#budget").value) || 2; mark(5);
+  show("shell"); barOcto("working");
+  const name = $("#pnameIn").value.trim() || slug();
+  $("#tbProject").textContent = $("#railName").textContent = name; S.name = name;
+  $("#runTitle").textContent = title(); $("#runTitle").focus({ preventScroll: true });
+  renderTrack(); renderHeader(); renderFiles();
+  if (opts.jump) return jumpToReveal();
+  if (!unattended()) {
+    $("#focus").innerHTML = `<div class="eyebrow">Step by step</div><h3>You approve each stage.</h3><p class="after">This connection is a CLI sign-in, so the crew stops at four gates. Each is marked ⟜ on the track.</p>`;
+    setBar(`<div class="row"><div class="msg">The run starts with the first stage.</div></div>`);
+    return later(900, () => runSteps(plan()));
+  }
+  idleBar(); boundary(() => runSteps(plan()));
+}
+function boundary(then) {
+  $("#focus").innerHTML = `<div data-tour="first-build-boundary"><div class="eyebrow eb-brass"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2l5 2v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4z"/></svg> Boundary</div><h3>Proven before the crew starts.</h3></div>`;
+  const probes = ["write a file outside the project", "read Octopush's own keys", "connect to the internet", "look up a hostname"];
+  probes.forEach((p, i) => later(T.probe * (i + 1), () => { jr(p, `<span class="verd">refused ✓</span>`); say(p + ": refused."); }));
+  later(T.probe * 5, () => {
+    S.proven = new Date().toTimeString().slice(0, 5);
+    const a = document.createElement("p"); a.className = "after octo-fade-in"; a.innerHTML = `The crew runs with exactly this profile. <span class="mono tab">${S.proven}</span>`;
+    $("#focus").appendChild(a); renderHeader();
+    later(1100, then);
+  });
+}
+const plan = () => unattended()
+  ? [{ s: 0 }, { s: 1 }, { s: 2 }, { s: 3, verdict: true }, { s: 2, redo: true }, { s: 3, redo: true }, { s: 4 }]
+  : [{ s: 0, gate: true }, { s: 1 }, { s: 2, gate: true }, { s: 3, gate: true }, { s: 4 }];
+
+function runSteps(steps) {
+  if (!steps.length) return reveal();
+  const [step, ...rest] = steps, i = step.s;
+  const lines = step.redo ? (i === 2 ? [["edit_file", "index.html · alt text, heading order"]] : [["read_file", "index.html"], ["verdict", "approved"]]) : LINES[i].filter((l) => !(i === 3 && !step.verdict && !unattended() && l[0] === "verdict"));
+  S.st[i] = "running"; S.liveText = ""; barOcto("working");
+  stageHead(i); renderTrack(); say(STAGES[i].name + " started.");
+  if (unattended()) idleBar(); else setBar(`<div class="row"><div class="msg">${STAGES[i].name} is working.</div><button class="ghost">Pause</button><button class="ghost">Stop</button></div>`);
+  let n = 0;
+  const next = () => {
+    // scenario hooks (each fires once)
+    if (S.out === "offline" && i === 1 && n === 2 && !S.used.offline) { S.used.offline = true; return halt(i, () => next()); }
+    if (S.out === "budget" && i === 2 && n === 2 && !S.used.budget) { S.used.budget = true; S.cost = S.budget; renderHeader(); return budgetPark(i, () => next()); }
+    if (n >= lines.length) return finish();
+    const [k, v] = lines[n++];
+    if (k === "REFUSE" && !unattended()) return next(); // nothing refuses reads or the network in the interim
+    if (k === "REFUSE") { S.refusals++; jr("refused by the sandbox", v, "refuse"); }
+    else { jr(k, v); if (k === "write_file") { const f = v.split(" ")[0]; if (!S.files.includes(f)) { S.files.push(f); renderFiles(); } } }
+    S.liveText = k === "REFUSE" ? "refused by the sandbox" : `${k} · ${v}`; S.tm[i] += 14; S.cost = Math.min(S.cost + (step.redo ? 0.02 : 0.03 + i * 0.006), S.out === "budget" && S.used.budget ? 9 : 9);
+    renderTrack(); renderHeader();
+    later(T.line, next);
+  };
+  const finish = () => {
+    if (S.out === "fail" && i === 1 && !S.used.fail) { S.used.fail = true; return fail(i, () => { S.st[i] = "pending"; runSteps([step, ...rest]); }); }
+    S.st[i] = "done"; S.liveText = ""; renderTrack(); say(STAGES[i].name + " finished.");
+    if (step.verdict) {
+      S.loop = 1; S.auto++; S.st[2] = "pending"; S.st[3] = "pending";
+      jr("continued on its own", "the reviewer asked for changes; the crew is making them (loop 1 of 2)", "notice");
+      return later(1100, () => runSteps(rest));
+    }
+    if (step.gate) return gate(i, () => runSteps(rest));
+    later(500, () => runSteps(rest));
+  };
+  later(T.line, next);
+}
+function gate(i, then) {
+  S.st[i] = "await"; barOcto("blocked"); renderTrack(); say(STAGES[i].name + " is ready for your decision.");
+  setBar(`<div class="row"><div class="msg"><strong>${STAGES[i].name} is ready for your call.</strong>Read it above, then let the crew go on.</div>
+    <button class="ghost">Send back with notes</button><button class="cta sm primed octo-stage-pulse" id="approve">Approve &amp; continue</button></div>`);
+  $("#approve").onclick = () => { S.st[i] = "done"; then(); };
+}
+function halt(i, then) {
+  S.st[i] = "stalled"; barOcto("blocked"); renderTrack(); say("The crew is paused: the model can't be reached.");
+  setBar(`<div class="row"><div class="msg"><span class="eyebrow amber">⟳ awaiting retry</span><strong>Can't reach Anthropic.</strong>The crew is paused and nothing is lost.</div>
+    <button class="ghost">Abort</button><button class="cta sm amber-cta octo-stage-pulse octo-stage-pulse-warning" id="resume">Resume the stage</button></div>`, "amberbar");
+  $("#resume").onclick = () => { S.st[i] = "running"; barOcto("working"); idleBar(); renderTrack(); then(); };
+}
+function budgetPark(i, then) {
+  S.st[i] = "await"; barOcto("blocked"); renderTrack(); say("The budget is spent.");
+  const more = S.budget + 1;
+  setBar(`<div class="row"><div class="msg"><strong>The budget is spent: ${money(S.budget)} of ${money(S.budget)}.</strong>Everything built so far is kept.</div>
+    <button class="ghost">Abort</button><button class="link lg" id="stopLook">Stop and look at what exists</button>
+    <button class="cta sm primed octo-stage-pulse" id="raise">Raise it to ${money(more)} and continue</button></div>`);
+  $("#raise").onclick = () => { S.budget = more; S.st[i] = "running"; barOcto("working"); idleBar(); renderTrack(); renderHeader(); then(); };
+  $("#stopLook").onclick = () => { tok++; S.stopped = STAGES[i].name; reveal(); };
+}
+function fail(i, retry) {
+  S.st[i] = "failed"; barOcto("blocked"); renderTrack(); say("The build stopped at " + STAGES[i].name + ".");
+  jr("exit 1", "git add -A · fatal: unable to write new index file", "refuse");
+  setBar(`<div class="row"><div class="msg"><span class="eyebrow rouge">✕ stage halted</span><strong>The build stopped at ${STAGES[i].name}.</strong>
+      <span class="mono">git add -A exited 1 · fatal: unable to write new index file</span><br><span class="mono tab">${money(S.cost)} of ${money(S.budget)} spent · ${S.files.length} files exist</span></div>
+    <button class="ghost">Abort</button><button class="link lg">Open the folder</button><button class="link lg" title="Ends the unattended build: every next stage waits for you">Take it step by step</button>
+    <button class="cta sm primed octo-stage-pulse" id="retry">Try the stage again</button></div>`, "rougebar");
+  $("#retry").onclick = () => { idleBar(); retry(); };
+}
+function jumpToReveal() {
+  S.st = S.st.map(() => "done"); S.tm = [38, 52, 96, 61, 0]; S.cost = 0.62; S.loop = unattended() ? 1 : 0; S.auto = unattended() ? 1 : 0; S.refusals = unattended() ? 2 : 0;
+  S.proven = S.proven || "14:02"; S.files = FILES.flat(); renderFiles(); reveal();
+}
+
+/* ───────────────────────── The reveal ───────────────────────── */
+function windowHtml() {
+  const t = S.tpl ? TPL[S.tpl] : TPL.landing;
+  if (t.kind === "page") return `<div class="wait" id="wwait">starting the preview…</div>`;
+  const label = t.kind === "server" ? "Start it and open it" : "Run it";
+  return `<div class="ask"><div class="eyebrow">It runs</div><code class="mono ivory">${t.line}</code>
+    <div class="mono mute" style="font-size:10px">in ${S.name} · sandboxed</div><button class="cta sm primed" id="runIt">${label}</button></div>`;
+}
+function pageHtml() {
+  /* STAND-IN. In the app this is the real page the crew built, in a script-less frame. */
+  const s = subject() || "a neighbourhood bakery";
+  return `<div class="page octo-fade-in"><h4>${s.charAt(0).toUpperCase() + s.slice(1)}</h4>
+    <p>Bread from six in the morning, until it is gone. Come early for the rye.</p><span class="btn">See today's bake</span>
+    <div class="cols"><div>Sourdough</div><div>Rye</div><div>Morning buns</div></div>
+    ${S.round ? '<div class="hours">Open Tuesday to Sunday, 6:00 to 14:00</div>' : ""}</div>`;
+}
+function reveal() {
+  tok++; S.phase = "reveal"; mark(6); S.st = S.st.map((s, i) => i === 4 ? "await" : s === "running" || s === "stalled" ? "pending" : s);
+  if (!S.stopped) S.st = S.st.map((s, i) => i === 4 ? "await" : "done");
+  S.liveText = ""; barOcto("blocked"); renderTrack(); renderHeader();
+  const t = S.tpl ? TPL[S.tpl] : TPL.landing, interim = !unattended();
+  const stages = S.st.filter((s) => s === "done").length + (S.stopped ? 0 : 1);
+  $("#focus").innerHTML = `<div class="result" data-tour="result-card">
+    <div class="octo-fade-in">
+      <div class="window" id="window" data-tour="result-window" title="Preview of what the crew built">${windowHtml()}</div>
+      <div class="wcap tab" id="wcap">${t.kind === "page" ? "127.0.0.1:4310 · starting" : "runs only when you say so"}</div>
+      <div class="wlinks"><button class="link lg" id="openIt" title="Opens it in your default browser">Open it</button><span>·</span><button class="link lg">Read the diff</button><span>·</span><span class="mono tab" style="font-size:11px">${S.files.length} files</span></div>
+    </div>
+    <div>
+      <div class="eyebrow eb-brass">${interim ? "The build" : "First build"}</div>
+      <h3 id="resTitle" tabindex="-1">${title()}</h3>
+      <div data-tour="result-receipt">
+        <div class="rc octo-rise-in"><span class="eyebrow" style="padding-top:3px">Ends with</span><span>${t.ends}</span><span class="how" id="howEnds">${t.kind === "page" ? "starting the preview…" : "ready to run, on your word"}</span></div>
+        <div class="rc octo-rise-in tab" style="animation-delay: var(--stagger-step)"><span class="eyebrow" style="padding-top:3px">At most</span><span>${money(S.cost)} of ${money(S.budget)}</span>
+          <span class="how ${S.stopped ? "amber" : ""}">${S.stopped ? "stopped at " + S.stopped : `✓ ${stages} stages · ${S.loop} review loop${S.loop === 1 ? "" : "s"}`}</span></div>
+        <div class="rc octo-rise-in" style="animation-delay: calc(var(--stagger-step) * 2)"><span class="eyebrow" style="padding-top:3px">Ran in</span><span>${interim ? "a sandbox for writes" : "a sandbox on this Mac"}</span>
+          <span class="how">${interim ? "✓ you approved each stage" : `✓ held · ${S.refusals} attempts refused`}</span></div>
+      </div>
+      <div class="notes octo-rise-in" style="animation-delay: calc(var(--stagger-step) * 3)">
+        <div class="eyebrow">The crew checked</div><ul><li>the page loads and every link resolves</li></ul>
+        <div class="eyebrow">The crew did not check</div><ul><li>the contact form sends nothing yet</li><li>it was not tested on a phone</li></ul>
+        <div class="mute" style="font-size:11px">The crew's own words, from its README.</div>
+      </div>
+      <div class="reveal" id="footWrap"><div><div class="cardfoot" id="cardfoot"></div></div></div>
+    </div></div>`;
+  $("#resTitle").focus({ preventScroll: true });
+  say("Your build is ready to look at.");
+  if (t.kind === "page") later(T.preview, () => {
+    $("#window").innerHTML = pageHtml();
+    $("#wcap").textContent = "127.0.0.1:4310 · live · scripts are off in this window";
+    $("#howEnds").textContent = "✓ serving now";
+  });
+  else $("#runIt").onclick = () => {
+    const out = { cli: "$ node bin/tally.js --help\n\ntally: count the words in a text file\n\nUsage: tally <file> [--lines] [--json]\n\nexit 0",
+      api: "$ npm run dev\n\n> dev\n> node server.js\n\nlistening on http://localhost:4310\nGET /        a page listing every endpoint\nGET /books   200",
+      data: "$ npm run report\n\nmonth     orders   total\n2026-08       13   412.50\n2026-09       15   498.00\n2026-10       12   377.25\n\n40 rows read from data/sample.csv\nexit 0" }[S.tpl];
+    $("#window").innerHTML = `<div class="out octo-fade-in">${out}</div>`;
+    $("#wcap").textContent = t.kind === "server" ? "localhost:4310 · running · stop it from Run" : "ran once · exit 0";
+    $("#howEnds").textContent = t.kind === "server" ? "✓ running now" : "✓ ran, exit 0";
+  };
+  finalBar();
+}
+function finalBar() {
+  const interim = !unattended();
+  const line = `${interim ? "Build" : "First build"} · 5 stages · ${S.loop} review loop${S.loop === 1 ? "" : "s"}${S.auto ? ` · ${S.auto} step continued on its own` : ""} · ${money(S.cost)} of ${money(S.budget)}`;
+  setBar(`<div class="row"><div class="msg mono tab">${line}</div>
+      <button class="link lg" id="askCh" data-tour="first-build-changes" aria-expanded="false">Ask for changes</button>
+      <button class="cta primed octo-stage-pulse" id="keep" data-tour="first-build-keep">Keep it</button></div>
+    <div class="reveal" id="fbWrap"><div><div class="fb">
+      <textarea id="fbText" rows="2" aria-label="What should change" placeholder="What should change…"></textarea>
+      <div class="eyebrow" style="margin-top:10px">Start from what the reviewer noticed</div>
+      <button class="tog" aria-pressed="false"><i></i>the visit section has no opening hours</button>
+      <button class="tog" aria-pressed="false"><i></i>the hero image has no alt text on small screens</button>
+      <div class="row" style="margin-top:8px"><span class="msg mono tab">${money(Math.max(S.budget - S.cost, 0))} left in this build's budget</span>
+        <button class="ghost" id="fbCancel">Cancel</button><button class="cta sm" id="fbSend" disabled title="Say what should change">Send it back to the crew</button></div>
+    </div></div></div>`);
+  $("#keep").onclick = keep;
+  const open = (v) => { $("#fbWrap").classList.toggle("open", v); $("#askCh").setAttribute("aria-expanded", String(v)); if (v) $("#fbText").focus(); };
+  $("#askCh").onclick = () => open(!$("#fbWrap").classList.contains("open"));
+  $("#fbCancel").onclick = () => open(false);
+  const upd = () => { const ok = $("#fbText").value.trim() || $$(".tog[aria-pressed='true']").length; $("#fbSend").disabled = !ok; $("#fbSend").classList.toggle("primed", !!ok); $("#fbSend").title = ok ? "" : "Say what should change"; };
+  $("#fbText").oninput = upd;
+  $$(".tog").forEach((b) => b.onclick = () => { b.setAttribute("aria-pressed", String(b.getAttribute("aria-pressed") !== "true")); upd(); });
+  $("#fbSend").onclick = () => {
+    S.round++; S.stopped = null; S.phase = "run"; S.st = ["done", "done", "pending", "pending", "pending"];
+    idleBar(); runSteps([{ s: 2, redo: true }, { s: 3, redo: true }, { s: 4, redo: true }]);
+  };
+}
+function keep() {
+  S.phase = "kept"; mark(8); S.st = S.st.map(() => "done"); renderTrack();
+  barOcto("pushed"); $("#barWrap").classList.remove("open"); say("Kept.");
+  $("#ledger").innerHTML = `<span class="phrase octo-fade-in">Kept. ${money(S.cost)} spent; ${money(Math.max(S.budget - S.cost, 0))} of your budget untouched.</span>
+    <span>saved <span class="verd">${money(S.cost * 0.66)}</span> · 40% under all-premium</span><span class="line octo-sweep"></span>`;
+  const t = S.tpl ? TPL[S.tpl] : TPL.landing;
+  $("#cardfoot").innerHTML = `<div class="mono sage" style="font-size:11px">~/Octopush/${S.name} · a git repository · 3 commits · opens as ${t.opens}</div>
+    <p class="big">That one ran on its own. From here, you direct.</p>
+    <div class="sage" style="font-size:12px">The next run stops at each gate for your call: the plan, the diff, the review.</div>
+    <div class="eyebrow" style="margin-top:12px">What the crew left out</div>
+    <ul><li>the contact form sends nothing yet</li><li>it was not tested on a phone</li></ul>
+    <button class="cta primed" id="nextSlice" data-tour="result-next-slice" title="Opens the Direct launcher with the first note as the brief">Give it the next slice</button>`;
+  if (!unattended()) { $(".cardfoot .big").textContent = "It is yours, and you directed it."; $(".cardfoot .big + div").textContent = "The next run works the same way: the plan, the diff, the review, each on your call."; }
+  $("#footWrap").classList.add("open");
+  later(1300, () => { barOcto("idle"); const n = $("#nextSlice"); if (n) { n.classList.add("octo-stage-pulse"); n.focus({ preventScroll: true }); $("#focus").scrollTo({ top: 1e6, behavior: "smooth" }); } });
+}
+
+/* ───────────────────────── moments ───────────────────────── */
+function reset() {
+  tok++; S = fresh();
+  $("#prompt").value = ""; $("#budget").value = "2.00"; $("#keyOpenAI").value = ""; $("#claudeMid").innerHTML = "";
+  $("#consent").classList.remove("open"); $("#discBtn").setAttribute("aria-expanded", "false");
+  $("#otherBody").classList.remove("open"); $("#otherH").setAttribute("aria-expanded", "false");
+  $("#sketchNote").hidden = true;
+  show("welcome"); renderTickets();
+}
+function go(m) {
+  reset();
+  mark(m);
+  if (m === 1) return detect(false);
+  if (m === 9) {
+    S.second = true; S.detect = "done"; S.conn = S.mac === "none" ? "key" : "cc"; hero("idle"); renderWelcome();
+    return;
+  }
+  detect(true);
+  if (m === 2) return;
+  connect(S.mac === "none" ? "key" : "cc", true);
+  if (m === 3) return;
+  S.tpl = "landing"; hero("idle"); renderWelcome();
+  if (m === 4) { $("#consent").classList.add("open"); $("#discBtn").setAttribute("aria-expanded", "true"); return; }
+  if (m === 5) return startRun();
+  startRun({ jump: true });
+  if (m === 7) later(T.preview + 300, () => $("#askCh").click());
+  if (m === 8) later(T.preview + 300, keep);
+}
+
+/* ───────────────────────── events ───────────────────────── */
+$("#steps").onclick = (e) => { const b = e.target.closest("button"); if (b) go(+b.dataset.m); };
+["sMac", "sGate", "sOut"].forEach((id) => $("#" + id).onchange = () => go(+($("#steps [aria-current='true']")?.dataset.m || 1)));
+$("#welcome").addEventListener("input", renderWelcome);
+$("#welcome").addEventListener("click", (e) => {
+  const use = e.target.closest("[data-use]"); if (use) return connect(use.dataset.use);
+  if (e.target.id === "orKey") { S.keyRow = true; $("#claudeMid").innerHTML = ""; renderWelcome(); return $("#keyClaude").focus(); }
+  if (e.target.id === "connChange" || e.target.id === "addKey") { S.conn = null; S.signin = null; if (e.target.id === "addKey") { S.keyRow = true; $("#claudeMid").innerHTML = ""; } renderWelcome(); return; }
+  if (e.target.id === "chipX") { S.tpl = null; return renderWelcome(); }
+  if (e.target.id === "sketch") { $("#sketchNote").hidden = !(S.conn === "cc"); return; }
+  if (e.target.id === "recOpen") { S.second = false; S.tpl = "landing"; S.name = "landing-page-neighbourhood-bakery"; $("#pnameIn").value = S.name; startRun({ jump: true }); later(T.preview + 200, keep); return; }
+  const t = e.target.closest(".ticket");
+  if (t && t.getAttribute("aria-disabled") !== "true") { S.tpl = S.tpl === t.dataset.t ? null : t.dataset.t; renderWelcome(); $("#prompt").focus(); }
+});
+$("#discBtn").onclick = () => { const o = $("#consent").classList.toggle("open"); $("#discBtn").setAttribute("aria-expanded", String(o)); };
+$("#otherH").onclick = () => { const o = $("#otherBody").classList.toggle("open"); $("#otherH").setAttribute("aria-expanded", String(o)); };
+function submit() {
+  if ($("#cta").disabled) return;
+  const k = $("#keyClaude");
+  if (!S.conn) {
+    const typed = (k && k.value.trim()) || $("#keyOpenAI").value.trim();
+    if (!typed) return; // nothing connected: the panel is already on screen
+    if (typed === "bad") { (k || $("#keyOpenAI")).classList.add("bad"); $("#claudeAct").innerHTML = `<span class="rouge" style="font-size:12px">Anthropic refused this key: invalid x-api-key.</span>`; return; }
+    connect("key", true);
+    if (!($("#prompt").value.trim() || S.tpl)) return; // "Wake the crew": only saves the key
+    return later(700, () => startRun());
+  }
+  startRun();
+}
+$("#cta").onclick = submit;
+$("#prompt").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+  if (e.key === "Escape" && S.tpl) { S.tpl = null; renderWelcome(); }
+});
+$("#tickets").addEventListener("keydown", (e) => {
+  const all = $$("#tickets .ticket:not([aria-disabled='true'])"), i = all.indexOf(document.activeElement);
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); all[(i + 1) % all.length].focus(); }
+  if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); all[(i - 1 + all.length) % all.length].focus(); }
+});
+
+go(1);
+</script>
+</body>
+</html>
