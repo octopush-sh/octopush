@@ -2324,8 +2324,8 @@ fn missing_for_promise(root: &Path, recipe: &Recipe) -> Option<String> {
     let (manifest, declared): (&str, Vec<String>) = if node {
         ("package.json", pkg.as_ref().map(|p| node_deps(p).into_iter().map(str::to_string).collect()).unwrap_or_default())
     } else if cargo {
-        let toml = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok());
-        let deps = toml.as_ref().and_then(|c| c.get("dependencies")).and_then(toml::Value::as_table);
+        let manifest_toml = read_small(&dir.join("Cargo.toml")).and_then(|t| t.parse::<toml::Table>().ok());
+        let deps = manifest_toml.as_ref().and_then(|c| c.get("dependencies")).and_then(toml::Value::as_table);
         ("Cargo.toml", deps.map(|d| d.keys().cloned().collect()).unwrap_or_default())
     } else {
         ("", Vec::new())
