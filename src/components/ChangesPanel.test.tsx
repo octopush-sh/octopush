@@ -14,6 +14,9 @@ const { ipcMock, pushToast } = vi.hoisted(() => ({
     continueOperation: vi.fn(), abortOperation: vi.fn(),
     githubShipReadiness: vi.fn(), listBranches: vi.fn(), findPrForBranch: vi.fn(),
     suggestModel: vi.fn(),
+    provenanceTrailerFormat: vi.fn(), setProvenanceTrailerFormat: vi.fn(),
+    listFileEdits: vi.fn(), getMessage: vi.fn(), listRuns: vi.fn(), getRun: vi.fn(), listRoles: vi.fn(),
+    commitDiff: vi.fn(), gitLog: vi.fn(),
   },
   pushToast: vi.fn(),
 }));
@@ -52,6 +55,81 @@ beforeEach(() => {
   vi.clearAllMocks();
   _resetHelperModelsForTests();
   ipcMock.getGitStatus.mockResolvedValue(STATUS);
+  ipcMock.provenanceTrailerFormat.mockResolvedValue(null);
+  ipcMock.setProvenanceTrailerFormat.mockResolvedValue(undefined);
+  ipcMock.listFileEdits.mockResolvedValue([]);
+  ipcMock.listRuns.mockResolvedValue([]);
+  ipcMock.listRoles.mockResolvedValue([]);
+  ipcMock.gitLog.mockResolvedValue([]);
+});
+
+describe("ChangesPanel — provenance trailers (#1262)", () => {
+  // A Talk turn on claude-sonnet-5-5 edited the staged a.ts; another model
+  // edited only the unstaged b.ts, so it names nobody in this commit.
+  function talkEdits() {
+    ipcMock.listFileEdits.mockResolvedValue([
+      { id: 1, workspaceId: "ws-1", filePath: "a.ts", toolName: "edit_file", messageId: 7, createdAt: "2026-11-28T10:00:00Z" },
+      { id: 2, workspaceId: "ws-1", filePath: "b.ts", toolName: "edit_file", messageId: 8, createdAt: "2026-11-28T10:00:00Z" },
+    ]);
+    ipcMock.getMessage.mockImplementation((id: number) =>
+      Promise.resolve({ model: id === 7 ? "claude-sonnet-5-5" : "claude-opus-5-5" }));
+  }
+
+  it("is off by default: no trailers are shown or sent", async () => {
+    talkEdits();
+    ipcMock.commitChanges.mockResolvedValue("c0ffee1");
+    render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
+    await screen.findByText("a.ts");
+    const toggle = await screen.findByRole("switch", { name: "Add provenance trailers" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText(/Assisted-by/)).toBeNull();
+    await userEvent.type(screen.getByPlaceholderText(/describe the change/i), "feat: x");
+    await userEvent.click(screen.getByRole("button", { name: /^commit$/i }));
+    await waitFor(() => expect(ipcMock.commitChanges).toHaveBeenCalledWith("/repo", "feat: x"));
+  });
+
+  it("turning it on saves the default format for the project and shows the writers' trailers", async () => {
+    talkEdits();
+    render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
+    await screen.findByText("a.ts");
+    const toggle = await screen.findByRole("switch", { name: "Add provenance trailers" });
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(ipcMock.setProvenanceTrailerFormat).toHaveBeenCalledWith("ws-1", "Assisted-by: {model} ({tool})");
+    expect(await screen.findByText("Assisted-by: claude-sonnet-5-5 (Octopush)")).toBeInTheDocument();
+    expect(screen.queryByText(/claude-opus-5-5/)).toBeNull();
+  });
+
+  it("commits with the trailers shown, minus any left out", async () => {
+    talkEdits();
+    ipcMock.provenanceTrailerFormat.mockResolvedValue("Assisted-by: {model} ({tool})");
+    ipcMock.commitChanges.mockResolvedValue("c0ffee1");
+    render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
+    await screen.findByText("Assisted-by: claude-sonnet-5-5 (Octopush)");
+    await userEvent.type(screen.getByPlaceholderText(/describe the change/i), "feat: x");
+    await userEvent.click(screen.getByRole("button", { name: /^commit$/i }));
+    await waitFor(() => expect(ipcMock.commitChanges).toHaveBeenCalledWith(
+      "/repo", "feat: x", undefined, ["Assisted-by: claude-sonnet-5-5 (Octopush)"],
+    ));
+
+    ipcMock.commitChanges.mockClear();
+    await userEvent.click(screen.getByRole("button", { name: "Leave out Assisted-by: claude-sonnet-5-5 (Octopush)" }));
+    expect(await screen.findByText("Every trailer left out.")).toBeInTheDocument();
+    await userEvent.type(screen.getByPlaceholderText(/describe the change/i), "feat: y");
+    await userEvent.click(screen.getByRole("button", { name: /^commit$/i }));
+    await waitFor(() => expect(ipcMock.commitChanges).toHaveBeenCalledWith("/repo", "feat: y"));
+  });
+
+  it("refuses a Signed-off-by format and keeps the saved one", async () => {
+    ipcMock.provenanceTrailerFormat.mockResolvedValue("Assisted-by: {model} ({tool})");
+    render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
+    const field = await screen.findByLabelText("Trailer format");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Signed-off-by: {{model}");
+    await userEvent.tab();
+    expect(screen.getByText(/never signs off for an agent/)).toBeInTheDocument();
+    expect(ipcMock.setProvenanceTrailerFormat).not.toHaveBeenCalled();
+  });
 });
 
 describe("ChangesPanel G4", () => {

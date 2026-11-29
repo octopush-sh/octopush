@@ -1593,9 +1593,11 @@ export const ipc = {
   /** Secret guard (#730): rejects with `SecretsFound` (see `lib/secretGuard`)
    *  on a possible credential in the staged diff (or a partial scan), unless
    *  `allowFindings` is the refusal's `fingerprint` — the user's confirm of
-   *  exactly what the dialog showed. The core rescans every time. */
-  commitChanges: (workspacePath: string, message: string, allowFindings?: string) =>
-    invoke<string>("commit_changes", { workspacePath, message, allowFindings: allowFindings ?? null }),
+   *  exactly what the dialog showed. The core rescans every time.
+   *  `trailers` (#1262): `Key: value` lines appended with `git
+   *  interpret-trailers`; the core refuses `Signed-off-by`. */
+  commitChanges: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
+    invoke<string>("commit_changes", { workspacePath, message, allowFindings: allowFindings ?? null, trailers: trailers ?? null }),
 
   /** Secret guard (#835): what Commit's scan of the staged diff would find,
    *  for the Review Companion's verdict. `null` when the guard is off. Never
@@ -1616,8 +1618,8 @@ export const ipc = {
     invoke<SecretPreview | null>("secret_scan_text", { blocks }),
 
   getStagedDiff: (path: string) => invoke<string>("get_staged_diff", { path }),
-  amendCommit: (workspacePath: string, message: string, allowFindings?: string) =>
-    invoke<string>("amend_commit", { workspacePath, message, allowFindings: allowFindings ?? null }),
+  amendCommit: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
+    invoke<string>("amend_commit", { workspacePath, message, allowFindings: allowFindings ?? null, trailers: trailers ?? null }),
   getLastCommit: (workspacePath: string) =>
     invoke<LastCommit | null>("get_last_commit", { workspacePath }),
   /** Newest-first commit page from HEAD; `skip` offsets for pagination. */
@@ -2164,6 +2166,15 @@ export const ipc = {
   /** Turn "Don't run skill shell commands in crews" on or off for the workspace's project. */
   setSkillShellOff: (workspaceId: string, off: boolean) =>
     invoke<void>("set_skill_shell_off", { workspaceId, off }),
+
+  /** "Add provenance trailers" (#1262), per project: the trailer format, or
+   *  null while it is off (the default). */
+  provenanceTrailerFormat: (workspaceId: string) =>
+    invoke<string | null>("provenance_trailer_format", { workspaceId }),
+
+  /** Turn provenance trailers on with `format`, or off with null. */
+  setProvenanceTrailerFormat: (workspaceId: string, format: string | null) =>
+    invoke<void>("set_provenance_trailer_format", { workspaceId, format }),
   /** The models among `models` with a published retirement date
    *  (`token_engine::MODEL_RETIREMENTS`), each id once; the caller does the date math. */
   modelRetirements: (models: string[]) =>

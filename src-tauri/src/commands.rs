@@ -6896,10 +6896,12 @@ pub async fn commit_changes(
     workspace_path: String,
     message: String,
     allow_findings: Option<String>,
+    trailers: Option<Vec<String>>,
 ) -> AppResult<String> {
     if message.trim().is_empty() {
         return Err(AppError::Other("commit message cannot be empty".into()));
     }
+    let trailers = checked_trailers(&trailers.unwrap_or_default())?;
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     {
@@ -6911,11 +6913,56 @@ pub async fn commit_changes(
     }
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    commit_in_login_shell(&shell, &workspace_path, &message, false)
+    commit_with_trailers_in_login_shell(&shell, &workspace_path, &message, false, &trailers)
 }
 
 /// Environment variable naming the file `git commit -F` reads the message from.
 pub const COMMIT_MSG_FILE_ENV: &str = "OCTOPUSH_COMMIT_MSG_FILE";
+
+/// Prefix of the environment variables carrying provenance trailers
+/// (`OCTOPUSH_TRAILER_0`, `_1`, …) to `git interpret-trailers` (#1262).
+pub const TRAILER_ENV_PREFIX: &str = "OCTOPUSH_TRAILER_";
+
+/// The provenance trailers Review passes with a commit (#1262), each one
+/// `Key: value` line, normalised. Refuses a multi-line value, a key git
+/// wouldn't read as a trailer token, and `Signed-off-by` in any case: only
+/// the human certifies the DCO, so Octopush never adds one for an agent.
+pub(crate) fn checked_trailers(trailers: &[String]) -> AppResult<Vec<String>> {
+    trailers
+        .iter()
+        .map(|t| {
+            let bad = || AppError::Other(format!("not a commit trailer: {t:?}"));
+            if t.contains(|c| c == '\n' || c == '\r') {
+                return Err(bad());
+            }
+            let (key, value) = t.split_once(':').ok_or_else(|| bad())?;
+            let (key, value) = (key.trim(), value.trim());
+            if key.is_empty() || value.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return Err(bad());
+            }
+            if key.eq_ignore_ascii_case("signed-off-by") {
+                return Err(AppError::Other(
+                    "Octopush never adds Signed-off-by for an agent; add your own sign-off".into(),
+                ));
+            }
+            Ok(format!("{key}: {value}"))
+        })
+        .collect()
+}
+
+/// `git_commit_command`, preceded by `git interpret-trailers` appending
+/// `count` trailers to the message file when there are any. Only variable
+/// names go into the command; the trailers travel in `OCTOPUSH_TRAILER_<i>`.
+pub fn git_commit_command_with_trailers(amend: bool, count: usize) -> String {
+    if count == 0 {
+        return git_commit_command(amend).to_string();
+    }
+    let args: String = (0..count).map(|i| format!(" --trailer \"${TRAILER_ENV_PREFIX}{i}\"")).collect();
+    format!(
+        "git interpret-trailers --in-place{args} \"${COMMIT_MSG_FILE_ENV}\" && {}",
+        git_commit_command(amend)
+    )
+}
 
 /// The login-shell command that commits (or amends) with the message in the
 /// file named by `COMMIT_MSG_FILE_ENV`. Constant, so no message text is ever
@@ -6958,16 +7005,40 @@ pub(crate) fn commit_in_login_shell(
     message: &str,
     amend: bool,
 ) -> AppResult<String> {
+    commit_with_trailers_in_login_shell(shell, workspace_path, message, amend, &[])
+}
+
+/// `commit_in_login_shell` with provenance trailers (already
+/// `checked_trailers`) appended by `git interpret-trailers`, which leaves an
+/// existing trailer block, `Signed-off-by` included, where it is.
+pub(crate) fn commit_with_trailers_in_login_shell(
+    shell: &str,
+    workspace_path: &str,
+    message: &str,
+    amend: bool,
+    trailers: &[String],
+) -> AppResult<String> {
     let what = if amend { "git commit --amend" } else { "git commit" };
     let mut msg_file = tempfile::Builder::new()
         .prefix("octopush-commit-msg-")
         .tempfile()
         .map_err(|e| AppError::Other(format!("couldn't write the commit message: {e}")))?;
+    // `git interpret-trailers` copies the text before the trailer block as
+    // is, so a last line without its newline would run into the first
+    // trailer; `git commit -F` strips the extra newline again.
+    let message = if trailers.is_empty() || message.ends_with('\n') {
+        std::borrow::Cow::Borrowed(message)
+    } else {
+        std::borrow::Cow::Owned(format!("{message}\n"))
+    };
     std::io::Write::write_all(&mut msg_file, message.as_bytes())
         .map_err(|e| AppError::Other(format!("couldn't write the commit message: {e}")))?;
-    let env = [(COMMIT_MSG_FILE_ENV, msg_file.path().to_string_lossy().into_owned())];
+    let names: Vec<String> = (0..trailers.len()).map(|i| format!("{TRAILER_ENV_PREFIX}{i}")).collect();
+    let mut env: Vec<(&str, String)> = vec![(COMMIT_MSG_FILE_ENV, msg_file.path().to_string_lossy().into_owned())];
+    env.extend(names.iter().map(String::as_str).zip(trailers.iter().cloned()));
 
-    let output = login_shell_output(shell, workspace_path, git_commit_command(amend), &env)
+    let cmd = git_commit_command_with_trailers(amend, trailers.len());
+    let output = login_shell_output(shell, workspace_path, &cmd, &env)
         .map_err(|e| AppError::Other(format!("failed to spawn {what}: {e}")))?;
     drop(msg_file);
 
@@ -8955,10 +9026,12 @@ pub async fn amend_commit(
     workspace_path: String,
     message: String,
     allow_findings: Option<String>,
+    trailers: Option<Vec<String>>,
 ) -> AppResult<String> {
     if message.trim().is_empty() {
         return Err(AppError::Other("commit message cannot be empty".into()));
     }
+    let trailers = checked_trailers(&trailers.unwrap_or_default())?;
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     // Same secret guard as `commit_changes`: the amend records the staged diff.
@@ -8970,7 +9043,7 @@ pub async fn amend_commit(
         .await?;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    commit_in_login_shell(&shell, &workspace_path, &message, true)
+    commit_with_trailers_in_login_shell(&shell, &workspace_path, &message, true, &trailers)
 }
 
 /// Sync core of `discard_file` (testable). Tracked → restore to HEAD; untracked → delete.
@@ -9288,6 +9361,28 @@ pub async fn set_skill_shell_off(state: State<'_, AppState>, workspace_id: Strin
         .get_workspace(&workspace_id)?
         .ok_or_else(|| AppError::Other(format!("no workspace {workspace_id}")))?;
     db.set_project_skill_shell_off(&ws.project_id, off)
+}
+
+/// Review's commit box: the provenance trailer format of `workspace_id`'s
+/// project (#1262), `None` while "Add provenance trailers" is off.
+#[tauri::command]
+pub async fn provenance_trailer_format(state: State<'_, AppState>, workspace_id: String) -> AppResult<Option<String>> {
+    state.db.lock().workspace_provenance_trailer_format(&workspace_id)
+}
+
+/// Turn provenance trailers on (with `format`) or off (`None`) for the
+/// project of `workspace_id`.
+#[tauri::command]
+pub async fn set_provenance_trailer_format(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    format: Option<String>,
+) -> AppResult<()> {
+    let db = state.db.lock();
+    let ws = db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::Other(format!("no workspace {workspace_id}")))?;
+    db.set_project_provenance_trailer_format(&ws.project_id, format.as_deref())
 }
 
 /// Direct launcher, Readiness and Routines: the models among `models` with a

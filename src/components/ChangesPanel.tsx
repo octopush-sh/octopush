@@ -37,6 +37,7 @@ import { ModalShell } from "./ModalShell";
 import { ConflictAiModal } from "./ConflictAiModal";
 import { GitOpsMenu } from "./GitOpsMenu";
 import { HistoryModal } from "./HistoryModal";
+import { ProvenanceTrailers } from "./review/ProvenanceTrailers";
 import { COMMIT_SYSTEM, buildCommitPrompt } from "../lib/commitMessage";
 import { resolveHelperModel } from "../lib/helperModels";
 import { useCollisionStore } from "../stores/collisionStore";
@@ -104,6 +105,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   const [opBusy, setOpBusy] = useState(false);
   const [aiTarget, setAiTarget] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
+  const [trailers, setTrailers] = useState<string[]>([]);
   const commitRef = useRef<HTMLTextAreaElement>(null);
   const modelFor = useAiReview((s) => s.modelFor);
   // Per-workspace review model; modelFor falls back to its default for
@@ -262,9 +264,11 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
     if (!msg || (!amend && staged.length === 0)) return;
     setCommitting(true);
     try {
-      const sha = allowFindings
-        ? amend ? await ipc.amendCommit(projectPath, msg, allowFindings) : await ipc.commitChanges(projectPath, msg, allowFindings)
-        : amend ? await ipc.amendCommit(projectPath, msg) : await ipc.commitChanges(projectPath, msg);
+      const commit = amend ? ipc.amendCommit : ipc.commitChanges;
+      // Provenance trailers (#1262) go along only when there are some.
+      const sha = trailers.length > 0
+        ? await commit(projectPath, msg, allowFindings, trailers)
+        : allowFindings ? await commit(projectPath, msg, allowFindings) : await commit(projectPath, msg);
       // A commit changes the worktree's dirty state — refresh the rail signal.
       const pid = useProjectStore.getState().current?.id;
       if (pid) {
@@ -673,6 +677,17 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
           <div className="font-mono text-[9px] text-octo-rouge">
             Last commit is pushed — amending rewrites history.
           </div>
+        )}
+        {workspaceId && (
+          <ProvenanceTrailers
+            workspaceId={workspaceId}
+            workspacePath={projectPath}
+            staged={staged.map((f) => f.path)}
+            amendSha={amend ? (lastCommit?.shortSha ?? null) : null}
+            message={commitMessage}
+            disabled={committing}
+            onTrailers={setTrailers}
+          />
         )}
 
         <button

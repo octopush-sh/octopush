@@ -360,6 +360,27 @@ mod workspace_tests {
     }
 
     #[test]
+    fn provenance_trailers_are_per_project_and_off_by_default() {
+        // #1262: "Add provenance trailers to commits Octopush makes".
+        let db = test_db();
+        setup_workspace(&db, "a", "wa");
+        setup_workspace(&db, "b", "wb");
+        assert_eq!(db.workspace_provenance_trailer_format("wa").unwrap(), None);
+        db.set_project_provenance_trailer_format("a", Some("Assisted-by: {model} ({tool})")).unwrap();
+        assert_eq!(
+            db.workspace_provenance_trailer_format("wa").unwrap().as_deref(),
+            Some("Assisted-by: {model} ({tool})")
+        );
+        assert_eq!(db.workspace_provenance_trailer_format("wb").unwrap(), None, "another project keeps its own");
+        assert_eq!(db.workspace_provenance_trailer_format("no-such-workspace").unwrap(), None);
+        db.set_project_provenance_trailer_format("a", Some("  ")).unwrap();
+        assert_eq!(db.workspace_provenance_trailer_format("wa").unwrap(), None, "a blank format is off");
+        db.set_project_provenance_trailer_format("a", Some("Generated-by: {model}")).unwrap();
+        db.set_project_provenance_trailer_format("a", None).unwrap();
+        assert_eq!(db.workspace_provenance_trailer_format("wa").unwrap(), None);
+    }
+
+    #[test]
     fn count_started_runs_excludes_drafts_and_counts_started() {
         // Guards the free-tier Direct-runs meter/quota: only runs that have
         // *left* `draft` (i.e. were started) this month are counted.
@@ -21819,6 +21840,65 @@ mod commit_message_shell_tests {
             assert!(!dir.path().join("PWNED").exists(), "{shell} ran part of the message");
         }
     }
+
+    #[test]
+    fn the_trailer_command_names_only_variables() {
+        use crate::commands::git_commit_command_with_trailers;
+        assert_eq!(git_commit_command_with_trailers(false, 0), git_commit_command(false));
+        assert_eq!(
+            git_commit_command_with_trailers(true, 2),
+            "git interpret-trailers --in-place --trailer \"$OCTOPUSH_TRAILER_0\" --trailer \"$OCTOPUSH_TRAILER_1\" \"$OCTOPUSH_COMMIT_MSG_FILE\" && git commit --amend -F \"$OCTOPUSH_COMMIT_MSG_FILE\""
+        );
+    }
+
+    #[test]
+    fn trailers_are_checked_and_never_sign_off_for_an_agent() {
+        use crate::commands::checked_trailers;
+        let ok = checked_trailers(&["Assisted-by:  claude-opus-5-5 (Claude Code) ".into()]).unwrap();
+        assert_eq!(ok, vec!["Assisted-by: claude-opus-5-5 (Claude Code)".to_string()]);
+        for bad in ["no colon", "Assisted-by:", ": x", "Bad key: x", "A: b\nSigned-off-by: Bot <b@x>", "a=b: c"] {
+            assert!(checked_trailers(&[bad.into()]).is_err(), "{bad:?}");
+        }
+        for sob in ["Signed-off-by: Bot <b@x>", "signed-off-by: Bot <b@x>"] {
+            assert!(checked_trailers(&[sob.into()]).is_err(), "{sob:?}");
+        }
+    }
+
+    #[test]
+    fn trailers_append_after_the_humans_sign_off_without_moving_it() {
+        use crate::commands::commit_with_trailers_in_login_shell;
+        for shell in available_shells() {
+            let dir = repo();
+            std::fs::write(dir.path().join("f.txt"), &shell).unwrap();
+            git(dir.path(), &["add", "f.txt"]);
+            let ws = dir.path().to_string_lossy().to_string();
+            let msg = "Fix the parser\n\nBody.\n\nSigned-off-by: Ada <ada@example.com>";
+            let trailers = vec![
+                "Assisted-by: claude-sonnet-5-5 (Claude Code)".to_string(),
+                format!("Assisted-by: gpt-5.5 ({HOSTILE})"),
+            ];
+            commit_with_trailers_in_login_shell(&shell, &ws, msg, false, &trailers)
+                .unwrap_or_else(|e| panic!("{shell}: {e}"));
+            assert_eq!(
+                head_message(dir.path()),
+                format!("{msg}\nAssisted-by: claude-sonnet-5-5 (Claude Code)\nAssisted-by: gpt-5.5 ({HOSTILE})"),
+                "{shell}"
+            );
+            assert!(!dir.path().join("PWNED").exists(), "{shell} ran part of a trailer");
+        }
+    }
+
+    #[test]
+    fn trailers_open_a_trailer_block_on_a_message_without_one() {
+        use crate::commands::commit_with_trailers_in_login_shell;
+        let dir = repo();
+        std::fs::write(dir.path().join("f.txt"), "x").unwrap();
+        git(dir.path(), &["add", "f.txt"]);
+        let ws = dir.path().to_string_lossy().to_string();
+        // No final newline, as Review sends it: the trailer must not join the subject.
+        commit_with_trailers_in_login_shell("/bin/sh", &ws, "Add f", false, &["Assisted-by: m (t)".into()]).unwrap();
+        assert_eq!(head_message(dir.path()), "Add f\n\nAssisted-by: m (t)");
+    }
 }
 
 #[cfg(test)]
@@ -24768,8 +24848,8 @@ mod secret_guard_tests {
         stage(&repo, "cfg.ts");
         let path = dir.path().to_string_lossy().to_string();
 
-        let commit = crate::commands::commit_changes(path.clone(), "msg".into(), None).await;
-        let amend = crate::commands::amend_commit(path.clone(), "msg".into(), Some("stale".into())).await;
+        let commit = crate::commands::commit_changes(path.clone(), "msg".into(), None, None).await;
+        let amend = crate::commands::amend_commit(path.clone(), "msg".into(), Some("stale".into()), None).await;
         for r in [commit, amend] {
             match r {
                 Err(crate::error::AppError::SecretsFound { findings, .. }) => {

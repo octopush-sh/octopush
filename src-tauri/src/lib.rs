@@ -524,6 +524,8 @@ pub fn run() {
             commands::repo_hooks_notice,
             commands::skill_shell_off,
             commands::set_skill_shell_off,
+            commands::provenance_trailer_format,
+            commands::set_provenance_trailer_format,
             commands::model_retirements,
             commands::readiness_check,
             // Role commands
