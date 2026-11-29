@@ -286,13 +286,8 @@ function ChangesSection({
         <FadeSwap swapKey={card ? `card:${endedAt}` : "links"}>
           {card ? (
             <div className="mt-2.5">
-              <ResultCard
-                workspaceId={workspaceId}
-                workspacePath={workspacePath ?? ""}
-                variant="compact"
-                files={files.length > 0 ? files.length : null}
-                onReadDiff={onReadDiff}
-              />
+              {/* The section's header already counts the files. */}
+              <ResultCard workspaceId={workspaceId} workspacePath={workspacePath ?? ""} variant="compact" onReadDiff={onReadDiff} />
             </div>
           ) : (
             <div className="mt-2.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">

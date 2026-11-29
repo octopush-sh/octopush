@@ -639,7 +639,12 @@ function FramedPage({ src, scale, onLeft }: { src: string; scale: number; onLeft
         referrerPolicy="no-referrer"
         tabIndex={-1}
         inert
-        onLoad={() => {
+        onLoad={(e) => {
+          // The frame's initial empty document is the app's own origin and
+          // readable; the preview's is not. Only a document Octopush can't
+          // read counts, so a second one means the frame navigated.
+          const doc = e.currentTarget.contentDocument;
+          if (doc && doc.URL === "about:blank") return;
           loads.current += 1;
           if (loads.current > 1) onLeft();
         }}

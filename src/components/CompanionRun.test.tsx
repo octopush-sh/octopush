@@ -459,6 +459,29 @@ describe("CompanionRun · Changes", () => {
     fireEvent.click(openIt);
     expect(useRunRecipeStore.getState().openFor).toBe(WS);
   });
+
+  it("shows the result card once a session ended a build that changed files, and only then (#1321)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const files = status([file("index.html", "new")]);
+    // An agent at work: no card yet, the two links as before.
+    sessions([term("t1", "claude", "agent")], "t1");
+    const { rerender } = render(<CompanionRun workspaceId={WS} workspacePath="/ws" gitStatus={files} onReadDiff={vi.fn()} />);
+    expect(document.querySelector('[data-tour="result-card"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "Read the diff" })).toBeInTheDocument();
+    // The agent CLI left the foreground: its build ended.
+    act(() => useTerminalsStore.getState().setBusy(WS, "t1", false));
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    const card = document.querySelector('[data-tour="result-card"]') as HTMLElement;
+    expect(card).not.toBeNull();
+    // The card's own links take the place of the section's.
+    expect(within(card).getByRole("button", { name: "Read the diff" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Open it" })).toHaveLength(1);
+    // Nothing changed in the tree: nothing to look at, no card.
+    rerender(<CompanionRun workspaceId={WS} workspacePath="/ws" gitStatus={status([])} onReadDiff={vi.fn()} />);
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(document.querySelector('[data-tour="result-card"]')).toBeNull();
+    vi.useRealTimers();
+  });
 });
 
 describe("CompanionRun · Mission", () => {

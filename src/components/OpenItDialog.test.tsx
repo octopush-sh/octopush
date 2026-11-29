@@ -114,6 +114,25 @@ async function mount(r: RecipeReport) {
 }
 
 describe("OpenItDialog", () => {
+  it("runs the kept recipe at once when a click already asked for it, and tells the result card", async () => {
+    const serving: RecipeOutcome = { outcome: "serving", url: "http://127.0.0.1:40020/", port: 40020 };
+    startRunRecipe.mockResolvedValue(serving);
+    runRecipes.mockResolvedValue(report({ saved: page, inferred: [page] }));
+    render(<OpenItDialog workspaceId={WS} onClose={vi.fn()} beginKept />);
+    await waitFor(() => expect(startRunRecipe).toHaveBeenCalledTimes(1));
+    expect(startRunRecipe).toHaveBeenCalledWith(WS, null, page);
+    expect(saveRunRecipe).not.toHaveBeenCalled();
+    await waitFor(() => expect(useRunRecipeStore.getState().outcomes[WS]?.outcome).toEqual(serving));
+  });
+
+  it("waits for the yes when what was kept changed since, even when asked to run it", async () => {
+    runRecipes.mockResolvedValue(report({ suggested: vite, inferred: [], changed: ["+ command: vite --host"] }));
+    render(<OpenItDialog workspaceId={WS} onClose={vi.fn()} beginKept />);
+    await screen.findByRole("heading", { name: vite.label });
+    expect(startRunRecipe).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Start it and open it" })).toBeInTheDocument();
+  });
+
   it("shows the recipe, the line it runs, its evidence and its posture before anything runs", async () => {
     await mount(report());
     expect(runRecipes).toHaveBeenCalledWith(WS, "t-1");

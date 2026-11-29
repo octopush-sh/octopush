@@ -1,7 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { WelcomeScreen } from "./WelcomeScreen";
 import { useProjectStore } from "../stores/projectStore";
+import { useRunRecipeStore } from "../stores/runRecipeStore";
+import { ipc } from "../lib/ipc";
+import type { ProjectInfo } from "../lib/types";
 
 vi.mock("../lib/ipc", () => ({
   ipc: {
@@ -78,5 +81,35 @@ describe("WelcomeScreen — prompt genesis", () => {
     fireEvent.change(screen.getByPlaceholderText(PROMPT), { target: { value: "a habit tracker idea" } });
     fireEvent.click(screen.getByText(/think it through first/i));
     expect(onSketch).toHaveBeenCalledWith("a habit tracker idea");
+  });
+});
+
+describe("WelcomeScreen — Recent's kept recipe (#1321)", () => {
+  const project: ProjectInfo = {
+    id: "p1",
+    name: "sample-shop",
+    path: "/p/sample-shop",
+    jiraProjectKey: null,
+    pinned: false,
+    tint: null,
+    recipe: { workspaceId: "w1", kind: "static", keptAt: null },
+  };
+
+  it("says what a kept recipe opens as, and Open it opens the project and runs it", async () => {
+    vi.mocked(ipc.listRecentProjects).mockResolvedValue([project, { ...project, id: "p2", name: "plain", path: "/p/plain", recipe: undefined }]);
+    const open = vi.fn(async () => {
+      useProjectStore.setState({ current: project });
+    });
+    useProjectStore.setState({ open, current: null });
+    useRunRecipeStore.setState({ openFor: null, beginKept: false });
+    render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    expect(await screen.findByText("kept · opens as a page")).toBeInTheDocument();
+    // Only the project that keeps a recipe offers it.
+    expect(await screen.findByText("plain")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Open it" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Open it" }));
+    await waitFor(() => expect(useRunRecipeStore.getState()).toMatchObject({ openFor: "w1", beginKept: true }));
+    expect(open).toHaveBeenCalledWith("/p/sample-shop");
+    vi.mocked(ipc.listRecentProjects).mockResolvedValue([]);
   });
 });
