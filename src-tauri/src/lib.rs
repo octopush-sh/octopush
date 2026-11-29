@@ -8,6 +8,7 @@ pub mod chat_attachments;
 pub mod chat_engine;
 pub mod chat_history;
 pub mod collisions;
+pub mod connection;
 pub mod claude_hooks;
 pub mod claude_login;
 pub mod claude_plan;
@@ -516,6 +517,14 @@ pub fn run() {
             // MCP server integration (Connect to Claude Code)
             commands::mcp_connection_status,
             commands::connect_claude_code,
+            // First-run connections (#1319)
+            commands::detect_connections,
+            commands::connect_claude_cli,
+            commands::connect_codex_cli,
+            commands::connect_env_key,
+            commands::check_provider_key,
+            commands::choose_connection,
+            commands::connection_lineup,
             commands::claude_cli_version,
             commands::managed_model_pricing,
             commands::claude_model_floor_note,

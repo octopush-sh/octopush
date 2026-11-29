@@ -120,6 +120,16 @@ pub struct AppSettings {
     #[serde(default)]
     pub model_tiers: HashMap<String, String>,
 
+    /// The connection the user chose to run crews on (#1319): a
+    /// `connection::ConnectionId` id (`claude-code`, `anthropic-key`, …) and,
+    /// for a connection that runs one model (Ollama, DeepSeek,
+    /// OpenAI-compatible), that model. Never a credential. Absent in every
+    /// file written before it existed, which reads as "none chosen"; a value
+    /// this build can't read reads the same, never a failed file. Owned by
+    /// [`set_preferred_connection`]; whole-file saves carry it over.
+    #[serde(default, deserialize_with = "enum_or_default", skip_serializing_if = "Option::is_none")]
+    pub preferred_connection: Option<PreferredConnection>,
+
     /// Opt-in: replicate finished Direct runs — metadata AND detail (per-stage
     /// journals, artifact texts, capped diff snapshots) — to Octopush's sync
     /// service so they appear on the user's other Macs. **Off by default**,
@@ -184,6 +194,17 @@ pub struct AppSettings {
     pub legacy_openai_api_key: Option<String>,
 }
 
+/// [`AppSettings::preferred_connection`]: which connection, and the one
+/// model it runs when it runs one. The id is checked when it is read
+/// (`connection::ConnectionId::parse`); an unknown one counts as none.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferredConnection {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 /// The Talk engine a turn runs on (`AppSettings::talk_engine`).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -203,7 +224,8 @@ impl TalkEngine {
 /// can't read (an unknown variant, or a wrong shape) falls back to the
 /// field's own default, never a failed file (malformed JSON still fails) — the same rule
 /// `SyncStatus::deserialize_lenient` applies to `lastSyncAttempt`. Every
-/// enum-valued field of [`AppSettings`] uses it.
+/// enum-valued field of [`AppSettings`] uses it, and so does
+/// `preferredConnection` (a wrong shape reads as none).
 fn enum_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -611,16 +633,45 @@ pub fn clear_sync_opt_ins() -> AppResult<()> {
 /// A whole-settings save coming from the frontend: everything but the sync
 /// opt-ins (owned by `set_sync_pref`), the updater prefs (owned by
 /// `set_update_channel` / `set_skipped_update_version`), "Notify me
-/// elsewhere" (owned by `set_notify_elsewhere`) and the Epiku connection
-/// (owned by `save_epiku_config`), which are carried over from disk.
+/// elsewhere" (owned by `set_notify_elsewhere`), the chosen connection
+/// (owned by `set_preferred_connection`) and the Epiku connection (owned by
+/// `save_epiku_config`), which are carried over from disk.
 pub fn save_settings_from_ui(mut incoming: AppSettings) -> AppResult<()> {
     let _guard = SETTINGS_WRITE_LOCK.lock();
     let on_disk = load_settings_for_write()?;
     incoming.preserve_sync_fields_from(&on_disk);
     incoming.preserve_update_fields_from(&on_disk);
     incoming.preserve_notify_fields_from(&on_disk);
+    incoming.preferred_connection = on_disk.preferred_connection.clone();
     incoming.epiku = on_disk.epiku;
     save_settings(&incoming)
+}
+
+/// The connection the user chose (see [`AppSettings::preferred_connection`]);
+/// `None` on any read failure.
+pub fn preferred_connection() -> Option<PreferredConnection> {
+    load_settings().ok().and_then(|s| s.preferred_connection)
+}
+
+/// Persist (or, with `None`, forget) the chosen connection. Callers pass a
+/// checked id (`connection::remember`).
+pub fn set_preferred_connection(choice: Option<PreferredConnection>) -> AppResult<()> {
+    update_settings(|s| s.preferred_connection = choice)
+}
+
+/// Merge one provider's key into `providerKeys`, read-modify-write under the
+/// settings write lock: the field the genesis key field and Settings › Models
+/// write (`save_settings`). Used where the value is read in the backend
+/// (`connect_env_key`), so it doesn't pass through the webview on the way
+/// in. The value is never logged or returned here.
+pub fn set_provider_key(provider: &str, key: &str) -> AppResult<()> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(crate::error::AppError::Other("The key is empty.".into()));
+    }
+    update_settings(|s| {
+        s.provider_keys.insert(provider.to_string(), key.to_string());
+    })
 }
 
 /// Test-only, per-thread override of where `settings.json` lives, so writer
@@ -889,6 +940,86 @@ mod tests {
         assert_eq!(load_settings().unwrap().epiku, Some(cfg));
         save_epiku_config(None).unwrap();
         assert_eq!(load_settings().unwrap().epiku, None);
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn a_file_from_before_the_chosen_connection_loads_and_only_its_writer_changes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        test_settings_path::set(Some(path.clone()));
+
+        // A file written before the field existed: everything else reads as
+        // it did, and no connection is chosen.
+        std::fs::write(&path, file_with_update_channel(serde_json::json!("beta"))).unwrap();
+        let old = load_settings().unwrap();
+        assert_other_keys_intact(&old);
+        assert_eq!(old.preferred_connection, None);
+        assert_eq!(preferred_connection(), None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("preferredConnection"), "no key until one is chosen");
+
+        let chosen = PreferredConnection { id: "ollama".into(), model: Some("llama3.3".into()) };
+        set_preferred_connection(Some(chosen.clone())).unwrap();
+        assert_eq!(preferred_connection(), Some(chosen.clone()));
+        assert_other_keys_intact(&load_settings().unwrap());
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["preferredConnection"], serde_json::json!({"id": "ollama", "model": "llama3.3"}));
+
+        // A whole-file save from a pane (stale, or crafted) can't drop or change it.
+        let mut stale = old.clone();
+        stale.preferred_connection = Some(PreferredConnection { id: "codex".into(), model: None });
+        save_settings_from_ui(stale).unwrap();
+        assert_eq!(preferred_connection(), Some(chosen.clone()));
+        save_settings_from_ui(AppSettings::default()).unwrap();
+        assert_eq!(preferred_connection(), Some(chosen));
+
+        set_preferred_connection(None).unwrap();
+        assert_eq!(preferred_connection(), None);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("preferredConnection"));
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn a_chosen_connection_this_build_cant_read_is_none_and_the_file_still_loads() {
+        let base: serde_json::Value = serde_json::from_str(&file_with_update_channel(serde_json::json!("beta"))).unwrap();
+        for junk in [
+            serde_json::json!(null),
+            serde_json::json!("claude-code"),
+            serde_json::json!(7),
+            serde_json::json!({"model": "no id"}),
+            serde_json::json!([]),
+        ] {
+            let mut v = base.clone();
+            v["preferredConnection"] = junk.clone();
+            let s: AppSettings = serde_json::from_value(v).unwrap_or_else(|e| panic!("{junk}: {e}"));
+            assert_eq!(s.preferred_connection, None, "{junk}");
+            assert_other_keys_intact(&s);
+        }
+        // An id from a newer build still reads; `connection` decides it means nothing.
+        let mut v = base;
+        v["preferredConnection"] = serde_json::json!({"id": "from-a-newer-build", "extra": true});
+        let s: AppSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.preferred_connection, Some(PreferredConnection { id: "from-a-newer-build".into(), model: None }));
+    }
+
+    #[test]
+    fn a_provider_key_merges_into_the_file_without_touching_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        test_settings_path::set(Some(path.clone()));
+        std::fs::write(&path, file_with_update_channel(serde_json::json!("beta"))).unwrap();
+
+        set_provider_key("openai", "  sk-openai-new  ").unwrap();
+        let s = load_settings().unwrap();
+        assert_eq!(s.provider_keys.get("openai").map(String::as_str), Some("sk-openai-new"), "trimmed");
+        assert_other_keys_intact(&s);
+        assert!(set_provider_key("openai", "   ").is_err(), "an empty key is refused");
+        assert_eq!(get_provider_key("openai").as_deref(), Some("sk-openai-new"));
+
+        // A file that doesn't parse is never overwritten.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(set_provider_key("openai", "sk-other").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
         test_settings_path::set(None);
     }
 
