@@ -293,7 +293,7 @@ describe("ResultCard", () => {
     expect(how.textContent).not.toContain("✓");
     expect(screen.getByText("a page you can open")).toHaveAttribute("title", why);
     // The window offers what was inferred instead, with its exact line.
-    expect(screen.getByText("npm run dev -- --port 40020")).toBeInTheDocument();
+    expect(await screen.findByText("npm run dev -- --port 40020")).toBeInTheDocument();
     expect(startRunRecipe).not.toHaveBeenCalled();
   });
 
