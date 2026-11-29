@@ -5,7 +5,7 @@ area: app
 scenario: empty
 steps:
   - target: genesis-templates
-    caption: Four starting points. Each says how it will end, and one this Mac can't build says what it needs.
+    caption: Four starting points, each saying how it will end. This Mac has Node.js, so every one can be chosen.
     action: none
   - target: genesis-begin
     caption: Choose one and set a crew on it. With nothing typed, the template's sample subject is used.

@@ -1381,6 +1381,10 @@ export const ipc = {
   stopStaticPreview: (workspaceId: string) => invoke<boolean>("stop_static_preview", { workspaceId }),
   /** Whether something answers on a local port (a dev server coming up). */
   recipePortAnswers: (port: number) => invoke<boolean>("recipe_port_answers", { port }),
+  /** Why the result card's window won't show the preview page at `path`
+   *  (a URL path), or null when it will (#1330). */
+  previewWindowRefusal: (workspaceId: string, path: string) =>
+    invoke<string | null>("preview_window_refusal", { workspaceId, path }),
   /** What the workspace committed since its base (Review's "Since base");
    *  null when the worktree is gone or git timed out. */
   getCommittedDiff: (workspaceId: string, ignoreWhitespace?: boolean) =>

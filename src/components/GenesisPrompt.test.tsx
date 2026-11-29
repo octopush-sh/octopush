@@ -568,8 +568,12 @@ describe("GenesisPrompt templates (#1320)", () => {
     expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-neighbourhood-bakery");
     fireEvent.change(prompt, { target: { value: "a sample shop" } });
     expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-sample-shop");
-    fireEvent.click(screen.getByRole("button", { name: "Clear the template" }));
+    const clear = screen.getByRole("button", { name: "Clear the template" });
+    clear.focus();
+    fireEvent.click(clear);
     expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
+    // The chip goes, and focus goes back to the prompt rather than the page.
+    expect(prompt).toHaveFocus();
     expect(prompt).toHaveValue("a sample shop");
     expect(prompt).toHaveAttribute("placeholder", "Describe what you want to build…");
     expect(ticket(/Landing page/)).toHaveAttribute("aria-checked", "false");

@@ -55,19 +55,31 @@ describe("a template's clause on the receipt (#1320)", () => {
   const t = { id: "rest-api", name: "REST API", endsWith: "a local server you can call" };
   const api: RunRecipe = { kind: "web-dev", label: "REST API", command: "npm run dev", cwd: ".", port: "workspace", evidence: [] };
   it("is the template's own end, kept when the card offers its recipe", () => {
-    expect(templatePromise(report({ expected: api, template: t }), api)).toEqual({ name: "REST API", endsWith: "a local server you can call", kept: true, why: null });
+    expect(templatePromise(report({ expected: api, template: t }), api)).toEqual({ name: "REST API", endsWith: "a local server you can call", kind: null, kept: true, why: null });
     // The user chose another recipe here: the card's clause is that one's, not the template's.
     expect(templatePromise(report({ expected: api, template: t, saved: cli }), cli)).toBeNull();
     // A mismatch carries its one line.
-    expect(templatePromise(report({ expectedMismatch: "x", template: t }), vite)).toEqual({ name: "REST API", endsWith: "a local server you can call", kept: false, why: "x" });
+    expect(templatePromise(report({ expectedMismatch: "x", template: { ...t, kind: "web-dev" } }), vite)).toEqual({
+      name: "REST API", endsWith: "a local server you can call", kind: "web-dev", kept: false, why: "x",
+    });
     // No template, or one this build no longer bundles: the card's own words.
     expect(templatePromise(report(), vite)).toBeNull();
     expect(templatePromise(report({ template: { ...t, endsWith: null } }), vite)).toBeNull();
   });
-  it("says what was built instead, by kind", () => {
-    expect(templateMissed("web-dev")).toBe("the crew built a dev server instead");
-    expect(templateMissed("static")).toBe("the crew built a static page instead");
-    expect(templateMissed("unknown")).toBe("Octopush found no way to run what the crew built");
+  it("names what was built by its own label, and never calls the promised kind something else", () => {
+    // A landing page that became a Vite app: the recipe found, by name.
+    expect(templateMissed(vite, "static", "why")).toBe("the crew built something else: Vite dev server");
+    // A page, but in docs/; a server, but on Express: the same kind, so the reason, not "a page instead".
+    const docs: RunRecipe = { ...page, label: "Static page: docs/index.html", cwd: "docs" };
+    const why = "The Landing page template expected a static page, index.html at the workspace root, but there is no index.html.";
+    expect(templateMissed(docs, "static", why)).toBe(why);
+    const express: RunRecipe = { ...vite, label: "Express server", command: "npm run start" };
+    expect(templateMissed(express, "web-dev", null)).toBe("it isn't run the way the template said");
+    // Nothing found, or no recipe at all.
+    expect(templateMissed(unknown, "static", why)).toBe("Octopush found no way to run what the crew built");
+    expect(templateMissed(null, "static", why)).toBe("Octopush found no way to run what the crew built");
+    // A template kind the report doesn't carry: the label.
+    expect(templateMissed(cli, null, null)).toBe("the crew built something else: Rust CLI: greet");
   });
 });
 

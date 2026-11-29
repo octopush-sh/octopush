@@ -281,7 +281,11 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, links = [] 
                 <span>{templateChip(template)}</span>
                 <button
                   type="button"
-                  onClick={() => chooseTemplate(null)}
+                  onClick={() => {
+                    // The chip goes with the template: focus goes back to the prompt.
+                    setTemplateId(null);
+                    promptRef.current?.focus();
+                  }}
                   title="Clear the template"
                   aria-label="Clear the template"
                   className="inline-flex items-center rounded text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"

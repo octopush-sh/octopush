@@ -881,6 +881,7 @@ mod tests {
                 assert!(r.expected_mismatch.is_none());
                 let named = r.template.as_ref().unwrap();
                 assert_eq!((named.id.as_str(), named.name.as_str(), named.ends_with.as_deref()), (t.id.as_str(), t.name.as_str(), Some(t.ends_with.as_str())));
+                assert_eq!(named.kind, v.recipe.kind);
                 assert_eq!((expected.kind, expected.command.as_deref(), expected.target.as_deref()), (v.recipe.kind, v.recipe.command.as_deref(), v.recipe.target.as_deref()));
                 assert!(expected.print.is_some(), "it carries what it runs, like any recipe the report shows");
                 assert!(expected.evidence.iter().any(|e| e.contains(&format!("the {} template promised it", t.name))), "{:?}", expected.evidence);

@@ -2147,6 +2147,9 @@ pub struct TemplateView {
     pub name: String,
     /// The template's own "ends with" line, when this build still bundles it.
     pub ends_with: Option<String>,
+    /// The kind of recipe it promised, so a card can tell "something else
+    /// was built" from "the same kind, not where it was promised".
+    pub kind: RecipeKind,
 }
 
 /// `recipe` with what it runs besides its line: every package script it
@@ -2521,6 +2524,7 @@ pub fn with_expected(mut report: Report, root: &Path, row: Option<&str>) -> Repo
                 id: promised.template.clone(),
                 name: promised.name.clone(),
                 ends_with: crate::project_template::ends_with_of(&promised.template),
+                kind: promised.recipe.kind,
             });
             match expected(root, &promised) {
                 Ok(recipe) => report.expected = Some(recipe),

@@ -60,31 +60,26 @@ export function windowCta(kind: RecipeKind): string {
 export function templatePromise(
   report: RecipeReport | null,
   recipe: RunRecipe | null,
-): { name: string; endsWith: string; kept: boolean; why: string | null } | null {
+): { name: string; endsWith: string; kind: RecipeKind | null; kept: boolean; why: string | null } | null {
   const t = report?.template;
   if (!report || !t?.endsWith) return null;
+  const kind = t.kind ?? null;
   if (report.expected) {
     if (!recipe || !sameRecipe(recipe, report.expected)) return null;
-    return { name: t.name, endsWith: t.endsWith, kept: true, why: null };
+    return { name: t.name, endsWith: t.endsWith, kind, kept: true, why: null };
   }
-  return { name: t.name, endsWith: t.endsWith, kept: false, why: report.expectedMismatch ?? null };
+  return { name: t.name, endsWith: t.endsWith, kind, kept: false, why: report.expectedMismatch ?? null };
 }
 
 /** What the receipt says when the build doesn't end the way its template
- *  promised, by what Octopush found instead. */
-export function templateMissed(kind: RecipeKind): string {
-  switch (kind) {
-    case "static":
-      return "the crew built a static page instead";
-    case "web-dev":
-      return "the crew built a dev server instead";
-    case "cli":
-      return "the crew built a command line instead";
-    case "tests":
-      return "the crew built tests instead";
-    default:
-      return "Octopush found no way to run what the crew built";
-  }
+ *  promised: the recipe Octopush found instead, by its own label ("Vite dev
+ *  server"). When that recipe is of the promised kind (a page, but in
+ *  `docs/`; a server, but on Express), naming it would read as the promise
+ *  kept, so the row gives the reason it wasn't instead. */
+export function templateMissed(recipe: RunRecipe | null, promisedKind: RecipeKind | null, why: string | null): string {
+  if (!recipe || recipe.kind === "unknown") return "Octopush found no way to run what the crew built";
+  if (promisedKind && recipe.kind === promisedKind) return why ?? "it isn't run the way the template said";
+  return `the crew built something else: ${recipe.label}`;
 }
 
 /** The receipt's "Ends with" value: what the build ends with, by its kind. */

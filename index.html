@@ -2,6 +2,12 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <!-- One directive (#1330): the app frames nothing but a loopback preview
+         (the result card's window, http://127.0.0.1:<port>). QuickView's
+         srcdoc frame is an about: document, which frame-src doesn't govern.
+         Every other directive stays unset. Tauri adds no policy of its own
+         while tauri.conf.json's app.security.csp is null (appFramePolicy.test.ts). -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src http://127.0.0.1:*" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Octopush</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
