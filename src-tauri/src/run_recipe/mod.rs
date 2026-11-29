@@ -2894,7 +2894,9 @@ mod tests {
         assert!(infer(ws.path()).iter().all(|r| r.kind != RecipeKind::WebDev));
         let recipe = Recipe::new(RecipeKind::WebDev, "x", ".").command("npm run dev");
         assert!(risky_scripts(&recipe_run(ws.path(), &recipe)).unwrap().contains("holds \"deploy\""));
-        // So does one the recipe's own line runs.
+        // So does one the recipe's own line runs (in a package whose
+        // scripts are fine: a line that isn't a plain shape lists them all).
+        let ws = tree(&[("package.json", r#"{"scripts":{"dev":"vite"}}"#)]);
         let recipe = Recipe::new(RecipeKind::Cli, "x", ".").command("node tools/publish.js --help");
         let why = risky_scripts(&recipe_run(ws.path(), &recipe)).unwrap();
         assert!(why.contains("runs tools/publish.js, whose name holds \"publish\""), "{why}");
