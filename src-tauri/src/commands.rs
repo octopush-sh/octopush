@@ -874,14 +874,7 @@ pub(crate) fn create_project_at(
     // A template's seed files (the data script's sample data) are part of
     // the baseline. When one can't be written, nothing is kept.
     if let Some(plan) = plan {
-        // Staged even when an ignore rule matches one (the user's global
-        // gitignore included): the baseline holds every seed file, so a First
-        // build's newness check finds the folder as its first commit left it.
-        let paths: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
-        let seeded = crate::project_template::write_seeds(&full_path, &plan.files)
-            .map_err(AppError::Other)
-            .and_then(|()| crate::git_ops::stage_forced(&full_path, &paths));
-        if let Err(e) = seeded {
+        if let Err(e) = seed_baseline(&full_path, &plan.files) {
             if made_folder {
                 let _ = std::fs::remove_dir_all(&full_path);
             }
@@ -905,6 +898,17 @@ pub(crate) fn create_project_at(
         return Err(e);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
+}
+
+/// Write a template's seed `files` into the new repository at `path` and
+/// stage them for its baseline commit (#1320), even when an ignore rule
+/// matches one, the user's global gitignore included (as `git add -f`): the
+/// baseline holds every seed file, so a First build's newness check (#1318)
+/// finds the folder as its first commit left it.
+pub(crate) fn seed_baseline(path: &std::path::Path, files: &[crate::project_template::SeedFile]) -> AppResult<()> {
+    crate::project_template::write_seeds(path, files).map_err(AppError::Other)?;
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    crate::git_ops::stage_forced(path, &paths)
 }
 
 /// The bundled project templates (#1320), each with whether its toolchain
