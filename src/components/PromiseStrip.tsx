@@ -136,7 +136,7 @@ function PromisedStrip(p: PromisedStripProps) {
               onClick={() => setOpen((v) => !v)}
               aria-expanded={open}
               aria-controls={disclosureId}
-              title={open ? "Hide what it holds" : "What this holds"}
+              title={open ? "Hide what it holds" : "What it holds"}
               className={`${VALUE} flex min-w-0 items-center gap-1 text-left transition-colors duration-[180ms] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass`}
             >
               <span className="truncate">{p.runsIn}</span>
