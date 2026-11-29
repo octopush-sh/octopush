@@ -332,6 +332,11 @@ pub const REFRESH_HAZARD: &str = "it asks to open another page on its own (a met
 pub const PRELOAD_HAZARD: &str =
     "it asks to connect to or fetch something ahead of time (a preconnect, prefetch or prerender link)";
 pub const ENCODING_HAZARD: &str = "it isn't plain UTF-8 text the window can check";
+/// A `srcdoc` frame is a page inside the page, written with character
+/// references (`&lt;link …&gt;`) the check doesn't decode, and an `about:`
+/// document that no `frame-src` governs, so a page that says `srcdoc`
+/// anywhere isn't framed.
+pub const SRCDOC_HAZARD: &str = "it holds a page inside the page (a srcdoc frame) the window can't check";
 pub const UNREADABLE_HAZARD: &str = "it holds a tag the window can't read to the end";
 pub const SIZE_HAZARD: &str = "it is larger than the window checks (2 MB)";
 
@@ -451,6 +456,9 @@ fn meta_or_link_at(page: &[u8], lt: usize) -> Option<Tag> {
 pub fn window_hazard(page: &[u8]) -> Option<&'static str> {
     if page.starts_with(&[0xFE, 0xFF]) || page.starts_with(&[0xFF, 0xFE]) || page.contains(&0) {
         return Some(ENCODING_HAZARD);
+    }
+    if page.windows(6).any(|part| part.eq_ignore_ascii_case(b"srcdoc")) {
+        return Some(SRCDOC_HAZARD);
     }
     let says = |value: &[u8], words: &[&str]| -> bool {
         let value = value.to_ascii_lowercase();
@@ -1026,6 +1034,18 @@ mod tests {
         for page in plain {
             assert_eq!(window_hazard(page.as_bytes()), None, "{page}");
         }
+        // A page inside the page, written with character references the
+        // check doesn't decode: `srcdoc` anywhere, in any case, isn't framed.
+        let srcdoc = [
+            r#"<iframe srcdoc="&lt;link rel=preconnect href=https://elsewhere.example&gt;"></iframe>"#,
+            r#"<iframe srcdoc="&lt;meta http-equiv=refresh content=&quot;0;url=https://elsewhere.example/&quot;&gt;">"#,
+            "<IFRAME SrcDoc='x'>",
+            "<p>srcdoc in prose</p>",
+        ];
+        for page in srcdoc {
+            assert_eq!(window_hazard(page.as_bytes()), Some(SRCDOC_HAZARD), "{page}");
+        }
+        assert_eq!(window_hazard(b"<p>src doc</p><img src=\"doc.png\">"), None);
         // Not read as UTF-8 by the browser: not checked, not framed.
         assert_eq!(window_hazard(&[0xFF, 0xFE, b'<', 0]), Some(ENCODING_HAZARD));
         assert_eq!(window_hazard(b"<p>a\0b</p>"), Some(ENCODING_HAZARD));
