@@ -641,10 +641,66 @@ pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectI
     }
 }
 
+/// What a recent project's kept recipe opens as (#1321): the workspace that
+/// keeps it, its kind and when it was chosen (Unix seconds, when known).
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptRecipe {
+    pub workspace_id: String,
+    pub kind: crate::run_recipe::RecipeKind,
+    pub kept_at: Option<u64>,
+}
+
+/// A project on the Welcome screen's Recent list: the project, and the
+/// recipe it keeps, if any.
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProject {
+    #[serde(flatten)]
+    pub info: ProjectInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<KeptRecipe>,
+}
+
+/// How many recent projects are looked at for a kept recipe: the ones the
+/// Welcome screen shows.
+const RECENT_RECIPE_PROBES: usize = 5;
+
 #[tauri::command]
-pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<ProjectInfo>> {
+pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<RecentProject>> {
     let rows = state.db.lock().list_projects()?;
-    Ok(rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect())
+    let infos: Vec<ProjectInfo> = rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect();
+    // For the first few: the first workspace of each that keeps a recipe the
+    // user chose here, with its confirmation and when it was chosen.
+    let mut probes: Vec<Option<(String, std::path::PathBuf, String, Option<u64>)>> = Vec::new();
+    {
+        let db = state.db.lock();
+        for info in infos.iter().take(RECENT_RECIPE_PROBES) {
+            let workspaces = db.list_workspaces(&info.id).unwrap_or_default();
+            let probe = workspaces.into_iter().find_map(|w| {
+                let confirmed = db.meta_get(&crate::run_recipe::confirmed_key(&w.id)).ok().flatten()?;
+                let at = db.meta_get(&crate::run_recipe::kept_at_key(&w.id)).ok().flatten().and_then(|v| v.parse::<u64>().ok());
+                let folder = recipe_folder(&db, &w.id).ok()?;
+                Some((w.id, folder, confirmed, at))
+            });
+            probes.push(probe);
+        }
+    }
+    // Reading each recipe and what it runs touches the disk: off the async thread.
+    let kept: Vec<Option<KeptRecipe>> = tokio::task::spawn_blocking(move || {
+        probes
+            .into_iter()
+            .map(|probe| {
+                let (workspace_id, root, confirmed, kept_at) = probe?;
+                let recipe = crate::run_recipe::kept(&root, Some(confirmed.as_str()))?;
+                Some(KeptRecipe { workspace_id, kind: recipe.kind, kept_at })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    let mut kept = kept.into_iter();
+    Ok(infos.into_iter().map(|info| RecentProject { info, recipe: kept.next().flatten() }).collect())
 }
 
 #[tauri::command]
@@ -708,6 +764,51 @@ fn ensure_main_workspace(
     Ok(())
 }
 
+/// The rows of a new project at `path`: the project, its main workspace and
+/// that workspace's mission, and, for a prompt-born project (`task`), the
+/// mission's sandbox and the genesis marker, all in one savepoint
+/// (`Db::in_savepoint`, #1318). When any of it fails none of it is stored,
+/// so a prompt-born project never exists unsandboxed.
+///
+/// A project created WITH a task is a prompt-genesis project: the marker
+/// lets the one-shot post-build rename (G6) offer a name once its first crew
+/// ships (the heuristic slug is anonymous; the built thing knows what it
+/// is). Genesis runs SANDBOXED by default (B3): a brand-new project built by
+/// a crew you're not watching should be write-confined. The build-capable
+/// seatbelt profile covers common toolchains; if a stack needs something
+/// outside it the failure is legible and the sandbox is a one-click toggle
+/// in the launcher.
+pub(crate) fn insert_new_project(db: &crate::db::Db, id: &str, name: &str, path: &str, task: Option<&str>) -> AppResult<()> {
+    insert_new_project_from(db, id, name, path, task, None)
+}
+
+/// [`insert_new_project`], and for a project made from a template (#1320)
+/// its rows too (`project_template::record`: the template, its promised
+/// recipe and the mission's title), in the same savepoint: a template's
+/// project is a prompt-born one, so it is sandboxed or not stored at all.
+/// Its genesis marker is the template's name and the subject.
+pub(crate) fn insert_new_project_from(
+    db: &crate::db::Db,
+    id: &str,
+    name: &str,
+    path: &str,
+    task: Option<&str>,
+    plan: Option<&crate::project_template::Plan>,
+) -> AppResult<()> {
+    db.in_savepoint(|db| {
+        db.insert_project(id, name, path)?;
+        ensure_main_workspace(db, id, path, task)?;
+        if let Some(t) = task.map(str::trim).filter(|t| !t.is_empty()) {
+            crate::orchestrator::boundary::sandbox_genesis_project(db, id)?;
+            let _ = db.meta_set(&format!("genesis_prompt:{id}"), plan.map_or(t, |p| p.title.as_str()));
+        }
+        if let Some(plan) = plan {
+            crate::project_template::record(db, id, plan)?;
+        }
+        Ok(())
+    })
+}
+
 /// Create a project: a fresh folder with `git init`, a baseline commit and
 /// its main workspace. With `task` (prompt genesis) it seeds the main
 /// workspace and its mission. With `template` (#1320) the template is
@@ -765,12 +866,20 @@ pub(crate) fn create_project_at(
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
     // real (two "task tracker" ideas → two projects, not one clobbered).
     let (full_path, name) = resolve_free_project_dir(base, name)?;
+    // Whether this call makes the folder, so a genesis that fails closed
+    // below removes only a folder it made.
+    let made_folder = std::fs::symlink_metadata(&full_path).is_err();
     std::fs::create_dir_all(&full_path)?;
     crate::git_ops::init_repo(&full_path)?;
     // A template's seed files (the data script's sample data) are part of
-    // the baseline.
+    // the baseline. When one can't be written, nothing is kept.
     if let Some(plan) = plan {
-        crate::project_template::write_seeds(&full_path, &plan.files).map_err(AppError::Other)?;
+        if let Err(e) = crate::project_template::write_seeds(&full_path, &plan.files) {
+            if made_folder {
+                let _ = std::fs::remove_dir_all(&full_path);
+            }
+            return Err(AppError::Other(e));
+        }
     }
     // Commit a baseline so the default branch has a tree (otherwise the main
     // workspace we create below would also be empty).
@@ -778,27 +887,15 @@ pub(crate) fn create_project_at(
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
     let db = db.lock();
-    db.insert_project(&id, &name, &full_path_str)?;
-    ensure_main_workspace(&db, &id, &full_path_str, task.as_deref())?;
-    // A project created WITH a task is a prompt-genesis project — mark it so the
-    // one-shot post-build rename (G6) can offer a name once its first crew ships
-    // (the heuristic slug is anonymous; the built thing knows what it is). A
-    // template's project offers it from the template's name and the subject.
-    if let Some(t) = task.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let _ = db.meta_set(&format!("genesis_prompt:{id}"), plan.map_or(t, |p| p.title.as_str()));
-        // Genesis runs SANDBOXED by default (B3): a brand-new project built by a
-        // crew you're not watching should be write-confined. The build-capable
-        // seatbelt profile covers common toolchains; if a stack needs something
-        // outside it the failure is legible and the sandbox is a one-click toggle
-        // in the launcher. Sets it on the main workspace's just-paired mission.
-        if let Some(m) = db.active_mission_for_workspace(
-            db.list_workspaces(&id)?.first().map(|w| w.id.as_str()).unwrap_or(""),
-        )? {
-            let _ = db.update_mission_exec_isolation(&m.id, "sandbox");
+    // One savepoint for every row (#1318), a template's included: a
+    // prompt-born project that can't be sandboxed is never stored, and the
+    // folder this call made goes too.
+    if let Err(e) = insert_new_project_from(&db, &id, &name, &full_path_str, task.as_deref(), plan) {
+        drop(db);
+        if made_folder {
+            let _ = std::fs::remove_dir_all(&full_path);
         }
-    }
-    if let Some(plan) = plan {
-        crate::project_template::record(&db, &id, plan)?;
+        return Err(e);
     }
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
 }
@@ -1661,6 +1758,7 @@ pub async fn delete_workspace(
     state.chat.close_procs(&threads).await;
     stop_workspace_recipes(&workspace_id);
     let _ = state.db.lock().meta_delete(&crate::run_recipe::confirmed_key(&workspace_id));
+    let _ = state.db.lock().meta_delete(&crate::run_recipe::kept_at_key(&workspace_id));
     let _ = state.db.lock().meta_delete(&crate::run_recipe::expected_key(&workspace_id));
     let project_path = expand_tilde(&project_path);
     let is_main = worktree_path
@@ -8548,9 +8646,16 @@ pub async fn save_run_recipe(
         .map_err(AppError::Other)?
     };
     let key = crate::run_recipe::confirmed_key(&workspace_id);
-    let Some(kept) = kept else { return state.db.lock().meta_delete(&key) };
+    let at_key = crate::run_recipe::kept_at_key(&workspace_id);
+    let Some(kept) = kept else {
+        let db = state.db.lock();
+        let _ = db.meta_delete(&at_key);
+        return db.meta_delete(&key);
+    };
     let kept = serde_json::to_string(&kept).map_err(|e| AppError::Other(e.to_string()))?;
-    state.db.lock().meta_set(&key, &kept)
+    // When it was chosen, for the Welcome screen's Recent line (#1321).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    state.db.lock().meta_set_many(&[(key, kept), (at_key, now.to_string())])
 }
 
 /// Run a recipe the user confirmed: a static site on the preview server, a

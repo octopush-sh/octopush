@@ -598,14 +598,19 @@ pub fn template_key(project_id: &str) -> String {
 /// `template_recipe:<main workspace id>` (its recipe, for the report; see
 /// [`run_recipe::expected`]). The main workspace's mission is named after
 /// the template and the subject. Nothing here marks the recipe as chosen.
+///
+/// It runs inside `commands::insert_new_project_from`'s savepoint, so it
+/// writes row by row (a transaction can't open there) and fails rather than
+/// skip a row: a template's project is stored whole or not at all.
 pub fn record(db: &crate::db::Db, project_id: &str, plan: &Plan) -> AppResult<()> {
-    let Some(main) = db.list_workspaces(project_id)?.into_iter().next() else { return Ok(()) };
+    let refuse = |why: &str| crate::error::AppError::Other(format!("The project from the {} template wasn't created: {why}", plan.name));
+    let main = db.list_workspaces(project_id)?.into_iter().next().ok_or_else(|| refuse("it has no workspace"))?;
+    let mission = db.active_mission_for_workspace(&main.id)?.ok_or_else(|| refuse("its workspace has no mission"))?;
     let chosen = serde_json::json!({ "id": plan.template, "variant": plan.variant }).to_string();
     let promised = Promised { template: plan.template.clone(), name: plan.name.clone(), recipe: plan.recipe.clone() };
-    db.meta_set_many(&[(template_key(project_id), chosen), (run_recipe::expected_key(&main.id), serde_json::to_string(&promised)?)])?;
-    if let Some(mission) = db.active_mission_for_workspace(&main.id)? {
-        db.update_mission(&mission.id, Some(plan.title.as_str()), None, None)?;
-    }
+    db.meta_set(&template_key(project_id), &chosen)?;
+    db.meta_set(&run_recipe::expected_key(&main.id), &serde_json::to_string(&promised)?)?;
+    db.update_mission(&mission.id, Some(plan.title.as_str()), None, None)?;
     Ok(())
 }
 
@@ -956,6 +961,15 @@ mod tests {
             ),
             (
                 1,
+                vec![
+                    ("go.mod", "module tally\n\ngo 1.22\n".to_string()),
+                    ("main.go", "package main\n".to_string()),
+                    ("go.work", "go 1.22\n\ntoolchain go1.23.4\n\nuse .\n".to_string()),
+                ],
+                "but go.work names a toolchain (go1.23.4), which Go may download, and the template promised no downloads.",
+            ),
+            (
+                1,
                 vec![("go.mod", "module tally\n\ngo 1.22\n\nrequire example.invalid/x v1.0.0\n".to_string()), ("main.go", "package main\n".to_string())],
                 "but go.mod requires modules, and the template promised none.",
             ),
@@ -1089,6 +1103,30 @@ mod tests {
         let tree = repo.head().unwrap().peel_to_tree().unwrap();
         assert!(tree.get_path(Path::new("data/sample.csv")).is_ok());
         assert!(repo.statuses(None).unwrap().is_empty(), "nothing left uncommitted");
+    }
+
+    #[test]
+    fn a_template_project_is_stored_whole_in_the_genesis_savepoint_or_not_at_all() {
+        let (_file, db) = test_db();
+        let plan = plan_from(&bundled(), &TemplateChoice { id: "rest-api".to_string(), subject: String::new() }, |_| true).unwrap();
+        let db = db.lock();
+        crate::commands::insert_new_project_from(&db, "p-t", "api", "/tmp/octo-template-1", Some(&plan.brief), Some(&plan)).unwrap();
+        let main = db.list_workspaces("p-t").unwrap().remove(0);
+        let mission = db.active_mission_for_workspace(&main.id).unwrap().unwrap();
+        assert_eq!((mission.exec_isolation.as_str(), mission.title.as_str()), ("sandbox", plan.title.as_str()));
+        assert_eq!(template_rows(&db).len(), 2);
+        // A record that can't complete rolls back with every row of its
+        // project: here there is no main workspace to keep the recipe for.
+        let err = db
+            .in_savepoint(|db| {
+                db.insert_project("p-x", "x", "/tmp/octo-template-2")?;
+                record(db, "p-x", &plan)
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wasn't created: it has no workspace"), "{err}");
+        assert!(db.get_project("p-x").unwrap().is_none());
+        assert_eq!(template_rows(&db).len(), 2, "nothing kept for the failed one");
     }
 
     #[test]

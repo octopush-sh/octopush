@@ -44,6 +44,7 @@ mod pty_manager;
 pub mod repo_hooks;
 mod session;
 pub mod session_recap;
+pub mod secret_places;
 pub mod secret_scan;
 pub mod settings;
 pub mod ship_barrier;

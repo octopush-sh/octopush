@@ -1,3 +1,5 @@
+import type { KeptRecipe } from "./runRecipe";
+
 // Mirror of the Rust `Session` model. Kept in sync manually for Phase 1;
 // Phase 2 will consider generating from Rust via `ts-rs` or `specta`.
 
@@ -127,6 +129,10 @@ export interface ProjectInfo {
    *  a row built before the backend answers) means ungrouped; so does an id
    *  that matches no loaded group. */
   groupId?: string | null;
+  /** On the Recent list only (`list_recent_projects`, #1321): the recipe a
+   *  workspace of the project keeps, chosen in Octopush and unchanged since.
+   *  Absent: none. */
+  recipe?: KeptRecipe | null;
 }
 
 // ─── Workspaces ───────────────────────────────────────────────────

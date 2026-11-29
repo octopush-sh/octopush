@@ -89,6 +89,15 @@ export type RecipeOutcome =
 
 export const RUN_FILE = ".octopush/run.json";
 
+/** What a recent project's kept recipe opens as (`commands::KeptRecipe`,
+ *  #1321): the workspace that keeps it, its kind, and when it was chosen
+ *  (Unix seconds; null for a choice made before that was recorded). */
+export interface KeptRecipe {
+  workspaceId: string;
+  kind: RecipeKind;
+  keptAt: number | null;
+}
+
 /** Whether two recipes run the same thing (evidence and label aside). */
 export function sameRecipe(a: RunRecipe, b: RunRecipe): boolean {
   return (

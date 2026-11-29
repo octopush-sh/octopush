@@ -253,6 +253,7 @@ export function Companion({
         {mode === "run" && workspaceId && (
           <CompanionRun
             workspaceId={workspaceId}
+            workspacePath={workspace?.worktreePath ?? undefined}
             gitStatus={runProps?.gitStatus ?? null}
             changeStats={runProps?.changeStats}
             ahead={runProps?.ahead}

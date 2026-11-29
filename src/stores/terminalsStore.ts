@@ -71,6 +71,20 @@ export interface TerminalState {
   agentCli?: string | null;
   /** The command currently running, or null at the prompt. */
   command: string | null;
+  /** When this session last ended a build (#1321): its PTY exited after it
+   *  ran, or an agent CLI in it left the foreground. Run's result card shows
+   *  from then. Absent: it hasn't. */
+  endedAt?: number;
+}
+
+/** When a workspace's Run sessions last ended a build, while none of them is
+ *  running an agent CLI now (a build still under way): `null` otherwise.
+ *  Pure, for Run's result card (#1321). */
+export function runBuildEndedAt(terminals: readonly TerminalState[] | undefined): number | null {
+  if (!terminals || terminals.some((t) => t.busy && t.role === "agent")) return null;
+  let at: number | null = null;
+  for (const t of terminals) if (t.endedAt != null && (at == null || t.endedAt > at)) at = t.endedAt;
+  return at;
 }
 
 // Stable empty list — returning a new array per call would bust React memo.
@@ -570,6 +584,8 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
                   failed: running ? false : t.failed,
                   busy: running ? t.busy : false,
                   command: running ? t.command : null,
+                  // A session that ran and exited ended a build (#1321).
+                  endedAt: !running && t.running ? Date.now() : t.endedAt,
                 }
               : t,
           ),
@@ -640,7 +656,17 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
         terminalsByWs: {
           ...s.terminalsByWs,
           [workspaceId]: prev.map((t) =>
-            t.id === id ? { ...t, busy, command: nextCommand, role: nextRole, agentCli: nextAgentCli } : t,
+            t.id === id
+              ? {
+                  ...t,
+                  busy,
+                  command: nextCommand,
+                  role: nextRole,
+                  agentCli: nextAgentCli,
+                  // An agent CLI left the foreground: its build ended (#1321).
+                  endedAt: !busy && t.busy && t.role === "agent" ? Date.now() : t.endedAt,
+                }
+              : t,
           ),
         },
       };
