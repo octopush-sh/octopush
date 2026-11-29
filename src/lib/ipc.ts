@@ -3,6 +3,7 @@ import type { SecretHold, SecretPreview } from "./secretGuard";
 import type { RewindOutcome, RewindPreview, TalkCheckpoints } from "./talkRewind";
 import type { TurnChange } from "./turnChanges";
 import type { PermissionMode } from "./permissionModes";
+import type { RecipeOutcome, RecipeReport, RunRecipe } from "./runRecipe";
 
 // ─── Updater — types ───────────────────────────────────────────────────────
 
@@ -1352,6 +1353,27 @@ export const ipc = {
    *  `OCTOPUSH_PORT_COUNT`. null when the workspace is gone or none is free. */
   workspacePorts: (workspaceId: string) =>
     invoke<PortBlock | null>("workspace_ports", { workspaceId }),
+  /** Run recipes (#1310): the workspace's saved `.octopush/run.json`, the
+   *  recipes inferred from its tree, its ports, a preview it serves now and,
+   *  with a conversation of the workspace, the posture a recipe runs under.
+   *  Reads files only. */
+  runRecipes: (workspaceId: string, threadId?: string | null) =>
+    invoke<RecipeReport>("run_recipes", { workspaceId, threadId: threadId ?? null }),
+  /** Save a recipe as the workspace's `.octopush/run.json`. */
+  saveRunRecipe: (workspaceId: string, recipe: RunRecipe) =>
+    invoke<void>("save_run_recipe", { workspaceId, recipe }),
+  /** Run a recipe the user confirmed: a static site on the read-only
+   *  preview server, a dev server in the background in `threadId` (#1160),
+   *  a CLI or tests on the normal command path, each behind the
+   *  conversation's mode and the mission's sandbox and ship-nothing rules. */
+  startRunRecipe: (workspaceId: string, threadId: string | null, recipe: RunRecipe) =>
+    invoke<RecipeOutcome>("start_run_recipe", { workspaceId, threadId, recipe }),
+  /** Stop the workspace's CLI or test recipe run. */
+  stopRunRecipe: (workspaceId: string) => invoke<boolean>("stop_run_recipe", { workspaceId }),
+  /** Stop the workspace's static preview. */
+  stopStaticPreview: (workspaceId: string) => invoke<boolean>("stop_static_preview", { workspaceId }),
+  /** Whether something answers on a local port (a dev server coming up). */
+  recipePortAnswers: (port: number) => invoke<boolean>("recipe_port_answers", { port }),
   /** What the workspace committed since its base (Review's "Since base");
    *  null when the worktree is gone or git timed out. */
   getCommittedDiff: (workspaceId: string, ignoreWhitespace?: boolean) =>

@@ -49,6 +49,7 @@ import type { FileChange, GitStatus, LogbookMissionRow, Mission, SessionUsage } 
 import type { SessionRole } from "../lib/sessionRole";
 import { changeStats } from "../lib/runChanges";
 import { CompanionRun, spentLabel } from "./CompanionRun";
+import { useRunRecipeStore } from "../stores/runRecipeStore";
 
 const WS = "ws-1";
 
@@ -445,6 +446,18 @@ describe("CompanionRun · Changes", () => {
     render(<CompanionRun workspaceId={WS} gitStatus={null} onReadDiff={vi.fn()} />);
     expect(screen.getByTestId("run-changes-clean")).toHaveTextContent("");
     expect(screen.queryByRole("button", { name: "Read the diff" })).toBeNull();
+  });
+
+  it("offers Open it in every state, which opens the dialog for this workspace (#1310)", () => {
+    useRunRecipeStore.setState({ openFor: null });
+    const { rerender } = render(<CompanionRun workspaceId={WS} gitStatus={null} onReadDiff={vi.fn()} />);
+    rerender(<CompanionRun workspaceId={WS} gitStatus={status([file("index.html", "new")])} onReadDiff={vi.fn()} />);
+    const openIt = screen.getByRole("button", { name: "Open it" });
+    // Sage, so the section keeps one brass link.
+    expect(openIt.className).toContain("font-serif");
+    expect(openIt.className).not.toContain("text-octo-brass ");
+    fireEvent.click(openIt);
+    expect(useRunRecipeStore.getState().openFor).toBe(WS);
   });
 });
 
