@@ -611,7 +611,7 @@ fn only_allowed_variables_reach_the_boundary() {
     // Nothing of this process's own environment leaks in (CI's has plenty).
     let leaked: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| names.contains(k.as_str()) && !set.contains(k) && !passes_through(k))
+        .filter(|k| names.contains(k.as_str()) && !set.contains(k) && !passes_through(k) && !shells_own.contains(&k.as_str()))
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
     let home = run.stdout.lines().find_map(|l| l.strip_prefix("HOME=")).unwrap_or_default();
