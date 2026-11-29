@@ -30,6 +30,15 @@ describe("TogglePill", () => {
     fireEvent.click(sw);
     expect(onChange).toHaveBeenCalledWith(true);
   });
+
+  it("does nothing while disabled", () => {
+    const onChange = vi.fn();
+    render(<TogglePill on={false} onChange={onChange} label="Trailers" disabled />);
+    const sw = screen.getByRole("switch", { name: "Trailers" });
+    expect(sw).toBeDisabled();
+    fireEvent.click(sw);
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });
 
 describe("Stepper", () => {
