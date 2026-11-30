@@ -133,6 +133,26 @@ describe("OpenItDialog", () => {
     expect(screen.getByRole("button", { name: "Start it and open it" })).toBeInTheDocument();
   });
 
+  it("never begins a kept recipe that downloads without the yes, and says what it may fetch (#1314)", async () => {
+    const compose: RunRecipe = {
+      kind: "web-dev",
+      label: "Docker Compose: web",
+      command: "docker compose up",
+      cwd: ".",
+      port: "workspace",
+      evidence: [],
+      runsProjectCode: true,
+      downloads: ["Docker images, and whatever a service's build fetches; your own Docker settings apply"],
+    };
+    runRecipes.mockResolvedValue(report({ saved: compose, inferred: [compose] }));
+    render(<OpenItDialog workspaceId={WS} onClose={vi.fn()} beginKept />);
+    await screen.findByRole("heading", { name: compose.label });
+    expect(screen.getByText(/It may download before or while it runs/)).toBeInTheDocument();
+    expect(screen.getByText(/Docker images, and whatever a service's build fetches/)).toBeInTheDocument();
+    expect(startRunRecipe).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Start it and open it" })).toBeInTheDocument();
+  });
+
   it("shows the recipe, the line it runs, its evidence and its posture before anything runs", async () => {
     await mount(report());
     expect(runRecipes).toHaveBeenCalledWith(WS, "t-1");

@@ -11,6 +11,7 @@ import {
   kindWord,
   localUrl,
   postureLine,
+  downloadsFirst,
   recipeChoices,
   recipePlace,
   recipePort,
@@ -222,7 +223,8 @@ export function OpenItDialog({
   // (`report.saved`, chosen first) runs once, through the same begin.
   const began = useRef(false);
   useEffect(() => {
-    if (!beginKept || began.current || !report || !recipe || !isSaved || chosen !== 0) return;
+    // One that downloads waits for the yes, kept or not (#1314).
+    if (!beginKept || began.current || !report || !recipe || !isSaved || chosen !== 0 || downloadsFirst(recipe)) return;
     began.current = true;
     void begin();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the report arrives
@@ -376,12 +378,26 @@ export function OpenItDialog({
                 It installs dependencies first: <span className="font-mono text-[11px]">{recipe.setup}</span>
               </p>
             )}
+            {downloadsFirst(recipe) && (
+              <div data-tour="open-it-downloads">
+                <p className="m-0 text-[12px] leading-relaxed text-octo-warning">
+                  It may download before or while it runs, so Octopush asks for your yes every time:
+                </p>
+                <ul className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
+                  {recipe.downloads?.map((what) => (
+                    <li key={what} className="text-[11px] leading-snug text-octo-warning">
+                      {what}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {recipe.evidence.length > 0 && (
               <div>
                 <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Why Octopush thinks so</p>
                 <ul data-tour="open-it-evidence" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.evidence.map((e) => (
-                    <li key={e} className="text-[11px] leading-snug text-octo-sage">
+                    <li key={e} className="break-words text-[11px] leading-snug text-octo-sage">
                       {e}
                     </li>
                   ))}

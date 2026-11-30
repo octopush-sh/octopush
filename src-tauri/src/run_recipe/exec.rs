@@ -276,8 +276,13 @@ pub fn serve_static(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, recipe
 /// agent's gate lets it through. The folder, canonical. Pure but for reads.
 pub fn preflight(ctx: &Context, recipe: &Recipe, command: &str, background: bool) -> Result<PathBuf, String> {
     let cwd = confined_folder(&ctx.root, recipe)?;
-    if let Some(why) = risky_scripts(&recipe_run(&ctx.root, recipe)) {
+    let run = recipe_run(&ctx.root, recipe);
+    if let Some(why) = risky_scripts(&run) {
         return Err(why);
+    }
+    // A container escapes the sandbox, and may publish only the workspace's ports.
+    if let Some(why) = super::containers_refusal(&ctx.root, recipe, &run, ctx.ports, ctx.exec_roots().is_some()) {
+        return Err(format!("Not run: {why}. Run it yourself in a terminal if you mean it."));
     }
     gate(command, background, &ctx.posture, ctx.mission_roots.as_deref())?;
     Ok(cwd)
@@ -303,7 +308,9 @@ pub async fn start_dev(app: &tauri::AppHandle, state: &crate::state::AppState, c
         let (db, thread) = (Arc::clone(&state.db), ctx.thread_id.clone());
         Arc::new(move || crate::chat_engine::thread_posture(&db, &thread))
     };
-    let spec = background_spec(ctx, &cwd, command, port, posture_now);
+    let mut spec = background_spec(ctx, &cwd, command, port, posture_now);
+    // Spring Boot and ASP.NET Core take their port from the environment.
+    spec.env.extend(super::port_env(recipe, port));
     let procs = Arc::clone(&state.chat.procs);
     match tokio::task::spawn_blocking(move || procs.start(spec)).await {
         Ok(Ok(started)) => Outcome::Started {
@@ -525,6 +532,44 @@ mod tests {
             let why = preflight(&c, &recipe, line, true).unwrap_err();
             assert!(why.contains("Octopush doesn't start a script that does more than serve"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_compose_recipe_runs_only_unsandboxed_and_on_the_workspaces_ports() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let compose = |ports: &str| std::fs::write(ws.path().join("compose.yaml"), format!("services:\n  web:\n    image: nginx\n    ports:\n      - \"{ports}\"\n")).unwrap();
+        compose("${OCTOPUSH_PORT}:80");
+        let recipe = infer(ws.path()).remove(0);
+        assert_eq!((recipe.command.as_deref(), recipe.port), (Some("docker compose up"), Some(WORKSPACE_PORT)));
+        let c = ctx(ws.path(), EDIT, None);
+        assert!(preflight(&c, &recipe, "docker compose up", true).is_ok());
+        // A sandboxed mission, or Plan only: a container would escape it.
+        let sandboxed = ctx(ws.path(), Posture { sandboxed: true, ..EDIT }, Some(vec![ws.path().to_string_lossy().into_owned()]));
+        let why = preflight(&sandboxed, &recipe, "docker compose up", true).unwrap_err();
+        assert!(why.contains("Docker runs its containers outside the sandbox"), "{why}");
+        // A port outside the workspace's block (40070 to 40079), or no block.
+        compose("5432:5432");
+        let why = preflight(&c, &recipe, "docker compose up", true).unwrap_err();
+        assert!(why.contains("service web publishes port 5432, outside this workspace's ports (40070\u{2013}40079)"), "{why}");
+        compose("40075:80");
+        assert!(preflight(&c, &recipe, "docker compose up", true).is_ok());
+        let blockless = Context { ports: None, ..ctx(ws.path(), EDIT, None) };
+        assert!(preflight(&blockless, &recipe, "docker compose up", true).unwrap_err().contains("no ports to check it against"));
+        // A file that changed into one Octopush doesn't read stops it too.
+        std::fs::write(ws.path().join("compose.yaml"), "services:\n  web:\n    image: nginx\n    privileged: true\n").unwrap();
+        assert!(preflight(&c, &recipe, "docker compose up", true).unwrap_err().contains("privileged"));
+    }
+
+    #[test]
+    fn spring_boot_and_asp_net_get_the_port_in_their_environment() {
+        let recipe = |line: &str| Recipe::new(RecipeKind::WebDev, "x", ".").command(line);
+        let env = |line: &str| crate::run_recipe::port_env(&recipe(line), 40070);
+        // Spring Boot binds every interface unless it is told the address too.
+        let spring = [("SERVER_PORT".to_string(), "40070".to_string()), ("SERVER_ADDRESS".to_string(), "127.0.0.1".to_string())];
+        assert_eq!(env("./mvnw spring-boot:run"), spring);
+        assert_eq!(env("gradle --no-daemon bootRun"), spring);
+        assert_eq!(env("dotnet run --no-launch-profile"), [("ASPNETCORE_URLS".to_string(), "http://127.0.0.1:40070".to_string())]);
+        assert!(env("npm run dev").is_empty() && env("docker compose up").is_empty());
     }
 
     #[cfg(unix)]

@@ -110,6 +110,10 @@ describe("what the card offers and what one click may run", () => {
     expect(oneClick(page, r)).toBe("automatic");
     const kept = report({ saved: vite, inferred: [vite] });
     expect(oneClick(vite, kept)).toBe("kept");
+    // One that downloads shows its confirm step every time, kept or not (#1314).
+    const boot: RunRecipe = { ...vite, label: "Spring Boot (Maven)", command: "./mvnw spring-boot:run", downloads: ["Maven plugins and the project's dependencies"] };
+    expect(oneClick(boot, report({ saved: boot, inferred: [boot] }))).toBeNull();
+    expect(oneClick({ ...boot, downloads: [] }, report({ saved: { ...boot, downloads: [] } }))).toBe("kept");
     const suggested = report({ suggested: page });
     expect(oneClick(page, suggested)).toBeNull();
     expect(servesWithoutClick(page, suggested)).toBe(false);
