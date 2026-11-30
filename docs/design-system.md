@@ -60,7 +60,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - `--color-octo-ink-fill` / `--color-octo-ink-on`: `text` / `bg`. 12.3–16.8:1, and 4.75:1 on Solarized (`contrast.test.ts`). Nothing but `text-octo-ink-on` ever sits on `bg-octo-ink-fill` (drift gate).
 - `--lift-float`: `0 18px 48px -18px`, black at 60% on a dark ground, the theme's text at 35% on a light one. What floats: popovers, menus, sheets (`LIFTED_GROUND`).
 - `--scrim`: the theme's `bg` at 55% on a dark ground, its text at 28% on a light one. A sheet's backdrop (`.octo-scrim`), under a 6px blur that is drawn only with `prefers-reduced-motion: no-preference`, so it drops under reduced motion. The blur is unmeasured in a real WebKit build. A follow-up (#1355) will read macOS "Reduce transparency" (`accessibilityDisplayShouldReduceTransparency`) into an attribute on the root element, because WKWebView doesn't support `prefers-reduced-transparency`.
-- `--bar-h: 44px` · `--status-h: 24px`: the window bar and the status bar (static; `bars` in `tokens.ts`).
+- `--bar-h: 44px` · `--status-h: 24px`: the window bar and the status bar. `--bar-left-floor: 464px`: the narrowest the bar's left track goes (static; `bars` in `tokens.ts`).
 
 **Alpha utilities:**
 - `--brass-dim:   rgba(212, 165, 116, 0.4)` — borders on active fills
@@ -555,10 +555,12 @@ Two traps, both paid for once already:
 
 | Rung | Sheds | Where it survives |
 |------|-------|-------------------|
+| always | the project shrinks before the name, which keeps 12ch | the project's `title` |
+| ≤ 1599px | the project | the status bar, at every width |
 | ≤ 1439px | the status tail, the word "unstaged", the PR number | `title`s |
 | ≤ 1340px | the branch value → its icon | the fact's `title` and the mission card |
-| ≤ 1180px | the inactive modes' labels → their icon | each segment's name and `title` |
-| floor | *nothing* — the identity (project / name), the Shield, the glyphs, the mode icons, the fleet chip and the mode's action never demote | — |
+| ≤ 1180px | the inactive modes' labels → their icon; the mode's action → its icon | each segment's name and `title`; the action's name and `title` |
+| floor | *nothing* — the name (12ch), the Shield, the glyphs, the mode icons, the fleet chip and the mode's action icon never demote | — |
 
 Four rules generalise:
 
@@ -681,20 +683,24 @@ Don't add chrome outside these surfaces. If a feature needs something new, propo
 
 One 44px bar (`--bar-h`) on `bg`, a `hairline-soft` bottom edge, spanning the window. Source: `src/components/WindowBar.tsx`; spec `superpowers/specs/2026-11-30-atelier-refined.md` §4.1.
 
-- **Three tracks, `minmax(0,1fr) auto minmax(0,1fr)`,** so the mode switcher sits at the window's centre whatever the sides hold. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
+- **Three tracks, `minmax(var(--bar-left-floor),1fr) auto minmax(0,1fr)`** (`.octo-bar-grid`, inside the bar: a container query styles only descendants), so the mode switcher sits at the window's centre whenever that leaves the left track its floor. `--bar-left-floor` (464px) is the left track's worst case at the floor: the lights' room, the rail toggle and the cluster with a test mission, a long name at 12ch and a PR whose checks fail. Below that (about 1220px with the mode labels, 1110px without) the left track keeps its floor and the switcher moves off centre only as far as it must, so nothing overlaps. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
 - **Left:** the traffic lights' room (80px; `trafficLightPosition` centres them in the bar), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
 - **Centre:** the `ModeSwitcher`, only with a workspace open.
 - **Right:** the mode's status tail (mono 10.5px, mute, whole in its `title`) · the fleet chip (26px sans; `{n} needs you` on a brass-dim edge with a pulsing dot) · the mode's **one action**, a `raised` sans `Button` (Run **New session**, Talk **New chat**, Direct **Import crew**; Review none — Accept all stays in its toolbar) · Scratchpad · History · the Companion toggle (`PanelRight`, `aria-pressed`, "Hide the Companion ⌘\\"). Icons are `IconAction`s, each with a `title` and an `aria-label`.
-- **Drag region:** the bar, each track and the lights' spacer carry `data-tauri-drag-region` (it marks only its own element); controls don't.
-- **The branch fact's popover is the mission card:** Intent · Branch (full, Copy) · Base · Ports · Worktree · Within (the ticket chain) · Status. Hover, click or Tab opens it (`.octo-prov` / `.octo-prov-pop`, kept mounted and faded); `panel`, `border`, `rounded-pop`, `--lift-float`; anchored to the identity cluster.
+- **Drag region:** the bar carries `data-tauri-drag-region="deep"`, so the window drags from any empty point inside it, gaps and text included; Tauri leaves its clickable elements (buttons, links, inputs, tabs, anything with a `tabindex`) to their clicks. The mission popover is `"false"`: it paints over the canvas but is still inside the bar, and its rows are selectable text. No element inside the bar carries a bare or `"true"` value, which would stop the deep region for its subtree. Tested in `WindowBar.test.tsx`.
+- **The branch fact's popover is the mission card:** Intent · Branch (full, Copy) · Base · Ports · Worktree · Within (the ticket chain) · Status. Hover, click or Tab opens it (`.octo-prov` / `.octo-prov-pop`, kept mounted and faded); `panel`, `border`, `rounded-pop`, `--lift-float`; anchored to the identity cluster. Its hover bridge (`::before`) is the 14px gap between the fact and the card and no more, so it can't take a click meant for the chips beside the fact. The fact never goes under its 32px icon box (`.octo-prov`): the value gives way, never the icon.
 - **The ladder** (`.octo-bar`, its own `@container`; each step animates its width and leaves the tab order):
 
 | Window | Sheds | Where it survives |
 |--------|-------|-------------------|
+| always | the project shrinks before the name; the name keeps 12ch (`min-w-[12ch]`, or `flex-none` when shorter) | the project's `title` |
+| ≤ 1599px | the project (`.octo-bar-project`), slash included | the status bar names it at every width |
 | ≤ 1439px | the status tail, the word "unstaged", the PR number | the tail's `title`; the chip's `title`; the PR's `title` |
 | ≤ 1340px | the branch value, down to its icon | the fact's `title` and the mission card |
-| ≤ 1180px | the inactive modes' labels | each segment's name and `title` (`Review (⌘⇧3)`) |
-| floor | *nothing more* — project / name, the Shield, the branch icon, the tree count, the PR and CI glyphs, the four mode icons, the fleet chip, the mode's action | — |
+| ≤ 1180px | the inactive modes' labels; the mode's action label (`.octo-bar-action-label`) | each segment's name and `title` (`Review (⌘⇧3)`); the action's `aria-label` and `title` |
+| floor | *nothing more* — the name (12ch), the Shield, the branch icon, the tree count, the PR and CI glyphs, the four mode icons, the fleet chip, the mode's action icon | — |
+
+Checked in a browser at 960, 1100, 1200, 1340, 1341, 1440, 1599, 1600 and 1728px with a long project, a long name, a test mission and a PR whose checks fail: no atom overlaps another at any width.
 
 - **The status bar** keeps the rest of the old top bar: the live Octo at 14px and `Octopush · project` (see "Status bar (bottom)"). **Settings** is at the rail's foot (`⌘,` everywhere).
 

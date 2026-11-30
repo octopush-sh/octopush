@@ -58,7 +58,7 @@ describe("CompanionReview", () => {
     expect(screen.getByText("1 file to review.")).toBeInTheDocument();
   });
 
-  it("leaves the file count and +/− stat to the mode band's tail", () => {
+  it("leaves the file count and +/− stat to the window bar's tail", () => {
     render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
     // Only the verdict mentions the file count; no separate "1 file" meta line.
     expect(screen.getAllByText(/\b1 file\b/)).toHaveLength(1);

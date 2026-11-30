@@ -2723,7 +2723,7 @@ function App() {
                       button, over the panes it switches. It measures this
                       row, so it sheds cells, never the switcher. */}
                   {activeWorkspace && activeWorkspaceId && terminals.length > 0 && (
-                    <div className="mb-[var(--shell-stack)] flex h-8 shrink-0 items-center">
+                    <div className="octo-fade-in mb-[var(--shell-stack)] flex h-8 shrink-0 items-center">
                       <SessionLine
                         workspaceId={activeWorkspaceId}
                         onOpenSwitcher={() => setSessionSwitcher("switch")}

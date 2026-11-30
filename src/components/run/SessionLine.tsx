@@ -447,9 +447,8 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
       data-testid="session-line"
       data-folded={folded ? "true" : "false"}
       onKeyDown={onKeyDown}
-      // Clipped to its track, so it can never draw over the mode switcher;
-      // the 1px padding (and the margin that takes it back) keeps focus rings
-      // inside the clip. Its row spans the Run canvas (#1352).
+      // Clipped to its row; the 1px padding (and the margin that takes it
+      // back) keeps focus rings inside the clip.
       className="-m-px flex min-w-0 flex-1 items-center justify-end gap-[2px] overflow-hidden p-px"
     >
       {(plan.counter === "sessions" || plan.counter === "list") &&

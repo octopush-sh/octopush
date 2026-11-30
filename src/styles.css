@@ -141,6 +141,8 @@
   /* The shell's two bars: the window bar and the status bar (spec §4.1). */
   --bar-h:    44px;
   --status-h: 24px;
+  /* The window bar's left track never goes under this (`.octo-bar-grid`). */
+  --bar-left-floor: 464px;
 
   /* Solid traversed-connector ink (no gradients — lines are solid or hairline). */
   --brass-line:     rgba(212, 165, 116, 0.55);
@@ -678,13 +680,21 @@
    its ladder reads the window's width — the bar spans it. As it narrows it
    sheds, every step animating its width instead of unmounting (§6/§9):
 
+     always    the project shrinks with the name, which keeps 12ch
+     ≤ 1599px  the project (the status bar names it)
      ≤ 1439px  the mode's status tail, the word "unstaged" and the PR number
      ≤ 1340px  the branch value, down to its icon (the branch stays in the
                fact's title and its popover)
-     ≤ 1180px  the inactive modes' labels → icon + tooltip
-     floor     project / name, the sandbox, the branch icon, the tree count,
+     ≤ 1180px  the inactive modes' labels → icon + tooltip, and the mode's
+               action → its icon (its name and title keep the label)
+     floor     the name (12ch), the sandbox, the branch icon, the tree count,
                the PR and CI glyphs, the four mode icons, the fleet chip and
-               the mode's action
+               the mode's action. The left track never goes under
+               `--bar-left-floor`; when the centred share is smaller, the
+               switcher moves off centre instead (below about 1220px with the
+               mode labels, 1110px without). Measured from 960px to 1728px
+               with a long project, a long name, a test mission and a PR
+               whose checks fail.
 
    Nothing is deleted at any rung: the tail keeps its reading in its title,
    the branch is one hover or Tab away, a shed mode label is the segment's
@@ -696,6 +706,17 @@
    the mission popover under the branch paints over the canvas. Nothing inside
    it is `position: fixed` (the sandbox dialog portals to <body>). */
 .octo-bar { container-type: inline-size; container-name: octo-bar; position: relative; z-index: 20; }
+
+/* Three tracks, `1fr auto 1fr`, so the switcher sits at the window's centre
+   — while that leaves the left track its floor (`--bar-left-floor`: the
+   traffic lights' room, the rail toggle and the identity cluster's own
+   floor in the worst case, a test mission with a long name and a PR whose
+   checks fail). Below that, the left track keeps its floor and the switcher
+   moves off centre only as far as it must, so the floor never overlaps. */
+.octo-bar-grid {
+  display: grid; height: 100%; align-items: center; column-gap: 12px;
+  grid-template-columns: minmax(var(--bar-left-floor), 1fr) auto minmax(0, 1fr);
+}
 
 /* The identity cluster in the bar (ContextHeader): the containing block of
    the mission popover, so the popover sits under the cluster's left edge
@@ -730,12 +751,28 @@
               opacity var(--dur-quick) var(--ease-octo),
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
+/* The project, before the name: it shrinks with the name but has no floor,
+   while the name keeps 12ch, so the name never loses to it. It goes at
+   1599px — below that, beside a full cluster, it would be cut to a letter
+   or two — and the status bar names it at every width. */
+.octo-bar-rung.octo-bar-project { flex: 0 1 auto; max-width: 168px; }
+@container octo-bar (max-width: 1599px) {
+  .octo-bar-rung.octo-bar-project { max-width: 0; opacity: 0; margin-left: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+}
 @container octo-bar (max-width: 1439px) {
   .octo-bar-tail { flex: 0 0 0; max-width: 0; opacity: 0; overflow: hidden; visibility: hidden; --demote-vis-delay: var(--dur-quick); }
   .octo-bar-rung.octo-bar-rung-1439 { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
 }
 @container octo-bar (max-width: 1340px) {
   .octo-bar-branch { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+}
+/* The mode's action's label: a rung inside a button, whose negative margin
+   eats the button's icon gap when it goes (≤ 1180px). */
+.octo-bar-rung.octo-bar-action-label {
+  transition: max-width var(--dur-standard) var(--ease-octo),
+              opacity var(--dur-quick) var(--ease-octo),
+              margin-left var(--dur-standard) var(--ease-octo),
+              visibility 0s linear var(--demote-vis-delay, 0s);
 }
 
 /* `flex: none` on purpose: a rung is either fully present or collapsed BY the
@@ -839,6 +876,10 @@
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
 @container octo-bar (max-width: 1180px) {
+  .octo-bar-rung.octo-bar-action-label {
+    max-width: 0; opacity: 0; margin-left: -6px;
+    visibility: hidden; --demote-vis-delay: var(--dur-standard);
+  }
   .octo-mode-seg:not([aria-selected="true"]) > .octo-demote-mode-label {
     max-width: 0; opacity: 0; margin-left: -6px;
     visibility: hidden; --demote-vis-delay: var(--dur-standard);
@@ -906,7 +947,9 @@
    box (and the popover) opt back in, so blank space beside the name does
    nothing and the wash stays the size of the text. No percentage `max-width`
    anywhere in this chain (E1, trap 2). */
-.octo-prov { display: inline-flex; min-width: 0; }
+/* Never under the fact's icon box (32px): the value gives way, never the
+   icon, so the chips after it can't cover it (#1354 review). */
+.octo-prov { display: inline-flex; min-width: 32px; }
 .octo-prov-pop {
   position: absolute; top: calc(100% + 6px); left: 0; z-index: 30;
   width: max-content; min-width: 260px; max-width: min(420px, 100%);
@@ -919,14 +962,16 @@
               transform var(--dur-quick) var(--ease-octo),
               visibility 0s linear var(--dur-quick);
 }
-/* Bridges the gap so the pointer can travel from the chip down into the
-   popover (to reach the copy button) without crossing un-hovered ground. It
-   reaches back up to the chip's own row, and it is only ever live while the
-   popover is open — a hidden popover has `visibility: hidden`, which its
-   pseudo-element inherits, so this strip cannot swallow hovers over the name
-   line while the panel is closed. */
+/* Bridges the gap so the pointer can travel from the branch fact down into
+   the popover (to reach the copy button) without crossing un-hovered
+   ground. It is exactly that gap and no more: 14px, from the fact's bottom
+   (the 28px fact sits 8px inside the 44px bar) to the popover's top (6px
+   under the bar), so it never covers the row and can't take a click meant
+   for the tree or PR chips or the Shield (#1354 review). It is only live
+   while the popover is open — a hidden popover has `visibility: hidden`,
+   which its pseudo-element inherits. */
 .octo-prov-pop::before {
-  content: ""; position: absolute; left: 0; right: 0; top: -28px; height: 28px;
+  content: ""; position: absolute; left: 0; right: 0; top: -14px; height: 14px;
 }
 .octo-prov:hover > .octo-prov-pop,
 .octo-prov:focus-within > .octo-prov-pop {

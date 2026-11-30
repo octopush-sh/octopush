@@ -52,28 +52,47 @@ beforeEach(() => {
 });
 
 describe("WindowBar (#1352)", () => {
-  it("is one 44px bar, the window's drag region, in three tracks that centre the switcher", () => {
+  it("is one 44px bar in three tracks, the grid inside the query container", () => {
     renderBar();
     const bar = document.querySelector('[data-tour="window-bar"]')!;
     expect(bar.tagName).toBe("HEADER");
-    expect(bar).toHaveAttribute("data-tauri-drag-region");
     expect(bar.className).toContain("h-[var(--bar-h)]");
-    expect(bar.className).toContain("grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]");
     expect(bar.className).toContain("octo-bar");
-    // Each track is a drag region too: the attribute marks only its element.
-    const tracks = Array.from(bar.children);
+    // The grid is the container's child, so the ladder can change its columns.
+    const grid = bar.firstElementChild!;
+    expect(grid).toHaveClass("octo-bar-grid");
+    const tracks = Array.from(grid.children);
     expect(tracks).toHaveLength(3);
-    expect(tracks[0]).toHaveAttribute("data-tauri-drag-region");
-    expect(tracks[2]).toHaveAttribute("data-tauri-drag-region");
     // The switcher is the centre track.
     expect(tracks[1]).toHaveAttribute("role", "tablist");
+  });
+
+  it("drags the window from anywhere in the bar but its controls (#1354 review)", () => {
+    const action: ModeAction = { label: "New session", title: "Open a new session", icon: Plus, onClick: vi.fn(), tour: "bar-new-session" };
+    renderBar({ action });
+    const bar = document.querySelector('[data-tour="window-bar"]')!;
+    // `deep`: every descendant drags, unless it is interactive (Tauri skips
+    // buttons, links, tabs and focusable elements) or marked "false".
+    expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
+    // A bare (or "true") attribute below would stop the deep region for its
+    // whole subtree, so nothing inside carries one.
+    for (const el of bar.querySelectorAll("[data-tauri-drag-region]")) {
+      expect(el.getAttribute("data-tauri-drag-region"), el.outerHTML.slice(0, 80)).toBe("false");
+    }
+    // No control asks to drag: each is left to Tauri's own skip, or says "false".
+    const controls = bar.querySelectorAll("button, [role='tab'], a, input");
+    expect(controls.length).toBeGreaterThan(5);
+    for (const el of controls) {
+      const value = el.getAttribute("data-tauri-drag-region");
+      expect(value === null || value === "false", el.outerHTML.slice(0, 80)).toBe(true);
+    }
   });
 
   it("holds, left to right: the rail toggle, the identity; the switcher; the tail, fleet, action, Scratchpad, History, Companion", () => {
     const action: ModeAction = { label: "New session", title: "Open a new session", icon: Plus, onClick: vi.fn(), tour: "bar-new-session" };
     renderBar({ action });
     const bar = document.querySelector('[data-tour="window-bar"]')!;
-    const [left, , right] = Array.from(bar.children);
+    const [left, , right] = Array.from(bar.firstElementChild!.children);
     expect(left.querySelector('[data-tour="bar-rail-toggle"]')).not.toBeNull();
     expect(left).toHaveTextContent("sample-shop / main");
     const order = Array.from(right.querySelectorAll("[data-tour], button")).map(
@@ -155,6 +174,26 @@ describe("WindowBar (#1352)", () => {
     expect(tail).toHaveClass("octo-bar-tail");
   });
 
+  it("truncates the tail in its own slot, so it can never push the controls (restored from the mode band)", async () => {
+    renderBar({ tail: "a very long reading that would not fit", mode: "talk" });
+    const reading = document.querySelector('[data-tour="bar-tail"] .font-mono')!;
+    expect(reading).toHaveClass("min-w-0", "truncate");
+    // The slot itself is elastic and shrinks to nothing (styles.css).
+    const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(css).toMatch(/\.octo-bar-tail\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1 1 auto/);
+  });
+
+  it("names the mode's action outright, so it keeps its name as an icon (≤ 1180px)", async () => {
+    const action: ModeAction = { label: "Import crew", title: "Import a crew", icon: Plus, onClick: vi.fn(), tour: "bar-import-crew" };
+    renderBar({ mode: "direct", action });
+    const btn = screen.getByRole("button", { name: "Import crew" });
+    expect(btn).toHaveAttribute("aria-label", "Import crew");
+    expect(btn.querySelector(".octo-bar-action-label")).toHaveTextContent("Import crew");
+    const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
+    const rung = css.match(/@container octo-bar \(max-width: 1180px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+    expect(rung).toMatch(/\.octo-bar-action-label\s*\{[^}]*max-width:\s*0/);
+  });
+
   it("with no workspace: no switcher, no identity, no tail, the rest still there", () => {
     renderBar({ mode: null, identity: null, tail: null });
     expect(screen.queryByRole("tablist")).toBeNull();
@@ -176,6 +215,24 @@ describe("WindowBar (#1352)", () => {
     // Comments aside: they cite issues (#1352).
     const code = barSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     expect(code).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(|font-family|italic/);
+  });
+
+  it("caps each mode label near its own width, so its collapse doesn't lag (restored from the mode band)", async () => {
+    const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(css).toMatch(/\.octo-demote\.octo-demote-mode-label\s*\{[^}]*max-width:\s*7ch;/);
+  });
+
+  it("centres the switcher while the left track keeps its floor, then moves it off centre (#1354 review)", async () => {
+    const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(css).toMatch(/\.octo-bar-grid\s*\{[^}]*grid-template-columns:\s*minmax\(var\(--bar-left-floor\),\s*1fr\)\s+auto\s+minmax\(0,\s*1fr\)/);
+    expect(css).toMatch(/--bar-left-floor:\s*464px;/);
+    // The project goes first (the status bar names it), below 1600px.
+    const rung = css.match(/@container octo-bar \(max-width: 1599px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+    expect(rung).toMatch(/\.octo-bar-project\s*\{[^}]*max-width:\s*0/);
+    // The popover's bridge is the real 14px gap, never the row above it.
+    expect(css).toMatch(/\.octo-prov-pop::before\s*\{[^}]*top:\s*-14px;\s*height:\s*14px/);
+    // The branch fact never goes under its icon's box.
+    expect(css).toMatch(/\.octo-prov\s*\{[^}]*min-width:\s*32px/);
   });
 
   it("sheds on the spec's ladder: the tail and the PR number, the branch value, then the mode labels", async () => {

@@ -114,6 +114,9 @@ interface Props {
   missionGitIsolation?: string | null;
 }
 
+/** The name keeps this many characters before it truncates (#1354 review). */
+const NAME_FLOOR_CH = 12;
+
 /** A row of the mission popover: its key in the label voice, its value. */
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -241,6 +244,8 @@ export function ContextHeader({
     <div className="octo-header flex h-full min-w-0 flex-1 items-center gap-1">
       {IntentIcon && (
         <span
+          role="img"
+          aria-label={`Mission intent: ${missionIntent}`}
           className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
           title={`Mission intent: ${missionIntent}`}
         >
@@ -249,26 +254,33 @@ export function ContextHeader({
       )}
 
       {/* project / [KEY] name — sans 13: the project sage, the name ivory
-          600. The name is the elastic atom: it truncates, whole in its title. */}
-      <span className="flex min-w-0 shrink items-center gap-1.5 pl-0.5 pr-1 text-[13px] leading-none">
-        {projectName && (
-          <>
-            <span className="max-w-[160px] flex-none truncate font-medium text-octo-sage" title={`Project · ${projectName}`}>
-              {projectName}
+          600. They are the cluster's own items, not a box of their own, so
+          each keeps its own floor: the project gives way first (a high
+          shrink, no floor) and goes at 1340px, where the status bar still
+          names it; the name keeps 12ch (or its whole self, when shorter), and
+          truncates, whole in its title (#1354 review). */}
+      {projectName && (
+        <span className="octo-bar-rung octo-bar-project ml-0.5 text-[13px] leading-none">
+          {/* The slash truncates with the project, so a project squeezed to
+              nothing never leaves a lone `/` before the name. */}
+          <span className="min-w-0 truncate font-medium text-octo-sage" title={`Project · ${projectName}`}>
+            {projectName}
+            <span aria-hidden className="font-normal text-octo-mute">
+              {" / "}
             </span>
-            <span aria-hidden className="flex-none text-octo-mute">
-              /
-            </span>
-          </>
-        )}
-        {activeIssue && <IssueKey issue={activeIssue} chip />}
-        <span
-          key={activeIssue?.key ?? workspaceName}
-          title={name}
-          className="animate-name-in min-w-0 truncate font-semibold text-octo-ivory"
-        >
-          {name}
+          </span>
         </span>
+      )}
+      {activeIssue && <IssueKey issue={activeIssue} chip />}
+      <span
+        key={activeIssue?.key ?? workspaceName}
+        title={name}
+        data-testid="bar-name"
+        className={`animate-name-in mr-1 truncate text-[13px] font-semibold leading-none text-octo-ivory ${
+          name.length > NAME_FLOOR_CH ? "min-w-[12ch]" : "flex-none"
+        }`}
+      >
+        {name}
       </span>
 
       <HeaderSandbox missionId={missionId} execIsolation={missionExecIsolation} gitIsolation={missionGitIsolation} />
@@ -288,16 +300,18 @@ export function ContextHeader({
           the wash, edge and focus ring live on the fact itself, so they stay
           the size of what they frame. The card anchors to the cluster, not
           to the fact (see `.octo-prov` in styles.css). */}
-      <span className="octo-prov pointer-events-none min-w-0 shrink">
+      {/* The fact never goes under its icon's box (`min-w-8`): the value
+          gives way, never the icon, so nothing after it can cover it. */}
+      <span className="octo-prov pointer-events-none shrink">
         <button
           type="button"
           title={branch}
           aria-label={`Branch ${branch}`}
           aria-describedby="octo-branch-provenance"
           data-tour="header-branch"
-          className="group pointer-events-none flex min-w-0 items-center focus-visible:outline-none"
+          className="group pointer-events-none flex min-w-8 items-center focus-visible:outline-none"
         >
-          <span className="pointer-events-auto flex h-7 min-w-0 items-center gap-1.5 rounded-control border border-transparent px-2 text-octo-mute transition-colors duration-[var(--dur-quick)] hover:border-octo-hairline-soft hover:bg-octo-panel-2 group-focus-visible:outline-[1.5px] group-focus-visible:outline-offset-2 group-focus-visible:outline-octo-brass">
+          <span className="pointer-events-auto flex h-7 min-w-8 items-center gap-1.5 overflow-hidden rounded-control border border-transparent px-2 text-octo-mute transition-colors duration-[var(--dur-quick)] hover:border-octo-hairline-soft hover:bg-octo-panel-2 group-focus-visible:outline-[1.5px] group-focus-visible:outline-offset-2 group-focus-visible:outline-octo-brass">
             <GitBranch size={14} aria-hidden className="shrink-0" />
             {/* The value: a rung of the bar's ladder (≤ 1340px it goes, the
                 icon stays). */}
@@ -310,6 +324,8 @@ export function ContextHeader({
         <span
           id="octo-branch-provenance"
           role="tooltip"
+          // Its text is selectable, so it must never drag the window.
+          data-tauri-drag-region="false"
           className="octo-prov-pop pointer-events-auto"
         >
           <span className="octo-label mb-2.5 block leading-none">{cardLabel}</span>
@@ -411,6 +427,7 @@ export function ContextHeader({
             <button
               type="button"
               onClick={() => onOpenPr?.(pr.url)}
+              aria-label={`Open pull request #${pr.number} (${pr.state}) in the browser`}
               title={`${stateWord} pull request — ${pr.title}. Opens in the browser.`}
               className={`flex items-center gap-1 rounded font-mono text-[11px] transition-colors ${FOCUS_RING}`}
             >
@@ -457,7 +474,9 @@ export function ContextHeader({
                 e.stopPropagation();
                 void copyToClipboard(pr.url, "PR URL copied");
               }}
-              className={`flex shrink-0 items-center justify-center rounded p-0.5 text-octo-mute opacity-0 transition group-hover:opacity-70 hover:!text-octo-ivory focus-visible:opacity-100 ${FOCUS_RING}`}
+              // No room at rest (it is invisible then): it grows in on the
+              // chip's hover or focus, so it never costs the floor.
+              className={`flex w-0 shrink-0 items-center justify-center overflow-hidden rounded text-octo-mute opacity-0 transition-[width,opacity,color] duration-[var(--dur-quick)] group-focus-within:w-5 group-focus-within:opacity-70 group-hover:w-5 group-hover:opacity-70 hover:!text-octo-ivory focus-visible:opacity-100 ${FOCUS_RING}`}
             >
               <Copy size={11} aria-hidden />
             </button>

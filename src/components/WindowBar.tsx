@@ -61,11 +61,14 @@ interface Props {
  * - **right**, the mode's status tail, the fleet chip (Mission Control), the
  *   mode's one action, Scratchpad, History and the Companion toggle.
  *
- * The bar and its tracks are the window's drag region (`data-tauri-drag-region`
- * marks only the element itself, so each empty track carries it too); its
- * controls are not. It is its own query container: its ladder (styles.css,
- * `.octo-bar`) sheds the tail, then the branch value, then the inactive mode
- * labels as the window narrows.
+ * The whole bar is the window's drag region: `data-tauri-drag-region="deep"`
+ * makes every descendant drag the window, except an interactive element
+ * (Tauri skips buttons, links, tabs and focusable elements on its own) and
+ * anything marked `data-tauri-drag-region="false"` (the mission popover).
+ * Nothing inside carries a bare attribute, which would stop the deep region
+ * for its subtree. It is its own query container: its ladder (styles.css,
+ * `.octo-bar`) sheds the tail, the project, the branch value, the mode labels
+ * and the action's label as the window narrows.
  */
 export function WindowBar({
   railCollapsed,
@@ -99,18 +102,22 @@ export function WindowBar({
 
   return (
     <header
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       data-tour="window-bar"
-      className="octo-bar grid h-[var(--bar-h)] w-full flex-shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-octo-hairline-soft bg-octo-bg"
+      className="octo-bar h-[var(--bar-h)] w-full flex-shrink-0 border-b border-octo-hairline-soft bg-octo-bg"
     >
+      {/* The grid is a child of the container, not the container itself: a
+          container query styles only what is inside it, and the ladder's
+          1340px rung changes the grid's own columns (`.octo-bar-grid`). */}
+      <div className="octo-bar-grid">
       {/* Left: the traffic lights' room (the window places them; see
           `trafficLightPosition` in tauri.conf.json), the rail toggle, then
           the identity cluster. */}
       {/* The tracks carry the bar's side padding, not the bar: a container
           query reads its container's content box, and the ladder's rungs are
           the window's widths. */}
-      <div data-tauri-drag-region className="flex h-full min-w-0 items-center gap-1 pl-2.5">
-        <span data-tauri-drag-region aria-hidden className="h-full w-[70px] flex-none" />
+      <div className="flex h-full min-w-0 items-center gap-1 pl-2.5">
+        <span aria-hidden className="h-full w-[70px] flex-none" />
         <IconAction
           icon={PanelLeft}
           label={railCollapsed ? "Unfold the rail" : "Fold the rail"}
@@ -123,10 +130,10 @@ export function WindowBar({
       {mode ? (
         <ModeSwitcher mode={mode} onChange={onModeChange} workspaceId={workspaceId} />
       ) : (
-        <span data-tauri-drag-region aria-hidden />
+        <span aria-hidden />
       )}
 
-      <div data-tauri-drag-region className="flex h-full min-w-0 items-center justify-end gap-1 pr-2.5">
+      <div className="flex h-full min-w-0 items-center justify-end gap-1 pr-2.5">
         {/* The tail crossfades with the mode (motion rule S3), truncates in
             its own slot and sheds whole at the bar's first rung. */}
         {tail !== null && tail !== undefined && mode && (
@@ -147,8 +154,18 @@ export function WindowBar({
         <RunsTray onOpen={onOpenMissionControl} />
         {action && (
           <FadeSwap swapKey={action.tour} className="flex flex-none">
-            <Button variant="raised" icon={action.icon} title={action.title} tour={action.tour} onClick={action.onClick} className="ml-1">
-              {action.label}
+            {/* Named outright: at ≤ 1180px the label is a shed rung and the
+                action is its icon, so the label can't be its name. */}
+            <Button
+              variant="raised"
+              icon={action.icon}
+              title={action.title}
+              aria-label={action.label}
+              tour={action.tour}
+              onClick={action.onClick}
+              className="octo-bar-action ml-1"
+            >
+              <span className="octo-bar-rung octo-bar-action-label">{action.label}</span>
             </Button>
           </FadeSwap>
         )}
@@ -168,6 +185,7 @@ export function WindowBar({
           tour={tourId("bar-companion-toggle")}
           onClick={onToggleCompanion}
         />
+      </div>
       </div>
     </header>
   );
