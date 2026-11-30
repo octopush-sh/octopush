@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ThemeConfig } from "../lib/types";
 import { tokens, vellumInks } from "../lib/tokens";
+import themeRs from "../../src-tauri/src/theme.rs?raw";
+import { contrastRatio, hexToRgb } from "../lib/contrast";
 
 const { ipcMock } = vi.hoisted(() => ({
   ipcMock: {
@@ -70,7 +72,7 @@ vi.stubGlobal("matchMedia", (query: string) => ({
   removeEventListener: () => {},
 }));
 
-const { useThemeStore } = await import("./themeStore");
+const { useThemeStore, deriveRefinedTokens, hairlineSoft, HAIRLINE_SOFT_MAX_STEP } = await import("./themeStore");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -346,5 +348,119 @@ describe("themeStore · applyThemeToDom", () => {
     await useThemeStore.getState().apply(VELLUM);
     expect(onTheme).toHaveBeenCalledTimes(1);
     window.removeEventListener("octo:theme", onTheme);
+  });
+});
+
+
+/** Every built-in theme, read from theme.rs itself (the drift gate's shape:
+ *  a flat literal list), so the refined tokens are held against the palettes
+ *  the app ships rather than a copy that could drift. */
+function builtinThemes(): ThemeConfig[] {
+  const names = [...themeRs.matchAll(/^\s*name: "([a-z-]+)"\.into\(\),/gm)].map((m) => m[1]);
+  const camel = (k: string) => k.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
+  return names.map((name) => {
+    const start = themeRs.indexOf(`name: "${name}".into(),`);
+    const block = themeRs.slice(start, themeRs.indexOf("},", start));
+    const fields: Record<string, string> = { name };
+    for (const m of block.matchAll(/^\s*([a-z_0-9]+): "(#[0-9a-fA-F]{6})"\.into\(\),/gm)) fields[camel(m[1])] = m[2];
+    return fields as unknown as ThemeConfig;
+  });
+}
+
+describe("themeStore · Atelier, refined tokens (#1352, spec §2.2)", () => {
+  const themes = builtinThemes();
+  const byName = (n: string) => themes.find((t) => t.name === n)!;
+
+  it("reads all eight built-in themes, every one with its 14 colours", () => {
+    expect(themes.map((t) => t.name)).toEqual([
+      "atelier", "vellum", "mossbank", "porcelain-indigo", "ember", "dark", "midnight", "solarized-dark",
+    ]);
+    for (const t of themes) expect(Object.keys(t).length, t.name).toBe(15);
+  });
+
+  it("derives the spec's soft hairline in every theme", () => {
+    // The hairline wherever it is already quiet on panel; half-way to panel
+    // where it isn't (Vellum's strong hairline, Solarized's base tone).
+    const want: Record<string, string> = {
+      atelier: "#2a2419",
+      vellum: "#e2d8c1",
+      mossbank: "#233028",
+      "porcelain-indigo": "#2a3252",
+      ember: "#2d1d15",
+      dark: "#1f1f25",
+      midnight: "#21262d",
+      "solarized-dark": "#30525c",
+    };
+    for (const t of themes) {
+      expect(deriveRefinedTokens(t)["--color-octo-hairline-soft"], t.name).toBe(want[t.name]);
+    }
+  });
+
+  it("never makes the soft hairline louder than the hairline it softens", () => {
+    for (const t of themes) {
+      const soft = deriveRefinedTokens(t)["--color-octo-hairline-soft"];
+      const step = (c: string) => contrastRatio(hexToRgb(c)!, hexToRgb(t.panel)!);
+      expect(step(soft), t.name).toBeLessThanOrEqual(step(t.border));
+      // A mixed edge still draws a line: it is never the panel itself.
+      expect(soft, t.name).not.toBe(t.panel);
+      if (soft !== t.border) expect(step(t.border), t.name).toBeGreaterThan(HAIRLINE_SOFT_MAX_STEP);
+    }
+  });
+
+  it("casts the ink button and the terminal's other ground as text on bg reversed", () => {
+    for (const t of themes) {
+      const d = deriveRefinedTokens(t);
+      expect(d["--color-octo-ink-fill"], t.name).toBe(t.text);
+      expect(d["--color-octo-ink-on"], t.name).toBe(t.bg);
+      expect(d["--color-octo-terminal-alt-bg"], t.name).toBe(t.text);
+      expect(d["--color-octo-terminal-alt-fg"], t.name).toBe(t.bg);
+    }
+  });
+
+  it("lifts what floats in black on a dark theme and in its own ink on Vellum", () => {
+    for (const t of themes) {
+      const lift = deriveRefinedTokens(t)["--lift-float"];
+      expect(lift, t.name).toBe(
+        t.name === "vellum" ? "0 18px 48px -18px rgba(42, 32, 26, 0.35)" : "0 18px 48px -18px rgba(0, 0, 0, 0.6)",
+      );
+    }
+  });
+
+  it("scrims a sheet with the theme's ground on dark, its ink on light", () => {
+    expect(deriveRefinedTokens(byName("atelier"))["--scrim"]).toBe("rgba(12, 10, 8, 0.55)");
+    expect(deriveRefinedTokens(byName("vellum"))["--scrim"]).toBe("rgba(42, 32, 26, 0.28)");
+    expect(deriveRefinedTokens(byName("solarized-dark"))["--scrim"]).toBe("rgba(0, 43, 54, 0.55)");
+    expect(deriveRefinedTokens(byName("midnight"))["--scrim"]).toBe("rgba(13, 17, 23, 0.55)");
+  });
+
+  it("survives a hand-written theme.json with a short or unreadable colour", () => {
+    // `#fff` is valid CSS a user may well write; an unreadable value must not
+    // become a broken edge.
+    expect(hairlineSoft("#fff", "#faf6ec")).toBe("#fff");
+    expect(hairlineSoft("#888", "#fff")).toBe("#c4c4c4");
+    expect(hairlineSoft("tomato", "#14110d")).toBe("tomato");
+    const odd = { ...ATELIER, border: "not-a-colour" };
+    expect(deriveRefinedTokens(odd)["--color-octo-hairline-soft"]).toBe("not-a-colour");
+  });
+
+  it("applyThemeToDom writes every refined token", async () => {
+    for (const t of [ATELIER, VELLUM]) {
+      await useThemeStore.getState().apply(t);
+      for (const [token, value] of Object.entries(deriveRefinedTokens(t))) {
+        expect(read(token), `${t.name} ${token}`).toBe(value);
+      }
+    }
+  });
+
+  it("styles.css paints atelier's refined tokens before the store runs", async () => {
+    // Vitest stubs `.css` imports, so the stylesheet is read from disk. The
+    // same lines are held from Rust (styles_css_first_paint_matches_atelier).
+    // @ts-expect-error node:fs is untyped in this project
+    const fs = await import("node:fs");
+    const css: string = fs.readFileSync("src/styles.css", "utf8");
+    const declared = (name: string) => css.match(new RegExp(`^\\s*${name}:\\s*([^;]+);`, "m"))?.[1].trim();
+    for (const [token, value] of Object.entries(deriveRefinedTokens(byName("atelier")))) {
+      expect(declared(token), token).toBe(value);
+    }
   });
 });

@@ -1,0 +1,841 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Octopush · Atelier, refined (proposal)</title>
+<!--
+  PROTOTYPE NOTES
+  - Companion to 2026-11-30-atelier-refined.md ("Atelier, refined", epic #1352). A design reference, not shipped code.
+  - Theme values are copied from src-tauri/src/theme.rs on main (all eight built-in themes). The derived tokens
+    (brass alphas, hairline-soft, lift, diff tints, ink button, the terminal's other ground) are computed below the
+    way themeStore would compute them; the diff tints are approximated here (the app solves them per theme).
+  - No external requests. Fonts fall back to the token stacks; the app ships Spectral and JetBrains Mono.
+  - Icons are lucide outlines (ISC), inlined for this file only; the app uses lucide-react.
+  - ALL DATA IS FAKE AND SYNTHETIC: project names (sample-shop, sketchbook, bookmarks-api, field-notes), branches,
+    ticket keys (SHOP-142), files, diffs, costs, token counts, model names, versions, CPU and memory figures.
+    No real project, client or person is named.
+  - The dashed bar at the top is prototype chrome, not part of the design.
+-->
+<style>
+:root{
+  --font-serif:"Spectral","Iowan Old Style","Times New Roman",serif;
+  --font-sans:-apple-system,"Helvetica Neue",sans-serif;
+  --font-mono:"JetBrains Mono","Fira Code","SF Mono",Menlo,Consolas,monospace;
+  /* first paint = atelier (the default theme, unchanged) */
+  --bg:#0c0a08;--panel:#14110d;--panel-2:#1a160f;--hairline:#2a2419;--hairline-soft:#2a2419;--border-strong:#786747;
+  --brass:#d4a574;--brass-hi:#e8c39a;--brass-dim:rgba(212,165,116,.4);--brass-ghost:rgba(212,165,116,.08);--brass-line:rgba(212,165,116,.55);
+  --ivory:#f4ecdb;--sage:#95897a;--mute:#8c7f6c;--verdigris:#8fc9a8;--rouge:#d18b8b;--warning:#dfae4a;
+  --state-blue:#7a9cb8;--state-purple:#a888b8;
+  --diff-add:rgba(143,201,168,.1);--diff-del:rgba(209,139,139,.1);
+  --lift-soft:0 0 0 0 transparent;--lift-float:0 18px 48px -18px rgba(0,0,0,.6);--scrim:rgba(12,10,8,.55);
+  --ink-fill:#f4ecdb;--ink-on:#0c0a08;
+  --term-bg:#0c0a08;--term-fg:#f4ecdb;--term-alt-bg:#f4ecdb;--term-alt-fg:#0c0a08;
+  --r-control:6px;--r-tray:8px;--r-card:12px;--r-sheet:14px;
+  --bar-h:44px;--rail-w:280px;--comp-w:312px;--status-h:24px;
+  --ease:cubic-bezier(.2,.8,.3,1);--dur-quick:220ms;--dur-standard:280ms;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+em,i{font-style:normal}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ivory);font-family:var(--font-sans);font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased;overflow:hidden}
+button,input,textarea{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer}
+:focus-visible{outline:1.5px solid var(--brass);outline-offset:2px;border-radius:var(--r-control)}
+svg.ic{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.mono{font-family:var(--font-mono);font-size:11.5px;font-variant-numeric:tabular-nums}
+.serif{font-family:var(--font-serif)}
+.mute{color:var(--mute)}.sage{color:var(--sage)}.ok{color:var(--verdigris)}.bad{color:var(--rouge)}.warn{color:var(--warning)}.brass{color:var(--brass)}
+.sp{flex:1}
+.hide{display:none!important}
+
+/* prototype chrome */
+.proto{height:34px;display:flex;gap:6px 14px;align-items:center;padding:0 12px;border-bottom:1px dashed var(--hairline);font-family:var(--font-mono);font-size:10px;color:var(--mute);white-space:nowrap;overflow-x:auto}
+.proto b{font-weight:400;letter-spacing:.2em;text-transform:uppercase}
+.proto button{padding:2px 7px;border:1px solid var(--hairline);border-radius:6px}
+.proto button[aria-pressed="true"]{border-color:var(--brass-dim);color:var(--ivory)}
+
+/* shell */
+.app{position:relative;height:calc(100vh - 34px);display:grid;grid-template-rows:var(--bar-h) minmax(0,1fr) var(--status-h);grid-template-columns:var(--rail-w) minmax(0,1fr) var(--comp-w);
+  transition:grid-template-columns var(--dur-standard) var(--ease)}
+.app.rail-slim{--rail-w:44px}.app.comp-off{--comp-w:0px}
+.bar{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:12px;padding:0 10px 0 14px;border-bottom:1px solid var(--hairline-soft)}
+.rail{grid-row:2;border-right:1px solid var(--hairline-soft);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.canvas{grid-row:2;min-width:0;min-height:0;position:relative;overflow:hidden}
+.comp{grid-row:2;border-left:1px solid var(--hairline-soft);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.app.comp-off .comp{border-left:0}
+.status{grid-column:1/-1;display:flex;align-items:center;gap:8px;padding:0 12px;border-top:1px solid var(--hairline-soft);font-family:var(--font-mono);font-size:10.5px;color:var(--mute)}
+
+/* labels, buttons, chips */
+.lbl{font-size:10.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}
+.btn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:var(--r-control);font-size:12.5px;font-weight:500;white-space:nowrap;
+  transition:background var(--dur-quick) var(--ease),color var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease),opacity var(--dur-quick) var(--ease)}
+.btn.quiet{color:var(--sage)}.btn.quiet:hover{color:var(--ivory);background:var(--panel-2)}
+.btn.raised{background:var(--panel);border:1px solid var(--hairline-soft);box-shadow:var(--lift-soft)}.btn.raised:hover{border-color:var(--border-strong)}
+.btn.ghost{border:1px solid var(--border-strong);color:var(--ivory)}.btn.ghost:hover{background:var(--panel-2)}
+.btn.ink{background:var(--ink-fill);color:var(--ink-on)}.btn.ink:hover{opacity:.88}
+.btn[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
+.btn kbd,.cta kbd{font-family:var(--font-mono);font-size:10px;opacity:.7}
+.cta{display:inline-flex;align-items:center;gap:8px;font-family:var(--font-serif);font-size:15.5px;height:32px;padding:0 14px;border:1px solid var(--brass-dim);border-radius:var(--r-control);background:var(--brass-ghost);color:var(--ivory);white-space:nowrap;
+  transition:border-color var(--dur-standard) var(--ease),color var(--dur-standard) var(--ease)}
+.cta:hover{border-color:var(--brass)}
+.cta[aria-disabled="true"]{color:var(--mute);border-color:var(--hairline);background:none;cursor:not-allowed}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:var(--r-control);color:var(--mute);flex:none;
+  transition:color var(--dur-quick) var(--ease),background var(--dur-quick) var(--ease)}
+.icon-btn:hover,.icon-btn[aria-pressed="true"]{color:var(--ivory);background:var(--panel-2)}
+.chip{display:inline-flex;align-items:center;gap:5px;font-family:var(--font-mono);font-size:11px;padding:2px 7px;border-radius:var(--r-control);background:var(--panel-2);color:var(--sage);white-space:nowrap}
+.chip svg.ic{width:12px;height:12px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--mute);flex:none}
+.dot.ok{background:var(--verdigris)}.dot.brass{background:var(--brass)}.dot.bad{background:var(--rouge)}
+.beacon{animation:beacon 2.4s var(--ease) infinite}
+@keyframes beacon{0%,100%{box-shadow:0 0 0 0 transparent}50%{box-shadow:0 0 0 4px var(--brass-ghost)}}
+.card{background:var(--panel);border:1px solid var(--hairline-soft);border-radius:var(--r-card);box-shadow:var(--lift-soft)}
+.fade{animation:fade var(--dur-quick) var(--ease) both}
+.rise{animation:rise var(--dur-standard) var(--ease) backwards}
+@keyframes fade{from{opacity:0}}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}}
+@keyframes pop{from{opacity:0;transform:translateY(4px) scale(.985)}}
+
+/* top bar */
+.lights{display:flex;gap:8px;margin-right:2px}.lights span{width:12px;height:12px;border-radius:50%;background:var(--hairline);border:1px solid var(--border-strong);opacity:.7}
+.ident{display:flex;align-items:center;gap:6px;min-width:0}
+.ident .name{display:flex;align-items:center;gap:6px;font-weight:600;min-width:0;white-space:nowrap}
+.ident .name .p{color:var(--sage);font-weight:500}.ident .name .slash{color:var(--mute);font-weight:400}
+.ident .name .m{overflow:hidden;text-overflow:ellipsis}.ident .name{flex:0 1 auto}.ident .name .p,.ident .name svg{flex:none}.ident>.chip,.ident>.fact,.ident>.icon-btn,.ident>.lights{flex:none}
+.seg{display:inline-flex;gap:2px;padding:2px;border:1px solid var(--border-strong);border-radius:var(--r-tray);background:var(--panel-2)}
+.seg button{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 11px;border-radius:var(--r-control);border:1px solid transparent;font-size:12.5px;font-weight:500;color:var(--mute);position:relative;
+  transition:color var(--dur-quick) var(--ease),background var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease)}
+.seg button:hover{color:var(--ivory)}
+.seg button[aria-selected="true"],.seg button[aria-checked="true"]{color:var(--ivory);background:var(--panel);border-color:var(--hairline-soft);box-shadow:var(--lift-soft)}
+.seg button[aria-selected="true"] svg.ic{color:var(--brass)}
+.seg button .att{position:absolute;top:3px;right:4px;width:5px;height:5px;border-radius:50%;background:var(--brass)}
+.seg.sm button{height:22px;padding:0 8px;font-size:12px}
+.bar-right{display:flex;align-items:center;justify-content:flex-end;gap:4px;min-width:0}
+.tail{font-family:var(--font-mono);font-size:10.5px;color:var(--mute);margin-right:6px;white-space:nowrap}
+.fleet{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:var(--r-control);font-size:12px;color:var(--ivory);border:1px solid var(--brass-dim);white-space:nowrap}
+@media (max-width:1439px){.tail{display:none}.ident .tree .t,.ident .pr .t{display:none}}
+@media (max-width:1340px){.ident .fact .v{display:none}}
+@media (max-width:1180px){.seg.modes button:not([aria-selected="true"]) .t{display:none}}
+
+/* facts and popovers */
+.fact{position:relative;display:inline-flex}
+.fact>button{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:var(--r-control);border:1px solid transparent;color:var(--ivory);font-size:12.5px;white-space:nowrap;
+  transition:background var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease)}
+.fact>button svg.ic{color:var(--mute);width:14px;height:14px}
+.fact>button:hover,.fact>button[aria-expanded="true"]{background:var(--panel-2);border-color:var(--hairline-soft)}
+.fact>button[aria-expanded="true"] svg.ic:first-child{color:var(--brass)}
+.fact .k{font-size:10.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}
+.fact .caret{width:11px;height:11px;margin-left:-2px}
+.pop{position:absolute;left:0;bottom:calc(100% + 8px);width:292px;z-index:30;background:var(--panel);border:1px solid var(--hairline);border-radius:10px;padding:12px;box-shadow:var(--lift-float);display:none;white-space:normal;text-align:left}
+.pop.down{bottom:auto;top:calc(100% + 8px)}.pop.right{left:auto;right:0}
+.pop.open{display:block;animation:pop var(--dur-quick) var(--ease) both}
+.pop h3{margin:0 0 8px}
+.pop p{margin:0 0 6px;color:var(--sage);font-size:12.5px}
+.opt{display:flex;align-items:flex-start;gap:8px;width:100%;text-align:left;padding:7px 8px;border-radius:var(--r-control);margin-top:2px}
+.opt:hover{background:var(--panel-2)}
+.opt .t{display:block;color:var(--ivory);font-size:13px}.opt .d{display:block;font-size:12px;color:var(--sage)}
+.opt .chk{width:14px;height:14px;margin-top:3px;color:var(--brass);visibility:hidden}.opt[aria-checked="true"] .chk{visibility:visible}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;align-items:baseline}.kv dt{color:var(--mute)}.kv dd{margin:0;color:var(--ivory);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* rail */
+.rail-head{display:flex;align-items:center;gap:4px;padding:8px 8px 6px 10px}
+.find{flex:1;display:flex;align-items:center;gap:7px;height:28px;padding:0 8px;border-radius:var(--r-control);background:var(--panel-2);color:var(--mute);min-width:0}
+.find input{flex:1;min-width:0;background:none;border:0;outline:0;font-size:12.5px}.find input::placeholder{color:var(--mute)}
+.find:focus-within{outline:1.5px solid var(--brass);outline-offset:1px}
+.rail-list{flex:1;overflow-y:auto;padding:4px 8px 8px}
+.rail .lbl{padding:12px 6px 4px}
+.proj,.ms{display:flex;align-items:center;gap:8px;width:100%;height:32px;border-radius:var(--r-control);text-align:left;position:relative;color:var(--sage);
+  transition:background var(--dur-quick) var(--ease),color var(--dur-quick) var(--ease)}
+.proj{padding:0 6px;font-weight:500}.proj.on{color:var(--ivory)}
+.proj:hover,.ms:hover{color:var(--ivory);background:var(--panel-2)}
+.proj .hex{width:12px;height:12px;color:var(--mute);flex:none}
+.proj .add{opacity:0;width:22px;height:22px}.proj:hover .add,.proj:focus-within .add{opacity:1}
+.nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ms{padding:0 8px 0 10px;margin-left:10px;width:calc(100% - 10px)}
+.ms .edge{position:absolute;left:0;top:7px;bottom:7px;width:2px;border-radius:1px}
+.ms.working .edge{background:var(--sage);animation:march 1.6s linear infinite}
+.ms.on .edge{background:var(--brass)}
+@keyframes march{0%,100%{opacity:1}50%{opacity:.35}}
+.ms .gram{width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;font-family:var(--font-mono);font-size:10px;color:var(--mute);flex:none}
+.ms.on{background:var(--panel);color:var(--ivory);box-shadow:var(--lift-soft)}
+.ms .meta{display:flex;align-items:center;gap:6px;font-family:var(--font-mono);font-size:10px;color:var(--mute)}.ms .meta svg.ic{width:11px;height:11px}
+.rail-foot{display:flex;align-items:center;gap:4px;padding:6px 8px;border-top:1px solid var(--hairline-soft)}
+.rail-slim .rail-head .find,.rail-slim .rail .lbl,.rail-slim .nm,.rail-slim .meta,.rail-slim .proj .add,.rail-slim .proj .ct,.rail-slim .rail-foot .btn,.rail-slim .rail-head .icon-btn{display:none}
+.rail-slim .ms{margin-left:0;width:100%;padding:0 6px;justify-content:center}.rail-slim .proj{justify-content:center}.rail-slim .rail-head{height:42px}
+
+/* companion */
+.comp-head{display:flex;align-items:center;height:36px;padding:0 14px}
+.comp-body{flex:1;overflow-y:auto;padding:4px 14px 14px}
+.sec{margin-bottom:22px}
+.sec-h{display:flex;align-items:baseline;gap:8px;margin-bottom:8px}.sec-h b{font-size:12.5px;font-weight:600}.sec-h .m{margin-left:auto;font-family:var(--font-mono);font-size:10.5px;color:var(--mute)}
+.row{display:flex;align-items:center;gap:8px;min-height:26px;font-size:12.5px;color:var(--sage)}.row .v{margin-left:auto;font-family:var(--font-mono);font-size:11.5px;color:var(--ivory)}
+.rowbtn{width:100%;text-align:left;border-radius:var(--r-control);padding:0 6px;margin:0 -6px;width:calc(100% + 12px)}.rowbtn:hover{background:var(--panel-2);color:var(--ivory)}
+.rowbtn[aria-current="true"]{background:var(--panel);color:var(--ivory);box-shadow:var(--lift-soft)}
+.meter{height:4px;border-radius:2px;background:var(--panel-2);overflow:hidden;margin:6px 0 2px}.meter i{display:block;height:100%;background:var(--brass);border-radius:2px}
+.link{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:500;color:var(--ivory);border-radius:4px}.link svg.ic{width:13px;height:13px;color:var(--mute);transition:color var(--dur-quick) var(--ease),transform var(--dur-quick) var(--ease)}.link:hover svg.ic{color:var(--brass);transform:translateX(2px)}
+.comp-foot{display:flex;align-items:center;gap:8px;width:100%;height:36px;padding:0 14px;border-top:1px solid var(--hairline-soft);font-family:var(--font-mono);font-size:10.5px;color:var(--mute);text-align:left}
+.comp-foot:hover{color:var(--ivory)}
+.sdots{display:inline-flex;gap:4px;align-items:center}.sdots i{width:5px;height:5px;border-radius:50%;background:var(--mute);opacity:.6}.sdots i.done{background:var(--brass);opacity:1}.sdots i.run{background:var(--verdigris);opacity:1}.sdots i.gate{background:none;box-shadow:inset 0 0 0 1px var(--sage)}
+
+/* canvas commons */
+.view{position:absolute;inset:0;display:flex;flex-direction:column;padding:12px 14px 12px}
+.center{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px;padding:24px}
+.center h1,.headline{font-family:var(--font-serif);font-weight:500;font-size:26px;letter-spacing:-.01em;margin:0;line-height:1.2}
+.center p{margin:0;max-width:440px;color:var(--sage)}
+.note{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--sage);padding:6px 4px}.note svg.ic{color:var(--warning)}
+.skel{height:10px;border-radius:5px;background:var(--panel-2);animation:skel 1.6s var(--ease) infinite}
+@keyframes skel{50%{opacity:.5}}
+
+/* composer card */
+.composer{width:100%;max-width:720px;margin:0 auto;transition:border-color var(--dur-quick) var(--ease)}
+.composer:focus-within{border-color:var(--border-strong)}
+.composer textarea{display:block;width:100%;min-height:64px;max-height:200px;resize:none;border:0;outline:0;background:transparent;font-size:14px;line-height:1.5;padding:14px 16px 6px}
+.composer textarea.brief{font-family:var(--font-serif);font-size:17px;min-height:92px;padding:18px 20px 8px}
+.composer textarea::placeholder{color:var(--mute)}
+.abar{display:flex;flex-wrap:wrap;align-items:center;gap:2px;padding:8px 10px;border-top:1px solid var(--hairline-soft)}
+.abar>.cta,.abar>.btn.ink{margin-left:auto}
+.abar .est{font-family:var(--font-mono);font-size:10.5px;color:var(--mute);margin-right:8px;white-space:nowrap}
+
+/* RUN */
+.term{flex:1;display:flex;flex-direction:column;min-height:0;border:1px solid var(--hairline);border-radius:var(--r-card);overflow:hidden;background:var(--term-bg);color:var(--term-fg);box-shadow:var(--lift-soft);
+  transition:background var(--dur-standard) var(--ease),color var(--dur-standard) var(--ease)}
+.term.alt{background:var(--term-alt-bg);color:var(--term-alt-fg)}
+.term-head{display:flex;align-items:center;gap:2px;height:38px;padding:0 6px 0 8px;background:var(--panel);color:var(--ivory);border-bottom:1px solid var(--hairline-soft)}
+.sess{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:var(--r-control);font-family:var(--font-mono);font-size:11.5px;color:var(--mute);position:relative}
+.sess:hover{color:var(--ivory);background:var(--panel-2)}
+.sess[aria-selected="true"]{color:var(--ivory);background:var(--bg)}
+.sess[aria-selected="true"]::after{content:"";position:absolute;left:9px;right:9px;bottom:1px;height:2px;border-radius:1px;background:var(--brass)}
+.sess svg.ic{width:13px;height:13px}
+.cap{display:flex;align-items:center;gap:8px;height:32px;padding:0 12px;font-size:12px;border-bottom:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+.cap .doing{font-family:var(--font-mono);font-size:11px;opacity:.65}
+.term-body{flex:1;overflow:auto;padding:14px 16px;font-family:var(--font-mono);font-size:12px;line-height:1.75}
+.term-body .dim{opacity:.6}.term-body .ask{display:block;margin:10px 0;padding:6px 10px;border-radius:var(--r-control);background:color-mix(in srgb,currentColor 9%,transparent)}
+.term-body table{border-collapse:collapse;margin-top:10px}.term-body td,.term-body th{padding:5px 28px 5px 0;text-align:left;font-weight:400;border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent)}.term-body th{opacity:.6}
+
+/* TALK */
+.thread{flex:1;overflow-y:auto;width:100%;max-width:720px;margin:0 auto;padding:8px 2px 20px;display:flex;flex-direction:column;gap:14px}
+.ask-turn{align-self:flex-end;max-width:84%;padding:9px 13px;border-radius:var(--r-card);background:var(--panel-2);font-size:14px}
+.ledger{display:flex;flex-direction:column}
+.ledger .l{display:flex;align-items:center;gap:8px;height:26px;font-family:var(--font-mono);font-size:11px;color:var(--sage)}.ledger .l b{font-weight:400;color:var(--mute);letter-spacing:.06em;width:44px}.ledger .l svg.ic{width:13px;height:13px;color:var(--mute)}.ledger .l .r{margin-left:auto;color:var(--mute)}
+.answer{font-size:14px;line-height:1.6}.answer code{font-family:var(--font-mono);font-size:12px;background:var(--panel-2);padding:1px 5px;border-radius:4px}
+.player{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:12px;color:var(--sage);margin:2px auto 8px}
+.sugg{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px}
+.errcard{border:1px solid var(--hairline-soft);border-left:2px solid var(--rouge);border-radius:var(--r-control);padding:10px 12px;background:var(--panel);font-size:13px}
+.errcard p{margin:2px 0;color:var(--sage)}
+
+/* DIRECT */
+.direct{flex:1;overflow-y:auto;width:100%;max-width:760px;margin:0 auto;padding:18px 2px}
+.direct .headline{font-size:28px}.direct .sub{color:var(--sage);margin:4px 0 16px}
+.tickets{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 6px}
+.ticket{flex:none;width:150px;text-align:left;padding:10px 12px;border:1px solid var(--hairline-soft);border-radius:10px;background:var(--panel);color:var(--sage);transition:border-color var(--dur-quick) var(--ease),color var(--dur-quick) var(--ease)}
+.ticket:hover{color:var(--ivory);border-color:var(--border-strong)}
+.ticket[aria-checked="true"]{border-color:var(--brass-dim);color:var(--ivory);box-shadow:var(--lift-soft)}
+.ticket .n{display:block;font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ticket .f{display:flex;align-items:center;justify-content:space-between;margin-top:8px;font-family:var(--font-mono);font-size:10px;color:var(--mute)}
+.ticket.new{border-style:dashed;display:flex;align-items:center;gap:6px;justify-content:center}
+.crewline{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-top:10px;font-size:12.5px}
+.crewline .st{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.crewline .conn{width:22px;height:1px;background:var(--hairline)}
+.track{display:flex;gap:8px;overflow-x:auto;padding:2px}
+.stage{flex:none;width:150px;padding:10px 12px;border:1px solid var(--hairline-soft);border-radius:10px;background:var(--panel);opacity:.55;transition:opacity var(--dur-quick) var(--ease)}
+.stage:hover{opacity:.85}.stage.subject{width:220px;opacity:1;border-color:var(--hairline);box-shadow:var(--lift-soft)}
+.stage .t{display:flex;align-items:center;gap:7px;font-weight:600;font-size:13px}.stage .t svg.ic{width:14px;height:14px;color:var(--mute)}
+.stage .s{font-size:12px;color:var(--sage);margin-top:4px;display:flex;gap:8px}.stage .a{font-family:var(--font-mono);font-size:10.5px;color:var(--mute);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.focus{flex:1;min-height:0;display:flex;flex-direction:column;margin-top:10px;overflow:hidden}
+.focus-h{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--hairline-soft)}
+.focus-b{flex:1;overflow:auto;padding:8px 14px}
+.strip{display:flex;gap:16px;align-items:center;padding:8px 4px 0;font-family:var(--font-mono);font-size:10.5px;color:var(--mute)}
+.decide{display:flex;align-items:center;gap:8px;padding:10px 12px;margin-top:10px}
+
+/* REVIEW */
+.review{flex:1;display:grid;grid-template-columns:232px minmax(0,1fr);gap:12px;min-height:0;transition:grid-template-columns var(--dur-standard) var(--ease)}
+.review.nav-slim{grid-template-columns:44px minmax(0,1fr)}
+.rnav{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.rnav .list{flex:1;overflow:auto;padding:8px 0}
+.frow{display:flex;align-items:center;gap:8px;width:100%;height:30px;padding:0 8px;border-radius:var(--r-control);font-family:var(--font-mono);font-size:11.5px;text-align:left}
+.frow[aria-current="true"]{background:var(--panel);box-shadow:var(--lift-soft)}
+.commit textarea{display:block;width:100%;min-height:58px;resize:none;border:0;outline:0;background:transparent;font-size:13px;padding:10px 12px}
+.commit textarea::placeholder{color:var(--mute)}
+.split{display:flex;gap:1px}.split .btn:first-child{flex:1;justify-content:center;border-radius:6px 0 0 6px}.split .btn:last-child{padding:0 7px;border-radius:0 6px 6px 0}
+.nav-slim .rnav>*:not(.strip-ic){display:none!important}.strip-ic{display:none;flex-direction:column;gap:4px;align-items:center}.nav-slim .strip-ic{display:flex}
+.rmain{display:flex;flex-direction:column;min-width:0;min-height:0}
+.rbar{display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.diff{flex:1;overflow:auto}
+.filecard{overflow:hidden}
+.file-h{display:flex;align-items:center;gap:8px;height:40px;padding:0 12px;font-family:var(--font-mono);font-size:12px}
+.st-letter{display:inline-flex;width:18px;height:18px;align-items:center;justify-content:center;border-radius:4px;background:var(--panel-2);color:var(--warning);font-size:10px}
+.hunk-h{display:flex;align-items:center;gap:4px;height:34px;padding:0 6px 0 12px;background:var(--panel-2);border-top:1px solid var(--hairline-soft);border-bottom:1px solid var(--hairline-soft);font-family:var(--font-mono);font-size:10.5px;color:var(--mute)}
+.hunk-h .btn{height:24px;font-size:12px}
+.code{font-family:var(--font-mono);font-size:12px;line-height:24px;white-space:pre;overflow-x:auto}
+.code div{padding:0 12px;display:flex}.code .ln{width:34px;color:var(--mute);flex:none}.code .sg{width:16px;flex:none}
+.code .add{background:var(--diff-add)}.code .del{background:var(--diff-del)}.code .add .sg{color:var(--verdigris)}.code .del .sg{color:var(--rouge)}
+.tok-kw{color:var(--brass)}.tok-fn{color:var(--state-purple)}.tok-str{color:var(--verdigris)}.tok-num{color:var(--sage)}.tok-cmt{color:var(--mute)}
+.why{padding:10px 12px;font-size:12.5px;color:var(--sage);border-bottom:1px solid var(--hairline-soft)}
+
+/* modal + rooms */
+.scrim{position:absolute;inset:0;z-index:50;background:var(--scrim);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;animation:fade var(--dur-quick) var(--ease) both}
+.sheet{width:620px;max-width:calc(100% - 32px);background:var(--panel);border:1px solid var(--hairline);border-radius:var(--r-sheet);box-shadow:var(--lift-float);animation:pop var(--dur-standard) var(--ease) both;overflow:hidden}
+.sheet-h{display:flex;align-items:center;gap:10px;height:52px;padding:0 12px 0 20px;border-bottom:1px solid var(--hairline-soft)}
+.steps{display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--mute)}.steps .n{font-family:var(--font-mono);font-size:11px;margin-right:5px}.steps [aria-current="step"]{color:var(--ivory);font-weight:500}.steps .done{color:var(--sage)}
+.sheet-b{padding:22px 20px 20px;min-height:250px}
+.sheet-b .headline{font-size:24px}.sheet-b .sub{color:var(--sage);margin:4px 0 16px}
+.sheet-f{display:flex;align-items:center;gap:10px;padding:12px 20px;border-top:1px solid var(--hairline-soft);background:var(--bg)}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.choice{position:relative;text-align:left;padding:12px 14px;border:1px solid var(--hairline-soft);border-radius:10px;background:var(--bg);transition:border-color var(--dur-quick) var(--ease),background var(--dur-quick) var(--ease)}
+.choice:hover{border-color:var(--border-strong)}
+.choice[aria-checked="true"]{border-color:var(--brass-dim);background:var(--brass-ghost)}
+.choice .t{display:flex;align-items:center;gap:8px;font-weight:600;font-size:13.5px}.choice .t svg.ic{color:var(--mute)}.choice[aria-checked="true"] .t svg.ic{color:var(--brass)}
+.choice .d{display:block;margin-top:3px;font-size:12.5px;color:var(--sage)}
+.choice kbd{position:absolute;top:10px;right:10px;font-family:var(--font-mono);font-size:10px;color:var(--mute);background:var(--panel-2);border-radius:4px;padding:1px 5px}
+.choice.big{padding:16px;background:var(--panel);box-shadow:var(--lift-soft)}.choice.big .icw{display:inline-flex;width:30px;height:30px;align-items:center;justify-content:center;border-radius:var(--r-control);background:var(--panel-2);color:var(--sage);margin-bottom:12px}
+.field{display:block;margin-bottom:14px}.field>span{display:block;font-size:12.5px;font-weight:500;margin-bottom:5px}.field small{display:block;font-size:12px;color:var(--mute);margin-top:4px}
+.input{display:block;width:100%;height:34px;padding:0 10px;border:1px solid var(--border-strong);border-radius:var(--r-control);background:var(--bg);outline:0;font-size:13px}
+textarea.input{height:auto;min-height:70px;padding:8px 10px;resize:vertical}
+.input.mono{font-family:var(--font-mono);font-size:12px}
+.input:focus{border-color:var(--brass)}
+.room{position:absolute;inset:0;z-index:40;background:var(--bg);display:flex;flex-direction:column;animation:fade var(--dur-quick) var(--ease) both}
+.room-h{display:flex;align-items:center;gap:10px;height:52px;padding:0 16px 0 20px}
+.room-b{flex:1;overflow:auto}
+.np{max-width:680px;margin:0 auto;padding:9vh 20px 40px}
+.np .headline{font-size:30px}.np .sub{color:var(--sage);margin:6px 0 22px}
+.settings{display:grid;grid-template-columns:220px minmax(0,1fr);height:100%}
+.snav{padding:6px 10px;overflow:auto;border-right:1px solid var(--hairline-soft)}
+.snav button{display:flex;align-items:center;width:100%;height:32px;padding:0 10px;border-radius:var(--r-control);color:var(--sage);text-align:left}
+.snav button:hover{color:var(--ivory);background:var(--panel-2)}.snav button[aria-current="page"]{color:var(--ivory);background:var(--panel);box-shadow:var(--lift-soft);font-weight:500}
+.snav .lbl{padding:14px 10px 4px}
+.pane{max-width:720px;padding:8px 32px 48px}
+.pane h2{font-family:var(--font-serif);font-weight:500;font-size:24px;margin:0 0 2px}.pane .lead{color:var(--sage);margin:0 0 20px}
+.pane h3{font-size:12.5px;font-weight:600;margin:22px 0 8px}
+.setrow{display:flex;align-items:center;gap:12px;padding:11px 14px;border-top:1px solid var(--hairline-soft)}.setrow:first-child{border-top:0}
+.setrow .tx{flex:1;min-width:0}.setrow .tx b{display:block;font-weight:500}.setrow .tx span{display:block;font-size:12px;color:var(--sage)}
+.switch{width:30px;height:18px;border-radius:9px;border:1px solid var(--border-strong);position:relative;flex:none;transition:background var(--dur-quick) var(--ease)}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--sage);transition:transform var(--dur-quick) var(--ease),background var(--dur-quick) var(--ease)}
+.switch[aria-checked="true"]{background:var(--brass-ghost);border-color:var(--brass-dim)}.switch[aria-checked="true"]::after{transform:translateX(12px);background:var(--brass)}
+.themes{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.theme{text-align:left;padding:10px;border:1px solid var(--hairline-soft);border-radius:10px;background:var(--panel)}
+.theme[aria-checked="true"]{border-color:var(--brass-dim)}
+.theme .sw{display:flex;height:44px;border-radius:6px;overflow:hidden;margin-bottom:8px;align-items:flex-end;padding:6px;gap:4px}.theme .sw i{width:14px;height:14px;border-radius:50%}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{padding:12px 14px}.stat .v{font-family:var(--font-mono);font-size:18px;display:block}
+.toast{position:absolute;right:14px;bottom:36px;z-index:60;padding:9px 12px;font-size:12.5px;max-width:320px;animation:rise var(--dur-standard) var(--ease) backwards}
+
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.beacon{box-shadow:0 0 0 2px var(--brass-dim)}}
+</style>
+</head>
+<body>
+<div class="proto" aria-label="Prototype controls">
+  <b>Prototype</b>
+  <span id="pTheme">theme</span>
+  <span id="pState">state</span>
+  <span>open <button data-open="mission">New mission</button> <button data-open="project">New project</button> <button data-open="settings">Settings</button></span>
+</div>
+<div class="app" id="app">
+  <header class="bar" id="bar"></header>
+  <aside class="rail" id="rail" aria-label="Projects and missions"></aside>
+  <main class="canvas" id="canvas"></main>
+  <aside class="comp" id="comp" aria-label="Companion"></aside>
+  <footer class="status" id="status"></footer>
+  <div id="room"></div>
+  <div id="modal"></div>
+  <div id="toast" aria-live="polite"></div>
+</div>
+
+<script>
+(() => {
+"use strict";
+/* ── Themes: values from src-tauri/src/theme.rs (main) ─────────────────────── */
+const THEMES = {
+  atelier:{label:"Onyx",bg:"#0c0a08",panel:"#14110d",panel2:"#1a160f",border:"#2a2419",borderStrong:"#786747",accent:"#d4a574",accentDim:"#e8c39a",success:"#8fc9a8",warning:"#dfae4a",danger:"#d18b8b",text:"#f4ecdb",textDim:"#95897a",textMuted:"#8c7f6c",terminalBg:"#0c0a08"},
+  vellum:{label:"Vellum",bg:"#f2ece0",panel:"#faf6ec",panel2:"#ece4d4",border:"#c9ba95",borderStrong:"#8a7a5f",accent:"#91522c",accentDim:"#6d3710",success:"#246f47",warning:"#7f5300",danger:"#b33024",text:"#2a201a",textDim:"#6d5e4b",textMuted:"#6f5f4a",terminalBg:"#f2ece0"},
+  mossbank:{label:"Mossbank",bg:"#0a120c",panel:"#121b14",panel2:"#1a261c",border:"#233028",borderStrong:"#597a66",accent:"#c89669",accentDim:"#dbac82",success:"#8fc9a8",warning:"#c89669",danger:"#d18b8b",text:"#e8e5da",textDim:"#95a098",textMuted:"#7f8f84",terminalBg:"#0a120c"},
+  "porcelain-indigo":{label:"Porcelain & Indigo",bg:"#0a0e1c",panel:"#121830",panel2:"#1a223d",border:"#2a3252",borderStrong:"#606fad",accent:"#d4a5b8",accentDim:"#e6c3d2",success:"#8fc8b4",warning:"#d4b074",danger:"#d18888",text:"#e8e8ee",textDim:"#999fb5",textMuted:"#858a9f",terminalBg:"#0a0e1c"},
+  ember:{label:"Ember",bg:"#100806",panel:"#1a0e0a",panel2:"#251510",border:"#2d1d15",borderStrong:"#915e44",accent:"#d4805c",accentDim:"#e09975",success:"#9bc89d",warning:"#d4805c",danger:"#c86060",text:"#f0e0d0",textDim:"#a09080",textMuted:"#937f6c",terminalBg:"#100806"},
+  dark:{label:"Dark",bg:"#0a0a0b",panel:"#101013",panel2:"#16161c",border:"#1f1f25",borderStrong:"#67677a",accent:"#a78bfa",accentDim:"#7c6dd8",success:"#34d399",warning:"#fbbf24",danger:"#f87171",text:"#e4e4e7",textDim:"#a1a1aa",textMuted:"#7f7f8c",terminalBg:"#0a0a0b"},
+  midnight:{label:"Midnight",bg:"#0d1117",panel:"#161b22",panel2:"#1a212a",border:"#21262d",borderStrong:"#627185",accent:"#58a6ff",accentDim:"#388bfd",success:"#3fb950",warning:"#d29922",danger:"#f85149",text:"#c9d1d9",textDim:"#8b949e",textMuted:"#7e8996",terminalBg:"#0d1117"},
+  "solarized-dark":{label:"Solarized Dark",bg:"#002b36",panel:"#073642",panel2:"#0a4351",border:"#586e75",borderStrong:"#779199",accent:"#268bd2",accentDim:"#2176b8",success:"#859900",warning:"#b58900",danger:"#dc322f",text:"#839496",textDim:"#657b83",textMuted:"#586e75",terminalBg:"#002b36"},
+};
+const rgb = (h) => [1,3,5].map((i) => parseInt(h.slice(i,i+2),16));
+const rgba = (h,a) => `rgba(${rgb(h).join(",")},${a})`;
+const mix = (a,b,t) => "#" + rgb(a).map((v,i) => Math.round(v*(1-t)+rgb(b)[i]*t).toString(16).padStart(2,"0")).join("");
+const lum = (h) => { const [r,g,b] = rgb(h).map((c) => { const s=c/255; return s<=0.03928 ? s/12.92 : Math.pow((s+0.055)/1.055,2.4); }); return 0.2126*r+0.7152*g+0.0722*b; };
+const ratio = (a,b) => { const [x,y] = [lum(a),lum(b)].sort((p,q) => q-p); return (x+0.05)/(y+0.05); };
+
+function applyTheme(name){
+  const t = THEMES[name], dark = lum(t.bg) < 0.5, s = document.documentElement.style;
+  const set = (k,v) => s.setProperty(k,v);
+  set("--bg",t.bg);set("--panel",t.panel);set("--panel-2",t.panel2);set("--hairline",t.border);set("--border-strong",t.borderStrong);
+  set("--brass",t.accent);set("--brass-hi",t.accentDim);set("--ivory",t.text);set("--sage",t.textDim);set("--mute",t.textMuted);
+  set("--verdigris",t.success);set("--rouge",t.danger);set("--warning",t.warning);
+  set("--brass-dim",rgba(t.accent,dark?0.4:0.45));set("--brass-ghost",rgba(t.accent,dark?0.08:0.07));set("--brass-line",rgba(t.accent,dark?0.55:0.75));
+  set("--state-blue",dark?"#7a9cb8":"#2f5a7e");set("--state-purple",dark?"#a888b8":"#6a4682");
+  /* derived: the quiet card edge is the hairline wherever it is already quiet, else half-way to the panel */
+  set("--hairline-soft",ratio(t.border,t.panel) > 1.4 ? mix(t.border,t.panel,0.5) : t.border);
+  set("--lift-soft",dark?"0 0 0 0 transparent":`0 6px 22px -12px ${rgba(t.text,0.28)}`);
+  set("--lift-float",dark?"0 18px 48px -18px rgba(0,0,0,.6)":`0 18px 48px -18px ${rgba(t.text,0.35)}`);
+  set("--scrim",rgba(dark?t.bg:t.text,dark?0.55:0.28));
+  set("--diff-add",rgba(t.success,dark?0.1:0.14));set("--diff-del",rgba(t.danger,dark?0.1:0.12));
+  set("--ink-fill",t.text);set("--ink-on",t.bg);
+  set("--term-bg",t.terminalBg);set("--term-fg",t.text);set("--term-alt-bg",t.text);set("--term-alt-fg",t.bg);
+  s.colorScheme = dark ? "dark" : "light";
+}
+
+/* ── Icons (lucide outlines) ───────────────────────────────────────────────── */
+const I = {
+  terminal:'<path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/>',
+  chat:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  chatplus:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/>',
+  compare:'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/>',
+  waypoints:'<circle cx="12" cy="4.5" r="2.5"/><path d="m10.2 6.3-3.9 3.9"/><circle cx="4.5" cy="12" r="2.5"/><path d="M7 12h10"/><circle cx="19.5" cy="12" r="2.5"/><path d="m13.8 17.7 3.9-3.9"/><circle cx="12" cy="19.5" r="2.5"/>',
+  search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  plus:'<path d="M5 12h14"/><path d="M12 5v14"/>', x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  down:'<path d="m6 9 6 6 6-6"/>', right:'<path d="m9 18 6-6-6-6"/>',
+  arrow:'<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>', back:'<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  enter:'<path d="M20 4v7a4 4 0 0 1-4 4H4"/><path d="m9 10-5 5 5 5"/>',
+  branch:'<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  panelR:'<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>', panelL:'<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+  cols:'<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>',
+  settings:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  history:'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  retry:'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+  note:'<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 1 1 3 3L12 15l-4 1 1-4z"/>',
+  clip:'<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+  shield:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+  dollar:'<circle cx="12" cy="12" r="10"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8"/><path d="M12 18V6"/>',
+  issue:'<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/>',
+  moon:'<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+  hammer:'<path d="m15 12-8.37 8.37a2.12 2.12 0 1 1-3-3L12 9"/><path d="M17.64 15 22 10.64"/><path d="m20.91 11.7-1.25-1.25c-.6-.6-.93-1.4-.93-2.25v-.86L16.01 4.6a5.56 5.56 0 0 0-3.94-1.64H9l.92.82A6.18 6.18 0 0 1 12 8.4v1.56l2 2h2.47l2.26 1.91"/>',
+  wrench:'<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+  eye:'<path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/>',
+  flask:'<path d="M10 2v7.53a2 2 0 0 1-.21.9L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.07-10.12a2 2 0 0 1-.21-.9V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/>',
+  gauge:'<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
+  clipcheck:'<rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/>',
+  folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  folderplus:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="M9 13h6"/>',
+  download:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+  penline:'<path d="M12 20h9"/><path d="M16.38 3.62a1 1 0 0 1 3 3L7.37 18.64a2 2 0 0 1-.86.5l-2.87.84a.5.5 0 0 1-.62-.62l.84-2.87a2 2 0 0 1 .5-.86z"/>',
+  help:'<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
+  scan:'<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/><path d="m16 16-1.9-1.9"/>',
+  check:'<path d="M20 6 9 17l-5-5"/>', clock:'<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  filter:'<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>',
+  more:'<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  file:'<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+  pr:'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" x2="6" y1="9" y2="21"/>',
+  users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  pause:'<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
+  stop:'<rect width="14" height="14" x="5" y="5" rx="2"/>',
+  offline:'<path d="M12 20h.01"/><path d="M8.5 16.43a5 5 0 0 1 7 0"/><path d="M5 12.86a10 10 0 0 1 5.17-2.69"/><path d="M19 12.86a10 10 0 0 0-2.01-1.52"/><path d="M2 8.82a15 15 0 0 1 4.18-2.64"/><path d="M22 8.82a15 15 0 0 0-11.29-3.76"/><path d="m2 2 20 20"/>',
+  alert:'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  hand:'<path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>',
+  cpu:'<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
+  bot:'<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+  globe:'<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  lock:'<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  copy:'<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  bug:'<path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3 3 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6 13H2"/><path d="M22 13h-4"/>',
+  hex:'<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>',
+};
+const ic = (n, title) => `<svg class="ic" viewBox="0 0 24 24" ${title ? `role="img" aria-label="${title}"` : 'aria-hidden="true"'}>${title ? `<title>${title}</title>` : ""}${I[n]}</svg>`;
+const ib = (n, title, attrs = "") => `<button class="icon-btn" title="${title}" aria-label="${title}" ${attrs}>${ic(n)}</button>`;
+/* The Octo: geometry from src/components/icons/OctoMark.tsx */
+const octo = (size) => `<svg viewBox="0 0 64 66" width="${size}" height="${Math.round(size*66/64)}" role="img" aria-label="Octopush"><title>Octopush</title>
+  <g fill="var(--brass-line)"><circle cx="10" cy="48.5" r="5"/><circle cx="21" cy="50" r="5"/><circle cx="43" cy="50" r="5"/><circle cx="54" cy="48.5" r="5"/></g>
+  <path fill="var(--brass)" d="M10 30 C10 17.8 19.8 8 32 8 C44.2 8 54 17.8 54 30 L54 47 L10 47 Z"/>
+  <g fill="var(--brass)"><ellipse cx="15.5" cy="47" rx="5.5" ry="5.2"/><ellipse cx="26.5" cy="47" rx="5.5" ry="5.2"/><ellipse cx="37.5" cy="47" rx="5.5" ry="5.2"/><ellipse cx="48.5" cy="47" rx="5.5" ry="5.2"/></g>
+  <ellipse cx="25" cy="27" rx="3" ry="3" fill="var(--bg)"/><ellipse cx="39" cy="27" rx="3" ry="3" fill="var(--bg)"/></svg>`;
+
+/* ── State ─────────────────────────────────────────────────────────────────── */
+const S = { theme:"atelier", mode:"run", st:"live", rail:true, comp:true, termAlt:false, mission:"main",
+  overlay:null, mStep:1, intent:0, pStep:1, pType:null, tab:"general", navSlim:window.innerWidth < 1360, why:false, toast:null };
+const $ = (id) => document.getElementById(id);
+const MODES = [["run","Run","terminal","⌘⇧1"],["talk","Talk","chat","⌘⇧2"],["review","Review","compare","⌘⇧3"],["direct","Direct","waypoints","⌘⇧D"]];
+const STATES = [["empty","Empty"],["loading","Loading"],["live","Running"],["error","Error"],["offline","Offline"]];
+
+/* fact / selector: one component, optional label */
+let popN = 0;
+function fact({icon, k, v, mono, title, pop, down, right, caret}) {
+  const id = "pop" + (++popN);
+  return `<span class="fact"><button aria-expanded="false" aria-haspopup="dialog" data-pop="${id}" title="${title}">${icon ? ic(icon) : ""}${k ? `<span class="k">${k}</span>` : ""}<span class="v ${mono ? "mono" : ""}">${v}</span>${caret ? `<svg class="ic caret" viewBox="0 0 24 24" aria-hidden="true">${I.down}</svg>` : ""}</button>
+    <span class="pop ${down ? "down" : ""} ${right ? "right" : ""}" id="${id}" role="dialog" aria-label="${title}">${pop}</span></span>`;
+}
+const opts = (list, cur) => `<span role="radiogroup">${list.map(([t,d]) => `<button class="opt" role="radio" aria-checked="${t === cur}" data-set="${t}">${`<svg class="ic chk" viewBox="0 0 24 24" aria-hidden="true">${I.check}</svg>`}<span><span class="t">${t}</span>${d ? `<span class="d">${d}</span>` : ""}</span></button>`).join("")}</span>`;
+
+/* ── Top bar ───────────────────────────────────────────────────────────────── */
+function bar() {
+  const act = { run:["plus","New session","Open a new session"], talk:["chatplus","New chat","Start a new conversation  ⌘⌥N"], review:null, direct:["download","Import crew","Import a crew from a file"] }[S.mode];
+  const tail = { run:"2 sessions", talk:"12k / 1M context", review:"1 file · +2 −2", direct:S.st === "live" ? "Crew running" : "No runs yet" }[S.mode];
+  const branchPop = `<h3 class="lbl">Mission</h3><dl class="kv">
+    <dt>Intent</dt><dd>Build something new</dd><dt>Branch</dt><dd class="mono">${S.mission}</dd><dt>From</dt><dd class="mono">origin/main</dd>
+    <dt>Ports</dt><dd class="mono">4310–4319</dd><dt>Worktree</dt><dd class="mono">~/Octopush/sample-shop</dd><dt>Ticket</dt><dd class="mono">SHOP-142</dd></dl>
+    <p style="margin-top:10px"><button class="btn quiet" data-toast="Branch name copied">${ic("copy")}Copy branch name</button></p>`;
+  $("bar").innerHTML = `
+  <div class="ident">
+    <span class="lights" aria-hidden="true"><span></span><span></span><span></span></span>
+    ${ib("panelL", S.rail ? "Fold the rail" : "Unfold the rail", 'data-act="rail"')}
+    <span class="name" title="sample-shop / ${S.mission}">${ic("hammer","Build something new")}<span class="p">sample-shop</span><span class="slash">/</span><span class="m">${S.mission}</span></span>
+    ${ib("shield","Sandboxed on this Mac. Click to turn the sandbox off.",'aria-pressed="true" data-toast="The sandbox toggle asks to confirm before it turns off."')}
+    ${fact({icon:"branch", v:S.mission, mono:true, title:"Branch and mission details", pop:branchPop, down:true})}
+    <span class="chip tree" title="1 file changed, not staged"><span class="dot ok"></span>1<span class="t">&nbsp;unstaged</span></span>
+    <button class="chip pr" title="Pull request #128 is open. Checks pass. Opens in the browser." data-toast="Opens the pull request in the browser.">${ic("pr")}<span class="t">#128</span>${ic("check")}</button>
+  </div>
+  <div class="seg modes" role="tablist" aria-label="Mode">
+    ${MODES.map(([m,l,i,k]) => `<button role="tab" aria-selected="${S.mode === m}" tabindex="${S.mode === m ? 0 : -1}" data-mode="${m}" title="${l}  ${k}">${ic(i)}<span class="t">${l}</span>${m === "direct" && S.mode !== "direct" ? '<span class="att" title="A crew needs you"></span>' : ""}</button>`).join("")}
+  </div>
+  <div class="bar-right">
+    <span class="tail" title="What this mode holds">${tail}</span>
+    <button class="fleet" title="1 crew needs you. Opens Mission Control  ⌘⇧M" data-toast="Mission Control opens as a full-screen room."><span class="dot brass beacon"></span>1 needs you</button>
+    ${act ? `<button class="btn raised" title="${act[2]}" data-toast="${act[1]}">${ic(act[0])}${act[1]}</button>` : ""}
+    ${ib("note","Scratchpad",'data-toast="The scratchpad splits the canvas."')}
+    ${ib("history","Run history across your Macs (Pro)",'data-toast="History opens as a sheet."')}
+    ${ib("panelR", S.comp ? "Hide the Companion  ⌘\\" : "Show the Companion  ⌘\\", `data-act="comp" aria-pressed="${S.comp}"`)}
+  </div>`;
+}
+
+/* ── Rail ──────────────────────────────────────────────────────────────────── */
+function rail() {
+  const ms = (id, gram, cls, meta) => `<button class="ms ${cls} ${S.mission === id ? "on" : ""}" data-mission="${id}" title="${id}" ${S.mission === id ? 'aria-current="true"' : ""}><span class="edge"></span><span class="gram">${gram}</span><span class="nm">${id}</span><span class="meta">${meta}</span></button>`;
+  const proj = (n, ct, on) => `<div class="proj ${on ? "on" : ""}" role="button" tabindex="0" aria-expanded="${!!on}" title="${n}"><svg class="ic hex" viewBox="0 0 24 24" aria-hidden="true">${I.hex}</svg><span class="nm">${n}</span>${ct ? `<span class="ct mono mute">${ct}</span>` : ""}<button class="icon-btn add" title="New mission in ${n}  ⌘N" aria-label="New mission in ${n}" data-open="mission">${ic("plus")}</button></div>`;
+  $("rail").innerHTML = `
+  <div class="rail-head">
+    <label class="find" title="Find a project, group or mission">${ic("search")}<input placeholder="Find a project or mission" aria-label="Find a project, group or mission"></label>
+    ${ib("filter","Show missions by state")}${ib("plus","Add a project",'data-open="project"')}
+  </div>
+  <nav class="rail-list">
+    <div class="lbl">Samples</div>
+    ${proj("sample-shop",3,true)}
+    ${ms("main","M","working",`<span title="2 commits ahead">↑2</span>`)}
+    ${ms("feat/checkout-webhooks","C","",`<span>SHOP-142</span><span class="dot brass beacon" title="A crew needs you"></span>`)}
+    ${ms("fix/cart-rounding","R","",ic("pr","Pull request open"))}
+    ${proj("sketchbook",1)}
+    ${proj("bookmarks-api",2)}
+    <div class="lbl">Workspaces</div>
+    ${proj("field-notes")}
+  </nav>
+  <div class="rail-foot">
+    <button class="btn quiet" title="Recently closed projects">${ic("clock")}Recently closed <span class="mono mute">1</span></button><span class="sp"></span>
+    ${ib("settings","Settings  ⌘,",'data-open="settings"')}
+  </div>`;
+}
+
+/* ── Companion ─────────────────────────────────────────────────────────────── */
+function comp() {
+  const sec = (title, meta, body) => `<section class="sec"><div class="sec-h"><b>${title}</b>${meta ? `<span class="m">${meta}</span>` : ""}</div>${body}</section>`;
+  const link = (t, m) => `<button class="link" ${m ? `data-mode="${m}"` : ""}>${t}${ic("arrow")}</button>`;
+  const body = {
+    run: sec("Context","claude · Opus 5.5",`<div class="meter" role="meter" aria-valuenow="12" aria-valuemin="0" aria-valuemax="100" aria-label="Context used"><i style="width:12%"></i></div><div class="row">Used<span class="v">12k / 1M</span></div><div class="row">Spent<span class="v">$0.42</span></div><div class="row">From cache<span class="v">71%</span></div>`)
+       + sec("Changes","1 file · +2 −2",`<button class="row rowbtn" data-mode="review" title="src/cart/total.ts"><span class="mono">src/cart/total.ts</span><span class="v"><span class="ok">+2</span> <span class="bad">−2</span></span></button><div class="row" style="gap:14px;margin-top:4px">${link("Read the diff","review")}${link("Open it")}</div>`),
+    talk: sec("Chats","3",`<button class="row rowbtn" aria-current="true">Rounding in the cart total<span class="v mute">now</span></button><button class="row rowbtn">Webhook retries<span class="v mute">2h</span></button><button class="row rowbtn">Ideas for the receipt page<span class="v mute">1d</span></button>`)
+       + sec("Conversation","",`<div class="meter" role="meter" aria-valuenow="1" aria-valuemin="0" aria-valuemax="100" aria-label="Context used"><i style="width:4%"></i></div><div class="row">Context<span class="v">12k / 1M</span></div><div class="row">Spent<span class="v">$0.08</span></div><div class="row">Saved vs all-strong<span class="v ok">$0.21 · 72%</span></div><div class="row">Tool calls<span class="v">3</span></div>`)
+       + sec("Follows","",`<div class="row" style="flex-wrap:wrap;gap:6px"><span class="chip">CLAUDE.md</span><span class="chip">skills · 2</span><span class="chip">agents · 7</span><span class="chip">mcp · tracker</span></div>`)
+       + sec("Allowed","",`<div class="row"><span class="mono">npm test</span><span class="v mute">this chat</span></div>`)
+       + sec("Budget","",`<div class="row">Today · global<span class="v">$0.50 / $5.00</span></div>`),
+    review: sec("Ready to commit?","",`<div class="row">${ic("check")}<span>Nothing staged yet. 1 file changed.</span></div><div class="row">${ic("shield")}<span>The secret guard found nothing.</span></div>`)
+       + sec("How this change was built","2 turns",`<div class="row">Shaped by 2 agent turns across 1 file.</div><button class="row rowbtn">Turn 1 · Opus 5.5<span class="v mute">14:02</span></button><button class="row rowbtn">Turn 2 · Opus 5.5<span class="v mute">14:06</span></button>`)
+       + sec("Branch","↑2",`<div class="row">2 commits ahead of origin.</div><div class="row" style="gap:8px;margin-top:4px"><button class="btn ghost" ${S.st === "offline" ? 'aria-disabled="true" title="Offline. Push when the network is back."' : ""}>Push</button><button class="btn quiet" ${S.st === "offline" ? 'aria-disabled="true"' : ""}>Open a pull request</button></div>`),
+    direct: sec("Runs","2",`<button class="row rowbtn" aria-current="true"><span class="dot ok"></span>Bugfix relay<span class="v mute">${S.st === "live" ? "running" : "done"}</span></button><button class="row rowbtn"><span class="dot"></span>Feature factory<span class="v mute">done</span></button><div class="row mute">Saved $0.92 across 2 runs.</div>`)
+       + (S.st === "live" || S.st === "error" ? sec("Current run","stage 2 of 3",`<div class="row"><span class="sdots"><i class="done"></i><i class="run"></i><i class="gate"></i></span><span>Fix</span><span class="v">$0.21</span></div><div class="row mute mono">Claude plan · 5h 62%</div>`) : "")
+       + sec("Tickets","Mine · 2",`<button class="row rowbtn"><span class="mono">SHOP-142</span><span class="nm">Checkout webhooks</span></button><button class="row rowbtn"><span class="mono">SHOP-150</span><span class="nm">Receipt email</span></button>`),
+  }[S.mode];
+  $("comp").innerHTML = `<div class="comp-head"><span class="lbl">Companion</span></div><div class="comp-body fade">${body}</div>
+    <button class="comp-foot" title="This mission's logbook. Opens the Logbook  ⌘⇧L">${ic("clock")}<span>Worked 2h 10m</span><span class="sp"></span><span>saved $1.10</span><span style="color:var(--ivory)">$3.93</span></button>`;
+}
+
+/* ── Canvas: RUN ───────────────────────────────────────────────────────────── */
+function offlineNote(t) { return S.st === "offline" ? `<div class="note" role="status">${ic("offline")}${t}</div>` : ""; }
+function run() {
+  if (S.st === "empty") return `<div class="view fade"><div class="center">${octo(44)}<h1>Start a new terminal.</h1><p>It opens in this mission's worktree. Keep several sessions, switch between them, or set them side by side.</p><button class="btn ink" style="margin-top:8px" data-st="live">${ic("terminal")}Open terminal</button></div></div>`;
+  const body = S.st === "loading" ? `<div class="term-body"><span class="dim">Starting shell in sample-shop…</span></div>`
+    : S.st === "error" ? `<div class="center"><span class="lbl bad">Session didn't start</span><p>The terminal service is not responding.</p><details><summary class="mute" style="cursor:pointer;font-size:12px">Technical detail</summary><p class="mono mute" style="margin-top:6px">other: daemon connection closed</p></details><button class="btn ghost" data-st="live" style="margin-top:6px">${ic("retry")}Try the shell again</button></div>`
+    : `<div class="term-body"><b>Claude Code</b> <span class="dim">v2.1.330 (sample)</span><br><span class="dim">Opus 5.5 · ~/Octopush/sample-shop</span>
+      <span class="ask">&gt; Where is the cart total rounded?</span>
+      <span class="dim">● Read src/cart/total.ts · ran 2 shell commands</span><br><br>
+      The total is rounded once, at the end, in <b>cartTotal()</b>. Line items keep full precision.
+      <table><tr><th>File</th><th>Lines</th><th>Rounds</th></tr><tr><td>src/cart/total.ts</td><td>11–17</td><td>once, half-even</td></tr><tr><td>src/cart/line.ts</td><td>40–52</td><td>never</td></tr></table></div>`;
+  return `<div class="view fade">${offlineNote("You're offline. Sessions on this Mac keep working; agent CLIs can't reach their models.")}
+  <div class="term ${S.termAlt ? "alt" : ""}">
+    <div class="term-head" role="toolbar" aria-label="Sessions">
+      <button class="sess" role="tab" aria-selected="true" title="claude · agent · ⌘⌥1">${ic("bot")}claude</button>
+      <button class="sess" role="tab" aria-selected="false" title="dev server · npm run dev · ⌘⌥2">${ic("globe")}dev</button>
+      ${ib("plus","Open a new session")}<span class="sp"></span>
+      ${ib(S.termAlt ? "sun" : "moon","Terminal ground: switch to the other one",`data-act="term" aria-pressed="${S.termAlt}"`)}
+      ${ib("cols","Layout · 1 pane. Open beside  ⌘D")}
+    </div>
+    <div class="cap"><b>claude</b><span class="doing">${S.st === "loading" ? "starting" : S.st === "error" ? "didn't start" : "claude · waiting on your input"}</span><span class="sp"></span><span class="doing">⌘⌥1</span><button class="icon-btn" style="color:inherit;opacity:.7" title="Session actions" aria-label="Session actions">${ic("more")}</button></div>
+    ${body}
+  </div></div>`;
+}
+
+/* ── Canvas: TALK ──────────────────────────────────────────────────────────── */
+function talkComposer(running) {
+  const off = S.st === "offline";
+  return `${offlineNote("You're offline. Cloud models can't answer; a local model still can.")}
+  <div class="card composer">
+    <textarea placeholder="Ask anything.  @ file · / skill · $ command" aria-label="Message"></textarea>
+    <div class="abar">
+      ${fact({icon:"cpu", v:off ? "Local · qwen-coder" : "Claude Sonnet 5.5", title:"Model", caret:true, pop:`<h3 class="lbl">Model</h3>${opts([["Claude Sonnet 5.5","Balanced. The default."],["Claude Opus 5.5","Strongest. Costs more."],["Local · qwen-coder","Runs on this Mac. Free."]], off ? "Local · qwen-coder" : "Claude Sonnet 5.5")}<p class="mono mute" style="margin-top:8px">More in Settings › Models</p>`})}
+      ${fact({icon:"gauge", v:"Standard", title:"Effort", caret:true, pop:`<h3 class="lbl">Effort</h3>${opts([["Swift","Short answers, least reasoning."],["Standard","The model's own default."],["Deep","Longest answers, most reasoning."]],"Standard")}`})}
+      ${fact({icon:"penline", v:"Edit freely", title:"What this conversation may do. ⌘⌥P switches to the next mode.", caret:true, pop:`<h3 class="lbl">Mode</h3>${opts([["Plan only","Reads and plans. Changes nothing."],["Ask first","Asks before each change."],["Edit freely","Edits inside this worktree."]],"Edit freely")}`})}
+      ${ib("clip","Attach an image")}
+      <span class="sp"></span><span class="est" title="Estimated cost of this message">≈ $0.02 · 3k tokens</span>
+      ${running ? `<button class="btn ghost" data-st="empty" title="Stop the turn  Esc">${ic("stop")}Stop</button>` : `<button class="btn ink" data-st="live" title="Send  ↵">Send <kbd>↵</kbd></button>`}
+    </div>
+  </div>`;
+}
+function talk() {
+  if (S.st === "loading") return `<div class="view fade"><div class="thread" aria-busy="true"><span class="lbl">Opening the conversation…</span><div class="skel" style="width:46%;align-self:flex-end"></div><div class="skel" style="width:82%"></div><div class="skel" style="width:74%"></div><div class="skel" style="width:58%"></div></div>${talkComposer(false)}</div>`;
+  if (S.st === "empty" || S.st === "offline") return `<div class="view fade"><div class="center">${octo(56)}<h1>Begin a conversation.</h1><p>Octopush reads files, runs commands and writes changes inside this worktree.</p><div class="sugg"><button class="btn raised">Review what changed</button><button class="btn raised">Ask about a file</button><button class="btn raised">Explain this workspace</button></div></div>${talkComposer(false)}</div>`;
+  const err = S.st === "error";
+  return `<div class="view fade"><div class="thread">
+    <div class="ask-turn">Where is the cart total rounded, and is it safe for three-decimal currencies?</div>
+    <div class="ledger" aria-label="Work">
+      <div class="l">${ic("file")}<b>READ</b>src/cart/total.ts<span class="r">${ic("check","Done")}</span></div>
+      <div class="l">${ic("search")}<b>GREP</b>roundHalfEven<span class="r">4 hits</span></div>
+      <div class="l">${ic("terminal")}<b>BASH</b>npm test -- cart<span class="r">${err ? "" : "running"}</span></div>
+    </div>
+    ${err ? `<div class="errcard" role="alert"><b>The model is overloaded.</b><p>Work up to round 3 is kept. Your message is kept.</p><p class="mono mute">529 overloaded_error</p><button class="btn ghost" style="margin-top:8px" data-st="live">${ic("retry")}Try again</button></div>`
+      : `<div class="answer">It is rounded once, in <code>cartTotal()</code>, with half-even rounding to two decimals. That is not safe for three-decimal currencies: the scale is fixed at 2.</div>
+         <div class="player" role="status">${octo(22)}<span>Running…</span></div>`}
+  </div>${talkComposer(!err)}</div>`;
+}
+
+/* ── Canvas: DIRECT ────────────────────────────────────────────────────────── */
+function direct() {
+  if (S.st === "live" || S.st === "error") {
+    const err = S.st === "error";
+    return `<div class="view fade">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px"><span class="lbl">Stage 2 of 3</span><span class="nm" title="The brief">Fix the cart total for three-decimal currencies.</span>
+        ${ib("pause","Pause after this stage")}${ib("stop","Stop this stage")}${ib("x","Abort the run")}</div>
+      <div class="track" aria-label="Stages">
+        <div class="stage"><div class="t">${ic("bug")}Reproduce<span class="sp"></span>${ic("check","Done")}</div><div class="a">1 · $0.06 · ↑18k ↓3.1k</div></div>
+        <div class="stage subject" ${err ? "" : 'style="border-color:var(--brass-dim)"'}><div class="t">${ic("wrench")}Fix<span class="sp"></span>${err ? ic("alert","Halted") : '<span class="dot ok"></span>'}</div><div class="s"><span>${err ? '<span class="bad">Halted</span>' : "Running"}</span><span class="mono mute">03:12</span></div><div class="a">${err ? "ran out of turns" : "EDIT src/cart/total.ts"}</div><div class="a">2 · opus-5-5 · ctx 31% · cli</div></div>
+        <div class="stage"><div class="t">${ic("clipcheck")}Verify<span class="sp"></span><span class="brass" title="Review loop, up to 2 rounds">⟲ ×2</span></div><div class="a">3 · pending · <span class="brass" title="Stops for your word">⟜</span> gate</div></div>
+      </div>
+      <div class="card focus">
+        <div class="focus-h">${ic("wrench")}<b>Fix</b><span class="mono mute">opus-5-5</span><span class="sp"></span><span class="mono mute">↑41k ↓6.2k</span><span class="mono">$0.21</span>${ib("penline","Edit this stage and run it again")}</div>
+        <div class="focus-b ledger">
+          <div class="l">${ic("file")}<b>READ</b>src/cart/total.ts<span class="r">${ic("check","Done")}</span></div>
+          <div class="l">${ic("penline")}<b>EDIT</b>src/cart/total.ts<span class="r">+2 −2</span></div>
+          <div class="l">${ic("terminal")}<b>BASH</b>npm test -- cart<span class="r">${err ? ic("x","Failed") : "running"}</span></div>
+          ${err ? "" : `<div class="l" role="status">${octo(16)}<span class="sage" style="font-family:var(--font-sans);font-size:12px">Running…</span></div>`}
+        </div>
+      </div>
+      <div class="strip"><span>spent <span style="color:var(--ivory)">$0.27</span></span><span>saved <span class="ok">$0.34</span> vs all-premium</span><span>at most $1.50</span></div>
+      ${err ? `<div class="card decide" role="alert">${ic("alert")}<span><b>Fix ran out of turns.</b> <span class="sage">Its work so far is kept.</span></span><span class="sp"></span><button class="btn quiet">Discard</button><button class="btn quiet">Accept partial</button><button class="btn ghost">Re-run</button><button class="btn ink" data-st="live">Resume · 40 turns</button></div>` : ""}
+    </div>`;
+  }
+  const off = S.st === "offline", load = S.st === "loading";
+  const tk = (n, st, on) => `<button class="ticket" role="radio" aria-checked="${!!on}" title="${n}"><span class="n">${n}</span><span class="f"><span class="sdots">${"<i></i>".repeat(st)}</span>${st} stages</span></button>`;
+  return `<div class="view fade"><div class="direct">
+    <h1 class="headline">Direct the work</h1><p class="sub">A crew of agents, your brief, one run.</p>
+    ${offlineNote("You're offline. A crew on cloud models can't start; one on Claude Code or a local model can.")}
+    <div class="card composer" style="max-width:none">
+      <textarea class="brief" placeholder="What should the crew take on?  @ file · / skill" aria-label="The brief"></textarea>
+      <div class="abar">
+        <button class="btn quiet" title="Start from an open GitHub issue">${ic("issue")}Ship an issue</button>
+        ${fact({icon:"dollar", k:"At most", v:"$1.50", mono:true, title:"The most this run may cost", pop:`<h3 class="lbl">At most</h3><p><input class="input mono" value="1.50" aria-label="Budget in dollars" style="width:90px;display:inline-block"> <span class="mono mute">est. $0.15–$0.46 · rough</span></p><p>The crew stops and asks when it reaches this.</p>`})}
+        ${fact({icon:"shield", k:"Runs in", v:"a sandbox", title:"Where the crew runs", pop:`<h3 class="lbl">Runs in</h3>${opts([["a sandbox","Writes stay in the worktree. No network but localhost."],["this Mac","No confinement. Asks to confirm."]],"a sandbox")}`})}
+        ${fact({icon:"moon", v:"Pro", title:"Runs while you're away: Pro", pop:`<h3 class="lbl">Runs while you're away</h3><p>With Pro, a crew keeps going after you quit, and pings you when it needs you or finishes.</p><p><button class="btn ghost">See Pro</button></p>`})}
+        <span class="sp"></span>
+        <button class="cta" ${off ? 'aria-disabled="true" title="Offline: pick a crew that runs on Claude Code or a local model"' : 'data-st="live" title="Begin the run  ⌘↵"'}>Begin the run <kbd>⌘↵</kbd></button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:baseline;margin:22px 2px 8px"><span class="lbl">Crew</span><span class="sp"></span><span class="mono mute" title="Estimated from this Mac's past runs">${load ? "estimating…" : "est. $0.15–$0.46 · saves ~62% vs all-premium"}</span></div>
+    ${load ? `<div class="tickets" aria-busy="true">${'<div class="ticket"><div class="skel" style="width:70%"></div><div class="skel" style="width:40%;margin-top:12px"></div></div>'.repeat(4)}</div>`
+    : `<div class="tickets" role="radiogroup" aria-label="Crew">${tk("Bugfix relay",3,true)}${tk("Ship it",4)}${tk("Feature factory",5)}${tk("Perf probe",3)}<button class="ticket new" title="Compose a new crew in the builder">${ic("plus")}Compose a new one</button></div>
+    <div class="card crewline"><span class="st">${ic("bug")}Reproduce</span><span class="conn"></span><span class="st">${ic("wrench")}Fix</span><span class="conn"></span><span class="st">${ic("clipcheck")}Verify <span class="brass mono" title="Review loop, up to 2 rounds">⟲ ×2</span> <span class="brass mono" title="Stops for your word">⟜</span></span><span class="sp"></span>${ib("penline","Edit this crew's stages and models")}</div>
+    <p class="mono mute" style="margin:10px 2px">3 runs left this month · Free</p>`}
+  </div></div>`;
+}
+
+/* ── Canvas: REVIEW ────────────────────────────────────────────────────────── */
+function review() {
+  const hunk = (range, body) => `<div class="hunk-h"><span>${range}</span><span class="ok">+1</span><span class="bad">−1</span><span class="sp"></span>
+      <button class="btn quiet" data-act="why" title="Which agent turn wrote this  w">${ic("help")}Why?</button>${ib("chatplus","Ask for a change  m")}
+      <button class="btn quiet" title="Reject this hunk  x" data-toast="Hunk rejected. Undo">Reject</button><button class="btn ghost" title="Accept this hunk  a" data-toast="Hunk accepted">Accept</button></div>${S.why ? `<div class="why fade"><b style="color:var(--ivory)">Turn 2 · Opus 5.5 · 14:06</b><br>“Make the rounding scale follow the currency.”</div>` : ""}<div class="code">${body}</div>`;
+  const L = (n, s, t, c) => `<div class="${c || ""}"><span class="ln">${n}</span><span class="sg">${s}</span><span>${t}</span></div>`;
+  const main = S.st === "empty" ? `<div class="center"><h1>Nothing to review.</h1><p>The working tree is clean, and there are no commits since main.</p></div>`
+    : S.st === "loading" ? `<div class="card" style="padding:16px" aria-busy="true"><span class="lbl">Reading the diff…</span><div class="skel" style="width:60%;margin-top:14px"></div><div class="skel" style="width:85%;margin-top:10px"></div><div class="skel" style="width:72%;margin-top:10px"></div></div>`
+    : S.st === "error" ? `<div class="center"><span class="lbl bad">Couldn't read the diff</span><p>Git didn't answer for this worktree.</p><button class="btn ghost" data-st="live">${ic("retry")}Read it again</button></div>`
+    : `<div class="card filecard"><div class="file-h"><span class="st-letter" title="Modified">M</span>src/cart/total.ts<span class="sp"></span><span class="mute">2 hunks</span>${ib("check","Mark as viewed  v")}</div>
+      ${hunk("Lines 11–17", L(12," ",'<span class="tok-kw">export function</span> <span class="tok-fn">cartTotal</span>(lines, currency) {') + L(13," ",'  <span class="tok-kw">const</span> sum = lines.reduce(add, 0);') + L(14,"−",'  <span class="tok-kw">return</span> <span class="tok-fn">roundHalfEven</span>(sum, <span class="tok-num">2</span>);',"del") + L(14,"+",'  <span class="tok-kw">return</span> <span class="tok-fn">roundHalfEven</span>(sum, <span class="tok-fn">scaleOf</span>(currency));',"add") + L(15," ","}"))}
+      ${hunk("Lines 30–34", L(31," ",'<span class="tok-cmt">// minor units per currency</span>') + L(32,"−",'<span class="tok-kw">const</span> SCALE = <span class="tok-num">2</span>;',"del") + L(32,"+",'<span class="tok-kw">const</span> SCALE = { USD: <span class="tok-num">2</span>, KWD: <span class="tok-num">3</span>, JPY: <span class="tok-num">0</span> };',"add"))}</div>`;
+  return `<div class="view fade">${offlineNote("You're offline. Reviewing and committing work as usual; push and pull requests wait.")}
+  <div class="review ${S.navSlim ? "nav-slim" : ""}">
+    <div class="rnav">
+      <div class="strip-ic">${ib("panelL","Show the navigator",'data-act="nav"')}${ib("compare","Changes · 1",'data-act="nav"')}${ib("folder","Files",'data-act="nav"')}</div>
+      <div style="display:flex;gap:6px;align-items:center"><div class="seg sm" role="radiogroup" aria-label="Navigator" style="flex:1"><button role="radio" aria-checked="true" style="flex:1;justify-content:center">Changes · 1</button><button role="radio" aria-checked="false" style="flex:1;justify-content:center">Files</button></div>${ib("panelL","Fold the navigator",'data-act="nav"')}</div>
+      <div class="list"><span class="lbl" style="padding:0 8px">Unstaged</span><button class="frow" aria-current="true" title="src/cart/total.ts"><span class="nm">src/cart/total.ts</span><span class="ok">+2</span><span class="bad">−2</span></button></div>
+      <div class="card commit"><textarea placeholder="Describe the change" aria-label="Commit message"></textarea>
+        <div class="abar"><button class="icon-btn" title="Draft the message from the staged diff" aria-label="Draft the message">${ic("penline")}</button><label class="mute" style="font-size:12px;display:flex;gap:5px;align-items:center"><input type="checkbox">Amend</label><span class="sp"></span>${ib("more","Branches, stashes and more")}</div></div>
+      <div class="split" style="margin-top:8px"><button class="btn ink" title="Commit staged changes  c">Commit</button><button class="btn ink" title="Commit and push" aria-label="More ways to commit">${ic("down")}</button></div>
+    </div>
+    <div class="rmain">
+      <div class="rbar">
+        <div class="seg sm" role="radiogroup" aria-label="View"><button role="radio" aria-checked="true">Diff</button><button role="radio" aria-checked="false">Editor</button></div>
+        <div class="seg sm" role="radiogroup" aria-label="Compare against"><button role="radio" aria-checked="true">Working tree</button><button role="radio" aria-checked="false">Since base</button></div>
+        <span class="sp"></span>
+        ${ib("cols","Side by side")}${ib("filter","Ignore whitespace")}${ib("flask","Run tests")}${ib("scan","Review this change with a model")}${ib("history","Commit history")}<button class="btn raised" title="Accept every hunk on screen" data-toast="All hunks accepted. Undo">${ic("check")}Accept all</button>
+      </div>
+      <div class="diff">${main}</div>
+    </div>
+  </div></div>`;
+}
+
+/* ── New mission (3 steps) ─────────────────────────────────────────────────── */
+const INTENTS = [["hammer","Build something new","A feature, a surface, a capability."],["wrench","Fix something broken","A bug, a regression, a rough edge."],["eye","Review the work","Read the code and judge it. Read-only.",1],["flask","Probe a question","Investigate. Changes nothing. Read-only.",1],["gauge","Chase a regression","Profile it and find what got slow. Read-only.",1],["clipcheck","Test a ticket","Build it, run it, ship nothing."]];
+function mission() {
+  const steps = ["Intent","Task & branch","Setup"].map((t,i) => `<span ${S.mStep === i+1 ? 'aria-current="step"' : ""} class="${S.mStep > i+1 ? "done" : ""}"><span class="n">${i+1}</span>${t}</span>`).join("");
+  const ro = INTENTS[S.intent][3];
+  const b = S.mStep === 1 ? `<h2 class="headline">What is this mission about?</h2><p class="sub">The intent decides how its worktree is isolated.</p>
+      <div class="choices" role="radiogroup" aria-label="Intent">${INTENTS.map(([i,t,d],n) => `<button class="choice" role="radio" aria-checked="${S.intent === n}" data-intent="${n}"><span class="t">${ic(i)}${t}</span><span class="d">${d}</span><kbd>${n+1}</kbd></button>`).join("")}</div>`
+    : S.mStep === 2 ? `<h2 class="headline">Name the task and its branch</h2><p class="sub">Octopush gives this mission its own Git worktree.</p>
+      <label class="field"><span>Task</span><input class="input" id="mTask" value="Checkout webhooks for refunds" placeholder="What should this mission accomplish?"><small>${ic("issue")} <button class="link" style="font-size:12px;font-weight:400">Link a ticket</button> · <button class="link" style="font-size:12px;font-weight:400">Start from a pull request</button></small></label>
+      <label class="field"><span>Branch</span><input class="input mono" value="feat/checkout-webhooks-refunds"><small class="mono">from origin/main · ~/Octopush/sample-shop-wt/checkout-webhooks</small></label>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-left:-8px">
+        ${fact({icon:"branch", k:"From", v:"main", mono:true, title:"Base branch", pop:`<h3 class="lbl">Base branch</h3>${opts([["main"],["release/2.4"],["feat/receipt-email"]],"main")}`})}
+        ${ro ? `<span class="chip" title="Enforced by the sandbox, not asked of the agent">${ic("lock")}Read-only</span>`
+          : (S.intent === 5 ? `<span class="chip" title="Runs locally, ships nothing.">${ic("lock")}Ships nothing</span>` : fact({icon:"copy", k:"Git", v:"Own worktree", title:"Git state", pop:`<h3 class="lbl">Git state</h3>${opts([["Own worktree","A branch and a folder of its own."],["Ephemeral","Runs locally, ships nothing."]],"Own worktree")}`}))
+          + fact({icon:"shield", k:"Runs in", v:"a sandbox", title:"Execution", pop:`<h3 class="lbl">Runs in</h3>${opts([["a sandbox","Writes stay in the worktree."],["this Mac","No confinement."]],"a sandbox")}`})}
+      </div>`
+    : `<h2 class="headline">Set it up</h2><p class="sub">Runs once in the new worktree. Remembered for this project.</p>
+      <label class="field"><span>Setup script <span class="mute" style="font-weight:400">(optional)</span></span><textarea class="input mono" placeholder="npm ci">npm ci
+cp .env.example .env</textarea></label>
+      <div class="card" style="box-shadow:none"><div class="setrow"><div class="tx"><b>Share dependency folders</b><span>Link node_modules from the main worktree.</span></div><button class="switch" role="switch" aria-checked="true" aria-label="Share dependency folders"></button></div>
+      <div class="setrow"><div class="tx"><b>Copy env files</b><span>.env, .env.local</span></div><button class="switch" role="switch" aria-checked="true" aria-label="Copy env files"></button></div></div>`;
+  const f = S.mStep === 1 ? `<span class="mono mute">1–6 to choose · Esc to cancel</span><span class="sp"></span><button class="btn ink" data-mstep="2">Continue <kbd>↵</kbd></button>`
+    : S.mStep === 2 ? `<button class="btn quiet" data-mstep="1">${ic("back")}Back</button><span class="sp"></span><button class="btn ink" data-mstep="3">Continue <kbd>↵</kbd></button>`
+    : `<button class="btn quiet" data-mstep="2">${ic("back")}Back</button><span class="sp"></span><button class="cta" data-close="1" data-toast="Mission created. Its worktree is being set up.">Begin the mission <kbd>⌘↵</kbd></button>`;
+  return `<div class="scrim" data-close="1"><div class="sheet" role="dialog" aria-modal="true" aria-label="A new mission">
+    <div class="sheet-h"><span class="chip"><span class="dot ok"></span>sample-shop</span><span class="steps">${steps}</span><span class="sp"></span>${ib("x","Close  Esc",'data-close="1"')}</div>
+    <div class="sheet-b">${b}</div><div class="sheet-f">${f}</div></div></div>`;
+}
+
+/* ── New project (room) ────────────────────────────────────────────────────── */
+const PTYPES = [["folderplus","Empty","A fresh git repository on this Mac."],["download","Clone","From a remote Git URL."],["folder","Open","A folder already on this Mac."],["penline","From a prompt","Describe it. A crew builds the first slice."]];
+function project() {
+  const head = `<div class="room-h"><button class="btn quiet" ${S.pStep === 2 ? 'data-pstep="1"' : 'data-close="1"'}>${ic("back")}Back</button><span class="sp"></span><span class="steps"><span ${S.pStep === 1 ? 'aria-current="step"' : 'class="done"'}><span class="n">1</span>Type</span><span ${S.pStep === 2 ? 'aria-current="step"' : ""}><span class="n">2</span>Details</span></span><span class="sp"></span>${ib("x","Close  Esc",'data-close="1"')}</div>`;
+  let b;
+  if (S.pStep === 1) b = `<h1 class="headline">Where does it begin?</h1><p class="sub">Start empty, clone a repository, open a folder, or let a crew scaffold it.</p>
+    <div class="choices" role="radiogroup" aria-label="Project type">${PTYPES.map(([i,t,d],n) => `<button class="choice big" role="radio" aria-checked="false" data-ptype="${n}"><span class="icw">${ic(i)}</span><span class="t">${t}</span><span class="d">${d}</span></button>`).join("")}</div>
+    <p class="mute" style="margin-top:14px;font-size:12px">You can also drop a folder anywhere on this window.</p>`;
+  else if (S.pType === 0) b = `<h1 class="headline">Name your new study</h1><p class="sub">A folder, a git repository and a first commit.</p>
+    <label class="field"><span>Name</span><input class="input" value="sample-notes"></label><label class="field"><span>Location</span><input class="input mono" value="~/.octopush/projects"></label>
+    <button class="cta" data-close="1" data-toast="Project created.">Begin a new study</button>`;
+  else if (S.pType === 1) b = `<h1 class="headline">Clone a repository</h1><p class="sub">Uses your own git sign-in.</p>
+    <label class="field"><span>Git URL</span><input class="input mono" value="git@example.com:samples/bookmarks-api.git"><small>${ic("globe")} example.com</small></label>
+    <label class="field"><span>Name</span><input class="input" value="bookmarks-api"></label><label class="field"><span>Location</span><input class="input mono" value="~/Octopush"></label>
+    <div class="meter" role="progressbar" aria-valuenow="42" aria-valuemin="0" aria-valuemax="100" aria-label="Clone progress"><i style="width:42%"></i></div><p class="mono mute">Receiving objects · 420 / 1000 · 42%</p>
+    <button class="btn ink" data-close="1" data-toast="Cloned.">Clone it</button>`;
+  else if (S.pType === 2) b = `<h1 class="headline">Open a folder</h1><p class="sub">If it isn't a git repository yet, Octopush makes it one.</p>
+    <div class="card" style="display:flex;gap:10px;align-items:center;padding:12px 14px;margin-bottom:16px">${ic("folder")}<div><b>sketchbook</b><div class="mono mute">~/Projects/sketchbook</div></div><span class="sp"></span><button class="btn quiet">Choose another</button></div>
+    <button class="btn ink" data-close="1" data-toast="Project opened.">Open the folder</button>`;
+  else b = `<h1 class="headline">What do you want to build?</h1><p class="sub">A project is born from your prompt, and a crew builds its first slice.</p>
+    <div class="card composer" style="max-width:none"><textarea class="brief" placeholder="What shall we build?" aria-label="What shall we build?"></textarea>
+      <div class="abar">${fact({icon:"cpu", k:"Runs on", v:"Claude · API", title:"What the crew runs on", pop:`<h3 class="lbl">Crew runs on</h3>${opts([["Claude · API","Can build on its own."],["Claude Code · sign-in","Goes step by step."]],"Claude · API")}`})}
+      ${fact({icon:"dollar", k:"At most", v:"$1.50", mono:true, title:"The most this build may cost", pop:`<h3 class="lbl">At most</h3><p>The crew stops and asks when it reaches this.</p>`})}
+      ${fact({icon:"folder", k:"In", v:"~/Octopush", mono:true, title:"Location", pop:`<h3 class="lbl">Location</h3><p><input class="input mono" value="~/Octopush" aria-label="Location"></p>`})}
+      <span class="sp"></span><button class="cta" data-close="1" data-toast="A project is born. Its crew is starting.">Set a crew on it <kbd>⌘↵</kbd></button></div></div>`;
+  return `<div class="room" role="dialog" aria-modal="true" aria-label="A new project">${head}<div class="room-b"><div class="np fade">${b}</div></div></div>`;
+}
+
+/* ── Settings (room) ───────────────────────────────────────────────────────── */
+const NAV = [["Setup",["general","editor"]],["Intelligence",["models","usage"]],["Automation",["routines"]],["Connections",["integrations"]],["App",["account","appearance","shortcuts","privacy","about"]]];
+const cap = (s) => s[0].toUpperCase() + s.slice(1);
+const sw = (l, d, on) => `<div class="setrow"><div class="tx"><b>${l}</b><span>${d}</span></div><button class="switch" role="switch" aria-checked="${!!on}" aria-label="${l}"></button></div>`;
+function settings() {
+  const panes = {
+    general:`<h2>General</h2><p class="lead">How Octopush behaves on this Mac.</p>
+      <h3>Is this Mac ready for a crew?</h3><div class="card"><div class="setrow"><div class="tx"><b>Claude Code</b><span>2.1.330 · at or above the tested version</span></div><span class="ok">${ic("check","Ready")}</span></div><div class="setrow"><div class="tx"><b>Claude sign-in</b><span>Signed in · until 12 Dec</span></div><span class="ok">${ic("check","Ready")}</span></div><div class="setrow"><div class="tx"><b>GitHub CLI</b><span>Not signed in. Run gh auth login.</span></div><span class="warn">${ic("alert","Warning")}</span></div><div class="setrow"><span class="sp"></span><button class="btn ghost">${ic("retry")}Check again</button></div></div>
+      <h3>Attention</h3><div class="card">${sw("Notify me when a crew needs me","A macOS notification.",1)}${sw("Play the chime","When work finishes in the background.",1)}${sw("Limit sub-agent tool turns","Off: no limit.",0)}</div>`,
+    editor:`<h2>Editor</h2><p class="lead">The editor in Review.</p><div class="card">${sw("Word wrap","Wrap long lines.",0)}${sw("Line numbers","Show the gutter.",1)}<div class="setrow"><div class="tx"><b>Font size</b><span>10–22</span></div><input class="input mono" value="13" style="width:64px" aria-label="Font size"></div><div class="setrow"><div class="tx"><b>Tab width</b><span>2, 4 or 8</span></div><div class="seg sm" role="radiogroup" aria-label="Tab width"><button role="radio" aria-checked="true">2</button><button role="radio" aria-checked="false">4</button><button role="radio" aria-checked="false">8</button></div></div><div class="setrow"><div class="tx"><b>Editor command</b><span>Blank finds one for you.</span></div><input class="input mono" placeholder="autodetect" style="width:160px" aria-label="Editor command"></div></div>`,
+    models:`<h2>Models</h2><p class="lead">Providers, their models and prices.</p><div class="card"><div class="setrow"><div class="tx"><b>Anthropic</b><span>3 models · key set</span></div><button class="btn quiet">Edit</button></div><div class="setrow"><div class="tx"><b>OpenAI</b><span>2 models · no key</span></div><button class="btn quiet">Connect</button></div><div class="setrow"><div class="tx"><b>Ollama · this Mac</b><span>1 model · free</span></div><button class="btn quiet">Edit</button></div><div class="setrow"><span class="mono mute">Prices refreshed today</span><span class="sp"></span><button class="btn ghost">${ic("plus")}Add a provider</button></div></div>`,
+    usage:`<h2>Usage</h2><p class="lead">What was spent, what was saved, and the caps.</p><div class="stats"><div class="card stat"><span class="lbl">Spent · this month</span><span class="v">$18.40</span></div><div class="card stat"><span class="lbl">Saved</span><span class="v ok">$31.10</span></div><div class="card stat"><span class="lbl">From cache</span><span class="v">68%</span></div></div>
+      <h3>Budgets</h3><div class="card"><div class="setrow"><div class="tx"><b>Today · global</b><span>$0.50 of $5.00</span></div><button class="btn quiet">Edit</button></div><div class="setrow"><div class="tx"><b>This month · sample-shop</b><span>$9.20 of $40.00</span></div><button class="btn quiet">Edit</button></div><div class="setrow"><span class="sp"></span><button class="btn quiet">${ic("download")}Export ledger</button><button class="btn ghost">${ic("plus")}Add a budget</button></div></div>`,
+    routines:`<h2>Routines</h2><p class="lead">Crews that run on a schedule. Pro.</p><div class="card"><div class="setrow"><div class="tx"><b>Morning review · sample-shop</b><span>Weekdays 08:00 · last run passed</span></div><button class="switch" role="switch" aria-checked="true" aria-label="Morning review"></button></div><div class="setrow"><span class="sp"></span><button class="btn ghost">${ic("plus")}New routine</button></div></div>`,
+    integrations:`<h2>Integrations</h2><p class="lead">Issue tracking, MCP servers and Claude Code.</p><div class="card"><div class="setrow"><div class="tx"><b>Issue tracking</b><span>Jira · sample.example.net</span></div><button class="btn quiet">Edit</button></div><div class="setrow"><div class="tx"><b>MCP servers</b><span>1 server · tracker</span></div><button class="btn quiet">Manage</button></div><div class="setrow"><div class="tx"><b>Claude Code</b><span>Let Claude Code use Octopush's own server.</span></div><button class="btn ghost">Connect</button></div></div>`,
+    account:`<h2>Account</h2><p class="lead">Sign-in, plan and sync.</p><div class="card"><div class="setrow"><div class="tx"><b>sample-person</b><span>Free plan</span></div><button class="btn quiet">Sign out</button><button class="btn ghost">Upgrade to Pro</button></div></div><h3>Sync</h3><div class="card">${sw("Sync run history across your Macs","Off until you turn it on.",0)}${sw("Sync custom pipelines & roles","Off until you turn it on.",0)}</div>`,
+    appearance:`<h2>Appearance</h2><p class="lead">Every theme runs the same design. Pick a mood.</p><div class="themes" role="radiogroup" aria-label="Theme">${Object.entries(THEMES).map(([k,t]) => `<button class="theme" role="radio" aria-checked="${S.theme === k}" data-theme="${k}"><span class="sw" style="background:${t.bg};border:1px solid ${t.border}"><i style="background:${t.accent}"></i><i style="background:${t.text}"></i><i style="background:${t.success}"></i><i style="background:${t.panel2}"></i></span><b style="font-weight:500">${t.label}</b></button>`).join("")}</div>
+      <h3>Terminal</h3><div class="card"><div class="setrow"><div class="tx"><b>Terminal ground</b><span>Follow the theme, or always use the other ground.</span></div><div class="seg sm" role="radiogroup" aria-label="Terminal ground"><button role="radio" aria-checked="${!S.termAlt}" data-term="0">Theme</button><button role="radio" aria-checked="${S.termAlt}" data-term="1">Other</button></div></div></div>`,
+    shortcuts:`<h2>Shortcuts</h2><p class="lead">The keys, for reference.</p><div class="card">${[["Run","⌘⇧1"],["Talk","⌘⇧2"],["Review","⌘⇧3"],["Direct","⌘⇧D"],["Command palette","⌘K"],["Mission Control","⌘⇧M"],["Toggle Companion","⌘\\"]].map(([l,k]) => `<div class="setrow"><div class="tx"><b>${l}</b></div><span class="chip">${k}</span></div>`).join("")}</div>`,
+    privacy:`<h2>Privacy</h2><p class="lead">Your work stays on this Mac, unless you turn on sync.</p><div class="card">${sw("Scan staged changes for secrets","Before every commit.",1)}${sw("Quiet Claude Code in crews","Opt-in.",0)}</div><p class="mute" style="margin-top:12px;font-size:12px">The full statement is unchanged; only its layout follows this design.</p>`,
+    about:`<h2>About</h2><p class="lead">Octopush 0.4.158 (sample)</p><div class="card"><div class="setrow">${octo(36)}<div class="tx"><b>You're up to date.</b><span class="mono">Checked just now</span></div><button class="btn ghost">Look for a newer version</button></div><div class="setrow"><button class="link">What's in this version${ic("arrow")}</button><span class="sp"></span><button class="link">GitHub${ic("arrow")}</button></div></div>`,
+  };
+  return `<div class="room" role="dialog" aria-modal="true" aria-label="Settings"><div class="room-h">${octo(18)}<span class="lbl">Settings</span><span class="sp"></span><button class="btn quiet" data-close="1"><span class="mono">Esc</span>Close</button></div>
+    <div class="room-b"><div class="settings"><nav class="snav" aria-label="Settings sections">${NAV.map(([g,ts]) => `<div class="lbl">${g}</div>${ts.map((t) => `<button data-tab="${t}" ${S.tab === t ? 'aria-current="page"' : ""}>${cap(t)}</button>`).join("")}`).join("")}</nav>
+    <div style="overflow:auto"><div class="pane fade">${panes[S.tab]}</div></div></div></div></div>`;
+}
+
+/* ── Render ────────────────────────────────────────────────────────────────── */
+function render(part) {
+  popN = 0;
+  const app = $("app");
+  app.classList.toggle("rail-slim", !S.rail); app.classList.toggle("comp-off", !S.comp);
+  bar(); rail(); if (S.comp) comp(); else $("comp").innerHTML = "";
+  if (part !== "chrome") $("canvas").innerHTML = { run, talk, direct, review }[S.mode]();
+  $("status").innerHTML = `${octo(13)}<span>Octopush · sample-shop</span>${S.st === "offline" ? `<span class="warn" style="display:inline-flex;gap:5px;align-items:center">${ic("offline")}offline</span>` : ""}<span class="sp"></span><span title="Octopush's own memory and CPU">440 MB · CPU 4% · 267 GB free</span>`;
+  $("room").innerHTML = S.overlay === "project" ? project() : S.overlay === "settings" ? settings() : "";
+  $("modal").innerHTML = S.overlay === "mission" ? mission() : "";
+  $("pTheme").innerHTML = "theme " + Object.entries(THEMES).map(([k,t]) => `<button data-theme="${k}" aria-pressed="${S.theme === k}">${t.label}</button>`).join(" ");
+  $("pState").innerHTML = "state " + STATES.map(([k,l]) => `<button data-st="${k}" aria-pressed="${S.st === k}">${l}</button>`).join(" ");
+  const dlg = document.querySelector("#modal [role=dialog], #room [role=dialog]");
+  if (dlg && !dlg.contains(document.activeElement)) { const body = dlg.querySelector(".sheet-b,.np,.pane") || dlg; const f = body.querySelector('[role=radio][aria-checked="true"]') || body.querySelector("input,textarea") || body.querySelector("button"); if (f) f.focus({ preventScroll:true }); }
+}
+function toast(t) { $("toast").innerHTML = `<div class="card toast" role="status">${t}</div>`; clearTimeout(toast.t); toast.t = setTimeout(() => { $("toast").innerHTML = ""; }, 2600); }
+function closePops() { document.querySelectorAll(".pop.open").forEach((p) => p.classList.remove("open")); document.querySelectorAll("[data-pop]").forEach((b) => b.setAttribute("aria-expanded","false")); }
+
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-pop],[data-set],[data-mode],[data-st],[data-theme],[data-open],[data-close],[data-act],[data-mission],[data-mstep],[data-intent],[data-pstep],[data-ptype],[data-tab],[data-term],[data-toast],[role=switch],[role=radio]");
+  if (e.target.closest(".pop") && !(t && t.dataset.set)) return;
+  if (!t) { closePops(); return; }
+  if (t.getAttribute("aria-disabled") === "true") return;
+  const d = t.dataset;
+  if (d.pop) { const p = $(d.pop), was = p.classList.contains("open"); closePops(); if (!was) { p.classList.add("open"); t.setAttribute("aria-expanded","true"); const f = p.querySelector('[aria-checked="true"],input,button'); if (f) f.focus(); } return; }
+  if (d.set) { const f = t.closest(".fact"); f.querySelector(".v").textContent = d.set; f.querySelectorAll(".opt").forEach((o) => o.setAttribute("aria-checked", String(o === t))); closePops(); f.querySelector("button").focus(); return; }
+  closePops();
+  if (t.classList.contains("scrim") && e.target !== t) return;
+  if (d.close) S.overlay = null;
+  if (d.toast) toast(d.toast);
+  if (d.mode) { S.mode = d.mode; S.why = false; }
+  if (d.st) S.st = d.st;
+  if (d.theme) { S.theme = d.theme; applyTheme(S.theme); }
+  if (d.open) { S.overlay = d.open; S.mStep = 1; S.pStep = 1; S.pType = null; }
+  if (d.act === "rail") S.rail = !S.rail;
+  if (d.act === "comp") S.comp = !S.comp;
+  if (d.act === "term") S.termAlt = !S.termAlt;
+  if (d.act === "nav") S.navSlim = !S.navSlim;
+  if (d.act === "why") S.why = !S.why;
+  if (d.term) S.termAlt = d.term === "1";
+  if (d.mission) S.mission = d.mission;
+  if (d.mstep) S.mStep = +d.mstep;
+  if (d.intent) S.intent = +d.intent;
+  if (d.pstep) S.pStep = +d.pstep;
+  if (d.ptype) { S.pType = +d.ptype; S.pStep = 2; }
+  if (d.tab) S.tab = d.tab;
+  if (t.getAttribute("role") === "switch") { t.setAttribute("aria-checked", String(t.getAttribute("aria-checked") !== "true")); return; }
+  if (t.getAttribute("role") === "radio" && !Object.keys(d).length) { t.parentElement.querySelectorAll("[role=radio]").forEach((r) => r.setAttribute("aria-checked", String(r === t))); return; }
+  render();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { if (document.querySelector(".pop.open")) { closePops(); return; } if (S.overlay) { S.overlay = null; render(); } return; }
+  const typing = /INPUT|TEXTAREA/.test(document.activeElement.tagName);
+  if (S.overlay === "mission" && !typing) {
+    if (S.mStep === 1 && /^[1-6]$/.test(e.key)) { S.intent = +e.key - 1; render(); return; }
+    if (e.key === "Enter" && S.mStep < 3) { e.preventDefault(); S.mStep++; render(); return; }
+  }
+  /* arrow keys inside any radiogroup or the mode tablist: one tab stop, arrows move */
+  const g = e.target.closest && e.target.closest("[role=radiogroup],[role=tablist]");
+  if (g && /^Arrow/.test(e.key)) {
+    const items = [...g.querySelectorAll("[role=radio],[role=tab]")], i = items.indexOf(e.target.closest("[role=radio],[role=tab]"));
+    if (i < 0) return;
+    const n = items[(i + (/Right|Down/.test(e.key) ? 1 : -1) + items.length) % items.length];
+    e.preventDefault(); n.focus(); if (g.getAttribute("role") === "tablist") n.click();
+    const m = document.querySelector('[role=tablist] [aria-selected="true"]'); if (g.getAttribute("role") === "tablist" && m) m.focus();
+  }
+});
+/* deep link for review and testing: #mode=talk&st=error&theme=vellum&overlay=mission&mStep=2&tab=appearance&pType=3 */
+new URLSearchParams(location.hash.slice(1)).forEach((v,k) => { if (k in S) S[k] = /^\d+$/.test(v) ? +v : v === "true" ? true : v === "false" ? false : v; });
+if (S.pType !== null) S.pStep = 2;
+applyTheme(S.theme); render();
+})();
+</script>
+</body>
+</html>

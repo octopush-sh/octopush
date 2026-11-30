@@ -5,12 +5,15 @@
  */
 
 /** The ground and lift of anything that floats above the app: the panel
- *  token, opaque in every theme, and the one lift shadow the menus use. A
- *  light theme has no brighter surface to raise a panel to (design-system
- *  §1.1, rule 5), so lift is the shadow and a line, never a darker ground:
- *  `panel_2` RECESSES in Vellum, and a lifted thing on it would read as a
- *  slab. Shared so a menu and a dragged rail block can never drift apart. */
-export const LIFTED_GROUND = "bg-octo-panel shadow-2xl";
+ *  token, opaque in every theme, and `--lift-float`, the one shadow menus,
+ *  popovers and sheets use (Atelier, refined, #1352): black on a dark theme,
+ *  the theme's own ink on a light one, so Vellum's lift stays warm rather
+ *  than the grey `shadow-2xl` it replaced. A light theme has no brighter
+ *  surface to raise a panel to (design-system §1.1, rule 5), so lift is the
+ *  shadow and a line, never a darker ground: `panel_2` RECESSES in Vellum,
+ *  and a lifted thing on it would read as a slab. Shared so a menu and a
+ *  dragged rail block can never drift apart. */
+export const LIFTED_GROUND = "bg-octo-panel shadow-[var(--lift-float)]";
 
 /** The menu panel itself — entrance, layering, the panel ground and its
  *  frame. `MenuSurface` is the one context-menu chrome; hover flyouts that

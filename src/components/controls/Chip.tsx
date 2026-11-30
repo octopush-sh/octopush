@@ -1,0 +1,56 @@
+import type { ReactNode } from "react";
+import type { LucideIcon } from "lucide-react";
+import { FOCUS_RING } from "./Button";
+
+/**
+ * A chip (Atelier, refined, #1352, spec §3.9; design-system "Chip"): data
+ * only — a branch, a ticket key, a count, a file, a key binding. Mono 11px on
+ * `panel-2`, a 6px corner, no border. Never a rounded pill.
+ *
+ * It is not clickable unless it acts: with `onClick` it is a `<button>`, and
+ * then a `title` is required (what the click does), so a chip never acts
+ * without saying so.
+ */
+const CHIP =
+  "inline-flex max-w-full items-center gap-[5px] whitespace-nowrap rounded-control bg-octo-panel-2 px-[7px] py-[2px] font-mono text-[11px] leading-[1.45] text-octo-sage";
+
+type Common = {
+  children: ReactNode;
+  /** A lucide icon before the text, 12px. */
+  icon?: LucideIcon;
+  tour?: string;
+  className?: string;
+  "aria-label"?: string;
+};
+
+type Props =
+  | (Common & { onClick?: undefined; title?: string })
+  | (Common & { onClick: () => void; title: string });
+
+export function Chip({ children, icon: Icon, tour, className = "", title, onClick, "aria-label": ariaLabel }: Props) {
+  const body = (
+    <>
+      {Icon && <Icon size={12} aria-hidden className="shrink-0" />}
+      {children}
+    </>
+  );
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        data-tour={tour}
+        title={title}
+        aria-label={ariaLabel}
+        onClick={onClick}
+        className={`${CHIP} transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING} ${className}`}
+      >
+        {body}
+      </button>
+    );
+  }
+  return (
+    <span data-tour={tour} title={title} aria-label={ariaLabel} className={`${CHIP} ${className}`}>
+      {body}
+    </span>
+  );
+}

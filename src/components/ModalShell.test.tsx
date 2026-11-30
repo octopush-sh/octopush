@@ -225,3 +225,20 @@ describe("ModalShell — focus restore must not scroll", () => {
     opener.remove();
   });
 });
+
+describe("ModalShell — the sheet scrim (Atelier, refined, #1352)", () => {
+  it("lays the theme's --scrim over the app through .octo-scrim, not a fixed onyx wash", () => {
+    render(
+      <ModalShell onClose={() => {}} ariaLabel="Scrim test">
+        <div>content</div>
+      </ModalShell>,
+    );
+    const backdrop = screen.getByRole("dialog", { name: "Scrim test" });
+    expect(backdrop.className.split(/\s+/)).toContain("octo-scrim");
+    // The old wash was onyx at 80% whatever the theme: on Vellum, a dark slab
+    // over cream. The scrim is derived per theme (themeStore).
+    expect(backdrop.className).not.toMatch(/bg-octo-onyx\/\d+/);
+    // Its entrance stays the shared primitive.
+    expect(backdrop.className.split(/\s+/)).toContain("octo-overlay-enter");
+  });
+});

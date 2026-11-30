@@ -14,6 +14,8 @@ import {
   WORD_DIFF_ADD_ALPHA,
   WORD_DIFF_DEL_ALPHA,
   solveMarkInk,
+  mixHex,
+  rgbToHex,
 } from "./contrast";
 import { tokens, vellumInks } from "./tokens";
 import { SYNTAX_KINDS } from "./syntaxPalette";
@@ -297,6 +299,41 @@ describe("solveTintAlpha", () => {
 
   it("sits far below the search-match target, since a diff row is a field not a hit", () => {
     expect(DIFF_TINT_TARGET).toBeLessThan(MATCH_WASH_TARGET);
+  });
+});
+
+describe("the ink button and the terminal's other ground (Atelier, refined, #1352)", () => {
+  // Both are the theme's text on its background, reversed: the label of the
+  // everyday primary is `bg` on a `text` ground (themeStore.deriveRefinedTokens),
+  // and so is the other ground's ink. Held to AA in every theme, Solarized
+  // included (4.75:1): this pair is its strongest, unlike its muted inks.
+  it("clears 4.5:1 in all eight built-in themes", () => {
+    for (const t of THEMES) {
+      const ratio = contrastRatio(hexToRgb(t.bg)!, hexToRgb(t.text)!);
+      expect(ratio, `${t.name} ink button`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("is the strongest pair the theme has, so the button reads before its neighbours", () => {
+    for (const t of THEMES) {
+      const ink = contrastRatio(hexToRgb(t.bg)!, hexToRgb(t.text)!);
+      const brass = contrastRatio(hexToRgb(t.bg)!, hexToRgb(t.accent)!);
+      expect(ink, t.name).toBeGreaterThan(brass);
+    }
+  });
+});
+
+describe("mixHex", () => {
+  it("walks from one colour to the other", () => {
+    expect(mixHex("#000000", "#ffffff", 0)).toBe("#000000");
+    expect(mixHex("#000000", "#ffffff", 1)).toBe("#ffffff");
+    expect(mixHex("#c9ba95", "#faf6ec", 0.5)).toBe("#e2d8c1");
+    expect(mixHex("#fff", "#000", 0.5)).toBe("#808080");
+  });
+
+  it("refuses what it can't read instead of writing a broken colour", () => {
+    expect(mixHex("tomato", "#000000", 0.5)).toBeNull();
+    expect(rgbToHex([300, -4, 15.6])).toBe("#ff0010");
   });
 });
 

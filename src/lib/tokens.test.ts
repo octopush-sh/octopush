@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { tokens, fonts, ease, dur, stateInks, vellumInks } from "./tokens";
+import { tokens, fonts, ease, dur, stateInks, vellumInks, radius, bars } from "./tokens";
 
 describe("design tokens — Onyx & Brass", () => {
   it("exports the canonical color tokens with spec hex values", () => {
@@ -44,5 +44,39 @@ describe("design tokens — Onyx & Brass", () => {
     expect(dur.standard).toBe(280);
     expect(dur.slow).toBe(320);
     expect(dur.reveal).toBe(600);
+  });
+});
+
+describe("Atelier, refined tokens (#1352) mirror styles.css", () => {
+  // Vitest stubs `.css` imports, so the stylesheet is read from disk.
+  async function css(): Promise<string> {
+    // @ts-expect-error node:fs is untyped in this project
+    const fs = await import("node:fs");
+    return fs.readFileSync("src/styles.css", "utf8");
+  }
+  const declared = (src: string, name: string) => src.match(new RegExp(`^\\s*${name}:\\s*([^;]+);`, "m"))?.[1].trim();
+
+  it("declares the five radii, controls never a pill", async () => {
+    const src = await css();
+    for (const [key, value] of Object.entries(radius)) {
+      expect(declared(src, `--radius-${key}`), key).toBe(value);
+    }
+    expect(radius.control).toBe("6px");
+    expect(Object.values(radius).map((v) => parseInt(v, 10))).toEqual([6, 8, 10, 12, 14]);
+  });
+
+  it("declares the window bar and the status bar heights", async () => {
+    const src = await css();
+    expect(declared(src, "--bar-h")).toBe(bars.bar);
+    expect(declared(src, "--status-h")).toBe(bars.status);
+  });
+
+  it("mirrors atelier's soft hairline and ink button", async () => {
+    const src = await css();
+    expect(declared(src, "--color-octo-hairline-soft")).toBe(tokens.hairlineSoft);
+    expect(declared(src, "--color-octo-ink-fill")).toBe(tokens.inkFill);
+    expect(declared(src, "--color-octo-ink-on")).toBe(tokens.inkOn);
+    expect(tokens.inkFill).toBe(tokens.ivory);
+    expect(tokens.inkOn).toBe(tokens.onyx);
   });
 });

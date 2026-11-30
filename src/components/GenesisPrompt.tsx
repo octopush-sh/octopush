@@ -690,7 +690,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
                 />
                 {keyConnection && models.length > 0 && (
                   <div className="mt-2.5 flex items-center gap-2">
-                    <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Model</span>
+                    <span className="octo-label">Model</span>
                     <div className="min-w-0 flex-1">
                       <Listbox
                         ariaLabel="Crew model"
@@ -860,7 +860,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
         {canGenesis && mode !== "talk" && (
           <label className="octo-fade-in flex min-w-0 items-center gap-1.5" title="The project's folder name">
             <FolderGit2 size={12} aria-hidden className="shrink-0 text-octo-mute" />
-            <span className="font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute">project</span>
+            <span className="octo-label">project</span>
             <input
               value={effectiveName}
               onChange={(e) => setNameOverride(e.target.value)}

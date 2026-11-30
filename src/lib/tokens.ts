@@ -13,6 +13,10 @@ export const tokens = {
   panel: "#14110d",
   panel2: "#1a160f",
   hairline: "#2a2419",
+  // A card's own edge and the lines between chrome regions (Atelier, refined,
+  // #1352). Atelier's hairline is already quiet on panel, so it is the same
+  // value here; themeStore.deriveRefinedTokens solves it per theme.
+  hairlineSoft: "#2a2419",
 
   // Brass — the single accent
   brass: "#d4a574",
@@ -21,6 +25,10 @@ export const tokens = {
   brassGhost: "rgba(212, 165, 116, 0.08)",
   brassLine: "rgba(212, 165, 116, 0.55)",
   brassQuiet: "rgba(212, 165, 116, 0.22)",
+
+  // The ink button (the everyday primary): text as ground, bg as label.
+  inkFill: "#f4ecdb",
+  inkOn: "#0c0a08",
 
   // Text
   ivory: "#f4ecdb",
@@ -86,6 +94,23 @@ export const shell = {
   gutter: "8px",
   stack: "8px",
   foot: "8px",
+} as const;
+
+/** Radii (mirrors `--radius-*` in styles.css; `rounded-control` and so on):
+ *  controls 6px, never a pill; a segmented tray 8px; popovers and small cards
+ *  10px; cards 12px; sheets 14px. */
+export const radius = {
+  control: "6px",
+  tray: "8px",
+  pop: "10px",
+  card: "12px",
+  sheet: "14px",
+} as const;
+
+/** The shell's two bars (mirrors `--bar-h` / `--status-h` in styles.css). */
+export const bars = {
+  bar: "44px",
+  status: "24px",
 } as const;
 
 /** The Settings content column (mirrors `--settings-content` in styles.css):

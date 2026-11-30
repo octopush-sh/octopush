@@ -227,7 +227,7 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
         <div className="octo-rise-in flex w-full max-w-[680px] shrink-0 flex-col gap-5 pb-10">
           {recent.length > 0 && (
             <div>
-              <div className="mb-2.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
+              <div className="octo-label mb-2.5">
                 Recent
               </div>
               <ul className="m-0 flex list-none flex-wrap items-start gap-x-2 gap-y-2 p-0">
@@ -251,7 +251,7 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
           )}
           {closed.length > 0 && (
             <div>
-              <div className="mb-2.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
+              <div className="octo-label mb-2.5">
                 Recently closed
               </div>
               <ul className="m-0 flex list-none flex-wrap items-center gap-1.5 p-0">

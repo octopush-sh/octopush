@@ -1,6 +1,28 @@
 # Octopush Design System — Cheatsheet
 
-One‑page reference for **Atelier in Onyx & Brass**. For the full design, motion, and rollout, see [`superpowers/specs/2026-05-16-octopus-ux-redesign-design.md`](superpowers/specs/2026-05-16-octopus-ux-redesign-design.md).
+One‑page reference for **Atelier in Onyx & Brass**. For the full design, motion, and rollout, see [`superpowers/specs/2026-05-16-octopus-ux-redesign-design.md`](superpowers/specs/2026-05-16-octopus-ux-redesign-design.md). Its revision, **Atelier, refined** (2026-11-30, epic #1352), is in [`superpowers/specs/2026-11-30-atelier-refined.md`](superpowers/specs/2026-11-30-atelier-refined.md), with a clickable [prototype](superpowers/specs/2026-11-30-atelier-refined-prototype.html).
+
+---
+
+## 0. Atelier, refined (2026-11-30, #1352) — the rules that changed
+
+The owner approved a revision of the whole app: cleaner, more native to macOS, more current, and no feature lost. Every theme stays, adapted; atelier stays the default. It rolls out in thirteen PRs (spec §6). **The rules below bind new and changed code now.** A surface that a later PR of the epic restyles keeps its current look until that PR lands; where a section of this cheatsheet still describes the old look, it says so. `CLAUDE.md` and `AGENTS.md` take these rules in the epic's last PR (the sweep).
+
+| Before | Now |
+|---|---|
+| Eyebrow: mono 10px, tracking 0.25em | **Label** (`.octo-label`): sans 10.5px, 600, uppercase, tracking 0.07em, mute. Used far less: rail groups, the Companion header, popover headings, fact keys. Mono no longer carries labels: a label is not data. The Welcome desk's eyebrows and fact keys have it (PR 1). |
+| Serif for display, key phrases, CTAs, placeholders, the rail's project lines, the header name, menu options | Serif for **headlines** (one per surface) and **ceremonial CTAs** only. A brief's text (Welcome, Direct, New project from a prompt) stays serif 17px: a brief is the headline of a run. Everything else is sans. The key-phrase lead sentence retires with the Talk PR. |
+| Every CTA is a serif phrase | **Ceremonial** CTAs start something and stay serif (Begin the run, Begin this run, Begin the mission, Set a crew on it, Begin it step by step, Think it through first, Begin a new study). **Everyday** actions are sans. See "Buttons" (§4). |
+| Brass on a surface's primary action (Send, Accept all) | Everyday primaries are **ink buttons**. Brass is left for the ceremonial CTA. |
+| `AppTopBar` + floating `ContextHeader` card + `ModeBand` | One **window bar** (44px, `--bar-h`) holding all three (the window bar PR). |
+| ModeSwitcher: mono caps, brass-ghost fill, gliding brass indicator | A **segmented control**: sans title case; the chosen segment takes `panel` + `--lift-soft` and its icon turns brass (the window bar PR; the look is `SEGMENT_TRAY` / `segmentClass`, §4). |
+| Companion: sections split by hairlines; folds to a 56px strip | Sections split by 22px of space; folds to nothing (the Companion PR). |
+| `Sparkles` on "From a prompt" and the AI review | Retired with `✦`: `PenLine` (From a prompt), `ScanSearch` (the review pass), `CircleHelp` (Why?). Each surface's PR swaps it. |
+| `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR). |
+
+**Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the three sanctioned `⟶` sites; StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
+
+**Shipped so far (PR 1, tokens and primitives):** the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 
 ---
 
@@ -21,7 +43,21 @@ One‑page reference for **Atelier in Onyx & Brass**. For the full design, motio
 --color-octo-verdigris: #8fc9a8;  /* success / diff adds */
 --color-octo-rouge:     #d18b8b;  /* error / diff dels */
 --color-octo-warning:   #dfae4a;  /* amber — warning/caution, never the accent */
+
+/* Atelier, refined (#1352) — derived per theme by themeStore.deriveRefinedTokens */
+--color-octo-hairline-soft:   #2a2419; /* a card's own edge, dividers inside a card, lines between chrome regions */
+--color-octo-ink-fill:        #f4ecdb; /* the ink button's ground = the theme's text */
+--color-octo-ink-on:          #0c0a08; /* the ink button's label = the theme's bg */
+--color-octo-terminal-alt-bg: #f4ecdb; /* the terminal's other ground (the Run PR) */
+--color-octo-terminal-alt-fg: #0c0a08;
 ```
+
+**Derived, never stored (Atelier, refined, #1352).** Every new value comes from the 15 `ThemeConfig` fields (`deriveRefinedTokens` in `stores/themeStore.ts`), so a hand-written `theme.json` keeps working; `styles.css` holds atelier's answers for first paint, held to the derivation by `styles_css_first_paint_matches_atelier` (theme.rs) and `themeStore.test.ts`, which also checks every built-in theme against the spec's table.
+- `--color-octo-hairline-soft`: the theme's `border` where `contrast(border, panel) ≤ 1.4` (`HAIRLINE_SOFT_MAX_STEP`), else the half-way mix of `border` and `panel`. So it equals the hairline in atelier, mossbank, porcelain-indigo, ember, dark and midnight, and softens Vellum's (`#e2d8c1`) and Solarized's (`#30525c`). **Decorative only:** never a control's resting edge (inputs, trays and switches keep `border-strong`); the drift gate holds that. `border` itself stays for popovers, sheets and the terminal card.
+- `--color-octo-ink-fill` / `--color-octo-ink-on`: `text` / `bg`. 12.3–16.8:1, and 4.75:1 on Solarized (`contrast.test.ts`). Nothing but `text-octo-ink-on` ever sits on `bg-octo-ink-fill` (drift gate).
+- `--lift-float`: `0 18px 48px -18px`, black at 60% on a dark ground, the theme's text at 35% on a light one. What floats: popovers, menus, sheets (`LIFTED_GROUND`).
+- `--scrim`: the theme's `bg` at 55% on a dark ground, its text at 28% on a light one. A sheet's backdrop, under a 6px blur (`.octo-scrim`, dropped under `prefers-reduced-transparency`).
+- `--bar-h: 44px` · `--status-h: 24px`: the window bar and the status bar (static; `bars` in `tokens.ts`).
 
 **Alpha utilities:**
 - `--brass-dim:   rgba(212, 165, 116, 0.4)` — borders on active fills
@@ -41,7 +77,7 @@ The `vellum` theme is not atelier inverted. Seven rules govern it, and they gene
 2. **Darken *and* saturate.** On onyx an ink earns contrast by lightening, which desaturates it. On cream the move reverses. Darkening alone leaves the palette muddy, so accents gain saturation as they lose lightness.
 3. **`accent_dim` inverts.** On onyx it is the *brighter* sibling used for emphasis; on cream emphasis runs the other way and it becomes the *deeper* chestnut.
 4. **The hairline gets stronger, not fainter.** Vellum's reads at 1.63:1 against its canvas where atelier's reads 1.28:1 against onyx. This is the same principle as the next point: structure that dark mode carries with brightness, light mode carries with line.
-5. **Elevation inverts too.** Dark mode raises a surface by lightening it; a light theme has no headroom above `panel` before it hits paper-white. So `panel_2` **recesses**, and lift comes from border + shadow. Borders carry structure that brightness used to. **The soft lift is a token (2026-11-30, #1341):** `--lift-soft` is the one soft shadow a raised card may take. It is `0 0 0 0 transparent` on a dark ground and `0 6px 22px -12px` in the theme's own ink at 28% on a light one; `themeStore` sets it from the theme, `styles.css` holds the dark first-paint value. Use it as `shadow-[var(--lift-soft)]`. It is allowed on the Welcome desk (the prompt card) and on the chosen segment of a mode choice, nowhere else without a spec update. It is never a glow, never coloured, and never the way to show emphasis. Menus and popovers keep `LIFTED_GROUND` (`lib/menuStyles.ts`).
+5. **Elevation inverts too.** Dark mode raises a surface by lightening it; a light theme has no headroom above `panel` before it hits paper-white. So `panel_2` **recesses**, and lift comes from border + shadow. Borders carry structure that brightness used to. **The soft lift is a token (2026-11-30, #1341):** `--lift-soft` is the one soft shadow a raised card may take. It is `0 0 0 0 transparent` on a dark ground and `0 6px 22px -12px` in the theme's own ink at 28% on a light one; `themeStore` sets it from the theme, `styles.css` holds the dark first-paint value. Use it as `shadow-[var(--lift-soft)]`. It is allowed on the Welcome desk (the prompt card) and on the chosen segment of a mode choice, nowhere else without a spec update. **Atelier, refined (#1352) extends it** to what the spec lifts at rest: a `panel` card, the chosen segment of any segmented control, the `raised` button, the rail's active row and a chosen choice card. It is never a glow, never coloured, and never the way to show emphasis. What floats (menus, popovers, sheets) takes `--lift-float` through `LIFTED_GROUND` (`lib/menuStyles.ts`) instead.
 6. **Never `#000` on `#fff`.** 21:1 halates for astigmatic readers and fatigues everyone across a full-screen IDE. Off-black on off-white, ~13:1.
 7. **Amber is the token that fails.** A warning yellow essentially never clears AA on a light ground. Darken it to bronze, or put it in a chip with its own fill — and pair it with a glyph regardless, since WCAG 1.4.1 forbids carrying state in hue alone.
 
@@ -91,20 +127,20 @@ A changed word in the diff (`.wd-add` / `.wd-del`) is painted in the text ink, n
 | H2 Section    | Sans   | 16px | 600    | normal | −0.005em |
 | Body          | Sans   | 13px | 400    | normal | normal   |
 | Small / Meta  | Sans   | 11px | 400    | normal | normal   |
-| Eyebrow       | Mono   | 10px | 400    | upper  | 0.25em   |
+| Label (`.octo-label`) | Sans | 10.5px | 600 | upper | 0.07em |
 | Code / Mono   | Mono   | 12px | 400    | normal | normal   |
 
-**Where each voice goes:**
-- **Spectral (upright)** — display, "the key phrase" of model responses, ceremonial CTAs, input placeholders. Never italic (§9).
-- **Sans** — bulk reading text, settings, body of messages.
-- **Mono** — eyebrows (`— Claude`, `WORKSPACE`), code, kbd, file paths, terminal.
+**Where each voice goes (Atelier, refined, #1352, §0):**
+- **Spectral (upright)** — headlines (one per surface), ceremonial CTAs (the ones that start something), and a brief's text. Never italic (§9). The key phrase of model responses, serif placeholders and the serif rail and header lines retire as their surfaces' PRs land.
+- **Sans** — every label, control and sentence: body text, settings, messages, everyday buttons, and labels in the label voice.
+- **Mono** — data only: paths, branches, ids, amounts, counts, keys, code, kbd, the terminal. Not labels. The mono eyebrow (`— Claude`, `WORKSPACE`) is being replaced by `.octo-label` surface by surface.
 
 ---
 
 ## 3. Spacing · Radii · Borders
 
 - **Spacing scale (base 4):** `4 · 8 · 12 · 16 · 24 · 32 · 48`. Default gaps: 12 / 16 / 24. Premium breath: 24 / 32.
-- **Radii:** `sm: 6px` (buttons, pills), `md: 10px` (panels, inputs), `lg: 14px` (large canvases). **No pill-shaped controls by default.**
+- **Radii (Atelier, refined, #1352):** `rounded-control` 6px (buttons, segments, chips, inputs, facts), `rounded-tray` 8px (a segmented control's tray), `rounded-pop` 10px (popovers, small cards, tickets, choice cards), `rounded-card` 12px (cards: the composer, the terminal, a file in Review), `rounded-sheet` 14px (sheets). Tokens in `@theme` (`--radius-*`), mirrored in `tokens.ts` as `radius`; new code uses them instead of `rounded-md/lg/[10px]`. **No pill-shaped controls**: a control is 6px, never `rounded-full` (a status dot is not a control).
 - **Layout minimums (Talk's terminal seat):** `--talk-chat-min: 44rem` (the conversation keeps the composer at its natural width), `--talk-seat-min: 21rem` (about 40 terminal columns), `--talk-chat-floor: 18rem` (the narrowest the conversation goes, its composer bar wrapped). Mirrored in `tokens.ts` as `talkSeat`.
 - **Shell spacing (2026-11-18):** `--shell-gutter: 8px` (`<main>`'s inset from the rail and from the Companion), `--shell-stack: 8px` (above the ContextHeader, header to mode band, mode band to canvas), `--shell-foot: 8px` (the canvas column's bottom padding). Mirrored in `tokens.ts` as `shell`. The gaps between the app's standing surfaces go through these three, never through a spacing class of their own. See section 8, "Shell spacing".
 - **Settings content column (2026-11-24, #1018):** `--settings-content: 720px`, the one max width every Settings pane renders in. Mirrored in `tokens.ts` as `settingsContent`. See section 8, "Full-screen rooms".
@@ -115,28 +151,60 @@ A changed word in the diff (`.wd-add` / `.wd-del`) is painted in the text ink, n
 
 ## 4. Component recipes (copy‑paste)
 
-### Primary CTA — ceremonial
+### Buttons (Atelier, refined, 2026-11-30, #1352)
+
+One component, five castings: `src/components/controls/Button.tsx`. Height 28px, 6px corner, sans 12.5/500, except the ceremonial one.
+
 ```tsx
-<button className="rounded-lg border border-octo-brass-dim bg-octo-brass-ghost
-                   px-4 py-2 font-serif text-octo-brass text-sm">
-  Begin a new study
-</button>
+<Button variant="ink" kbd="↵" onClick={send}>Send</Button>
+<Button variant="ghost">Accept</Button>
+<Button variant="quiet">Reject</Button>
+<Button variant="raised" icon={Plus}>New session</Button>
+<Button variant="ceremonial" kbd="⌘↵" disabledReason={why}>Begin the run</Button>
+<IconAction icon={PanelRight} label="Hide the Companion ⌘\" pressed={open} onClick={toggle} />
 ```
 
-### Ghost button — default action
-```tsx
-<button className="rounded-lg border border-octo-hairline px-3 py-2 text-sm
-                   text-octo-sage hover:text-octo-ivory">
-  Cancel
-</button>
-```
+| Casting | Look | For |
+|---|---|---|
+| `ink` | `ink-fill` ground, `ink-on` label | The one everyday primary of a surface: Send, Continue, Commit, Open terminal, Resume, Clone it, Open the folder. |
+| `ghost` | `border-strong` edge, ivory | The secondary beside a primary, or a lone action in a card: Accept, Stop, Push, Re-run, Check again. |
+| `quiet` | no edge, sage, `panel-2` on hover | Everything else: Reject, Back, Why?, Discard, Edit. |
+| `raised` | `panel`, `hairline-soft`, `--lift-soft` | An action that floats on chrome: the window bar's mode action, Talk's suggestions. |
+| `ceremonial` | upright serif 15.5px, 32px, `brass-dim` edge on `brass-ghost`, ivory | Starts a run, a mission or a project. One per surface; the only casting that spends brass. |
 
-### Eyebrow label
+- **Disabled says why.** Pass `disabledReason`: the button stays focusable, is `aria-disabled`, keeps the reason as its `title` (a natively disabled button fires no mouse events in WebKit, so its tooltip never shows) and ignores clicks. Say the reason in a line beside it too. An everyday casting drops to 45%; the ceremonial one keeps its frame in mute ink on a hairline with no fill (no opacity on the whole button, #585).
+- **The icon button** (`IconAction`, or `ICON_BUTTON_CLASS`): 28px, mute, `panel-2` and ivory on hover, while pressed or while its menu is open. Always a `title` and an `aria-label` (the component takes one `label` for both).
+- **One focus ring** (`FOCUS_RING`): 1.5px brass, 2px off the control.
+- `buttonClass(variant, off)` gives the same casting to an element that can't be a `<button>`.
+- Until a surface's own PR of the epic lands, its existing buttons keep their look (the genesis block's CTA and quiet actions included).
+
+### Label
+```tsx
+<span className="octo-label">Companion</span>
+```
+Sans 10.5px, 600, uppercase, 0.07em, mute (`src/styles.css`, in the components layer so a utility on the same element wins). Names a group or a value; used sparingly. It replaces the mono eyebrow (`font-mono text-[10px] uppercase tracking-[0.25em]`), which survives only on surfaces whose PR hasn't landed.
+
+### Chip (Atelier, refined, #1352)
+```tsx
+<Chip icon={GitBranch} title="feat/checkout-webhooks">feat/checkout…</Chip>
+<Chip title="Opens the pull request in the browser" onClick={openPr}>#128</Chip>
+```
+Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on `panel-2`, 6px, no border, 2px 7px (`src/components/controls/Chip.tsx`). Not clickable unless it is a `<button>` with a `title` (the component requires one with `onClick`). Never a rounded pill.
+
+### Segmented control (Atelier, refined, #1352)
+```tsx
+<SegmentedControl ariaLabel="Tab width" size="sm" value={w} onChange={setW}
+                  options={[{ value: "2", label: "2" }, { value: "4", label: "4" }]} />
+```
+Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
+
+### Eyebrow label (retiring)
 ```tsx
 <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
   — Claude
 </span>
 ```
+Being replaced by the **Label** above as each surface's PR of #1352 lands. Don't add new ones.
 
 ### Key phrase (model response lead sentence)
 ```tsx
@@ -304,7 +372,7 @@ Four rules:
 
 The one way to point at a piece of the real UI (What's new → **Show me**, and the clip recorder). Source: `src/components/TourOverlay.tsx`, `.octo-tour-spot` in `src/styles.css`, runner in `src/lib/tour/runner.ts`.
 
-- **Scrim with a cut-out, one element.** `.octo-tour-spot` is a fixed box over the target (4px padding, 8px radius) whose `box-shadow: 0 0 0 200vmax` spread *is* the scrim — the same onyx/80 wash as `ModalShell` — so the target shows through untouched. Its edge is a **1px `--brass-dim` outline**: hairline brass, no glow, no pulse (the single-beacon rule stands — a tour adds no beacon).
+- **Scrim with a cut-out, one element.** `.octo-tour-spot` is a fixed box over the target (4px padding, 8px radius) whose `box-shadow: 0 0 0 200vmax` spread *is* the scrim — an onyx/80 wash, deeper than a sheet's `--scrim` so the cut-out reads — so the target shows through untouched. Its edge is a **1px `--brass-dim` outline**: hairline brass, no glow, no pulse (the single-beacon rule stands — a tour adds no beacon).
 - **Glide, don't jump.** Moving between steps animates `top/left/width/height` on `--dur-standard` + `--ease-octo`; the overlay enters with `.octo-overlay-enter`, each caption crossfades with `.octo-fade-in`. Reduced motion: the global neutralizer collapses all of it to an instant move.
 - **Caption bubble** — panel + hairline border, 300px, body sans 13px ivory, mono `2 / 4` counter, ghost **Back**, brass-ghost **Next**/**Done** (upright serif), a quiet `X` icon button with `title`. Anchored below the target, flips above when it would overflow, clamped 12px inside the viewport (`placeBubble`).
 - **Look, don't touch.** A transparent click-catcher sits over the app; the interactive tour never performs a step's `action` (only the recorder does). Escape closes (captured, so the surface underneath doesn't also close), ←/→ page, focus is trapped in the bubble and handed back when the tour ends.
@@ -349,8 +417,10 @@ A fact the user should be able to read at rest and change or inspect one click a
 </Fact>
 ```
 
-- **At rest:** a 14px `lucide-react` icon (mute), a mono eyebrow (9px, tracking 0.2em, mute) over its value (sans 12px ivory; mono and `.octo-tabular` for an amount). The value is always readable without opening anything: a fact is never an icon alone.
-- **Open:** the button takes the `panel-2` ground and a hairline, its icon turns brass (the only brass), and the detail opens in a popover above it: `LIFTED_GROUND`, hairline, 10px radius, 292px wide (340px for a disclosure of paragraphs, `wide`), entering with `.octo-menu-enter` (`transformOrigin: bottom left`). The popover repeats the eyebrow as its heading and is a `role="dialog"` with that name.
+- **At rest:** a 14px `lucide-react` icon (mute), its key in the label voice (`.octo-label`, #1352) over its value (sans 12.5px ivory; mono 12px and `.octo-tabular` for an amount or a path). The value is always readable without opening anything: a fact is never an icon alone.
+- **The keyless form (`keyless`, #1352):** when the value names itself (`Claude Sonnet 5.5`, not `$1.50`), the key is not shown and the fact is one 28px line, icon then value. The key still starts its accessible name (`Model: Claude Sonnet 5.5`) and heads its popover.
+- **A selector (`caret`, #1352):** when the value is one of a list, a small `ChevronDown` (11px, mute) follows it.
+- **Open:** the button takes the `panel-2` ground and the soft hairline, its icon turns brass (the only brass), and the detail opens in a popover above it: `LIFTED_GROUND` (`--lift-float`), hairline, `rounded-pop` (10px), 292px wide (340px for a disclosure of paragraphs, `wide`), entering with `.octo-menu-enter` (`transformOrigin: bottom left`). The popover repeats the key as its heading, in the label voice, and is a `role="dialog"` with that name.
 - **One at a time.** The host holds which fact is open. Escape closes it and returns focus to the fact; so does a click outside, unless that click put focus on another control (the prompt, a ticket), which keeps it. A `Listbox` inside keeps its own Escape.
 - **A choice inside a popover** (the connections in **Runs on**) is a radiogroup with one tab stop: the arrow keys move between the options and wrap, Space, Enter or a click chooses. The arrows only move there, because choosing acts at once (it re-detects and closes the popover); the mode choice, whose choice only changes copy, moves and chooses.
 - **A fact with nothing behind it is plain text** (`role="group"`), not a button that opens an empty popover.
@@ -540,7 +610,7 @@ At any moment there is **exactly one** pulsing *live* element per attention scop
 
 **Exception:** genuine one-shot animations with a defined terminal state — `octo-exit-fade` (fades **to** 0, an exit), `octo-sweep` (width **to** 100%, a ceremony), `octo-flash` (a flash-and-settle) — legitimately keep both `from{}` and `to{}`. The from-only rule applies specifically to *entrance* keyframes that hand off into a resting, possibly-dimmed state.
 
-**Centered/top dialogs → use `<ModalShell>` (`src/components/ModalShell.tsx`).** Don't hand-roll a backdrop. It bundles the canonical scrim (`bg-octo-onyx/80`), `.octo-overlay-enter` + `.octo-modal-enter`, Escape-to-close, optional click-outside (`closeOnBackdrop` — set `false` for confirm/alert dialogs), and `align="top"` for command palettes. Pass only the panel content as children. Left-anchored popovers (e.g. the rail customizer menus) are NOT dialogs — they keep their lightweight anchored backdrop.
+**Centered/top dialogs → use `<ModalShell>` (`src/components/ModalShell.tsx`).** Don't hand-roll a backdrop. It bundles the canonical scrim (`.octo-scrim`: the theme's `--scrim` under a 6px blur, dropped under `prefers-reduced-transparency`; #1352 replaced the fixed `bg-octo-onyx/80`, a dark slab over Vellum's cream), `.octo-overlay-enter` + `.octo-modal-enter`, Escape-to-close, optional click-outside (`closeOnBackdrop` — set `false` for confirm/alert dialogs), and `align="top"` for command palettes. Pass only the panel content as children. Left-anchored popovers (e.g. the rail customizer menus) are NOT dialogs — they keep their lightweight anchored backdrop.
 
 ---
 
@@ -549,7 +619,11 @@ At any moment there is **exactly one** pulsing *live* element per attention scop
 - ❌ `text-violet-400` or any Tailwind palette color from outside the `--color-octo-*` namespace.
 - ❌ Hardcoded hex (`#a78bfa`, `bg-[#101013]`). Tokens or nothing.
 - ❌ `text-2xl font-bold` for a "page title" — use the upright `font-serif` H1 spec (italics are retired, see §9).
-- ❌ `"+ New Project"` CTA — phrase CTAs are upright serif (`"Begin a new study"`), **never italic**; in compact chrome (panel headers) prefer the canonical icon button (§9) over a text CTA.
+- ❌ `"+ New Project"` CTA — a CTA that starts something is a ceremonial upright-serif phrase (`"Begin a new study"`), **never italic**; an everyday action is a sans `Button` (§4, #1352); in compact chrome prefer the icon button over a text CTA.
+- ❌ Brass on an everyday primary (Send, Continue, Commit): that is the ink button. Brass is the ceremonial CTA's (#1352).
+- ❌ Mono for a label. Mono is data; a label is `.octo-label` (#1352).
+- ❌ `rounded-full` on a control, or a hand-picked `rounded-[…]`: use the radius tokens (§3).
+- ❌ `hairline-soft` as a control's resting edge: controls rest on `border-strong`.
 - ❌ Adding a new tab system anywhere.
 - ❌ A 4th font. A 12th color. A new accent. (Update the spec instead.)
 - ❌ `transition: all` — be specific about what's animated.
@@ -1088,7 +1162,7 @@ Pills share the same geometry as the existing status pills (mono uppercase, `sm`
 
 **Provider dot tokens** — `--provider-anthropic / -openai / -deepseek / -ollama` exist for the decorative identity dots in the ModelPicker (and Direct surfaces that embed it). Decorative only; never for text or borders.
 
-**Atelier form controls** (`src/components/controls/`) — `SegmentedControl`, `TogglePill`, `Stepper`, `Listbox` (portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
+**Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `TogglePill`, `Stepper`, `Listbox` (portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
 
 **Run track (`RunFlow`)** — the horizontal stage list across the canvas top, governed by Law 1 (depth of field) and Law 2 (single beacon).
 

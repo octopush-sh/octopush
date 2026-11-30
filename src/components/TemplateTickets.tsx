@@ -68,7 +68,7 @@ export function TemplateTickets({ status, cards, chosen, onChoose, disabled = fa
 
   return (
     <div data-tour="genesis-templates" className="mt-7">
-      <p id={eyebrow} className="m-0 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
+      <p id={eyebrow} className="octo-label m-0">
         Start from a template
       </p>
       <div

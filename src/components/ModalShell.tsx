@@ -25,6 +25,8 @@ interface Props {
  * Standard modal chrome: a tokenized backdrop + centered/top panel with the
  * app's entrance motion, Escape-to-close, and optional click-outside. The
  * canonical way to present a dialog (see CLAUDE.md motion rule / design-system).
+ * The backdrop is `.octo-scrim` (Atelier, refined, #1352): the theme's
+ * `--scrim` under a 6px blur, which drops under `prefers-reduced-transparency`.
  */
 const FOCUSABLE_SELECTOR =
   'a, button, input, textarea, select, [tabindex]:not([tabindex="-1"])';
@@ -152,7 +154,7 @@ export function ModalShell({
       aria-label={ariaLabel}
       tabIndex={-1}
       onKeyDown={trapTab}
-      className={`fixed inset-0 z-50 flex justify-center ${justify} bg-octo-onyx/80 p-6 outline-none octo-overlay-enter`}
+      className={`fixed inset-0 z-50 flex justify-center ${justify} octo-scrim p-6 outline-none octo-overlay-enter`}
       onClick={closeOnBackdrop ? () => onClose() : undefined}
     >
       <div
