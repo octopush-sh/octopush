@@ -33,6 +33,9 @@ export interface RunRecipe {
   reads?: string[];
   /** It reaches a package manager: the user's own global settings apply too, unread. */
   usesPackageManager?: boolean;
+  /** What its lines may fetch from the network before or while they run, in
+   *  words (#1314). A recipe that downloads always goes through the dialog. */
+  downloads?: string[];
   /** The fingerprint of what it runs as the report showed it: start and save
    *  send it back and are refused when the project changed since. */
   print?: string;
@@ -99,6 +102,13 @@ export interface KeptRecipe {
   workspaceId: string;
   kind: RecipeKind;
   keptAt: number | null;
+}
+
+/** Whether a recipe may fetch from the network (Maven, Gradle, NuGet, Python
+ *  packages, gems, Composer, Docker images): it is never run on one click,
+ *  kept or not, so its confirm step always shows first (#1314). */
+export function downloadsFirst(recipe: RunRecipe | null | undefined): boolean {
+  return !!recipe?.downloads && recipe.downloads.length > 0;
 }
 
 /** Whether two recipes run the same thing (evidence and label aside). */
