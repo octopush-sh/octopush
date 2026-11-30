@@ -134,7 +134,8 @@
   --lift-float: 0 18px 48px -18px rgba(0, 0, 0, 0.6);
 
   /* A sheet's backdrop (ModalShell, `.octo-scrim`): the theme's ground at 55%
-     on a dark theme, its ink at 28% on a light one, under a 6px blur. */
+     on a dark theme, its ink at 28% on a light one, under a 6px blur unless
+     reduced motion is asked for. */
   --scrim: rgba(12, 10, 8, 0.55);
 
   /* The shell's two bars: the window bar and the status bar (spec §4.1). */
@@ -325,12 +326,24 @@
     color: var(--color-octo-mute);
   }
 
-  /* A sheet's backdrop (ModalShell): the theme's scrim under a 6px blur. The
-     blur is dropped for anyone who asks for less transparency. */
+  /* A sheet's backdrop (ModalShell): the theme's scrim, and a 6px blur only
+     for someone who hasn't asked for reduced motion. A full-window blur over
+     moving content (xterm, streaming text, the beacon) is a known WebKit cost
+     on a large Retina window, and the reduced-motion query is the one of the
+     two that WKWebView honours: no Safari version supports
+     `prefers-reduced-transparency`, so in the app that rule never matches. It
+     stays for engines that do. A follow-up reads macOS "Reduce
+     transparency" (`accessibilityDisplayShouldReduceTransparency`) into an
+     attribute on the root element. The blur is unmeasured in a real WebKit
+     build so far. */
   .octo-scrim {
     background: var(--scrim);
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .octo-scrim {
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+    }
   }
   @media (prefers-reduced-transparency: reduce) {
     .octo-scrim {

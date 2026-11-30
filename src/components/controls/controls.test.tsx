@@ -46,6 +46,21 @@ describe("SegmentedControl", () => {
     expect(onChange).toHaveBeenLastCalledWith("api");
   });
 
+  it("lets a modified arrow through: ⌘, ⌃ or ⌥ make it an app shortcut, not a choice", () => {
+    const onChange = vi.fn();
+    render(<SegmentedControl options={opts} value="api" onChange={onChange} ariaLabel="Substrate" />);
+    const group = screen.getByRole("radiogroup");
+    for (const mod of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true, altKey: true }]) {
+      const ev = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true, ...mod });
+      group.dispatchEvent(ev);
+      expect(ev.defaultPrevented, JSON.stringify(mod)).toBe(false);
+    }
+    expect(onChange).not.toHaveBeenCalled();
+    // A bare arrow still chooses.
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(onChange).toHaveBeenCalledWith("cli");
+  });
+
   it("wraps at either end and ignores the keys while disabled", () => {
     const onChange = vi.fn();
     const { rerender } = render(<SegmentedControl options={opts} value="cli" onChange={onChange} ariaLabel="Substrate" />);

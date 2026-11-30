@@ -46,7 +46,7 @@ Per theme (computed from `theme.rs`; the prototype computes the same way):
 | Theme | `hairline-soft` | ink fill / label (contrast) | terminal other ground bg / fg | `lift-soft` | `scrim` |
 |---|---|---|---|---|---|
 | atelier | `#2a2419` (= border) | `#f4ecdb` / `#0c0a08` (16.8) | `#f4ecdb` / `#0c0a08` | none | `rgba(12,10,8,.55)` |
-| vellum | `#e2d8c0` | `#2a201a` / `#f2ece0` (13.5) | `#2a201a` / `#f2ece0` | `0 6px 22px -12px rgba(42,32,26,.28)` | `rgba(42,32,26,.28)` |
+| vellum | `#e2d8c1` | `#2a201a` / `#f2ece0` (13.5) | `#2a201a` / `#f2ece0` | `0 6px 22px -12px rgba(42,32,26,.28)` | `rgba(42,32,26,.28)` |
 | mossbank | `#233028` (= border) | `#e8e5da` / `#0a120c` (15.1) | `#e8e5da` / `#0a120c` | none | `rgba(10,18,12,.55)` |
 | porcelain-indigo | `#2a3252` (= border) | `#e8e8ee` / `#0a0e1c` (15.8) | `#e8e8ee` / `#0a0e1c` | none | `rgba(10,14,28,.55)` |
 | ember | `#2d1d15` (= border) | `#f0e0d0` / `#100806` (15.4) | `#f0e0d0` / `#100806` | none | `rgba(16,8,6,.55)` |
