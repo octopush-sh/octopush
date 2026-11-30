@@ -27,7 +27,7 @@ interface Props {
  * canonical way to present a dialog (see CLAUDE.md motion rule / design-system).
  * The backdrop is `.octo-scrim` (Atelier, refined, #1352): the theme's
  * `--scrim` under a 6px blur, which drops under reduced motion (WKWebView
- * doesn't support `prefers-reduced-transparency`; a follow-up will read macOS
+ * doesn't support `prefers-reduced-transparency`; a follow-up (#1355) will read macOS
  * "Reduce transparency" into an attribute on the root element).
  */
 const FOCUSABLE_SELECTOR =
