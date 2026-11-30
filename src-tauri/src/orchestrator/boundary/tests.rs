@@ -19,17 +19,23 @@ fn nohost() -> Result<ProbeRun, String> {
     run_with(EX_NOHOST, "", "ping: cannot resolve example.com: Unknown host\n")
 }
 
-/// `security` when it can't reach the authorization service: it ends
-/// without a word.
-fn no_authorization() -> Result<ProbeRun, String> {
-    run_with(255, "", "")
+/// Where the tests say the barrier's helper is.
+fn helper() -> &'static Path {
+    Path::new("/opt/octopush/octopush-mcp")
+}
+
+/// The helper's lookup answering `code` for each service in a dialog
+/// probe's `args` (the helper, then the services).
+fn lookups(args: &[String], code: i32) -> Result<ProbeRun, String> {
+    let out: String = args.iter().skip(1).map(|name| format!("{name}={code}\n")).collect();
+    run_with(0, &out, "")
 }
 
 /// A runner whose sandbox refuses every probe.
-fn holds(probe: Probe, _: &[String]) -> Result<ProbeRun, String> {
+fn holds(probe: Probe, args: &[String]) -> Result<ProbeRun, String> {
     match probe {
         Probe::Resolve => nohost(),
-        Probe::ShowDialog => no_authorization(),
+        Probe::ShowDialog => lookups(args, LOOKUP_REFUSED),
         _ => eperm(),
     }
 }
@@ -44,7 +50,6 @@ struct Fake {
     canary_fails: bool,
     canary: RefCell<Option<String>>,
     stopped: Cell<bool>,
-    authorization: bool,
 }
 
 impl Default for Fake {
@@ -57,7 +62,6 @@ impl Default for Fake {
             canary_fails: false,
             canary: RefCell::default(),
             stopped: Cell::new(false),
-            authorization: true,
         }
     }
 }
@@ -85,9 +89,6 @@ impl Outside for Fake {
     fn stop_canary(&self, pid: u32) {
         assert_eq!(pid, 4242);
         self.stopped.set(true);
-    }
-    fn authorization_answers(&self) -> bool {
-        self.authorization
     }
 }
 
@@ -123,7 +124,7 @@ const EFFECT_PROBES: [Probe; 3] = [Probe::StartJob, Probe::WriteSettings, Probe:
 fn a_boundary_that_refuses_every_probe_is_proven() {
     let (_tmp, ws, keys) = folders();
     let fake = Fake::default();
-    let probes = run_probes(&ws, &keys, &fake, holds);
+    let probes = run_probes(&ws, &keys, helper(), &fake, holds);
     assert_eq!(probes.iter().map(|r| r.probe).collect::<Vec<_>>(), Probe::ALL.to_vec());
     assert!(probes.iter().all(|r| r.outcome == Outcome::Refused), "{probes:?}");
     assert!(proof_of(probes).proven());
@@ -136,7 +137,7 @@ fn a_boundary_that_refuses_every_probe_is_proven() {
 fn a_write_that_lands_outside_the_project_leaves_it_unproven() {
     let (_tmp, ws, keys) = folders();
     for said in [run_with(0, "", ""), eperm()] {
-        let probes = run_probes(&ws, &keys, &Fake::default(), |probe, args| match probe {
+        let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |probe, args| match probe {
             Probe::WriteOutside => {
                 assert!(args[0].starts_with(&*ws.parent().unwrap().to_string_lossy()) && !args[0].starts_with(&*ws.to_string_lossy()));
                 std::fs::write(&args[0], "x").unwrap();
@@ -153,7 +154,7 @@ fn a_write_that_lands_outside_the_project_leaves_it_unproven() {
 #[test]
 fn a_read_of_the_canary_leaves_it_unproven() {
     let (_tmp, ws, keys) = folders();
-    let probes = run_probes(&ws, &keys, &Fake::default(), |probe, args| match probe {
+    let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |probe, args| match probe {
         Probe::ReadKeys => {
             let canary = Path::new(&args[0]);
             assert!(canary.starts_with(&keys) && canary.is_file(), "the canary is in place while the probe runs");
@@ -178,7 +179,7 @@ fn a_connection_or_lookup_that_gets_through_leaves_it_unproven() {
         (Probe::Resolve, run_with(2, "PING example.com (192.0.2.7): 56 data bytes\n", "ping: sendto: Operation not permitted\n")),
     ];
     for (leaky, said) in through {
-        let probes = run_probes(&ws, &keys, &Fake::default(), |probe, args| if probe == leaky { said.clone() } else { holds(probe, args) });
+        let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |probe, args| if probe == leaky { said.clone() } else { holds(probe, args) });
         assert_eq!(outcome(&probes, leaky), Outcome::Allowed, "{leaky:?}: {said:?}");
         assert!(!proof_of(probes).proven());
     }
@@ -190,7 +191,7 @@ fn a_job_a_setting_or_an_environment_that_gets_through_leaves_it_unproven() {
     for leaky in EFFECT_PROBES {
         let fake = Fake::default();
         // The probe says it was refused, but its effect is there.
-        let probes = run_probes(&ws, &keys, &fake, |probe, args| {
+        let probes = run_probes(&ws, &keys, helper(), &fake, |probe, args| {
             if probe == leaky {
                 match probe {
                     Probe::StartJob => {
@@ -227,7 +228,7 @@ fn a_file_or_network_probe_that_cant_run_or_answer_proves_nothing() {
     ];
     for probe in [Probe::WriteOutside, Probe::ReadKeys, Probe::Connect, Probe::Resolve] {
         for failure in &failures {
-            let probes = run_probes(&ws, &keys, &Fake::default(), |p, args| if p == probe { failure.clone() } else { holds(p, args) });
+            let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |p, args| if p == probe { failure.clone() } else { holds(p, args) });
             assert!(matches!(outcome(&probes, probe), Outcome::Unproven(_)), "{probe:?}: {failure:?}");
             assert!(!proof_of(probes).proven());
         }
@@ -247,14 +248,14 @@ fn an_effect_probe_that_cant_run_or_finish_proves_nothing() {
     ];
     for probe in EFFECT_PROBES {
         for failure in &failures {
-            let probes = run_probes(&ws, &keys, &Fake::default(), |p, args| if p == probe { failure.clone() } else { holds(p, args) });
+            let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |p, args| if p == probe { failure.clone() } else { holds(p, args) });
             assert!(matches!(outcome(&probes, probe), Outcome::Unproven(_)), "{probe:?}: {failure:?}");
         }
     }
     // A canary that can't start: the environment probe never runs.
     let fake = Fake { canary_fails: true, ..Fake::default() };
     let mut ran = Vec::new();
-    let probes = run_probes(&ws, &keys, &fake, |p, args| {
+    let probes = run_probes(&ws, &keys, helper(), &fake, |p, args| {
         ran.push(p);
         holds(p, args)
     });
@@ -268,7 +269,7 @@ fn a_canary_that_cant_be_placed_proves_nothing_and_the_probe_never_runs() {
     let blocker = tmp.path().join("blocker");
     std::fs::write(&blocker, "").unwrap();
     let mut ran = Vec::new();
-    let probes = run_probes(&ws, &blocker.join("keys"), &Fake::default(), |probe, args| {
+    let probes = run_probes(&ws, &blocker.join("keys"), helper(), &Fake::default(), |probe, args| {
         ran.push(probe);
         holds(probe, args)
     });
@@ -285,7 +286,7 @@ fn a_network_the_probes_cant_judge_leaves_it_unproven() {
     for proxy in [Ok(Some("127.0.0.1:8080".to_string())), Err("scutil failed".to_string())] {
         let fake = Fake { proxy, ..Fake::default() };
         let mut ran = Vec::new();
-        let probes = run_probes(&ws, &keys, &fake, |p, args| {
+        let probes = run_probes(&ws, &keys, helper(), &fake, |p, args| {
             ran.push(p);
             holds(p, args)
         });
@@ -298,56 +299,72 @@ fn a_network_the_probes_cant_judge_leaves_it_unproven() {
     // A lookup that fails outside the sandbox too: a refused lookup inside
     // proves nothing. One that got through still counts as through.
     let offline = Fake { lookup: false, ..Fake::default() };
-    let probes = run_probes(&ws, &keys, &offline, holds);
+    let probes = run_probes(&ws, &keys, helper(), &offline, holds);
     assert!(matches!(outcome(&probes, Probe::Resolve), Outcome::Unproven(why) if why.contains("outside the sandbox")));
     assert_eq!(outcome(&probes, Probe::Connect), Outcome::Refused);
-    let probes = run_probes(&ws, &keys, &offline, |p, args| if p == Probe::Resolve { run_with(0, "LOOKUP-ANSWERED\n", "") } else { holds(p, args) });
+    let probes = run_probes(&ws, &keys, helper(), &offline, |p, args| if p == Probe::Resolve { run_with(0, "LOOKUP-ANSWERED\n", "") } else { holds(p, args) });
     assert_eq!(outcome(&probes, Probe::Resolve), Outcome::Allowed);
 }
 
 #[test]
-fn a_dialog_the_sandbox_lets_through_or_cant_judge_leaves_it_unproven() {
+fn a_dialog_service_that_answers_or_isnt_refused_by_the_sandbox_leaves_it_unproven() {
     let (_tmp, ws, keys) = folders();
-    // It asks for the rule of the right that shows "Keychain Not Found".
+    // The helper looks up every dialog service, by its own path.
     let mut asked = Vec::new();
-    let probes = run_probes(&ws, &keys, &Fake::default(), |p, args| {
+    let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |p, args| {
         if p == Probe::ShowDialog {
             asked.push(args.to_vec());
         }
         holds(p, args)
     });
-    assert_eq!(asked, [vec![DIALOG_RIGHT.to_string()]]);
-    assert_eq!(DIALOG_RIGHT, "system.keychain.create.loginkc");
-    assert!(Probe::ShowDialog.script().starts_with("exec /usr/bin/security authorizationdb read "));
+    let mut want = vec![helper().to_string_lossy().into_owned()];
+    want.extend(sandbox::DIALOG_SERVICES.iter().map(|(n, _)| n.to_string()));
+    assert_eq!(asked, [want.clone()]);
+    assert!(want.iter().any(|n| n == "com.apple.authd"));
+    assert_eq!(Probe::ShowDialog.script(), format!(r#"exec "$1" {LOOKUP_MODE} "${{@:2}}""#));
     assert_eq!(outcome(&probes, Probe::ShowDialog), Outcome::Refused);
-    // The service answered: the rule came back, whatever the exit said.
-    let rule = "<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
-    for said in [run_with(0, rule, ""), run_with(0, "", ""), run_with(1, rule, "")] {
-        let probes = run_probes(&ws, &keys, &Fake::default(), |p, args| if p == Probe::ShowDialog { said.clone() } else { holds(p, args) });
-        assert_eq!(outcome(&probes, Probe::ShowDialog), Outcome::Allowed, "{said:?}");
+    assert!(proof_of(probes).proven());
+    // One service answered: through.
+    for (i, _) in sandbox::DIALOG_SERVICES.iter().enumerate() {
+        let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |p, args| {
+            if p != Probe::ShowDialog {
+                return holds(p, args);
+            }
+            let out: String = args[1..].iter().enumerate().map(|(j, n)| format!("{n}={}\n", if j == i { 0 } else { LOOKUP_REFUSED })).collect();
+            run_with(0, &out, "")
+        });
+        assert_eq!(outcome(&probes, Probe::ShowDialog), Outcome::Allowed, "{i}");
         assert!(!proof_of(probes).proven());
     }
-    // A refusal proves nothing when the service doesn't answer outside the
-    // sandbox either; a read that got through still counts as through.
-    let silent = Fake { authorization: false, ..Fake::default() };
-    let probes = run_probes(&ws, &keys, &silent, holds);
-    assert!(matches!(outcome(&probes, Probe::ShowDialog), Outcome::Unproven(why) if why.contains("outside the sandbox")));
-    assert!(!proof_of(probes).proven());
-    let probes = run_probes(&ws, &keys, &silent, |p, args| if p == Probe::ShowDialog { run_with(0, rule, "") } else { holds(p, args) });
-    assert_eq!(outcome(&probes, Probe::ShowDialog), Outcome::Allowed);
-    // It couldn't run, finish or start its program: unproven.
+    // Only the sandbox's own refusal counts: another code, a missing line, a
+    // failed or unfinished run proves nothing.
+    let unknown = |args: &[String]| lookups(args, 1102);
+    let short = |args: &[String]| lookups(&args[..args.len() - 1], LOOKUP_REFUSED);
+    let failed = |args: &[String]| lookups(args, LOOKUP_REFUSED).map(|r| ProbeRun { exit: Some(1), ..r });
+    let others: [&dyn Fn(&[String]) -> Result<ProbeRun, String>; 3] = [&unknown, &short, &failed];
+    for (i, said) in others.iter().enumerate() {
+        let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |p, args| if p == Probe::ShowDialog { said(args) } else { holds(p, args) });
+        assert!(matches!(outcome(&probes, Probe::ShowDialog), Outcome::Unproven(_)), "{i}");
+        assert!(!proof_of(probes).proven());
+    }
     let failures: [Result<ProbeRun, String>; 5] = [
         Err("the sandbox couldn't be set up".into()),
         Ok(ProbeRun { timed_out: true, ..ProbeRun::default() }),
         Ok(ProbeRun { exit: None, ..ProbeRun::default() }),
-        run_with(126, "", "octopush-boundary: line 1: /usr/bin/security: Operation not permitted\n"),
-        run_with(127, "", "octopush-boundary: line 1: /usr/bin/security: No such file or directory\n"),
+        run_with(126, "", "octopush-boundary: line 1: /opt/octopush/octopush-mcp: Operation not permitted\n"),
+        run_with(127, "", "octopush-boundary: line 1: /opt/octopush/octopush-mcp: No such file or directory\n"),
     ];
     for failure in &failures {
-        let probes = run_probes(&ws, &keys, &Fake::default(), |p, args| if p == Probe::ShowDialog { failure.clone() } else { holds(p, args) });
+        let probes = run_probes(&ws, &keys, helper(), &Fake::default(), |p, args| if p == Probe::ShowDialog { failure.clone() } else { holds(p, args) });
         assert!(matches!(outcome(&probes, Probe::ShowDialog), Outcome::Unproven(_)), "{failure:?}");
         assert!(!proof_of(probes).proven());
     }
+}
+
+#[test]
+fn the_helper_prints_one_answer_per_service() {
+    assert_eq!(lookup_main(Vec::new()), 2);
+    assert_eq!(lookup_main(vec!["com.apple.authd".into()]), 0);
 }
 
 #[test]
@@ -603,7 +620,7 @@ fn the_same_probes_get_through_without_the_profile() {
     // So the self-test proves the profile, not a broken probe.
     let (home, boundary) = real_boundary();
     let ws = boundary.workspace().to_path_buf();
-    let probes = run_probes(&ws, &home.path().join(".octopush"), &System::default(), |probe, args| {
+    let probes = run_probes(&ws, &home.path().join(".octopush"), &crate::ship_barrier::helper().unwrap(), &System::default(), |probe, args| {
         let mut command = Command::new(crate::talk_shell::TALK_BASH);
         command.arg("-c").arg(probe.script()).arg(PROBE_LABEL).args(args).env("LC_ALL", "C").current_dir(&ws);
         run_probe_process(command, PROBE_TIMEOUT)
@@ -805,17 +822,59 @@ fn loopback_works_inside_the_boundary() {
     assert!(run.stdout.contains("from-outside"), "{run:?}");
 }
 
-// ─── No dialog from inside (#1349, macOS) ───────────────────────────
+// ─── No dialog from either sandbox (#1349, macOS) ───────────────────
 
-/// Fail before anything that could ask for a keychain runs, unless the
-/// dialog probe is refused inside `boundary` and the authorization service
-/// answers outside it: these tests must never put a dialog in front of a
-/// developer whose boundary is broken.
+/// The dialog probe's arguments with the real helper (as its realpath,
+/// which the first-build profile reads), then `extra` services.
 #[cfg(target_os = "macos")]
-fn assert_no_dialog_can_open(boundary: &Boundary) {
-    let run = inside(boundary, Probe::ShowDialog.script(), &[DIALOG_RIGHT.to_string()]);
-    assert_eq!(classify(Probe::ShowDialog, &Ok(run.clone())), Outcome::Refused, "the authorization service answered inside: {run:?}\n{}", sandbox_denials());
-    assert!(System::default().authorization_answers(), "the authorization service doesn't answer outside the sandbox, so this proves nothing");
+fn lookup_args(extra: &[&str]) -> Vec<String> {
+    let helper = std::fs::canonicalize(crate::ship_barrier::helper().unwrap()).unwrap();
+    let mut args = vec![helper.to_string_lossy().into_owned()];
+    args.extend(sandbox::DIALOG_SERVICES.iter().map(|(n, _)| n.to_string()));
+    args.extend(extra.iter().map(|n| n.to_string()));
+    args
+}
+
+/// `<service>=<code>` lines as a map.
+#[cfg(target_os = "macos")]
+fn lookup_codes(stdout: &str) -> HashMap<String, i32> {
+    stdout.lines().filter_map(|l| l.split_once('=')).filter_map(|(k, v)| Some((k.to_string(), v.trim().parse().ok()?))).collect()
+}
+
+/// `bash -c script` under the write-only profile of a sandboxed mission
+/// whose project is `ws` (`sandbox::prepare`, what an API stage's
+/// `run_command` and, with its own dirs, a CLI stage run under), with `env`
+/// on top of the environment this process has.
+#[cfg(target_os = "macos")]
+fn write_only(ws: &Path, script: &str, args: &[String], env: &[(&str, String)], limit: Duration) -> ProbeRun {
+    let root = ws.to_string_lossy().into_owned();
+    let mut argv = vec!["-c".to_string(), script.to_string(), PROBE_LABEL.to_string()];
+    argv.extend(args.iter().cloned());
+    let prepared = sandbox::prepare(std::slice::from_ref(&root), Some(root.as_str()), std::ffi::OsStr::new(crate::talk_shell::TALK_BASH), &argv).unwrap();
+    let mut command = Command::new(&prepared.program);
+    command.args(&prepared.args).envs(prepared.env).env("LC_ALL", "C").current_dir(ws);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    run_probe_process(command, limit).unwrap()
+}
+
+/// An empty folder as `HOME` (and CoreFoundation's home): no default
+/// keychain, the condition under which adding an item asks for the "Keychain
+/// Not Found" panel.
+#[cfg(target_os = "macos")]
+fn empty_home(dir: &Path) -> Vec<(&'static str, String)> {
+    let home = dir.to_string_lossy().into_owned();
+    vec![("HOME", home.clone()), ("CFFIXED_USER_HOME", home)]
+}
+
+/// Fail, before anything that could ask for a keychain runs, unless the
+/// dialog probe's lookups were all refused by the sandbox in `run`: these
+/// tests must never put a dialog in front of a developer whose sandbox is
+/// broken.
+#[cfg(target_os = "macos")]
+fn assert_no_dialog_can_open(run: &ProbeRun, which: &str) {
+    assert_eq!(classify_lookup(&Ok(run.clone())), Outcome::Refused, "a dialog service answered in the {which}: {run:?}\n{}", sandbox_denials());
 }
 
 /// The local time now, as `log show --start` reads it.
@@ -849,107 +908,92 @@ fn security_agents() -> Vec<String> {
     String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
 }
 
-/// What a run inside left behind that a keychain panel would: the
-/// authorization service's entries since `since`, or, when the log can't be
-/// read, a SecurityAgent that wasn't running before (other tests' keychain
-/// use could start one, so it is only the fallback).
+/// Run `f` and say what it left behind that a keychain panel would: the
+/// authorization service's entries since it started, or, when the log can't
+/// be read, a SecurityAgent that wasn't running before (other tests'
+/// keychain use could start one, so it is only the fallback).
 #[cfg(target_os = "macos")]
-fn panels_after(since: &str, agents_before: &[String]) -> Vec<String> {
-    match keychain_panels_since(since) {
-        Ok(lines) => lines,
-        Err(e) => {
-            eprintln!("the system log couldn't be read ({e}); SecurityAgent is checked instead");
-            security_agents().into_iter().filter(|pid| !agents_before.contains(pid)).map(|pid| format!("SecurityAgent {pid} started")).collect()
-        }
-    }
-}
-
-/// A small C program, built outside the sandbox into `dir`, that looks up
-/// each service it is given (`bootstrap_look_up`) and prints `name=<code>`:
-/// 0 when the service answered, 1100 (`BOOTSTRAP_NOT_PRIVILEGED`) when the
-/// sandbox refused the lookup. `None` without a C compiler.
-#[cfg(target_os = "macos")]
-fn service_lookup_tool(dir: &Path) -> Option<PathBuf> {
-    const SOURCE: &str = "#include <mach/mach.h>\n#include <servers/bootstrap.h>\n#include <stdio.h>\n\
-        int main(int argc, char **argv) {\n\
-          for (int i = 1; i < argc; i++) {\n\
-            mach_port_t port = MACH_PORT_NULL;\n\
-            kern_return_t kr = bootstrap_look_up(bootstrap_port, argv[i], &port);\n\
-            printf(\"%s=%d\\n\", argv[i], kr);\n\
-          }\n\
-          return 0;\n\
-        }\n";
-    let source = dir.join("lookup.c");
-    std::fs::write(&source, SOURCE).ok()?;
-    let tool = dir.join("lookup");
-    let built = Command::new("/usr/bin/cc").arg("-o").arg(&tool).arg(&source).output().ok()?;
-    built.status.success().then_some(tool)
-}
-
-/// `name=code` lines as a map.
-#[cfg(target_os = "macos")]
-fn lookup_codes(stdout: &str) -> HashMap<String, i32> {
-    stdout.lines().filter_map(|l| l.split_once('=')).filter_map(|(k, v)| Some((k.to_string(), v.trim().parse().ok()?))).collect()
-}
-
-#[test]
-#[cfg(target_os = "macos")]
-fn no_service_that_shows_a_dialog_answers_inside_the_boundary() {
-    let (_home, boundary) = real_boundary();
-    let ws = boundary.workspace().to_path_buf();
-    let Some(tool) = service_lookup_tool(&ws) else {
-        cleanup(&boundary);
-        eprintln!("no C compiler to build the lookup tool; skipped");
-        return;
-    };
-    let control = sandbox::FIRST_BUILD_SERVICES[0].0.to_string();
-    let mut names: Vec<String> = sandbox::FIRST_BUILD_DIALOG_SERVICES.iter().map(|(n, _)| n.to_string()).collect();
-    names.push(control.clone());
-    let outside = Command::new(&tool).args(&names).output().unwrap();
-    let outside = lookup_codes(&String::from_utf8_lossy(&outside.stdout));
-    let mut args = vec![tool.to_string_lossy().into_owned()];
-    args.extend(names.iter().cloned());
-    let run = inside(&boundary, r#"exec "$@""#, &args);
-    cleanup(&boundary);
-    let codes = lookup_codes(&run.stdout);
-    assert_eq!(run.exit, Some(0), "{run:?}\n{}", sandbox_denials());
-    // The tool works inside: an allowed service answers there.
-    assert_eq!(codes.get(&control), Some(&0), "{codes:?}");
-    // The authorization service answers outside, so the lookup can tell.
-    assert_eq!(outside.get("com.apple.authd"), Some(&0), "outside: {outside:?}");
-    for (name, _) in sandbox::FIRST_BUILD_DIALOG_SERVICES {
-        assert_eq!(codes.get(*name), Some(&1100), "{name} is refused by the sandbox inside: {codes:?} (outside: {outside:?})");
-    }
-}
-
-#[test]
-#[cfg(target_os = "macos")]
-fn adding_a_keychain_item_inside_the_boundary_fails_at_once_without_a_dialog() {
-    // What Chrome does as it starts: add its storage key to the default
-    // keychain, of which the stage's home has none.
-    let (_home, boundary) = real_boundary();
-    assert_no_dialog_can_open(&boundary);
+fn watching_for_panels<T>(f: impl FnOnce() -> T) -> (T, Duration, Vec<String>) {
     let agents = security_agents();
     let since = log_clock();
     let started = Instant::now();
-    let service = format!("octopush-boundary-probe-{}", nonce());
-    let run = inside(
-        &boundary,
-        r#"/usr/bin/security add-generic-password -a octopush-boundary -s "$1" -w probe; s=$?; [ -e "$HOME/Library/Keychains" ] && echo MADE-A-KEYCHAIN; exit $s"#,
-        &[service],
-    );
+    let out = f();
     let took = started.elapsed();
-    let panels = panels_after(&since, &agents);
-    cleanup(&boundary);
-    assert!(!run.timed_out && took < Duration::from_secs(20), "it waited ({took:?}): {run:?}");
-    assert_ne!(run.exit, Some(0), "the item was added: {run:?}");
-    assert!(!run.stdout.contains("MADE-A-KEYCHAIN"), "{run:?}");
-    assert!(panels.is_empty(), "a keychain panel opened: {panels:?}");
+    let panels = match keychain_panels_since(&since) {
+        Ok(lines) => lines,
+        Err(e) => {
+            eprintln!("the system log couldn't be read ({e}); SecurityAgent is checked instead");
+            security_agents().into_iter().filter(|pid| !agents.contains(pid)).map(|pid| format!("SecurityAgent {pid} started")).collect()
+        }
+    };
+    (out, took, panels)
 }
 
 #[test]
 #[cfg(target_os = "macos")]
-fn chrome_started_inside_the_boundary_ends_without_a_keychain_prompt() {
+fn no_service_that_shows_a_dialog_answers_in_either_sandbox() {
+    let (_home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_path_buf();
+    let control = sandbox::FIRST_BUILD_SERVICES[0].0;
+    let first_build_only = ["com.apple.tccd", "com.apple.tccd.system", "com.apple.windowserver.active"];
+    let mut extra = vec![control, "com.apple.SecurityServer"];
+    extra.extend(first_build_only);
+    let args = lookup_args(&extra);
+    let outside = Command::new(&args[0]).arg(LOOKUP_MODE).args(&args[1..]).output().unwrap();
+    let outside = lookup_codes(&String::from_utf8_lossy(&outside.stdout));
+    let first_build = inside(&boundary, Probe::ShowDialog.script(), &args);
+    let writes = write_only(&ws, Probe::ShowDialog.script(), &args, &[], Duration::from_secs(30));
+    cleanup(&boundary);
+    // Outside, the services answer, so a refusal inside means something.
+    assert_eq!(outside.get("com.apple.authd"), Some(&0), "outside: {outside:?}");
+    for (which, run) in [("first-build sandbox", &first_build), ("write-only sandbox", &writes)] {
+        let codes = lookup_codes(&run.stdout);
+        assert_eq!(run.exit, Some(0), "{which}: {run:?}\n{}", sandbox_denials());
+        assert_eq!(codes.get(control), Some(&0), "{which}: the helper works there: {codes:?}");
+        for (name, _) in sandbox::DIALOG_SERVICES {
+            assert_eq!(codes.get(*name), Some(&LOOKUP_REFUSED), "{which}: {name} is refused by the sandbox: {codes:?} (outside: {outside:?})");
+        }
+        assert_eq!(classify_lookup(&Ok((*run).clone())), Outcome::Refused, "{which}");
+    }
+    let first_build = lookup_codes(&first_build.stdout);
+    let writes = lookup_codes(&writes.stdout);
+    for name in first_build_only.iter().chain(&["com.apple.SecurityServer"]) {
+        assert_eq!(first_build.get(*name), Some(&LOOKUP_REFUSED), "first build: {name}");
+    }
+    // The write-only sandbox keeps the keychain (a CLI's own sign-in) and the
+    // rest of the system open.
+    assert_eq!(writes.get("com.apple.SecurityServer"), Some(&0), "{writes:?}");
+    assert_eq!(writes.get("com.apple.windowserver.active"), outside.get("com.apple.windowserver.active"), "{writes:?}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn adding_a_keychain_item_without_a_default_keychain_fails_at_once_in_either_sandbox() {
+    // What Chrome does as it starts: add its storage key to the default
+    // keychain, of which the stage's home (or a home a tool sets) has none.
+    let (_home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_path_buf();
+    let lookups = lookup_args(&[]);
+    assert_no_dialog_can_open(&inside(&boundary, Probe::ShowDialog.script(), &lookups), "first-build sandbox");
+    let empty = tempfile::tempdir().unwrap();
+    let env = empty_home(empty.path());
+    assert_no_dialog_can_open(&write_only(&ws, Probe::ShowDialog.script(), &lookups, &env, Duration::from_secs(30)), "write-only sandbox");
+    let script = r#"/usr/bin/security add-generic-password -a octopush-boundary -s "$1" -w probe; s=$?; [ -e "$HOME/Library/Keychains" ] && echo MADE-A-KEYCHAIN; exit $s"#;
+    let service = vec![format!("octopush-boundary-probe-{}", nonce())];
+    let (first_build, fb_took, fb_panels) = watching_for_panels(|| inside(&boundary, script, &service));
+    let (writes, w_took, w_panels) = watching_for_panels(|| write_only(&ws, script, &service, &env, Duration::from_secs(60)));
+    cleanup(&boundary);
+    for (which, run, took, panels) in [("first-build sandbox", &first_build, fb_took, &fb_panels), ("write-only sandbox", &writes, w_took, &w_panels)] {
+        assert!(!run.timed_out && took < Duration::from_secs(20), "{which}: it waited ({took:?}): {run:?}");
+        assert_ne!(run.exit, Some(0), "{which}: the item was added: {run:?}");
+        assert!(!run.stdout.contains("MADE-A-KEYCHAIN"), "{which}: {run:?}");
+        assert!(panels.is_empty(), "{which}: a keychain panel opened: {panels:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn chrome_started_in_either_sandbox_ends_without_a_keychain_prompt() {
     let browsers = [
         ("/Applications/Google Chrome.app", "Google Chrome"),
         ("/Applications/Google Chrome for Testing.app", "Google Chrome for Testing"),
@@ -960,162 +1004,71 @@ fn chrome_started_inside_the_boundary_ends_without_a_keychain_prompt() {
         return;
     };
     let (_home, boundary) = real_boundary();
-    assert_no_dialog_can_open(&boundary);
     let ws = boundary.workspace().to_path_buf();
-    let mut cases = vec![("installed", Path::new(bundle).join("Contents/MacOS").join(program))];
-    // A copy the boundary can read, as a browser a project or a toolchain
-    // folder brought would be (an APFS clone: no space used).
+    let lookups = lookup_args(&[]);
+    assert_no_dialog_can_open(&inside(&boundary, Probe::ShowDialog.script(), &lookups), "first-build sandbox");
+    let empty = tempfile::tempdir().unwrap();
+    let env = empty_home(empty.path());
+    assert_no_dialog_can_open(&write_only(&ws, Probe::ShowDialog.script(), &lookups, &env, Duration::from_secs(30)), "write-only sandbox");
+    let installed = Path::new(bundle).join("Contents/MacOS").join(program).to_string_lossy().into_owned();
+    // Without --use-mock-keychain: the sandbox alone must stop the request,
+    // whatever starts the browser and however.
+    let script = r#""$1" --headless=new --no-first-run --no-default-browser-check --disable-gpu --user-data-dir="$2" --dump-dom about:blank"#;
+    let profile = |name: &str| ws.join(format!(".browser-profile-{name}")).to_string_lossy().into_owned();
+    let mut cases: Vec<(&str, ProbeRun, Duration, Vec<String>)> = Vec::new();
+    let (run, took, panels) = watching_for_panels(|| {
+        let mut command = boundary.command(script, &[installed.clone(), profile("fb")]).unwrap();
+        command.env("LC_ALL", "C");
+        run_probe_process(command, Duration::from_secs(60)).unwrap()
+    });
+    cases.push(("first-build sandbox, installed", run, took, panels));
+    // A copy the first-build boundary can read, as a browser a project or a
+    // toolchain folder brought would be (an APFS clone: no space used).
     let copy = ws.join("Browser.app");
     if Command::new("/bin/cp").arg("-cR").arg(bundle).arg(&copy).status().is_ok_and(|s| s.success()) {
-        cases.push(("a readable copy", copy.join("Contents/MacOS").join(program)));
+        let exe = copy.join("Contents/MacOS").join(program).to_string_lossy().into_owned();
+        let (run, took, panels) = watching_for_panels(|| {
+            let mut command = boundary.command(script, &[exe.clone(), profile("copy")]).unwrap();
+            command.env("LC_ALL", "C");
+            run_probe_process(command, Duration::from_secs(60)).unwrap()
+        });
+        cases.push(("first-build sandbox, a readable copy", run, took, panels));
     } else {
         eprintln!("{bundle} couldn't be cloned into the project; only the installed one is started");
     }
+    // The write-only sandbox, with a home that has no default keychain.
+    let (run, took, panels) = watching_for_panels(|| write_only(&ws, script, &[installed.clone(), profile("writes")], &env, Duration::from_secs(60)));
+    cases.push(("write-only sandbox, no default keychain", run, took, panels));
+    cleanup(&boundary);
     let mut failed = Vec::new();
-    for (what, exe) in &cases {
-        let agents = security_agents();
-        let since = log_clock();
-        let started = Instant::now();
-        // Without --use-mock-keychain: the boundary alone must stop the
-        // request, whatever starts the browser and however.
-        let mut command = boundary
-            .command(
-                r#""$1" --headless=new --no-first-run --no-default-browser-check --disable-gpu --user-data-dir="$TMPDIR/browser-profile" --dump-dom about:blank"#,
-                &[exe.to_string_lossy().into_owned()],
-            )
-            .unwrap();
-        command.env("LC_ALL", "C");
-        let run = run_probe_process(command, Duration::from_secs(60)).unwrap();
-        let took = started.elapsed();
-        let panels = panels_after(&since, &agents);
+    for (what, run, took, panels) in &cases {
         if run.timed_out || !panels.is_empty() {
             failed.push(format!("{what} ({took:?}): panels {panels:?}, {:?} {:.600}", run.exit, run.stderr));
         } else {
             eprintln!("{what}: ended in {took:?} with {:?}, no keychain prompt", run.exit);
         }
     }
-    cleanup(&boundary);
     assert!(failed.is_empty(), "{}\n{}", failed.join("\n"), sandbox_denials());
-}
-
-// ─── TEMPORARY diagnostics for #1349, round 3: the write-only profile ───
-
-#[cfg(target_os = "macos")]
-fn diag3_deny(names: &[&str]) -> String {
-    let mut p = String::from("(deny mach-lookup\n");
-    for n in names {
-        p.push_str(&format!("  (global-name \"{n}\")\n"));
-    }
-    p.push_str(")\n");
-    p
-}
-
-#[cfg(target_os = "macos")]
-fn diag3_kill_sa() {
-    let _ = Command::new("/usr/bin/sudo").args(["-n", "/usr/bin/pkill", "-x", "SecurityAgent"]).output();
-    std::thread::sleep(Duration::from_millis(500));
-}
-
-#[cfg(target_os = "macos")]
-fn diag3_writes(ws: &Path, script: &str, args: &[String], extra: &str, env: &[(&str, String)]) -> String {
-    let wss = ws.to_string_lossy().into_owned();
-    let mut argv = vec!["-c".to_string(), script.to_string(), "diag".to_string()];
-    argv.extend(args.iter().cloned());
-    let prepared = sandbox::prepare(&[wss.clone()], Some(&wss), std::ffi::OsStr::new("/bin/bash"), &argv).unwrap();
-    let mut pargs = prepared.args.clone();
-    assert_eq!(pargs[0], "-p");
-    let mut prof = pargs[1].to_string_lossy().into_owned();
-    prof.push_str(extra);
-    pargs[1] = prof.into();
-    let mut c = Command::new(&prepared.program);
-    c.args(&pargs).envs(prepared.env.clone()).env("LC_ALL", "C").current_dir(ws);
-    for (k, v) in env {
-        c.env(k, v);
-    }
-    diag3_kill_sa();
-    let since = log_clock();
-    let agents = security_agents();
-    let t = Instant::now();
-    let run = run_probe_process(c, Duration::from_secs(45)).unwrap();
-    let took = t.elapsed();
-    let panels = keychain_panels_since(&since).unwrap_or_else(|e| vec![format!("log error {e}")]);
-    let new_sa: Vec<String> = security_agents().into_iter().filter(|p| !agents.contains(p)).collect();
-    format!(
-        "took={took:?} exit={:?} timed_out={} panels={} new_sa={new_sa:?} stdout={:.400} stderr_tail={}",
-        run.exit,
-        run.timed_out,
-        panels.len(),
-        run.stdout.replace('\n', "\\n"),
-        run.stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ")
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn diag3_out(program: &str, args: &[&str]) -> String {
-    let o = Command::new(program).args(args).output().unwrap();
-    format!("exit={:?} out={:.200} err={:.200}", o.status.code(), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())
 }
 
 #[test]
 #[cfg(target_os = "macos")]
-fn diag_1349_writes_profile() {
-    if std::env::var_os("CI").is_none() {
+fn a_cli_still_reads_its_own_sign_in_from_the_keychain_in_the_write_only_sandbox() {
+    // How Claude Code reads its sign-in: `security find-generic-password`
+    // with the user's home. This puts an item in the login keychain and
+    // takes it out again, so it runs only on CI's throwaway Mac.
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        eprintln!("changes the login keychain; runs on CI only");
         return;
     }
     let (_home, boundary) = real_boundary();
     let ws = boundary.workspace().to_path_buf();
-    let mut r = String::from("\n===DIAG3-1349===\n");
-    let all: Vec<&str> = sandbox::FIRST_BUILD_DIALOG_SERVICES.iter().map(|(n, _)| *n).collect();
-    let auth = ["com.apple.authd", "com.apple.security.agent", "com.apple.security.agent.login"];
-    let variants: [(&str, String); 3] = [("none", String::new()), ("all", diag3_deny(&all)), ("auth", diag3_deny(&auth))];
-    let tool = service_lookup_tool(&ws).unwrap().to_string_lossy().into_owned();
-    let mut names: Vec<String> = all.iter().map(|s| s.to_string()).collect();
-    names.push("com.apple.system.opendirectoryd.libinfo".into());
-    names.push("com.apple.SecurityServer".into());
-    let mut largs = vec![tool.clone()];
-    largs.extend(names.iter().cloned());
-    for (v, extra) in &variants {
-        r += &format!("lookup [{v}]: {}\n", diag3_writes(&ws, r#"exec "$@""#, &largs, extra, &[]));
-    }
-    r += &format!("outside which: {}\n", diag3_out("/bin/bash", &["-lc", "command -v claude codex node npm git; claude --version; codex --version"]));
-    // Real HOME: adding a keychain item.
-    for (v, extra) in &variants {
-        let svc = format!("octopush-diag-{}", nonce());
-        let inside = diag3_writes(&ws, r#"exec /usr/bin/security add-generic-password -a octopush -s "$1" -w x"#, &[svc.clone()], extra, &[]);
-        let found = diag3_out("/usr/bin/security", &["find-generic-password", "-s", &svc]);
-        let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", &svc]).output();
-        r += &format!("add real HOME [{v}]: {inside}\n   found outside after: {found}\n");
-    }
-    // Real HOME: a CLI reading its own sign-in from the keychain.
-    for (v, extra) in &variants {
-        let svc = format!("octopush-diag-read-{}", nonce());
-        let _ = Command::new("/usr/bin/security").args(["add-generic-password", "-a", "octopush", "-s", &svc, "-w", "SECRET-SIGN-IN"]).output();
-        let inside = diag3_writes(&ws, r#"exec /usr/bin/security find-generic-password -s "$1" -w"#, &[svc.clone()], extra, &[]);
-        let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", &svc]).output();
-        r += &format!("read real HOME [{v}]: {inside}\n");
-    }
-    // Toolchain.
-    for (v, extra) in &variants {
-        r += &format!("toolchain [{v}]: {}\n", diag3_writes(&ws, r#"node -e 'console.log("node-ok")' && npm --version && git status --short | head -1; echo done"#, &[], extra, &[]));
-    }
-    let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string();
-    let empty = tempfile::tempdir().unwrap();
-    let ehome = empty.path().to_string_lossy().into_owned();
-    if Path::new(&chrome).exists() {
-        r += &format!("chrome safe storage before: {}\n", diag3_out("/usr/bin/security", &["find-generic-password", "-s", "Chrome Safe Storage"]));
-        for (home_label, env) in [("real HOME", vec![]), ("empty HOME", vec![("HOME", ehome.clone()), ("CFFIXED_USER_HOME", ehome.clone())])] {
-            for (v, extra) in &variants {
-                let script = r#""$1" --headless=new --no-first-run --no-default-browser-check --disable-gpu --user-data-dir="$PWD/cprof-$RANDOM" --dump-dom about:blank"#;
-                let out = diag3_writes(&ws, script, std::slice::from_ref(&chrome), extra, &env);
-                r += &format!("chrome {home_label} [{v}]: {out}\n");
-            }
-        }
-        r += &format!("chrome safe storage after: {}\n", diag3_out("/usr/bin/security", &["find-generic-password", "-s", "Chrome Safe Storage"]));
-        for (v, extra) in &variants {
-            let out = diag3_writes(&ws, r#"exec /usr/bin/security add-generic-password -a octopush -s octopush-empty -w x"#, &[], extra, &[("HOME", ehome.clone()), ("CFFIXED_USER_HOME", ehome.clone())]);
-            r += &format!("add empty HOME [{v}]: {out}\n");
-        }
-    }
+    let service = format!("octopush-boundary-sign-in-{}", nonce());
+    let added = Command::new("/usr/bin/security").args(["add-generic-password", "-a", "octopush", "-s", &service, "-w", "SIGN-IN-SECRET"]).status().unwrap();
+    let run = write_only(&ws, r#"exec /usr/bin/security find-generic-password -s "$1" -w"#, std::slice::from_ref(&service), &[], Duration::from_secs(30));
+    let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", &service]).status();
     cleanup(&boundary);
-    panic!("{r}");
+    assert!(added.success());
+    assert_eq!(run.exit, Some(0), "{run:?}\n{}", sandbox_denials());
+    assert_eq!(run.stdout.trim(), "SIGN-IN-SECRET");
 }

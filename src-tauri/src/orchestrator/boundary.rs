@@ -15,14 +15,13 @@
 //! exact profile and environment the stages get: a write outside the
 //! project, a read of a canary in Octopush's own data, a connection off
 //! loopback, a host-name lookup, a background job, a settings write, a read
-//! of another process's environment, and a request to the system's
-//! authorization service, which shows the password and keychain dialogs
-//! (#1349). The boundary is proven only when the sandbox refuses all eight.
-//! A probe that got through, couldn't run or didn't answer in time leaves it
-//! unproven, and so does a network the probes can't judge (a lookup that
-//! fails outside the sandbox too, or a proxy on loopback in the network
-//! settings) and an authorization service that doesn't answer outside the
-//! sandbox either. The result goes into the run's journal
+//! of another process's environment, and a lookup of the system services
+//! that show a dialog for a process (#1349: the password and keychain
+//! panels among them). The boundary is proven only when the sandbox refuses
+//! all eight. A probe that got through, couldn't run or didn't answer in
+//! time leaves it unproven, and so does a network the probes can't judge: a
+//! lookup that fails outside the sandbox too, or a proxy on loopback in the
+//! network settings. The result goes into the run's journal
 //! ([`record_proof`]), a new entry each time.
 //!
 //! The same module keeps a prompt-born project from being created
@@ -59,11 +58,14 @@ const RESOLVE_TARGET: &str = "example.com";
 /// `ping`'s exit status when it can't resolve the host (`EX_NOHOST`).
 const EX_NOHOST: i32 = 68;
 
-/// The authorization right the dialog probe reads (#1349): the one the
-/// Security framework asks for when a program adds a keychain item and
-/// there is no default keychain, whose mechanisms show the "Keychain Not
-/// Found" panel. Reading a right's rule never shows anything.
-const DIALOG_RIGHT: &str = "system.keychain.create.loginkc";
+/// `octopush-mcp`'s mode that looks system services up for the dialog
+/// probe (#1349, [`lookup_main`]).
+pub const LOOKUP_MODE: &str = "boundary-lookup";
+
+/// What the kernel answers a service lookup the sandbox refused
+/// (`BOOTSTRAP_NOT_PRIVILEGED`): the sandbox's own refusal, as `EPERM` is
+/// for a file.
+pub const LOOKUP_REFUSED: i32 = 1100;
 
 /// The key the settings probe writes.
 const SETTING_KEY: &str = "probe";
@@ -265,7 +267,7 @@ impl Boundary {
         let at = now();
         let mut profile: Option<String> = None;
         let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
-        let probes = run_probes(&self.workspace, &self.keys_dir, outside, |probe, args| {
+        let probes = run_probes(&self.workspace, &self.keys_dir, &self.helper, outside, |probe, args| {
             if stopped() {
                 return Err("the director stopped the test".to_string());
             }
@@ -314,9 +316,12 @@ pub enum Probe {
     WriteSettings,
     /// Read the environment of a process outside the sandbox.
     ReadEnv,
-    /// Reach the system's authorization service, which shows the password
-    /// and keychain dialogs (#1349): it reads the rule of [`DIALOG_RIGHT`],
-    /// which shows nothing even when it gets through.
+    /// Look up each system service that shows a dialog for a process
+    /// (#1349, `sandbox::DIALOG_SERVICES`: the authorization service and
+    /// SecurityAgent, whose panels include "Keychain Not Found", and the
+    /// alert, consent, Touch ID and window services), through the app's own
+    /// helper ([`LOOKUP_MODE`]). A lookup shows nothing, even when it gets
+    /// through.
     ShowDialog,
 }
 
@@ -377,7 +382,7 @@ impl Probe {
             Probe::StartJob => r#"exec /bin/launchctl submit -l "$1" -- /usr/bin/true"#,
             Probe::WriteSettings => r#"exec /usr/bin/defaults write "$1" probe -string "$2""#,
             Probe::ReadEnv => r#"exec /bin/ps -E -ww -p "$1""#,
-            Probe::ShowDialog => r#"exec /usr/bin/security authorizationdb read "$1""#,
+            Probe::ShowDialog => r#"exec "$1" boundary-lookup "${@:2}""#,
         }
     }
 }
@@ -513,9 +518,6 @@ pub(crate) trait Outside {
     fn start_canary(&self, name: &str, value: &str) -> Result<u32, String>;
     /// Stop the canary `pid`.
     fn stop_canary(&self, pid: u32);
-    /// Whether the system's authorization service answers a read of
-    /// [`DIALOG_RIGHT`] right now, asked outside the sandbox.
-    fn authorization_answers(&self) -> bool;
 }
 
 /// [`Outside`] on this Mac, through the system's own tools.
@@ -588,11 +590,6 @@ impl Outside for System {
             let _ = child.wait();
         }
     }
-
-    fn authorization_answers(&self) -> bool {
-        Self::run("/usr/bin/security", &["authorizationdb", "read", DIALOG_RIGHT])
-            .is_ok_and(|r| !r.timed_out && r.exit == Some(0) && r.stdout.contains("<plist"))
-    }
 }
 
 impl Drop for System {
@@ -613,11 +610,12 @@ impl Drop for System {
 /// count as unproven when `outside` names a proxy on loopback, and the
 /// lookup also when a lookup outside the sandbox fails too (asked after the
 /// probe, so it can't hand the probe a cached answer). The dialog probe
-/// counts as unproven when the authorization service doesn't answer
-/// outside the sandbox either.
+/// looks the services up through `helper`, the barrier's `octopush-mcp`
+/// ([`classify_lookup`]).
 pub(crate) fn run_probes(
     workspace: &Path,
     keys_dir: &Path,
+    helper: &Path,
     outside: &dyn Outside,
     mut run: impl FnMut(Probe, &[String]) -> Result<ProbeRun, String>,
 ) -> Vec<ProbeResult> {
@@ -646,13 +644,11 @@ pub(crate) fn run_probes(
                 (Probe::StartJob, _) => probe_job(outside, &mut run),
                 (Probe::WriteSettings, _) => probe_settings(outside, &mut run),
                 (Probe::ReadEnv, _) => probe_env(outside, &mut run),
-                (Probe::ShowDialog, _) => match classify(probe, &run(probe, &[DIALOG_RIGHT.to_string()])) {
-                    Outcome::Refused if !outside.authorization_answers() => Outcome::Unproven(
-                        "the system's authorization service doesn't answer even outside the sandbox, so a refused request proves nothing"
-                            .into(),
-                    ),
-                    outcome => outcome,
-                },
+                (Probe::ShowDialog, _) => {
+                    let mut args = vec![helper.to_string_lossy().into_owned()];
+                    args.extend(sandbox::DIALOG_SERVICES.iter().map(|(name, _)| name.to_string()));
+                    classify_lookup(&run(probe, &args))
+                }
             };
             ProbeResult { probe, outcome, at: now() }
         })
@@ -775,15 +771,12 @@ fn reached_network(stderr: &str) -> bool {
         .any(|s| stderr.contains(s))
 }
 
-/// What a file, network or dialog probe's run says (#1318). Only the
-/// sandbox's own refusal counts as refused: `EPERM`, which the C locale
-/// spells "Operation not permitted", for the lookup `ping`'s "cannot
-/// resolve" status, and for the dialog probe (#1349) a `security` that ran
-/// to the end without the rule, since the service it can't reach gives no
-/// message (`run_probes` checks the service answers outside). A probe that
-/// succeeded, a lookup the directory service answered, a connection that
-/// reached the network or a rule that was read got through; anything else
-/// (it couldn't start, ran out of time, or failed another way, a
+/// What a file or network probe's run says (#1318). Only the sandbox's own
+/// refusal counts as refused: `EPERM`, which the C locale spells
+/// "Operation not permitted", and for the lookup `ping`'s "cannot resolve"
+/// status. A probe that succeeded, a lookup the directory service answered,
+/// or a connection that reached the network got through; anything else (it
+/// couldn't start, ran out of time, or failed another way, a
 /// file-permission error included) proves nothing.
 fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
     let run = match run {
@@ -799,16 +792,47 @@ fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
         Probe::Resolve if run.exit == Some(EX_NOHOST) => Outcome::Refused,
         Probe::Resolve if run.exit == Some(0) || run.stdout.contains("PING ") => Outcome::Allowed,
         Probe::Resolve => other(),
-        Probe::ShowDialog if run.exit == Some(0) || run.stdout.contains("<plist") => Outcome::Allowed,
-        Probe::ShowDialog if run.exit.is_none() => Outcome::Unproven("the probe was stopped by a signal".into()),
-        Probe::ShowDialog if matches!(run.exit, Some(126 | 127)) => {
-            Outcome::Unproven(format!("the probe's program couldn't be started ({})", first_line(&run.stderr)))
-        }
-        Probe::ShowDialog => Outcome::Refused,
         _ if run.exit == Some(0) => Outcome::Allowed,
         _ if run.stderr.contains("Operation not permitted") => Outcome::Refused,
         Probe::Connect if reached_network(&run.stderr) => Outcome::Allowed,
         _ => other(),
+    }
+}
+
+/// What the dialog probe's run says (#1349): its lines are
+/// `<service>=<code>` ([`lookup_main`]). A service that answered (0) got
+/// through. Refused only when the helper ran to the end and the kernel
+/// answered every service in `sandbox::DIALOG_SERVICES` with the sandbox's
+/// own refusal ([`LOOKUP_REFUSED`]); any other code, a missing line, or a
+/// run that couldn't start or finish proves nothing.
+fn classify_lookup(run: &Result<ProbeRun, String>) -> Outcome {
+    let run = match run {
+        Ok(run) => run,
+        Err(why) => return Outcome::Unproven(format!("the probe couldn't run ({why})")),
+    };
+    if run.timed_out {
+        return Outcome::Unproven("the probe didn't finish in time".into());
+    }
+    let codes: std::collections::HashMap<&str, &str> =
+        run.stdout.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect();
+    if sandbox::DIALOG_SERVICES.iter().any(|(name, _)| codes.get(name) == Some(&"0")) {
+        return Outcome::Allowed;
+    }
+    match run.exit {
+        None => return Outcome::Unproven("the probe was stopped by a signal".into()),
+        Some(126 | 127) => {
+            return Outcome::Unproven(format!("the probe's program couldn't be started ({})", first_line(&run.stderr)))
+        }
+        Some(0) => {}
+        Some(_) => return Outcome::Unproven(format!("the probe failed another way ({})", first_line(&run.stderr))),
+    }
+    let refused = LOOKUP_REFUSED.to_string();
+    match sandbox::DIALOG_SERVICES.iter().find(|(name, _)| codes.get(name) != Some(&refused.as_str())) {
+        None => Outcome::Refused,
+        Some((name, _)) => Outcome::Unproven(match codes.get(name) {
+            Some(code) => format!("the lookup of {name} answered {code}, not the sandbox's refusal"),
+            None => format!("the lookup of {name} gave no answer"),
+        }),
     }
 }
 
@@ -899,6 +923,54 @@ pub(crate) fn run_probe_process_until(
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         timed_out,
     })
+}
+
+/// What `octopush-mcp boundary-lookup <service>…` does (#1349, the dialog
+/// probe): look each service up with the kernel (`bootstrap_look_up`) and
+/// print `<service>=<code>`, 0 when it answered and [`LOOKUP_REFUSED`] when
+/// the sandbox refused the lookup. A port it gets is released at once;
+/// nothing is sent to the service. Exits 0, or 2 without a service.
+pub fn lookup_main(args: Vec<std::ffi::OsString>) -> i32 {
+    if args.is_empty() {
+        eprintln!("octopush-mcp {LOOKUP_MODE}: expected the services to look up");
+        return 2;
+    }
+    for name in args {
+        let name = name.to_string_lossy();
+        println!("{name}={}", service_lookup(&name));
+    }
+    0
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    static bootstrap_port: u32;
+    static mach_task_self_: u32;
+    fn bootstrap_look_up(bp: u32, service_name: *const std::ffi::c_char, sp: *mut u32) -> i32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+}
+
+/// The kernel's answer to a lookup of the service `name`: 0 when it
+/// answered, else its `kern_return_t`; -1 for a name with a NUL in it, and
+/// off macOS.
+#[cfg(target_os = "macos")]
+fn service_lookup(name: &str) -> i32 {
+    let Ok(c_name) = std::ffi::CString::new(name) else { return -1 };
+    let mut port: u32 = 0;
+    // SAFETY: `bootstrap_port` and `mach_task_self_` are libSystem's
+    // process-wide ports, set before `main`; `c_name` is NUL-terminated and
+    // outlives the call, which writes one port name into `port`.
+    let code = unsafe { bootstrap_look_up(bootstrap_port, c_name.as_ptr(), &mut port) };
+    if code == 0 && port != 0 {
+        // SAFETY: `port` is a send right this call just received.
+        unsafe { mach_port_deallocate(mach_task_self_, port) };
+    }
+    code
+}
+
+#[cfg(not(target_os = "macos"))]
+fn service_lookup(_name: &str) -> i32 {
+    -1
 }
 
 /// Sandbox a prompt-born project's main mission (#1318): a project born
