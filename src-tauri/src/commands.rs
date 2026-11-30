@@ -3188,6 +3188,36 @@ pub async fn end_first_build(orch: State<'_, Arc<Orchestrator>>, run_id: String)
     orch.end_first_build(&run_id, None, crate::orchestrator::first_build::STEP_BY_STEP)
 }
 
+/// Raise a run's budget (#1318, B4: the budget park's **Raise it to … and
+/// continue**). The caller then approves the parked stage, as any budget
+/// park continues.
+#[tauri::command]
+pub async fn raise_run_budget(state: State<'_, AppState>, run_id: String, budget_usd: f64) -> AppResult<()> {
+    let db = state.db.lock();
+    raise_run_budget_in(&db, &run_id, budget_usd)
+}
+
+/// [`raise_run_budget`]'s rule: only upward, to an amount above zero, and
+/// never on a run that ended. The reason is the error.
+pub(crate) fn raise_run_budget_in(db: &crate::db::Db, run_id: &str, budget_usd: f64) -> AppResult<()> {
+    let run = db.get_run(run_id)?.ok_or_else(|| AppError::Other("The run wasn't found.".into()))?;
+    if matches!(run.status.as_str(), "completed" | "aborted") {
+        return Err(AppError::Other("This run has ended, so its budget stays as it was.".into()));
+    }
+    if !budget_usd.is_finite() || budget_usd <= 0.0 {
+        return Err(AppError::Other("A budget is an amount above zero.".into()));
+    }
+    if let Some(current) = run.budget_usd {
+        if budget_usd <= current {
+            return Err(AppError::Other(format!(
+                "The new budget has to be more than {}.",
+                crate::token_engine::format_usd(current)
+            )));
+        }
+    }
+    db.set_run_budget(run_id, Some(budget_usd))
+}
+
 #[tauri::command]
 pub async fn start_run(
     state: State<'_, AppState>,
@@ -3205,7 +3235,7 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with) = {
+    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with, earlier_loops) = {
         let db = state.db.lock();
         let run = db.get_run(&run_id)?;
         let first_build = match &run {
@@ -3231,6 +3261,7 @@ pub async fn get_run(
             first_build,
             if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
             ends_with,
+            if first_build { crate::orchestrator::first_build::earlier_loops(&db, &run_id) } else { 0 },
         )
     };
     // Flag stages whose model has no price (resolved after the DB lock), and
@@ -3295,6 +3326,7 @@ pub async fn get_run(
         "boundaryProof": tally.proof,
         "projectFiles": project_files,
         "endsWith": ends_with,
+        "earlierLoops": earlier_loops,
     }))
 }
 

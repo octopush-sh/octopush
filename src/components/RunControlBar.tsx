@@ -1,9 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Ban, RotateCcw, ChevronRight, Hourglass } from "lucide-react";
 import type { Run, RunStage } from "../lib/ipc";
 import { isTerminalRun, isTransientHalt } from "../lib/runStatus";
 import { labelForRole, stageTitle } from "../lib/stageMeta";
-import { FIRST_BUILD_IDLE_LINE, filesExist } from "../lib/firstBuild";
+import {
+  budgetLeft,
+  budgetSpentLine,
+  changesFeedback,
+  FIRST_BUILD_IDLE_LINE,
+  filesExist,
+  finalLine,
+  isBudgetPark,
+  isUnreachable,
+  providerOf,
+  raisedBudget,
+  strictAmount,
+} from "../lib/firstBuild";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { Stepper } from "./controls/Stepper";
@@ -19,6 +31,38 @@ import { useGateComments } from "../stores/gateCommentsStore";
 interface LoopState {
   iteration: number;
   max: number;
+}
+
+/** The end of a First build (#1318, B4): what its last gate, its budget
+ *  stop and its offline halt need. Set for any run of the First build crew,
+ *  its posture held or not. */
+export interface FirstBuildEnd {
+  /** The run's stages: its last is the one gate. */
+  stages: RunStage[];
+  /** It ran on its own: the line reads `First build`, else `Build`. */
+  onItsOwn: boolean;
+  /** Decisions it made on its own, for the line. */
+  autoDecisions: number;
+  /** Review loops from rounds since sent back, for the line. */
+  earlierLoops?: number;
+  /** The reviewer's open notes, offered as toggles in **Ask for changes**. */
+  reviewerNotes: string[];
+  /** What a round of changes usually costs, when it can be priced. */
+  roundEstimate: { low: number; high: number } | null;
+  /** **Keep it**: approve the last gate. */
+  onKeep: () => void;
+  /** **Send it back to the crew**, with the note. */
+  onSendBack: (feedback: string) => void;
+  /** Raise the budget; resolves whether it was raised. */
+  onRaiseBudget: (usd: number) => Promise<boolean>;
+  /** Raise the budget, then begin the stage the budget stopped. */
+  onRaiseAndContinue: (usd: number) => void;
+  /** **Stop and look at what exists**: the result card, on what exists. */
+  onStopAndLook: () => void;
+  /** The result card is open on what exists. */
+  looking: boolean;
+  /** **Keep what exists**: end the build here, its files kept. */
+  onKeepWhatExists: () => void;
 }
 
 /** A First build that still runs on its own (#1318): what its bars need. */
@@ -45,6 +89,8 @@ interface Props {
   /** A First build whose boundary couldn't be proven, parked before any
    *  stage started (#1318): its bar begins it step by step. */
   firstBuildUnproven?: boolean;
+  /** Set for a run of the First build crew (#1318, B4). */
+  firstBuildEnd?: FirstBuildEnd | null;
   /** Launch a STAGED (draft) run — e.g. one authored via octopush-mcp. */
   onStart: () => void;
   onPause: () => void;
@@ -136,7 +182,7 @@ export function RunControlBar(props: Props) {
   const { run, blockedStage } = props;
 
   if (isTerminalRun(run.status)) {
-    return <TerminalBar run={run} onRunAgain={props.onRunAgain} />;
+    return <TerminalBar run={run} onRunAgain={props.onRunAgain} endedEarly={!!props.firstBuildEnd?.looking} />;
   }
   if (run.status === "draft") {
     return <DraftBar onStart={props.onStart} onDiscard={props.onAbort} beacon={props.beacon ?? false} />;
@@ -171,6 +217,28 @@ export function RunControlBar(props: Props) {
     if (props.firstBuildUnproven && blockedStage.status === "awaiting_checkpoint") {
       return <FirstBuildUnprovenBar beacon={props.beacon ?? false} onBegin={() => props.onApprove()} onAbort={props.onAbort} />;
     }
+    const end = props.firstBuildEnd;
+    if (end) {
+      // A First build ends at one decision (#1318, B4): its last stage at
+      // its gate offers Keep it and Ask for changes, and nothing else.
+      const last = Math.max(...end.stages.map((s) => s.position));
+      if (blockedStage.status === "awaiting_checkpoint" && blockedStage.position === last && blockedStage.startedAt != null) {
+        return <FirstBuildFinalBar run={run} stages={end.stages} end={end} beacon={props.beacon ?? false} />;
+      }
+      if (isBudgetPark(run, blockedStage)) {
+        return <FirstBuildBudgetBar run={run} end={end} beacon={props.beacon ?? false} onAbort={props.onAbort} />;
+      }
+      if (blockedStage.status === "failed" && isTransientHalt(blockedStage.error) && isUnreachable(blockedStage.error)) {
+        return (
+          <FirstBuildOfflineBar
+            provider={providerOf(blockedStage.ranModel ?? blockedStage.agentModel)}
+            beacon={props.beacon ?? false}
+            onResume={() => props.onResume()}
+            onAbort={props.onAbort}
+          />
+        );
+      }
+    }
     // A First build's halt (#1318): its own bar, which can also end the
     // posture. A transient fault keeps the amber retry bar.
     if (props.firstBuild && blockedStage.status === "failed" && !isTransientHalt(blockedStage.error)) {
@@ -198,6 +266,259 @@ export function RunControlBar(props: Props) {
   // While the run simply runs, the bar yields: pause / stop / abort live in
   // the run header (DirectCanvas) and the beacon is on the running card.
   return null;
+}
+
+const CEREMONIAL =
+  "shrink-0 rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-1.5 font-serif text-[14px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi disabled:cursor-default disabled:text-octo-brass/50";
+const SERIF_LINK =
+  "shrink-0 px-1 font-serif text-sm text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[180ms] hover:text-octo-ivory disabled:cursor-default disabled:no-underline";
+const GHOST =
+  "shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge";
+
+/** A dollar amount the user types, beside the action that spends it. */
+function AmountField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
+  return (
+    <span className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-octo-hairline bg-octo-onyx px-1.5 transition-colors duration-[180ms] focus-within:border-[var(--brass-dim)]">
+      <span className="font-mono text-[11px] text-octo-mute" aria-hidden>
+        $
+      </span>
+      <input
+        type="text"
+        inputMode="decimal"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={label}
+        className="octo-tabular w-14 bg-transparent font-mono text-[12px] text-octo-ivory outline-none"
+      />
+    </span>
+  );
+}
+
+/** A positive amount above `floor`, or null. */
+function amountAbove(text: string, floor: number): number | null {
+  const v = strictAmount(text);
+  return v != null && v > floor ? v : null;
+}
+
+/**
+ * A First build at its last gate (#1318, B4; spec moments 6 and 7): the one
+ * decision. The line says what it took (stages, review loops, the steps it
+ * took on its own, the spend of its budget); **Keep it** approves the gate,
+ * and **Ask for changes** unfolds the note it sends back to First increment,
+ * with the reviewer's open notes as toggles and what is left of the budget.
+ */
+function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: RunStage[]; end: FirstBuildEnd; beacon: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState("");
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [raise, setRaise] = useState(() => raisedBudget(run).toFixed(2));
+  const field = useRef<HTMLTextAreaElement>(null);
+  const left = budgetLeft(run);
+  const spent = left != null && left <= 0;
+  const feedback = changesFeedback(text, chosen);
+  const raiseTo = amountAbove(raise, run.budgetUsd ?? 0);
+  const under = !spent && left != null && end.roundEstimate != null && left < end.roundEstimate.low;
+  useEffect(() => {
+    if (open) field.current?.focus();
+  }, [open]);
+  const toggle = (note: string) =>
+    setChosen((c) => (c.includes(note) ? c.filter((n) => n !== note) : [...c, note]));
+  return (
+    <div data-tour="first-build-decision" className="octo-fade-in border-t border-[var(--brass-dim)] bg-[var(--brass-faint)] px-4 py-3">
+      <div className="flex items-center gap-3">
+        <span className="octo-tabular min-w-0 flex-1 truncate font-mono text-[11px] text-octo-sage">
+          {finalLine(run, stages, end.onItsOwn, end.autoDecisions, end.earlierLoops)}
+        </span>
+        <button
+          type="button"
+          data-tour="first-build-changes"
+          aria-expanded={open}
+          aria-controls="first-build-changes-editor"
+          onClick={() => setOpen((v) => !v)}
+          className={SERIF_LINK}
+        >
+          Ask for changes
+        </button>
+        <button type="button" data-tour="first-build-keep" onClick={end.onKeep} className={`${beacon ? "octo-stage-pulse " : ""}${CEREMONIAL}`}>
+          Keep it
+        </button>
+      </div>
+      <Reveal open={open}>
+        <div id="first-build-changes-editor" className="mt-3 flex flex-col gap-2">
+          <textarea
+            ref={field}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            rows={2}
+            aria-label="What should change"
+            placeholder="What should change…"
+            className="resize-none rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 text-[13px] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:font-serif placeholder:text-octo-mute focus:border-[var(--brass-dim)]"
+          />
+          {end.reviewerNotes.length > 0 && (
+            <div className="flex flex-col gap-1">
+              <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Start from what the reviewer noticed</span>
+              {end.reviewerNotes.map((note) => {
+                const on = chosen.includes(note);
+                return (
+                  <button
+                    key={note}
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => toggle(note)}
+                    className="octo-rise-in flex items-start gap-2 rounded-md px-1 py-0.5 text-left text-[12px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory"
+                  >
+                    <span
+                      aria-hidden
+                      className={`mt-[3px] h-2.5 w-2.5 shrink-0 rounded-sm border transition-colors duration-[180ms] ${on ? "border-octo-brass bg-octo-brass" : "border-octo-border-strong"}`}
+                    />
+                    <span className="min-w-0">{note}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {under && end.roundEstimate && (
+            <p className="m-0 text-[11px] text-octo-warning" role="status">
+              A round usually costs {formatUsd(end.roundEstimate.low)}–{formatUsd(end.roundEstimate.high)}. The crew will stop and ask if it runs out.
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {left != null && (
+              <span className="octo-tabular font-mono text-[11px] text-octo-sage">
+                {spent ? budgetSpentLine(run) : `${formatUsd(left)} left in this build's budget`}
+              </span>
+            )}
+            <span className="flex-1" />
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setText("");
+                setChosen([]);
+              }}
+              className="shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory"
+            >
+              Cancel
+            </button>
+            {spent ? (
+              <>
+                <AmountField value={raise} onChange={setRaise} label="New budget, in dollars" />
+                <button
+                  type="button"
+                  disabled={raiseTo == null}
+                  onClick={() => raiseTo != null && void end.onRaiseBudget(raiseTo)}
+                  title={raiseTo == null ? "The new budget has to be more than the current one" : undefined}
+                  className={CEREMONIAL}
+                >
+                  Raise it to {formatUsd(raiseTo ?? raisedBudget(run))}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={!feedback}
+                title={feedback ? undefined : "Say what should change"}
+                onClick={() => feedback && end.onSendBack(feedback)}
+                className={CEREMONIAL}
+              >
+                Send it back to the crew
+              </button>
+            )}
+          </div>
+        </div>
+      </Reveal>
+    </div>
+  );
+}
+
+/**
+ * A First build stopped at its budget (#1318, B4; spec moment 5): what it
+ * spent, that everything built is kept, **Raise it to … and continue** (the
+ * amount editable beside it), and **Stop and look at what exists**, which
+ * opens the result card on what exists; from there **Keep what exists** ends
+ * the build with its files kept. Abort asks first, as everywhere.
+ */
+function FirstBuildBudgetBar({ run, end, beacon, onAbort }: { run: Run; end: FirstBuildEnd; beacon: boolean; onAbort: () => void }) {
+  const [raise, setRaise] = useState(() => raisedBudget(run).toFixed(2));
+  const [confirmKeep, setConfirmKeep] = useState(false);
+  const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  const raiseTo = amountAbove(raise, run.budgetUsd ?? 0);
+  return (
+    <div data-tour="first-build-budget" className="octo-fade-in border-t border-[var(--brass-dim)] bg-[var(--brass-faint)] px-4 py-3">
+      <p className="m-0 font-serif text-[15px] text-octo-ivory">
+        <span className="octo-tabular">{budgetSpentLine(run)}</span> Everything built so far is kept.
+      </p>
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <button type="button" onClick={requestAbort} className={GHOST}>
+          Abort
+        </button>
+        <span className="flex-1" />
+        {end.looking ? (
+          <button type="button" data-tour="first-build-keep-what-exists" onClick={() => setConfirmKeep(true)} className={SERIF_LINK}>
+            Keep what exists
+          </button>
+        ) : (
+          <button type="button" data-tour="first-build-stop-and-look" onClick={end.onStopAndLook} className={SERIF_LINK}>
+            Stop and look at what exists
+          </button>
+        )}
+        <AmountField value={raise} onChange={setRaise} label="New budget, in dollars" />
+        <button
+          type="button"
+          data-tour="first-build-raise"
+          disabled={raiseTo == null}
+          onClick={() => raiseTo != null && end.onRaiseAndContinue(raiseTo)}
+          title={raiseTo == null ? "The new budget has to be more than the current one" : undefined}
+          className={`${beacon && raiseTo != null ? "octo-stage-pulse " : ""}${CEREMONIAL}`}
+        >
+          {end.looking
+            ? `Raise the budget to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`
+            : `Raise it to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`}
+        </button>
+      </div>
+      {confirmKeep && (
+        <ModalShell
+          onClose={() => setConfirmKeep(false)}
+          closeOnBackdrop={false}
+          ariaLabel="Keep what exists"
+          panelClassName="w-[420px] rounded-lg border border-octo-hairline bg-octo-panel p-6"
+        >
+          <p className="font-serif text-[17px] text-octo-ivory">Keep what exists and end the build here?</p>
+          <p className="mt-2 text-sm text-octo-sage">The crew stops. The project keeps every file it wrote, and the stages left don&apos;t run.</p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" autoFocus onClick={() => setConfirmKeep(false)}
+              className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory">Not yet</button>
+            <button type="button" onClick={() => { setConfirmKeep(false); end.onKeepWhatExists(); }}
+              className="rounded-md border border-[var(--brass-dim)] px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]">Keep what exists</button>
+          </div>
+        </ModalShell>
+      )}
+      {abortDialog}
+    </div>
+  );
+}
+
+/** A First build whose provider couldn't be reached (#1318, B4; spec
+ *  moment 5): the crew is paused, nothing is lost, and **Resume the stage**
+ *  is the user's click; no retry loop runs behind it. */
+function FirstBuildOfflineBar({ provider, beacon, onResume, onAbort }: { provider: string; beacon: boolean; onResume: () => void; onAbort: () => void }) {
+  const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  return (
+    <div data-tour="first-build-offline" className="octo-fade-in flex items-center gap-3 border-t border-[var(--warning-border)] bg-[var(--warning-ghost)] px-4 py-2.5">
+      <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-warning">⟳ awaiting retry</span>
+      <span className="min-w-0 flex-1 truncate text-sm text-octo-sage">
+        <span className="text-octo-ivory">Can&apos;t reach {provider}.</span> The crew is paused and nothing is lost.
+      </span>
+      <button type="button" onClick={requestAbort} className={GHOST}>
+        Abort
+      </button>
+      <button type="button" onClick={onResume}
+        className={`${beacon ? `${AMBER_BEACON} ` : ""}shrink-0 rounded-md border border-octo-warning px-3 py-1.5 font-serif text-sm text-octo-warning transition-colors duration-[180ms] hover:bg-[var(--warning-ghost)]`}>
+        Resume the stage
+      </button>
+      {abortDialog}
+    </div>
+  );
 }
 
 /** A First build whose boundary couldn't be proven (#1318): the build won't
@@ -311,8 +632,11 @@ function DraftBar({ onStart, onDiscard, beacon }: { onStart: () => void; onDisca
   );
 }
 
-function TerminalBar({ run, onRunAgain }: { run: Run; onRunAgain: () => void }) {
-  const word = run.status === "completed" ? "completed" : run.status === "aborted" ? "aborted" : "failed";
+function TerminalBar({ run, onRunAgain, endedEarly = false }: { run: Run; onRunAgain: () => void; endedEarly?: boolean }) {
+  // A First build ended at its budget stop with **Keep what exists**: the
+  // run was ended early and its files are kept (#1318, B4).
+  const word =
+    run.status === "completed" ? "completed" : run.status === "aborted" ? (endedEarly ? "ended early · files kept" : "aborted") : "failed";
   const cls = run.status === "completed" ? "text-octo-verdigris" : run.status === "failed" ? "text-octo-rouge" : "text-octo-mute";
   return (
     <div className="octo-fade-in flex items-center gap-3 border-t border-octo-hairline bg-octo-panel px-4 py-2.5">

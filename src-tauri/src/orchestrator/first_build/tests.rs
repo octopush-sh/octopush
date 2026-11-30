@@ -765,6 +765,39 @@ impl Drive {
     }
 }
 
+/// The last gate is the one decision (#1318, B4): keep it or ask for
+/// changes; a re-run or an edit of the last stage there is refused.
+#[tokio::test]
+async fn the_last_gate_is_only_kept_or_sent_back() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    let reject = CheckpointAction::Reject { feedback: Some("again".into()), model_override: None, max_turns_override: None };
+    for action in [reject, CheckpointAction::Edit] {
+        let err = d.orch.resolve_checkpoint(&d.run, action).await.unwrap_err();
+        assert!(err.to_string().contains(FINAL_GATE_ONLY), "{err}");
+    }
+    assert_eq!(d.statuses(), ["done", "done", "done", "done", "awaiting_checkpoint"], "nothing moved");
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, CheckpointAction::Approve).await.unwrap(), RunStatus::Completed);
+}
+
+#[test]
+fn a_budget_is_only_raised() {
+    let (_tmp, db) = open_db();
+    let folder = tempfile::tempdir().unwrap();
+    let ws = genesis(&db, folder.path());
+    let pid = db.first_build_pipeline_id().unwrap().unwrap();
+    let run = db.create_first_build_run(&ws, &pid, "t", None, &[], &[]).unwrap();
+    db.set_run_budget(&run, Some(2.0)).unwrap();
+    for lower in [1.5, 2.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(crate::commands::raise_run_budget_in(&db, &run, lower).is_err(), "{lower}");
+    }
+    assert!(crate::commands::raise_run_budget_in(&db, &run, 1.5).unwrap_err().to_string().contains("more than $2.00"));
+    crate::commands::raise_run_budget_in(&db, &run, 3.0).unwrap();
+    assert_eq!(db.get_run(&run).unwrap().unwrap().budget_usd, Some(3.0));
+    db.set_run_status(&run, "aborted", true).unwrap();
+    assert!(crate::commands::raise_run_budget_in(&db, &run, 4.0).unwrap_err().to_string().contains("has ended"));
+}
+
 #[tokio::test]
 async fn a_first_build_runs_to_its_last_gate_without_a_stop_between() {
     let d = first_build(2.0, proof(true), Box::new(passing));
@@ -1045,6 +1078,100 @@ async fn ask_for_changes_sends_the_build_back_to_first_increment() {
     // A fresh proof for the new segment.
     let proofs = d.db.lock().first_build_journal(&d.run).unwrap().iter().filter(|e| e.contains("\"kind\":\"boundary\"")).count();
     assert_eq!(proofs, 2);
+}
+
+/// Asked for changes after the posture ended (the sandbox turned off at the
+/// last gate, or taken step by step): the stages the round resets were done
+/// and ungated, so they are gated now and the round stops after each.
+#[tokio::test]
+async fn ask_for_changes_after_the_posture_ended_stops_at_each_stage() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    d.orch.run_to_pause(&d.run).await.unwrap();
+    assert!(d.orch.end_first_build(&d.run, None, SANDBOX_OFF).unwrap());
+    d.orch
+        .resolve_checkpoint_apply_only(&d.run, None, CheckpointAction::SendBack { feedback: Some("make the header blue".into()) })
+        .unwrap();
+    let gates: Vec<bool> = d.db.lock().list_run_stages(&d.run).unwrap().iter().map(|s| s.checkpoint).collect();
+    assert_eq!(gates, [false, false, true, true, true]);
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "awaiting_checkpoint", "pending", "pending"], "a park after First increment");
+}
+
+/// A review's Send back after the posture ended at Review (#1318): First
+/// increment, done and ungated when the posture ended, is reset by the loop
+/// back; every drive gates a First build's unfinished stages once its posture
+/// is gone, so the round parks after First increment instead of running
+/// straight into Review. (A hole present in v0.4.157.)
+#[tokio::test]
+async fn a_review_send_back_after_the_posture_ended_parks_after_first_increment() {
+    let d = first_build(
+        2.0,
+        proof(true),
+        Box::new(|stage: &StageSpec, n: usize| {
+            if stage.role == "code_review" && n == 1 {
+                let mut o = outcome(StageStatus::AwaitingCheckpoint, "", None, None);
+                o.blocked = Some(BlockedAsk {
+                    summary: "which layout?".into(),
+                    questions: vec![BlockedQuestion {
+                        question: "One column or two?".into(),
+                        why_blocked: "a choice of the director's".into(),
+                        recommended_default: "one".into(),
+                    }],
+                });
+                return o;
+            }
+            let verdict = (stage.role == "code_review").then_some(ReviewVerdict::ChangesRequested);
+            outcome(StageStatus::Done, "change the header", verdict, None)
+        }),
+    );
+    // Parked at Review on a question, the posture still held.
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "done", "awaiting_checkpoint", "pending"]);
+    // The sandbox goes off at Review: First increment stays done, ungated.
+    assert!(d.orch.end_first_build(&d.run, None, SANDBOX_OFF).unwrap());
+    assert!(!d.stage(2).checkpoint);
+    // The answer re-runs Review, which asks for changes: its loop waits now.
+    let answer = CheckpointAction::AnswerBlocker { answers: vec!["one".into()], source: None };
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, answer).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "done", "awaiting_checkpoint", "pending"]);
+    // Send back: First increment runs, then waits for the director.
+    let back = CheckpointAction::SendBack { feedback: Some("make the header blue".into()) };
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, back).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "awaiting_checkpoint", "pending", "pending"]);
+}
+
+/// A re-run from a stage after the posture ended (#1318): the stages it
+/// resets were done and ungated; the drive gates them, so Scaffold parks
+/// instead of running on into First increment and Review. (A hole present
+/// in v0.4.157.)
+#[tokio::test]
+async fn a_rerun_after_the_posture_ended_parks_after_its_stage() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert!(d.orch.end_first_build(&d.run, None, SANDBOX_OFF).unwrap());
+    let scaffold = d.stage(1).id;
+    assert!(!d.stage(1).checkpoint && !d.stage(2).checkpoint);
+    assert_eq!(d.orch.rerun_from_stage(&d.run, &scaffold, None).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "awaiting_checkpoint", "pending", "pending", "pending"]);
+}
+
+/// The review's loops stay in the run's count across a round of changes.
+#[tokio::test]
+async fn a_round_of_changes_keeps_the_loops_the_build_took() {
+    let d = first_build(
+        2.0,
+        proof(true),
+        Box::new(|stage: &StageSpec, _n: usize| {
+            let verdict = (stage.role == "code_review").then_some(ReviewVerdict::ChangesRequested);
+            outcome(StageStatus::Done, "change the header", verdict, None)
+        }),
+    );
+    d.orch.run_to_pause(&d.run).await.unwrap();
+    assert_eq!(d.stage(3).loop_iterations, 2);
+    assert_eq!(earlier_loops(&d.db.lock(), &d.run), 0);
+    d.orch.resolve_checkpoint_apply_only(&d.run, None, CheckpointAction::SendBack { feedback: Some("again".into()) }).unwrap();
+    assert_eq!(d.stage(3).loop_iterations, 0);
+    assert_eq!(earlier_loops(&d.db.lock(), &d.run), 2);
 }
 
 #[tokio::test]

@@ -274,12 +274,12 @@ A refusal by the boundary is a journal line too, in sage, not an alarm: `refused
 
 | State | Where | Copy and actions |
 |---|---|---|
-| **Budget hit** | decision bar, brass beacon | `The budget is spent: $2.00 of $2.00. Everything built so far is kept.` Primary serif: **Raise it to $3.00 and continue** (the amount is an editable field beside it). Secondary: **Stop and look at what exists** (goes to the result card with whatever can be opened). Ghost: Abort |
-| **Offline / provider unreachable** | decision bar, amber (`⟳`), amber beacon | `Can't reach Anthropic. The crew is paused and nothing is lost.` Amber serif: **Resume the stage**. No automatic retry loop the user can't see |
+| **Budget hit** | decision bar, brass beacon | `The budget is spent: $2.00 of $2.00. Everything built so far is kept.` Primary serif: **Raise it to $3.00 and continue** (the amount is an editable field beside it, a dollar more than the budget to start; the raise is only upward, and the parked stage then begins). Secondary: **Stop and look at what exists** (goes to the result card with whatever can be opened). Ghost: Abort |
+| **Offline / provider unreachable** | decision bar, amber (`⟳`), amber beacon | `Can't reach Anthropic. The crew is paused and nothing is lost.` (the provider named from the stage's model) Amber serif: **Resume the stage**, beside Abort. No automatic retry loop the user can't see. Only a halt that is the provider out of reach (a failed request, a timeout, a dropped connection, a server error) reads this way; a rate limit or an overload keeps the existing amber retry bar |
 | **The crew asks a question** | `BlockedAskBar` (existing) | The crew's own question, verbatim. A question about a credential always lands here: `The crew needs a credential it can't read. It asked: "…"`. Actions: answer, or **Accept its defaults** when it offered some |
 | **A stage halts twice** | decision bar, rouge | see "A build that fails" below |
 | **Plan limit (CLI, end state)** | existing plan-wait bar, calm, no beacon | unchanged |
-| **Shield turned off mid-run** | `SandboxOffDialog` (existing + #1318's line) | after it: the header's third clause becomes `step by step` and each next stage parks |
+| **Shield turned off mid-run** | `SandboxOffDialog` (existing + #1318's line) | after it: the header's third clause becomes `step by step` and each next stage parks, including every stage a later Send back, re-run or round of changes resets (each drive gates them before anything runs) |
 
 **A build that fails.** A stage that fails after its one automatic resume parks. The Octo is `blocked`. The focus pane shows the stage's journal; the decision bar says, in rouge eyebrow and serif:
 
@@ -332,6 +332,8 @@ Open it · Read the diff · 7 files                THE CREW CHECKED            (
 > `First build · 5 stages · 1 review loop · 3 steps continued on their own · $0.62 of $2.00`
 > **Keep it** (brass, ceremonial frame, beacon; `data-tour="first-build-keep"`) · **Ask for changes** (serif, sage; `data-tour="first-build-changes"`)
 
+`1 step continued on its own` when there was one, and the clause is left out when there was none. These are the gate's only two choices: no approve, reject or abort of its own, and the backend refuses a re-run or an edit of the last stage there (`A first build ends at one decision: keep it, or ask for changes.`). A build taken step by step since reads `Build · …`, without the decisions.
+
 **States:**
 
 | State | What the user sees |
@@ -342,7 +344,7 @@ Open it · Read the diff · 7 files                THE CREW CHECKED            (
 | The page fails to load in the window | `The preview stopped answering.` + **Serve it again** |
 | Reviewer still had notes at the loop cap | a fourth, amber line under the receipt: `the reviewer still had 2 notes` (expands to them) |
 | **A gated run (a CLI sign-in, or the director's choice)** | the same card at the last gate. Eyebrow `THE BUILD`; third receipt row `RAN IN  a sandbox for writes · ✓ you approved each stage`; no refusal count, because nothing was confined beyond writes. The bar is the gate's own: **Keep it** approves the last gate, **Ask for changes** is the gate's send-back |
-| Budget ran out before Verify (user chose "Stop and look") | the receipt's second row reads `$2.00 of $2.00 · stopped at First increment`; the bar offers **Keep what exists** and **Raise the budget and continue** |
+| Budget ran out before Verify (user chose "Stop and look") | the receipt's second row reads `$2.00 of $2.00 · stopped at First increment`; the bar offers **Keep what exists** and **Raise the budget to $3.00 and continue**. **Keep what exists** asks `Keep what exists and end the build here?` (`The crew stops. The project keeps every file it wrote, and the stages left don't run.`) and ends the run: its files and the card stay, and its bar reads `ended early · files kept` |
 
 **Motion.** The card's two columns enter with `.octo-fade-in`; receipt rows `.octo-rise-in` on the shared stagger. No sweep, no halo: the run is not finished until the user decides.
 
@@ -350,7 +352,7 @@ Open it · Read the diff · 7 files                THE CREW CHECKED            (
 
 ### Moment 7: keep it, or ask for changes
 
-**Keep it.** Approves the gate; the run completes. This is the one ceremony, and all of it already exists in Direct:
+**Keep it.** Approves the gate; the run completes. This is the one ceremony, and all of it already exists in Direct. It plays only once the run has completed after **Keep it**, and nothing else sets it:
 
 1. The top-bar Octo goes `pushed`: one rise with its brass halo, happy eyes (900ms / 1200ms, one shot).
 2. The ledger strip's solid brass sweep (`.octo-sweep`, 600ms) and its serif phrase:
@@ -369,7 +371,7 @@ The existing rename toast may follow, unchanged.
 
 Sending returns the canvas to moment 5 for the range First increment → Review → Verify, on the same run and the same budget, and ends on the same card. The window reloads when the new result serves. If the budget left is under the estimate for a round, the amber line says so before sending: `A round usually costs $0.20–$0.50. The crew will stop and ask if it runs out.`
 
-**States:** empty feedback disables the CTA (`title="Say what should change"`); budget already spent swaps the CTA for the budget bar.
+**States:** empty feedback disables the CTA (`title="Say what should change"`); a chosen note alone is feedback enough. The reviewer's notes are the bullet items of its findings, offered only when its journal ends with changes still asked, and a chosen note goes into the feedback verbatim on its own line, under `Reviewer's notes the director chose:`. After the posture ended, the round's stages each wait for the director. The round's estimate is the run's estimate from First increment on. With the budget already spent, the line reads `The budget is spent: $2.00 of $2.00.` and **Raise it to $3.00** takes the CTA's place until it is raised.
 
 **Why it is memorable.** The celebration is small and the user causes it. Asking for changes costs one sentence and shows the money left before it is spent.
 
@@ -379,7 +381,7 @@ Nothing here leaves the Mac, and nothing nags.
 
 **8a. The handover, right after Keep it.** The result card's foot (`<Reveal>`):
 
-> `~/Octopush/landing-page-neighbourhood-bakery · a git repository · 3 commits · opens as a page` (mono, sage; folder icon with `title="Show in Finder"`)
+> `~/Octopush/landing-page-neighbourhood-bakery · a git repository · 3 commits · opens as a page` (mono, sage; folder icon with `title="Show in Finder"`; the commits counted up to 100)
 >
 > **That one ran on its own. From here, you direct.** (serif, ivory)
 > The next run stops at each gate for your call: the plan, the diff, the review. (sans, sage)
