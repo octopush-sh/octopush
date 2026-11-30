@@ -997,3 +997,125 @@ fn chrome_started_inside_the_boundary_ends_without_a_keychain_prompt() {
     cleanup(&boundary);
     assert!(failed.is_empty(), "{}\n{}", failed.join("\n"), sandbox_denials());
 }
+
+// ─── TEMPORARY diagnostics for #1349, round 3: the write-only profile ───
+
+#[cfg(target_os = "macos")]
+fn diag3_deny(names: &[&str]) -> String {
+    let mut p = String::from("(deny mach-lookup\n");
+    for n in names {
+        p.push_str(&format!("  (global-name \"{n}\")\n"));
+    }
+    p.push_str(")\n");
+    p
+}
+
+#[cfg(target_os = "macos")]
+fn diag3_kill_sa() {
+    let _ = Command::new("/usr/bin/sudo").args(["-n", "/usr/bin/pkill", "-x", "SecurityAgent"]).output();
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[cfg(target_os = "macos")]
+fn diag3_writes(ws: &Path, script: &str, args: &[String], extra: &str, env: &[(&str, String)]) -> String {
+    let wss = ws.to_string_lossy().into_owned();
+    let mut argv = vec!["-c".to_string(), script.to_string(), "diag".to_string()];
+    argv.extend(args.iter().cloned());
+    let prepared = sandbox::prepare(&[wss.clone()], Some(&wss), std::ffi::OsStr::new("/bin/bash"), &argv).unwrap();
+    let mut pargs = prepared.args.clone();
+    assert_eq!(pargs[0], "-p");
+    let mut prof = pargs[1].to_string_lossy().into_owned();
+    prof.push_str(extra);
+    pargs[1] = prof.into();
+    let mut c = Command::new(&prepared.program);
+    c.args(&pargs).envs(prepared.env.clone()).env("LC_ALL", "C").current_dir(ws);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    diag3_kill_sa();
+    let since = log_clock();
+    let agents = security_agents();
+    let t = Instant::now();
+    let run = run_probe_process(c, Duration::from_secs(45)).unwrap();
+    let took = t.elapsed();
+    let panels = keychain_panels_since(&since).unwrap_or_else(|e| vec![format!("log error {e}")]);
+    let new_sa: Vec<String> = security_agents().into_iter().filter(|p| !agents.contains(p)).collect();
+    format!(
+        "took={took:?} exit={:?} timed_out={} panels={} new_sa={new_sa:?} stdout={:.400} stderr_tail={}",
+        run.exit,
+        run.timed_out,
+        panels.len(),
+        run.stdout.replace('\n', "\\n"),
+        run.stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ")
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn diag3_out(program: &str, args: &[&str]) -> String {
+    let o = Command::new(program).args(args).output().unwrap();
+    format!("exit={:?} out={:.200} err={:.200}", o.status.code(), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn diag_1349_writes_profile() {
+    if std::env::var_os("CI").is_none() {
+        return;
+    }
+    let (_home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_path_buf();
+    let mut r = String::from("\n===DIAG3-1349===\n");
+    let all: Vec<&str> = sandbox::FIRST_BUILD_DIALOG_SERVICES.iter().map(|(n, _)| *n).collect();
+    let auth = ["com.apple.authd", "com.apple.security.agent", "com.apple.security.agent.login"];
+    let variants: [(&str, String); 3] = [("none", String::new()), ("all", diag3_deny(&all)), ("auth", diag3_deny(&auth))];
+    let tool = service_lookup_tool(&ws).unwrap().to_string_lossy().into_owned();
+    let mut names: Vec<String> = all.iter().map(|s| s.to_string()).collect();
+    names.push("com.apple.system.opendirectoryd.libinfo".into());
+    names.push("com.apple.SecurityServer".into());
+    let mut largs = vec![tool.clone()];
+    largs.extend(names.iter().cloned());
+    for (v, extra) in &variants {
+        r += &format!("lookup [{v}]: {}\n", diag3_writes(&ws, r#"exec "$@""#, &largs, extra, &[]));
+    }
+    r += &format!("outside which: {}\n", diag3_out("/bin/bash", &["-lc", "command -v claude codex node npm git; claude --version; codex --version"]));
+    // Real HOME: adding a keychain item.
+    for (v, extra) in &variants {
+        let svc = format!("octopush-diag-{}", nonce());
+        let inside = diag3_writes(&ws, r#"exec /usr/bin/security add-generic-password -a octopush -s "$1" -w x"#, &[svc.clone()], extra, &[]);
+        let found = diag3_out("/usr/bin/security", &["find-generic-password", "-s", &svc]);
+        let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", &svc]).output();
+        r += &format!("add real HOME [{v}]: {inside}\n   found outside after: {found}\n");
+    }
+    // Real HOME: a CLI reading its own sign-in from the keychain.
+    for (v, extra) in &variants {
+        let svc = format!("octopush-diag-read-{}", nonce());
+        let _ = Command::new("/usr/bin/security").args(["add-generic-password", "-a", "octopush", "-s", &svc, "-w", "SECRET-SIGN-IN"]).output();
+        let inside = diag3_writes(&ws, r#"exec /usr/bin/security find-generic-password -s "$1" -w"#, &[svc.clone()], extra, &[]);
+        let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", &svc]).output();
+        r += &format!("read real HOME [{v}]: {inside}\n");
+    }
+    // Toolchain.
+    for (v, extra) in &variants {
+        r += &format!("toolchain [{v}]: {}\n", diag3_writes(&ws, r#"node -e 'console.log("node-ok")' && npm --version && git status --short | head -1; echo done"#, &[], extra, &[]));
+    }
+    let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string();
+    let empty = tempfile::tempdir().unwrap();
+    let ehome = empty.path().to_string_lossy().into_owned();
+    if Path::new(&chrome).exists() {
+        r += &format!("chrome safe storage before: {}\n", diag3_out("/usr/bin/security", &["find-generic-password", "-s", "Chrome Safe Storage"]));
+        for (home_label, env) in [("real HOME", vec![]), ("empty HOME", vec![("HOME", ehome.clone()), ("CFFIXED_USER_HOME", ehome.clone())])] {
+            for (v, extra) in &variants {
+                let script = r#""$1" --headless=new --no-first-run --no-default-browser-check --disable-gpu --user-data-dir="$PWD/cprof-$RANDOM" --dump-dom about:blank"#;
+                let out = diag3_writes(&ws, script, std::slice::from_ref(&chrome), extra, &env);
+                r += &format!("chrome {home_label} [{v}]: {out}\n");
+            }
+        }
+        r += &format!("chrome safe storage after: {}\n", diag3_out("/usr/bin/security", &["find-generic-password", "-s", "Chrome Safe Storage"]));
+        for (v, extra) in &variants {
+            let out = diag3_writes(&ws, r#"exec /usr/bin/security add-generic-password -a octopush -s octopush-empty -w x"#, &[], extra, &[("HOME", ehome.clone()), ("CFFIXED_USER_HOME", ehome.clone())]);
+            r += &format!("add empty HOME [{v}]: {out}\n");
+        }
+    }
+    cleanup(&boundary);
+    panic!("{r}");
+}
