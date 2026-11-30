@@ -73,7 +73,7 @@ export function ReviewTail({ parts, label }: Props) {
       ref={boxRef}
       title={label}
       data-tour="review-mode-tail"
-      className="flex min-w-0 flex-1 items-center justify-end gap-2 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute"
+      className="flex min-w-0 flex-1 items-center justify-end gap-2 font-mono text-[10.5px] text-octo-mute"
     >
       <span ref={floorRef} className="block min-w-0 truncate octo-tabular">
         {parts.files}

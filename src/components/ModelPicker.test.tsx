@@ -221,7 +221,7 @@ describe("ModelPicker", () => {
   });
 
   // The in-component Settings link was removed in favor of the
-  // global AppTopBar Settings button — the model row no longer
+  // global Settings button (the rail foot's, #1352) — the model row no longer
   // duplicates that access point.
 
   it("shows Recommended section with intent rows when tags match", async () => {

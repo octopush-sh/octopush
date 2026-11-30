@@ -3,11 +3,12 @@ import { WelcomeScreen } from "./components/WelcomeScreen";
 import { NewProjectFlow } from "./components/NewProjectFlow";
 import { WorkspaceRail } from "./components/WorkspaceRail";
 import { PerfMonitorBar } from "./components/PerfMonitorBar";
-import { AppTopBar } from "./components/AppTopBar";
+import { WindowBar, type ModeAction } from "./components/WindowBar";
+import { FileUp, MessageSquarePlus, Plus } from "lucide-react";
+import { tourId } from "./lib/tour/ids";
 import { useScratchpadStore } from "./stores/scratchpadStore";
 import { usePerfStore } from "./stores/perfStore";
 import { ContextHeader } from "./components/ContextHeader";
-import { ModeBand } from "./components/ModeBand";
 import { Companion } from "./components/Companion";
 import { WorkspaceCustomizeMenu } from "./components/WorkspaceCustomizeMenu";
 import { MissionCreator } from "./components/MissionCreator";
@@ -48,7 +49,7 @@ import { focus as focusGlobal } from "./lib/focus";
 import { TerminalPane } from "./components/TerminalPane";
 import { TerminalHost } from "./components/TerminalHost";
 import { RunPanes } from "./components/run/RunPanes";
-import { LINE_FLOOR_PX, LINE_LAST_PX, SessionLine } from "./components/run/SessionLine";
+import { SessionLine } from "./components/run/SessionLine";
 import { SessionSwitcher } from "./components/run/SessionSwitcher";
 import { ConversationSwitcher } from "./components/chat/ConversationSwitcher";
 import { focusOldestCard } from "./components/chat/ApprovalCard";
@@ -436,7 +437,7 @@ function App() {
     setCompanionWidth(COMPANION_DEFAULT_WIDTH);
   }
 
-  // Scratchpad toggle exposed to AppTopBar (and any future top-level call site).
+  // Scratchpad toggle exposed to the window bar (and any future top-level call site).
   const toggleScratchpad = useScratchpadStore((s) => s.toggleOpen);
 
   // Workspace rail collapsed state. State is owned here so the collapse
@@ -1596,23 +1597,16 @@ function App() {
     ],
   );
 
-  // In Run mode the tail stops reporting and starts working: the session
-  // line holds one cell per open session, a new-session control and the
-  // layout button. With no sessions open there is nothing to line up, so the
-  // plain "No terminals" reading stands.
-  // In Review the tail is a demotion ladder rather than one truncating line,
-  // so a narrow band sheds whole atoms instead of ending on "· …".
+  // The window bar's status tail (#1352). In Review it is a demotion ladder
+  // rather than one truncating line, so a narrow slot sheds whole atoms
+  // instead of ending on "· …". Run's session line is not a tail any more: it
+  // heads the Run canvas, over the panes it switches.
   const reviewParts = useMemo(
     () => reviewTailParts(reviewChangedCount, reviewDiffStat, reviewCountPartial),
     [reviewChangedCount, reviewDiffStat, reviewCountPartial],
   );
   const modeMeta: React.ReactNode =
-    activeMode === "run" && activeWorkspaceId && terminals.length > 0 ? (
-      <SessionLine
-        workspaceId={activeWorkspaceId}
-        onOpenSwitcher={() => setSessionSwitcher("switch")}
-      />
-    ) : activeMode === "review" && reviewParts && modeMetaText ? (
+    activeMode === "review" && reviewParts && modeMetaText ? (
       <ReviewTail parts={reviewParts} label={modeMetaText} />
     ) : (
       modeMetaText
@@ -2560,13 +2554,72 @@ function App() {
     return null;
   })();
 
+  // The mode's one action on the window bar (#1352, spec §4.1). Review has
+  // none: Accept all stays in its own toolbar, next to the diff.
+  const modeAction: ModeAction | null = !activeWorkspace
+    ? null
+    : activeMode === "run"
+      ? {
+          label: "New session",
+          title: "Open a new session",
+          icon: Plus,
+          tour: tourId("bar-new-session"),
+          onClick: () => {
+            if (activeWorkspaceId) createTerminal(activeWorkspaceId).catch(console.error);
+          },
+        }
+      : activeMode === "talk"
+        ? { label: "New chat", title: "Start a new conversation ⌘⌥N", icon: MessageSquarePlus, tour: tourId("bar-new-chat"), onClick: handleNewChat }
+        : activeMode === "direct"
+          ? {
+              label: "Import crew",
+              title: "Import a crew — a .octocrew.json file or pasted JSON. You review it before anything is saved.",
+              icon: FileUp,
+              tour: tourId("bar-import-crew"),
+              onClick: () => useCrewImportStore.getState().show(),
+            }
+          : null;
+
   return (
     <div className="flex flex-col h-screen w-screen bg-octo-bg text-octo-ivory">
-      <AppTopBar
-        onOpenSettings={() => setSettingsTab("general")}
-        onToggleScratchpad={toggleScratchpad}
+      {/* THE WINDOW BAR (#1352) — identity, modes, the mode's one action. It
+          spans the window, so the switcher sits at its centre; the identity
+          cluster and the switcher are gated on an active workspace (with none,
+          the empty-project layer covers the canvas, and a live control must
+          never point at it). */}
+      <WindowBar
+        railCollapsed={isRailCollapsed}
+        onToggleRail={() => setIsRailCollapsed((v) => !v)}
+        identity={
+          activeWorkspace ? (
+            <ContextHeader
+              workspaceName={activeWorkspace.name}
+              branch={activeWorkspace.branch}
+              gitStatus={gitStatus}
+              pr={openPrByWs[activeWorkspace.id] ?? null}
+              onOpenPr={(url) => ipc.openFileInSystem(url)}
+              onFixChecks={handleFixChecks}
+              workspace={activeWorkspace}
+              projectName={activeProject?.name ?? project?.name ?? null}
+              issueTrackerConfigured={issueTrackerConfigured}
+              jiraProjectKey={activeProject?.jiraProjectKey ?? null}
+              missionIntent={activeMissionIntent}
+              missionId={activeMissionId}
+              missionExecIsolation={activeMissionExecIsolation}
+              missionGitIsolation={activeMissionGitIsolation}
+            />
+          ) : null
+        }
+        mode={activeWorkspace ? activeMode : null}
+        onModeChange={setMode}
+        workspaceId={activeWorkspaceId ?? undefined}
+        tail={modeMeta}
+        tailTitle={modeMetaText}
+        action={modeAction}
         onOpenMissionControl={() => setMissionControlOpen(true)}
-        projectName={activeProject?.name ?? project?.name ?? null}
+        onToggleScratchpad={toggleScratchpad}
+        companionOpen={!companionFold.collapsed}
+        onToggleCompanion={toggleCompanion}
       />
       <div className="flex min-h-0 flex-1">
       <WorkspaceRail
@@ -2593,6 +2646,7 @@ function App() {
         prByWs={prByWs}
         runningByWs={runningByWs}
         isCollapsed={isRailCollapsed}
+        onOpenSettings={() => setSettingsTab("general")}
         onReorderProjects={(ids) => void setProjectOrderAction(ids)}
         shortcutByWs={shortcutByWs}
         onArchiveMerged={(workspaceId) => {
@@ -2611,30 +2665,8 @@ function App() {
       />
 
       <main className="mx-[var(--shell-gutter)] flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* TOP HEADER BAND — workspace identity (ticket / name, branch, PR).
-            It spans the middle column only: the rail and the Companion are
-            both full-height siblings of <main>, so the header sits between
-            them rather than over the Companion. The modes are NOT here: they
-            sit in their own band below, over the canvas column they govern. */}
-        {activeWorkspace && (
-          <ContextHeader
-            workspaceName={activeWorkspace.name}
-            branch={activeWorkspace.branch}
-            gitStatus={gitStatus}
-            pr={openPrByWs[activeWorkspace.id] ?? null}
-            onOpenPr={(url) => ipc.openFileInSystem(url)}
-            onFixChecks={handleFixChecks}
-            workspace={activeWorkspace}
-            issueTrackerConfigured={issueTrackerConfigured}
-            jiraProjectKey={activeProject?.jiraProjectKey ?? null}
-            missionIntent={activeMissionIntent}
-            missionId={activeMissionId}
-            missionExecIsolation={activeMissionExecIsolation}
-            missionGitIsolation={activeMissionGitIsolation}
-          />
-        )}
-
-        {/* CONTENT ROW — the canvas column, filling what the header leaves. */}
+        {/* CONTENT ROW — the canvas column. The workspace's identity and the
+            modes live in the window bar above (#1352). */}
         <div className="flex min-w-0 flex-1 overflow-hidden">
         {/* LEFT COLUMN — always mounted so the canvas (and the TerminalPanes
             inside the Run mode panel) survive any moment when there's no
@@ -2643,24 +2675,9 @@ function App() {
             {activeWorkspace ? <shell> : <EmptyState>} conditional was
             unmounting every running PTY whenever the user crossed that
             boundary. */}
-        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden pb-[var(--shell-foot)]">
-          {/* MODE BAND — the switcher's own line, spanning the canvas column
-              only (the modes govern the canvas, not the Companion). Gated on
-              an active workspace like the ContextHeader is: with no workspace
-              the empty-project layer below covers this column anyway, and a
-              live control must never sit under it. */}
-          {activeWorkspace && (
-            <ModeBand
-              mode={activeMode}
-              onChange={setMode}
-              workspaceId={activeWorkspaceId ?? undefined}
-              meta={modeMeta}
-              // The session line keeps its floor while that fits beside the
-              // switcher, and its ⌘⌥K list button always.
-              tailMin={activeMode === "run" && terminals.length > 0 ? LINE_FLOOR_PX : undefined}
-              tailLastMin={LINE_LAST_PX}
-            />
-          )}
+        {/* The stack applies once (#1352): the air between the window bar and
+            the canvas. */}
+        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden pt-[var(--shell-stack)] pb-[var(--shell-foot)]">
           <CanvasSplit>
             <div className="relative w-full h-full min-w-0 flex-1 overflow-hidden">
               {/* Talk panel — chat for the active workspace. */}
@@ -2695,13 +2712,25 @@ function App() {
                   drawn over. The panes themselves live in the TerminalHost
                   below, so they survive project switches, new-project
                   creation and a crash here. Switching session lives in the
-                  mode band (the session line), not here and not in the
+                  session line at the head of this canvas, not in the
                   Companion: collapsing the Companion must never remove the
                   only way to change session. */}
               <ModeOverlay active={!!activeWorkspace && activeMode === "run"}>
                 <ErrorBoundary surface="Run">
-                <div className="flex h-full w-full min-h-0">
-                  <div className="relative min-w-0 flex-1">
+                <div className="flex h-full w-full min-h-0 flex-col">
+                  {/* The session line heads the Run canvas (#1352): one cell
+                      per session, a new-session control and the layout
+                      button, over the panes it switches. It measures this
+                      row, so it sheds cells, never the switcher. */}
+                  {activeWorkspace && activeWorkspaceId && terminals.length > 0 && (
+                    <div className="mb-[var(--shell-stack)] flex h-8 shrink-0 items-center">
+                      <SessionLine
+                        workspaceId={activeWorkspaceId}
+                        onOpenSwitcher={() => setSessionSwitcher("switch")}
+                      />
+                    </div>
+                  )}
+                  <div className="relative min-h-0 min-w-0 flex-1">
                   {activeWorkspace && activeWorkspaceId && terminals.length > 0 && (
                     <RunPanes workspaceId={activeWorkspaceId} onOpenBeside={openBeside} />
                   )}
@@ -2979,11 +3008,10 @@ function App() {
       {/* RIGHT RAIL — the Companion, always mounted. When there's no active
           workspace the panel just shows empty/default data; the structure is
           preserved. It is a SIBLING of the WorkspaceRail, not a child of
-          <main>: full height between the top bar and the status bar, flush to
-          the window's right edge, carrying a single `border-l` hairline — the
-          mirror of the rail's `border-r`. That is also why the ContextHeader
-          above no longer spans it. The mode switcher lives in the ModeBand
-          over the canvas, not here. Resizable via the 4px handle on the left
+          <main>: full height between the window bar and the status bar, flush
+          to the window's right edge, carrying a single `border-l` hairline —
+          the mirror of the rail's `border-r`. The mode switcher and the
+          Companion's toggle live in the window bar. Resizable via the 4px handle on the left
           edge: drag to widen/narrow, double-click to reset to default. */}
       <div
         ref={companionRef}
@@ -3052,8 +3080,7 @@ function App() {
       </div>
       <PerfMonitorBar
         workspacePath={activeWorkspace?.worktreePath ?? project?.path}
-        isRailCollapsed={isRailCollapsed}
-        onToggleRail={() => setIsRailCollapsed((v) => !v)}
+        projectName={activeProject?.name ?? project?.name ?? null}
       />
 
       {/* Palettes and dialogs: a crash shows the error card in a ModalShell,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, Hammer, PackageX, Wrench } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, Hammer, PackageX, Wrench } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { INTENT_ICON, shipsNothing } from "../lib/missionIntent";
 import { checksTitle } from "../lib/prChecks";
@@ -14,6 +14,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { HeaderSandbox } from "./HeaderSandbox";
 import { portRange, useWorkspacePorts } from "../hooks/useWorkspacePorts";
+import { FOCUS_RING } from "./controls/Button";
 
 const STATUS_TOKEN: Record<StatusCategory, string> = {
   inProgress: "text-state-blue",
@@ -22,31 +23,12 @@ const STATUS_TOKEN: Record<StatusCategory, string> = {
   unknown: "text-octo-sage",
 };
 
-const PR_STATE_STYLE: Record<PrState, { color: string; bg: string; border: string; glyph: string }> = {
-  open: {
-    color: "text-octo-brass",
-    bg: "var(--brass-ghost)",
-    border: "var(--brass-dim)",
-    glyph: "●",
-  },
-  draft: {
-    color: "text-octo-mute",
-    bg: "rgba(109, 99, 84, 0.12)",
-    border: "rgba(109, 99, 84, 0.4)",
-    glyph: "◐",
-  },
-  merged: {
-    color: "text-state-purple",
-    bg: "var(--state-purple-ghost)",
-    border: "var(--state-purple-dim)",
-    glyph: "✓",
-  },
-  closed: {
-    color: "text-octo-rouge",
-    bg: "var(--rouge-active-bg)",
-    border: "var(--rouge-border)",
-    glyph: "✕",
-  },
+/** The PR chip's state ink, on its icon and its number. */
+const PR_STATE_STYLE: Record<PrState, { color: string }> = {
+  open: { color: "text-octo-brass" },
+  draft: { color: "text-octo-mute" },
+  merged: { color: "text-state-purple" },
+  closed: { color: "text-octo-rouge" },
 };
 
 /** The PR chip's CI checks glyph: sage passing, amber pending, rouge failing. */
@@ -56,7 +38,7 @@ const CHECKS_STYLE: Record<ChecksState, { color: string; Icon: LucideIcon }> = {
   failing: { color: "text-octo-rouge", Icon: CircleX },
 };
 
-/** Mute `·` between eyebrow atoms. Never a connector glyph — `⟶` is retired. */
+/** Mute `·` between atoms. Never a connector glyph — `⟶` is retired. */
 function Sep() {
   return (
     <span className="flex-none text-octo-mute" aria-hidden>
@@ -66,10 +48,9 @@ function Sep() {
 }
 
 /** One clickable ticket key, type-tinted, opening that issue in the tracker.
- *  Its focus ring and hover wash are drawn outside its border box, and a chain
- *  key sits inside a demotion rung that must clip — `.octo-demote` reserves the
- *  padding for both (styles.css). */
-function IssueKey({ issue }: { issue: Issue }) {
+ *  In the bar it is a chip before the name; in the mission popover the
+ *  ancestors are plain keys. */
+function IssueKey({ issue, chip = false }: { issue: Issue; chip?: boolean }) {
   const tracker = useIssuesStore((s) => (s.tracker === "epiku" ? "Epiku" : "Jira"));
   return (
     <button
@@ -83,7 +64,9 @@ function IssueKey({ issue }: { issue: Issue }) {
       onClick={() => {
         void ipc.openFileInSystem(issue.url).catch(() => {});
       }}
-      className={`-mx-0.5 flex-none rounded px-0.5 tracking-[0.14em] ${issueTypeToken(issue)} transition hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass`}
+      className={`flex-none font-mono text-[11px] ${issueTypeToken(issue)} transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
+        chip ? "rounded-control bg-octo-panel-2 px-[7px] py-[2px] hover:text-octo-ivory" : "-mx-0.5 rounded px-0.5 hover:bg-octo-panel-2"
+      }`}
     >
       {issue.key}
     </button>
@@ -108,45 +91,57 @@ interface Props {
    *  (detectIssueKeyForProject), or under Epiku a dotted id that is one of
    *  the project's stories (detectTrackerKey). */
   workspace?: Workspace | null;
+  /** The active workspace's project, before the name: `project / name`. */
+  projectName?: string | null;
   /** Whether the issue tracker is configured. When false, no ticket is
-   *  shown even if a key is present — the eyebrow reads "Workspace" and the
-   *  name line falls back to the workspace name. */
+   *  shown even if a key is present, and the name falls back to the
+   *  workspace's own. */
   issueTrackerConfigured?: boolean;
   /** The active project's configured Jira key. A branch-DETECTED key must
    *  match this prefix to surface a ticket (C5); a manual link still wins
    *  regardless. */
   jiraProjectKey?: string | null;
-  /** The active mission's intent (build/fix/…). Opens the eyebrow with a small
-   *  mute glyph + label; null falls back to "Workspace". */
+  /** The active mission's intent (build/fix/…): a mute glyph before the
+   *  name, and the first row of the mission popover. */
   missionIntent?: string | null;
-  /** The active mission, whose sandbox the eyebrow's Shield toggles (#1230). */
+  /** The active mission, whose sandbox the Shield toggles (#1230). */
   missionId?: string | null;
   /** The active mission's Execution axis: `sandbox` or `none`. */
   missionExecIsolation?: string | null;
   /** The active mission's Git axis: `readonly` forces the sandbox on. With
    *  the intent, it says whether the mission ships nothing, which adds a mute
-   *  PackageX glyph to the eyebrow. */
+   *  PackageX glyph beside the Shield. */
   missionGitIsolation?: string | null;
 }
 
+/** A row of the mission popover: its key in the label voice, its value. */
+function Row({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <>
+      <dt className="octo-label leading-[18px]">{label}</dt>
+      <dd className="m-0 flex min-w-0 items-start gap-1.5 text-[12px] leading-[18px] text-octo-ivory">{children}</dd>
+    </>
+  );
+}
+
 /**
- * The workspace identity band — one grammar in both states.
+ * The identity cluster of the window bar (Atelier, refined, #1352, spec §4.1):
+ * what you are standing in, on one line.
  *
- * A mono EYEBROW carries every piece of meta (mission intent, sandbox posture,
- * the ticket chain, the ticket's status, the branch), and a serif NAME line
- * below carries the single thing you are looking at: the ticket summary, or
- * the workspace name when no ticket resolves. Splitting the band this way is
- * what fixes long branch names: the name line owns the full width and can
- * never be squeezed out by a 160-character branch sitting beside it.
+ *   intent · project / [KEY] name · Shield · branch · ● 2 unstaged · #128 ✓
  *
- * Two mechanics keep it honest at any canvas width (design-system §6):
- *   · the branch is MIDDLE-truncated (<MidTruncate>) so its head and its
- *     disambiguating tail both survive, with the full string in a popover.
- *     Its wrappers are `flex-1 min-w-0`, so the box elides into a definite
- *     width (the rest of the eyebrow) rather than its own text's width;
- *   · the demotion ladder (`.octo-demote*`, `.octo-status-*`) sheds meta in a
- *     fixed order as the header narrows, animating each step's width rather
- *     than unmounting it. The active key and the name line never demote.
+ * The name is the ticket's summary when a ticket resolves (its key is a chip
+ * before it), otherwise the workspace's own name; it is the cluster's first
+ * elastic atom and truncates, its whole text in its `title`. The branch is
+ * the second: a fact (icon + mono value, middle-truncated, `<MidTruncate>`)
+ * whose popover is the mission card — intent, the full branch with Copy, the
+ * base, the ports, the worktree, the ticket chain and its status — opened by
+ * hover, a click or Tab, as the provenance popover it replaces was.
+ *
+ * The bar's ladder (`.octo-bar` in styles.css) sheds what this cluster can
+ * spare as the window narrows: the word "unstaged" and the PR number first,
+ * then the branch value down to its icon. The name, the Shield, the branch
+ * icon, the tree count and the PR and CI glyphs are the floor.
  */
 export function ContextHeader({
   workspaceName,
@@ -156,6 +151,7 @@ export function ContextHeader({
   onOpenPr,
   onFixChecks,
   workspace = null,
+  projectName = null,
   issueTrackerConfigured = false,
   jiraProjectKey = null,
   missionIntent = null,
@@ -210,7 +206,7 @@ export function ContextHeader({
   const base =
     workspace?.fromBranch && workspace.fromBranch !== branch ? workspace.fromBranch : null;
   const IntentIcon = missionIntent ? INTENT_ICON[missionIntent] ?? Hammer : null;
-  // The name line: the ticket's summary when one resolves, else the workspace's
+  // The name: the ticket's summary when one resolves, else the workspace's
   // own name. Keyed so a workspace switch re-runs the entrance.
   const name = activeIssue ? activeIssue.summary : workspaceName;
   // The workspace's own ports (#1219), the range its terminals are handed.
@@ -218,6 +214,9 @@ export function ContextHeader({
   const portsTitle = ports
     ? `Ports ${portRange(ports)} for this workspace · terminals and the Talk shell get OCTOPUSH_PORT=${ports.base} and OCTOPUSH_PORT_COUNT=${ports.count}`
     : "";
+  // What the popover describes: the mission, or the ticket a missionless
+  // workspace follows, or the bare workspace.
+  const cardLabel = missionId || missionIntent ? "Mission" : activeIssue ? "Ticket" : "Workspace";
 
   // "Fix failing checks…" reads up to 3 failed logs before the launcher
   // opens, so the button says so and ignores clicks until it is done. The
@@ -239,263 +238,232 @@ export function ContextHeader({
   };
 
   return (
-    <div className="octo-header my-[var(--shell-stack)] flex items-center gap-4 rounded-md border border-octo-hairline bg-octo-panel px-3 py-1.5">
-      <div className="flex min-w-0 flex-1 flex-col gap-[3px]">
-        {/* Eyebrow — all meta, mono, one line. The height is reserved in every
-            state so nothing shifts while missions and issues load. */}
-        <div className="flex h-[14px] min-w-0 items-center gap-2 font-mono text-[9px] uppercase tracking-[0.22em] text-octo-mute">
-          {IntentIcon ? (
-            <span
-              className="octo-pop-in flex flex-none items-center gap-1"
-              title="Mission intent"
-            >
-              <IntentIcon size={10} aria-hidden />
-              <span>{missionIntent}</span>
+    <div className="octo-header flex h-full min-w-0 flex-1 items-center gap-1">
+      {IntentIcon && (
+        <span
+          className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
+          title={`Mission intent: ${missionIntent}`}
+        >
+          <IntentIcon size={14} aria-hidden />
+        </span>
+      )}
+
+      {/* project / [KEY] name — sans 13: the project sage, the name ivory
+          600. The name is the elastic atom: it truncates, whole in its title. */}
+      <span className="flex min-w-0 shrink items-center gap-1.5 pl-0.5 pr-1 text-[13px] leading-none">
+        {projectName && (
+          <>
+            <span className="max-w-[160px] flex-none truncate font-medium text-octo-sage" title={`Project · ${projectName}`}>
+              {projectName}
             </span>
-          ) : (
-            // Only when nothing else leads the line. With a ticket resolved the
-            // chain leads and a "Workspace" label would just be noise.
-            !activeIssue && <span className="flex-none">Workspace</span>
-          )}
-
-          <HeaderSandbox missionId={missionId} execIsolation={missionExecIsolation} gitIsolation={missionGitIsolation} />
-
-          {shipsNothing(missionIntent, missionGitIsolation) && (
-            <span
-              data-tour="context-ships-nothing"
-              title="Runs locally, ships nothing: the pushes, pull requests, publishes and deploys an agent's commands ask for are refused, and git, gh and the publish and deploy tools a script finds on PATH are checked too. A program that opens its own connection isn't."
-              className="octo-pop-in flex flex-none items-center"
-            >
-              <PackageX size={10} aria-hidden />
+            <span aria-hidden className="flex-none text-octo-mute">
+              /
             </span>
-          )}
-
-          {activeIssue && (
-            <>
-              {IntentIcon && <Sep />}
-              {grandparentIssue && (
-                <span className="octo-demote octo-demote-chain">
-                  <IssueKey issue={grandparentIssue} />
-                  <Sep />
-                </span>
-              )}
-              {parentIssue && (
-                <span className="octo-demote octo-demote-chain">
-                  <IssueKey issue={parentIssue} />
-                  <Sep />
-                </span>
-              )}
-              <IssueKey issue={activeIssue} />
-              <Sep />
-              {/* Wide: the status name. Narrow: the category dot it already
-                  implies — never both (design-system §9). */}
-              <span
-                className={`octo-status flex-none ${STATUS_TOKEN[activeIssue.statusCategory]}`}
-                title={activeIssue.statusName}
-              >
-                <span className="octo-status-dot" aria-hidden />
-                <span className={`octo-status-text ${STATUS_TOKEN[activeIssue.statusCategory]}`}>
-                  {activeIssue.statusName}
-                </span>
-              </span>
-            </>
-          )}
-
-          <Sep />
-
-          {/* Branch — middle-truncated chip, full provenance one hover (or one
-              Tab) away. `.octo-prov` and the button grow (`flex-1 min-w-0`)
-              into whatever the eyebrow leaves, which gives the MidTruncate box
-              a DEFINITE width to elide into — the rail's shape. Sized from its
-              own text instead, WebKit hard-cut the branch with room to spare.
-              The grown boxes ignore the pointer and draw nothing; the wash,
-              hover colour and focus ring live on the MidTruncate box, so they
-              stay the size of the text. The panel anchors to the header rather
-              than to the chip, so the ladder can move the chip freely without
-              ever pushing the panel past the canvas (see `.octo-prov` in
-              styles.css). */}
-          <span className="octo-prov pointer-events-none min-w-0 flex-1">
-            <button
-              type="button"
-              title={branch}
-              aria-label={`Branch ${branch}`}
-              aria-describedby="octo-branch-provenance"
-              data-tour="header-branch"
-              className="group pointer-events-none flex min-w-0 flex-1 items-center normal-case tracking-normal text-octo-mute focus-visible:outline-none"
-            >
-              <MidTruncate
-                text={branch}
-                tail={12}
-                lead={<GitBranch size={11} />}
-                className="pointer-events-auto -mx-1 rounded px-1 py-0.5 text-[10px] transition hover:bg-[var(--brass-ghost)] hover:text-octo-sage group-focus-visible:ring-1 group-focus-visible:ring-octo-brass"
-              />
-            </button>
-
-            <span
-              id="octo-branch-provenance"
-              role="tooltip"
-              className="octo-prov-pop pointer-events-auto"
-            >
-              <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1.5">
-                <dt className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-                  Branch
-                </dt>
-                <dd className="flex items-start gap-1.5 font-mono text-[11px] normal-case tracking-normal text-octo-ivory">
-                  <span className="octo-selectable break-words">{branch}</span>
-                  <button
-                    type="button"
-                    aria-label="Copy branch name"
-                    title="Copy branch name"
-                    onClick={() => {
-                      void copyToClipboard(branch, "Branch name copied");
-                    }}
-                    className="mt-px flex flex-none items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                  >
-                    <Copy size={11} />
-                  </button>
-                </dd>
-                {base && (
-                  <>
-                    <dt className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-                      Base
-                    </dt>
-                    <dd className="font-mono text-[11px] normal-case tracking-normal text-octo-ivory">
-                      <span className="octo-selectable break-words">{base}</span>
-                    </dd>
-                  </>
-                )}
-                {ports && (
-                  <>
-                    <dt className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-                      Ports
-                    </dt>
-                    <dd className="font-mono text-[11px] normal-case tracking-normal text-octo-ivory">
-                      <span className="octo-selectable">{portRange(ports)}</span>
-                    </dd>
-                  </>
-                )}
-                {/* Deliberately no working-tree row: the count is permanently
-                    visible in the tail a few inches away, and a panel that
-                    repeats what the band already states earns nothing. This
-                    holds only what the ladder SHEDS. */}
-              </dl>
-            </span>
-          </span>
-
-          {/* The base sits at the eyebrow's right end, outside the grown
-              branch box — so it never steals the chip's definite width. */}
-          {base && (
-            <span
-              className="octo-demote octo-demote-base normal-case tracking-normal text-[10px] opacity-70"
-              title="Base branch this workspace was created from"
-            >
-              from {base}
-            </span>
-          )}
-
-          {/* The workspace's port range: short and fixed-width, so it never
-              demotes; the branch chip absorbs the squeeze. */}
-          {ports && (
-            <span
-              data-tour="header-ports"
-              title={portsTitle}
-              className="octo-fade-in flex flex-none items-center gap-1 normal-case tracking-normal text-[10px]"
-            >
-              <EthernetPort size={10} aria-hidden />
-              <span className="octo-tabular">{portRange(ports)}</span>
-            </span>
-          )}
-        </div>
-
-        {/* Name — the one thing you are looking at. Owns the full width in
-            both states; a long branch can no longer squeeze it out. */}
-        <div
+          </>
+        )}
+        {activeIssue && <IssueKey issue={activeIssue} chip />}
+        <span
           key={activeIssue?.key ?? workspaceName}
           title={name}
-          className="animate-name-in truncate font-serif text-[15px] leading-tight tracking-[-0.005em] text-octo-ivory"
+          className="animate-name-in min-w-0 truncate font-semibold text-octo-ivory"
         >
           {name}
-        </div>
-      </div>
-
-      <div className="ml-auto flex flex-shrink-0 items-center gap-3">
-        <span className="flex items-center gap-2 font-mono text-[10px] text-octo-mute">
-          <span
-            className="inline-block h-1.5 w-1.5 rounded-full bg-octo-verdigris"
-            title={unstaged > 0 ? `${unstaged} files changed in the working tree` : "Working tree clean"}
-            aria-hidden
-          />
-          {unstaged > 0 && <span className="octo-tabular octo-fade-in">{unstaged} unstaged</span>}
         </span>
+      </span>
 
-        {pr && (() => {
-          const style = PR_STATE_STYLE[pr.state];
-          return (
-            <div
-              className="group flex items-center gap-1 rounded px-1.5 py-1 pr-1"
-              style={{ background: style.bg, border: `1px solid ${style.border}` }}
-            >
+      <HeaderSandbox missionId={missionId} execIsolation={missionExecIsolation} gitIsolation={missionGitIsolation} />
+
+      {shipsNothing(missionIntent, missionGitIsolation) && (
+        <span
+          data-tour="context-ships-nothing"
+          title="Runs locally, ships nothing: the pushes, pull requests, publishes and deploys an agent's commands ask for are refused, and git, gh and the publish and deploy tools a script finds on PATH are checked too. A program that opens its own connection isn't."
+          className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
+        >
+          <PackageX size={14} aria-hidden />
+        </span>
+      )}
+
+      {/* The branch fact. Its popover is the mission card, one hover, click
+          or Tab away. The grown boxes ignore the pointer and draw nothing;
+          the wash, edge and focus ring live on the fact itself, so they stay
+          the size of what they frame. The card anchors to the cluster, not
+          to the fact (see `.octo-prov` in styles.css). */}
+      <span className="octo-prov pointer-events-none min-w-0 shrink">
+        <button
+          type="button"
+          title={branch}
+          aria-label={`Branch ${branch}`}
+          aria-describedby="octo-branch-provenance"
+          data-tour="header-branch"
+          className="group pointer-events-none flex min-w-0 items-center focus-visible:outline-none"
+        >
+          <span className="pointer-events-auto flex h-7 min-w-0 items-center gap-1.5 rounded-control border border-transparent px-2 text-octo-mute transition-colors duration-[var(--dur-quick)] hover:border-octo-hairline-soft hover:bg-octo-panel-2 group-focus-visible:outline-[1.5px] group-focus-visible:outline-offset-2 group-focus-visible:outline-octo-brass">
+            <GitBranch size={14} aria-hidden className="shrink-0" />
+            {/* The value: a rung of the bar's ladder (≤ 1340px it goes, the
+                icon stays). */}
+            <span className="octo-bar-branch">
+              <MidTruncate text={branch} tail={12} className="font-mono text-[11.5px] text-octo-ivory" />
+            </span>
+          </span>
+        </button>
+
+        <span
+          id="octo-branch-provenance"
+          role="tooltip"
+          className="octo-prov-pop pointer-events-auto"
+        >
+          <span className="octo-label mb-2.5 block leading-none">{cardLabel}</span>
+          <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5">
+            {missionIntent && (
+              <Row label="Intent">
+                <span>{missionIntent}</span>
+              </Row>
+            )}
+            <Row label="Branch">
+              <span className="octo-selectable min-w-0 break-words font-mono text-[11.5px]">{branch}</span>
               <button
                 type="button"
-                onClick={() => onOpenPr?.(pr.url)}
-                title={`${pr.state.charAt(0).toUpperCase() + pr.state.slice(1)} pull request — ${pr.title}`}
-                className="flex items-center gap-1.5 rounded px-0.5 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors"
+                aria-label="Copy branch name"
+                title="Copy branch name"
+                onClick={() => {
+                  void copyToClipboard(branch, "Branch name copied");
+                }}
+                className={`flex flex-none items-center justify-center rounded-control p-1 text-octo-mute transition-colors hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
               >
-                <span aria-hidden className={style.color} style={{ fontSize: 11, lineHeight: 1 }}>
-                  {style.glyph}
-                </span>
-                <span className={style.color}>PR · #{pr.number}</span>
-                <span aria-hidden style={{ fontSize: 9, opacity: 0.6 }}>↗</span>
+                <Copy size={12} aria-hidden />
               </button>
-              {pr.checks && (() => {
-                const checks = CHECKS_STYLE[pr.checks.state];
-                const title = checksTitle(pr.checks);
-                return (
-                  <span
-                    key={pr.checks.state}
-                    data-tour="pr-chip-checks"
-                    role="img"
-                    aria-label={title}
-                    title={title}
-                    className={`octo-pop-in flex items-center px-0.5 ${checks.color}`}
-                  >
-                    <checks.Icon size={11} aria-hidden />
-                  </span>
-                );
-              })()}
-              {pr.checks?.state === "failing" && onFixChecks && (
-                <button
-                  type="button"
-                  aria-label="Fix failing checks…"
-                  title={fixBusy ? "Reading the failed logs…" : "Fix failing checks…"}
-                  aria-busy={fixBusy}
-                  disabled={fixBusy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void fixChecks(pr);
-                  }}
-                  className="octo-pop-in flex shrink-0 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-octo-mute"
+            </Row>
+            {base && (
+              <Row label="Base">
+                <span
+                  className="octo-selectable min-w-0 break-words font-mono text-[11.5px]"
+                  title="Base branch this workspace was created from"
                 >
-                  <Wrench size={11} />
-                </button>
-              )}
+                  {base}
+                </span>
+              </Row>
+            )}
+            {ports && (
+              <Row label="Ports">
+                <span data-tour="header-ports" title={portsTitle} className="octo-selectable octo-tabular inline-flex items-center gap-1.5 font-mono text-[11.5px]">
+                  <EthernetPort size={12} aria-hidden className="text-octo-mute" />
+                  {portRange(ports)}
+                </span>
+              </Row>
+            )}
+            {workspace?.worktreePath && (
+              <Row label="Worktree">
+                <span className="octo-selectable min-w-0 break-all font-mono text-[11.5px]" title={workspace.worktreePath}>
+                  {workspace.worktreePath}
+                </span>
+              </Row>
+            )}
+            {(grandparentIssue || parentIssue) && (
+              <Row label="Within">
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  {grandparentIssue && (
+                    <>
+                      <IssueKey issue={grandparentIssue} />
+                      <Sep />
+                    </>
+                  )}
+                  {parentIssue && <IssueKey issue={parentIssue} />}
+                </span>
+              </Row>
+            )}
+            {activeIssue && (
+              <Row label="Status">
+                <span className={STATUS_TOKEN[activeIssue.statusCategory]} title={activeIssue.statusName}>
+                  {activeIssue.statusName}
+                </span>
+              </Row>
+            )}
+            {/* Deliberately no working-tree row: the count is on the bar a
+                few inches away, and a card that repeats what the bar already
+                states earns nothing. */}
+          </dl>
+        </span>
+      </span>
+
+      {/* The working tree: a chip, `● 2 unstaged`. The word is a rung. */}
+      {unstaged > 0 ? (
+        <span
+          title={`${unstaged} files changed in the working tree`}
+          className="octo-fade-in inline-flex h-[22px] flex-none items-center gap-1.5 rounded-control bg-octo-panel-2 px-[7px] font-mono text-[11px] text-octo-sage"
+        >
+          <span aria-hidden className="h-1.5 w-1.5 flex-none rounded-full bg-octo-verdigris" />
+          <span className="octo-tabular">{unstaged}</span>
+          <span className="octo-bar-rung octo-bar-rung-1439">&nbsp;unstaged</span>
+        </span>
+      ) : (
+        <span
+          title="Working tree clean"
+          aria-hidden
+          className="mx-1 inline-block h-1.5 w-1.5 flex-none rounded-full bg-octo-verdigris"
+        />
+      )}
+
+      {pr && (() => {
+        const style = PR_STATE_STYLE[pr.state];
+        const stateWord = pr.state.charAt(0).toUpperCase() + pr.state.slice(1);
+        return (
+          <div className="group flex h-[22px] flex-none items-center gap-0.5 rounded-control bg-octo-panel-2 pl-[7px] pr-0.5">
+            <button
+              type="button"
+              onClick={() => onOpenPr?.(pr.url)}
+              title={`${stateWord} pull request — ${pr.title}. Opens in the browser.`}
+              className={`flex items-center gap-1 rounded font-mono text-[11px] transition-colors ${FOCUS_RING}`}
+            >
+              <GitPullRequest size={12} aria-hidden className={`shrink-0 ${style.color}`} />
+              <span className={`octo-bar-rung octo-bar-rung-1439 ${style.color}`}>#{pr.number}</span>
+            </button>
+            {pr.checks && (() => {
+              const checks = CHECKS_STYLE[pr.checks.state];
+              const title = checksTitle(pr.checks);
+              return (
+                <span
+                  key={pr.checks.state}
+                  data-tour="pr-chip-checks"
+                  role="img"
+                  aria-label={title}
+                  title={title}
+                  className={`octo-pop-in flex items-center px-0.5 ${checks.color}`}
+                >
+                  <checks.Icon size={12} aria-hidden />
+                </span>
+              );
+            })()}
+            {pr.checks?.state === "failing" && onFixChecks && (
               <button
                 type="button"
-                aria-label="Copy PR URL"
-                title="Copy PR URL"
+                aria-label="Fix failing checks…"
+                title={fixBusy ? "Reading the failed logs…" : "Fix failing checks…"}
+                aria-busy={fixBusy}
+                disabled={fixBusy}
                 onClick={(e) => {
                   e.stopPropagation();
-                  void copyToClipboard(pr.url, "PR URL copied");
+                  void fixChecks(pr);
                 }}
-                className="flex shrink-0 items-center justify-center rounded p-1 text-octo-mute opacity-0 transition group-hover:opacity-70 hover:!text-octo-brass focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                className={`octo-pop-in flex shrink-0 items-center justify-center rounded p-0.5 text-octo-mute transition-colors hover:text-octo-ivory disabled:cursor-default disabled:opacity-50 disabled:hover:text-octo-mute ${FOCUS_RING}`}
               >
-                <Copy size={11} />
+                <Wrench size={12} aria-hidden />
               </button>
-            </div>
-          );
-        })()}
-
-      </div>
+            )}
+            <button
+              type="button"
+              aria-label="Copy PR URL"
+              title="Copy PR URL"
+              onClick={(e) => {
+                e.stopPropagation();
+                void copyToClipboard(pr.url, "PR URL copied");
+              }}
+              className={`flex shrink-0 items-center justify-center rounded p-0.5 text-octo-mute opacity-0 transition group-hover:opacity-70 hover:!text-octo-ivory focus-visible:opacity-100 ${FOCUS_RING}`}
+            >
+              <Copy size={11} aria-hidden />
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }

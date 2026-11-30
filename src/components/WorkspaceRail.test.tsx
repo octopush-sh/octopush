@@ -1196,3 +1196,29 @@ describe("WorkspaceRail — collision radar (#732)", () => {
     expect(shedsGitMeta(name, { ...meta, collision: true })).toBe(true);
   });
 });
+
+describe("WorkspaceRail — the foot's Settings (#1352)", () => {
+  const projects = (): ProjectGroup[] => [{ id: "proj-1", name: "Project", workspaces: [makeWorkspace({ id: "a", name: "Alpha" })] }];
+
+  it("opens Settings from the foot of the open rail, named with its key", () => {
+    const onOpenSettings = vi.fn();
+    render(<WorkspaceRail projects={projects()} activeWorkspaceId="a" onSelect={vi.fn()} isCollapsed={false} onCustomize={vi.fn()} onOpenSettings={onOpenSettings} />);
+    const gear = screen.getByRole("button", { name: "Settings ⌘," });
+    expect(gear).toHaveAttribute("title", "Settings ⌘,");
+    expect(gear).toHaveAttribute("data-tour", "rail-settings");
+    // Pinned under the list: the aside's last child before any menu.
+    expect(gear.closest("aside")?.lastElementChild?.contains(gear)).toBe(true);
+    fireEvent.click(gear);
+    expect(onOpenSettings).toHaveBeenCalled();
+  });
+
+  it("keeps it on the folded rail too", () => {
+    render(<WorkspaceRail projects={projects()} activeWorkspaceId="a" onSelect={vi.fn()} isCollapsed onCustomize={vi.fn()} onOpenSettings={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Settings ⌘," })).toBeInTheDocument();
+  });
+
+  it("shows no gear when the owner gives no way to open Settings", () => {
+    render(<WorkspaceRail projects={projects()} activeWorkspaceId="a" onSelect={vi.fn()} isCollapsed={false} onCustomize={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Settings ⌘," })).toBeNull();
+  });
+});

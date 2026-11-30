@@ -5,6 +5,7 @@ import { pushToast } from "./Toasts";
 import { useMissionsStore } from "../stores/missionsStore";
 import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
 import { sandboxOnBody } from "../lib/shareWithMissions";
+import { FOCUS_RING, ICON_BUTTON_CLASS } from "./controls/Button";
 
 /** The Shield's titles, one per state. Pure copy, so it is tested. */
 export const SANDBOX_TITLES = {
@@ -14,6 +15,9 @@ export const SANDBOX_TITLES = {
 } as const;
 
 const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+
+/** The forced (read-only) Shield: the icon button's frame, pressed, inert. */
+const FORCED_CLASS = `inline-flex h-7 w-7 shrink-0 cursor-default items-center justify-center rounded-control bg-octo-panel-2 text-octo-ivory ${FOCUS_RING}`;
 
 /**
  * The confirmation before a mission's sandbox goes off (#1230), shared by the
@@ -136,11 +140,11 @@ export function HeaderSandbox({ missionId, execIsolation, gitIsolation }: Props)
           if (on) setConfirmFor(missionId);
           else void change(missionId, "sandbox");
         }}
-        className={`octo-pop-in -mx-0.5 flex flex-none items-center rounded px-0.5 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${RING} ${
-          forced ? "cursor-default" : "hover:text-octo-sage"
-        }`}
+        // The window bar's icon button (#1352): 28px, mute, `panel-2` while
+        // the sandbox is on (pressed). A forced one doesn't react to hover.
+        className={`octo-pop-in ${forced ? FORCED_CLASS : ICON_BUTTON_CLASS}`}
       >
-        <Icon size={10} aria-hidden />
+        <Icon size={15} aria-hidden />
       </button>
       {confirming && (
         <SandboxOffDialog

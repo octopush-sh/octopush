@@ -1,0 +1,174 @@
+import type { ReactNode } from "react";
+import { History, NotebookPen, PanelLeft, PanelRight, type LucideIcon } from "lucide-react";
+import { ModeSwitcher } from "./ModeSwitcher";
+import { RunsTray } from "./RunsTray";
+import { FadeSwap } from "./primitives/FadeSwap";
+import { Button, IconAction } from "./controls/Button";
+import { useHistoryStore } from "../stores/historyStore";
+import { useUpgradeStore } from "../stores/upgradeStore";
+import { useScratchpadStore } from "../stores/scratchpadStore";
+import { useEntitlement } from "../hooks/useEntitlement";
+import type { WorkspaceMode } from "../lib/modes";
+import { tourId } from "../lib/tour/ids";
+
+/** The mode's one action on the bar (spec §4.1): Run `New session`, Talk
+ *  `New chat`, Direct `Import crew`. Review has none: Accept all stays in its
+ *  own toolbar, next to the diff (owner, 2026-11-30). */
+export interface ModeAction {
+  label: string;
+  /** What it does, and its key when it has one. */
+  title: string;
+  icon: LucideIcon;
+  onClick: () => void;
+  tour: string;
+}
+
+/** The status tail's mono reading, or a node (Review's own ladder). */
+export type BarTail = ReactNode;
+
+interface Props {
+  railCollapsed: boolean;
+  onToggleRail: () => void;
+  /** The identity cluster (`ContextHeader`); null when no workspace is open. */
+  identity?: ReactNode;
+  /** The active mode; null when no workspace is open (no switcher then). */
+  mode: WorkspaceMode | null;
+  onModeChange: (next: WorkspaceMode) => void;
+  /** Lets the switcher mark the mode an attention flag of this workspace
+   *  points at. */
+  workspaceId?: string;
+  /** The mode's status tail; a string renders as the mono reading. */
+  tail?: BarTail;
+  /** The full reading of the tail, its title, when the tail is a node. */
+  tailTitle?: string | null;
+  action?: ModeAction | null;
+  onOpenMissionControl: () => void;
+  onToggleScratchpad: () => void;
+  companionOpen: boolean;
+  onToggleCompanion: () => void;
+}
+
+/**
+ * The window bar (Atelier, refined, #1352, spec §4.1): one 44px bar that holds
+ * what the old top bar, the floating ContextHeader card and the mode band held.
+ * Three tracks, `1fr auto 1fr`, so the mode switcher sits at the window's
+ * centre whatever the sides hold:
+ *
+ * - **left**, the identity cluster: room for the traffic lights, the rail
+ *   toggle, then the ContextHeader (intent, `project / name`, the sandbox,
+ *   the branch fact and its mission popover, the working tree, the PR);
+ * - **centre**, the segmented mode switcher;
+ * - **right**, the mode's status tail, the fleet chip (Mission Control), the
+ *   mode's one action, Scratchpad, History and the Companion toggle.
+ *
+ * The bar and its tracks are the window's drag region (`data-tauri-drag-region`
+ * marks only the element itself, so each empty track carries it too); its
+ * controls are not. It is its own query container: its ladder (styles.css,
+ * `.octo-bar`) sheds the tail, then the branch value, then the inactive mode
+ * labels as the window narrows.
+ */
+export function WindowBar({
+  railCollapsed,
+  onToggleRail,
+  identity = null,
+  mode,
+  onModeChange,
+  workspaceId,
+  tail = null,
+  tailTitle = null,
+  action = null,
+  onOpenMissionControl,
+  onToggleScratchpad,
+  companionOpen,
+  onToggleCompanion,
+}: Props) {
+  const openHistory = useHistoryStore((s) => s.openSheet);
+  const showUpgrade = useUpgradeStore((s) => s.show);
+  const scratchpadOpen = useScratchpadStore((s) => s.isOpen);
+  const { hasFeature } = useEntitlement();
+
+  const onHistoryClick = () => {
+    if (hasFeature("history.sync")) {
+      void openHistory();
+    } else {
+      showUpgrade({ feature: "history.sync", used: 0, limit: 0 });
+    }
+  };
+
+  const tailText = typeof tail === "string" ? tail : null;
+
+  return (
+    <header
+      data-tauri-drag-region
+      data-tour="window-bar"
+      className="octo-bar grid h-[var(--bar-h)] w-full flex-shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-octo-hairline-soft bg-octo-bg"
+    >
+      {/* Left: the traffic lights' room (the window places them; see
+          `trafficLightPosition` in tauri.conf.json), the rail toggle, then
+          the identity cluster. */}
+      {/* The tracks carry the bar's side padding, not the bar: a container
+          query reads its container's content box, and the ladder's rungs are
+          the window's widths. */}
+      <div data-tauri-drag-region className="flex h-full min-w-0 items-center gap-1 pl-2.5">
+        <span data-tauri-drag-region aria-hidden className="h-full w-[70px] flex-none" />
+        <IconAction
+          icon={PanelLeft}
+          label={railCollapsed ? "Unfold the rail" : "Fold the rail"}
+          tour={tourId("bar-rail-toggle")}
+          onClick={onToggleRail}
+        />
+        {identity}
+      </div>
+
+      {mode ? (
+        <ModeSwitcher mode={mode} onChange={onModeChange} workspaceId={workspaceId} />
+      ) : (
+        <span data-tauri-drag-region aria-hidden />
+      )}
+
+      <div data-tauri-drag-region className="flex h-full min-w-0 items-center justify-end gap-1 pr-2.5">
+        {/* The tail crossfades with the mode (motion rule S3), truncates in
+            its own slot and sheds whole at the bar's first rung. */}
+        {tail !== null && tail !== undefined && mode && (
+          <span
+            data-tour="bar-tail"
+            title={tailText ?? tailTitle ?? undefined}
+            className="octo-bar-tail mr-1.5"
+          >
+            <FadeSwap swapKey={mode} className="flex min-w-0 justify-end">
+              {tailText !== null ? (
+                <span className="block min-w-0 truncate font-mono text-[10.5px] text-octo-mute">{tailText}</span>
+              ) : (
+                tail
+              )}
+            </FadeSwap>
+          </span>
+        )}
+        <RunsTray onOpen={onOpenMissionControl} />
+        {action && (
+          <FadeSwap swapKey={action.tour} className="flex flex-none">
+            <Button variant="raised" icon={action.icon} title={action.title} tour={action.tour} onClick={action.onClick} className="ml-1">
+              {action.label}
+            </Button>
+          </FadeSwap>
+        )}
+        <IconAction
+          icon={NotebookPen}
+          label={scratchpadOpen ? "Close the scratchpad" : "Open the scratchpad"}
+          pressed={scratchpadOpen}
+          tour={tourId("bar-scratchpad")}
+          onClick={onToggleScratchpad}
+          className="ml-1"
+        />
+        <IconAction icon={History} label="Run history across your Macs (Pro)" tour={tourId("bar-history")} onClick={onHistoryClick} />
+        <IconAction
+          icon={PanelRight}
+          label={companionOpen ? "Hide the Companion ⌘\\" : "Show the Companion ⌘\\"}
+          pressed={companionOpen}
+          tour={tourId("bar-companion-toggle")}
+          onClick={onToggleCompanion}
+        />
+      </div>
+    </header>
+  );
+}

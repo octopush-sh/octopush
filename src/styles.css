@@ -650,31 +650,71 @@
    the whole one — each property is ignored by the box it doesn't apply to. */
 .octo-midtrunc-lead  { display: inline-flex; flex: none; align-self: center; vertical-align: middle; margin-right: 6px; }
 
-/* ── The demotion ladder (ContextHeader) ─────────────────────────
-   Truncation alone can't save a band that mixes elastic text with atoms that
-   must stay whole: below ~640px the fixed atoms themselves stop fitting and
-   start overlapping. So the header sheds META in a fixed order as its own
-   width shrinks, and every step animates its own width instead of
-   unmounting — nothing appears or disappears abruptly (design-system §6/§9).
+/* ── The window bar (WindowBar.tsx, Atelier, refined #1352, spec §4.1) ──
+   One 44px bar for the identity cluster (the ContextHeader), the mode
+   switcher and the mode's tail and actions. It is its own query container, so
+   its ladder reads the window's width — the bar spans it. As it narrows it
+   sheds, every step animating its width instead of unmounting (§6/§9):
 
-     ≤ 900px   the base branch (`from main`)   → stays in the branch tooltip
-     ≤ 780px   the parent ticket chain          → still one click away in Jira
-     ≤ 640px   the status NAME becomes the category dot it already implies
-               (a state shown by a dot does not also get a label, §9)
-     floor     the active ticket key and the name line never demote
+     ≤ 1439px  the mode's status tail, the word "unstaged" and the PR number
+     ≤ 1340px  the branch value, down to its icon (the branch stays in the
+               fact's title and its popover)
+     ≤ 1180px  the inactive modes' labels → icon + tooltip
+     floor     project / name, the sandbox, the branch icon, the tree count,
+               the PR and CI glyphs, the four mode icons, the fleet chip and
+               the mode's action
 
-   Nothing is deleted at any rung: every shed item survives in a tooltip, in
-   the provenance popover, or in the tracker. The header itself is the query
-   container, so the ladder reads the canvas column's width — not the
-   window's, which says nothing about how much room this band actually has. */
-/* `container-type` implies layout containment, which makes this a stacking
-   context AND the containing block for its absolute descendants. Both matter:
-   the provenance popover positions against THIS box (never the chip, so it can
-   never reach past the header into <main>'s `overflow-hidden`), and without a
-   z-index the whole header — popover included — would paint under the canvas
-   column that follows it in <main>. 20 sits above the canvas and its `relative`
-   children, well below dialogs (50) and the command palette (60). */
-.octo-header { container-type: inline-size; container-name: octo-header; position: relative; z-index: 20; }
+   Nothing is deleted at any rung: the tail keeps its reading in its title,
+   the branch is one hover or Tab away, a shed mode label is the segment's
+   name and tooltip.
+
+   `container-type` implies layout containment: the bar is a stacking context
+   and the containing block of its absolute descendants. It is `relative` with
+   a z-index above the canvas (and below dialogs, 50, and the palette, 60), so
+   the mission popover under the branch paints over the canvas. Nothing inside
+   it is `position: fixed` (the sandbox dialog portals to <body>). */
+.octo-bar { container-type: inline-size; container-name: octo-bar; position: relative; z-index: 20; }
+
+/* The identity cluster in the bar (ContextHeader): the containing block of
+   the mission popover, so the popover sits under the cluster's left edge
+   and below the bar, whatever the ladder has shed. */
+.octo-header { position: relative; }
+
+/* A rung of the bar's ladder: present, or collapsed by it — never squeezed
+   into a stub. Used inside chips and buttons, so it carries no gap or ring
+   room of its own. */
+.octo-bar-rung {
+  display: inline-flex; align-items: center; flex: none;
+  min-width: 0; max-width: 24ch; overflow: hidden; white-space: nowrap;
+  opacity: 1; visibility: visible;
+  transition: max-width var(--dur-standard) var(--ease-octo),
+              opacity var(--dur-quick) var(--ease-octo),
+              visibility 0s linear var(--demote-vis-delay, 0s);
+}
+/* The tail is the right track's elastic slot: it truncates in its own cell
+   (its title keeps the whole reading) and sheds whole at the first rung. */
+.octo-bar-tail {
+  display: flex; justify-content: flex-end; min-width: 0; flex: 1 1 auto;
+  opacity: 1; visibility: visible;
+  transition: opacity var(--dur-quick) var(--ease-octo),
+              visibility 0s linear var(--demote-vis-delay, 0s);
+}
+/* The branch value: the cluster's second elastic atom, after the name. A px
+   cap, never a percentage (E1, trap 2), so a long branch elides inside it. */
+.octo-bar-branch {
+  display: inline-flex; min-width: 0; flex: 0 1 auto; max-width: 240px;
+  opacity: 1; visibility: visible;
+  transition: max-width var(--dur-standard) var(--ease-octo),
+              opacity var(--dur-quick) var(--ease-octo),
+              visibility 0s linear var(--demote-vis-delay, 0s);
+}
+@container octo-bar (max-width: 1439px) {
+  .octo-bar-tail { flex: 0 0 0; max-width: 0; opacity: 0; overflow: hidden; visibility: hidden; --demote-vis-delay: var(--dur-quick); }
+  .octo-bar-rung.octo-bar-rung-1439 { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+}
+@container octo-bar (max-width: 1340px) {
+  .octo-bar-branch { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+}
 
 /* `flex: none` on purpose: a rung is either fully present or collapsed BY the
    ladder — never squeezed into an unreadable stub. All of the deficit goes to
@@ -696,28 +736,10 @@
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
 /* A shed rung is not just invisible — it leaves the tab order too, so a
-   keyboard user at 780px can't land on a parent-ticket button they cannot
-   see. `visibility` flips only once the width animation has finished (and
-   flips back instantly on the way in), hence the delay variable. */
-/* The negative margin eats the flex `gap` the collapsed item would otherwise
-   still reserve — a 0-width element between two gaps reads as a double gap. */
-@container octo-header (max-width: 900px) {
-  .octo-demote-base  {
-    max-width: 0; opacity: 0; margin-right: -8px;
-    visibility: hidden; --demote-vis-delay: var(--dur-standard);
-  }
-}
-@container octo-header (max-width: 780px) {
-  .octo-demote-chain {
-    max-width: 0; opacity: 0; margin-right: -8px;
-    visibility: hidden; --demote-vis-delay: var(--dur-standard);
-  }
-}
-/* F5: the base branch is the one rung that is plain text rather than chips,
-   so it needs a block container to elide into — an inline-flex would hard-cut
-   it mid-word with no ellipsis. */
-.octo-demote-base { display: inline-block; }
-
+   keyboard user can't land on a button they cannot see. `visibility` flips
+   only once the width animation has finished (and flips back instantly on
+   the way in), hence the delay variable. The negative margin eats the flex
+   `gap` a collapsed item would otherwise still reserve. */
 /* A rung shed by STATE rather than by a container query — the workspace rail
    is a fixed 280px, so what decides is the row's name length, not the band's
    width (`shedsGitMeta` in WorkspaceRail.tsx). Same collapse, same motion. */
@@ -749,8 +771,8 @@
    z-index lifts them above what follows it in the canvas — the diff and the
    AI review drawer (z-20) — and only there: the ReviewCanvas root is
    `isolate`, a stacking context of its own, so this 30 is never compared
-   with `.octo-header`'s 20 and the ContextHeader's popovers still paint over
-   the whole canvas. The menu closes when the toolbar widens past 600px
+   with the window bar's 20 (`.octo-bar`), and the bar's mission popover still
+   paints over the whole canvas. The menu closes when the toolbar widens past 600px
    (REVIEWBAR_MORE_BELOW in ReviewCanvas.tsx), since its trigger sheds there. */
 .octo-reviewbar { container-type: inline-size; container-name: octo-reviewbar; position: relative; z-index: 30; }
 .octo-demote.octo-reviewbar-more {
@@ -775,55 +797,30 @@
   }
 }
 
-/* The mode band (ModeBand.tsx) is a ladder too. Its switcher is centred and
-   its tail sits in the right track, so on a narrow canvas the two compete for
-   the same pixels. As the band narrows it sheds:
-
-     ≤ 720px   with a control tail (Run's session line): the inactive modes'
-               labels → icon + tooltip. A redundant word goes before a
-               session's cell does; the labels buy the line about 73px
-     ≤ 600px   the same labels in every mode: a centred, fully labelled
-               switcher would leave each side track under 120px
-     ≤ 334px   a control tail's floor (LINE_FLOOR_PX, SessionLine.tsx) no
-               longer fits beside even the compact switcher, so its track
-               keeps only the last rung's (`--modeband-tail-last`,
-               LINE_LAST_PX: the ⌘⌥K list button), and the session line,
-               which measures its track, sheds down to that button. Nothing
-               is clipped, so nothing hidden stays in the tab order
-     floor     the switcher, the active mode always with its label, so the
-               band never stops naming where you are
-
-   The container (`.octo-modeband`) wraps the grid (`.octo-modeband-grid`):
-   a container query styles only what is inside it, and the last rung
-   changes the grid's own columns.
+/* The mode switcher's labels (ModeSwitcher.tsx) are the bar's third rung:
+   at ≤ 1180px of window the inactive modes keep only their icon (named and
+   titled), and the chosen mode always keeps its label, so the bar never
+   stops naming where you are. One rung for every mode, so the switcher's
+   width never changes with the mode under the pointer.
 
    The label is a rung inside a button: no gap of its own to eat and no focus
    ring to make room for (the button draws its own); the negative margin eats
-   the button's 6px icon gap instead. */
-.octo-modeband { container-type: inline-size; container-name: octo-modeband; }
-/* Capped near the longest label ("Review", "Direct": six mono characters of
-   `1ch` plus the segment's 0.2em tracking, and one of slack), not the generic
-   40ch: the collapse tweens from the cap, so a far cap spent most of its
-   duration shrinking room the label never had. */
+   the segment's 6px icon gap instead. Capped near the longest label
+   ("Review", "Direct": six sans characters at 12.5px, and slack), so the
+   collapse tweens from the room the label really had. */
 .octo-demote.octo-demote-mode-label {
   gap: 0; padding: 0; margin-left: 0;
-  max-width: calc(7 * (1ch + 0.2em));
+  max-width: 7ch;
   transition: max-width var(--dur-standard) var(--ease-octo),
               opacity var(--dur-quick) var(--ease-octo),
               margin-left var(--dur-standard) var(--ease-octo),
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
-/* One rung for every mode. With a second, later rung for the modes that
-   have no control tail, the switcher changed width as the mode changed, and
-   the segment under the pointer became another mode mid-click. */
-@container octo-modeband (max-width: 720px) {
-  .octo-mode-seg:not([aria-pressed="true"]) > .octo-demote-mode-label {
+@container octo-bar (max-width: 1180px) {
+  .octo-mode-seg:not([aria-selected="true"]) > .octo-demote-mode-label {
     max-width: 0; opacity: 0; margin-left: -6px;
     visibility: hidden; --demote-vis-delay: var(--dur-standard);
   }
-}
-@container octo-modeband (max-width: 334px) {
-  .octo-modeband-grid[data-tail="control"] { --modeband-tail-min: var(--modeband-tail-last); }
 }
 
 /* The composer's cost estimate (ComposerEstimate.tsx) is a fixed slot on its
@@ -869,52 +866,32 @@
   .octo-result-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
-.octo-status { display: inline-flex; align-items: center; }
-.octo-status-dot {
-  flex: none; width: 6px; height: 6px; border-radius: 999px;
-  background: currentColor; max-width: 0; opacity: 0; overflow: hidden;
-  transition: max-width var(--dur-standard) var(--ease-octo),
-              opacity var(--dur-quick) var(--ease-octo);
-}
-.octo-status-text {
-  max-width: 30ch; opacity: 1; overflow: hidden; white-space: nowrap;
-  transition: max-width var(--dur-standard) var(--ease-octo),
-              opacity var(--dur-quick) var(--ease-octo);
-}
-@container octo-header (max-width: 640px) {
-  .octo-status-dot  { max-width: 6px; opacity: 1; }
-  .octo-status-text { max-width: 0; opacity: 0; }
-}
-
-/* ── Provenance popover ──────────────────────────────────────────
-   Progressive disclosure for the branch chip: the elided name is the
-   trigger, the full string (selectable, copyable) plus base branch and
-   working-tree state live one hover — or one Tab — away. Kept mounted and
+/* ── The mission popover (the branch fact's, in the window bar) ──
+   Progressive disclosure for the branch fact: the elided name is the
+   trigger; the mission card — its intent, the full branch (selectable,
+   copyable), the base, the ports, the worktree, the ticket chain and its
+   status — lives one hover, one click or one Tab away. Kept mounted and
    faded rather than conditionally rendered, so it never mounts abruptly and
    the trigger's own `focus-within` is enough to open it without state. */
 /* Deliberately NOT positioned: the popover's containing block is then the
-   header itself (layout containment, above), so the panel is laid out against
-   a box whose width it can be clamped to — anchoring it to the chip would put
-   it wherever the ladder happened to leave the chip, and <main> clips with
-   `overflow-hidden`, so a panel that reached past the header's edge would be
-   cut in half. */
-/* The chip's width chain (ContextHeader, design-system E1): `.octo-prov` and
-   the branch button are `flex-1 min-w-0`, so they take whatever the eyebrow
-   leaves and the `.octo-midtrunc` box inside them has a DEFINITE width to
-   elide into — the shape the rail already uses. Sized from its own text
-   instead, WebKit hard-cut the branch with no ellipsis and 130px to spare.
-   Both grown boxes are `pointer-events: none` and carry no wash or ring: the
-   MidTruncate box (and the popover) opt back in, so blank space beside the
-   name does nothing and the wash stays the size of the text. No percentage
-   `max-width` anywhere in this chain (E1, trap 2). */
+   identity cluster (`.octo-header`, relative), so the card is laid out
+   against a box whose width it can be clamped to, under the cluster's left
+   edge, whatever the bar's ladder has shed. */
+/* The fact's width chain (design-system E1): `.octo-prov` and the branch
+   button grow into the room `.octo-bar-branch` gives them, a px cap, so the
+   `.octo-midtrunc` box inside has a definite width to elide into. The grown
+   boxes are `pointer-events: none` and carry no wash or ring: the MidTruncate
+   box (and the popover) opt back in, so blank space beside the name does
+   nothing and the wash stays the size of the text. No percentage `max-width`
+   anywhere in this chain (E1, trap 2). */
 .octo-prov { display: inline-flex; min-width: 0; }
 .octo-prov-pop {
   position: absolute; top: calc(100% + 6px); left: 0; z-index: 30;
-  width: max-content; max-width: min(420px, 100%);
-  background: var(--color-octo-panel-2, #1a160f);
-  border: 1px solid var(--color-octo-hairline, #2a2419);
-  border-radius: 10px; padding: 10px 12px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  width: max-content; min-width: 260px; max-width: min(420px, 100%);
+  background: var(--color-octo-panel);
+  border: 1px solid var(--color-octo-hairline);
+  border-radius: var(--radius-pop); padding: 12px;
+  box-shadow: var(--lift-float);
   opacity: 0; visibility: hidden; transform: scale(0.97); transform-origin: top left;
   transition: opacity var(--dur-quick) var(--ease-octo),
               transform var(--dur-quick) var(--ease-octo),

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { usePerfStore } from "../stores/perfStore";
+import { useMascotState } from "../hooks/useMascotState";
+import { OctoMark } from "./icons/OctoMark";
+import { MidTruncate } from "./primitives/MidTruncate";
 import { formatBytes } from "../lib/formatBytes";
 import { ipc } from "../lib/ipc";
 import type { ProcGroup, WorkspaceCacheSizes } from "../lib/types";
@@ -18,17 +20,68 @@ function PerfRow({ label, g }: { label: string; g: ProcGroup }) {
 
 interface PerfMonitorBarProps {
   workspacePath?: string;
-  /** Rail collapsed state — when provided, a toggle button appears on the
-   *  left of the footer. The collapse icon was relocated here from the rail
-   *  itself so the rail's own chrome stays clean. */
-  isRailCollapsed?: boolean;
-  onToggleRail?: () => void;
+  /** The project the active workspace belongs to, after the wordmark:
+   *  `Octopush · project`. Null before a project resolves — the divider and
+   *  name are then omitted. */
+  projectName?: string | null;
 }
 
+/** The project name's box in the status bar. */
+const PROJECT_NAME_PX = 240;
+/** 10.5px JetBrains Mono advances 0.6em (6.3px). */
+const PROJECT_NAME_PX_PER_CHAR = 6.3;
+/** Characters the project name keeps pinned at its end. */
+const PROJECT_NAME_TAIL = 12;
+
+/** Whether the project name renders whole in the status bar's 240px. */
+export function projectNameFits(name: string): boolean {
+  return name.length * PROJECT_NAME_PX_PER_CHAR <= PROJECT_NAME_PX;
+}
+
+/** The status bar's left end (Atelier, refined, #1352, spec §4.1): the live
+ *  Octo at 14px — its body language mirrors the app's state (needs-you →
+ *  blocked, agents busy → working, else idle) — and `Octopush · project`.
+ *  The Fraunces wordmark stays on the brand surfaces (Welcome, Settings,
+ *  About); here the name is plain meta. */
+function StatusIdentity({ projectName }: { projectName: string | null }) {
+  const mascot = useMascotState();
+  const nameFits = projectName != null && projectNameFits(projectName);
+  return (
+    <div data-tour="status-identity" className="mr-auto flex min-w-0 items-center gap-1.5">
+      <span
+        role="img"
+        aria-label={mascot.label}
+        title={mascot.label}
+        className="flex shrink-0 items-center [--octo-eye:var(--color-octo-bg)]"
+      >
+        <OctoMark size={14} state={mascot.state} />
+      </span>
+      <span className="flex-none text-octo-sage">Octopush</span>
+      {projectName && (
+        <>
+          <span aria-hidden className="flex-none">
+            ·
+          </span>
+          {/* A name that can't fit is MIDDLE-truncated (E1): projects in one
+              org share their head. MidTruncate needs a definite width, and the
+              face is mono, so fitting is a character count. */}
+          <span
+            title={`Project · ${projectName}`}
+            className={`text-octo-sage ${nameFits ? "max-w-[240px] truncate" : "flex w-[240px] min-w-0"}`}
+          >
+            {nameFits ? projectName : <MidTruncate text={projectName} tail={PROJECT_NAME_TAIL} />}
+          </span>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The status bar (24px, `--status-h`): the live Octo and the project at the
+ *  left, the performance monitor at the right. */
 export function PerfMonitorBar({
   workspacePath,
-  isRailCollapsed,
-  onToggleRail,
+  projectName = null,
 }: PerfMonitorBarProps) {
   const stats = usePerfStore((s) => s.stats);
   const open = usePerfStore((s) => s.detailsOpen);
@@ -51,22 +104,11 @@ export function PerfMonitorBar({
   }, [open, workspacePath]);
 
   return (
-    <div className="relative flex h-[28px] w-full flex-shrink-0 items-center justify-end border-t border-octo-hairline bg-octo-panel px-3 font-mono text-[11px] text-octo-mute">
-      {onToggleRail && (
-        <button
-          type="button"
-          onClick={onToggleRail}
-          aria-label={`${isRailCollapsed ? "Expand" : "Collapse"} workspace rail`}
-          aria-pressed={isRailCollapsed}
-          title={`${isRailCollapsed ? "Expand" : "Collapse"} workspace rail`}
-          className="mr-auto flex items-center justify-center rounded p-0.5 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass"
-        >
-          {isRailCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-        </button>
-      )}
+    <footer className="relative flex h-[var(--status-h)] w-full flex-shrink-0 items-center justify-end gap-3 border-t border-octo-hairline-soft bg-octo-bg px-3 font-mono text-[10.5px] text-octo-mute">
+      <StatusIdentity projectName={projectName} />
       {!stats ? (
         <span className="flex items-center gap-2">
-          <span className="text-octo-brass">⌗</span>
+          <span aria-hidden>⌗</span>
           <span>measuring…</span>
         </span>
       ) : (
@@ -78,20 +120,20 @@ export function PerfMonitorBar({
             aria-expanded={open}
             className="flex items-center gap-2 hover:text-octo-sage"
           >
-            <span className="text-octo-brass">⌗</span>
-            <span className="text-octo-brass">{formatBytes(stats.total.rssBytes)}</span>
+            <span aria-hidden>⌗</span>
+            <span className="text-octo-sage">{formatBytes(stats.total.rssBytes)}</span>
             <span>·</span>
             <span>
               CPU{" "}
-              <span className="text-octo-brass">{Math.round(stats.total.cpuPct)}%</span>
+              <span className="text-octo-sage">{Math.round(stats.total.cpuPct)}%</span>
             </span>
             <span>·</span>
-            <span className="text-octo-brass">{formatBytes(stats.disk.freeBytes)}</span>
+            <span className="text-octo-sage">{formatBytes(stats.disk.freeBytes)}</span>
             <span>free</span>
             <span className="text-octo-mute">{open ? "▾" : "▸"}</span>
           </button>
           {open && (
-            <div className="absolute bottom-[32px] right-2 z-50 min-w-[220px] rounded-md border border-octo-hairline bg-octo-panel-2 p-2 shadow-lg">
+            <div className="octo-menu-enter absolute bottom-[30px] right-2 z-50 min-w-[220px] rounded-pop border border-octo-hairline bg-octo-panel p-2 shadow-[var(--lift-float)]">
               <PerfRow label="App" g={stats.app} />
               <PerfRow label="Daemon" g={stats.daemon} />
               {/* ── Workspace caches section ── */}
@@ -130,6 +172,6 @@ export function PerfMonitorBar({
           )}
         </>
       )}
-    </div>
+    </footer>
   );
 }

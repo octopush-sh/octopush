@@ -22,7 +22,9 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 
 **Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the three sanctioned `⟶` sites; StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
 
-**Shipped so far (PR 1, tokens and primitives):** the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
+**Shipped so far:**
+- *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
+- *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 
 ---
 
@@ -142,7 +144,7 @@ A changed word in the diff (`.wd-add` / `.wd-del`) is painted in the text ink, n
 - **Spacing scale (base 4):** `4 · 8 · 12 · 16 · 24 · 32 · 48`. Default gaps: 12 / 16 / 24. Premium breath: 24 / 32.
 - **Radii (Atelier, refined, #1352):** `rounded-control` 6px (buttons, segments, chips, inputs, facts), `rounded-tray` 8px (a segmented control's tray), `rounded-pop` 10px (popovers, small cards, tickets, choice cards), `rounded-card` 12px (cards: the composer, the terminal, a file in Review), `rounded-sheet` 14px (sheets). Tokens in `@theme` (`--radius-*`), mirrored in `tokens.ts` as `radius`; new code uses them instead of `rounded-md/lg/[10px]`. **No pill-shaped controls**: a control is 6px, never `rounded-full` (a status dot is not a control).
 - **Layout minimums (Talk's terminal seat):** `--talk-chat-min: 44rem` (the conversation keeps the composer at its natural width), `--talk-seat-min: 21rem` (about 40 terminal columns), `--talk-chat-floor: 18rem` (the narrowest the conversation goes, its composer bar wrapped). Mirrored in `tokens.ts` as `talkSeat`.
-- **Shell spacing (2026-11-18):** `--shell-gutter: 8px` (`<main>`'s inset from the rail and from the Companion), `--shell-stack: 8px` (above the ContextHeader, header to mode band, mode band to canvas), `--shell-foot: 8px` (the canvas column's bottom padding). Mirrored in `tokens.ts` as `shell`. The gaps between the app's standing surfaces go through these three, never through a spacing class of their own. See section 8, "Shell spacing".
+- **Shell spacing (2026-11-18):** `--shell-gutter: 8px` (`<main>`'s inset from the rail and from the Companion), `--shell-stack: 8px` (the window bar to the canvas, applied once since #1352), `--shell-foot: 8px` (the canvas column's bottom padding). Mirrored in `tokens.ts` as `shell`. The gaps between the app's standing surfaces go through these three, never through a spacing class of their own. See section 8, "Shell spacing".
 - **Settings content column (2026-11-24, #1018):** `--settings-content: 720px`, the one max width every Settings pane renders in. Mirrored in `tokens.ts` as `settingsContent`. See section 8, "Full-screen rooms".
 - **Hairline:** 1px in `--hairline`. Brass hairline: 1px in `--brass-dim` for active borders.
 - **Brass rule: fully deleted (2026-07-11).** The 28px gradient divider (`linear-gradient(90deg, var(--brass), transparent)`), `.animate-brass-grow`, and `@keyframes brassgrow` are **removed from the codebase**, not just retired-for-new-surfaces — there is no legacy allowance left; `grep -rn "linear-gradient" src` returns only non-divider uses (a repeating-stripe running-bar texture, a scrim fade behind tool output, and `mask-image` edge-fades — none of them a rule/line). Use `--hairline` borders or spacing for visual separation; use the solid `--brass-line` token where an *active* connector is needed (see §6, §8).
@@ -473,7 +475,7 @@ in `src/components/icons/OctoMark.tsx` (`viewBox 0 0 64 66`). Spec:
   72px on a Mac that wasn't connected at the last detection, 88px once it was:
   three quarters of its earlier 96/116px, so the desk under it is the focal
   point, #1341),
-  top-bar live mascot (`useMascotState`: blocked > working > idle), Project
+  status-bar live mascot (`useMascotState`: blocked > working > idle; it was the top bar's until #1352), Project
   empty state (idle), run-ledger completion moment (pushed),
   Settings/About/legacy-sidebar (static), dev favicon, and the **menu bar
   status item** (#718, `src-tauri/icons/tray/`): still poses of the rig, never
@@ -546,41 +548,31 @@ Two mechanics for any band that mixes elastic text with atoms that must stay who
 Two traps, both paid for once already:
 
 - **A bare string inside a flex box is an anonymous flex item, and it wraps.** The short-name path renders through `.octo-midtrunc-whole` — a plain block with `white-space: nowrap` and a real `text-overflow: ellipsis` — never the flex box the split path uses. When the short path shared `.octo-midtrunc`, `check-in` broke at its hyphen into two lines inside a 14px row, and `main`, having no break opportunity at all, was hard-cut to `mai`.
-- **Give the box a definite width, never a percentage `max-width`.** Inside a shrink-to-fit chain a percentage is a cyclic reference, and it resolved *below the text's own width* with 1200px of room to spare. Sizing the box from its own text is no better: WebKit then hard-cuts it with no ellipsis (the ContextHeader branch lost its tail with 130px of the band still empty, #400). The shape that works, proven in the rail and now in the ContextHeader: every wrapper between the band and the `.octo-midtrunc` box is `flex-1 min-w-0`, so the box elides into the room the band leaves. The wrapper that directly holds the box must itself be a **flex** container (`flex min-w-0 flex-1`), not a block: inside a block the inline-flex box is sized from its own unbreakable text, spills past its column and is hard-cut by whatever sits beside it (Settings → Project links ran under the key input, #757). When those grown wrappers are interactive, make them `pointer-events-none` with no wash or ring of their own and put the wash, hover colour and focus ring (`group-focus-visible:ring-1`) on the MidTruncate box, which opts back in with `pointer-events-auto` — blank space then does nothing and the wash stays the size of the text. A glyph that belongs to the chip goes in through `lead`, so it sits inside that box. Atoms that used to follow the chip (the base branch) move to the band's right end, outside the grown box. `ContextHeader.test.tsx` fails if a percentage `max-width` comes back anywhere in the chain.
+- **Give the box a definite width, never a percentage `max-width`.** Inside a shrink-to-fit chain a percentage is a cyclic reference, and it resolved *below the text's own width* with 1200px of room to spare. Sizing the box from its own text is no better: WebKit then hard-cuts it with no ellipsis (the ContextHeader branch lost its tail with 130px of the band still empty, #400). The shape that works, proven in the rail: every wrapper between the band and the `.octo-midtrunc` box is `flex-1 min-w-0`, so the box elides into the room the band leaves. A second shape, for an elastic atom that must not grow (the window bar's branch fact, #1352): the box's direct parent has a **px** `max-width` cap (`.octo-bar-branch`, 240px), which is a definite size the box can elide into, while the wrappers stay content-sized (`min-w-0`). The wrapper that directly holds the box must itself be a **flex** container (`flex min-w-0 flex-1`), not a block: inside a block the inline-flex box is sized from its own unbreakable text, spills past its column and is hard-cut by whatever sits beside it (Settings → Project links ran under the key input, #757). When those grown wrappers are interactive, make them `pointer-events-none` with no wash or ring of their own and put the wash, hover colour and focus ring (`group-focus-visible:ring-1`) on the MidTruncate box, which opts back in with `pointer-events-auto` — blank space then does nothing and the wash stays the size of the text. A glyph that belongs to the chip goes in through `lead`, so it sits inside that box. Atoms that used to follow the chip (the base branch) move to the band's right end, outside the grown box. `ContextHeader.test.tsx` fails if a percentage `max-width` comes back anywhere in the chain.
 
-**E2 — Truncation is not enough; shed on a stated ladder.** Below a certain width the *fixed* atoms stop fitting and start overlapping — no amount of truncating the elastic ones saves the row. So declare an order in which meta is shed, and animate each step's width instead of unmounting it (§6: nothing appears or disappears abruptly). The ContextHeader's ladder, and the shape to copy:
+**E2 — Truncation is not enough; shed on a stated ladder.** Below a certain width the *fixed* atoms stop fitting and start overlapping — no amount of truncating the elastic ones saves the row. So declare an order in which meta is shed, and animate each step's width instead of unmounting it (§6: nothing appears or disappears abruptly). The window bar's ladder (#1352; it replaced the ContextHeader's own, whose rungs moved into the mission card), and the shape to copy:
 
 | Rung | Sheds | Where it survives |
 |------|-------|-------------------|
-| ≤ 900px | base branch (`from main`) | branch tooltip + provenance popover |
-| ≤ 780px | parent/grandparent ticket chain | one click away in the tracker |
-| ≤ 640px | the status **name** → the category **dot** it already implies | the element's `title` |
-| floor | *nothing* — the active ticket key and the name line never demote | — |
+| ≤ 1439px | the status tail, the word "unstaged", the PR number | `title`s |
+| ≤ 1340px | the branch value → its icon | the fact's `title` and the mission card |
+| ≤ 1180px | the inactive modes' labels → their icon | each segment's name and `title` |
+| floor | *nothing* — the identity (project / name), the Shield, the glyphs, the mode icons, the fleet chip and the mode's action never demote | — |
 
 Four rules generalise:
 
-1. **The band is its own `@container`**, never a media query. The window's width says nothing about how much room a column between a rail and a companion actually has.
+1. **The band is its own `@container`**, never a media query. The window's width says nothing about how much room a column between a rail and a companion actually has. (The window bar spans the window, so its container's width *is* the window's; it is still a container query, read on the bar.)
 2. **Nothing is deleted at any rung.** Every shed item stays reachable — a tooltip, the popover, the tracker. A ladder that loses information is just a smaller bug.
 3. **A rung is `flex: none`.** It is either fully present or collapsed by the ladder — never squeezed into an unreadable stub. All of the deficit goes to the one deliberately elastic atom in the band.
 4. **Declare the floor.** Name the thing that never demotes (here: the identity — the key and the name). Without a floor, every atom is negotiable and the row eventually clips something load-bearing.
 
-The dot-for-label swap at the last rung is §9's "a state shown by a dot does not also get a label" applied to width rather than to taste: both are mounted, and the ladder animates their widths so exactly one is visible.
+A dot-for-label swap (the retired header ladder's last rung) is §9's "a state shown by a dot does not also get a label" applied to width rather than to taste: both are mounted, and the ladder animates their widths so exactly one is visible.
 
 **Shedding controls into "More" (2026-11-01; born in the Review toolbar).** When the shed atoms are *controls* rather than meta, a tooltip can't hold them — so the rung that sheds them is paired with an inverse rung: a `MoreHorizontal` button that grows in (same animated width) only once they are gone, opening a `.octo-menu-enter` menu with the same controls. The Review toolbar (`.octo-reviewbar`) sheds Inline/Side-by-side, ±WS and Tests together at ≤ 600px; its floor is Diff/Editor, AI and Accept all. Popovers belonging to shed controls anchor to the band, never to the rung, whose `overflow: hidden` would clip them.
 
 **Shedding by measured width (2026-11-03; born in the Review status tail).** A fixed container breakpoint only works when the rungs have fixed widths. The Review tail's rungs hold counts ("changed", then "· +2 −1"; floor "2 files"), so `ReviewTail.tsx` measures each rung's natural width against the track's and sheds through `.octo-demote-shed` (`rungsToShed`). The motion is the same. This only works when the measured box is sized by its parent (a grid track) and never by the content it sheds, so shedding can't feed back into the measurement.
 
-**The mode band's ladder (2026-11-18; born with Run's session line).** The band (`.octo-modeband`, `ModeBand.tsx`) is its own `@container`. Its switcher is centred and its tail sits in the right track, so on a narrow canvas the two want the same pixels, and what gives way is declared:
-
-| Rung | Sheds | Where it survives |
-|------|-------|-------------------|
-| ≤ 720px, in every mode | the **inactive** modes' labels → their icon | each segment's `title` (`Review (⌘⇧3)`) and accessible name |
-| ≤ 334px | a control tail's floor: its track keeps only the last rung (`tailLastMin`; Run: the session line's `⌘⌥K` list button alone, `LINE_LAST_PX`), and the control sheds down to it, so nothing is clipped | the list button: `⌘⌥K` switches, opens and closes sessions |
-| floor | *nothing more* — the switcher, and the **active** mode's label: the band never stops naming where you are | — |
-
-A redundant word goes before a session's cell does: the labels buy Run's session line about 73px, six cells instead of a fold. The rung is the same in every mode on purpose. If Talk, Review and Direct kept their labels longer than Run, the switcher would change width as the mode changed, and the segment under the pointer would become another mode mid-click. The label is a rung inside a button (`.octo-demote-mode-label`): no gap or focus-ring room of its own, a negative margin that eats the button's icon gap, and a `max-width` cap near its own width (`calc(7 * (1ch + 0.2em))`, not the generic 40ch), because a collapse tweens from the cap and a far one makes it lag. The switcher's indicator re-measures as the segments resize.
-
-The right track also has a **floor of its own** when the tail is a control: `ModeBand`'s `tailMin` (the session line's `LINE_FLOOR_PX`, 119px: the fold button, the focused session's cell, `+`, the hairline and the layout button). The grid is `minmax(0,1fr) auto minmax(tailMin,1fr)`, so when room runs short the empty left track gives up its share first and the switcher slides off centre rather than the control losing a button. At 334px and under the floor gives way to `tailLastMin` (`--modeband-tail-last`): reserving 119px for a line that can't show would only push the switcher. The container (`.octo-modeband`) wraps the grid (`.octo-modeband-grid`) for this, since a container query styles only what is inside the container. A read-out tail (Talk, Review, Direct) has no floor and truncates in its track as before, with more room than it had.
+**The mode band's ladder (2026-11-18 – 2026-11-30, retired).** The mode band and its ladder (labels at 720px, a control tail's floor and last rung at 334px) left with the band (#1352). Its lessons stand: one rung for every mode, so the switcher never changes width under the pointer; a label is a rung inside a button with a cap near its own width; a control that must never lose a button gets a floor. The mode labels are now the window bar's ≤ 1180px rung, and Run's session line measures a row of its own at the head of the Run canvas.
 
 ### Stability doctrine (binding for live surfaces; born in Direct)
 
@@ -595,7 +587,7 @@ Collapsible regions use the **grid-rows `0fr↔1fr`** idiom (see `WorkContextPan
 
 ### The single beacon (Direct beauty redesign, binding for live surfaces)
 
-At any moment there is **exactly one** pulsing *live* element per attention scope — never two pulses at once. Its colour says why it holds the beacon: **brass** for a needs-you anchor (a decision strip CTA — gate, halt, draft launch — or the ready launcher CTA), **amber** when that CTA is an amber halt's Resume (a transient fault or a Claude plan limit), **verdigris** while the anchor is a running stage. `src/lib/beacon.ts`'s `beaconAnchor()` is the pure priority selector (decision strip CTA → running stage card → ready launcher CTA → calm/`null`); components only ask "am I the anchor?" via the id it returns. Fleet scope (Mission Control / the `RunsTray` chip) has its own rule: only the **longest-waiting** needs-you card pulses (FIFO by `statusSince`), and the top-bar chip pulses only when at least one run needs the director.
+At any moment there is **exactly one** pulsing *live* element per attention scope — never two pulses at once. Its colour says why it holds the beacon: **brass** for a needs-you anchor (a decision strip CTA — gate, halt, draft launch — or the ready launcher CTA), **amber** when that CTA is an amber halt's Resume (a transient fault or a Claude plan limit), **verdigris** while the anchor is a running stage. `src/lib/beacon.ts`'s `beaconAnchor()` is the pure priority selector (decision strip CTA → running stage card → ready launcher CTA → calm/`null`); components only ask "am I the anchor?" via the id it returns. Fleet scope (Mission Control / the `RunsTray` chip) has its own rule: only the **longest-waiting** needs-you card pulses (FIFO by `statusSince`), and the window bar's chip pulses (its brass dot) only when at least one run needs the director.
 
 - The pulse itself is `.octo-stage-pulse` — a 2.4s looping `box-shadow` keyframe (`0%,100% → 0 0 0 0 transparent`, `50% → 0 0 0 3px var(--pulse-ink, var(--brass-ghost))`), never `infinite`-scaling or springy. Two custom properties carry its colour: `--pulse-ink` (the animated ring, brass-ghost by default) and `--pulse-halo` (the reduced-motion halo, brass-dim by default).
 - **A running stage is never brass, even as the beacon.** When the anchor is a running run-track card, `RunFlow` adds `.octo-stage-pulse-running`, which swaps the pulse ink to `--verdigris-ghost` and the reduced-motion halo to `--verdigris-strong`. Without it the PRM halo drew a 1px brass ring on top of the verdigris border, and a working card read exactly like an awaiting-gate one (#749). Brass pulses stay with *needs-you* anchors (gates, halts, ready CTAs).
@@ -654,33 +646,56 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 ## 8. Atelier layout grammar
 
 ```
-┌────┬─────────────────────────────────┬───────────────────┐
-│    │ ContextHeader                   │                   │
-│ R  │        Modes       status tail  │                   │
-│ a  │   Canvas                        │   Companion       │
-│ i  │   (Talk | Run | Review | Direct)│   (per-mode)      │
-│ l  │                                 │                   │
-│    │   Input bar                     │                   │
-└────┴─────────────────────────────────┴───────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│ ●●● ▯ identity · branch · tree · PR │ Modes │ tail · fleet · action · ▯ │  window bar, 44px
+├────┬─────────────────────────────────┬───────────────────────┤
+│ R  │   Canvas                        │                       │
+│ a  │   (Talk | Run | Review | Direct)│   Companion           │
+│ i  │                                 │   (per-mode)          │
+│ l  │   Input bar                     │                       │
+├────┴─────────────────────────────────┴───────────────────────┤
+│ Octo  Octopush · project                         perf monitor │  status bar, 24px
+└──────────────────────────────────────────────────────────────┘
 ```
 
 | Surface       | Width | Notes |
 |---------------|-------|-------|
 | Rail          | 280px / 44px | **The index** — one surface, serif project lines, bare tinted glyphs, unboxed mono meta, a 2px state-only edge (brass active / marching), the single beacon; collapsed it is the slim rail (44px, 32px cells). See "Workspace rail — the index" below. Groups (project sections and mission folders) are in the rail: see "Rail groups" below. |
-| ContextHeader | flex  | Floating card, and its own `@container`. One grammar in both states: a mono **eyebrow** carrying every piece of meta (intent · sandbox · ticket chain · status · branch chip · base) over a serif **name** line — the ticket summary, or the workspace name when no ticket resolves. The name owns the full width, so a 160-character branch can never squeeze it out; the branch is middle-truncated with its full provenance in a popover, and the demotion ladder (E2 above) sheds meta as the column narrows. Identity only — never the modes. Pads 12px inline and 6px block; `--shell-stack` above and below it. |
-| ModeBand      | flex  | Its own line between the ContextHeader and the canvas, spanning the canvas column only (never over the Companion). `1fr/auto/1fr` grid: switcher centred on the canvas, the active mode's status tail (mono caps, mute) in the right track; `--shell-stack` below it. In Run that track holds a control, the **session line** (see "Run mode — session navigation"), and keeps a floor for it. The band is its own `@container` and ladder: narrow, the switcher's inactive modes shed their labels (see "The mode band's ladder" under the elision doctrine). |
-| ModeSwitcher  | auto  | A segmented control: pill on onyx bounded by `border-strong` (a control edge, not a panel divider — see §1), **lucide icon + mono/caps label** per segment, brass-ghost fill on the active mode with a brass indicator that glides *and* resizes to each segment. Four modes: Run (`SquareTerminal`) / Talk (`MessageSquare`) / Review (`GitCompare`) / Direct (`Waypoints`). Icons go on **all four** — iconising only one segment reads as a special case rather than a mode — and the labels stay, because mode navigation is where a wrong guess costs the most; only a narrow band sheds them, and only on the inactive modes, which keep icon, tooltip and name. |
+| Window bar    | 100%, 44px | `WindowBar.tsx` (#1352): the one bar. See "The window bar" below. It replaced the 28px top bar, the floating ContextHeader card and the mode band; the Atelier surfaces all remain, three of them now share a line. |
+| ContextHeader | the bar's left track | The identity cluster, one line: intent glyph · `project / [KEY] name` (sans 13) · the sandbox Shield · the branch fact (mono, middle-truncated) whose popover is the mission card · the working-tree chip · the PR chip. Identity only — never the modes. |
+| ModeSwitcher  | auto, the bar's centre | The segmented control (§4 "Segmented control"), as the app's one segmented **tablist**: sans title-case labels, the chosen segment on `panel` with `--lift-soft` and its icon in brass, the rest mute; one tab stop, ←/→ open the next mode. Four modes: Run (`SquareTerminal`) / Talk (`MessageSquare`) / Review (`GitCompare`) / Direct (`Waypoints`). Icons go on **all four** — iconising only one segment reads as a special case rather than a mode — and the labels stay, because mode navigation is where a wrong guess costs the most; only a narrow window sheds them (≤ 1180px), and only on the inactive modes, which keep icon, tooltip and name. A mode that needs you carries a pulsing 5px brass dot. |
 | Canvas        | flex  | Active mode content (chat / terminal panes, each under its caption / diff / pipeline track+focus pane). Ends `--shell-foot` above the status bar. |
 | Companion     | 280px | Per-mode panels, under one grammar (see "Companion grammar" below): Context+History · Context · Changes · Mission · Changed+commit · Runs+Jira. |
 | Input bar     | flex  | Serif placeholder, ⌘K kbd hint. |
 
 **Mode canvases at a glance:**
 - **Talk** — chat timeline. Companion: Context + History.
-- **Run** — terminal panes, each under its caption; the band's right track is the session line. Companion: context · changes · mission.
+- **Run** — terminal panes, each under its caption; the session line heads the canvas. Companion: context · changes · mission.
 - **Review** — unified diff. Companion: how the change was built + branch & publish.
 - **Direct** — horizontal assembly-line track + focus pane. Companion: runs + logbook. The 4th mode is per-workspace and optional; the trinity is always present.
 
 Don't add chrome outside these surfaces. If a feature needs something new, propose extending the grammar in the spec — don't add it ad-hoc.
+
+### The window bar (2026-11-30, #1352)
+
+One 44px bar (`--bar-h`) on `bg`, a `hairline-soft` bottom edge, spanning the window. Source: `src/components/WindowBar.tsx`; spec `superpowers/specs/2026-11-30-atelier-refined.md` §4.1.
+
+- **Three tracks, `minmax(0,1fr) auto minmax(0,1fr)`,** so the mode switcher sits at the window's centre whatever the sides hold. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
+- **Left:** the traffic lights' room (80px; `trafficLightPosition` centres them in the bar), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
+- **Centre:** the `ModeSwitcher`, only with a workspace open.
+- **Right:** the mode's status tail (mono 10.5px, mute, whole in its `title`) · the fleet chip (26px sans; `{n} needs you` on a brass-dim edge with a pulsing dot) · the mode's **one action**, a `raised` sans `Button` (Run **New session**, Talk **New chat**, Direct **Import crew**; Review none — Accept all stays in its toolbar) · Scratchpad · History · the Companion toggle (`PanelRight`, `aria-pressed`, "Hide the Companion ⌘\\"). Icons are `IconAction`s, each with a `title` and an `aria-label`.
+- **Drag region:** the bar, each track and the lights' spacer carry `data-tauri-drag-region` (it marks only its own element); controls don't.
+- **The branch fact's popover is the mission card:** Intent · Branch (full, Copy) · Base · Ports · Worktree · Within (the ticket chain) · Status. Hover, click or Tab opens it (`.octo-prov` / `.octo-prov-pop`, kept mounted and faded); `panel`, `border`, `rounded-pop`, `--lift-float`; anchored to the identity cluster.
+- **The ladder** (`.octo-bar`, its own `@container`; each step animates its width and leaves the tab order):
+
+| Window | Sheds | Where it survives |
+|--------|-------|-------------------|
+| ≤ 1439px | the status tail, the word "unstaged", the PR number | the tail's `title`; the chip's `title`; the PR's `title` |
+| ≤ 1340px | the branch value, down to its icon | the fact's `title` and the mission card |
+| ≤ 1180px | the inactive modes' labels | each segment's name and `title` (`Review (⌘⇧3)`) |
+| floor | *nothing more* — project / name, the Shield, the branch icon, the tree count, the PR and CI glyphs, the four mode icons, the fleet chip, the mode's action | — |
+
+- **The status bar** keeps the rest of the old top bar: the live Octo at 14px and `Octopush · project` (see "Status bar (bottom)"). **Settings** is at the rail's foot (`⌘,` everywhere).
 
 ### Shell spacing (2026-11-18)
 
@@ -689,15 +704,14 @@ The air between the standing surfaces is three tokens (section 3), all 8px, on t
 | Gap | Token | Where it is applied |
 |-----|-------|---------------------|
 | Rail to `<main>`, `<main>` to Companion | `--shell-gutter` | `<main>` in `App.tsx` (`mx-[var(--shell-gutter)]`) |
-| Above the ContextHeader, header to mode band | `--shell-stack` | `ContextHeader.tsx` (`my-[var(--shell-stack)]`) |
-| Mode band to canvas | `--shell-stack` | `ModeBand.tsx` (`mb-[var(--shell-stack)]`) |
+| Window bar to canvas (applied once, #1352) | `--shell-stack` | the canvas column in `App.tsx` (`pt-[var(--shell-stack)]`) |
 | Canvas foot, above the status bar | `--shell-foot` | the canvas column in `App.tsx` (`pb-[var(--shell-foot)]`) |
 
 Three rules:
 
 1. **The shell is shared.** The same gaps hold in Run, Talk, Review and Direct, and with the rail or the Companion folded. A mode never adds its own outer margin to the canvas. If one mode needs air, it pads inside its own canvas.
 2. **Change the token, not the class.** A surface that sits in the shell reads these tokens; it doesn't restate `8px` or reach for `mx-4`. `shellSpacing.test.ts` checks that the CSS and TypeScript values agree and that these four elements read the tokens.
-3. **Inner spacing is the surface's own.** The tokens govern the gaps *between* surfaces. The rail's rows, the ContextHeader's padding (12px inline, 6px block) and the Companion's sections keep their own scale values.
+3. **Inner spacing is the surface's own.** The tokens govern the gaps *between* surfaces. The rail's rows, the window bar's tracks and the Companion's sections keep their own scale values.
 
 ### Workspace rail — the index (2026-09-20)
 
@@ -987,7 +1001,8 @@ a secondary cue (WCAG 1.4.1).
 ### Run mode — session navigation (shipped 2026-11-18)
 
 Spec: `docs/superpowers/specs/2026-11-18-run-mode-and-rail-groups-design.md`,
-Parts 2 and 3. Terminal navigation lives in the mode band, never in the
+Parts 2 and 3. Terminal navigation lives in the session line at the head of
+the Run canvas (#1352; it was the mode band's right track), never in the
 Companion: the Companion collapses, and a collapse must not remove the only
 way to change session. Two surfaces, each with one job:
 
@@ -1053,9 +1068,9 @@ The rules, reusable wherever a set of live things needs a compact switcher:
 - **Narrow, it sheds whole atoms, down to a floor** (E2). The cells fold from
   the left into one `N sessions` button that opens `⌘⌥K`; narrower still that
   button is a list icon. The fold button, the focused session's cell, `+` and
-  the layout button are the floor and never go: the mode band reserves their
-  width (`tailMin`) and sheds the switcher's inactive labels to make room
-  (see "The mode band's ladder" under the elision doctrine). Past eight
+  the layout button are the floor and never go: the line measures its own
+  row, which spans the Run canvas, so it never competes with the mode
+  switcher for a track (#1352). Past eight
   sessions the last cell reads `+N`.
 - **A menu's button toggles it, and gets the focus back.** A press on `⋯` or
   on the layout button while its menu is open closes it and does not open it
@@ -1072,9 +1087,9 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   under the focused pane's caption is drawn only in a split view; alone, a
   caption keeps its hairline.
 
-The band's status tail may become a **control** when the mode has one worth
-having — in Run it is the session line (`ModeBand` takes a `ReactNode`). A
-keyboard-only switcher is a switcher nobody finds.
+Run's switcher is a visible line, not a keyboard-only one: it heads the
+canvas it switches (#1352; it was the mode band's tail). A keyboard-only
+switcher is a switcher nobody finds.
 
 **Where the shipped work differs from the spec**, each because of what the
 code can do today:
@@ -1214,7 +1229,7 @@ frames a destination, not an interruption. Rules:
   columns (Models, Integrations' issue tracking) splits inside the column.
   `settings/contentWidth.test.ts` fails if a pane brings back a pixel
   `max-w-[…]` (a ModalShell panel is not pane content and is exempt).
-- A room is **entered from existing chrome** (top bar, shortcut) and never
+- A room is **entered from existing chrome** (the window bar, the rail foot, a shortcut) and never
   persistent — it adds zero standing pixels. One room per concept (§9).
 - Current residents: **Settings** (`⌘,`) and **Mission Control** (`⌘⇧M`) — the
   fleet cockpit: every active Direct run across all workspaces as live crew
@@ -1231,17 +1246,21 @@ frames a destination, not an interruption. Rules:
   keeps a static brass border. The header shows a combined live-cost figure
   (`saved $X · Y% under all-premium · spent $Z`; saved verdigris, spent ivory)
   over active runs only — this
-  figure is Mission-Control-only; the top-bar `RunsTray` chip dropped it (see
+  figure is Mission-Control-only; the window bar's `RunsTray` chip dropped it (see
   §9/FEATURES for the chip's own vocabulary).
 
 ### Status bar (bottom)
 
-A single full-width strip at the very bottom of the window (~22px), beneath
-both the rail and the main column. It is the one sanctioned piece of bottom
-chrome. Rules:
+A single full-width strip at the very bottom of the window (24px,
+`--status-h`), beneath both the rail and the main column. It is the one
+sanctioned piece of bottom chrome. Rules (Atelier, refined, #1352):
 
-- `bg-octo-panel`, top `border-octo-hairline`, JetBrains Mono `text-[11px]`.
-- Labels in `text-octo-mute`/`text-octo-sage`; live values in `text-octo-brass`.
+- `bg-octo-bg`, top `border-octo-hairline-soft`, JetBrains Mono `text-[10.5px]`.
+- Labels and readings in `text-octo-mute`/`text-octo-sage`. No brass: nothing
+  here is live or begins.
 - Calm: no motion, no spring. It informs, it doesn't perform.
-- Current resident: the performance monitor (RAM + CPU). Future bottom-bar
-  content must keep this quiet, single-line character.
+- Residents: at the left, the live Octo at 14px (its body language is the
+  app's state, `useMascotState`) and `Octopush · project` (the project
+  middle-truncated in 240px); at the right, the performance monitor (RAM +
+  CPU + disk free). Future bottom-bar content must keep this quiet,
+  single-line character.
