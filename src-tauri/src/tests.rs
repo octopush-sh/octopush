@@ -3034,6 +3034,7 @@ mod provider_catalog_tests {
             enabled: true,
             protocol: protocol.into(),
             local,
+            routes_builtin_ids: Vec::new(),
         }
     }
     fn model(id: &str) -> ModelInfo {
@@ -20284,16 +20285,15 @@ mod pricing_table_tests {
         // Catalog overrides apply to the dotted alias too.
         use crate::provider_router::{builtin_providers, ProviderRouter};
         use crate::token_engine::prices_in;
+        // (A price edited on the builtin provider; a custom provider listing a
+        // builtin id no longer shadows it, #1337.)
         let mut map = builtin_providers();
-        let mut gw = map["anthropic"].clone();
-        gw.name = "corp-gateway".into();
-        for m in &mut gw.models {
+        for m in &mut map.get_mut("anthropic").unwrap().models {
             m.input_cost_per_m = 1.0;
         }
-        map.insert("corp-gateway".into(), gw);
         let router = ProviderRouter::from_map(map);
         let (p, m) = router.find_model("anthropic/claude-opus-5.5").unwrap();
-        assert_eq!((p.name.as_str(), m.id.as_str()), ("corp-gateway", "claude-opus-5-5"));
+        assert_eq!((p.name.as_str(), m.id.as_str()), ("anthropic", "claude-opus-5-5"));
         assert_eq!(prices_in(Some(&router), "anthropic/claude-opus-5.5").unwrap().input_per_m, 1.0);
     }
 
@@ -20429,12 +20429,14 @@ mod pricing_table_tests {
         use crate::provider_router::{builtin_providers, ProviderRouter};
         use crate::token_engine::prices_in;
         let mut map = builtin_providers();
-        // A custom gateway exposing a builtin id at its own price wins over the builtin.
+        // A custom gateway exposing a builtin id at its own price doesn't shadow
+        // the builtin (#1337); its own ids are its.
         let mut gw = map["anthropic"].clone();
         gw.name = "corp-gateway".into();
         for m in &mut gw.models {
             m.input_cost_per_m = 1.0;
         }
+        gw.models[1].id = "corp-opus".into();
         map.insert("corp-gateway".into(), gw);
         // A model deliberately priced at $0 on a cloud provider is free, not unpriced.
         let mut free = map["openai"].clone();
@@ -20444,10 +20446,22 @@ mod pricing_table_tests {
         free.models[0].input_cost_per_m = 0.0;
         free.models[0].output_cost_per_m = 0.0;
         map.insert("zero-co".into(), free);
+        let mut routed = map.clone();
         let router = ProviderRouter::from_map(map);
         for _ in 0..20 {
-            assert_eq!(router.find_model("claude-opus-5-5").unwrap().0.name, "corp-gateway");
+            assert_eq!(router.find_model("claude-fable-5-2").unwrap().0.name, "anthropic");
+            assert_eq!(router.find_model("corp-opus").unwrap().0.name, "corp-gateway");
         }
+        assert_eq!(prices_in(Some(&router), "claude-fable-5-2").unwrap().input_per_m, 8.0);
+        // Sent through the gateway by the user's choice, the gateway has it,
+        // deterministically too; other builtin ids stay the builtin's.
+        routed.get_mut("corp-gateway").unwrap().routes_builtin_ids = vec!["claude-fable-5-2".into()];
+        let routed = ProviderRouter::from_map(routed);
+        for _ in 0..20 {
+            assert_eq!(routed.find_model("claude-fable-5-2").unwrap().0.name, "corp-gateway");
+        }
+        assert_eq!(prices_in(Some(&routed), "claude-fable-5-2").unwrap().input_per_m, 1.0);
+        assert_eq!(routed.find_model("claude-sonnet-5-5").unwrap().0.name, "anthropic");
         assert_eq!(prices_in(Some(&router), "house-model").unwrap().input_per_m, 0.0);
         // Ollama, tagged or routed by provider prefix: explicitly free.
         assert_eq!(prices_in(Some(&router), "qwen2.5-coder:7b").unwrap().output_per_m, 0.0);
@@ -20462,9 +20476,12 @@ mod pricing_table_tests {
         // #1319 C3 is additive: a providers.json from before `unpriced` (no
         // such field) loads every model at its stored price, a deliberate $0
         // included, and a gateway the user added in Settings that lists a
-        // builtin id still loads and still takes it (only the connect panel
-        // refuses such an id). A model is written with the mark only when set.
-        use crate::provider_router::{validate_providers, ModelInfo, ProviderConfig, ProviderRouter, TestConfigDir};
+        // builtin id still loads, its entry kept as stored, but no longer
+        // takes the builtin's calls or price (#1337). A model is written with
+        // the mark only when set.
+        use crate::provider_router::{
+            refuse_new_builtin_duplicates, validate_providers, ModelInfo, ProviderConfig, ProviderRouter, TestConfigDir,
+        };
         use crate::token_engine::prices_in;
         let cfg = TestConfigDir::new();
         let old = serde_json::json!([{
@@ -20483,12 +20500,22 @@ mod pricing_table_tests {
         let list: Vec<ProviderConfig> = router.list_providers().into_iter().cloned().collect();
         validate_providers(&list).unwrap();
         assert!(list.iter().flat_map(|p| p.models.iter()).all(|m| !m.unpriced), "nothing stored before is unpriced");
-        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "corp-gateway");
-        assert_eq!(prices_in(Some(&router), "gpt-4o").unwrap().input_per_m, 1.5);
+        assert_eq!(router.find_model("gpt-4o").unwrap().0.name, "openai");
+        assert_eq!(prices_in(Some(&router), "gpt-4o").unwrap().input_per_m, 2.5);
         assert_eq!(prices_in(Some(&router), "house-free"), Some(ModelPrices::FREE));
+        let gw = list.iter().find(|p| p.name == "corp-gateway").unwrap();
+        assert_eq!((gw.models[0].id.as_str(), gw.models[0].input_cost_per_m), ("gpt-4o", 1.5), "kept as stored");
+        assert_eq!(router.shadowed_by(gw, &gw.models[0]), Some("openai"));
+        assert_eq!(router.shadowed_by(gw, &gw.models[1]), None);
+        // The catalog still saves with it; only a new such entry is refused.
+        refuse_new_builtin_duplicates(&list, &list).unwrap();
+        let disk: Vec<ProviderConfig> =
+            serde_json::from_str(&std::fs::read_to_string(cfg.path().join("providers.json")).unwrap()).unwrap();
+        let stored = disk.iter().find(|p| p.name == "corp-gateway").unwrap();
+        assert_eq!(stored.models.len(), 2, "nothing renamed or dropped on disk");
+        assert_eq!(stored.models[0].id, "gpt-4o");
 
         // Written back by this version, an unmarked model stays as it was…
-        let gw = list.iter().find(|p| p.name == "corp-gateway").unwrap();
         let json = serde_json::to_value(&gw.models[1]).unwrap();
         assert!(json.get("unpriced").is_none(), "{json}");
         // …and a marked one keeps its mark through a save.
@@ -20496,6 +20523,66 @@ mod pricing_table_tests {
         let json = serde_json::to_value(&marked).unwrap();
         assert_eq!(json["unpriced"], serde_json::json!(true));
         assert!(serde_json::from_value::<ModelInfo>(json).unwrap().unpriced);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn sending_a_builtin_id_through_a_gateway_lasts_through_load() {
+        // #1337: the set-aside row's "Send them to … instead" stores the id
+        // on the gateway. Load re-adds and backfills builtins, but never
+        // touches that choice, so the gateway keeps the calls and its price
+        // through a save and every later load. Without it, OpenAI has them.
+        use crate::provider_router::{refuse_new_builtin_duplicates, write_providers, ProviderConfig, ProviderRouter, TestConfigDir};
+        use crate::token_engine::prices_in;
+        let cfg = TestConfigDir::new();
+        let gateway = serde_json::json!([{
+            "name": "corp-gateway",
+            "apiBase": "https://gw.example/v1",
+            "apiKeyEnv": "",
+            "enabled": true,
+            "protocol": "openai-compatible",
+            "models": [{ "id": "gpt-4o", "displayName": "GPT-4o", "inputCostPerM": 1.5, "outputCostPerM": 6.0, "maxContext": 128000 }]
+        }]);
+        std::fs::write(cfg.path().join("providers.json"), gateway.to_string()).unwrap();
+        let first = ProviderRouter::load().unwrap();
+        assert_eq!(first.find_model("gpt-4o").unwrap().0.name, "openai");
+        assert_eq!(first.set_aside_for("openai", "gpt-4o"), Some("corp-gateway"));
+
+        let mut list: Vec<ProviderConfig> = first.list_providers().into_iter().cloned().collect();
+        assert!(list.iter().all(|p| p.routes_builtin_ids.is_empty()));
+        list.iter_mut().find(|p| p.name == "corp-gateway").unwrap().routes_builtin_ids = vec!["gpt-4o".into()];
+        refuse_new_builtin_duplicates(&list, &list).unwrap();
+        write_providers(&list).unwrap();
+
+        for _ in 0..2 {
+            let router = ProviderRouter::load().unwrap();
+            let (p, m) = router.find_model("gpt-4o").unwrap();
+            assert_eq!((p.name.as_str(), m.input_cost_per_m), ("corp-gateway", 1.5));
+            assert_eq!(prices_in(Some(&router), "gpt-4o").unwrap().input_per_m, 1.5);
+            assert_eq!(router.set_aside_for("openai", "gpt-4o"), None);
+            // OpenAI is still there, on, with its own gpt-4o.
+            let openai = router.list_providers().into_iter().find(|p| p.name == "openai").unwrap();
+            assert!(openai.enabled && openai.models.iter().any(|m| m.id == "gpt-4o"));
+        }
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg.path().join("providers.json")).unwrap()).unwrap();
+        let rows = disk.as_array().unwrap();
+        let gw = rows.iter().find(|p| p["name"] == "corp-gateway").unwrap();
+        assert_eq!(gw["routesBuiltinIds"], serde_json::json!(["gpt-4o"]));
+        let openai = rows.iter().find(|p| p["name"] == "openai").unwrap();
+        assert!(openai.get("routesBuiltinIds").is_none(), "written only when set: {openai}");
+    }
+
+    #[test]
+    fn a_missing_key_names_the_provider_the_id_was_set_aside_on() {
+        assert_eq!(
+            crate::chat_engine::missing_key_message("openai", "gpt-4o", Some("corp-gateway")),
+            "openai API key not configured. corp-gateway also lists gpt-4o: send it there from its row in Settings · Models & Providers."
+        );
+        assert_eq!(
+            crate::chat_engine::missing_key_message("openai", "gpt-4o", None),
+            "openai API key not configured. Open Settings · Models & Providers."
+        );
     }
 
     #[test]
