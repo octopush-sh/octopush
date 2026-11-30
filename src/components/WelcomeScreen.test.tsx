@@ -105,6 +105,13 @@ describe("WelcomeScreen — prompt genesis", () => {
     unmount();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
     expect(screen.queryByPlaceholderText("/path/to/project")).toBeNull();
+    // Never behind a modal.
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    fireEvent.keyDown(window, { key: "o", metaKey: true });
+    expect(screen.queryByPlaceholderText("/path/to/project")).toBeNull();
+    modal.remove();
     fireEvent.keyDown(window, { key: "o", metaKey: true });
     expect(screen.getByPlaceholderText("/path/to/project")).toBeInTheDocument();
   });

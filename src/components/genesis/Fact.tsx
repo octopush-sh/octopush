@@ -33,7 +33,8 @@ const EYEBROW = "font-mono text-[9px] uppercase leading-none tracking-[0.2em] te
  * icon, a mono eyebrow and its value, readable at rest; a click opens the
  * detail in a popover above it (`.octo-menu-enter`). The icon is mute, and
  * brass only while its popover is open. Escape or a click outside closes it
- * and focus returns to the fact. The host opens one at a time.
+ * and focus returns to the fact (unless the click put it on another
+ * control). The host opens one at a time.
  */
 export function Fact({ icon: Icon, label, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
@@ -55,7 +56,14 @@ export function Fact({ icon: Icon, label, value, mono = false, invalid = false, 
       const target = e.target as Node | null;
       // A listbox inside the popover draws its options in a portal.
       if (target instanceof Element && target.closest('[role="listbox"]')) return;
-      if (target && !wrap.current?.contains(target)) onClose();
+      if (!target || wrap.current?.contains(target)) return;
+      onClose();
+      // Focus returns to the fact, as on Escape, once the click has placed
+      // it: a click on another control (the prompt, a ticket) keeps its focus.
+      setTimeout(() => {
+        const at = document.activeElement;
+        if (!at || at === document.body || !at.isConnected) button.current?.focus({ preventScroll: true });
+      }, 0);
     };
     // Capture, so Escape closes the popover before anything behind it.
     document.addEventListener("keydown", onKey, true);

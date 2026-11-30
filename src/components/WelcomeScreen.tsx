@@ -50,9 +50,11 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
     setPathValue("");
   }
 
-  // ⌘O opens a folder from disk, as the desk's icon does.
+  // ⌘O opens a folder from disk, as the desk's icon does; never behind a
+  // modal (ModalShell, the tour and the updater mark theirs aria-modal).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         setShowPathInput(true);

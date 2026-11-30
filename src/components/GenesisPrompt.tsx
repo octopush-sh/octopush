@@ -678,26 +678,16 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
                 onClose={closeFact}
                 tour={tourId("genesis-connection")}
               >
-                <div role="radiogroup" aria-label="Connection" className="flex flex-col gap-1">
-                  <ConnectionOption
-                    checked
-                    label={connectionOption(active.id, active, report)}
-                    note={connectionAbility(active.unattendedCapable)}
-                    onChoose={closeFact}
-                  />
-                  {others.map((c) => (
-                    <ConnectionOption
-                      key={c.id}
-                      checked={false}
-                      label={connectionOption(c.id, active, report)}
-                      note={connectionAbility(c.unattendedCapable)}
-                      onChoose={() => {
-                        setOpenFact(null);
-                        void useConnectionStore.getState().choose(c.id);
-                      }}
-                    />
-                  ))}
-                </div>
+                <ConnectionChoices
+                  options={[
+                    { id: active.id, label: connectionOption(active.id, active, report), note: connectionAbility(active.unattendedCapable) },
+                    ...others.map((c) => ({ id: c.id, label: connectionOption(c.id, active, report), note: connectionAbility(c.unattendedCapable) })),
+                  ]}
+                  onChoose={(id) => {
+                    setOpenFact(null);
+                    if (id !== active.id) void useConnectionStore.getState().choose(id);
+                  }}
+                />
                 {keyConnection && models.length > 0 && (
                   <div className="mt-2.5 flex items-center gap-2">
                     <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Model</span>
@@ -941,14 +931,84 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
   );
 }
 
+/**
+ * The connections in the **Runs on** popover, the chosen one first. A
+ * radiogroup with one tab stop (the chosen one, or the last focused): the
+ * arrow keys move between them and wrap, and Space, Enter or a click
+ * chooses. The arrows only move, as on the template tickets: choosing a
+ * connection re-detects and closes the popover, so it never happens on a
+ * keypress that is only looking.
+ */
+function ConnectionChoices({
+  options,
+  onChoose,
+}: {
+  options: { id: ConnectionId; label: string; note: string }[];
+  onChoose: (id: ConnectionId) => void;
+}) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [stop, setStop] = useState(0);
+  const at = stop < options.length ? stop : 0;
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Connection"
+      className="flex flex-col gap-1"
+      onKeyDown={(e) => {
+        const step = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 0;
+        if (!step || options.length < 2) return;
+        e.preventDefault();
+        const from = refs.current.findIndex((el) => el === document.activeElement);
+        const next = ((from < 0 ? at : from) + step + options.length) % options.length;
+        setStop(next);
+        refs.current[next]?.focus();
+      }}
+    >
+      {options.map((o, i) => (
+        <ConnectionOption
+          key={o.id}
+          ref={(el) => {
+            refs.current[i] = el;
+          }}
+          checked={i === 0}
+          tabIndex={i === at ? 0 : -1}
+          onFocus={() => setStop(i)}
+          label={o.label}
+          note={o.note}
+          onChoose={() => onChoose(o.id)}
+        />
+      ))}
+    </div>
+  );
+}
+
 /** One connection in the **Runs on** popover: its name, what it can do, and
  *  a check on the chosen one. */
-function ConnectionOption({ checked, label, note, onChoose }: { checked: boolean; label: string; note: string; onChoose: () => void }) {
+function ConnectionOption({
+  checked,
+  label,
+  note,
+  onChoose,
+  tabIndex,
+  onFocus,
+  ref,
+}: {
+  checked: boolean;
+  label: string;
+  note: string;
+  onChoose: () => void;
+  tabIndex: number;
+  onFocus: () => void;
+  ref: (el: HTMLButtonElement | null) => void;
+}) {
   return (
     <button
+      ref={ref}
       type="button"
       role="radio"
       aria-checked={checked}
+      tabIndex={tabIndex}
+      onFocus={onFocus}
       onClick={onChoose}
       className={`flex w-full items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors duration-[var(--dur-quick)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
         checked ? "border-[color:var(--brass-dim)]" : "border-transparent hover:border-octo-hairline hover:bg-octo-panel-2"

@@ -245,7 +245,20 @@ describe("GenesisPrompt connect panel (#1319)", () => {
       ["OpenAI · API keyCan build on its own.", "false"],
     ]);
     expect(await within(pop).findByLabelText("Crew model")).toBeInTheDocument();
-    // Another one is one click away.
+    // One tab stop, the chosen one; the arrows move between them (and wrap)
+    // without choosing, since choosing acts at once.
+    expect(options.map((o) => o.getAttribute("tabindex"))).toEqual(["0", "-1"]);
+    options[0].focus();
+    fireEvent.keyDown(options[0], { key: "ArrowDown" });
+    expect(options[1]).toHaveFocus();
+    expect(options.map((o) => o.getAttribute("tabindex"))).toEqual(["-1", "0"]);
+    fireEvent.keyDown(options[1], { key: "ArrowDown" });
+    expect(options[0]).toHaveFocus();
+    fireEvent.keyDown(options[0], { key: "ArrowUp" });
+    expect(options[1]).toHaveFocus();
+    expect(m.chooseConnection).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    // Another one is one click (or Space) away.
     fireEvent.click(options[1]);
     await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("openai-key", null));
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -757,11 +770,20 @@ describe("GenesisPrompt desk (#1341)", () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(runsIn).toHaveFocus();
-    // So does a click outside.
-    fireEvent.click(runsOn);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    // So does a click outside, and focus returns to the fact, as on Escape.
+    fireEvent.click(atMost);
+    screen.getByLabelText("Budget for this build, in dollars").focus();
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(atMost).toHaveFocus());
+    // A click outside on another control keeps the focus it put there.
+    fireEvent.click(runsOn);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.mouseDown(brief());
+    brief().focus();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(brief()).toHaveFocus();
   });
 
   it("the budget popover holds a field and a slider that move together, and the bar follows", async () => {
