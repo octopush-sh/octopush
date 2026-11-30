@@ -180,7 +180,7 @@ Current anchors:
 | `routines-model-retirement` | Settings › Routines: the first row's "Sonnet 4.5 retires Nov 30, so this routine will fail from then on." (only while a Routine's crew uses a model within 30 days of its retirement, or past it) | `settings/RoutinesPane.tsx` |
 | `routines-upsell-cta` | Settings › Routines, Free only: the upgrade banner's "Put your crews on a schedule with Pro" | `settings/RoutinesPane.tsx` |
 | `logbook-upsell-cta` | Logbook room, Free only: "Open the full logbook with Pro" | `LogbookRoom.tsx` |
-| `review-mode-tail` | Review: the mode band's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
+| `review-mode-tail` | Review: the window bar's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
 | `review-companion-verdict` | Review Companion: the serif readiness verdict ("2 files to review.") | `CompanionReview.tsx` |
 | `review-companion-collision` | Review Companion, under the verdict: "Will conflict with refund-webhooks in 1 file." + "Open refund-webhooks" (only while the workspace overlaps another) | `CompanionReview.tsx` |
 | `review-companion-secret` | Review Companion, under the verdict: "possible secret · GitHub token in src/a.ts:3" + "Show it" (only while the staged diff holds what Commit's secret guard would stop for) | `CompanionReview.tsx` |

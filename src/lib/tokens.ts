@@ -111,6 +111,8 @@ export const radius = {
 export const bars = {
   bar: "44px",
   status: "24px",
+  /** The window bar's left track's floor (`--bar-left-floor`). */
+  leftFloor: "464px",
 } as const;
 
 /** The Settings content column (mirrors `--settings-content` in styles.css):

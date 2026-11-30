@@ -183,9 +183,11 @@ describe("ContextHeader", () => {
       render(<ContextHeader {...baseProps} workspaceName="X" branch={LONG} gitStatus={null} />);
       const chip = screen.getByRole("button", { name: `Branch ${LONG}` });
       const prov = chip.closest(".octo-prov")!;
-      for (const el of [prov, chip]) {
-        expect(el).toHaveClass("min-w-0", "pointer-events-none");
-      }
+      // The wrappers shrink, but never under the fact's icon box (#1354 review:
+      // the tree chip covered the branch icon): `.octo-prov` holds 32px in
+      // styles.css, the button `min-w-8`.
+      expect(prov).toHaveClass("pointer-events-none", "shrink");
+      expect(chip).toHaveClass("pointer-events-none", "min-w-8");
       // The grown boxes draw nothing of their own…
       expect(chip.className).not.toMatch(/hover:|ring|outline-(\[|octo)/);
       expect(prov.className).not.toMatch(/hover:|ring|outline-(\[|octo)/);
@@ -197,6 +199,7 @@ describe("ContextHeader", () => {
       expect(fact.parentElement).toBe(chip);
       expect(fact).toHaveClass(
         "pointer-events-auto",
+        "min-w-8",
         "h-7",
         "rounded-control",
         "hover:bg-octo-panel-2",
@@ -1110,7 +1113,50 @@ describe("ContextHeader — the window bar's identity cluster (#1352)", () => {
     expect(name).toHaveClass("text-octo-ivory", "font-semibold", "truncate");
     // Sans, never the serif of the old name line.
     expect(name.className).not.toMatch(/font-serif/);
-    expect(name.parentElement).toHaveTextContent("sample-shop/checkout-webhooks");
+    expect(name.parentElement).toHaveTextContent("sample-shop / checkout-webhooks");
+  });
+
+  it("lets the project give way before the name, which keeps 12ch (#1354 review)", () => {
+    const long = "checkout-webhooks-retry-with-exponential-backoff";
+    const { rerender } = render(
+      <ContextHeader workspaceName={long} branch="feat/x" gitStatus={null} projectName="octopush-enterprise-monorepo-platform" />,
+    );
+    // The project is a rung of the bar's ladder with no floor (it shrinks,
+    // and goes at 1599px); its slash truncates with it, never left alone.
+    const project = screen.getByTitle("Project · octopush-enterprise-monorepo-platform");
+    const rung = project.parentElement!;
+    expect(rung).toHaveClass("octo-bar-rung", "octo-bar-project");
+    expect(project).toHaveClass("min-w-0", "truncate");
+    expect(project).toHaveTextContent("octopush-enterprise-monorepo-platform /");
+    // Project and name are siblings in the cluster, each with its own floor:
+    // a shared wrapper with no floor let both collapse to nothing.
+    const name = screen.getByTestId("bar-name");
+    expect(name.parentElement).toBe(rung.parentElement);
+    expect(name).toHaveClass("min-w-[12ch]", "truncate");
+    // A name shorter than the floor keeps its own width, unpadded.
+    rerender(<ContextHeader workspaceName="main" branch="main" gitStatus={null} projectName="sample-shop" />);
+    expect(screen.getByTestId("bar-name")).toHaveClass("flex-none");
+    expect(screen.getByTestId("bar-name")).not.toHaveClass("min-w-[12ch]");
+  });
+
+  it("never drags the window from the mission popover, whose text is selectable", () => {
+    render(<ContextHeader workspaceName="X" branch="feat/x" gitStatus={null} />);
+    expect(document.getElementById("octo-branch-provenance")).toHaveAttribute("data-tauri-drag-region", "false");
+  });
+
+  it("names the intent glyph and the PR button", () => {
+    render(
+      <ContextHeader
+        workspaceName="X"
+        branch="feat/x"
+        gitStatus={null}
+        missionIntent="test"
+        missionId="m1"
+        pr={{ number: 128, url: "u", title: "t", isDraft: false, state: "open" }}
+      />,
+    );
+    expect(screen.getByRole("img", { name: "Mission intent: test" })).toHaveAttribute("title", "Mission intent: test");
+    expect(screen.getByRole("button", { name: "Open pull request #128 (open) in the browser" })).toBeInTheDocument();
   });
 
   it("opens with the intent's glyph, titled, and names the intent in the mission card", () => {
