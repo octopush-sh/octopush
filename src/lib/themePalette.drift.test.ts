@@ -150,7 +150,13 @@ describe("static fallbacks track theme.rs", () => {
     // partial fix looks correct.
     const cases: Array<[string, string, Record<string, string>]> = [
       // lib/tokens.ts — the typed mirror used for runtime inline styles.
-      ["tokens.ts", tokensSrc, { ivory: a.text, sage: a.text_dim, mute: a.text_muted }],
+      [
+        "tokens.ts",
+        tokensSrc,
+        // hairlineSoft is atelier's border because atelier's hairline is
+        // already quiet on its panel (themeStore.hairlineSoft).
+        { ivory: a.text, sage: a.text_dim, mute: a.text_muted, hairlineSoft: a.border, inkFill: a.text, inkOn: a.bg },
+      ],
       // xterm + CodeMirror: used before `octo:theme` lands and in jsdom tests.
       [
         "xtermTheme.ts",
@@ -299,7 +305,7 @@ describe("interactive boundaries", () => {
     const stripped = tag.replace(/[\w-]+:border-octo-[\w-]+/g, "");
     const mentionsHairline =
       /\bborder-octo-hairline\b/.test(stripped) ||
-      /border:[^,}]*var\(--color-octo-hairline\)/.test(stripped);
+      /border:[^,}]*var\(--color-octo-hairline(?:-soft)?\)/.test(stripped);
     if (!mentionsHairline) return false;
 
     // A SINGLE-SIDE border is a divider, not a control outline: `border-b` on a
@@ -427,6 +433,54 @@ describe("interactive boundaries", () => {
       }
     }
     expect(offenders, "trigger surfaces must use border-octo-border-strong").toEqual([]);
+  });
+
+  it("never rests a control on the soft hairline either (Atelier, refined, #1352)", () => {
+    // `hairline-soft` is a card's edge and the line between chrome regions:
+    // decorative, quieter than the hairline, and so even further under 3:1.
+    // The scanners above match it (the hairline's name is its prefix); this
+    // pins that, so a rename of either can't open the gap silently.
+    for (const tag of [
+      `<input className="border border-octo-hairline-soft">`,
+      `<input style={{ border: "1px solid var(--color-octo-hairline-soft)" }}>`,
+    ]) {
+      expect(restingHairline(tag), tag).toBe(true);
+    }
+    // A hover hint on the soft hairline stays allowed, as on the hairline.
+    expect(restingHairline(`<input className="border-transparent hover:border-octo-hairline-soft">`)).toBe(false);
+
+    const offenders: string[] = [];
+    for (const [path, src] of Object.entries(sources)) {
+      if (path.endsWith(".test.tsx")) continue;
+      for (const { expanded } of [...controlTags(src), ...roleControlTags(src)]) {
+        const resting = expanded.replace(/[\w-]+:border-octo-[\w-]+/g, "");
+        if (/\bborder-octo-hairline-soft\b|var\(--color-octo-hairline-soft\)/.test(resting)) {
+          offenders.push(`${path}: ${expanded.slice(0, 90).replace(/\s+/g, " ")}…`);
+        }
+      }
+    }
+    expect(offenders, "the soft hairline is never a control's resting edge").toEqual([]);
+  });
+
+  it("paints the ink button's ground only with its own label ink", () => {
+    // `ink-fill` is the theme's TEXT colour: any other ink on it (ivory, sage,
+    // brass) would be text on text. The pair travels together, or not at all.
+    const all = import.meta.glob(["../components/**/*.tsx", "../lib/**/*.ts"], {
+      eager: true,
+      query: "?raw",
+      import: "default",
+    }) as Record<string, string>;
+    let seen = 0;
+    const offenders: string[] = [];
+    for (const [path, src] of Object.entries(all)) {
+      if (/\.test\.tsx?$/.test(path)) continue;
+      for (const m of src.matchAll(/[`"][^`"]*\bbg-octo-ink-fill\b[^`"]*[`"]/g)) {
+        seen++;
+        if (!/\btext-octo-ink-on\b/.test(m[0])) offenders.push(`${path}: ${m[0].slice(0, 90)}`);
+      }
+    }
+    expect(seen, "expected the ink button's casting").toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
   });
 
   it("at least one control actually consumes border_strong", () => {

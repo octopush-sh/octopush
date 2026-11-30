@@ -225,3 +225,37 @@ describe("ModalShell — focus restore must not scroll", () => {
     opener.remove();
   });
 });
+
+describe("ModalShell — the sheet scrim (Atelier, refined, #1352)", () => {
+  it("lays the theme's --scrim over the app through .octo-scrim, not a fixed onyx wash", () => {
+    render(
+      <ModalShell onClose={() => {}} ariaLabel="Scrim test">
+        <div>content</div>
+      </ModalShell>,
+    );
+    const backdrop = screen.getByRole("dialog", { name: "Scrim test" });
+    expect(backdrop.className.split(/\s+/)).toContain("octo-scrim");
+    // The old wash was onyx at 80% whatever the theme: on Vellum, a dark slab
+    // over cream. The scrim is derived per theme (themeStore).
+    expect(backdrop.className).not.toMatch(/bg-octo-onyx\/\d+/);
+    // Its entrance stays the shared primitive.
+    expect(backdrop.className.split(/\s+/)).toContain("octo-overlay-enter");
+  });
+});
+
+describe("ModalShell — the scrim's blur is motion, so it obeys reduced motion", () => {
+  it("draws the blur only under prefers-reduced-motion: no-preference", async () => {
+    // Vitest blanks CSS imports, so read the stylesheet itself.
+    // @ts-expect-error node:fs is untyped in this project
+    const fs = await import("node:fs");
+    const css = (fs.readFileSync("src/styles.css", "utf8") as string).replace(/\/\*[\s\S]*?\*\//g, "");
+    // The base rule is the scrim alone: no blur for anyone who asked for less motion.
+    const base = css.match(/\n\s*\.octo-scrim\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(base).toMatch(/background:\s*var\(--scrim\)/);
+    expect(base).not.toMatch(/backdrop-filter/);
+    // WKWebView has no prefers-reduced-transparency, so the blur is gated on motion.
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.octo-scrim\s*\{[^}]*backdrop-filter:\s*blur\(6px\)/,
+    );
+  });
+});

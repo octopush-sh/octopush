@@ -81,6 +81,21 @@ export function composite(
   ];
 }
 
+/** `[r, g, b]` → `#rrggbb`, lowercase, each channel clamped to [0, 255]. */
+export function rgbToHex(rgb: [number, number, number]): string {
+  return `#${rgb.map((c) => Math.max(0, Math.min(255, Math.round(c))).toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** The opaque colour `t` of the way from `a` to `b` (0 = `a`, 1 = `b`), as
+ *  `#rrggbb`; null when either isn't a hex colour, so the caller can keep a
+ *  value it knows is valid instead of writing a broken one. */
+export function mixHex(a: string, b: string, t: number): string | null {
+  const ca = hexToRgb(a);
+  const cb = hexToRgb(b);
+  if (!ca || !cb) return null;
+  return rgbToHex(composite(cb, t, ca));
+}
+
 /** Contrast step a search-match wash must clear against the editor background
  *  to register as a highlight at all. 1.50 is the smallest step that stays
  *  legible in practice while costing the text on top of it the least — every

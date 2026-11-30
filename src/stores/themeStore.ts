@@ -1,9 +1,12 @@
 import { create } from "zustand";
 import { ipc } from "../lib/ipc";
 import {
+  contrastRatio,
   DIFF_TINT_TARGET,
+  hexToRgb,
   isDarkBackground,
   isHexColor,
+  mixHex,
   rgba,
   solveMarkInk,
   solveMatchWashAlpha,
@@ -133,6 +136,60 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   },
 }));
 
+/** A card's own edge is the theme's hairline wherever that hairline is already
+ *  quiet against `panel`. Above this step it would frame every card loudly
+ *  (Vellum's hairline is deliberately strong; solarized-dark's is a published
+ *  base tone), so the soft edge takes the half-way mix toward `panel`. */
+export const HAIRLINE_SOFT_MAX_STEP = 1.4;
+
+/** The tokens "Atelier, refined" derives from a theme (epic #1352, spec §2.2).
+ *  Every value comes from the 15 `ThemeConfig` fields, so no theme gains or
+ *  loses a field and a hand-written `~/.octopush/theme.json` keeps working
+ *  (spec §1, principle 7). Pure, so it is tested against all eight built-in
+ *  themes without painting them; `styles.css` holds atelier's answer for first
+ *  paint, which `styles_css_first_paint_matches_atelier` (theme.rs) and
+ *  `themeStore.test.ts` hold to this function. */
+export interface RefinedTokens {
+  /** A card's own edge, the dividers inside a card, the lines between chrome
+   *  regions. Decorative only: never the resting edge of a control, which
+   *  keeps `border-strong` (3:1, WCAG 1.4.11). */
+  "--color-octo-hairline-soft": string;
+  /** Popovers, menus and sheets. Same geometry in every theme: a dark ground
+   *  shades in black, a light one in its own ink, so Vellum's stays warm. */
+  "--lift-float": string;
+  /** A sheet's backdrop (`ModalShell`), under a 6px blur. */
+  "--scrim": string;
+  /** The everyday primary button (the ink button): the theme's text as the
+   *  ground, its background as the label. */
+  "--color-octo-ink-fill": string;
+  "--color-octo-ink-on": string;
+  /** The terminal's other ground (spec §3.11): the same reversal, for xterm. */
+  "--color-octo-terminal-alt-bg": string;
+  "--color-octo-terminal-alt-fg": string;
+}
+
+/** The soft hairline (spec §2.2). Falls back to `border` itself when either
+ *  colour can't be read, which is always a valid edge. */
+export function hairlineSoft(border: string, panel: string): string {
+  const b = hexToRgb(border);
+  const p = hexToRgb(panel);
+  if (!b || !p || contrastRatio(b, p) <= HAIRLINE_SOFT_MAX_STEP) return border;
+  return mixHex(border, panel, 0.5) ?? border;
+}
+
+export function deriveRefinedTokens(t: ThemeConfig): RefinedTokens {
+  const dark = isDarkBackground(t.bg);
+  return {
+    "--color-octo-hairline-soft": hairlineSoft(t.border, t.panel),
+    "--lift-float": `0 18px 48px -18px ${dark ? "rgba(0, 0, 0, 0.6)" : rgba(t.text, 0.35)}`,
+    "--scrim": dark ? rgba(t.bg, 0.55) : rgba(t.text, 0.28),
+    "--color-octo-ink-fill": t.text,
+    "--color-octo-ink-on": t.bg,
+    "--color-octo-terminal-alt-bg": t.text,
+    "--color-octo-terminal-alt-fg": t.bg,
+  };
+}
+
 /** @param following - true when `t` was seeded from the OS rather than chosen.
  *  A seeded theme must NOT leave a colour mirror behind: the pre-paint script
  *  trusts the mirror over `matchMedia`, so a stale one would paint last
@@ -180,6 +237,12 @@ function applyThemeToDom(t: ThemeConfig, { following = false } = {}) {
   // brightening), a soft shadow in the theme's ink on a light one, where
   // `panel` has no headroom to brighten into (design-system §1.1, rule 5).
   root.style.setProperty("--lift-soft", dark ? "0 0 0 0 transparent" : `0 6px 22px -12px ${rgba(t.text, 0.28)}`);
+
+  // Atelier, refined (#1352): the soft hairline, the floating lift, the sheet
+  // scrim, the ink button and the terminal's other ground (deriveRefinedTokens).
+  for (const [token, value] of Object.entries(deriveRefinedTokens(t))) {
+    root.style.setProperty(token, value);
+  }
 
   // State hues have no ThemeConfig field, so they follow the ground instead:
   // the Onyx values were 2.5:1 on cream. The editor inks types and constants

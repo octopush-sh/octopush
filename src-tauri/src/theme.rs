@@ -547,6 +547,16 @@ mod tests {
             ("--color-octo-verdigris", &atelier.success),
             ("--color-octo-rouge", &atelier.danger),
             ("--color-octo-warning", &atelier.warning),
+            // Atelier, refined (#1352): the derived tokens' first paint
+            // (themeStore.deriveRefinedTokens). Atelier's hairline is already
+            // quiet on its panel, so the soft hairline is the hairline; the
+            // ink button and the terminal's other ground are text on bg,
+            // reversed.
+            ("--color-octo-hairline-soft", &atelier.border),
+            ("--color-octo-ink-fill", &atelier.text),
+            ("--color-octo-ink-on", &atelier.bg),
+            ("--color-octo-terminal-alt-bg", &atelier.text),
+            ("--color-octo-terminal-alt-fg", &atelier.bg),
         ] {
             let needle = format!("{token}:");
             let line = css

@@ -654,7 +654,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
               <span className="flex items-center gap-2 font-mono text-[11px] text-octo-mute">
                 loop mode
                 <SegmentedControl
-                  options={[{ value: "gated", label: "gated" }, { value: "auto", label: "auto" }]}
+                  options={[{ value: "gated", label: "Gated" }, { value: "auto", label: "Auto" }]}
                   value={draftLoopMode}
                   onChange={setDraftLoopMode}
                   ariaLabel="Loop mode"

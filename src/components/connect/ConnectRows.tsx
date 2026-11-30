@@ -404,7 +404,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
 
   return (
     <div data-tour="connect-panel" className="octo-fade-in">
-      <div className="font-mono text-[9px] uppercase leading-none tracking-[0.3em] text-octo-mute">{CONNECT_EYEBROW}</div>
+      <div className="octo-label leading-none">{CONNECT_EYEBROW}</div>
       {detecting ? (
         <div role="status" className="flex h-9 items-center font-mono text-[11px] text-octo-mute">
           {DETECTING_LINE}

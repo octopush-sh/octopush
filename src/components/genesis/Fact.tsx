@@ -1,11 +1,19 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
-import type { LucideIcon } from "lucide-react";
+import { ChevronDown, type LucideIcon } from "lucide-react";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
+import { FOCUS_RING } from "../controls/Button";
 
 interface Props {
   icon: LucideIcon;
-  /** The mono eyebrow: `Runs on`. */
+  /** The key, in the label voice: `Runs on`. Always the start of the
+   *  accessible name and the popover's heading, shown or not. */
   label: string;
+  /** The value names itself (`Claude Sonnet 5.5`, not `At most $1.50`): the
+   *  key is not shown, and the fact is one 28px line, icon then value
+   *  (spec §3.2, the keyless form). */
+  keyless?: boolean;
+  /** The value is one of a list (a selector): a small chevron after it. */
+  caret?: boolean;
   /** The value under it, as text (it is also the accessible name's end). */
   value: string;
   /** The value is a number or an amount: mono, tabular. */
@@ -26,17 +34,16 @@ interface Props {
   children?: ReactNode;
 }
 
-const EYEBROW = "font-mono text-[9px] uppercase leading-none tracking-[0.2em] text-octo-mute";
-
 /**
- * A fact with a popover (design-system "Fact with a popover", #1341): an
- * icon, a mono eyebrow and its value, readable at rest; a click opens the
- * detail in a popover above it (`.octo-menu-enter`). The icon is mute, and
- * brass only while its popover is open. Escape or a click outside closes it
- * and focus returns to the fact (unless the click put it on another
+ * A fact with a popover (design-system "Fact with a popover", #1341; the
+ * keyless form and the chevron, Atelier, refined, #1352): an icon, its key in
+ * the label voice (`.octo-label`) and its value, readable at rest; a click
+ * opens the detail in a popover above it (`.octo-menu-enter`). The icon is
+ * mute, and brass only while its popover is open. Escape or a click outside
+ * closes it and focus returns to the fact (unless the click put it on another
  * control). The host opens one at a time.
  */
-export function Fact({ icon: Icon, label, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children }: Props) {
+export function Fact({ icon: Icon, label, keyless = false, caret = false, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const popId = useId();
@@ -74,7 +81,11 @@ export function Fact({ icon: Icon, label, value, mono = false, invalid = false, 
     };
   }, [open, onClose]);
 
-  const valueClass = `${mono ? "octo-tabular font-mono text-[12px]" : "text-[12px]"} ${invalid ? "text-octo-rouge" : "text-octo-ivory"} leading-[1.3]`;
+  const valueClass = `${mono ? "octo-tabular font-mono text-[12px]" : "text-[12.5px]"} ${invalid ? "text-octo-rouge" : "text-octo-ivory"} leading-[1.3]`;
+  const valueText = <span className={`${valueClass} max-w-[168px] truncate`}>{value}</span>;
+  const chevron = caret && (
+    <ChevronDown size={11} aria-hidden data-fact-caret className="-ml-0.5 shrink-0 self-center text-octo-mute" />
+  );
   const body = (
     <>
       <Icon
@@ -82,16 +93,24 @@ export function Fact({ icon: Icon, label, value, mono = false, invalid = false, 
         aria-hidden
         className={`shrink-0 transition-colors duration-[var(--dur-quick)] ${open ? "text-octo-brass" : "text-octo-mute"}`}
       />
-      <span className="flex min-w-0 flex-col items-start gap-1">
-        <span className={EYEBROW}>{label}</span>
-        <span className={`${valueClass} max-w-[168px] truncate`}>{value}</span>
-      </span>
+      {keyless ? (
+        valueText
+      ) : (
+        <span className="flex min-w-0 flex-col items-start gap-1">
+          <span className="octo-label leading-none">{label}</span>
+          {valueText}
+        </span>
+      )}
+      {chevron}
     </>
   );
+  // The keyless form is one line, 28px high; the keyed one stacks its key
+  // over its value, as the desk's bar has it.
+  const box = keyless ? "h-7 gap-1.5 px-2" : "gap-2 px-2 py-1.5";
 
   if (!children) {
     return (
-      <div data-tour={tour} title={title} aria-label={`${label}: ${value}`} role="group" className="flex items-center gap-2 px-2 py-1.5">
+      <div data-tour={tour} title={title} aria-label={`${label}: ${value}`} role="group" className={`flex items-center ${box}`}>
         {body}
       </div>
     );
@@ -108,8 +127,8 @@ export function Fact({ icon: Icon, label, value, mono = false, invalid = false, 
         aria-label={`${label}: ${value}`}
         title={title}
         onClick={onToggle}
-        className={`flex items-center gap-2 rounded-md border px-2 py-1.5 text-left transition-colors duration-[var(--dur-quick)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-          open ? "border-octo-hairline bg-octo-panel-2" : "border-transparent hover:border-octo-hairline hover:bg-octo-panel-2"
+        className={`flex items-center ${box} rounded-control border text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
+          open ? "border-octo-hairline-soft bg-octo-panel-2" : "border-transparent hover:border-octo-hairline-soft hover:bg-octo-panel-2"
         }`}
       >
         {body}
@@ -119,10 +138,10 @@ export function Fact({ icon: Icon, label, value, mono = false, invalid = false, 
           id={popId}
           role="dialog"
           aria-label={popLabel}
-          className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 ${wide ? "w-[340px]" : "w-[292px]"} max-w-[84vw] rounded-[10px] border border-octo-hairline p-3 ${LIFTED_GROUND}`}
+          className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 ${wide ? "w-[340px]" : "w-[292px]"} max-w-[84vw] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
           style={{ transformOrigin: "bottom left" }}
         >
-          <p className={`m-0 mb-2 ${EYEBROW}`}>{popLabel}</p>
+          <p className="octo-label m-0 mb-2 leading-none">{popLabel}</p>
           {children}
         </div>
       )}
