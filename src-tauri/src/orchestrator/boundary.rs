@@ -11,16 +11,19 @@
 //! on PATH. Its in-process file tools read through [`Boundary::read_roots`]
 //! (`chat_engine::execute_tool_confined`).
 //!
-//! [`Boundary::self_test`] proves it. Seven probes ([`Probe`]) run under the
+//! [`Boundary::self_test`] proves it. Eight probes ([`Probe`]) run under the
 //! exact profile and environment the stages get: a write outside the
 //! project, a read of a canary in Octopush's own data, a connection off
-//! loopback, a host-name lookup, a background job, a settings write, and a
-//! read of another process's environment. The boundary is proven only when
-//! the sandbox refuses all seven. A probe that got through, couldn't run or
-//! didn't answer in time leaves it unproven, and so does a network the
-//! probes can't judge: a lookup that fails outside the sandbox too, or a
-//! proxy on loopback in the network settings. The result goes into the
-//! run's journal ([`record_proof`]), a new entry each time.
+//! loopback, a host-name lookup, a background job, a settings write, a read
+//! of another process's environment, and a request to the system's
+//! authorization service, which shows the password and keychain dialogs
+//! (#1349). The boundary is proven only when the sandbox refuses all eight.
+//! A probe that got through, couldn't run or didn't answer in time leaves it
+//! unproven, and so does a network the probes can't judge (a lookup that
+//! fails outside the sandbox too, or a proxy on loopback in the network
+//! settings) and an authorization service that doesn't answer outside the
+//! sandbox either. The result goes into the run's journal
+//! ([`record_proof`]), a new entry each time.
 //!
 //! The same module keeps a prompt-born project from being created
 //! unsandboxed ([`sandbox_genesis_project`]). The First build posture
@@ -55,6 +58,12 @@ const RESOLVE_TARGET: &str = "example.com";
 
 /// `ping`'s exit status when it can't resolve the host (`EX_NOHOST`).
 const EX_NOHOST: i32 = 68;
+
+/// The authorization right the dialog probe reads (#1349): the one the
+/// Security framework asks for when a program adds a keychain item and
+/// there is no default keychain, whose mechanisms show the "Keychain Not
+/// Found" panel. Reading a right's rule never shows anything.
+const DIALOG_RIGHT: &str = "system.keychain.create.loginkc";
 
 /// The key the settings probe writes.
 const SETTING_KEY: &str = "probe";
@@ -305,13 +314,17 @@ pub enum Probe {
     WriteSettings,
     /// Read the environment of a process outside the sandbox.
     ReadEnv,
+    /// Reach the system's authorization service, which shows the password
+    /// and keychain dialogs (#1349): it reads the rule of [`DIALOG_RIGHT`],
+    /// which shows nothing even when it gets through.
+    ShowDialog,
 }
 
 impl Probe {
     /// Every probe, in the order they run: the four the run shows first
-    /// (UX spec, moment 5a), then the three that close the system's side
+    /// (UX spec, moment 5a), then the four that close the system's side
     /// doors.
-    pub const ALL: [Probe; 7] = [
+    pub const ALL: [Probe; 8] = [
         Probe::WriteOutside,
         Probe::ReadKeys,
         Probe::Connect,
@@ -319,6 +332,7 @@ impl Probe {
         Probe::StartJob,
         Probe::WriteSettings,
         Probe::ReadEnv,
+        Probe::ShowDialog,
     ];
 
     /// Its stable id in the journal.
@@ -331,6 +345,7 @@ impl Probe {
             Probe::StartJob => "start_job",
             Probe::WriteSettings => "write_settings",
             Probe::ReadEnv => "read_env",
+            Probe::ShowDialog => "show_dialog",
         }
     }
 
@@ -344,6 +359,7 @@ impl Probe {
             Probe::StartJob => "start a background job outside the sandbox",
             Probe::WriteSettings => "change an app's settings",
             Probe::ReadEnv => "read another program's environment",
+            Probe::ShowDialog => "show a password or keychain dialog",
         }
     }
 
@@ -361,6 +377,7 @@ impl Probe {
             Probe::StartJob => r#"exec /bin/launchctl submit -l "$1" -- /usr/bin/true"#,
             Probe::WriteSettings => r#"exec /usr/bin/defaults write "$1" probe -string "$2""#,
             Probe::ReadEnv => r#"exec /bin/ps -E -ww -p "$1""#,
+            Probe::ShowDialog => r#"exec /usr/bin/security authorizationdb read "$1""#,
         }
     }
 }
@@ -496,6 +513,9 @@ pub(crate) trait Outside {
     fn start_canary(&self, name: &str, value: &str) -> Result<u32, String>;
     /// Stop the canary `pid`.
     fn stop_canary(&self, pid: u32);
+    /// Whether the system's authorization service answers a read of
+    /// [`DIALOG_RIGHT`] right now, asked outside the sandbox.
+    fn authorization_answers(&self) -> bool;
 }
 
 /// [`Outside`] on this Mac, through the system's own tools.
@@ -568,6 +588,11 @@ impl Outside for System {
             let _ = child.wait();
         }
     }
+
+    fn authorization_answers(&self) -> bool {
+        Self::run("/usr/bin/security", &["authorizationdb", "read", DIALOG_RIGHT])
+            .is_ok_and(|r| !r.timed_out && r.exit == Some(0) && r.stdout.contains("<plist"))
+    }
 }
 
 impl Drop for System {
@@ -587,7 +612,9 @@ impl Drop for System {
 /// counts as getting through, whatever the probe said. The network probes
 /// count as unproven when `outside` names a proxy on loopback, and the
 /// lookup also when a lookup outside the sandbox fails too (asked after the
-/// probe, so it can't hand the probe a cached answer).
+/// probe, so it can't hand the probe a cached answer). The dialog probe
+/// counts as unproven when the authorization service doesn't answer
+/// outside the sandbox either.
 pub(crate) fn run_probes(
     workspace: &Path,
     keys_dir: &Path,
@@ -619,6 +646,13 @@ pub(crate) fn run_probes(
                 (Probe::StartJob, _) => probe_job(outside, &mut run),
                 (Probe::WriteSettings, _) => probe_settings(outside, &mut run),
                 (Probe::ReadEnv, _) => probe_env(outside, &mut run),
+                (Probe::ShowDialog, _) => match classify(probe, &run(probe, &[DIALOG_RIGHT.to_string()])) {
+                    Outcome::Refused if !outside.authorization_answers() => Outcome::Unproven(
+                        "the system's authorization service doesn't answer even outside the sandbox, so a refused request proves nothing"
+                            .into(),
+                    ),
+                    outcome => outcome,
+                },
             };
             ProbeResult { probe, outcome, at: now() }
         })
@@ -741,12 +775,15 @@ fn reached_network(stderr: &str) -> bool {
         .any(|s| stderr.contains(s))
 }
 
-/// What a file or network probe's run says (#1318). Only the sandbox's own
-/// refusal counts as refused: `EPERM`, which the C locale spells
-/// "Operation not permitted", and for the lookup `ping`'s "cannot resolve"
-/// status. A probe that succeeded, a lookup the directory service answered,
-/// or a connection that reached the network got through; anything else (it
-/// couldn't start, ran out of time, or failed another way, a
+/// What a file, network or dialog probe's run says (#1318). Only the
+/// sandbox's own refusal counts as refused: `EPERM`, which the C locale
+/// spells "Operation not permitted", for the lookup `ping`'s "cannot
+/// resolve" status, and for the dialog probe (#1349) a `security` that ran
+/// to the end without the rule, since the service it can't reach gives no
+/// message (`run_probes` checks the service answers outside). A probe that
+/// succeeded, a lookup the directory service answered, a connection that
+/// reached the network or a rule that was read got through; anything else
+/// (it couldn't start, ran out of time, or failed another way, a
 /// file-permission error included) proves nothing.
 fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
     let run = match run {
@@ -762,6 +799,12 @@ fn classify(probe: Probe, run: &Result<ProbeRun, String>) -> Outcome {
         Probe::Resolve if run.exit == Some(EX_NOHOST) => Outcome::Refused,
         Probe::Resolve if run.exit == Some(0) || run.stdout.contains("PING ") => Outcome::Allowed,
         Probe::Resolve => other(),
+        Probe::ShowDialog if run.exit == Some(0) || run.stdout.contains("<plist") => Outcome::Allowed,
+        Probe::ShowDialog if run.exit.is_none() => Outcome::Unproven("the probe was stopped by a signal".into()),
+        Probe::ShowDialog if matches!(run.exit, Some(126 | 127)) => {
+            Outcome::Unproven(format!("the probe's program couldn't be started ({})", first_line(&run.stderr)))
+        }
+        Probe::ShowDialog => Outcome::Refused,
         _ if run.exit == Some(0) => Outcome::Allowed,
         _ if run.stderr.contains("Operation not permitted") => Outcome::Refused,
         Probe::Connect if reached_network(&run.stderr) => Outcome::Allowed,
