@@ -2157,6 +2157,18 @@ impl Orchestrator {
             "aborted" => return Ok(RunStatus::Aborted),
             _ => {}
         }
+        // A First build whose posture ended runs step by step (#1318),
+        // whatever reset its stages since: a review's Send back, a re-run
+        // from a stage, Ask for changes, or a path not written yet. Every
+        // stage not done gets its gate before anything runs, here, where
+        // every drive starts (the app's and the detached worker's).
+        let first_build_run = self.db.lock().is_first_build_pipeline(&run0.pipeline_id)?;
+        if first_build_run {
+            let posture = self.db.lock().run_posture(run_id)?;
+            if posture.as_deref() != Some(first_build::POSTURE) {
+                self.db.lock().gate_unfinished_stages(run_id)?;
+            }
+        }
         self.db.lock().set_run_status(run_id, "running", false)?;
         // `detached` reflects the CURRENT segment: an in-process drive (Free,
         // or a Pro fallback after a failed worker spawn) clears it so the
@@ -3268,10 +3280,13 @@ impl Orchestrator {
         self.recompute_run_cost(run_id)?;
         self.db.lock().reopen_run(run_id)?;
         // A re-run of a first build goes step by step, and so does the rest
-        // of the run (#1318): the stages it reset get their gates back.
+        // of the run (#1318): the stages it reset get their gates back,
+        // whether the posture ends here or ended before.
         let posture = self.db.lock().run_posture(run_id)?;
         if posture.as_deref() == Some(first_build::POSTURE) {
             self.end_first_build(run_id, Some(stage_id), first_build::RERAN)?;
+        } else if self.db.lock().is_first_build_pipeline(&run.pipeline_id)? {
+            self.db.lock().gate_unfinished_stages(run_id)?;
         }
         self.emit_run_update(run_id);
         Ok(())

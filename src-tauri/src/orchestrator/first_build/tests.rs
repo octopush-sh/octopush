@@ -1097,6 +1097,64 @@ async fn ask_for_changes_after_the_posture_ended_stops_at_each_stage() {
     assert_eq!(d.statuses(), ["done", "done", "awaiting_checkpoint", "pending", "pending"], "a park after First increment");
 }
 
+/// A review's Send back after the posture ended at Review (#1318): First
+/// increment, done and ungated when the posture ended, is reset by the loop
+/// back; every drive gates a First build's unfinished stages once its posture
+/// is gone, so the round parks after First increment instead of running
+/// straight into Review. (A hole present in v0.4.157.)
+#[tokio::test]
+async fn a_review_send_back_after_the_posture_ended_parks_after_first_increment() {
+    let d = first_build(
+        2.0,
+        proof(true),
+        Box::new(|stage: &StageSpec, n: usize| {
+            if stage.role == "code_review" && n == 1 {
+                let mut o = outcome(StageStatus::AwaitingCheckpoint, "", None, None);
+                o.blocked = Some(BlockedAsk {
+                    summary: "which layout?".into(),
+                    questions: vec![BlockedQuestion {
+                        question: "One column or two?".into(),
+                        why_blocked: "a choice of the director's".into(),
+                        recommended_default: "one".into(),
+                    }],
+                });
+                return o;
+            }
+            let verdict = (stage.role == "code_review").then_some(ReviewVerdict::ChangesRequested);
+            outcome(StageStatus::Done, "change the header", verdict, None)
+        }),
+    );
+    // Parked at Review on a question, the posture still held.
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "done", "awaiting_checkpoint", "pending"]);
+    // The sandbox goes off at Review: First increment stays done, ungated.
+    assert!(d.orch.end_first_build(&d.run, None, SANDBOX_OFF).unwrap());
+    assert!(!d.stage(2).checkpoint);
+    // The answer re-runs Review, which asks for changes: its loop waits now.
+    let answer = CheckpointAction::AnswerBlocker { answers: vec!["one".into()], source: None };
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, answer).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "done", "awaiting_checkpoint", "pending"]);
+    // Send back: First increment runs, then waits for the director.
+    let back = CheckpointAction::SendBack { feedback: Some("make the header blue".into()) };
+    assert_eq!(d.orch.resolve_checkpoint(&d.run, back).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "awaiting_checkpoint", "pending", "pending"]);
+}
+
+/// A re-run from a stage after the posture ended (#1318): the stages it
+/// resets were done and ungated; the drive gates them, so Scaffold parks
+/// instead of running on into First increment and Review. (A hole present
+/// in v0.4.157.)
+#[tokio::test]
+async fn a_rerun_after_the_posture_ended_parks_after_its_stage() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert!(d.orch.end_first_build(&d.run, None, SANDBOX_OFF).unwrap());
+    let scaffold = d.stage(1).id;
+    assert!(!d.stage(1).checkpoint && !d.stage(2).checkpoint);
+    assert_eq!(d.orch.rerun_from_stage(&d.run, &scaffold, None).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "awaiting_checkpoint", "pending", "pending", "pending"]);
+}
+
 /// The review's loops stay in the run's count across a round of changes.
 #[tokio::test]
 async fn a_round_of_changes_keeps_the_loops_the_build_took() {

@@ -253,7 +253,7 @@ A refusal by the boundary is a journal line too, in sage, not an alarm: `refused
 | **The crew asks a question** | `BlockedAskBar` (existing) | The crew's own question, verbatim. A question about a credential always lands here: `The crew needs a credential it can't read. It asked: "…"`. Actions: answer, or **Accept its defaults** when it offered some |
 | **A stage halts twice** | decision bar, rouge | see "A build that fails" below |
 | **Plan limit (CLI, end state)** | existing plan-wait bar, calm, no beacon | unchanged |
-| **Shield turned off mid-run** | `SandboxOffDialog` (existing + #1318's line) | after it: the header's third clause becomes `step by step` and each next stage parks |
+| **Shield turned off mid-run** | `SandboxOffDialog` (existing + #1318's line) | after it: the header's third clause becomes `step by step` and each next stage parks, including every stage a later Send back, re-run or round of changes resets (each drive gates them before anything runs) |
 
 **A build that fails.** A stage that fails after its one automatic resume parks. The Octo is `blocked`. The focus pane shows the stage's journal; the decision bar says, in rouge eyebrow and serif:
 
