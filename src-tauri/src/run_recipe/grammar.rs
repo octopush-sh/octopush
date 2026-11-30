@@ -61,6 +61,9 @@ pub struct Parsed {
     /// It holds a toolchain's fixed line ([`fixed_line`]): the project's
     /// own code, built and run by its toolchain.
     pub fixed: bool,
+    /// The folders a fixed line serves from (`php -S … -t public`), relative
+    /// to the folder: none may be reached through a link.
+    pub dirs: Vec<String>,
     /// What its fixed lines may fetch from the network before or while
     /// they run, in words ([`MAVEN`], [`DOCKER`]…). Such a recipe is never
     /// run without its confirm step.
@@ -95,7 +98,15 @@ pub const UNDECLARED: &str = "a call to a script its package.json doesn't declar
 pub const INSTALL_LOCAL: &str =
     "an install in a package with a dependency that isn't a plain registry version (a path, a link, an archive, an alias or a URL), whose own install scripts aren't shown";
 /// Why a line with the port placeholder out of place isn't followed.
-pub const PORT_FORM: &str = "the port placeholder anywhere but as the whole value of --port or -p, so what is shown isn't what would run";
+pub const PORT_FORM: &str =
+    "the port placeholder anywhere but as the whole value of --port or -p, the word after runserver, or the port of -S 127.0.0.1:, so what is shown isn't what would run";
+
+/// The version of this grammar. It is part of every recipe's fingerprint,
+/// so a confirmation kept under another version asks again once: a line
+/// confirmed while it wasn't followed never becomes kept, and one click,
+/// just because a newer grammar follows it. **Raise it whenever a form is
+/// added, removed or changed.**
+pub const GRAMMAR_VERSION: u32 = 2;
 
 /// What a fixed line may fetch, as the confirm step words it.
 pub const MAVEN: &str = "Maven plugins and the project's dependencies (and Maven itself through mvnw); your own ~/.m2 settings apply";
@@ -252,8 +263,11 @@ pub fn parse_command(body: &str, scope: &Scope) -> Result<Parsed, &'static str> 
                 Some(fixed) => {
                     parsed.fixed = true;
                     parsed.compose |= fixed.compose;
-                    if let Some(file) = fixed.file.filter(|file| !parsed.files.iter().any(|f| f == file)) {
-                        parsed.files.push(file.to_string());
+                    if let Some(file) = fixed.file.filter(|file| !parsed.files.contains(file)) {
+                        parsed.files.push(file);
+                    }
+                    if let Some(dir) = fixed.dir.filter(|dir| !parsed.dirs.contains(dir)) {
+                        parsed.dirs.push(dir);
                     }
                     if let Some(what) = fixed.downloads.filter(|what| !parsed.downloads.contains(what)) {
                         parsed.downloads.push(what);
@@ -437,11 +451,15 @@ fn declared_tool(first: &str, args: &[&str], scope: &Scope, parsed: &mut Parsed)
 }
 
 /// What a fixed line is, besides followed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Fixed {
-    /// The repo's own script it runs (`mvnw`, `gradlew`, `bin/rails`,
-    /// `manage.py`): project code, hashed whole like a file `node` is given.
-    file: Option<&'static str>,
+    /// The project file it runs or builds from: the repo's own script
+    /// (`mvnw`, `gradlew`, `bin/rails`, `manage.py`) or the project a
+    /// `--project` names. Hashed whole like a file `node` is given, and
+    /// never reached through a link.
+    file: Option<String>,
+    /// The folder it serves from (`-t <dir>`): never reached through a link.
+    dir: Option<String>,
     /// What it may fetch from the network.
     downloads: Option<&'static str>,
     /// It is `docker compose up`.
@@ -449,14 +467,14 @@ struct Fixed {
 }
 
 impl Fixed {
-    const PLAIN: Fixed = Fixed { file: None, downloads: None, compose: false };
+    const PLAIN: Fixed = Fixed { file: None, dir: None, downloads: None, compose: false };
 
     fn fetches(what: &'static str) -> Fixed {
         Fixed { downloads: Some(what), ..Fixed::PLAIN }
     }
 
-    fn runs(self, file: &'static str) -> Fixed {
-        Fixed { file: Some(file), ..self }
+    fn runs(self, file: &str) -> Fixed {
+        Fixed { file: Some(file.to_string()), ..self }
     }
 }
 
@@ -532,13 +550,13 @@ fn fixed_line(words: &[&str]) -> Option<Fixed> {
         }
         ["dotnet", "run", "--no-launch-profile", "--project", project] => {
             let named = [".csproj", ".fsproj"].iter().any(|end| project.ends_with(end));
-            (named && safe_relative(project)).then_some(Fixed::fetches(NUGET))
+            (named && safe_relative(project)).then(|| Fixed::fetches(NUGET).runs(project))
         }
         // Rails, PHP's built-in server, and their installs.
         ["bin/rails", "server", "-b", "127.0.0.1", "-p", SAMPLE] => Some(Fixed::PLAIN.runs("bin/rails")),
         ["bundle", "install"] => Some(Fixed::fetches(GEMS)),
         ["php", "-S", "127.0.0.1:1"] => Some(Fixed::PLAIN),
-        ["php", "-S", "127.0.0.1:1", "-t", docroot] => plain(safe_relative(docroot)),
+        ["php", "-S", "127.0.0.1:1", "-t", docroot] => safe_relative(docroot).then(|| Fixed { dir: Some(docroot.to_string()), ..Fixed::PLAIN }),
         ["composer", "install"] => Some(Fixed::fetches(COMPOSER)),
         // Docker Compose: its files are read and checked apart.
         ["docker", "compose", "up"] => Some(Fixed { compose: true, ..Fixed::fetches(DOCKER) }),
@@ -626,7 +644,7 @@ mod tests {
             ("gradle --no-daemon test", None, Some(GRADLE)),
             ("dotnet run --no-launch-profile", None, Some(NUGET)),
             ("dotnet run --no-launch-profile -- --help", None, Some(NUGET)),
-            ("dotnet run --no-launch-profile --project src/Api/Api.csproj", None, Some(NUGET)),
+            ("dotnet run --no-launch-profile --project src/Api/Api.csproj", Some("src/Api/Api.csproj"), Some(NUGET)),
             ("dotnet test", None, Some(NUGET)),
             (".venv/bin/python manage.py runserver 1", Some("manage.py"), None),
             ("poetry run python manage.py runserver 1", Some("manage.py"), None),
@@ -647,6 +665,8 @@ mod tests {
                 files: file.iter().map(|f| f.to_string()).collect(),
                 downloads: downloads.into_iter().collect(),
                 compose: fixed == "docker compose up",
+                // The folder a line serves from is carried, to be checked for links.
+                dirs: fixed.strip_prefix("php -S 127.0.0.1:1 -t ").map(|dir| dir.to_string()).into_iter().collect(),
                 ..Parsed::default()
             };
             assert_eq!(parse_command(fixed, &scope), Ok(expected), "{fixed}");

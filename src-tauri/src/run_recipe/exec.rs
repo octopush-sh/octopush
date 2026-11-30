@@ -564,8 +564,10 @@ mod tests {
     fn spring_boot_and_asp_net_get_the_port_in_their_environment() {
         let recipe = |line: &str| Recipe::new(RecipeKind::WebDev, "x", ".").command(line);
         let env = |line: &str| crate::run_recipe::port_env(&recipe(line), 40070);
-        assert_eq!(env("./mvnw spring-boot:run"), [("SERVER_PORT".to_string(), "40070".to_string())]);
-        assert_eq!(env("gradle --no-daemon bootRun"), [("SERVER_PORT".to_string(), "40070".to_string())]);
+        // Spring Boot binds every interface unless it is told the address too.
+        let spring = [("SERVER_PORT".to_string(), "40070".to_string()), ("SERVER_ADDRESS".to_string(), "127.0.0.1".to_string())];
+        assert_eq!(env("./mvnw spring-boot:run"), spring);
+        assert_eq!(env("gradle --no-daemon bootRun"), spring);
         assert_eq!(env("dotnet run --no-launch-profile"), [("ASPNETCORE_URLS".to_string(), "http://127.0.0.1:40070".to_string())]);
         assert!(env("npm run dev").is_empty() && env("docker compose up").is_empty());
     }

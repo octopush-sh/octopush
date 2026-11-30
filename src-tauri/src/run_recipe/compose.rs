@@ -339,9 +339,13 @@ pub const FILES: &[&str] = &[
 
 /// The top-level keys read. `x-…` extension fields are inert without an
 /// anchor, and anchors aren't read.
-const TOP_KEYS: &[&str] = &["services", "version", "name", "volumes", "networks"];
+/// Not `name`: it names the compose project, and another project's name
+/// would retarget that project's containers and volumes.
+const TOP_KEYS: &[&str] = &["services", "version", "volumes", "networks"];
 
-/// The service keys read. Every other key refuses the recipe.
+/// The service keys read. Every other key refuses the recipe. Not
+/// `restart`: a container that Docker restarts outlives the recipe's Stop
+/// and the app.
 const SERVICE_KEYS: &[&str] = &[
     "image",
     "build",
@@ -352,7 +356,6 @@ const SERVICE_KEYS: &[&str] = &[
     "ports",
     "expose",
     "depends_on",
-    "restart",
     "healthcheck",
     "volumes",
     "working_dir",
@@ -647,17 +650,16 @@ pub fn plan_of(file: &str, text: &str, plan: &mut Plan) -> Result<(), String> {
     Ok(())
 }
 
-/// Why a compose `.env` stops the recipe, or `None`: it sets a variable
-/// that changes which files, project or daemon compose uses. Only the
-/// variable's name is said; the file's content is never shown. Pure.
+/// Why a compose `.env` stops the recipe, or `None`: `COMPOSE_` or
+/// `DOCKER_` appears in it, anywhere, in any case. Such a variable changes
+/// which files, project or daemon compose uses, and Octopush doesn't parse
+/// the file to tell a setting from a comment or a value (an `export` and a
+/// tab, a quoted name, a continued line): it fails closed. Nothing of the
+/// file is shown. Pure.
 pub fn env_refusal(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim_start();
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-        let name: String = line.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        (name.starts_with("COMPOSE_") || name.starts_with("DOCKER_"))
-            .then(|| format!(".env sets {name}, which changes what docker compose reads or where it runs"))
-    })
+    let upper = text.to_ascii_uppercase();
+    (upper.contains("COMPOSE_") || upper.contains("DOCKER_"))
+        .then(|| ".env mentions COMPOSE_ or DOCKER_, and such a variable changes what docker compose reads or where it runs".to_string())
 }
 
 /// Whether `dir` holds a compose file `docker compose up` would read.
@@ -841,7 +843,7 @@ mod tests {
             "    command: |\n      echo \"a: b\" && *x &y\n      nginx",
             "    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 5s",
             "    volumes:\n      - ./site:/usr/share/nginx/html:ro\n      - cache:/cache\n      - /tmp/anonymous\n      - type: bind\n        source: ./conf\n        target: /etc/conf",
-            "    depends_on:\n    - db\n    restart: unless-stopped",
+            "    depends_on:\n    - db\n    stop_signal: SIGINT",
             "    x-note: anything",
             "    environment:\n      - A=b\n      - C=${D}",
             "    build:\n      context: ./api\n      dockerfile: Dockerfile.dev\n      args:\n        A: b",
@@ -850,6 +852,8 @@ mod tests {
         }
         for (body, why) in [
             ("    privileged: true", "a key Octopush doesn't read (privileged)"),
+            ("    restart: always", "(restart)"),
+            ("    restart: unless-stopped", "(restart)"),
             ("    network_mode: host", "(network_mode)"),
             ("    pid: host", "(pid)"),
             ("    ipc: host", "(ipc)"),
@@ -882,6 +886,8 @@ mod tests {
         }
         for (text, why) in [
             ("include:\n  - other.yaml\nservices:\n  web:\n    image: nginx\n", "(include)"),
+            // A project name would retarget another project's containers and volumes.
+            ("name: someone-elses-project\nservices:\n  web:\n    image: nginx\n", "the file has a key Octopush doesn't read (name)"),
             ("secrets:\n  key:\n    file: /etc/key\nservices: {}\n", "(secrets)"),
             ("services:\n  web:\n    image: nginx\nnetworks:\n  default:\n    name: host\n    external: true\n", "(name)"),
             ("services:\n  web:\n    image: nginx\nnetworks:\n  lan:\n    driver: macvlan\n", "(driver)"),
@@ -952,11 +958,14 @@ mod tests {
         // A .env that redirects compose: named by its variable, never shown.
         write(".env", "TOKEN=s3cret\nexport COMPOSE_FILE=other.yaml\n");
         let why = read(ws.path()).unwrap_err();
-        assert!(why.contains(".env sets COMPOSE_FILE") && !why.contains("s3cret") && !why.contains("other.yaml"), "{why}");
+        assert!(why.contains(".env mentions COMPOSE_ or DOCKER_") && !why.contains("s3cret") && !why.contains("other.yaml"), "{why}");
         write(".env", "TOKEN=s3cret\n");
         assert!(read(ws.path()).is_ok());
-        assert_eq!(env_refusal("  DOCKER_HOST=tcp://x\n").as_deref(), Some(".env sets DOCKER_HOST, which changes what docker compose reads or where it runs"));
-        assert_eq!(env_refusal("# COMPOSE_FILE=x\nMY_COMPOSE_FILE=x\n"), None);
+        // However it is written: a tab after export, quotes, a comment, another case.
+        for text in ["export\tCOMPOSE_FILE=other.yaml\n", "  DOCKER_HOST=tcp://x\n", "export  'COMPOSE_PROFILES'=x\n", "A=b \\\nCOMPOSE_FILE=x\n", "# COMPOSE_FILE=x\n", "compose_file=x\n", "A=${DOCKER_HOST}\n"] {
+            assert!(env_refusal(text).is_some(), "{text:?}");
+        }
+        assert_eq!(env_refusal("TOKEN=abc\nPORT=3000\n"), None);
         // A mount reached through a link would leave the folder.
         let outside = tempfile::TempDir::new().unwrap();
         std::os::unix::fs::symlink(outside.path(), ws.path().join("site")).unwrap();

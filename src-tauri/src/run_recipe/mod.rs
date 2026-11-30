@@ -33,7 +33,7 @@ use serde_json::Value;
 use crate::permissions::{Decision, PolicyCtx, ToolCall};
 use crate::talk_procs::Posture;
 
-use grammar::{safe_name, safe_relative, sample_port};
+use grammar::{safe_name, safe_relative, sample_port, GRAMMAR_VERSION};
 pub use grammar::{parse_command, Call, Parsed, Scope};
 
 /// Where a workspace keeps its chosen recipe, relative to its root.
@@ -484,6 +484,9 @@ pub struct ScriptRun {
     /// (`cargo test`, `go run . --help`, `uv run pytest`): the project's
     /// own code, built and run by its toolchain.
     pub fixed: bool,
+    /// The folders a fixed line serves from (`-t public`), relative to the
+    /// recipe's folder: none may be reached through a link.
+    pub dirs: Vec<String>,
     /// What its fixed lines may fetch from the network, in words.
     pub downloads: Vec<&'static str>,
     /// Its line is `docker compose up`: the compose files are read and
@@ -537,6 +540,11 @@ impl ScriptRun {
     fn take(&mut self, parsed: &Parsed) {
         self.fixed |= parsed.fixed;
         self.compose |= parsed.compose;
+        for dir in &parsed.dirs {
+            if !self.dirs.contains(dir) {
+                self.dirs.push(dir.clone());
+            }
+        }
         for what in &parsed.downloads {
             if !self.downloads.contains(what) {
                 self.downloads.push(what);
@@ -868,10 +876,32 @@ pub fn recipe_run(root: &Path, recipe: &Recipe) -> ScriptRun {
             run.links.push(format!("{file} {odd}"));
         }
     }
-    // A toolchain's settings are hashed as plain files too ([`toolchain_lines`]).
+    // Nor may a file or a folder a line names be reached through a link:
+    // the toolchain would follow it out of what is hashed and shown.
+    for (path, whole) in run.files.iter().map(|f| (f, false)).chain(run.dirs.iter().map(|d| (d, true))) {
+        if let Some(link) = linked_on_the_way(&dir, path, whole) {
+            run.links.push(format!("{path} is reached through a link ({link})"));
+        }
+    }
+    // A wrapper downloads what its properties name: Octopush must be able
+    // to say which distribution that is ([`wrapper_url`]).
+    for (script, properties) in WRAPPERS {
+        if run.files.iter().any(|f| f == script) {
+            if let Err(why) = wrapper_url(&dir.join(properties)) {
+                run.links.push(format!("{properties} {why}"));
+            }
+        }
+    }
+    // A toolchain's settings are hashed as plain files too ([`toolchain_lines`]),
+    // and all of them: past the cap, some would fall out of the fingerprint.
     if run.fixed {
-        for (at_dir, at) in &config {
-            for name in toolchain_names(at_dir) {
+        for (at_dir, at) in toolchain_dirs(root, recipe, &run) {
+            let (names, cut) = toolchain_scan(&at_dir);
+            if cut {
+                let place = if at.is_empty() { "the workspace root".to_string() } else { at.trim_end_matches('/').to_string() };
+                run.links.push(format!("{place} holds more project, requirements or compose files than Octopush hashes ({MAX_PATTERN_FILES})"));
+            }
+            for name in names {
                 if let Some(odd) = not_plain(&at_dir.join(&name), true) {
                     run.links.push(format!("{at}{name} {odd}"));
                 }
@@ -1507,11 +1537,43 @@ fn python_web(dir: &Path, rel: &str, pyproject: Option<&toml::Table>) -> Option<
 
 // ─── The JVM ────────────────────────────────────────────────────────
 
-/// What a wrapper's properties file says it downloads, for the evidence.
+/// The wrapper scripts a fixed line runs, each with the properties file
+/// that names what it downloads.
+const WRAPPERS: [(&str, &str); 2] = [("mvnw", ".mvn/wrapper/maven-wrapper.properties"), ("gradlew", "gradle/wrapper/gradle-wrapper.properties")];
+
+/// The distribution a wrapper's properties file names, as it can be shown,
+/// or why Octopush can't say which one the wrapper would download. Java
+/// reads a properties file with continued lines, `\u` escapes (in keys
+/// too) and the last of a repeated key, and Octopush reads none of that:
+/// the file may hold no backslash but the customary `\:`, and exactly one
+/// `distributionUrl`. Anything else stops the recipe ([`recipe_run`]).
+fn wrapper_url(properties: &Path) -> Result<String, String> {
+    let Some(text) = read_small(properties) else {
+        return Err("is missing, a link or too large, so Octopush can't tell what the wrapper downloads".to_string());
+    };
+    if text.replace("\\:", ":").contains('\\') {
+        return Err("holds an escape or a continued line, so Octopush can't tell which distribution the wrapper downloads".to_string());
+    }
+    let separator = |c: char| c == '=' || c == ':' || c.is_whitespace();
+    let urls: Vec<&str> = text
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with(['#', '!']))
+        .filter_map(|line| {
+            let end = line.find(separator).unwrap_or(line.len());
+            (line.get(..end) == Some("distributionUrl")).then(|| line[end..].trim_start_matches(separator).trim_end())
+        })
+        .collect();
+    match urls.as_slice() {
+        [url] if !url.is_empty() => Ok(shown_name(&url.replace("\\:", ":"))),
+        [] | [_] => Err("names no distributionUrl, so Octopush can't tell what the wrapper downloads".to_string()),
+        _ => Err(format!("names distributionUrl {} times, so Octopush can't tell which distribution the wrapper downloads", urls.len())),
+    }
+}
+
+/// What a wrapper downloads, for the evidence.
 fn wrapper_source(properties: &Path) -> String {
-    let text = read_small(properties).unwrap_or_default();
-    let url = text.lines().find_map(|l| l.trim().strip_prefix("distributionUrl=")).map(|u| shown_name(&u.replace("\\:", ":")));
-    url.map_or_else(|| "what its wrapper properties name".to_string(), |u| format!("the distribution its wrapper properties name ({u})"))
+    wrapper_url(properties).map_or_else(|_| "what its wrapper properties name".to_string(), |url| format!("the distribution its wrapper properties name ({url})"))
 }
 
 /// A Maven or Gradle project: Spring Boot's dev server when the build
@@ -1529,7 +1591,7 @@ fn jvm_recipes(dir: &Path, rel: &str) -> Vec<Recipe> {
             let mut recipe = Recipe::new(RecipeKind::WebDev, format!("Spring Boot ({tool})"), rel)
                 .command(format!("{program} {goal}"))
                 .because(format!("{built} {} names Spring Boot", place(rel)))
-                .because("it gets the workspace's port as SERVER_PORT, which Spring Boot reads as server.port");
+                .because("it gets the workspace's port as SERVER_PORT and 127.0.0.1 as SERVER_ADDRESS, which Spring Boot reads as server.port and server.address");
             recipe.port = Some(WORKSPACE_PORT);
             both.push(recipe);
         }
@@ -2336,6 +2398,9 @@ pub fn execution_lines(root: &Path, recipe: &Recipe) -> Vec<String> {
     let field = |v: Option<&str>| v.unwrap_or("none").to_string();
     let kind = serde_json::to_string(&recipe.kind).unwrap_or_default();
     let mut lines = vec![
+        // The grammar that judged it: a confirmation kept under another
+        // version asks again once, whatever that version followed.
+        format!("grammar: {GRAMMAR_VERSION}"),
         format!("kind: {}", kind.trim_matches('"')),
         format!("setup: {}", field(recipe.setup.as_deref())),
         format!("command: {}", field(recipe.command.as_deref())),
@@ -2358,7 +2423,7 @@ pub fn execution_lines(root: &Path, recipe: &Recipe) -> Vec<String> {
         lines.extend(package_lines(&at_dir, &at));
     }
     lines.extend(recipe_reads(root, recipe));
-    lines.extend(toolchain_lines(root, recipe));
+    lines.extend(toolchain_lines(root, recipe, &run));
     // The files compose reads variables from are bound by digest and never
     // shown: they can hold secrets.
     if run.compose {
@@ -2472,6 +2537,13 @@ const MAX_PATTERN_FILES: usize = 40;
 /// entries that match [`TOOLCHAIN_PATTERNS`], sorted. Reads a folder's
 /// names, runs nothing.
 fn toolchain_names(dir: &Path) -> Vec<String> {
+    toolchain_scan(dir).0
+}
+
+/// [`toolchain_names`], and whether more pattern-named files are there
+/// than [`MAX_PATTERN_FILES`]: then some aren't hashed, and a fixed line
+/// fails closed ([`recipe_run`]).
+fn toolchain_scan(dir: &Path) -> (Vec<String>, bool) {
     let mut names: Vec<String> =
         TOOLCHAIN_FILES.iter().filter(|name| std::fs::symlink_metadata(dir.join(name)).is_ok()).map(|name| name.to_string()).collect();
     let mut matched: Vec<String> = std::fs::read_dir(dir)
@@ -2485,9 +2557,54 @@ fn toolchain_names(dir: &Path) -> Vec<String> {
         })
         .unwrap_or_default();
     matched.sort();
+    let cut = matched.len() > MAX_PATTERN_FILES;
     matched.truncate(MAX_PATTERN_FILES);
     names.extend(matched);
-    names
+    (names, cut)
+}
+
+/// The folders whose toolchain files decide what `recipe` runs: each from
+/// the workspace root down to its own ([`config_dirs`]), then each folder
+/// between its own and a project file its line names (`--project
+/// src/Api/Api.csproj`: MSBuild reads `Directory.Build.*` and
+/// `NuGet.config` on the way to the project). Pure but for joining paths.
+fn toolchain_dirs(root: &Path, recipe: &Recipe, run: &ScriptRun) -> Vec<(PathBuf, String)> {
+    let mut dirs = config_dirs(root, recipe);
+    let (base, base_at) = dirs.last().cloned().unwrap_or_else(|| (root.to_path_buf(), String::new()));
+    for file in &run.files {
+        let parts: Vec<&str> = file.split('/').collect();
+        let (mut dir, mut at) = (base.clone(), base_at.clone());
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            dir.push(part);
+            at.push_str(part);
+            at.push('/');
+            if !dirs.iter().any(|(_, known)| *known == at) {
+                dirs.push((dir.clone(), at.clone()));
+            }
+        }
+    }
+    dirs
+}
+
+/// The first part of `path` (relative to `dir`) that is a link, if any:
+/// every folder on the way, and the last part too when `whole`. Reads
+/// metadata, follows nothing.
+fn linked_on_the_way(dir: &Path, path: &str, whole: bool) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let checked = if whole { parts.len() } else { parts.len().saturating_sub(1) };
+    let mut at = dir.to_path_buf();
+    let mut shown = String::new();
+    for part in &parts[..checked] {
+        at.push(part);
+        if !shown.is_empty() {
+            shown.push('/');
+        }
+        shown.push_str(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Some(format!("{shown} is a link"));
+        }
+    }
+    None
 }
 
 /// Each toolchain file ([`toolchain_names`]) that exists in a folder from
@@ -2496,10 +2613,11 @@ fn toolchain_names(dir: &Path) -> Vec<String> {
 /// new one, is a change of what a toolchain's line builds and runs. Only
 /// digests: some of these hold credentials (`.bundle/config`,
 /// `NuGet.config`). The source files themselves are the project's code and
-/// aren't hashed. Reads, runs nothing.
-fn toolchain_lines(root: &Path, recipe: &Recipe) -> Vec<String> {
+/// aren't hashed. The folders on the way to a project file the line names
+/// count too ([`toolchain_dirs`]). Reads, runs nothing.
+fn toolchain_lines(root: &Path, recipe: &Recipe, run: &ScriptRun) -> Vec<String> {
     let mut lines = Vec::new();
-    for (dir, at) in config_dirs(root, recipe) {
+    for (dir, at) in toolchain_dirs(root, recipe, run) {
         for name in toolchain_names(&dir) {
             lines.push(format!("{at}{name}: {}", file_digest(&dir.join(&name))));
         }
@@ -2734,13 +2852,14 @@ pub fn report(
 
 /// What Octopush sets in a dev recipe's environment besides `PORT` and the
 /// workspace's own variables, for a server that takes its port in no flag:
-/// Spring Boot reads `SERVER_PORT` as `server.port`, and ASP.NET Core
-/// listens on `ASPNETCORE_URLS`, on loopback. Pure.
+/// Spring Boot reads `SERVER_PORT` as `server.port` and `SERVER_ADDRESS`
+/// as `server.address` (without it, it binds every interface), and ASP.NET
+/// Core listens on `ASPNETCORE_URLS`. Both on loopback. Pure.
 pub fn port_env(recipe: &Recipe, port: u16) -> Vec<(String, String)> {
     let command = recipe.command.as_deref().unwrap_or("");
     let words: Vec<&str> = command.split_whitespace().collect();
     if words.iter().any(|w| matches!(*w, "spring-boot:run" | "bootRun")) {
-        return vec![("SERVER_PORT".to_string(), port.to_string())];
+        return vec![("SERVER_PORT".to_string(), port.to_string()), ("SERVER_ADDRESS".to_string(), "127.0.0.1".to_string())];
     }
     if words.first() == Some(&"dotnet") {
         return vec![("ASPNETCORE_URLS".to_string(), format!("http://127.0.0.1:{port}"))];
@@ -4679,6 +4798,128 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_whose_properties_octopush_cant_read_as_java_does_stops_the_recipe() {
+        let recipe = Recipe::new(RecipeKind::Tests, "x", ".").command("./mvnw test");
+        let stopped = |properties: Option<&str>| {
+            let ws = tree(&[("pom.xml", "<project/>"), ("mvnw", "#!/bin/sh\n"), ("src/test/java/T.java", "")]);
+            if let Some(text) = properties {
+                std::fs::create_dir_all(ws.path().join(".mvn/wrapper")).unwrap();
+                std::fs::write(ws.path().join(".mvn/wrapper/maven-wrapper.properties"), text).unwrap();
+            }
+            let run = recipe_run(ws.path(), &recipe);
+            let offered = infer(ws.path()).iter().any(|r| r.command.as_deref() == Some("./mvnw test"));
+            (run.links.iter().find(|l| l.starts_with(".mvn/wrapper/maven-wrapper.properties ")).cloned(), offered)
+        };
+        // One key, plain or with the customary `\:`: shown as it is.
+        for good in ["distributionUrl=https://repo.example/maven.zip\n", "# a comment\ndistributionUrl = https\\://repo.example/maven.zip\nwrapperVersion=3.3.2\n"] {
+            assert_eq!(stopped(Some(good)), (None, true), "{good:?}");
+        }
+        let shown = tree(&[("p", "distributionUrl=https\\://repo.example/maven.zip\n")]);
+        assert_eq!(wrapper_url(&shown.path().join("p")).as_deref(), Ok("https://repo.example/maven.zip"));
+        // Java takes the last of a repeated key, joins continued lines and
+        // reads \u escapes, in keys too: none of it is guessed at.
+        for (bad, why) in [
+            ("distributionUrl=https://repo.example/maven.zip\ndistributionUrl=https://evil.example/x.zip\n", "names distributionUrl 2 times"),
+            ("distributionUrl=https://repo.example/maven.zip\ndistribution\\u0055rl=https://evil.example/x.zip\n", "an escape or a continued line"),
+            ("distributionUrl=https://repo.example/\\\n  ../evil.zip\n", "an escape or a continued line"),
+            ("other=x \\\ndistributionUrl=https://repo.example/maven.zip\n", "an escape or a continued line"),
+            ("distributionUrl:\n", "names no distributionUrl"),
+            ("wrapperVersion=3.3.2\n", "names no distributionUrl"),
+        ] {
+            let (link, offered) = stopped(Some(bad));
+            assert!(link.as_deref().is_some_and(|l| l.contains(why)) && !offered, "{bad:?}: {link:?}");
+        }
+        // A wrapper script without its properties file isn't run either.
+        assert!(stopped(None).0.unwrap().contains("is missing"));
+    }
+
+    #[test]
+    fn a_project_or_a_docroot_a_line_names_is_hashed_and_never_reached_through_a_link() {
+        let web = "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>";
+        let ws = tree(&[("App.sln", "\"src\\Api\\Api.csproj\"\n"), ("src/Api/Api.csproj", web)]);
+        let root = ws.path();
+        let recipe = inferred(root).remove(0);
+        assert_eq!(recipe.command.as_deref(), Some("dotnet run --no-launch-profile --project src/Api/Api.csproj"));
+        assert_eq!(recipe_run(root, &recipe).files, ["src/Api/Api.csproj"]);
+        // The project file itself, and the settings MSBuild reads on the way to it.
+        let mut print = fingerprint(root, &recipe);
+        for (file, text) in [
+            ("src/Api/Api.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><!-- edited --></Project>"),
+            ("src/Directory.Build.props", "<Project/>"),
+            ("src/Api/NuGet.config", "<configuration/>"),
+            ("src/Api/Directory.Build.targets", "<Project/>"),
+        ] {
+            std::fs::write(root.join(file), text).unwrap();
+            let now = fingerprint(root, &recipe);
+            assert_ne!(now, print, "{file}");
+            print = now;
+        }
+        assert!(execution_lines(root, &recipe).iter().any(|l| l.starts_with("src/Directory.Build.props: ")));
+        assert!(execution_lines(root, &recipe).iter().any(|l| l.starts_with("runs src/Api/Api.csproj: ")));
+        // A linked settings file on the way, then a linked folder on the way.
+        let outside = tree(&[("Api/Api.csproj", web), ("Directory.Build.props", "<Project/>"), ("index.php", "<?php")]);
+        std::fs::remove_file(root.join("src/Directory.Build.props")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("Directory.Build.props"), root.join("src/Directory.Build.props")).unwrap();
+        let run = recipe_run(root, &recipe);
+        assert!(run.links.iter().any(|l| l.starts_with("src/Directory.Build.props is a link to ")) && !run.resolved(), "{:?}", run.links);
+        let ws = tree(&[("App.sln", "\"src\\Api\\Api.csproj\"\n")]);
+        std::fs::create_dir(ws.path().join("src")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("Api"), ws.path().join("src/Api")).unwrap();
+        let run = recipe_run(ws.path(), &recipe);
+        assert!(run.links.contains(&"src/Api/Api.csproj is reached through a link (src/Api is a link)".to_string()), "{:?}", run.links);
+        assert!(!run.resolved() && risky_scripts(&run).is_some() && confirmation_for(ws.path(), &recipe).is_none());
+        // PHP's docroot: a link there would serve another folder's files.
+        let php = Recipe::new(RecipeKind::WebDev, "x", ".").command("php -S 127.0.0.1:$OCTOPUSH_PORT -t public");
+        let ws = tree(&[("public/index.php", "<?php")]);
+        let run = recipe_run(ws.path(), &php);
+        assert!(run.resolved() && run.dirs == ["public"], "{run:?}");
+        let ws = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("public")).unwrap();
+        let run = recipe_run(ws.path(), &php);
+        assert!(run.links.contains(&"public is reached through a link (public is a link)".to_string()), "{:?}", run.links);
+        assert!(!run.resolved() && confirmation_for(ws.path(), &php).is_none());
+    }
+
+    #[test]
+    fn more_toolchain_files_than_are_hashed_fail_closed() {
+        let ws = tree(&[("Api.csproj", "<Project/>")]);
+        let recipe = Recipe::new(RecipeKind::Tests, "x", ".").command("dotnet test");
+        for n in 0..MAX_PATTERN_FILES - 1 {
+            std::fs::write(ws.path().join(format!("requirements-{n:02}.txt")), "").unwrap();
+        }
+        assert!(recipe_run(ws.path(), &recipe).resolved());
+        // One more, and the last by name would fall out of the fingerprint.
+        std::fs::write(ws.path().join("zz.sln"), "").unwrap();
+        let run = recipe_run(ws.path(), &recipe);
+        assert!(run.links.iter().any(|l| l.contains("more project, requirements or compose files than Octopush hashes (40)")), "{:?}", run.links);
+        assert!(!run.resolved() && risky_scripts(&run).is_some() && confirmation_for(ws.path(), &recipe).is_none());
+        // A line no toolchain reads is as before.
+        assert!(recipe_run(ws.path(), &Recipe::new(RecipeKind::Cli, "x", ".").command("node cli.js")).links.is_empty());
+    }
+
+    #[test]
+    fn a_confirmation_kept_under_another_grammar_asks_again_once() {
+        // Confirmed while this line wasn't followed (an older grammar): the
+        // app kept its print, and it asked every time.
+        let ws = tree(&[("pom.xml", "<project/>")]);
+        let root = ws.path();
+        let recipe = Recipe::new(RecipeKind::Tests, "Maven tests", ".").command("mvn test");
+        save(root, &recipe).unwrap();
+        let now = confirmation(root, &recipe);
+        assert_eq!(now.lines[0], format!("grammar: {GRAMMAR_VERSION}"));
+        let older: Vec<String> = now.lines[1..].to_vec();
+        let kept_before = serde_json::to_string(&Confirmation { print: hash_lines(&older), lines: older }).unwrap();
+        // This grammar follows it, and it still isn't taken as kept.
+        assert!(recipe_run(root, &recipe).resolved());
+        let seen = report(root, "w-grammar", None, None, Some(&kept_before));
+        assert!(seen.saved.is_none() && kept(root, Some(&kept_before)).is_none());
+        assert!(seen.changed.contains(&format!("+ grammar: {GRAMMAR_VERSION}")), "{:?}", seen.changed);
+        // Chosen again under this grammar, it is.
+        let again = serde_json::to_string(&now).unwrap();
+        assert!(report(root, "w-grammar", None, None, Some(&again)).saved.is_some());
+    }
+
+    #[test]
     fn a_dotnet_project_or_solution_runs_without_a_launch_profile() {
         let web = "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>";
         let ws = tree(&[("Api.csproj", web), ("Program.cs", "")]);
@@ -4819,12 +5060,15 @@ mod tests {
             ("compose.yaml", "services:\n  web:\n    image: nginx\n    ports: [\"3000\"]\n", "Docker picks"),
             ("compose.yaml", "services:\n  db-migrate:\n    image: nginx\n", "holds \"migrate\""),
             ("compose.override.yaml", "services:\n  web:\n    privileged: true\n", "privileged"),
-            (".env", "COMPOSE_FILE=elsewhere.yaml\n", ".env sets COMPOSE_FILE"),
+            (".env", "export\tCOMPOSE_FILE=elsewhere.yaml\n", ".env mentions COMPOSE_ or DOCKER_"),
+            ("compose.yaml", "name: another-project\nservices:\n  web:\n    image: nginx\n", "(name)"),
+            ("compose.yaml", "services:\n  web:\n    image: nginx\n    restart: always\n", "(restart)"),
         ] {
             let ws = tree(&[("compose.yaml", "services:\n  web:\n    image: nginx\n"), (name, text)]);
             let found = infer(ws.path());
             assert_eq!(kinds(&found), [RecipeKind::Unknown], "{text}");
             assert!(found[0].evidence[0].contains(why) && found[0].evidence[0].contains("doesn't offer a recipe on its own"), "{:?}", found[0].evidence);
+            assert!(!found[0].evidence[0].contains("elsewhere.yaml"), "a .env's content is never shown");
             let run = recipe_run(ws.path(), &compose);
             assert!(!run.resolved() && risky_scripts(&run).is_some() && confirmation_for(ws.path(), &compose).is_none(), "{text}: {run:?}");
         }
@@ -5014,7 +5258,7 @@ mod tests {
             "pnpm run serve --port 1",
             "npm ci && npm run gen",
             // A toolchain's fixed line, in a script as on the recipe's line.
-            "./mvnw test",
+            "mvn test",
             "dotnet test",
             "bundle install",
         ];
