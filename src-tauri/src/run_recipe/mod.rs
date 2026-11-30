@@ -1461,7 +1461,8 @@ fn python_web(dir: &Path, rel: &str, pyproject: Option<&toml::Table>) -> Option<
     let entry = |files: &[&str], classes: &[&str]| -> Option<(String, String)> {
         files.iter().find_map(|file| {
             let name = python_app(&read_small(&dir.join(file))?, classes)?;
-            Some((file.trim_end_matches(".py").replace('/', "."), name))
+            // A name that says it does more than serve is never carried into a line.
+            (risky(&name).is_none()).then(|| (file.trim_end_matches(".py").replace('/', "."), name))
         })
     };
     let (label, line, why) = if has("django") && is_file(&dir.join("manage.py")) {
@@ -1477,9 +1478,6 @@ fn python_web(dir: &Path, rel: &str, pyproject: Option<&toml::Table>) -> Option<
     } else {
         return None;
     };
-    if risky(&line).is_some() {
-        return None;
-    }
     let mut recipe = Recipe::new(RecipeKind::WebDev, label, rel).command(line).because(why);
     recipe.port = Some(WORKSPACE_PORT);
     recipe.evidence.push("it listens on 127.0.0.1, on the workspace's port".to_string());
@@ -4743,6 +4741,9 @@ mod tests {
         assert_eq!(kinds(&inferred(ws.path())), [RecipeKind::Unknown]);
         assert_eq!(python_app("x = 1\napi = FastAPI(title=\"x\")\n", &["FastAPI"]).as_deref(), Some("api"));
         assert_eq!(python_app("a.b = FastAPI()\nrm -rf = FastAPI()\n", &["FastAPI"]), None);
+        // An app whose name holds a risky word isn't carried into a line.
+        let ws = tree(&[("requirements.txt", "fastapi\nuvicorn\n"), ("main.py", "deploy = FastAPI()\n")]);
+        assert_eq!(kinds(&inferred(ws.path())), [RecipeKind::Unknown]);
     }
 
     #[test]

@@ -913,11 +913,12 @@ mod tests {
             ("services:\n  web:\n    image: nginx\n   ports: [\"1:1\"]\n", "indentation Octopush can't follow"),
             ("services:\n  web:\n    ? complex\n    : value\n", "no key: value"),
             ("services:\n  web:\n    image: nginx\n    ports:\n      - \"8080:80\" extra\n", "text after a closing quote"),
-            ("\u{feff}services: {}\n", "a byte-order mark"),
         ] {
             let refused = plan(text).unwrap_err();
             assert!(refused.contains(why), "{text:?}: {refused}");
         }
+        assert_eq!(parse_yaml("\u{feff}services: {}\n"), Err("a byte-order mark".to_string()));
+        assert!(plan("\u{feff}services: {}\n").is_err());
         // A character that can hide what the file says.
         assert!(plan("services:\n  web:\n    image: nginx\u{202e}\n").unwrap_err().contains("can hide what it says"));
         // What is read, is read as written.
