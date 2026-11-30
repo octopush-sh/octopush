@@ -6,7 +6,7 @@
 
 import type { Run, RunStage } from "./ipc";
 import { formatUsd } from "./cost";
-import { recipeChoices, recipeOrigin, sameRecipe, type RecipeKind, type RecipeReport, type RunRecipe } from "./runRecipe";
+import { downloadsFirst, recipeChoices, recipeOrigin, sameRecipe, type RecipeKind, type RecipeReport, type RunRecipe } from "./runRecipe";
 
 /** The recipe the card offers: the dialog's first choice (the one chosen in
  *  Octopush, else the one the project's template promised (#1320), else the
@@ -21,11 +21,14 @@ export function primaryRecipe(report: RecipeReport | null): RunRecipe | null {
  * the one the user chose in Octopush and nothing it runs changed since
  * (`report.saved`), `automatic` for a static page, which runs no command (the
  * read-only loopback preview). `null` sends it through the "Open it" dialog,
- * with every script and setting shown. A repo's suggestion is never either.
+ * with every script and setting shown. A repo's suggestion is never either,
+ * and neither is a recipe that downloads, kept or not.
  */
 export function oneClick(recipe: RunRecipe | null, report: RecipeReport | null): "kept" | "automatic" | null {
   if (!recipe || !report || recipe.kind === "unknown") return null;
   if (recipeOrigin(recipe, report) === "suggested") return null;
+  // A recipe that downloads shows its confirm step every time (#1314).
+  if (downloadsFirst(recipe)) return null;
   if (report.saved && sameRecipe(recipe, report.saved)) return "kept";
   if (recipe.kind === "static") return "automatic";
   return null;

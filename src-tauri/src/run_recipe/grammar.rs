@@ -16,8 +16,9 @@
 //!    It runs the project's own code, and the recipe says so.
 //! 3. **An interpreter on one project file**: `node <file>`, or
 //!    `tsx [watch] <file>` when `tsx` is declared. The file is hashed.
-//! 4. **A fixed line** ([`fixed_line`]): the Rust, Go and Python lines
-//!    inference writes (`cargo test`, `go run . --help`, `uv sync`…).
+//! 4. **A fixed line** ([`fixed_line`]): the lines inference writes for a
+//!    toolchain, word for word (`cargo test`, `go run . --help`, `uv sync`,
+//!    `./mvnw spring-boot:run`, `dotnet test`, `docker compose up`…).
 //!
 //! Std only, pure: it reads no file and runs nothing.
 
@@ -57,9 +58,19 @@ pub struct Parsed {
     pub files: Vec<String>,
     /// The declared tools it starts. They run the project's own code.
     pub tools: Vec<String>,
-    /// It holds a fixed Rust, Go or Python line ([`fixed_line`]): the
-    /// project's own code, built and run by its toolchain.
+    /// It holds a toolchain's fixed line ([`fixed_line`]): the project's
+    /// own code, built and run by its toolchain.
     pub fixed: bool,
+    /// The folders a fixed line serves from (`php -S … -t public`), relative
+    /// to the folder: none may be reached through a link.
+    pub dirs: Vec<String>,
+    /// What its fixed lines may fetch from the network before or while
+    /// they run, in words ([`MAVEN`], [`DOCKER`]…). Such a recipe is never
+    /// run without its confirm step.
+    pub downloads: Vec<&'static str>,
+    /// It holds `docker compose up`: the compose files decide what runs and
+    /// which ports it publishes, and they are read and checked apart.
+    pub compose: bool,
 }
 
 /// The only characters a followed command may hold besides ASCII letters
@@ -87,7 +98,31 @@ pub const UNDECLARED: &str = "a call to a script its package.json doesn't declar
 pub const INSTALL_LOCAL: &str =
     "an install in a package with a dependency that isn't a plain registry version (a path, a link, an archive, an alias or a URL), whose own install scripts aren't shown";
 /// Why a line with the port placeholder out of place isn't followed.
-pub const PORT_FORM: &str = "the port placeholder anywhere but as the whole value of --port or -p, so what is shown isn't what would run";
+pub const PORT_FORM: &str =
+    "the port placeholder anywhere but as the whole value of --port or -p, the word after runserver, or the port of -S 127.0.0.1:, so what is shown isn't what would run";
+
+/// The version of this grammar. It is part of every recipe's fingerprint,
+/// so a confirmation kept under another version asks again once: a line
+/// confirmed while it wasn't followed never becomes kept, and one click,
+/// just because a newer grammar follows it. **Raise it whenever a form is
+/// added, removed or changed.**
+pub const GRAMMAR_VERSION: u32 = 2;
+
+/// What a fixed line may fetch, as the confirm step words it.
+pub const MAVEN: &str = "Maven plugins and the project's dependencies (and Maven itself through mvnw); your own ~/.m2 settings apply";
+pub const GRADLE: &str = "Gradle plugins and the project's dependencies (and Gradle itself through gradlew); your own ~/.gradle settings apply";
+pub const NUGET: &str = "NuGet packages (dotnet restores before it builds); your own NuGet settings apply";
+pub const UV: &str = "Python packages (uv syncs the project's environment before it runs)";
+pub const POETRY: &str = "Python packages (poetry install)";
+pub const PIP: &str = "Python packages (pip install), whose own setup code runs as they install";
+pub const GEMS: &str = "Ruby gems (bundle install evaluates the Gemfile, which is project code)";
+pub const COMPOSER: &str = "PHP packages (composer install), with composer.json's install scripts and plugins";
+pub const DOCKER: &str = "Docker images, and whatever a service's build fetches; your own Docker settings apply";
+
+/// The number that stands for the workspace's port while a line is judged
+/// ([`sample_port`]). A fixed line's port is this and nothing else, so it
+/// only ever carries the placeholder.
+const SAMPLE: &str = "1";
 /// Why an install with anything after it isn't followed.
 pub const INSTALL_ARGS: &str = "an install with arguments";
 /// Why a declared tool's command isn't followed.
@@ -146,17 +181,34 @@ const PORT_NAMES: [&str; 2] = ["$OCTOPUSH_PORT", "${OCTOPUSH_PORT}"];
 /// may stand only as the whole value of a port flag (`--port $OCTOPUSH_PORT`,
 /// `--port=$OCTOPUSH_PORT`, `-p $OCTOPUSH_PORT`), so the line judged and
 /// the line run differ in that number and nothing else: never in a script's
-/// name, a file or any other word. Anywhere else isn't followed. Pure.
+/// name, a file or any other word. Two tools take their port in no flag of
+/// that name, and their documented port argument counts as one, under the
+/// same rule: Django's `runserver <port>` (the whole word after `runserver`)
+/// and PHP's `-S 127.0.0.1:<port>` (the whole word after `-S`, the loopback
+/// address fixed). Anywhere else isn't followed. Pure.
 pub fn sample_port(line: &str) -> Result<String, &'static str> {
+    const LOOPBACK: &str = "127.0.0.1:";
     let mut out: Vec<&str> = Vec::new();
     let mut before = "";
     for word in line.split([' ', '\t']).filter(|w| !w.is_empty()) {
-        let value = word.strip_prefix("--port=").unwrap_or(word);
+        let (lead, value) = match word.strip_prefix("--port=") {
+            Some(value) => ("--port=", value),
+            None => word.strip_prefix(LOOPBACK).map_or(("", word), |value| (LOOPBACK, value)),
+        };
         if PORT_NAMES.contains(&value) {
-            if value == word && !matches!(before, "--port" | "-p") {
+            let placed = match lead {
+                "" => matches!(before, "--port" | "-p" | "runserver"),
+                LOOPBACK => before == "-S",
+                _ => true,
+            };
+            if !placed {
                 return Err(PORT_FORM);
             }
-            out.push(if value == word { "1" } else { "--port=1" });
+            out.push(match lead {
+                "" => SAMPLE,
+                LOOPBACK => "127.0.0.1:1",
+                _ => "--port=1",
+            });
         } else if PORT_NAMES.iter().any(|name| {
             // A longer name that starts the same (`$OCTOPUSH_PORT_COUNT`) is another variable.
             word.match_indices(name).any(|(at, _)| !word[at + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') || name.starts_with("${"))
@@ -207,8 +259,22 @@ pub fn parse_command(body: &str, scope: &Scope) -> Result<Parsed, &'static str> 
             "npm" | "pnpm" | "yarn" => package_manager(first, args, scope, &mut parsed)?,
             "node" => interpreter(args, &mut parsed)?,
             "tsx" if declares(scope, "tsx") => interpreter(args.strip_prefix(&["watch"]).unwrap_or(args), &mut parsed)?,
-            _ if fixed_line(&words) => parsed.fixed = true,
-            _ => declared_tool(first, args, scope, &mut parsed)?,
+            _ => match fixed_line(&words) {
+                Some(fixed) => {
+                    parsed.fixed = true;
+                    parsed.compose |= fixed.compose;
+                    if let Some(file) = fixed.file.filter(|file| !parsed.files.contains(file)) {
+                        parsed.files.push(file);
+                    }
+                    if let Some(dir) = fixed.dir.filter(|dir| !parsed.dirs.contains(dir)) {
+                        parsed.dirs.push(dir);
+                    }
+                    if let Some(what) = fixed.downloads.filter(|what| !parsed.downloads.contains(what)) {
+                        parsed.downloads.push(what);
+                    }
+                }
+                None => declared_tool(first, args, scope, &mut parsed)?,
+            },
         }
     }
     Ok(parsed)
@@ -384,29 +450,117 @@ fn declared_tool(first: &str, args: &[&str], scope: &Scope, parsed: &mut Parsed)
     Ok(())
 }
 
-/// Form 4: the lines inference writes for Rust, Go and Python projects,
-/// word for word (`name` a [`safe_name`]). A known test runner, a declared
-/// program's `--help`, or a Python setup. Pure.
-fn fixed_line(words: &[&str]) -> bool {
+/// What a fixed line is, besides followed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Fixed {
+    /// The project file it runs or builds from: the repo's own script
+    /// (`mvnw`, `gradlew`, `bin/rails`, `manage.py`) or the project a
+    /// `--project` names. Hashed whole like a file `node` is given, and
+    /// never reached through a link.
+    file: Option<String>,
+    /// The folder it serves from (`-t <dir>`): never reached through a link.
+    dir: Option<String>,
+    /// What it may fetch from the network.
+    downloads: Option<&'static str>,
+    /// It is `docker compose up`.
+    compose: bool,
+}
+
+impl Fixed {
+    const PLAIN: Fixed = Fixed { file: None, dir: None, downloads: None, compose: false };
+
+    fn fetches(what: &'static str) -> Fixed {
+        Fixed { downloads: Some(what), ..Fixed::PLAIN }
+    }
+
+    fn runs(self, file: &str) -> Fixed {
+        Fixed { file: Some(file.to_string()), ..self }
+    }
+}
+
+/// A Python module path as a command carries it: dotted identifiers. Pure.
+fn module_path(path: &str) -> bool {
+    path.len() <= 100
+        && path.split('.').all(|part| {
+            !part.is_empty() && !part.starts_with(|c: char| c.is_ascii_digit()) && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// A Python web server's line, after its runner (`uv run`, `poetry run`,
+/// or straight from `.venv/bin/`): Django's `manage.py runserver`, Flask's
+/// CLI or uvicorn, on loopback, on the workspace's port only. Pure.
+fn python_web(words: &[&str]) -> Option<Fixed> {
     match words {
+        ["python", "manage.py", "runserver", SAMPLE] => Some(Fixed::PLAIN.runs("manage.py")),
+        ["flask", "--app", module, "run", "--host", "127.0.0.1", "--port", SAMPLE] if module_path(module) => Some(Fixed::PLAIN),
+        ["uvicorn", app, "--host", "127.0.0.1", "--port", SAMPLE] => {
+            let (module, attr) = app.split_once(':')?;
+            (module_path(module) && module_path(attr) && !attr.contains('.')).then_some(Fixed::PLAIN)
+        }
+        _ => None,
+    }
+}
+
+/// Form 4: the lines inference writes for a toolchain, word for word
+/// (`name` a [`safe_name`]): a known test runner, a declared program's
+/// `--help`, a dev server on the workspace's port ([`SAMPLE`]: the
+/// placeholder, never another number), or a setup. Each says what it may
+/// fetch and which of the repo's own scripts it runs. Nothing else of
+/// these programs is followed: no other flag, goal, task, path or wrapper.
+/// Pure.
+fn fixed_line(words: &[&str]) -> Option<Fixed> {
+    let plain = |ok: bool| ok.then_some(Fixed::PLAIN);
+    match words {
+        // Rust and Go.
         ["cargo", "test"]
         | ["go", "test", "./..."]
-        | ["uv", "run", "pytest"]
-        | ["poetry", "run", "pytest"]
-        | [".venv/bin/python", "-m", "pytest"]
-        | ["python3", "-m", "pytest"]
         | ["go", "run", ".", "--help"]
         | ["go", "run", "main.go", "--help"]
         | ["cargo", "run", "--", "--help"]
-        | ["cargo", "run", "--quiet", "--", "--help"]
-        | ["uv", "sync"]
-        | ["poetry", "install"]
-        | ["python3", "-m", "venv", ".venv"]
-        | [".venv/bin/python", "-m", "pip", "install", "-e", "."] => true,
-        ["cargo", "run", "--bin", name, "--", "--help"] | ["cargo", "run", "--quiet", "--bin", name, "--", "--help"] => safe_name(name),
-        ["uv" | "poetry", "run", name, "--help"] => safe_name(name),
-        [program, "--help"] => program.strip_prefix(".venv/bin/").is_some_and(safe_name),
-        _ => false,
+        | ["cargo", "run", "--quiet", "--", "--help"] => Some(Fixed::PLAIN),
+        ["cargo", "run", "--bin", name, "--", "--help"] | ["cargo", "run", "--quiet", "--bin", name, "--", "--help"] => plain(safe_name(name)),
+        // Python: tests, a declared program's usage, setups.
+        ["poetry", "run", "pytest"] | [".venv/bin/python", "-m", "pytest"] | ["python3", "-m", "pytest"] | ["python3", "-m", "venv", ".venv"] => {
+            Some(Fixed::PLAIN)
+        }
+        ["uv", "run", "pytest"] | ["uv", "sync"] => Some(Fixed::fetches(UV)),
+        ["poetry", "install"] => Some(Fixed::fetches(POETRY)),
+        [".venv/bin/python", "-m", "pip", "install", "-e", "."] | [".venv/bin/python", "-m", "pip", "install", "-r", "requirements.txt"] => {
+            Some(Fixed::fetches(PIP))
+        }
+        ["uv", "run", name, "--help"] => safe_name(name).then_some(Fixed::fetches(UV)),
+        ["poetry", "run", name, "--help"] => plain(safe_name(name)),
+        [program, "--help"] => plain(program.strip_prefix(".venv/bin/").is_some_and(safe_name)),
+        // Python web servers, through the project's runner.
+        ["uv", "run", rest @ ..] => python_web(rest).map(|fixed| Fixed { downloads: Some(UV), ..fixed }),
+        ["poetry", "run", rest @ ..] => python_web(rest),
+        [program, rest @ ..] if program.starts_with(".venv/bin/") => {
+            let program = program.strip_prefix(".venv/bin/")?;
+            python_web(&[&[program][..], rest].concat())
+        }
+        // The JVM. The wrappers are the repo's own scripts.
+        ["./mvnw", "spring-boot:run" | "test"] => Some(Fixed::fetches(MAVEN).runs("mvnw")),
+        ["mvn", "spring-boot:run" | "test"] => Some(Fixed::fetches(MAVEN)),
+        ["./gradlew", "--no-daemon", "bootRun" | "test"] => Some(Fixed::fetches(GRADLE).runs("gradlew")),
+        ["gradle", "--no-daemon", "bootRun" | "test"] => Some(Fixed::fetches(GRADLE)),
+        // .NET, never through a launch profile (it adds arguments and
+        // variables the line doesn't show).
+        ["dotnet", "test"] | ["dotnet", "run", "--no-launch-profile"] | ["dotnet", "run", "--no-launch-profile", "--", "--help"] => {
+            Some(Fixed::fetches(NUGET))
+        }
+        ["dotnet", "run", "--no-launch-profile", "--project", project] => {
+            let named = [".csproj", ".fsproj"].iter().any(|end| project.ends_with(end));
+            (named && safe_relative(project)).then(|| Fixed::fetches(NUGET).runs(project))
+        }
+        // Rails, PHP's built-in server, and their installs.
+        ["bin/rails", "server", "-b", "127.0.0.1", "-p", SAMPLE] => Some(Fixed::PLAIN.runs("bin/rails")),
+        ["bundle", "install"] => Some(Fixed::fetches(GEMS)),
+        ["php", "-S", "127.0.0.1:1"] => Some(Fixed::PLAIN),
+        ["php", "-S", "127.0.0.1:1", "-t", docroot] => safe_relative(docroot).then(|| Fixed { dir: Some(docroot.to_string()), ..Fixed::PLAIN }),
+        ["composer", "install"] => Some(Fixed::fetches(COMPOSER)),
+        // Docker Compose: its files are read and checked apart.
+        ["docker", "compose", "up"] => Some(Fixed { compose: true, ..Fixed::fetches(DOCKER) }),
+        _ => None,
     }
 }
 
@@ -469,18 +623,53 @@ mod tests {
         ] {
             assert_eq!(parse_command(line, &scope), Ok(Parsed { files: vec![file.to_string()], ..Parsed::default() }), "{line}");
         }
-        for fixed in [
-            "cargo test",
-            "go test ./...",
-            "go run . --help",
-            "cargo run --quiet --bin tool -- --help",
-            "uv run tool --help",
-            ".venv/bin/tool --help",
-            "python3 -m pytest",
-            "uv sync",
-            "python3 -m venv .venv && .venv/bin/python -m pip install -e .",
-        ] {
+        for fixed in ["cargo test", "go test ./...", "go run . --help", "cargo run --quiet --bin tool -- --help", ".venv/bin/tool --help", "python3 -m pytest", "poetry run tool --help"] {
             assert_eq!(parse_command(fixed, &scope), Ok(Parsed { fixed: true, ..Parsed::default() }), "{fixed}");
+        }
+        // Every fixed line, with the repo script it runs and what it may fetch.
+        for (fixed, file, downloads) in [
+            ("uv run tool --help", None, Some(UV)),
+            ("uv run pytest", None, Some(UV)),
+            ("uv sync", None, Some(UV)),
+            ("poetry install", None, Some(POETRY)),
+            ("python3 -m venv .venv && .venv/bin/python -m pip install -e .", None, Some(PIP)),
+            ("python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt", None, Some(PIP)),
+            ("./mvnw spring-boot:run", Some("mvnw"), Some(MAVEN)),
+            ("./mvnw test", Some("mvnw"), Some(MAVEN)),
+            ("mvn spring-boot:run", None, Some(MAVEN)),
+            ("mvn test", None, Some(MAVEN)),
+            ("./gradlew --no-daemon bootRun", Some("gradlew"), Some(GRADLE)),
+            ("./gradlew --no-daemon test", Some("gradlew"), Some(GRADLE)),
+            ("gradle --no-daemon bootRun", None, Some(GRADLE)),
+            ("gradle --no-daemon test", None, Some(GRADLE)),
+            ("dotnet run --no-launch-profile", None, Some(NUGET)),
+            ("dotnet run --no-launch-profile -- --help", None, Some(NUGET)),
+            ("dotnet run --no-launch-profile --project src/Api/Api.csproj", Some("src/Api/Api.csproj"), Some(NUGET)),
+            ("dotnet test", None, Some(NUGET)),
+            (".venv/bin/python manage.py runserver 1", Some("manage.py"), None),
+            ("poetry run python manage.py runserver 1", Some("manage.py"), None),
+            ("uv run python manage.py runserver 1", Some("manage.py"), Some(UV)),
+            (".venv/bin/flask --app app run --host 127.0.0.1 --port 1", None, None),
+            ("uv run flask --app pkg.web run --host 127.0.0.1 --port 1", None, Some(UV)),
+            (".venv/bin/uvicorn main:app --host 127.0.0.1 --port 1", None, None),
+            ("poetry run uvicorn app.main:api --host 127.0.0.1 --port 1", None, None),
+            ("bin/rails server -b 127.0.0.1 -p 1", Some("bin/rails"), None),
+            ("bundle install", None, Some(GEMS)),
+            ("php -S 127.0.0.1:1", None, None),
+            ("php -S 127.0.0.1:1 -t public", None, None),
+            ("composer install", None, Some(COMPOSER)),
+            ("docker compose up", None, Some(DOCKER)),
+        ] {
+            let expected = Parsed {
+                fixed: true,
+                files: file.iter().map(|f| f.to_string()).collect(),
+                downloads: downloads.into_iter().collect(),
+                compose: fixed == "docker compose up",
+                // The folder a line serves from is carried, to be checked for links.
+                dirs: fixed.strip_prefix("php -S 127.0.0.1:1 -t ").map(|dir| dir.to_string()).into_iter().collect(),
+                ..Parsed::default()
+            };
+            assert_eq!(parse_command(fixed, &scope), Ok(expected), "{fixed}");
         }
         assert_eq!(parse_command("", &scope), Ok(Parsed::default()));
         let mixed = parse_command("tsc -b && node tools/gen.js && npm run dev", &scope).unwrap();
@@ -604,6 +793,138 @@ mod tests {
             ("go run ./cmd/x --help", NOT_FOLLOWED),
             ("pytest", NOT_FOLLOWED),
             ("python3 -m pip install -e .", NOT_FOLLOWED),
+            // The new toolchains' lines: an extra flag, goal or task, another
+            // wrapper or path, a port that isn't the placeholder, another host.
+            ("mvnw spring-boot:run", NOT_FOLLOWED),
+            ("sh mvnw spring-boot:run", NOT_FOLLOWED),
+            ("sh ./mvnw test", NOT_FOLLOWED),
+            ("../mvnw test", NOT_FOLLOWED),
+            ("tools/mvnw test", NOT_FOLLOWED),
+            ("/usr/local/bin/mvn test", NOT_FOLLOWED),
+            ("./mvnw", NOT_FOLLOWED),
+            ("./mvnw -q test", NOT_FOLLOWED),
+            ("./mvnw test -DskipTests", NOT_FOLLOWED),
+            ("./mvnw -f other/pom.xml test", NOT_FOLLOWED),
+            ("./mvnw -s settings.xml spring-boot:run", NOT_FOLLOWED),
+            ("./mvnw spring-boot:run -Dspring-boot.run.arguments=--server.port=1", NOT_FOLLOWED),
+            ("./mvnw clean test", NOT_FOLLOWED),
+            ("./mvnw exec:exec", NOT_FOLLOWED),
+            ("mvn deploy", NOT_FOLLOWED),
+            ("mvn install", NOT_FOLLOWED),
+            ("mvn -q test", NOT_FOLLOWED),
+            ("mvnd test", NOT_FOLLOWED),
+            ("./gradlew bootRun", NOT_FOLLOWED),
+            ("./gradlew test", NOT_FOLLOWED),
+            ("gradle test", NOT_FOLLOWED),
+            ("./gradlew --no-daemon run", NOT_FOLLOWED),
+            ("./gradlew --no-daemon bootRun --args=--x", NOT_FOLLOWED),
+            ("./gradlew --no-daemon -p other test", NOT_FOLLOWED),
+            ("./gradlew --no-daemon -I init.gradle test", NOT_FOLLOWED),
+            ("./gradlew --no-daemon --offline test", NOT_FOLLOWED),
+            ("./gradlew --daemon test", NOT_FOLLOWED),
+            ("./gradlew --no-daemon publish", NOT_FOLLOWED),
+            ("gradlew --no-daemon test", NOT_FOLLOWED),
+            ("bash gradlew --no-daemon test", NOT_FOLLOWED),
+            ("dotnet run", NOT_FOLLOWED),
+            ("dotnet run --project src/Api/Api.csproj", NOT_FOLLOWED),
+            ("dotnet run --no-launch-profile --project ../Api/Api.csproj", NOT_FOLLOWED),
+            ("dotnet run --no-launch-profile --project /tmp/Api.csproj", NOT_FOLLOWED),
+            ("dotnet run --no-launch-profile --project src/Api", NOT_FOLLOWED),
+            ("dotnet run --no-launch-profile --launch-profile x", NOT_FOLLOWED),
+            ("dotnet run --no-launch-profile -- --urls http://0.0.0.0:1", NOT_FOLLOWED),
+            ("dotnet run --no-launch-profile -c Release", NOT_FOLLOWED),
+            ("dotnet test --filter x", NOT_FOLLOWED),
+            ("dotnet build", NOT_FOLLOWED),
+            ("dotnet publish", NOT_FOLLOWED),
+            ("dotnet tool run x", NOT_FOLLOWED),
+            ("dotnet nuget push x.nupkg", NOT_FOLLOWED),
+            ("dotnet app.dll", NOT_FOLLOWED),
+            ("python manage.py runserver 1", NOT_FOLLOWED),
+            ("python3 manage.py runserver 1", NOT_FOLLOWED),
+            (".venv/bin/python manage.py runserver", NOT_FOLLOWED),
+            (".venv/bin/python manage.py runserver 8000", NOT_FOLLOWED),
+            (".venv/bin/python manage.py runserver 0.0.0.0:1", NOT_FOLLOWED),
+            (".venv/bin/python manage.py runserver 1 --insecure", NOT_FOLLOWED),
+            (".venv/bin/python manage.py migrate", NOT_FOLLOWED),
+            (".venv/bin/python manage.py shell", NOT_FOLLOWED),
+            (".venv/bin/python other.py runserver 1", NOT_FOLLOWED),
+            (".venv/bin/python -m django runserver 1", NOT_FOLLOWED),
+            ("venv/bin/python manage.py runserver 1", NOT_FOLLOWED),
+            ("../.venv/bin/python manage.py runserver 1", NOT_FOLLOWED),
+            ("uv run --with x python manage.py runserver 1", NOT_FOLLOWED),
+            ("uv run python manage.py runserver 1 --noreload", NOT_FOLLOWED),
+            ("uvx uvicorn main:app --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            ("flask run --port 1", NOT_FOLLOWED),
+            (".venv/bin/flask run --port 1", NOT_FOLLOWED),
+            (".venv/bin/flask --app app run --port 1", NOT_FOLLOWED),
+            (".venv/bin/flask --app app run --host 0.0.0.0 --port 1", NOT_FOLLOWED),
+            (".venv/bin/flask --app app run --host 127.0.0.1 --port 5000", NOT_FOLLOWED),
+            (".venv/bin/flask --app app run --host 127.0.0.1 --port 1 --debug", NOT_FOLLOWED),
+            (".venv/bin/flask --app ../app run --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/flask --app app:make run --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/flask --app app shell", NOT_FOLLOWED),
+            ("uvicorn main:app --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/uvicorn main:app --port 1", NOT_FOLLOWED),
+            (".venv/bin/uvicorn main:app --host 0.0.0.0 --port 1", NOT_FOLLOWED),
+            (".venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000", NOT_FOLLOWED),
+            (".venv/bin/uvicorn main:app --host 127.0.0.1 --port 1 --reload", NOT_FOLLOWED),
+            (".venv/bin/uvicorn main --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/uvicorn ../main:app --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/uvicorn main:app.x --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/uvicorn --app-dir /tmp main:app --host 127.0.0.1 --port 1", NOT_FOLLOWED),
+            (".venv/bin/gunicorn main:app", NOT_FOLLOWED),
+            (".venv/bin/python -m pip install -r other.txt", NOT_FOLLOWED),
+            (".venv/bin/python -m pip install -r requirements.txt --index-url http://x", NOT_FOLLOWED),
+            (".venv/bin/python -m pip install requests", NOT_FOLLOWED),
+            ("pip install -r requirements.txt", NOT_FOLLOWED),
+            ("rails server -p 1", NOT_FOLLOWED),
+            ("./bin/rails server -b 127.0.0.1 -p 1", NOT_FOLLOWED),
+            ("bin/rails server -p 1", NOT_FOLLOWED),
+            ("bin/rails server -b 0.0.0.0 -p 1", NOT_FOLLOWED),
+            ("bin/rails server -b 127.0.0.1 -p 3000", NOT_FOLLOWED),
+            ("bin/rails server -b 127.0.0.1 -p 1 -e production", NOT_FOLLOWED),
+            ("bin/rails db:migrate", NOT_FOLLOWED),
+            ("bin/rails runner x.rb", NOT_FOLLOWED),
+            ("bin/rails console", NOT_FOLLOWED),
+            ("bin/dev", NOT_FOLLOWED),
+            ("ruby bin/rails server -b 127.0.0.1 -p 1", NOT_FOLLOWED),
+            ("bundle exec rails server -b 127.0.0.1 -p 1", NOT_FOLLOWED),
+            ("bundle install --gemfile=other/Gemfile", NOT_FOLLOWED),
+            ("bundle exec rake", NOT_FOLLOWED),
+            ("bundle", NOT_FOLLOWED),
+            ("php -S 0.0.0.0:1", NOT_FOLLOWED),
+            ("php -S localhost:1", NOT_FOLLOWED),
+            ("php -S 127.0.0.1:8000", NOT_FOLLOWED),
+            ("php -S 127.0.0.1:1 router.php", NOT_FOLLOWED),
+            ("php -S 127.0.0.1:1 -t ../public", NOT_FOLLOWED),
+            ("php -S 127.0.0.1:1 -t /var/www", NOT_FOLLOWED),
+            ("php -S 127.0.0.1:1 -t public -c php.ini", NOT_FOLLOWED),
+            ("php -d auto_prepend_file=x.php -S 127.0.0.1:1", NOT_FOLLOWED),
+            ("php artisan serve --port 1", NOT_FOLLOWED),
+            ("php index.php", NOT_FOLLOWED),
+            ("php -r 1", NOT_FOLLOWED),
+            ("composer install --no-scripts", NOT_FOLLOWED),
+            ("composer update", NOT_FOLLOWED),
+            ("composer require x/y", NOT_FOLLOWED),
+            ("composer run-script post-install-cmd", NOT_FOLLOWED),
+            ("php composer.phar install", NOT_FOLLOWED),
+            ("docker compose up -d", NOT_FOLLOWED),
+            ("docker compose up --build", NOT_FOLLOWED),
+            ("docker compose -f other.yaml up", NOT_FOLLOWED),
+            ("docker compose --env-file other.env up", NOT_FOLLOWED),
+            ("docker compose -p x up", NOT_FOLLOWED),
+            ("docker compose --profile debug up", NOT_FOLLOWED),
+            ("docker compose up web", NOT_FOLLOWED),
+            ("docker compose run web sh", NOT_FOLLOWED),
+            ("docker compose exec web sh", NOT_FOLLOWED),
+            ("docker compose down", NOT_FOLLOWED),
+            ("docker compose", NOT_FOLLOWED),
+            ("docker-compose up", NOT_FOLLOWED),
+            ("docker run -p 1:80 nginx", NOT_FOLLOWED),
+            ("docker --context remote compose up", NOT_FOLLOWED),
+            ("docker -H tcp://x:2375 compose up", NOT_FOLLOWED),
+            ("podman compose up", NOT_FOLLOWED),
+            ("sudo docker compose up", NOT_FOLLOWED),
             // Characters outside the safe set.
             ("corepack npm@10.9.2 start", SHELL_CHARS),
             ("corepack yarn@1.22.22 --cwd sub run dev", SHELL_CHARS),
@@ -663,6 +984,11 @@ mod tests {
             ("serve -p $OCTOPUSH_PORT", "serve -p 1"),
             ("npm  run\tdev", "npm run dev"),
             ("echo $OCTOPUSH_PORT_COUNT", "echo $OCTOPUSH_PORT_COUNT"),
+            ("bin/rails server -b 127.0.0.1 -p $OCTOPUSH_PORT", "bin/rails server -b 127.0.0.1 -p 1"),
+            (".venv/bin/python manage.py runserver $OCTOPUSH_PORT", ".venv/bin/python manage.py runserver 1"),
+            ("php -S 127.0.0.1:$OCTOPUSH_PORT -t public", "php -S 127.0.0.1:1 -t public"),
+            ("php -S 127.0.0.1:${OCTOPUSH_PORT}", "php -S 127.0.0.1:1"),
+            ("php -S 127.0.0.1:8000", "php -S 127.0.0.1:8000"),
         ] {
             assert_eq!(sample_port(line).as_deref(), Ok(judged), "{line}");
         }
@@ -682,6 +1008,21 @@ mod tests {
             "cargo run --bin $OCTOPUSH_PORT -- --help",
             "vite&&$OCTOPUSH_PORT",
             "vite --port\n$OCTOPUSH_PORT",
+            // Django's and PHP's port arguments, anywhere but their one place.
+            ".venv/bin/python manage.py runserver 127.0.0.1:$OCTOPUSH_PORT",
+            ".venv/bin/python manage.py runserver 0.0.0.0:$OCTOPUSH_PORT",
+            ".venv/bin/python manage.py $OCTOPUSH_PORT",
+            ".venv/bin/python manage.py runserver --settings $OCTOPUSH_PORT",
+            "php -S 0.0.0.0:$OCTOPUSH_PORT",
+            "php -S localhost:$OCTOPUSH_PORT",
+            "php -S $OCTOPUSH_PORT",
+            "php -S x127.0.0.1:$OCTOPUSH_PORT",
+            "php -t 127.0.0.1:$OCTOPUSH_PORT",
+            "php 127.0.0.1:$OCTOPUSH_PORT",
+            "vite --host 127.0.0.1:$OCTOPUSH_PORT",
+            "docker compose up $OCTOPUSH_PORT",
+            "dotnet run --no-launch-profile --urls http://127.0.0.1:$OCTOPUSH_PORT",
+            "./mvnw spring-boot:run -Dserver.port=$OCTOPUSH_PORT",
         ] {
             assert_eq!(sample_port(line), Err(PORT_FORM), "{line:?}");
         }
