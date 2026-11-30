@@ -64,6 +64,9 @@ export function ModeSwitcher({ mode, onChange, workspaceId }: Props) {
 
   const refs = useRef(new Map<WorkspaceMode, HTMLButtonElement>());
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    // A modified arrow is an app shortcut (⌘⌥← / → cycles sessions), never a
+    // mode change: let it through untouched.
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const at = MODES.indexOf(mode);
     const last = MODES.length - 1;
     let to: number | null = null;

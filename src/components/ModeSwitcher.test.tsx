@@ -50,6 +50,18 @@ describe("ModeSwitcher", () => {
     expect(onChange).toHaveBeenLastCalledWith("run");
   });
 
+  it("lets a modified arrow through to the app's shortcuts", () => {
+    const onChange = vi.fn();
+    render(<ModeSwitcher mode="talk" onChange={onChange} />);
+    const list = screen.getByRole("tablist");
+    for (const mod of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true, altKey: true }]) {
+      const ev = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true, ...mod });
+      list.dispatchEvent(ev);
+      expect(ev.defaultPrevented, JSON.stringify(mod)).toBe(false);
+    }
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("names every mode without its label, so an icon-only segment still has a name and a tooltip", () => {
     render(<ModeSwitcher mode="run" onChange={vi.fn()} />);
     for (const [name, title] of [
