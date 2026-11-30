@@ -5,6 +5,7 @@ import { labelForRole, fmtTokens } from "../lib/stageMeta";
 import { Reveal } from "./primitives/Reveal";
 import { ranOnNote, ranOnTitle } from "../lib/modelLabel";
 import { OctoMark } from "./icons/OctoMark";
+import { keptPhrase } from "../lib/firstBuild";
 import {
   budgetUnenforceableNote,
   formatUsd,
@@ -17,13 +18,17 @@ import {
 interface Props {
   run: Run;
   stages: RunStage[];
+  /** A run of the First build crew (#1318, B4): it completes only when the
+   *  user keeps it, and its moment says so (`Kept. … untouched.`), with a
+   *  baseline or without one. */
+  kept?: boolean;
 }
 
 /** The ledger strip — Direct's cost surface, savings-first (the differentiator
  *  leads). A single calm line, no progress bar: the printed "N% under
  *  all-premium" is the one encoding of that fact. Click to unfold the per-stage
  *  breakdown. On run completion, a one-shot brass sweep + serif phrase. */
-export function RunLedger({ run, stages }: Props) {
+export function RunLedger({ run, stages, kept = false }: Props) {
   const { saved, pct } = savingsVsBaseline(run.costUsd, run.baselineUsd);
   const tokIn = stages.reduce((a, s) => a + s.inputTokens, 0);
   const tokOut = stages.reduce((a, s) => a + s.outputTokens, 0);
@@ -39,11 +44,11 @@ export function RunLedger({ run, stages }: Props) {
   }, [run.id]);
 
   useEffect(() => {
-    if (prevStatus.current !== "completed" && run.status === "completed" && run.baselineUsd > 0) {
+    if (prevStatus.current !== "completed" && run.status === "completed" && (kept || run.baselineUsd > 0)) {
       setMoment(true);
     }
     prevStatus.current = run.status;
-  }, [run.status, run.baselineUsd]);
+  }, [run.status, run.baselineUsd, kept]);
 
   const billed = stages.filter(
     (s) => s.costUsd > 0 || s.usageUnreported || (s.unpricedModel && s.inputTokens + s.outputTokens > 0),
@@ -156,9 +161,24 @@ export function RunLedger({ run, stages }: Props) {
             {moment && (
               <OctoMark size={20} state="pushed" className="[--octo-eye:var(--color-octo-panel)]" />
             )}
-            <p className="m-0 font-serif text-sm text-octo-ivory">
-              This run saved <span className="octo-tabular text-octo-verdigris">{formatUsd(saved)}</span> against the all-premium baseline.
-            </p>
+            {kept ? (
+              <div className="min-w-0" data-tour="first-build-kept">
+                <p className="octo-tabular m-0 font-serif text-sm text-octo-ivory">{keptPhrase(run)}</p>
+                <p className="octo-tabular m-0 font-mono text-[11px] text-octo-mute">
+                  {run.baselineUsd > 0 ? (
+                    <>
+                      saved <span className="text-octo-verdigris">{formatUsd(saved)}</span> · {pct}% under all-premium
+                    </>
+                  ) : (
+                    "baseline unavailable"
+                  )}
+                </p>
+              </div>
+            ) : (
+              <p className="m-0 font-serif text-sm text-octo-ivory">
+                This run saved <span className="octo-tabular text-octo-verdigris">{formatUsd(saved)}</span> against the all-premium baseline.
+              </p>
+            )}
           </div>
         </div>
       </Reveal>

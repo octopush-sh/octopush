@@ -207,6 +207,9 @@ interface RunsState {
   /** End a First build's posture ("Take it step by step", #1318): every
    *  stage left waits for the director. A refusal is a toast. */
   endFirstBuild: (runId: string) => Promise<void>;
+  /** Raise the run's budget (#1318, B4); a refusal is toasted. Resolves
+   *  whether it was raised. */
+  raiseBudget: (runId: string, budgetUsd: number) => Promise<boolean>;
   /** Stop the in-flight stage (fire-and-forget — run:// events carry the fallout). */
   stopStage: (runId: string) => Promise<void>;
   /** Ask the run to pause at its next stage boundary (parks the next stage). */
@@ -759,6 +762,18 @@ export const useRunsStore = create<RunsState>((set, get) => ({
   cancelPlanResume: async (runId) => {
     await ipc.cancelPlanResume(runId);
     await get().refreshDetail(runId);
+  },
+
+  raiseBudget: async (runId, budgetUsd) => {
+    try {
+      await ipc.raiseRunBudget(runId, budgetUsd);
+    } catch (e) {
+      pushToast({ level: "info", title: "The budget stays as it was", body: (e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/^other: /, "") });
+      return false;
+    } finally {
+      await get().refreshDetail(runId).catch(() => {});
+    }
+    return true;
   },
 
   endFirstBuild: async (runId) => {

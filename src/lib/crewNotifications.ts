@@ -69,6 +69,9 @@ export function decideCheckpointNotification(
   reason: string | undefined,
   run: Run | undefined,
   workspaceName: string | null,
+  /** The checkpoint is a First build's last gate (#1318): its result is
+   *  ready to look at. */
+  firstBuildReady = false,
 ): CrewNotification | null {
   if (reason === "director") return null; // the user's own pause — not news
   if (!run) return null; // row not hydrated yet — better silent than wrong
@@ -81,10 +84,23 @@ export function decideCheckpointNotification(
       body: at != null ? `${describe(run, workspaceName)} · resumes at ${resetLabel(at, Date.now())}` : describe(run, workspaceName),
     };
   }
+  if (firstBuildReady) {
+    return { title: "Your first build is ready to look at.", body: describe(run, workspaceName) };
+  }
   return {
     title: "The crew needs you",
     body: describe(run, workspaceName),
   };
+}
+
+/** Whether `stageId` is a First build's last stage parked after it ran, as
+ *  the run's last detail knows it (a stage that never started is a budget
+ *  or boundary park, not the result). */
+export function isFirstBuildReady(runId: string, stageId: string): boolean {
+  const detail = useRunsStore.getState().detailByRun[runId];
+  if (!detail?.firstBuild || detail.stages.length === 0) return false;
+  const last = detail.stages.reduce((a, b) => (b.position > a.position ? b : a));
+  return last.id === stageId && last.startedAt != null;
 }
 
 function fire(n: CrewNotification): void {
@@ -127,6 +143,7 @@ export function initCrewNotifications(): void {
         ev.payload.reason,
         run,
         run ? wsName(run.workspaceId) : null,
+        isFirstBuildReady(ev.payload.runId, ev.payload.stageId),
       );
       if (n) fire(n); // ALWAYS — a silent gate costs hours (see focus policy)
     },

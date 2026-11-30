@@ -2157,6 +2157,18 @@ impl Orchestrator {
             "aborted" => return Ok(RunStatus::Aborted),
             _ => {}
         }
+        // A First build whose posture ended runs step by step (#1318),
+        // whatever reset its stages since: a review's Send back, a re-run
+        // from a stage, Ask for changes, or a path not written yet. Every
+        // stage not done gets its gate before anything runs, here, where
+        // every drive starts (the app's and the detached worker's).
+        let first_build_run = self.db.lock().is_first_build_pipeline(&run0.pipeline_id)?;
+        if first_build_run {
+            let posture = self.db.lock().run_posture(run_id)?;
+            if posture.as_deref() != Some(first_build::POSTURE) {
+                self.db.lock().gate_unfinished_stages(run_id)?;
+            }
+        }
         self.db.lock().set_run_status(run_id, "running", false)?;
         // `detached` reflects the CURRENT segment: an in-process drive (Free,
         // or a Pro fallback after a failed worker spawn) clears it so the
@@ -2820,6 +2832,26 @@ impl Orchestrator {
             ));
         }
 
+        // A First build ends at one decision (#1318, B4): its last stage,
+        // parked at its gate after it ran, is kept (Approve) or sent back
+        // with changes (SendBack), or the run is aborted. Nothing else
+        // resolves that gate.
+        if let Some(s) = &blocked {
+            let last = stages.iter().map(|x| x.position).max() == Some(s.position);
+            let at_gate = s.status == "awaiting_checkpoint" && s.blocked_questions.is_none() && s.started_at.is_some();
+            let decides = matches!(action, CheckpointAction::Approve | CheckpointAction::SendBack { .. } | CheckpointAction::Abort);
+            if last && at_gate && !decides {
+                let run = self.db.lock().get_run(run_id)?;
+                let is_first_build = match run {
+                    Some(r) => self.db.lock().is_first_build_pipeline(&r.pipeline_id)?,
+                    None => false,
+                };
+                if is_first_build {
+                    return Err(AppError::Other(first_build::FINAL_GATE_ONLY.into()));
+                }
+            }
+        }
+
         // Dropping a deferred call only makes sense on a stage whose resumed
         // session waits on one whose tool is gone, and that can be resumed.
         let drop_deferred = matches!(action, CheckpointAction::DropDeferredCall { .. });
@@ -3248,10 +3280,13 @@ impl Orchestrator {
         self.recompute_run_cost(run_id)?;
         self.db.lock().reopen_run(run_id)?;
         // A re-run of a first build goes step by step, and so does the rest
-        // of the run (#1318): the stages it reset get their gates back.
+        // of the run (#1318): the stages it reset get their gates back,
+        // whether the posture ends here or ended before.
         let posture = self.db.lock().run_posture(run_id)?;
         if posture.as_deref() == Some(first_build::POSTURE) {
             self.end_first_build(run_id, Some(stage_id), first_build::RERAN)?;
+        } else if self.db.lock().is_first_build_pipeline(&run.pipeline_id)? {
+            self.db.lock().gate_unfinished_stages(run_id)?;
         }
         self.emit_run_update(run_id);
         Ok(())

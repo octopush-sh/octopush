@@ -189,4 +189,16 @@ describe("RunLedger", () => {
     rerender(<RunLedger run={{ ...baseRun, status: "completed" } as Run} stages={stages} />);
     expect(moment.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
   });
+
+  it("a First build kept says so, the Octo rises once, and with no baseline it says that (#1318, B4)", () => {
+    const fb = { ...baseRun, id: "fb", status: "paused", costUsd: 0.62, budgetUsd: 2, baselineUsd: 0 } as Run;
+    const { rerender, container } = render(<RunLedger run={fb} stages={stages} kept />);
+    expect(container.querySelector('[data-tour="first-build-kept"]')?.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+    rerender(<RunLedger run={{ ...fb, status: "completed" } as Run} stages={stages} kept />);
+    const moment = container.querySelector('[data-tour="first-build-kept"]')!;
+    expect(moment.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
+    expect(moment).toHaveTextContent("Kept. $0.62 spent; $1.38 of your budget untouched.");
+    expect(moment).toHaveTextContent("baseline unavailable");
+    expect(container.querySelector(".octo-sweep")).not.toBeNull();
+  });
 });
