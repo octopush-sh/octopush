@@ -260,14 +260,18 @@ describe("the drop cue on the dragged block", () => {
     expect(cue()).toBeNull();
   });
 
-  it("is drawn over the line's end on the block's ground, in the eyebrow type, never resizing it", () => {
+  it("is drawn over the line's end on the block's ground, in the label type, never resizing it", () => {
     rail();
     dragOver(asProject("dotfiles", null), head(CLIENT.id));
     const className = cue()!.className;
-    for (const c of ["absolute", "inset-y-0", "right-2", "bg-octo-panel", "font-mono", "uppercase", "tracking-[0.25em]"]) {
+    for (const c of ["absolute", "inset-y-0", "right-1", "bg-octo-panel", "octo-label"]) {
       expect(className.split(/\s+/)).toContain(c);
     }
     expect(cue()!.querySelector("span")!.className).toMatch(/truncate/);
+    // The dragged line drops its hover ground, so the cue's ground is the
+    // block's own, with no seam.
+    const line = cue()!.closest<HTMLElement>('[data-testid="project-line"]')!;
+    expect(line.className).not.toMatch(/hover:bg-octo-panel-2/);
   });
 
   it("says what the drop then does: the same resolution feeds both", async () => {

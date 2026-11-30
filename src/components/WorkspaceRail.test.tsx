@@ -189,7 +189,7 @@ describe("WorkspaceRail", () => {
     expect(aside).toHaveClass("w-[44px]");
   });
 
-  it("renders project headers as serif index lines in expanded mode", () => {
+  it("renders project headers as sans 13/500 index lines of 32px in expanded mode", () => {
     const workspaces = [
       makeWorkspace({ id: "a", name: "Alpha" }),
       makeWorkspace({ id: "b", name: "Beta" }),
@@ -214,16 +214,23 @@ describe("WorkspaceRail", () => {
     const headers = screen.getAllByTestId("project-header");
     expect(headers).toHaveLength(2);
 
-    // The project name is the serif "name of a thing" voice — never a mono
-    // eyebrow, never uppercase. Ivory marks the project holding the active
-    // workspace; every other project reads in sage.
+    // The project name is sans 13/500 (Atelier, refined: serif is for
+    // headlines) — never a mono eyebrow, never uppercase. Ivory marks the
+    // project holding the active workspace; every other project reads in sage.
     const frontend = headers.find((h) => h.textContent === "Frontend");
-    expect(frontend).toHaveClass("font-serif");
+    expect(frontend).toHaveClass("text-[13px]", "font-medium");
+    expect(frontend).not.toHaveClass("font-serif");
     expect(frontend).not.toHaveClass("uppercase");
     expect(frontend).toHaveClass("text-octo-ivory");
     const backend = headers.find((h) => h.textContent === "Backend");
-    expect(backend).toHaveClass("font-serif");
+    expect(backend).toHaveClass("font-medium");
+    expect(backend).not.toHaveClass("font-serif");
     expect(backend).toHaveClass("text-octo-sage");
+    // The line is 32px, a 6px card that takes `panel-2` under the pointer.
+    for (const line of screen.getAllByTestId("project-line")) {
+      expect(line).toHaveClass("h-8", "rounded-control", "hover:bg-octo-panel-2");
+      expect(line.className).not.toMatch(/border/);
+    }
   });
 
   it("middle-truncates a long project name and lets it take the line while the actions are hidden (E1)", () => {
@@ -581,7 +588,7 @@ describe("WorkspaceRail", () => {
     expect(JSON.parse(localStorage.getItem("railProjectCollapsed") ?? "{}")).toEqual({ "proj-1": true });
   });
 
-  it("marks the active row with the brass edge, brass-ghost ground and aria-current", () => {
+  it("marks the active row with the brass edge, the raised panel card and aria-current", () => {
     const workspaces = [
       makeWorkspace({ id: "a", name: "Alpha" }),
       makeWorkspace({ id: "b", name: "Beta" }),
@@ -602,13 +609,18 @@ describe("WorkspaceRail", () => {
     const alpha = screen.getByLabelText("Alpha");
     expect(alpha).toHaveAttribute("aria-current", "location");
     const row = alpha.parentElement!;
-    expect(row).toHaveClass("bg-[var(--brass-ghost)]");
+    // The rail's one raised card (Atelier, refined): `panel`, `--lift-soft`,
+    // a 6px corner, and no border.
+    expect(row).toHaveClass("bg-octo-panel", "shadow-[var(--lift-soft)]", "rounded-control");
+    expect(row.className).not.toMatch(/brass-ghost|border/);
     expect(row.querySelector(".bg-octo-brass")).not.toBeNull();
 
     // A non-active row carries neither brass nor its tint on the edge.
     const beta = screen.getByLabelText("Beta");
     expect(beta).not.toHaveAttribute("aria-current");
     const betaRow = beta.parentElement!;
+    expect(betaRow).not.toHaveClass("bg-octo-panel");
+    expect(betaRow).toHaveClass("hover:bg-octo-panel-2");
     expect(betaRow.querySelector(".bg-octo-brass")).toBeNull();
     expect(betaRow.querySelector(".bg-transparent")).not.toBeNull();
   });
@@ -818,7 +830,7 @@ describe("WorkspaceRail", () => {
     expect(screen.getByText("No missions yet")).toBeInTheDocument();
   });
 
-  it("puts 'Add project' in the head line as the one icon action, expanded and collapsed", () => {
+  it("puts 'Add a project' in the head line as the one icon action, expanded and collapsed", () => {
     const projects: ProjectGroup[] = [
       { id: "proj-1", name: "Project", workspaces: [makeWorkspace({ id: "a", name: "Alpha" })] },
     ];
@@ -833,9 +845,10 @@ describe("WorkspaceRail", () => {
         onAddProject={onAddProject}
       />,
     );
-    const add = screen.getByLabelText("Add project");
-    expect(add).toHaveAttribute("title", "Add project");
-    expect(add.textContent).toBe(""); // icon only — no "Add project" label text
+    const add = screen.getByLabelText("Add a project");
+    expect(add).toHaveAttribute("title", "Add a project");
+    expect(add).toHaveAttribute("data-tour", "rail-add-project");
+    expect(add.textContent).toBe(""); // icon only — no "Add a project" label text
     fireEvent.click(add);
     expect(onAddProject).toHaveBeenCalledTimes(1);
 
@@ -849,7 +862,7 @@ describe("WorkspaceRail", () => {
         onAddProject={onAddProject}
       />,
     );
-    fireEvent.click(screen.getByLabelText("Add project"));
+    fireEvent.click(screen.getByLabelText("Add a project"));
     expect(onAddProject).toHaveBeenCalledTimes(2);
   });
 
@@ -1190,8 +1203,8 @@ describe("WorkspaceRail — collision radar (#732)", () => {
 
   it("counts the mark in the row's demotion ladder", () => {
     const meta = { ahead: 3, behind: 1, ticketKey: "OCT-123" };
-    // 15 characters: fits beside the counts alone, not beside the mark too.
-    const name = "refund-webhooks";
+    // 13 characters: fits beside the counts alone, not beside the mark too.
+    const name = "refund-events";
     expect(shedsGitMeta(name, meta)).toBe(false);
     expect(shedsGitMeta(name, { ...meta, collision: true })).toBe(true);
   });

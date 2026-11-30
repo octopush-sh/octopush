@@ -9,6 +9,7 @@ import type { RailDragSubject, RailDropTarget } from "../lib/railGroups";
 import { useGroupsStore } from "../stores/groupsStore";
 import { useRailGroupUi } from "../stores/railGroupUiStore";
 import { HighlightedLabel, matchRange } from "./primitives/HighlightedLabel";
+import { RAIL_HOVER, RAIL_ICON_BTN, RAIL_LINE, RAIL_PRIMARY } from "../lib/railStyles";
 
 /**
  * A mission group in the workspace rail: a folder inside one project
@@ -20,14 +21,12 @@ import { HighlightedLabel, matchRange } from "./primitives/HighlightedLabel";
  * stops at the last member, so where the group ends is drawn, and the next
  * loose mission returns to the outer alignment. The group's tint colours
  * those two marks only. A mission's monogram is never recoloured, and the
- * rows' 2px state edge stays at the rail's left edge.
+ * rows' 2px state edge stays at the left of their cards, outside the guide.
+ * Its name is sans 12.5/500 (Atelier, refined, #1352): a name, not data, and
+ * not the caps label a project group wears.
  */
 
 const EASE = "ease-[cubic-bezier(0.2,0.8,0.3,1)]";
-
-/** The quiet icon button of the rail's header lines (design-system §9). */
-const ICON_BTN =
-  "flex shrink-0 items-center justify-center rounded text-octo-mute transition-[color,background-color,opacity] duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass";
 
 /** The colour of a group's two marks: its tint, or `fallback` when it has none.
  *  A pale tint goes through its per-theme ink, which stays visible on a light
@@ -181,8 +180,10 @@ export function RailMissionGroup({
         ref={drag.setNodeRef}
         onPointerDown={drag.listeners?.onPointerDown as React.PointerEventHandler<HTMLDivElement> | undefined}
         data-tour="rail-group-header"
-        className={`group/ghead relative flex h-7 items-center gap-2 pl-3.5 pr-3 transition-colors duration-[180ms] ${
-          accepts ? "bg-[var(--brass-ghost)]" : ""
+        // A line of the rail, aligned with the mission rows: the chevron
+        // stands in their monogram column.
+        className={`group/ghead relative ml-2.5 flex h-7 items-center gap-2 pl-2.5 pr-2 ${RAIL_LINE} ${
+          accepts ? "bg-[var(--brass-ghost)]" : RAIL_HOVER
         }`}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -209,7 +210,7 @@ export function RailMissionGroup({
             onKeyDown={(e) =>
               groupHeaderKeyDown(e, { canFold, folded, onToggle, onRename: startRename, onMenu: openMenuAtHeader })
             }
-            className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
+            className={`flex h-full min-w-0 flex-1 items-center gap-2 text-left ${RAIL_PRIMARY}`}
           >
             {chevron}
             <span
@@ -218,7 +219,7 @@ export function RailMissionGroup({
               // a project's name is for the project that holds it: with the
               // active row out of sight, the header says where you are. Open,
               // the row itself says so and the header stays as designed.
-              className={`min-w-0 flex-1 truncate font-mono text-[11px] leading-none transition-colors duration-[180ms] group-hover/ghead:text-octo-ivory ${
+              className={`min-w-0 flex-1 truncate text-[12.5px] font-medium leading-none transition-colors duration-[var(--dur-quick)] group-hover/ghead:text-octo-ivory ${
                 folded && holdsActive ? "text-octo-ivory" : "text-octo-sage"
               }`}
             >
@@ -287,7 +288,7 @@ export function RailMissionGroup({
               onClick={onNewMission}
               title="New mission in this group"
               aria-label={`New mission in ${group.name}`}
-              className={`${ICON_BTN} ml-1 h-5 w-5`}
+              className={`${RAIL_ICON_BTN} ml-1 h-5 w-5`}
             >
               <Plus size={12} aria-hidden />
             </button>
@@ -311,12 +312,14 @@ export function RailMissionGroup({
           <div data-tour={empty ? undefined : tourId("rail-group-members")} className="relative flex flex-col">
             {children}
             {/* The guide: after the rows, so it is drawn over their hover and
-                active grounds. It stops 5px short of the last row's foot. */}
+                active grounds, under the chevron's centre (the row inset 10,
+                its padding 10, half the 20px chevron). It stops 5px short of
+                the last row's foot. */}
             {!empty && (
               <span
                 aria-hidden
                 data-testid="rail-group-guide"
-                className="pointer-events-none absolute bottom-[5px] left-6 top-0 w-px opacity-50"
+                className="pointer-events-none absolute bottom-[5px] left-[30px] top-0 w-px opacity-50"
                 style={{ backgroundColor: guideColor }}
               />
             )}
@@ -327,8 +330,8 @@ export function RailMissionGroup({
   );
 }
 
-/** The type of a mission group's name in edit: its header's own mono line. */
-const NAME_INPUT = "font-mono text-[11px] leading-none";
+/** The type of a mission group's name in edit: its header's own line. */
+const NAME_INPUT = "text-[12.5px] font-medium leading-none";
 
 /** The header's name in inline edit: Enter and blur commit, Escape keeps the
  *  name as it was. Escape on the first name of a group just made around a

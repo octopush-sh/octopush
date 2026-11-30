@@ -215,18 +215,20 @@ afterEach(() => {
 });
 
 describe("project group: the section signature", () => {
-  it("draws a caps eyebrow as the one fold control, under a hairline", () => {
+  it("draws a label as the one fold control, with air above it and no line", () => {
     render(<Rail />);
     const head = header("Client work");
     expect(head).toHaveAttribute("aria-expanded", "true");
     const name = within(head).getByTestId("rail-section-name");
     expect(name).toHaveTextContent("Client work");
-    expect(name.className).toMatch(/font-mono/);
-    expect(name.className).toMatch(/uppercase/);
-    expect(name.className).toMatch(/tracking-\[0\.25em\]/);
+    // The label voice (Atelier, refined): sans caps, never the mono eyebrow.
+    expect(name.className).toMatch(/\bocto-label\b/);
+    expect(name.className).not.toMatch(/font-mono/);
     expect(name.className).toMatch(/text-octo-mute/);
-    // The hairline above it: a section that does not open the rail has one.
-    expect(sectionEl(CLIENT.id).className).toMatch(/border-t border-octo-hairline/);
+    // A label opens a block: air above it, no hairline (the one line the
+    // rail draws between blocks is where a group ends).
+    expect(sectionEl(CLIENT.id).className).not.toMatch(/border-t/);
+    expect(sectionEl(CLIENT.id).className).toContain("mt-3");
   });
 
   it("never looks like a mission group: no indent, no guide, no always-visible chevron", () => {
@@ -236,7 +238,7 @@ describe("project group: the section signature", () => {
     // Its projects stand at the outer alignment, like a loose project's line.
     const inside = projectLine("acme-api").parentElement!;
     const outside = projectLine("dotfiles").parentElement!;
-    expect(inside.className).toContain("pl-3.5");
+    expect(inside.className).toContain("pl-1.5");
     expect(inside.className).toBe(outside.className);
     // The chevron is on the right and shows on hover, on focus and while folded.
     const chevron = within(client).getByTestId("rail-section-chevron");
@@ -252,17 +254,18 @@ describe("project group: the section signature", () => {
     expect(sectionEl(CLIENT.id).className).not.toMatch(/border-t/);
     // `scratch` follows the group: its hairline is where the group ends.
     expect(projectEl("scratch").className).toMatch(/border-t border-octo-hairline/);
+    expect(projectEl("scratch").className).toMatch(/border-t border-octo-hairline-soft/);
     // `dotfiles` follows a loose project: plain air, as before groups.
     expect(projectEl("dotfiles").className).not.toMatch(/border-t/);
-    expect(projectEl("dotfiles").className).toContain("mt-3");
+    expect(projectEl("dotfiles").className).toContain("mt-1");
   });
 
   it("a rail with no project group is drawn exactly as before", () => {
     seed([], [info("dotfiles"), info("scratch")]);
     render(<Rail />);
     expect(document.querySelector("[data-rail-section]")).toBeNull();
-    expect(projectEl("dotfiles").className).toContain("mt-1");
-    expect(projectEl("scratch").className).toContain("mt-3");
+    expect(projectEl("dotfiles").className).toContain("mt-0");
+    expect(projectEl("scratch").className).toContain("mt-1");
     expect(document.querySelector("[data-rail-project].border-t")).toBeNull();
   });
 });
@@ -481,8 +484,8 @@ describe("project group: rename in place", () => {
     const input = screen.getByLabelText("Group name") as HTMLInputElement;
     expect(input).toHaveFocus();
     expect(input.selectionEnd).toBe("Client work".length);
-    // It is edited in the eyebrow's own type.
-    expect(input.className).toMatch(/uppercase/);
+    // It is edited in the label's own type.
+    expect(input.className).toMatch(/\bocto-label\b/);
     fireEvent.change(input, { target: { value: "Agency" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(mockIpc.renameGroup).toHaveBeenCalledWith(CLIENT.id, "Agency");
@@ -974,7 +977,7 @@ describe("project group: the slim rail (44px)", () => {
     expect(edges).toHaveLength(3);
     for (const edge of edges) expect(edge.className).toMatch(/w-full/);
     // Inside a group, the short hairline still parts one project from the next.
-    expect(client.querySelectorAll(".w-5.bg-octo-hairline")).toHaveLength(1);
+    expect(client.querySelectorAll(".w-5.bg-octo-hairline-soft")).toHaveLength(1);
     // A loose project keeps its plain name.
     expect(screen.getByRole("img", { name: "dotfiles" })).toBeInTheDocument();
   });
@@ -1033,6 +1036,6 @@ describe("project group: the slim rail (44px)", () => {
     seed([], [info("dotfiles"), info("scratch")]);
     render(<Rail collapsed />);
     expect(screen.queryByTestId("rail-section-edge")).toBeNull();
-    expect(document.querySelectorAll(".w-5.bg-octo-hairline")).toHaveLength(1);
+    expect(document.querySelectorAll(".w-5.bg-octo-hairline-soft")).toHaveLength(1);
   });
 });

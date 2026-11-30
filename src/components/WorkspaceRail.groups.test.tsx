@@ -151,7 +151,10 @@ describe("mission group: the folder signature", () => {
     const h = header("Vulnerability fixes");
     expect(h).toHaveAttribute("aria-expanded", "true");
     expect(within(h).getByTestId("rail-group-name")).toHaveTextContent("Vulnerability fixes");
-    expect(within(h).getByTestId("rail-group-name").className).toMatch(/font-mono/);
+    // A name in sans 12.5/500: not data (mono), not a project group's caps label.
+    expect(within(h).getByTestId("rail-group-name").className).toMatch(/text-\[12\.5px\]/);
+    expect(within(h).getByTestId("rail-group-name").className).toMatch(/\bfont-medium\b/);
+    expect(within(h).getByTestId("rail-group-name").className).not.toMatch(/font-mono|octo-label/);
     // The chevron is always there, in the monogram column, in the tint.
     const chevron = h.querySelector("svg")!.parentElement!;
     expect(chevron).toHaveStyle({ color: TINTS.rouge.accent });
@@ -179,13 +182,18 @@ describe("mission group: the folder signature", () => {
       const row = rowOf(name);
       expect(fixes).toContainElement(row);
       expect(row).toHaveAttribute("data-rail-row", "member");
-      expect(row.className).toMatch(/\bpl-7\b/);
+      // The card keeps the loose rows' inset (its edge stays left of the
+      // guide); only its padding indents the content, 14px more.
+      expect(row.className).toMatch(/\bml-2\.5\b/);
+      expect(row.className).toMatch(/\bpl-6\b/);
     }
     // The guide belongs to the group and carries its tint; untinted, the strong border.
     const guide = within(fixes).getByTestId("rail-group-guide");
     expect(guide).toHaveStyle({ backgroundColor: TINTS.rouge.accent });
     expect(guide.className).toMatch(/\bw-px\b/);
     expect(guide.className).toMatch(/opacity-50/);
+    // Under the chevron's centre, which stands in the loose rows' monogram column.
+    expect(guide.className).toMatch(/left-\[30px\]/);
     expect(within(groupEl(REVIEWS.id)).getByTestId("rail-group-guide").style.backgroundColor).toBe(
       "var(--color-octo-border-strong)",
     );
@@ -194,8 +202,9 @@ describe("mission group: the folder signature", () => {
     expect(fixes).not.toContainElement(loose);
     expect(groupEl(REVIEWS.id)).not.toContainElement(loose);
     expect(loose).toHaveAttribute("data-rail-row", "loose");
-    expect(loose.className).toMatch(/\bpl-3\.5\b/);
-    expect(loose.className).not.toMatch(/\bpl-7\b/);
+    expect(loose.className).toMatch(/\bml-2\.5\b/);
+    expect(loose.className).toMatch(/\bpl-2\.5\b/);
+    expect(loose.className).not.toMatch(/\bpl-6\b/);
   });
 
   it("places groups between the loose missions without reordering them", () => {

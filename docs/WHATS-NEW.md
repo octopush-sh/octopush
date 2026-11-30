@@ -62,16 +62,18 @@ Current anchors:
 | Id | Element | Where |
 |---|---|---|
 | `rail` | The workspace rail | `WorkspaceRail.tsx` |
-| `rail-search` | Rail search (placeholder "Find a project or mission"; title "Find a project, group or mission") | `WorkspaceRail.tsx` |
+| `rail-search` | Rail head: the find field (placeholder "Find a project or mission"; title "Find a project, group or mission") | `WorkspaceRail.tsx` |
 | `rail-group-header` · `rail-group-members` | Rail, only in a project with a mission group: the first group's header line (chevron, name; folded, its count) · its run of indented missions beside the guide (only while the group has missions) | `RailMissionGroup.tsx` via `WorkspaceRail.tsx` |
-| `rail-section-header` · `rail-section-projects` | Rail, only with a project group: the first group's header line (the caps name; folded, its count) · its run of projects (only while the group has projects) | `RailProjectSection.tsx` via `WorkspaceRail.tsx` |
-| `rail-add-project` | Rail "Add project" button | `WorkspaceRail.tsx` |
+| `rail-section-header` · `rail-section-projects` | Rail, only with a project group: the first group's header line (its name as a label; folded, its count) · its run of projects (only while the group has projects) | `RailProjectSection.tsx` via `WorkspaceRail.tsx` |
+| `rail-add-project` | Rail head: the "Add a project" button | `WorkspaceRail.tsx` |
+| `rail-project-new-mission` | Rail, on a project line (revealed on hover and focus): its "New mission in …" `+` | `WorkspaceRail.tsx` |
+| `rail-recently-closed` | Rail foot: the "Recently closed" button that opens the drawer of closed projects (only while a project is closed; expanded rail only) | `RecentlyClosedDrawer.tsx` via `WorkspaceRail.tsx` |
 | `rail-state-filter` | Rail search line: the state filter (Every mission · Needs you · Working · Idle) | `RailStateFilter.tsx` via `WorkspaceRail.tsx` |
 | `rail-merged-archive` | Rail row meta: "merged · archive?" (only on an idle mission whose PR is merged and worktree clean) | `WorkspaceRail.tsx` |
 | `window-bar` | The window bar (the 44px bar at the top: identity, modes, the mode's action) | `WindowBar.tsx` |
 | `bar-rail-toggle` · `bar-tail` · `bar-scratchpad` · `bar-history` · `bar-companion-toggle` | Window bar: the rail toggle · the mode's status tail (only with something to report, shed at ≤ 1439px) · Scratchpad · History · the Companion toggle | `WindowBar.tsx` |
 | `bar-new-session` · `bar-new-chat` · `bar-import-crew` | Window bar: the mode's one action — Run's **New session** · Talk's **New chat** · Direct's **Import crew** (each only in its mode; Review has none) | `App.tsx` via `WindowBar.tsx` |
-| `rail-settings` | Rail foot: the Settings gear (`⌘,`) | `WorkspaceRail.tsx` |
+| `rail-settings` | Rail foot, at its right: the Settings gear (`⌘,`) | `WorkspaceRail.tsx` |
 | `status-identity` | Status bar, left: the live Octo and `Octopush · project` | `PerfMonitorBar.tsx` |
 | `mode-switcher` | The mode switcher (whole control; the window bar's centre) | `ModeSwitcher.tsx` |
 | `mode-talk` · `mode-run` · `mode-review` · `mode-direct` | One mode segment | `ModeSwitcher.tsx` |

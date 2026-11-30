@@ -3,6 +3,7 @@ import { MenuSurface } from "./MenuSurface";
 import { MENU_HEADER, MENU_ITEM, MENU_SEP } from "../lib/menuStyles";
 import { MISSION_STATES, type MissionState } from "../lib/railState";
 import { useAnchoredMenu } from "../lib/useAnchoredMenu";
+import { FOCUS_RING } from "./controls/Button";
 
 interface Props {
   /** The state shown, or null for every mission. */
@@ -15,8 +16,8 @@ interface Props {
 /**
  * The rail's state filter (#963), at the end of its search line: a quiet
  * icon that opens Every mission · Needs you · Working · Idle. While a state
- * is picked the icon is brass and names it, so a narrowed rail never passes
- * for a whole one.
+ * is picked the icon is brass and the state is named beside it, so a narrowed
+ * rail never passes for a whole one.
  */
 export function RailStateFilter({ value, counts, onChange }: Props) {
   const { menu, close, pick, buttonProps } = useAnchoredMenu((r) => ({ x: r.left, y: r.bottom + 4 }));
@@ -34,12 +35,15 @@ export function RailStateFilter({ value, counts, onChange }: Props) {
         data-tour="rail-state-filter"
         title={title}
         aria-label={title}
-        className={`flex h-6 shrink-0 items-center gap-1 rounded px-1 font-mono text-[10px] transition-[color,background-color] duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-          value ? "text-octo-brass" : "text-octo-mute"
+        // The head's icon button (spec §3.8): 28px, mute, `panel-2` under the
+        // pointer and while its menu is open. A picked state is the chosen
+        // thing: its icon turns brass and its name reads beside it.
+        className={`inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-control px-1.5 transition-[color,background-color] duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory aria-expanded:bg-octo-panel-2 aria-expanded:text-octo-ivory ${FOCUS_RING} ${
+          value ? "text-octo-ivory" : "text-octo-mute"
         }`}
       >
-        <ListFilter size={12} aria-hidden />
-        {label && <span className="octo-pop-in lowercase">{label}</span>}
+        <ListFilter size={14} aria-hidden className={value ? "text-octo-brass" : undefined} />
+        {label && <span className="octo-pop-in text-[12px]">{label}</span>}
       </button>
       {menu && (
         <MenuSurface x={menu.x} y={menu.y} ariaLabel="Show missions" onDismiss={close} widthClass="w-[184px]">

@@ -463,6 +463,15 @@
   }
 }
 
+/* A line of the workspace rail (Atelier, refined, #1352): the one focus ring,
+   1.5px brass, drawn on the line when its own control has keyboard focus.
+   Inset, because the rail's folds clip anything drawn outside a line. The
+   line's icon buttons draw their own (`RAIL_ICON_BTN`, src/lib/railStyles.ts). */
+.octo-rail-line:has(.octo-rail-primary:focus-visible) {
+  outline: 1.5px solid var(--color-octo-brass);
+  outline-offset: -1.5px;
+}
+
 /* Utility classes that wire keyframes to Phase 1 ease/dur variables. */
 .animate-keyfade-eyebrow {
   animation: keyfade-eyebrow 180ms ease-out forwards;
