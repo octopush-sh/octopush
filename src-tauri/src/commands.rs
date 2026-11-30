@@ -3235,7 +3235,7 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with) = {
+    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with, earlier_loops) = {
         let db = state.db.lock();
         let run = db.get_run(&run_id)?;
         let first_build = match &run {
@@ -3261,6 +3261,7 @@ pub async fn get_run(
             first_build,
             if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
             ends_with,
+            if first_build { crate::orchestrator::first_build::earlier_loops(&db, &run_id) } else { 0 },
         )
     };
     // Flag stages whose model has no price (resolved after the DB lock), and
@@ -3325,6 +3326,7 @@ pub async fn get_run(
         "boundaryProof": tally.proof,
         "projectFiles": project_files,
         "endsWith": ends_with,
+        "earlierLoops": earlier_loops,
     }))
 }
 

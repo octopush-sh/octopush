@@ -165,7 +165,7 @@ describe("RunControlBar · the end of a First build (#1318, B4)", () => {
     expect(send).toBeEnabled();
     fireEvent.change(screen.getByLabelText("What should change"), { target: { value: "add the opening hours" } });
     fireEvent.click(send);
-    expect(e.onSendBack).toHaveBeenCalledWith("add the opening hours\n- the hero image has no alt text");
+    expect(e.onSendBack).toHaveBeenCalledWith("add the opening hours\n\nReviewer's notes the director chose:\n- the hero image has no alt text");
   });
 
   it("warns when a round usually costs more than is left, and asks for a raise once the budget is spent", async () => {
@@ -211,17 +211,31 @@ describe("RunControlBar · the end of a First build (#1318, B4)", () => {
     // Not above the budget: nothing to raise to.
     fireEvent.change(field, { target: { value: "1" } });
     expect(screen.getByRole("button", { name: /and continue/ })).toBeDisabled();
+    // Not an amount: `5e2` isn't five hundred dollars.
+    fireEvent.change(field, { target: { value: "5e2" } });
+    expect(screen.getByRole("button", { name: /and continue/ })).toBeDisabled();
+    fireEvent.change(field, { target: { value: "4.5" } });
     fireEvent.click(screen.getByRole("button", { name: "Stop and look at what exists" }));
     expect(e.onStopAndLook).toHaveBeenCalledTimes(1);
 
     // Looking at what exists: keep it as it is, or raise and go on.
     rerender(<RunControlBar run={run("paused", { costUsd: 2 })} blockedStage={stages[2]} loopTargetRole={null} loopState={null} firstBuildEnd={{ ...e, looking: true }} {...h} />);
-    expect(screen.getByRole("button", { name: "Raise the budget and continue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Raise the budget to $4.50 and continue" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Keep what exists" }));
     expect(screen.getByText("Keep what exists and end the build here?")).toBeInTheDocument();
     expect(e.onKeepWhatExists).not.toHaveBeenCalled();
     fireEvent.click(screen.getAllByRole("button", { name: "Keep what exists" }).at(-1)!);
     expect(e.onKeepWhatExists).toHaveBeenCalledTimes(1);
+  });
+
+  it("ended with Keep what exists, the run reads ended early with its files kept", () => {
+    const stages = FIVE({ status: "pending", startedAt: null });
+    const { rerender } = render(
+      <RunControlBar run={run("aborted", { costUsd: 2 })} blockedStage={null} loopTargetRole={null} loopState={null} firstBuildEnd={end(stages, { looking: true })} {...handlers()} />,
+    );
+    expect(screen.getByText("ended early · files kept")).toBeInTheDocument();
+    rerender(<RunControlBar run={run("aborted", { costUsd: 2 })} blockedStage={null} loopTargetRole={null} loopState={null} firstBuildEnd={end(stages)} {...handlers()} />);
+    expect(screen.getByText("aborted")).toBeInTheDocument();
   });
 
   it("an unreachable provider pauses the crew in amber; Resume is the user's click", () => {

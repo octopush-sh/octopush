@@ -91,8 +91,11 @@ export function runShape(stages: RunStage[]): { stages: number; loops: number } 
 /** The final decision bar's line (spec moment 6): `First build · 5 stages ·
  *  1 review loop · 3 steps continued on their own · $0.62 of $2.00`. A
  *  build that no longer ran on its own reads `Build`. */
-export function finalLine(run: Run, stages: RunStage[], onItsOwn: boolean, autoDecisions: number): string {
-  const { stages: ran, loops } = runShape(stages);
+export function finalLine(run: Run, stages: RunStage[], onItsOwn: boolean, autoDecisions: number, earlierLoops = 0): string {
+  const shape = runShape(stages);
+  const ran = shape.stages;
+  // Every loop the run took: a round of changes resets the review's count.
+  const loops = shape.loops + Math.max(0, earlierLoops);
   const parts = [
     onItsOwn ? "First build" : "Build",
     `${ran} ${ran === 1 ? "stage" : "stages"}`,
@@ -161,10 +164,11 @@ export function isUnreachable(error: string | null): boolean {
  *  `DeepSeek`, `Ollama`; `the model's provider` when the id doesn't say. */
 export function providerOf(model: string): string {
   const m = model.toLowerCase();
+  // A local model's tag comes first: `gpt-oss:20b` runs on this Mac.
+  if (m.includes(":")) return "Ollama";
   if (m.startsWith("claude")) return "Anthropic";
   if (/^(gpt|o\d|chatgpt|codex)/.test(m)) return "OpenAI";
   if (m.startsWith("deepseek")) return "DeepSeek";
-  if (m.includes(":")) return "Ollama";
   return "the model's provider";
 }
 
@@ -195,11 +199,22 @@ export function changesStillAsked(entries: { kind?: string; text?: string }[]): 
   return false;
 }
 
-/** The feedback a send-back carries: what the user typed, then each note
- *  they chose, verbatim, on its own line. */
+/** How the chosen notes are introduced, so the crew reads them as the
+ *  reviewer's words, not the director's. */
+export const CHOSEN_NOTES_LEAD = "Reviewer's notes the director chose:";
+
+/** The feedback a send-back carries: what the user typed, then the notes
+ *  they chose, verbatim, each on its own line under [`CHOSEN_NOTES_LEAD`]. */
 export function changesFeedback(typed: string, chosen: string[]): string {
-  const lines = [typed.trim(), ...chosen.map((n) => `- ${n}`)].filter(Boolean);
-  return lines.join("\n");
+  const notes = chosen.length > 0 ? [CHOSEN_NOTES_LEAD, ...chosen.map((n) => `- ${n}`)].join("\n") : "";
+  return [typed.trim(), notes].filter(Boolean).join("\n\n");
+}
+
+/** A dollar amount as typed, strictly: digits with at most two decimals
+ *  (`5e2` and `3,50` are not amounts). Null when it isn't one. */
+export function strictAmount(text: string): number | null {
+  const t = text.trim().replace(/^\$/, "");
+  return /^\d+(\.\d{1,2})?$/.test(t) ? Number(t) : null;
 }
 
 /** A round of changes' estimate: the stages from First increment on, from

@@ -353,7 +353,37 @@ describe("DirectCanvas · the end of a First build (#1318, B4)", () => {
     expect(useFirstBuildStore.getState().keptAt).toBeNull();
     await act(async () => { fireEvent.click(screen.getByText("keep")); });
     expect(resolve).toHaveBeenCalledWith("r1", "s4", "approve");
+    // Accepted is not kept: the Octo waits for the run to complete.
+    expect(useFirstBuildStore.getState().keptAt).toBeNull();
+    act(() => {
+      useRunsStore.setState({
+        detailByRun: { r1: { run: { ...run, status: "completed", budgetUsd: 2 }, stages: five("done"), firstBuild: true, posture: "first_build" } },
+      });
+    });
     expect(useFirstBuildStore.getState().keptAt).not.toBeNull();
+  });
+
+  it("a First build that completes without that click doesn't celebrate", () => {
+    useRunsStore.setState({
+      detailByRun: { r1: { run: { ...run, status: "paused", budgetUsd: 2 }, stages: five("awaiting_checkpoint"), firstBuild: true, posture: "first_build" } },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    act(() => {
+      useRunsStore.setState({
+        detailByRun: { r1: { run: { ...run, status: "completed", budgetUsd: 2 }, stages: five("done"), firstBuild: true, posture: "first_build" } },
+      });
+    });
+    expect(useFirstBuildStore.getState().keptAt).toBeNull();
+  });
+
+  it("ended at a budget stop, the card stays on what exists after a restart", () => {
+    useRunsStore.setState({
+      detailByRun: { r1: { run: { ...run, status: "aborted", costUsd: 2, budgetUsd: 2 }, stages: five("pending", 2), firstBuild: true, posture: "first_build" } },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    expect(screen.getByText("RESULTCARD")).toBeInTheDocument();
   });
 
   it("at a budget stop, Stop and look opens the result card on what exists; a raise continues", async () => {

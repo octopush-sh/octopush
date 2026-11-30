@@ -13,6 +13,7 @@ import {
   raisedBudget,
   reviewerNotes,
   roundEstimate,
+  strictAmount,
 } from "./firstBuild";
 import type { Run, RunStage } from "./ipc";
 
@@ -44,6 +45,8 @@ describe("the end of a First build (#1318, B4)", () => {
     expect(finalLine(run(), FIVE, true, 0)).toBe("First build · 5 stages · 1 review loop · $0.62 of $2.00");
     // Taken step by step since: no decisions of its own to count.
     expect(finalLine(run(), FIVE, false, 3)).toBe("Build · 5 stages · 1 review loop · $0.62 of $2.00");
+    // Loops from rounds since sent back still count.
+    expect(finalLine(run(), FIVE, true, 0, 2)).toBe("First build · 5 stages · 3 review loops · $0.62 of $2.00");
     expect(continuedClause(0)).toBeNull();
   });
 
@@ -77,6 +80,9 @@ describe("the end of a First build (#1318, B4)", () => {
     expect(providerOf("gpt-5")).toBe("OpenAI");
     expect(providerOf("deepseek-chat")).toBe("DeepSeek");
     expect(providerOf("qwen2.5-coder:7b")).toBe("Ollama");
+    // A local model named like a hosted one is still local.
+    expect(providerOf("gpt-oss:20b")).toBe("Ollama");
+    expect(providerOf("deepseek-r1:8b")).toBe("Ollama");
     expect(providerOf("mystery")).toBe("the model's provider");
   });
 
@@ -94,9 +100,18 @@ describe("the end of a First build (#1318, B4)", () => {
   });
 
   it("sends back what was typed, then each chosen note verbatim", () => {
-    expect(changesFeedback("  add the hours  ", ["the hero image has no alt text"])).toBe("add the hours\n- the hero image has no alt text");
-    expect(changesFeedback("", ["a"])).toBe("- a");
+    expect(changesFeedback("  add the hours  ", ["the hero image has no alt text"])).toBe(
+      "add the hours\n\nReviewer's notes the director chose:\n- the hero image has no alt text",
+    );
+    expect(changesFeedback("", ["a"])).toBe("Reviewer's notes the director chose:\n- a");
+    expect(changesFeedback("only mine", [])).toBe("only mine");
     expect(changesFeedback(" ", [])).toBe("");
+  });
+
+  it("reads an amount strictly", () => {
+    expect(strictAmount("3")).toBe(3);
+    expect(strictAmount("$4.50")).toBe(4.5);
+    for (const no of ["5e2", "3,50", "1.234", "", "abc", "-2", "2."]) expect(strictAmount(no), no).toBeNull();
   });
 
   it("prices a round of changes from First increment on", () => {

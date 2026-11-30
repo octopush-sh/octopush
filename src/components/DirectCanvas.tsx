@@ -83,7 +83,19 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
   const endExtras = useFirstBuildEnd(detail?.run, stages, atFinalGate);
   const lookingAtStop = useFirstBuildStore((s) => (viewedId ? !!s.looking[viewedId] : false));
   const budgetStop = firstBuildRun && !!detail?.run && isBudgetPark(detail.run, blockedStage);
-  const looking = lookingAtStop && budgetStop;
+  // After **Keep what exists** the run is aborted at its budget stop: the
+  // card stays on what exists, across a restart too.
+  const looking = budgetStop && (lookingAtStop || detail?.run?.status === "aborted");
+  // The Octo celebrates once the build the user kept has completed, not
+  // when the click was accepted.
+  const keepClicked = useRef<string | null>(null);
+  useEffect(() => {
+    const r = detail?.run;
+    if (r && r.status === "completed" && keepClicked.current === r.id) {
+      keepClicked.current = null;
+      useFirstBuildStore.getState().kept();
+    }
+  }, [detail?.run?.id, detail?.run?.status]); // eslint-disable-line react-hooks/exhaustive-deps -- keyed on the run's status
 
   // D4 — focus follows the action. When the MANUALLY selected stage transitions
   // out of "running" (→ done / failed / awaiting_checkpoint), release the pin so
@@ -299,14 +311,16 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
                   stages,
                   onItsOwn: firstBuildOnItsOwn(detail),
                   autoDecisions: detail.autoDecisions ?? 0,
+                  earlierLoops: detail.earlierLoops ?? 0,
                   reviewerNotes: endExtras.reviewerNotes,
                   roundEstimate: endExtras.roundEstimate,
                   // Keep it and Ask for changes: the user's click is the only
                   // way the last gate is decided.
                   onKeep: () => {
                     if (!blockedStage) return;
+                    keepClicked.current = run.id;
                     void resolve(run.id, blockedStage.id, "approve").then((ok) => {
-                      if (ok) useFirstBuildStore.getState().kept();
+                      if (!ok && keepClicked.current === run.id) keepClicked.current = null;
                     });
                   },
                   onSendBack: (feedback) => {

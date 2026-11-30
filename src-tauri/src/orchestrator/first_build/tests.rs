@@ -1080,6 +1080,42 @@ async fn ask_for_changes_sends_the_build_back_to_first_increment() {
     assert_eq!(proofs, 2);
 }
 
+/// Asked for changes after the posture ended (the sandbox turned off at the
+/// last gate, or taken step by step): the stages the round resets were done
+/// and ungated, so they are gated now and the round stops after each.
+#[tokio::test]
+async fn ask_for_changes_after_the_posture_ended_stops_at_each_stage() {
+    let d = first_build(2.0, proof(true), Box::new(passing));
+    d.orch.run_to_pause(&d.run).await.unwrap();
+    assert!(d.orch.end_first_build(&d.run, None, SANDBOX_OFF).unwrap());
+    d.orch
+        .resolve_checkpoint_apply_only(&d.run, None, CheckpointAction::SendBack { feedback: Some("make the header blue".into()) })
+        .unwrap();
+    let gates: Vec<bool> = d.db.lock().list_run_stages(&d.run).unwrap().iter().map(|s| s.checkpoint).collect();
+    assert_eq!(gates, [false, false, true, true, true]);
+    assert_eq!(d.orch.run_to_pause(&d.run).await.unwrap(), RunStatus::Paused);
+    assert_eq!(d.statuses(), ["done", "done", "awaiting_checkpoint", "pending", "pending"], "a park after First increment");
+}
+
+/// The review's loops stay in the run's count across a round of changes.
+#[tokio::test]
+async fn a_round_of_changes_keeps_the_loops_the_build_took() {
+    let d = first_build(
+        2.0,
+        proof(true),
+        Box::new(|stage: &StageSpec, _n: usize| {
+            let verdict = (stage.role == "code_review").then_some(ReviewVerdict::ChangesRequested);
+            outcome(StageStatus::Done, "change the header", verdict, None)
+        }),
+    );
+    d.orch.run_to_pause(&d.run).await.unwrap();
+    assert_eq!(d.stage(3).loop_iterations, 2);
+    assert_eq!(earlier_loops(&d.db.lock(), &d.run), 0);
+    d.orch.resolve_checkpoint_apply_only(&d.run, None, CheckpointAction::SendBack { feedback: Some("again".into()) }).unwrap();
+    assert_eq!(d.stage(3).loop_iterations, 0);
+    assert_eq!(earlier_loops(&d.db.lock(), &d.run), 2);
+}
+
 #[tokio::test]
 async fn greenfield_keeps_every_gate() {
     let (_tmp, db) = open_db();

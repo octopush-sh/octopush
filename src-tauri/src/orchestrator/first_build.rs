@@ -77,6 +77,18 @@ pub const STEP_BY_STEP: &str = "You chose to take it step by step.";
 /// The reason turning the sandbox off gives.
 pub const SANDBOX_OFF: &str = "The sandbox was turned off.";
 
+/// Where the app keeps how many review loops a run took before its
+/// **Ask for changes** rounds reset the review's count (`app_meta`).
+pub fn earlier_loops_key(run_id: &str) -> String {
+    format!("first_build_loops:{run_id}")
+}
+
+/// The review loops run `run_id` took in rounds since sent back; 0 when
+/// none, or when the count can't be read.
+pub fn earlier_loops(db: &Db, run_id: &str) -> i64 {
+    db.meta_get(&earlier_loops_key(run_id)).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 /// Why anything but keeping it or asking for changes is refused at a First
 /// build's last gate (#1318, B4): the build ends at one decision.
 pub const FINAL_GATE_ONLY: &str = "A first build ends at one decision: keep it, or ask for changes.";
@@ -1326,12 +1338,29 @@ impl super::Orchestrator {
             .filter(|n| !n.is_empty())
             .ok_or_else(|| AppError::Other("Say what should change.".into()))?;
         let feedback = format!("The director looked at the first build and asked for changes:\n{note}");
+        let mut loops_so_far = 0;
         for s in stages.iter().filter(|s| s.position >= CHANGES_FROM_POSITION && s.position <= last.position) {
             let (closing, reset) = if s.id == last.id { (Some(feedback.as_str()), None) } else { (None, Some(feedback.as_str())) };
             self.archive_and_reset_stage(run_id, s, closing, reset, false)?;
             if s.id != last.id && s.loop_target_position.is_some() && s.loop_iterations > 0 {
+                loops_so_far += s.loop_iterations;
                 self.db.lock().set_stage_loop_iterations(&s.id, 0)?;
             }
+        }
+        // The review's fresh loop budget forgets the loops it took: the
+        // run keeps their count for its summary.
+        if loops_so_far > 0 {
+            let db = self.db.lock();
+            let earlier = earlier_loops(&db, run_id);
+            db.meta_set(&earlier_loops_key(run_id), &(earlier + loops_so_far).to_string())?;
+        }
+        // Once the posture ended (the sandbox turned off, or taken step by
+        // step), the stages this reset run with no boundary of their own:
+        // each waits for the director, as every unfinished stage did when it
+        // ended. The reset ones were done then, so they are gated now.
+        let posture_held = self.db.lock().run_posture(run_id)?.as_deref() == Some(POSTURE);
+        if !posture_held {
+            self.db.lock().gate_unfinished_stages(run_id)?;
         }
         self.recompute_run_cost(run_id)?;
         Ok(true)

@@ -318,7 +318,7 @@ Open it · Read the diff · 7 files                THE CREW CHECKED            (
 | The page fails to load in the window | `The preview stopped answering.` + **Serve it again** |
 | Reviewer still had notes at the loop cap | a fourth, amber line under the receipt: `the reviewer still had 2 notes` (expands to them) |
 | **A gated run (a CLI sign-in, or the director's choice)** | the same card at the last gate. Eyebrow `THE BUILD`; third receipt row `RAN IN  a sandbox for writes · ✓ you approved each stage`; no refusal count, because nothing was confined beyond writes. The bar is the gate's own: **Keep it** approves the last gate, **Ask for changes** is the gate's send-back |
-| Budget ran out before Verify (user chose "Stop and look") | the receipt's second row reads `$2.00 of $2.00 · stopped at First increment`; the bar offers **Keep what exists** and **Raise the budget and continue**. **Keep what exists** asks `Keep what exists and end the build here?` (`The crew stops. The project keeps every file it wrote, and the stages left don't run.`) and ends the run: its files and the card stay |
+| Budget ran out before Verify (user chose "Stop and look") | the receipt's second row reads `$2.00 of $2.00 · stopped at First increment`; the bar offers **Keep what exists** and **Raise the budget to $3.00 and continue**. **Keep what exists** asks `Keep what exists and end the build here?` (`The crew stops. The project keeps every file it wrote, and the stages left don't run.`) and ends the run: its files and the card stay, and its bar reads `ended early · files kept` |
 
 **Motion.** The card's two columns enter with `.octo-fade-in`; receipt rows `.octo-rise-in` on the shared stagger. No sweep, no halo: the run is not finished until the user decides.
 
@@ -326,7 +326,7 @@ Open it · Read the diff · 7 files                THE CREW CHECKED            (
 
 ### Moment 7: keep it, or ask for changes
 
-**Keep it.** Approves the gate; the run completes. This is the one ceremony, and all of it already exists in Direct. It plays only once **Keep it** went through, and nothing else sets it:
+**Keep it.** Approves the gate; the run completes. This is the one ceremony, and all of it already exists in Direct. It plays only once the run has completed after **Keep it**, and nothing else sets it:
 
 1. The top-bar Octo goes `pushed`: one rise with its brass halo, happy eyes (900ms / 1200ms, one shot).
 2. The ledger strip's solid brass sweep (`.octo-sweep`, 600ms) and its serif phrase:
@@ -345,7 +345,7 @@ The existing rename toast may follow, unchanged.
 
 Sending returns the canvas to moment 5 for the range First increment → Review → Verify, on the same run and the same budget, and ends on the same card. The window reloads when the new result serves. If the budget left is under the estimate for a round, the amber line says so before sending: `A round usually costs $0.20–$0.50. The crew will stop and ask if it runs out.`
 
-**States:** empty feedback disables the CTA (`title="Say what should change"`); a chosen note alone is feedback enough. The reviewer's notes are the bullet items of its findings, offered only when its journal ends with changes still asked, and a chosen note goes into the feedback verbatim on its own line. The round's estimate is the run's estimate from First increment on. With the budget already spent, the line reads `The budget is spent: $2.00 of $2.00.` and **Raise it to $3.00** takes the CTA's place until it is raised.
+**States:** empty feedback disables the CTA (`title="Say what should change"`); a chosen note alone is feedback enough. The reviewer's notes are the bullet items of its findings, offered only when its journal ends with changes still asked, and a chosen note goes into the feedback verbatim on its own line, under `Reviewer's notes the director chose:`. After the posture ended, the round's stages each wait for the director. The round's estimate is the run's estimate from First increment on. With the budget already spent, the line reads `The budget is spent: $2.00 of $2.00.` and **Raise it to $3.00** takes the CTA's place until it is raised.
 
 **Why it is memorable.** The celebration is small and the user causes it. Asking for changes costs one sentence and shows the money left before it is spent.
 

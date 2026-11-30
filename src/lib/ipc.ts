@@ -479,6 +479,9 @@ export interface RunDetail {
   /** How a First build ends when its project came from a template (the
    *  template's own end: `a page you can open`); null otherwise. */
   endsWith?: string | null;
+  /** Review loops a First build took in rounds since sent back (a round
+   *  of changes resets the review's own count). */
+  earlierLoops?: number;
 }
 
 /** One check of a boundary proof (#1318): what it tried, and how it came out. */

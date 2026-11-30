@@ -14,6 +14,7 @@ import {
   isUnreachable,
   providerOf,
   raisedBudget,
+  strictAmount,
 } from "../lib/firstBuild";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
@@ -42,6 +43,8 @@ export interface FirstBuildEnd {
   onItsOwn: boolean;
   /** Decisions it made on its own, for the line. */
   autoDecisions: number;
+  /** Review loops from rounds since sent back, for the line. */
+  earlierLoops?: number;
   /** The reviewer's open notes, offered as toggles in **Ask for changes**. */
   reviewerNotes: string[];
   /** What a round of changes usually costs, when it can be priced. */
@@ -179,7 +182,7 @@ export function RunControlBar(props: Props) {
   const { run, blockedStage } = props;
 
   if (isTerminalRun(run.status)) {
-    return <TerminalBar run={run} onRunAgain={props.onRunAgain} />;
+    return <TerminalBar run={run} onRunAgain={props.onRunAgain} endedEarly={!!props.firstBuildEnd?.looking} />;
   }
   if (run.status === "draft") {
     return <DraftBar onStart={props.onStart} onDiscard={props.onAbort} beacon={props.beacon ?? false} />;
@@ -293,8 +296,8 @@ function AmountField({ value, onChange, label }: { value: string; onChange: (v: 
 
 /** A positive amount above `floor`, or null. */
 function amountAbove(text: string, floor: number): number | null {
-  const v = Number.parseFloat(text.trim().replace(/^\$/, ""));
-  return Number.isFinite(v) && v > floor ? Math.round(v * 100) / 100 : null;
+  const v = strictAmount(text);
+  return v != null && v > floor ? v : null;
 }
 
 /**
@@ -324,7 +327,7 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
     <div data-tour="first-build-decision" className="octo-fade-in border-t border-[var(--brass-dim)] bg-[var(--brass-faint)] px-4 py-3">
       <div className="flex items-center gap-3">
         <span className="octo-tabular min-w-0 flex-1 truncate font-mono text-[11px] text-octo-sage">
-          {finalLine(run, stages, end.onItsOwn, end.autoDecisions)}
+          {finalLine(run, stages, end.onItsOwn, end.autoDecisions, end.earlierLoops)}
         </span>
         <button
           type="button"
@@ -468,7 +471,9 @@ function FirstBuildBudgetBar({ run, end, beacon, onAbort }: { run: Run; end: Fir
           title={raiseTo == null ? "The new budget has to be more than the current one" : undefined}
           className={`${beacon && raiseTo != null ? "octo-stage-pulse " : ""}${CEREMONIAL}`}
         >
-          {end.looking ? "Raise the budget and continue" : `Raise it to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`}
+          {end.looking
+            ? `Raise the budget to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`
+            : `Raise it to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`}
         </button>
       </div>
       {confirmKeep && (
@@ -627,8 +632,11 @@ function DraftBar({ onStart, onDiscard, beacon }: { onStart: () => void; onDisca
   );
 }
 
-function TerminalBar({ run, onRunAgain }: { run: Run; onRunAgain: () => void }) {
-  const word = run.status === "completed" ? "completed" : run.status === "aborted" ? "aborted" : "failed";
+function TerminalBar({ run, onRunAgain, endedEarly = false }: { run: Run; onRunAgain: () => void; endedEarly?: boolean }) {
+  // A First build ended at its budget stop with **Keep what exists**: the
+  // run was ended early and its files are kept (#1318, B4).
+  const word =
+    run.status === "completed" ? "completed" : run.status === "aborted" ? (endedEarly ? "ended early · files kept" : "aborted") : "failed";
   const cls = run.status === "completed" ? "text-octo-verdigris" : run.status === "failed" ? "text-octo-rouge" : "text-octo-mute";
   return (
     <div className="octo-fade-in flex items-center gap-3 border-t border-octo-hairline bg-octo-panel px-4 py-2.5">
