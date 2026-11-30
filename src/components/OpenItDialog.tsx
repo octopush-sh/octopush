@@ -397,7 +397,7 @@ export function OpenItDialog({
                 <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Why Octopush thinks so</p>
                 <ul data-tour="open-it-evidence" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.evidence.map((e) => (
-                    <li key={e} className="text-[11px] leading-snug text-octo-sage">
+                    <li key={e} className="break-words text-[11px] leading-snug text-octo-sage">
                       {e}
                     </li>
                   ))}

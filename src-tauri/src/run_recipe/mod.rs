@@ -1541,31 +1541,60 @@ fn python_web(dir: &Path, rel: &str, pyproject: Option<&toml::Table>) -> Option<
 /// that names what it downloads.
 const WRAPPERS: [(&str, &str); 2] = [("mvnw", ".mvn/wrapper/maven-wrapper.properties"), ("gradlew", "gradle/wrapper/gradle-wrapper.properties")];
 
-/// The distribution a wrapper's properties file names, as it can be shown,
-/// or why Octopush can't say which one the wrapper would download. Java
-/// reads a properties file with continued lines, `\u` escapes (in keys
-/// too) and the last of a repeated key, and Octopush reads none of that:
-/// the file may hold no backslash but the customary `\:`, and exactly one
-/// `distributionUrl`. Anything else stops the recipe ([`recipe_run`]).
+/// The longest wrapper URL the evidence shows. A longer one stops the
+/// recipe: it is never shown cut short.
+const MAX_WRAPPER_URL: usize = 300;
+
+/// The distribution a wrapper's properties file names, exactly as Java
+/// reads it, or why Octopush can't say which one the wrapper would
+/// download. Java reads a properties file as ISO-8859-1, ends a line at
+/// `\n`, `\r\n` or a bare `\r`, joins continued lines, reads `\u` escapes
+/// (in keys too) and takes the last of a repeated key; Octopush reads none
+/// of that, so the file must be plain ASCII with no bare `\r`, no
+/// character that can hide what it says and no backslash but the
+/// customary `\:`, and must name `distributionUrl` exactly once. The value
+/// is split from its key as Java splits it (whitespace, then at most one
+/// `=` or `:`, then whitespace) and shown whole: printable ASCII, at most
+/// [`MAX_WRAPPER_URL`] characters, never cut. Anything else stops the
+/// recipe ([`recipe_run`]).
 fn wrapper_url(properties: &Path) -> Result<String, String> {
     let Some(text) = read_small(properties) else {
         return Err("is missing, a link or too large, so Octopush can't tell what the wrapper downloads".to_string());
     };
+    let bare_cr = text.match_indices('\r').any(|(at, _)| !text[at + 1..].starts_with('\n'));
+    if !text.is_ascii() || bare_cr || crate::workspace_setup::hides_characters(&text) {
+        return Err("holds a character Java reads differently (a lone carriage return, a non-ASCII or a hidden character), so Octopush can't tell which distribution the wrapper downloads".to_string());
+    }
     if text.replace("\\:", ":").contains('\\') {
         return Err("holds an escape or a continued line, so Octopush can't tell which distribution the wrapper downloads".to_string());
     }
-    let separator = |c: char| c == '=' || c == ':' || c.is_whitespace();
+    // Java's whitespace in a properties file: space, tab and form feed.
+    let space = |c: char| matches!(c, ' ' | '\t' | '\x0c');
     let urls: Vec<&str> = text
         .lines()
-        .map(str::trim_start)
-        .filter(|line| !line.starts_with(['#', '!']))
+        .map(|line| line.trim_start_matches(space))
+        .filter(|line| !line.starts_with(['#', '!']) && !line.is_empty())
         .filter_map(|line| {
-            let end = line.find(separator).unwrap_or(line.len());
-            (line.get(..end) == Some("distributionUrl")).then(|| line[end..].trim_start_matches(separator).trim_end())
+            let end = line.find(|c: char| c == '=' || c == ':' || space(c)).unwrap_or(line.len());
+            if &line[..end] != "distributionUrl" {
+                return None;
+            }
+            let rest = line[end..].trim_start_matches(space);
+            let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest);
+            Some(rest.trim_start_matches(space))
         })
         .collect();
     match urls.as_slice() {
-        [url] if !url.is_empty() => Ok(shown_name(&url.replace("\\:", ":"))),
+        [url] if !url.is_empty() => {
+            let url = url.replace("\\:", ":");
+            let shown = url.trim_end_matches(space);
+            if shown.len() > MAX_WRAPPER_URL || !shown.chars().all(|c| c.is_ascii_graphic()) {
+                return Err(format!(
+                    "names a distributionUrl Octopush can't show whole (longer than {MAX_WRAPPER_URL} characters, or with a space or a control character), so it can't tell what the wrapper downloads"
+                ));
+            }
+            Ok(shown.to_string())
+        }
         [] | [_] => Err("names no distributionUrl, so Octopush can't tell what the wrapper downloads".to_string()),
         _ => Err(format!("names distributionUrl {} times, so Octopush can't tell which distribution the wrapper downloads", urls.len())),
     }
@@ -4814,8 +4843,24 @@ mod tests {
         for good in ["distributionUrl=https://repo.example/maven.zip\n", "# a comment\ndistributionUrl = https\\://repo.example/maven.zip\nwrapperVersion=3.3.2\n"] {
             assert_eq!(stopped(Some(good)), (None, true), "{good:?}");
         }
-        let shown = tree(&[("p", "distributionUrl=https\\://repo.example/maven.zip\n")]);
-        assert_eq!(wrapper_url(&shown.path().join("p")).as_deref(), Ok("https://repo.example/maven.zip"));
+        let url_of = |text: &str| {
+            let ws = tree(&[("p", text)]);
+            wrapper_url(&ws.path().join("p"))
+        };
+        assert_eq!(url_of("distributionUrl=https\\://repo.example/maven.zip\n").as_deref(), Ok("https://repo.example/maven.zip"));
+        // Shown whole, never cut: the stock Gradle URL (63 characters), and a
+        // long host whose real end lies past where a cut would fall.
+        let stock = "https://services.gradle.org/distributions/gradle-8.10.2-bin.zip";
+        assert_eq!(stock.len(), 63);
+        assert_eq!(url_of(&format!("distributionBase=GRADLE_USER_HOME\r\ndistributionUrl={}\r\n", stock.replace(':', "\\:"))).as_deref(), Ok(stock));
+        let long = "https://services.gradle.org.downloads.example-mirror.invalid.evil.example/gradle-8.10.2-bin.zip";
+        assert_eq!(url_of(&format!("distributionUrl={long}\n")).as_deref(), Ok(long));
+        assert!(url_of(&format!("distributionUrl=https://{}.example/x.zip\n", "a".repeat(MAX_WRAPPER_URL))).unwrap_err().contains("can't show whole"));
+        // The value is split from its key as Java splits it.
+        // `key = : value`: Java's value is ": value", which holds a space, so it isn't shown.
+        assert!(url_of("distributionUrl = : https://x.example/a.zip\n").unwrap_err().contains("can't show whole"));
+        assert_eq!(url_of("distributionUrl==https://x.example/a.zip\n").as_deref(), Ok("=https://x.example/a.zip"));
+        assert_eq!(url_of("distributionUrl\thttps://x.example/a.zip\n").as_deref(), Ok("https://x.example/a.zip"));
         // Java takes the last of a repeated key, joins continued lines and
         // reads \u escapes, in keys too: none of it is guessed at.
         for (bad, why) in [
@@ -4824,6 +4869,15 @@ mod tests {
             ("distributionUrl=https://repo.example/\\\n  ../evil.zip\n", "an escape or a continued line"),
             ("other=x \\\ndistributionUrl=https://repo.example/maven.zip\n", "an escape or a continued line"),
             ("distributionUrl:\n", "names no distributionUrl"),
+            // Java ends a line at a bare \r, Rust's lines() doesn't: the
+            // second key is real to Java, a comment to a naive reader.
+            (
+                "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10.2-bin.zip\n#\rdistributionUrl=https\\://evil.example/gradle.zip\n",
+                "a lone carriage return",
+            ),
+            ("distributionUrl=https://repo.example/maven.zip\r", "a lone carriage return"),
+            ("distributionUrl=https://repo.example/m\u{e9}ven.zip\n", "a non-ASCII or a hidden character"),
+            ("distributionUrl=https://repo.example/maven.zip extra\n", "can't show whole"),
             ("wrapperVersion=3.3.2\n", "names no distributionUrl"),
         ] {
             let (link, offered) = stopped(Some(bad));
