@@ -19,12 +19,14 @@ vi.mock("../lib/ipc", () => ({
     listRecentProjects: vi.fn().mockResolvedValue([]),
     listClosedProjects: vi.fn().mockResolvedValue([]),
     listModels: vi.fn().mockResolvedValue([]),
+    // The catalog holds a First build crew, so "A crew, on its own" can be chosen.
+    listPipelines: vi.fn().mockResolvedValue([{ pipeline: { id: "fb", name: "First build", isBuiltin: true }, stages: [] }]),
     detectConnections,
   },
 }));
 vi.mock("../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
 
-const PROMPT = /Describe what you want to build/i;
+const PROMPT = "What shall we build?";
 
 beforeEach(() => {
   useProjectStore.setState({ recent: [], closed: [], loading: false, error: null });
@@ -72,31 +74,48 @@ describe("WelcomeScreen — prompt genesis", () => {
   it("still offers the project-first route (Begin a new study)", () => {
     const onNewProject = vi.fn();
     render(<WelcomeScreen onNewProject={onNewProject} onGenesis={vi.fn()} onSketch={vi.fn()} />);
-    fireEvent.click(screen.getByText("Begin a new study"));
+    const study = screen.getByRole("button", { name: "Begin a new study" });
+    expect(study).toHaveAttribute("title", expect.stringContaining("Begin a new study"));
+    fireEvent.click(study);
     expect(onNewProject).toHaveBeenCalledTimes(1);
   });
 
-  it("groups every secondary route on one quiet line under the single primary CTA", () => {
-    render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
-    const line = screen.getByText(/think it through first/i).parentElement;
-    expect(screen.getByText("Begin a new study").parentElement).toBe(line);
-    expect(screen.getByText("open one from disk").parentElement).toBe(line);
-    expect(screen.queryByText(/^or$/i)).not.toBeInTheDocument();
+  it("puts the project-first routes on the desk's bar as icons beside the single primary CTA; nothing is an underlined link", () => {
+    const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    const study = screen.getByRole("button", { name: "Begin a new study" });
+    const open = screen.getByRole("button", { name: "Open a folder from disk" });
+    expect(study.parentElement).toBe(cta.parentElement);
+    expect(open.parentElement).toBe(cta.parentElement);
+    for (const icon of [study, open]) {
+      expect(icon.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+      expect(icon).toHaveClass("text-octo-mute", "rounded-md");
+    }
+    expect(open).toHaveAttribute("title", expect.stringContaining("⌘O"));
     expect(screen.getAllByText("Set a crew on it")).toHaveLength(1);
+    for (const el of Array.from(container.querySelectorAll("*"))) {
+      expect(el.getAttribute("class") ?? "").not.toMatch(/(^|\s)underline(\s|$)|rounded-full/);
+    }
   });
 
-  it("'open one from disk' reveals the path field", () => {
+  it("the folder icon, and ⌘O, reveal the path field", () => {
+    const { unmount } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Open a folder from disk" }));
+    expect(screen.getByPlaceholderText("/path/to/project")).toBeInTheDocument();
+    unmount();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
-    fireEvent.click(screen.getByText("open one from disk"));
+    expect(screen.queryByPlaceholderText("/path/to/project")).toBeNull();
+    fireEvent.keyDown(window, { key: "o", metaKey: true });
     expect(screen.getByPlaceholderText("/path/to/project")).toBeInTheDocument();
   });
 
-  it("'think it through first' opens the Sketchbook with the typed prompt", async () => {
+  it("'Think it through' opens the Sketchbook with the typed prompt", async () => {
     const onSketch = vi.fn();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={onSketch} />);
     await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
-    fireEvent.change(screen.getByPlaceholderText(PROMPT), { target: { value: "a habit tracker idea" } });
-    fireEvent.click(screen.getByText(/think it through first/i));
+    fireEvent.click(screen.getByRole("radio", { name: "Think it through" }));
+    fireEvent.change(screen.getByLabelText("What do you want to think through"), { target: { value: "a habit tracker idea" } });
+    fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
     await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea"));
   });
 });
@@ -108,7 +127,8 @@ describe("WelcomeScreen — The Octo during setup (#1319)", () => {
     const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
     const octo = () => container.querySelector("svg.octo-mascot")!;
     expect(octo()).toHaveClass("octo-mascot--search");
-    expect(octo()).toHaveAttribute("width", "96");
+    // Three quarters of what it was before the desk (#1341).
+    expect(octo()).toHaveAttribute("width", "72");
     answer({ providers: [], active: null, git: "found" });
     await waitFor(() => expect(octo()).toHaveClass("octo-mascot--idle"));
   });
@@ -117,7 +137,7 @@ describe("WelcomeScreen — The Octo during setup (#1319)", () => {
     localStorage.setItem("octo-connected", "1");
     const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
     const octo = () => container.querySelector("svg.octo-mascot")!;
-    expect(octo()).toHaveAttribute("width", "116");
+    expect(octo()).toHaveAttribute("width", "88");
     await waitFor(() => expect(octo()).toHaveClass("octo-mascot--idle"));
     useConnectionStore.setState({ connectedAt: Date.now() });
     await waitFor(() => expect(octo()).toHaveClass("octo-mascot--pushed-beat"));
@@ -152,5 +172,28 @@ describe("WelcomeScreen — Recent's kept recipe (#1321)", () => {
     await waitFor(() => expect(useRunRecipeStore.getState()).toMatchObject({ openFor: "w1", beginKept: true }));
     expect(open).toHaveBeenCalledWith("/p/sample-shop");
     vi.mocked(ipc.listRecentProjects).mockResolvedValue([]);
+  });
+
+  it("Recent and Recently closed are chips, each with an icon, a title and a name; none is brass at rest", async () => {
+    vi.mocked(ipc.listRecentProjects).mockResolvedValue([{ ...project, recipe: undefined }]);
+    vi.mocked(ipc.listClosedProjects).mockResolvedValue([{ ...project, id: "p3", name: "sketchbook", path: "/p/sketchbook", recipe: undefined }]);
+    const open = vi.fn(async () => {});
+    useProjectStore.setState({ open });
+    render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    const recent = await screen.findByRole("button", { name: "Open sample-shop" });
+    const closed = await screen.findByRole("button", { name: "Reopen sketchbook" });
+    expect(recent).toHaveAttribute("title", "Open /p/sample-shop");
+    expect(closed).toHaveAttribute("title", "Reopen /p/sketchbook");
+    for (const chip of [recent, closed]) {
+      expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+      expect(chip.querySelector("svg")).toHaveClass("text-octo-mute");
+      expect(chip).toHaveClass("rounded-md", "border-octo-hairline");
+      expect(chip.className).not.toMatch(/(^|\s)(text|bg|border)-octo-brass|rounded-full|underline/);
+    }
+    expect(closed).toHaveClass("font-mono");
+    fireEvent.click(closed);
+    expect(open).toHaveBeenCalledWith("/p/sketchbook");
+    vi.mocked(ipc.listRecentProjects).mockResolvedValue([]);
+    vi.mocked(ipc.listClosedProjects).mockResolvedValue([]);
   });
 });

@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import {
   GENESIS_CTA_INK_PRIMED,
   GENESIS_CTA_INK_RECEDED,
-  GENESIS_LINK_CLASS,
+  GENESIS_ACTION_CLASS,
   GenesisPrompt,
 } from "./GenesisPrompt";
+import { HINT_CLI, HINT_CONNECT, HINT_GATES, HINT_OWN, HINT_TALK, TALK_NEEDS_API } from "../lib/genesisDesk";
 import { composite, contrastRatio, hexToRgb } from "../lib/contrast";
 import { PROVENANCE_LINE, STEP_BY_STEP_TITLE, USE_THAT_KEY_TITLE } from "../lib/connections";
 import type { ConnectionCandidate, ConnectionId, Connections } from "../lib/ipc";
@@ -101,7 +102,22 @@ const keyActive = (id: ConnectionId = "anthropic-key") =>
   report({ [id]: cand(id, "ready", { source: "settings" }) }, { active: { id, model: null, unattendedCapable: true } });
 const cliActive = report(claudeInstalled, { active: { id: "claude-code", model: null, unattendedCapable: false } });
 
-const brief = () => screen.getByPlaceholderText(/Describe what you want to build/i);
+const brief = () => screen.getByLabelText(/^What do you want to (build|think through)$/);
+/** A way to begin, in the radiogroup above the desk. */
+const mode = (name: string) => within(screen.getByRole("radiogroup", { name: "How to begin" })).getByRole("radio", { name });
+/** A fact on the desk's bar: its button, once the block is connected. */
+const fact = (label: string) => screen.findByRole("button", { name: new RegExp(`^${label}: `) });
+/** Open a fact's popover and return it. */
+async function openFact(label: string): Promise<HTMLElement> {
+  const button = await fact(label);
+  if (button.getAttribute("aria-expanded") !== "true") fireEvent.click(button);
+  return screen.getByRole("dialog");
+}
+/** The budget field, in the At most popover. */
+async function budgetField(): Promise<HTMLElement> {
+  await openFact("At most");
+  return screen.getByLabelText("Budget for this build, in dollars");
+}
 /** Whether the connect panel is folded away (its Reveal is aria-hidden). */
 function panelHidden(container: HTMLElement): boolean {
   const panel = container.querySelector('[data-tour="connect-panel"]');
@@ -182,7 +198,8 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     render(<GenesisPrompt onSubmit={onSubmit} onSketch={onSketch} />);
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     fireEvent.keyDown(brief(), { key: "Enter" });
-    fireEvent.click(screen.getByRole("button", { name: /think it through first/i }));
+    fireEvent.click(mode("Think it through"));
+    fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
     await act(async () => answer({ ...keyActive(), git: "missing" }));
     expect(await screen.findByText(/git isn't installed/)).toBeInTheDocument();
     await act(async () => {
@@ -190,32 +207,57 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     });
     expect(onSubmit).not.toHaveBeenCalled();
     expect(onSketch).not.toHaveBeenCalled();
-    expect(screen.getByText("Set a crew on it")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Think it through" })).toBeDisabled();
   });
 
-  it("the sketch link pressed before detection answers waits for it too", async () => {
+  it("thinking it through pressed before detection answers waits for it too", async () => {
     let answer!: (r: Connections) => void;
     m.detect.mockReturnValueOnce(new Promise<Connections>((r) => (answer = r)));
     const onSketch = vi.fn();
     render(<GenesisPrompt onSubmit={vi.fn()} onSketch={onSketch} />);
+    fireEvent.click(mode("Think it through"));
     fireEvent.change(brief(), { target: { value: "a habit tracker" } });
-    fireEvent.click(screen.getByRole("button", { name: /think it through first/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
     await act(async () => answer(keyActive()));
     await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker"));
   });
 
-  it("a key Octopush already holds: no panel, the connection line with the model picker", async () => {
-    m.detect.mockResolvedValue(keyActive());
+  it("a key Octopush already holds: no panel, the Runs on fact with the connection and the model picker", async () => {
+    m.detect.mockResolvedValue(
+      report(
+        { "anthropic-key": cand("anthropic-key", "ready", { source: "settings" }), "openai-key": cand("openai-key", "ready", { source: "settings" }) },
+        { active: { id: "anthropic-key", model: null, unattendedCapable: true } },
+      ),
+    );
     const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
-    await screen.findByLabelText("Crew model");
+    const runsOn = await fact("Runs on");
     expect(panelHidden(container)).toBe(true);
-    expect(container.querySelector('[data-tour="genesis-connection"]')).toHaveTextContent("crew runs on");
-    // change reopens the panel; nothing is lost.
-    fireEvent.click(screen.getByRole("button", { name: "change" }));
+    expect(container.querySelector('[data-tour="genesis-connection"]')).toBe(runsOn);
+    expect(runsOn).toHaveTextContent("Runs onAnthropic key");
+    expect(runsOn).toHaveAttribute("aria-expanded", "false");
+    // The popover lists the real connections, a check on the chosen one.
+    const pop = await openFact("Runs on");
+    expect(pop).toHaveClass("octo-menu-enter");
+    expect(pop).toHaveAccessibleName("Crew runs on");
+    const options = within(pop).getAllByRole("radio");
+    expect(options.map((o) => [o.textContent, o.getAttribute("aria-checked")])).toEqual([
+      ["Anthropic · API keyCan build on its own.", "true"],
+      ["OpenAI · API keyCan build on its own.", "false"],
+    ]);
+    expect(await within(pop).findByLabelText("Crew model")).toBeInTheDocument();
+    // Another one is one click away.
+    fireEvent.click(options[1]);
+    await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("openai-key", null));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Connect another reopens the panel; nothing is lost.
+    await openFact("Runs on");
+    fireEvent.click(screen.getByRole("button", { name: "Connect another" }));
     expect(panelHidden(container)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /^Keep / }));
+    expect(panelHidden(container)).toBe(true);
   });
 
-  it("Use Claude Code runs the sign-in check once, then folds into the step-by-step line", async () => {
+  it("Use Claude Code runs the sign-in check once, then folds into the facts, step by step", async () => {
     m.detect.mockResolvedValueOnce(report(claudeInstalled)).mockResolvedValue(cliActive);
     let signedIn!: (r: unknown) => void;
     m.connectClaudeCli.mockReturnValue(new Promise((r) => (signedIn = r)) as never);
@@ -228,10 +270,14 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     );
     await waitFor(() => expect(panelHidden(container)).toBe(true));
     expect(m.connectClaudeCli).toHaveBeenCalledTimes(1);
-    const line = container.querySelector('[data-tour="genesis-connection"]')!;
-    // The pieces sit on one line with gaps between them (no text spaces).
-    expect(line.textContent?.replace(/\s+/g, "")).toBe("crewrunsonClaudeCode·stepbystep·change");
-    expect(screen.getByText("· step by step")).toHaveAttribute("title", STEP_BY_STEP_TITLE);
+    expect(container.querySelector('[data-tour="genesis-connection"]')).toHaveTextContent("Runs onClaude Code");
+    // A CLI sign-in can't build on its own: that mode is off and says why,
+    // step by step is the one in effect, and the helper line offers a key.
+    expect(mode("A crew, on its own")).toHaveAttribute("aria-disabled", "true");
+    expect(mode("A crew, on its own")).toHaveAttribute("title", STEP_BY_STEP_TITLE);
+    expect(mode("Step by step")).toHaveAttribute("aria-checked", "true");
+    expect(await screen.findByText(HINT_CLI)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add an API key" })).toBeInTheDocument();
     expect(useConnectionStore.getState().connectedAt).not.toBeNull();
   });
 
@@ -280,11 +326,12 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(m.checkProviderKey).toHaveBeenCalledWith("anthropic", "sk-ant-yyy");
     expect(m.saveProviders.mock.calls[0][0].find((p) => p.name === "anthropic")?.enabled).toBe(true);
     expect(m.saveSettings.mock.calls[0][0].providerKeys.anthropic).toBe("sk-ant-yyy");
-    const budget = await screen.findByLabelText("Budget for this build, in dollars");
+    // The promise appears on the bar: its budget and its sandbox.
+    expect(await fact("At most")).toHaveTextContent("At most$1.00");
+    expect(await fact("Runs in")).toHaveTextContent("Runs ina sandbox on this Mac");
     expect(onSubmit).not.toHaveBeenCalled();
     expect(brief()).toHaveValue("a todo cli");
     // The second click is made on the promise and its budget.
-    expect(budget).toHaveValue("1.00");
     fireEvent.click(screen.getByText("Set a crew on it"));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0]).toBe("a todo cli");
@@ -326,20 +373,22 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     expect(brief()).toHaveValue("a todo cli");
   });
 
-  it("thinking it through with only a CLI connected says Talk needs an API key; building still works", async () => {
+  it("with only a CLI connected, thinking it through is off and says it needs an API key; building still works", async () => {
     m.detect.mockResolvedValue(cliActive);
     const onSketch = vi.fn();
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} onSketch={onSketch} />);
-    await screen.findByText("Claude Code");
+    await fact("Runs on");
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
-    fireEvent.click(screen.getByRole("button", { name: /think it through first/i }));
-    expect(
-      await screen.findByText("Talking it through needs an API key or a local model. Building works with Claude Code."),
-    ).toBeInTheDocument();
-    expect(onSketch).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByText("Set a crew on it"));
+    const talk = mode("Think it through");
+    expect(talk).toHaveAttribute("aria-disabled", "true");
+    expect(talk).toHaveAttribute("title", TALK_NEEDS_API);
+    fireEvent.click(talk);
+    expect(talk).toHaveAttribute("aria-checked", "false");
+    expect(mode("Step by step")).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByText("Begin step by step"));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSketch).not.toHaveBeenCalled();
   });
 
   it("git missing is said plainly, and the CTA waits for it", async () => {
@@ -503,7 +552,7 @@ describe("GenesisPrompt pre-flight", () => {
   it("connected, a brief alone gives the CTA full brass ink", async () => {
     m.detect.mockResolvedValue(keyActive());
     render(<GenesisPrompt onSubmit={vi.fn()} />);
-    await screen.findByLabelText("Crew model");
+    await fact("Runs on");
     const cta = screen.getByRole("button", { name: "Set a crew on it" });
     expect(cta).toHaveClass("text-octo-sage"); // no brief yet
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
@@ -511,20 +560,18 @@ describe("GenesisPrompt pre-flight", () => {
     expect(cta).not.toHaveClass("text-octo-sage");
   });
 
-  it("a disabled genesis link drops to mute ink", async () => {
-    m.detect.mockResolvedValue(keyActive());
-    render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
-    await screen.findByLabelText("Crew model");
-    const link = screen.getByRole("button", { name: /think it through first/i });
-    expect(link).toBeDisabled(); // no brief yet
-    expect(link).toHaveClass("text-octo-sage", "disabled:text-octo-mute", "disabled:hover:text-octo-mute");
-    expect(GENESIS_LINK_CLASS).not.toMatch(/disabled:hover:text-octo-sage/);
-  });
-
-  it("every secondary route shares one ink and one underline (#758)", () => {
-    expect(GENESIS_LINK_CLASS).toMatch(/(^|\s)text-octo-sage(\s|$)/);
-    expect(GENESIS_LINK_CLASS).toMatch(/hover:text-octo-ivory/);
-    expect(GENESIS_LINK_CLASS).not.toMatch(/(^|\s)text-octo-ivory(\s|$)|opacity/);
+  it("no underlined text link remains in the block: every secondary route is a quiet framed action (#1341)", async () => {
+    m.detect.mockResolvedValue(report(claudeInstalled));
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
+    const use = await screen.findByRole("button", { name: "Use Claude Code" });
+    expect(use).toHaveClass("rounded-md", "border", "border-octo-hairline", "font-serif", "text-octo-sage");
+    expect(GENESIS_ACTION_CLASS).toMatch(/(^|\s)text-octo-sage(\s|$)/);
+    expect(GENESIS_ACTION_CLASS).toMatch(/hover:text-octo-ivory/);
+    expect(GENESIS_ACTION_CLASS).toMatch(/disabled:text-octo-mute/);
+    expect(GENESIS_ACTION_CLASS).not.toMatch(/underline|rounded-full|(^|\s)(text|border|bg)-octo-brass|(^|\s)text-octo-ivory(\s|$)|opacity/);
+    for (const el of Array.from(container.querySelectorAll("*"))) {
+      expect(el.getAttribute("class") ?? "").not.toMatch(/(^|\s)underline(\s|$)|rounded-full/);
+    }
   });
 
   it("with a key but no brief, the same CTA reads 'Wake the crew' and only saves the key", async () => {
@@ -542,25 +589,18 @@ describe("GenesisPrompt pre-flight", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it("host links share one quiet line with 'or think it through first'", async () => {
+  it("the host's icon actions sit on the desk's bar, before the CTA", async () => {
     render(
       <GenesisPrompt
         onSubmit={vi.fn()}
         onSketch={vi.fn()}
-        links={[<button key="a" type="button">Begin a new study</button>]}
+        actions={<button type="button" title="Open a folder from disk" aria-label="Open a folder from disk" />}
       />,
     );
-    const sketch = screen.getByRole("button", { name: /think it through first/i });
-    const study = screen.getByRole("button", { name: "Begin a new study" });
-    expect(sketch.parentElement).toBe(study.parentElement);
-    await screen.findByLabelText("Anthropic API key");
-  });
-
-  it("'or think it through first' reads as a link, like its siblings", async () => {
-    render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
-    const link = screen.getByRole("button", { name: /think it through first/i });
-    expect(link).toHaveClass("underline", "text-octo-sage");
-    expect(link).not.toHaveClass("text-octo-mute", "text-octo-ivory");
+    const open = screen.getByRole("button", { name: "Open a folder from disk" });
+    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    expect(open.parentElement).toBe(cta.parentElement);
+    expect(open.compareDocumentPosition(cta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     await screen.findByLabelText("Anthropic API key");
   });
 
@@ -568,12 +608,196 @@ describe("GenesisPrompt pre-flight", () => {
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Crew model");
+    const pop = await openFact("Runs on");
+    fireEvent.click(await within(pop).findByLabelText("Crew model"));
+    fireEvent.click(await screen.findByRole("option", { name: /sonnet/i }));
+    fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     fireEvent.click(screen.getByText("Set a crew on it"));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
-    // Default (no explicit pick) → null model: the lineup as it is.
+    expect(onSubmit.mock.calls[0][2]).toBe("claude-sonnet-4-6");
+  });
+
+  it("with no pick, the model is null: the lineup as it is", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    await fact("Runs on");
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][2]).toBeNull();
+  });
+});
+
+describe("GenesisPrompt desk (#1341)", () => {
+  it("three ways to begin in a radiogroup: each sets the helper line, the placeholder and the CTA; the arrows move and choose", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} onSketch={vi.fn()} />);
+    await fact("Runs on");
+    const group = screen.getByRole("radiogroup", { name: "How to begin" });
+    expect(container.querySelector('[data-tour="genesis-modes"]')).toBe(group);
+    const radios = within(group).getAllByRole("radio");
+    expect(radios.map((r) => r.textContent)).toEqual(["A crew, on its own", "Step by step", "Think it through"]);
+    // Each carries an icon; only the chosen one's is brass. One tab stop.
+    for (const r of radios) {
+      expect(r.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+      expect(r).toHaveAttribute("title");
+      expect(r).toHaveClass("rounded-md");
+      expect(r.className).not.toMatch(/rounded-full|underline/);
+    }
+    expect(radios.map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false", "false"]);
+    expect(radios.map((r) => r.getAttribute("tabindex"))).toEqual(["0", "-1", "-1"]);
+    expect(radios[0].querySelector("svg")).toHaveClass("text-octo-brass");
+    expect(radios[1].querySelector("svg")).not.toHaveClass("text-octo-brass");
+    expect(await screen.findByText(HINT_OWN)).toBeInTheDocument();
+    expect(brief()).toHaveAttribute("placeholder", "What shall we build?");
+    expect(screen.getByRole("button", { name: "Set a crew on it" })).toBeInTheDocument();
+
+    radios[0].focus();
+    fireEvent.keyDown(radios[0], { key: "ArrowRight" });
+    expect(radios[1]).toHaveFocus();
+    expect(radios[1]).toHaveAttribute("aria-checked", "true");
+    expect(await screen.findByText(HINT_GATES)).toBeInTheDocument();
+    expect(brief()).toHaveAttribute("placeholder", "What shall we build, step by step?");
+    expect(screen.getByRole("button", { name: "Begin step by step" })).toBeInTheDocument();
+    // Step by step states its own promise: a sandbox for writes, each gate yours.
+    expect(await fact("Runs in")).toHaveTextContent("a sandbox for writes");
+
+    fireEvent.keyDown(radios[1], { key: "ArrowRight" });
+    expect(radios[2]).toHaveFocus();
+    expect(await screen.findByText(HINT_TALK)).toBeInTheDocument();
+    expect(brief()).toHaveAttribute("placeholder", "What do you want to think through?");
+    expect(screen.getByRole("button", { name: "Think it through" })).toBeInTheDocument();
+    // Nothing is built, so there is no budget and no boundary to state.
+    expect(screen.queryByRole("button", { name: /^At most: / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Runs in: / })).toBeNull();
+    // The arrows wrap.
+    fireEvent.keyDown(radios[2], { key: "ArrowRight" });
+    expect(radios[0]).toHaveFocus();
+    fireEvent.keyDown(radios[0], { key: "ArrowLeft" });
+    expect(radios[2]).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("Think it through opens the Sketchbook with the prompt, and is left out when the host has no Sketchbook", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSketch = vi.fn();
+    const onSubmit = vi.fn();
+    const { unmount } = render(<GenesisPrompt onSubmit={onSubmit} onSketch={onSketch} />);
+    await fact("Runs on");
+    fireEvent.click(mode("Think it through"));
+    const cta = screen.getByRole("button", { name: "Think it through" });
+    expect(cta).toBeDisabled();
+    fireEvent.change(brief(), { target: { value: "a habit tracker" } });
+    fireEvent.click(cta);
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker"));
+    expect(onSubmit).not.toHaveBeenCalled();
+    unmount();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    expect(screen.getAllByRole("radio").map((r) => r.textContent)).toEqual(["A crew, on its own", "Step by step"]);
+  });
+
+  it("with a CLI sign-in, 'A crew, on its own' is off: it says why, can't be chosen, and the arrows skip it", async () => {
+    m.detect.mockResolvedValue(cliActive);
+    const onSubmit = vi.fn();
+    const { container } = render(<GenesisPrompt onSubmit={onSubmit} onSketch={vi.fn()} />);
+    await fact("Runs on");
+    const own = mode("A crew, on its own");
+    const gates = mode("Step by step");
+    expect(own).toHaveAttribute("aria-disabled", "true");
+    expect(own).toHaveAttribute("title", STEP_BY_STEP_TITLE);
+    expect(own).toHaveAttribute("tabindex", "-1");
+    expect(gates).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(own);
+    expect(own).toHaveAttribute("aria-checked", "false");
+    gates.focus();
+    fireEvent.keyDown(gates, { key: "ArrowLeft" });
+    fireEvent.keyDown(gates, { key: "ArrowRight" });
+    expect(gates).toHaveAttribute("aria-checked", "true");
+    // The helper line says why, and offers adding an API key.
+    expect(await screen.findByText(HINT_CLI)).toBeInTheDocument();
+    expect(panelHidden(container)).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Add an API key" }));
+    expect(panelHidden(container)).toBe(false);
+    // The bar states a step-by-step promise, never a First build's.
+    expect(await fact("Runs in")).toHaveTextContent("a sandbox for writes");
+    expect(screen.queryByRole("button", { name: /a sandbox on this Mac/ })).toBeNull();
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.click(screen.getByRole("button", { name: "Begin step by step" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4].kind).toBe("gated");
+  });
+
+  it("each fact carries an icon and opens one popover at a time; Escape closes it and returns focus", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const runsOn = await fact("Runs on");
+    const atMost = await fact("At most");
+    const runsIn = await fact("Runs in");
+    for (const f of [runsOn, atMost, runsIn]) {
+      expect(f.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+      expect(f.querySelector("svg")).toHaveClass("text-octo-mute");
+      expect(f).toHaveAttribute("title");
+      expect(f).toHaveAttribute("aria-haspopup", "dialog");
+      expect(f).toHaveAttribute("aria-expanded", "false");
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(atMost);
+    expect(atMost).toHaveAttribute("aria-expanded", "true");
+    expect(atMost.querySelector("svg")).toHaveClass("text-octo-brass");
+    const pop = screen.getByRole("dialog");
+    expect(pop).toHaveClass("octo-menu-enter");
+    expect(pop).toHaveAccessibleName("At most");
+    // Opening another closes the first.
+    fireEvent.click(runsIn);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(atMost).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("dialog")).toHaveAccessibleName("Runs in");
+    // Escape closes it; focus goes back to the fact.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(runsIn).toHaveFocus();
+    // So does a click outside.
+    fireEvent.click(runsOn);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("the budget popover holds a field and a slider that move together, and the bar follows", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    render(<GenesisPrompt onSubmit={vi.fn()} />);
+    const field = await budgetField();
+    const slider = screen.getByLabelText("Budget");
+    expect(slider).toHaveAttribute("type", "range");
+    expect(field).toHaveValue("1.00");
+    expect(slider).toHaveValue("1");
+    fireEvent.change(slider, { target: { value: "2.5" } });
+    expect(field).toHaveValue("2.50");
+    expect(await fact("At most")).toHaveTextContent("At most$2.50");
+    fireEvent.change(field, { target: { value: "0.75" } });
+    expect(slider).toHaveValue("0.75");
+    expect(screen.getByText("The crew stops and asks when it reaches this.")).toBeInTheDocument();
+  });
+
+  it("⌘↵ sets the crew going from anywhere in the block; a plain Enter in the prompt does too", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} />);
+    await fact("Runs on");
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    fireEvent.keyDown(brief(), { key: "Enter", metaKey: true });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "first_build", budgetUsd: 1 });
+    // From the budget field, too.
+    const field = await budgetField();
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    // ⇧Enter is a new line, never a submit.
+    fireEvent.keyDown(brief(), { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(brief(), { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(3));
+    expect(screen.getByRole("button", { name: "Set a crew on it" }).querySelector("kbd")).toHaveTextContent("⌘↵");
   });
 });
 
@@ -627,16 +851,16 @@ describe("GenesisPrompt CTA contrast (#818)", () => {
 function cards(node = false): ProjectTemplateCard[] {
   const card = (
     id: string, name: string, endsWith: string, question: string, sampleSubject: string, icon: ProjectTemplateCard["icon"],
-    needs: string[][], needsLine: string | null,
+    needs: string[][], needsLine: string | null, lead: string,
   ): ProjectTemplateCard => {
     const variants = needs.map((n) => ({ needs: n, ready: n.every((p) => p !== "node" || node), previewKind: "output" as const }));
-    return { id, name, endsWith, question, sampleSubject, icon, variants, ready: variants.some((v) => v.ready), needsLine };
+    return { id, name, endsWith, question, sampleSubject, lead, icon, variants, ready: variants.some((v) => v.ready), needsLine };
   };
   return [
-    card("landing-page", "Landing page", "a page you can open", "What is the page for?", "a neighbourhood bakery", "panel-top", [[]], null),
-    card("cli-tool", "CLI tool", "its help, run for you", "What should the tool do?", "tally the lines of a text file", "square-terminal", [["node"]], "needs Node.js"),
-    card("rest-api", "REST API", "a local server you can call", "What does the API serve?", "a reading list", "server", [["node"]], "needs Node.js"),
-    card("data-script", "Data script", "a report from sample data", "What should the report show?", "sales by month", "table", [["node"]], "needs Node.js"),
+    card("landing-page", "Landing page", "a page you can open", "What is the page for?", "a neighbourhood bakery", "panel-top", [[]], null, "A landing page for "),
+    card("cli-tool", "CLI tool", "its help, run for you", "What should the tool do?", "tally the lines of a text file", "square-terminal", [["node"]], "needs Node.js", "A small CLI to "),
+    card("rest-api", "REST API", "a local server you can call", "What does the API serve?", "a reading list", "server", [["node"]], "needs Node.js", "A small REST API for "),
+    card("data-script", "Data script", "a report from sample data", "What should the report show?", "sales by month", "table", [["node"]], "needs Node.js", "A script that reads the sample data and reports "),
   ];
 }
 
@@ -646,10 +870,12 @@ describe("GenesisPrompt templates (#1320)", () => {
   it("draws four tickets in order under one eyebrow; a missing toolchain is mute, out of reach, and says what it needs", async () => {
     m.listProjectTemplates.mockResolvedValue(cards(false));
     const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
-    const group = await screen.findByRole("radiogroup", { name: "or start from a template" });
+    const group = await screen.findByRole("radiogroup", { name: "Start from a template" });
     expect(container.querySelector('[data-tour="genesis-templates"]')).toContainElement(group);
-    const radios = screen.getAllByRole("radio");
+    const radios = within(group).getAllByRole("radio");
     expect(radios.map((r) => r.getAttribute("data-template"))).toEqual(["landing-page", "cli-tool", "rest-api", "data-script"]);
+    // Every ticket carries an icon: mute until its ticket is chosen.
+    for (const r of radios) expect(r.querySelector("svg")).toHaveClass("text-octo-mute");
     expect(ticket(/Landing page/)).toHaveTextContent("ends with a page you can open");
     expect(ticket(/Landing page/)).toHaveAttribute("tabindex", "0");
     const api = ticket(/REST API/);
@@ -671,54 +897,69 @@ describe("GenesisPrompt templates (#1320)", () => {
     let answer!: (c: ProjectTemplateCard[]) => void;
     m.listProjectTemplates.mockReturnValueOnce(new Promise((r) => (answer = r)));
     const { container, unmount } = render(<GenesisPrompt onSubmit={vi.fn()} />);
-    const group = await screen.findByRole("radiogroup");
+    const group = await screen.findByRole("radiogroup", { name: "Start from a template" });
     expect(group).toHaveAttribute("aria-busy", "true");
     expect(group.querySelectorAll('[aria-hidden="true"]')).toHaveLength(4);
     await act(async () => answer(cards(true)));
-    expect(screen.getAllByRole("radio")).toHaveLength(4);
+    expect(within(group).getAllByRole("radio")).toHaveLength(4);
     unmount();
     useProjectTemplateStore.setState({ status: "idle", cards: [] });
     m.listProjectTemplates.mockRejectedValue(new Error("unreadable"));
     const again = render(<GenesisPrompt onSubmit={vi.fn()} />);
     await waitFor(() => expect(useProjectTemplateStore.getState().status).toBe("failed"));
     expect(again.container.querySelector('[data-tour="genesis-templates"]')).toBeNull();
-    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Start from a template" })).toBeNull();
     expect(container.querySelector('[data-tour="genesis-templates"]')).toBeNull();
   });
 
-  it("a ticket primes the block: chip, question, the template's end in the promise, the CTA ready with no words; clearing keeps what was typed", async () => {
+  it("a ticket writes its sentence with the subject selected, sets the chip and readies the CTA; clearing keeps what was typed", async () => {
     m.listProjectTemplates.mockResolvedValue(cards(true));
     m.detect.mockResolvedValue(keyActive());
     const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
-    await screen.findByLabelText("Crew model");
+    await fact("Runs on");
     const cta = screen.getByRole("button", { name: "Set a crew on it" });
     expect(cta).toBeDisabled();
     fireEvent.click(await screen.findByRole("radio", { name: /Landing page/ }));
     expect(ticket(/Landing page/)).toHaveAttribute("aria-checked", "true");
     expect(ticket(/Landing page/)).toHaveClass("border-[color:var(--brass-dim)]", "bg-[var(--brass-ghost)]");
+    expect(ticket(/Landing page/).querySelector("svg")).toHaveClass("text-octo-brass");
     const chip = container.querySelector('[data-tour="genesis-template-chip"]');
-    expect(chip).toHaveTextContent("template · landing page");
+    expect(chip).toHaveTextContent("template · landing page · ends with a page you can open");
     expect(chip).toHaveClass("octo-pop-in");
-    const prompt = screen.getByLabelText("What do you want to build");
-    expect(prompt).toHaveAttribute("placeholder", "What is the page for? e.g. a neighbourhood bakery");
+    // The prompt holds a short sentence; only its subject is selected.
+    const prompt = brief() as HTMLTextAreaElement;
+    expect(prompt).toHaveValue("A landing page for a neighbourhood bakery");
     expect(prompt).toHaveFocus();
-    // Connected on a key: the template's end is the promise's first clause.
-    const promise = container.querySelector('[data-tour="first-build-promise"]')!;
-    await waitFor(() => expect(promise).toHaveTextContent("Ends witha page you can open"));
+    expect(prompt.value.slice(prompt.selectionStart, prompt.selectionEnd)).toBe("a neighbourhood bakery");
+    expect(prompt).toHaveAttribute("placeholder", "What is the page for? e.g. a neighbourhood bakery");
     expect(cta).toBeEnabled();
     expect(cta).toHaveAttribute("data-primed", "true");
     expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-neighbourhood-bakery");
-    fireEvent.change(prompt, { target: { value: "a sample shop" } });
-    expect(screen.getByLabelText("Project name")).toHaveValue("landing-page-sample-shop");
+    // Another ticket rewrites the sentence around its own sample.
+    fireEvent.click(ticket(/REST API/));
+    expect(prompt).toHaveValue("A small REST API for a reading list");
+    expect(prompt.value.slice(prompt.selectionStart, prompt.selectionEnd)).toBe("a reading list");
+    // Words the user typed are kept as the subject across tickets.
+    fireEvent.change(prompt, { target: { value: "A small REST API for a sample shop" } });
+    expect(screen.getByLabelText("Project name")).toHaveValue("rest-api-sample-shop");
+    fireEvent.click(ticket(/Landing page/));
+    expect(prompt).toHaveValue("A landing page for a sample shop");
+    expect(prompt.value.slice(prompt.selectionStart, prompt.selectionEnd)).toBe("a sample shop");
     const clear = screen.getByRole("button", { name: "Clear the template" });
     clear.focus();
     fireEvent.click(clear);
     expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
     // The chip goes, and focus goes back to the prompt rather than the page.
     expect(prompt).toHaveFocus();
-    expect(prompt).toHaveValue("a sample shop");
-    expect(prompt).toHaveAttribute("placeholder", "Describe what you want to build…");
+    expect(prompt).toHaveValue("A landing page for a sample shop");
+    expect(prompt).toHaveAttribute("placeholder", "What shall we build?");
     expect(ticket(/Landing page/)).toHaveAttribute("aria-checked", "false");
+    // A sentence nobody edited goes with its template.
+    fireEvent.change(prompt, { target: { value: "" } });
+    fireEvent.click(ticket(/CLI tool/));
+    expect(prompt).toHaveValue("A small CLI to tally the lines of a text file");
+    fireEvent.click(screen.getByRole("button", { name: "Clear the template" }));
+    expect(prompt).toHaveValue("");
   });
 
   it("Escape clears the template from the prompt or the tickets; the arrows move between tickets that can be chosen", async () => {
@@ -730,7 +971,7 @@ describe("GenesisPrompt templates (#1320)", () => {
     fireEvent.keyDown(landing, { key: "ArrowRight" });
     expect(landing).toHaveFocus();
     fireEvent.click(landing);
-    const prompt = screen.getByLabelText("What do you want to build");
+    const prompt = brief();
     fireEvent.keyDown(prompt, { key: "Escape" });
     expect(container.querySelector('[data-tour="genesis-template-chip"]')).toBeNull();
     fireEvent.click(landing);
@@ -756,22 +997,33 @@ describe("GenesisPrompt templates (#1320)", () => {
     expect(ticket(/Data script/)).toHaveFocus();
   });
 
-  it("submits the template's id and the user's words, even none, and never a brief", async () => {
+  it("submits the template's id and the user's words, never its lead and never a brief", async () => {
     m.listProjectTemplates.mockResolvedValue(cards(true));
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Crew model");
+    await fact("Runs on");
     fireEvent.click(await screen.findByRole("radio", { name: /REST API/ }));
     fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0]).toEqual([
-      "", "rest-api-reading-list", null, { id: "rest-api", subject: "" }, { kind: "first_build", budgetUsd: 1 },
+      "A small REST API for a reading list", "rest-api-reading-list", null, { id: "rest-api", subject: "a reading list" },
+      { kind: "first_build", budgetUsd: 1 },
     ]);
-    fireEvent.change(screen.getByLabelText("What do you want to build"), { target: { value: "a recipe box" } });
-    fireEvent.keyDown(screen.getByLabelText("What do you want to build"), { key: "Enter" });
+    // The lead is the template's own: only what follows it goes.
+    fireEvent.change(brief(), { target: { value: "A small REST API for a recipe box" } });
+    fireEvent.keyDown(brief(), { key: "Enter" });
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
     expect(onSubmit.mock.calls[1][3]).toEqual({ id: "rest-api", subject: "a recipe box" });
+    // A sentence of the user's own goes whole; none at all is the sample's turn.
+    fireEvent.change(brief(), { target: { value: "bookmarks for a small team" } });
+    fireEvent.keyDown(brief(), { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(3));
+    expect(onSubmit.mock.calls[2][3]).toEqual({ id: "rest-api", subject: "bookmarks for a small team" });
+    fireEvent.change(brief(), { target: { value: "" } });
+    fireEvent.keyDown(brief(), { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(4));
+    expect(onSubmit.mock.calls[3][3]).toEqual({ id: "rest-api", subject: "" });
   });
 
   it("without a template, the block submits as before", async () => {
@@ -779,17 +1031,16 @@ describe("GenesisPrompt templates (#1320)", () => {
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Crew model");
+    await fact("Runs on");
     await screen.findByRole("radio", { name: /Landing page/ });
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][3]).toBeNull();
-    expect(container_promise()).toHaveTextContent("Ends witha first working slice");
+    // With no template the helper line names the open end, with its title.
+    expect(await screen.findByText(HINT_OWN)).toHaveAttribute("title", "Octopush will look for a way to run it and say so plainly if it finds none.");
   });
 });
-
-const container_promise = () => document.querySelector('[data-tour="first-build-promise"]');
 
 /** A builtin crew as the catalog lists it: `gates` of its stages gated. */
 function crew(id: string, name: string, gates: number) {
@@ -801,36 +1052,41 @@ const ESTIMATE = {
   perStage: [{ position: 0, role: "plan", effort: null, model: "m", lowUsd: 0.3, highUsd: 0.9, samples: 0, rough: true }],
 };
 
-describe("GenesisPrompt promise strip (#1318, B3)", () => {
-
-  it("connected on a key, promises a First build: three clauses, a budget from the estimate, the consent behind Runs in", async () => {
+describe("GenesisPrompt promise on the desk (#1318, B3; #1341)", () => {
+  it("connected on a key, promises a First build: the budget and the sandbox on the bar, the estimate and the consent one click away", async () => {
     m.detect.mockResolvedValue(keyActive());
     m.connectionLineup.mockResolvedValue([{ position: 0, model: "claude-sonnet-4-6", substrate: "api" }] as never);
     m.estimateRunCost.mockResolvedValue(ESTIMATE as never);
     const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
-    const budget = await screen.findByLabelText("Budget for this build, in dollars");
-    await waitFor(() => expect(budget).toHaveValue("2.00"));
+    // Readable on the bar without opening anything.
+    const atMost = await fact("At most");
+    await waitFor(() => expect(atMost).toHaveTextContent("At most$2.00"));
+    const runsIn = await fact("Runs in");
+    expect(runsIn).toHaveTextContent("Runs ina sandbox on this Mac");
+    expect(runsIn).toHaveAttribute("aria-expanded", "false");
     expect(m.estimateRunCost).toHaveBeenCalledWith("fb", [[0, "claude-sonnet-4-6"]], [[0, "api"]]);
     const promise = container.querySelector('[data-tour="first-build-promise"]')!;
     expect(promise).toHaveClass("octo-fade-in");
-    expect(screen.getByText("A crew builds it on its own. You decide at the end.")).toBeInTheDocument();
-    for (const clause of ["Ends with", "At most", "Runs in"]) expect(screen.getByText(clause)).toBeInTheDocument();
-    expect(screen.getByText("a first working slice")).toHaveAttribute("title", "Octopush will look for a way to run it and say so plainly if it finds none.");
+    expect(promise).toContainElement(atMost);
+    expect(promise).toContainElement(runsIn);
+    expect(await screen.findByText(HINT_OWN)).toBeInTheDocument();
+    // The budget's popover: the field, the estimate, what the budget does.
+    expect(await budgetField()).toHaveValue("2.00");
     expect(screen.getByText("est. $0.30–$0.90")).toBeInTheDocument();
     expect(screen.getByText("· rough")).toHaveAttribute("title", expect.stringContaining("Fewer than 3 past runs"));
-    // The consent is the disclosure behind Runs in.
-    const runsIn = screen.getByRole("button", { name: /a sandbox on this Mac/ });
-    expect(runsIn).toHaveAttribute("aria-expanded", "false");
-    const consent = container.querySelector('[data-tour="first-build-consent"]')!;
-    expect(consent.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+    // The consent is the popover behind Runs in, word for word.
+    expect(container.querySelector('[data-tour="first-build-consent"]')).toBeNull();
     fireEvent.click(runsIn);
     expect(runsIn).toHaveAttribute("aria-expanded", "true");
-    expect(consent.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
-    expect(consent.querySelectorAll("li")).toHaveLength(6);
-    expect(consent).toHaveTextContent("It can't read your keys, tokens or keychains outside the project folder.");
-    expect(consent).toHaveTextContent("If you run a local proxy or Docker's TCP API, they can reach it. Model calls go to Anthropic, as always.");
-    // The gated promise line is folded away.
-    expect(screen.getByText(/you direct every gate/).closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+    const consent = container.querySelector('[data-tour="first-build-consent"]')!;
+    expect(Array.from(consent.querySelectorAll("li")).map((li) => li.textContent)).toEqual([
+      "Writes stay in the project folder, temp files and the build's cache.",
+      "It can't read your keys, tokens or keychains outside the project folder.",
+      "Its commands have no network except services on this Mac (localhost). If you run a local proxy or Docker's TCP API, they can reach it. Model calls go to Anthropic, as always.",
+      "Nothing is pushed, published or deployed.",
+      "If the crew needs a credential or anything outside this, it stops and asks you.",
+      "Octopush tests this boundary before the crew starts, and shows you the result.",
+    ]);
   });
 
   it("the budget is required; under the estimate it says the crew will stop and ask; the CTA starts a First build on it", async () => {
@@ -838,7 +1094,7 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     m.estimateRunCost.mockResolvedValue(ESTIMATE as never);
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    const budget = await screen.findByLabelText("Budget for this build, in dollars");
+    const budget = await budgetField();
     await waitFor(() => expect(budget).toHaveValue("2.00"));
     fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
     const cta = screen.getByRole("button", { name: "Set a crew on it" });
@@ -846,6 +1102,9 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     expect(cta).toBeDisabled();
     expect(cta).toHaveAttribute("title", "A first build needs a budget");
     expect(budget).toHaveAttribute("aria-invalid", "true");
+    expect(budget.parentElement).toHaveClass("border-octo-rouge");
+    // The bar says so too, without opening anything.
+    expect(await fact("At most")).toHaveTextContent("At mostset a budget");
     fireEvent.change(budget, { target: { value: "0.10" } });
     expect(cta).toBeEnabled();
     expect(screen.getByText("Under the estimate. The crew will stop when it is spent and ask you.")).toBeInTheDocument();
@@ -859,27 +1118,29 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
   it("an estimate that can't be made says so, and the budget is the floor", async () => {
     m.detect.mockResolvedValue(keyActive());
     render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await budgetField()).toHaveValue("1.00");
     expect(await screen.findByText("est. unavailable")).toBeInTheDocument();
-    expect(screen.getByLabelText("Budget for this build, in dollars")).toHaveValue("1.00");
   });
 
   it("a local model costs nothing to estimate, and the budget is the floor", async () => {
     m.detect.mockResolvedValue(report({}, { active: { id: "ollama", model: "qwen2.5-coder:7b", unattendedCapable: true } }));
     m.estimateRunCost.mockResolvedValue({ estimateUsd: 0, baselineUsd: 0, lowUsd: 0, highUsd: 0, perStage: [{ position: 0, role: "plan", effort: null, model: "q", lowUsd: 0, highUsd: 0, samples: 3, rough: false }] } as never);
     render(<GenesisPrompt onSubmit={vi.fn()} />);
+    expect(await budgetField()).toHaveValue("1.00");
     expect(await screen.findByText("local model · est. $0.00")).toBeInTheDocument();
-    expect(screen.getByLabelText("Budget for this build, in dollars")).toHaveValue("1.00");
-    fireEvent.click(screen.getByRole("button", { name: /a sandbox on this Mac/ }));
+    expect(await fact("Runs on")).toHaveTextContent("qwen2.5-coder:7b, on this Mac");
+    await openFact("Runs in");
     expect(screen.getByText(/Model calls go to Ollama on this Mac, as always\./)).toBeInTheDocument();
   });
 
-  it("or direct every gate stages the gated crew, with the budget", async () => {
+  it("Step by step stages the gated crew, with the budget", async () => {
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByLabelText("Budget for this build, in dollars");
+    await fact("At most");
     fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
-    fireEvent.click(screen.getByRole("button", { name: "or direct every gate" }));
+    fireEvent.click(mode("Step by step"));
+    fireEvent.click(screen.getByRole("button", { name: "Begin step by step" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
   });
@@ -890,12 +1151,15 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
     expect(await screen.findByText("Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.")).toBeInTheDocument();
-    expect(await screen.findByText("A crew builds it step by step. You approve each stage.")).toBeInTheDocument();
-    expect(screen.getByText("step by step")).toBeInTheDocument();
+    expect(mode("A crew, on its own")).toHaveAttribute("aria-disabled", "true");
+    expect(mode("Step by step")).toHaveAttribute("aria-checked", "true");
+    expect(await fact("At most")).toHaveTextContent("At mostno budget");
+    expect(screen.getByRole("group", { name: "Runs in: step by step" })).toBeInTheDocument();
+    await openFact("At most");
     expect(screen.queryByLabelText("Budget for this build, in dollars")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /a sandbox on this Mac/ })).not.toBeInTheDocument();
     fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
-    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    fireEvent.click(screen.getByRole("button", { name: "Begin step by step" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: null });
   });
@@ -904,21 +1168,23 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     m.detect.mockResolvedValue(cliActive);
     const onSubmit = vi.fn();
     const { container } = render(<GenesisPrompt onSubmit={onSubmit} />);
-    expect(await screen.findByText("A crew builds it step by step. You approve each stage.")).toBeInTheDocument();
-    expect(await screen.findByText("4 approvals")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /a sandbox for writes/ }));
+    expect(await screen.findByText(HINT_CLI)).toBeInTheDocument();
+    const runsIn = await fact("Runs in");
+    expect(runsIn).toHaveTextContent("a sandbox for writes");
+    await waitFor(() => expect(runsIn).toHaveAttribute("title", "a sandbox for writes · 4 approvals"));
+    fireEvent.click(runsIn);
+    expect(screen.getByText("4 approvals")).toBeInTheDocument();
     const consent = container.querySelector('[data-tour="first-build-consent"]')!;
     expect(consent.querySelectorAll("li")).toHaveLength(3);
     expect(consent).toHaveTextContent("Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.");
     expect(consent).toHaveTextContent("With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.");
     expect(consent).not.toHaveTextContent("keychains");
-    expect(screen.queryByRole("button", { name: "or direct every gate" })).not.toBeInTheDocument();
-    // The link opens the connect panel.
-    fireEvent.click(screen.getByRole("button", { name: "add an API key to let it build on its own" }));
+    // Add an API key opens the connect panel.
+    fireEvent.click(screen.getByRole("button", { name: "Add an API key" }));
     expect(panelHidden(container)).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "keep Claude Code" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep Claude Code" }));
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
-    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    fireEvent.click(screen.getByRole("button", { name: "Begin step by step" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
   });
@@ -928,15 +1194,19 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     m.checkProviderKey.mockResolvedValue({ verdict: "accepted", reason: null, status: 200, saved: false } as never);
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    fireEvent.click(await screen.findByRole("button", { name: "add an API key to let it build on its own" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add an API key" }));
     // Claude's row offers the CLI first; its key field is one click away.
     fireEvent.click(screen.getAllByRole("button", { name: "or paste a key" })[0]);
     fireEvent.change(await screen.findByLabelText("Anthropic API key"), { target: { value: "sk-ant-zzz" } });
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     m.detect.mockResolvedValue(keyActive());
-    fireEvent.click(screen.getByText("Set a crew on it"));
+    // The promise on screen at this click is the CLI's: it only saves the key.
+    fireEvent.click(screen.getByText("Begin step by step"));
     await waitFor(() => expect(m.chooseConnection).toHaveBeenCalledWith("anthropic-key"));
-    expect(await screen.findByText("A crew builds it on its own. You decide at the end.")).toBeInTheDocument();
+    // Now the First build's promise is on the bar: its budget and its sandbox.
+    expect(await screen.findByRole("button", { name: /^Runs in: a sandbox on this Mac/ })).toBeInTheDocument();
+    expect(await fact("At most")).toHaveTextContent("At most$1.00");
+    expect(await screen.findByText(HINT_OWN)).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Set a crew on it"));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
@@ -944,17 +1214,38 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
   });
 
   it("a promise made for another connection never starts a First build", async () => {
-    // The strip showed a CLI's step-by-step promise; the connection changed
+    // The bar showed a CLI's step-by-step promise; the connection changed
     // under the click (detection answered): the gated crew is staged.
     m.detect.mockResolvedValue(cliActive);
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    await screen.findByText("4 approvals");
+    await fact("Runs in");
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
     useConnectionStore.setState({ active: { id: "anthropic-key", model: null, unattendedCapable: true } });
-    fireEvent.click(screen.getByText("Set a crew on it"));
+    fireEvent.click(screen.getByText("Begin step by step"));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][4].kind).toBe("gated");
+  });
+
+  it("a First build starts only from 'on its own', with its budget and its sandbox on the bar at the click (#1336)", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSubmit = vi.fn();
+    render(<GenesisPrompt onSubmit={onSubmit} onSketch={vi.fn()} />);
+    await fact("At most");
+    fireEvent.change(brief(), { target: { value: "a todo cli" } });
+    // On its own: both facts are on the bar, unopened, at the click.
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "At most: $1.00" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Runs in: a sandbox on this Mac" })).toBeVisible();
+    fireEvent.click(screen.getByText("Set a crew on it"));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "first_build", budgetUsd: 1 });
+    // Step by step: the sandbox on this Mac is not on the bar, and no First build starts.
+    fireEvent.click(mode("Step by step"));
+    expect(screen.queryByRole("button", { name: /a sandbox on this Mac/ })).toBeNull();
+    fireEvent.keyDown(brief(), { key: "Enter", metaKey: true });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit.mock.calls[1][4].kind).toBe("gated");
   });
 
   it("with Free's runs used up, a step-by-step crew can still be staged at the launcher", async () => {
@@ -965,7 +1256,7 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     render(<GenesisPrompt onSubmit={onSubmit} />);
     expect(await screen.findByRole("button", { name: "Monthly Direct runs are used up." })).toBeInTheDocument();
     fireEvent.change(brief(), { target: { value: "a todo cli" } });
-    const cta = screen.getByRole("button", { name: "Set a crew on it" });
+    const cta = screen.getByRole("button", { name: "Begin step by step" });
     expect(cta).toBeEnabled();
     fireEvent.click(cta);
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
@@ -984,6 +1275,7 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     m.directRunUsage.mockResolvedValue({ used: 25, limit: 25, remaining: 0 } as never);
     render(<GenesisPrompt onSubmit={vi.fn()} />);
     const usedUp = await screen.findByRole("button", { name: "Monthly Direct runs are used up." });
+    expect(usedUp.className).not.toMatch(/underline/);
     fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
     const cta = screen.getByRole("button", { name: "Set a crew on it" });
     expect(cta).toBeDisabled();
@@ -997,18 +1289,23 @@ describe("GenesisPrompt promise strip (#1318, B3)", () => {
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
     render(<GenesisPrompt onSubmit={onSubmit} />);
-    expect(await screen.findByText("4 approvals")).toBeInTheDocument();
+    const runsIn = await screen.findByRole("button", { name: "Runs in: a sandbox for writes" });
+    await waitFor(() => expect(runsIn).toHaveAttribute("title", "a sandbox for writes · 4 approvals"));
+    expect(mode("A crew, on its own")).toHaveAttribute("aria-disabled", "true");
     expect(screen.queryByRole("button", { name: /a sandbox on this Mac/ })).not.toBeInTheDocument();
     fireEvent.change(brief(), { target: { value: "a page for a bakery" } });
-    fireEvent.click(screen.getByRole("button", { name: "Set a crew on it" }));
+    fireEvent.click(screen.getByRole("button", { name: "Begin step by step" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][4]).toEqual({ kind: "gated", budgetUsd: 1 });
   });
 
-  it("with nothing connected, no promise strip: the gated promise line stays", async () => {
-    render(<GenesisPrompt onSubmit={vi.fn()} />);
+  it("with nothing connected, no facts: the card shows what was found on this Mac, and the helper line says to connect", async () => {
+    const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
     await screen.findByLabelText("Anthropic API key");
     expect(document.querySelector('[data-tour="first-build-promise"]')).toBeNull();
-    expect(screen.getByText("A crew scaffolds it and ships a first working slice — you direct every gate.")).toBeInTheDocument();
+    expect(await screen.findByText(HINT_CONNECT)).toBeInTheDocument();
+    const desk = container.querySelector('[data-tour="genesis-desk"]')!;
+    expect(desk).toContainElement(container.querySelector('[data-tour="connect-panel"]') as HTMLElement);
+    expect(desk).toContainElement(screen.getByRole("button", { name: "Set a crew on it" }));
   });
 });

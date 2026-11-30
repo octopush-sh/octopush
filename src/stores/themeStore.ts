@@ -176,6 +176,11 @@ function applyThemeToDom(t: ThemeConfig, { following = false } = {}) {
   const dark = isDarkBackground(t.bg);
   root.style.setProperty("color-scheme", dark ? "dark" : "light");
 
+  // A raised card's soft lift: none on a dark ground (it rises by
+  // brightening), a soft shadow in the theme's ink on a light one, where
+  // `panel` has no headroom to brighten into (design-system §1.1, rule 5).
+  root.style.setProperty("--lift-soft", dark ? "0 0 0 0 transparent" : `0 6px 22px -12px ${rgba(t.text, 0.28)}`);
+
   // State hues have no ThemeConfig field, so they follow the ground instead:
   // the Onyx values were 2.5:1 on cream. The editor inks types and constants
   // with them (lib/syntaxPalette.ts).

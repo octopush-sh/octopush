@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Folder, FolderOpen, FolderPlus, RotateCcw } from "lucide-react";
 import type { TemplateChoice } from "../lib/projectTemplate";
 import type { GenesisStart } from "../lib/genesis";
 import { useProjectStore } from "../stores/projectStore";
@@ -7,7 +8,7 @@ import { useConnectionStore, wasConnected } from "../stores/connectionStore";
 import type { ProjectInfo } from "../lib/types";
 import { keptWhen, opensAs } from "../lib/resultCard";
 import { OctoMark } from "./icons/OctoMark";
-import { GENESIS_LINK_CLASS, GenesisPrompt } from "./GenesisPrompt";
+import { GENESIS_ACTION_CLASS, GENESIS_CHIP_CLASS, GENESIS_ICON_BUTTON_CLASS, GenesisPrompt } from "./GenesisPrompt";
 
 interface Props {
   onNewProject: () => void;
@@ -25,9 +26,10 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
   const [pathValue, setPathValue] = useState("");
   const [dragOver, setDragOver] = useState(false);
   // The Octo looks while detection runs, gives one happy beat when a click
-  // connects, and idles otherwise. Its size follows the last launch (96px
-  // cold, 116px once connected), never changing while the screen is open.
-  const [heroSize] = useState(() => (wasConnected() ? 116 : 96));
+  // connects, and idles otherwise. Its size follows the last launch (72px
+  // cold, 88px once connected: three quarters of what it was before the
+  // desk, #1341), never changing while the screen is open.
+  const [heroSize] = useState(() => (wasConnected() ? 88 : 72));
   const detecting = useConnectionStore((s) => s.phase === "detecting" && s.report === null);
   const connectedAt = useConnectionStore((s) => s.connectedAt);
   const [beat, setBeat] = useState(false);
@@ -47,6 +49,18 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
     setShowPathInput(true);
     setPathValue("");
   }
+
+  // ⌘O opens a folder from disk, as the desk's icon does.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        setShowPathInput(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   function handleConfirmPath() {
     const trimmed = pathValue.trim();
@@ -112,42 +126,48 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
       <OctoMark size={heroSize} state={beat ? "pushed-beat" : detecting ? "search" : "idle"} />
 
       {/* Wordmark */}
-      <h1 className="brand-wordmark mt-6 text-[32px] leading-[1.05] text-octo-ivory">
+      <h1 className="brand-wordmark mt-4 text-[30px] leading-[1.05] text-octo-ivory">
         Octopush
       </h1>
 
       {/* Tagline */}
-      <div className="mt-2 font-mono text-[10px] uppercase tracking-[0.35em] text-octo-mute">
+      <div className="mt-2 font-mono text-[10px] uppercase tracking-[0.3em] text-octo-mute">
         an atelier for agentic developers
       </div>
 
-      {/* ⊕ Genesis — describe what you want to build; a crew scaffolds it.
+      {/* The desk: describe what you want to build; a crew scaffolds it.
           The project is born from the prompt (intent before the repo). */}
-      <div className="mt-8 w-full max-w-[560px]">
+      <div className="mt-7 w-full max-w-[680px]">
         <GenesisPrompt
           loading={loading}
           onSubmit={(p, n, model, template, start) => onGenesis(p, n, model, template, start)}
           onSketch={onSketch}
-          links={[
-            // Project-first routes (unchanged), on the genesis block's one
-            // quiet secondary line. A folder can also be dropped anywhere.
-            <button
-              type="button"
-              onClick={onNewProject}
-              data-tour="welcome-new-study"
-              className={GENESIS_LINK_CLASS}
-            >
-              Begin a new study
-            </button>,
-            <button
-              type="button"
-              onClick={handleOpenClick}
-              title="Or drop a folder anywhere on this window"
-              className={GENESIS_LINK_CLASS}
-            >
-              open one from disk
-            </button>,
-          ]}
+          actions={
+            // Project-first routes, as icons on the desk's bar. A folder can
+            // also be dropped anywhere on the window.
+            <>
+              <button
+                type="button"
+                onClick={onNewProject}
+                data-tour="welcome-new-study"
+                title="Begin a new study: an empty project, a clone, or a folder"
+                aria-label="Begin a new study"
+                className={GENESIS_ICON_BUTTON_CLASS}
+              >
+                <FolderPlus size={15} aria-hidden />
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenClick}
+                data-tour="welcome-open-folder"
+                title="Open a folder from disk  ⌘O (or drop one anywhere on this window)"
+                aria-label="Open a folder from disk"
+                className={GENESIS_ICON_BUTTON_CLASS}
+              >
+                <FolderOpen size={15} aria-hidden />
+              </button>
+            </>
+          }
         />
       </div>
 
@@ -202,33 +222,24 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
 
       {/* Recent + Recently closed, stacked at the foot */}
       {(recent.length > 0 || closed.length > 0) && (
-        <div className="octo-rise-in flex shrink-0 flex-col items-center gap-5 pb-10">
+        <div className="octo-rise-in flex w-full max-w-[680px] shrink-0 flex-col gap-5 pb-10">
           {recent.length > 0 && (
             <div>
-              <div className="mb-3 text-center font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
+              <div className="mb-2.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
                 Recent
               </div>
-              <ul className="flex items-stretch gap-3">
+              <ul className="m-0 flex list-none flex-wrap items-start gap-x-2 gap-y-2 p-0">
                 {recent.slice(0, 5).map((project: ProjectInfo) => (
-                  <li key={project.id} className="flex flex-col items-start">
+                  <li key={project.id} className="flex flex-col items-start gap-1">
                     <button
                       type="button"
                       onClick={() => open(project.path)}
-                      className="flex items-center gap-2.5 rounded-md px-3 py-2 transition hover:bg-octo-panel"
-                      title={project.path}
+                      className={`${GENESIS_CHIP_CLASS} font-serif text-[13px] text-octo-ivory`}
+                      title={`Open ${project.path}`}
+                      aria-label={`Open ${project.name}`}
                     >
-                      <span
-                        className="flex h-7 w-7 items-center justify-center rounded-md font-serif text-[14px] text-octo-brass"
-                        style={{
-                          background: "var(--brass-ghost)",
-                          border: "1px solid var(--brass-dim)",
-                        }}
-                      >
-                        {project.name.charAt(0).toUpperCase() || "?"}
-                      </span>
-                      <span className="font-serif text-[13px] text-octo-ivory">
-                        {project.name}
-                      </span>
+                      <Folder size={13} aria-hidden className="shrink-0 text-octo-mute" />
+                      <span>{project.name}</span>
                     </button>
                     {project.recipe && <RecentRecipe project={project} onOpen={open} />}
                   </li>
@@ -238,19 +249,21 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
           )}
           {closed.length > 0 && (
             <div>
-              <div className="mb-2 text-center font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
-                ⟲ Recently closed
+              <div className="mb-2.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
+                Recently closed
               </div>
-              <ul className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
+              <ul className="m-0 flex list-none flex-wrap items-center gap-1.5 p-0">
                 {closed.slice(0, 5).map((project: ProjectInfo) => (
                   <li key={project.id}>
                     <button
                       type="button"
                       onClick={() => open(project.path)}
-                      className="font-mono text-[11px] text-octo-sage transition hover:text-octo-brass"
+                      className={GENESIS_CHIP_CLASS}
                       title={`Reopen ${project.path}`}
+                      aria-label={`Reopen ${project.name}`}
                     >
-                      {project.name}
+                      <RotateCcw size={11} aria-hidden className="shrink-0 text-octo-mute" />
+                      <span>{project.name}</span>
                     </button>
                   </li>
                 ))}
@@ -277,7 +290,7 @@ function RecentRecipe({ project, onOpen }: { project: ProjectInfo; onOpen: (path
     if (useProjectStore.getState().current) useRunRecipeStore.getState().open(recipe.workspaceId, { beginKept: true });
   };
   return (
-    <div className="octo-fade-in -mt-1 flex items-baseline gap-2 pl-[50px] pr-3">
+    <div className="octo-fade-in flex items-center gap-2 pl-0.5">
       <span className="font-mono text-[10px] text-octo-mute">
         {keptWhen(recipe.keptAt)} · opens as {opensAs(recipe.kind)}
       </span>
@@ -286,7 +299,7 @@ function RecentRecipe({ project, onOpen }: { project: ProjectInfo; onOpen: (path
         onClick={() => void openIt()}
         data-tour="welcome-recent-open-it"
         title="Opens the project and runs the recipe you kept"
-        className="rounded font-serif text-[12px] text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className={GENESIS_ACTION_CLASS}
       >
         Open it
       </button>

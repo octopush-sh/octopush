@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Octopush welcome · the desk (proposal)</title>
+<!--
+  PROTOTYPE NOTES
+  - Token values are copied from src/styles.css (Onyx) and src-tauri/src/theme.rs (Vellum) on main.
+  - No external requests. Fonts fall back to the token stacks; the app ships Spectral and JetBrains Mono.
+  - SAMPLE VALUES: the estimate, the budget default, model names, recent projects. In the app they come
+    from estimate_run_cost, the connection, and the store.
+  - The dashed bar at the top is prototype chrome, not part of the design.
+-->
+<style>
+:root{
+  --font-serif:"Spectral","Iowan Old Style","Times New Roman",serif;
+  --font-sans:-apple-system,"Helvetica Neue",sans-serif;
+  --font-mono:"JetBrains Mono","Fira Code","SF Mono",Menlo,Consolas,monospace;
+  --bg:#0c0a08;--panel:#14110d;--panel-2:#1a160f;--hairline:#2a2419;--border-strong:#786747;
+  --brass:#d4a574;--brass-hi:#e8c39a;--brass-dim:rgba(212,165,116,.4);--brass-ghost:rgba(212,165,116,.08);
+  --ivory:#f4ecdb;--sage:#95897a;--mute:#8c7f6c;--verdigris:#8fc9a8;--warning:#dfae4a;
+  --lift:0 0 0 0 transparent;
+  --ease:cubic-bezier(.2,.8,.3,1);--dur-quick:220ms;--dur-standard:280ms;
+  color-scheme:dark;
+}
+:root[data-theme="vellum"]{
+  --bg:#f2ece0;--panel:#faf6ec;--panel-2:#ece4d4;--hairline:#c9ba95;--border-strong:#8a7a5f;
+  --brass:#91522c;--brass-hi:#6d3710;--brass-dim:rgba(145,82,44,.45);--brass-ghost:rgba(145,82,44,.07);
+  --ivory:#2a201a;--sage:#6d5e4b;--mute:#6f5f4a;--verdigris:#246f47;--warning:#7f5300;
+  --lift:0 6px 22px -12px rgba(42,32,26,.28);
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+em,i{font-style:normal}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--ivory);font-family:var(--font-sans);font-size:13px;line-height:1.5;
+  -webkit-font-smoothing:antialiased;transition:background var(--dur-standard) var(--ease),color var(--dur-standard) var(--ease)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+:focus-visible{outline:1px solid var(--brass);outline-offset:2px;border-radius:6px}
+
+.proto{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;justify-content:center;padding:8px 12px;
+  border-bottom:1px dashed var(--hairline);font-family:var(--font-mono);font-size:10px;color:var(--mute)}
+.proto b{font-weight:400;letter-spacing:.2em;text-transform:uppercase}
+.proto button{padding:3px 8px;border:1px solid var(--hairline);border-radius:6px}
+.proto button[aria-pressed="true"]{border-color:var(--brass-dim);color:var(--ivory)}
+
+main{max-width:680px;margin:0 auto;padding:44px 20px 40px}
+.brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin-bottom:28px}
+.brand svg{width:48px;height:50px}
+.wordmark{font-family:var(--font-serif);font-size:30px;font-weight:500;letter-spacing:-.01em;margin:10px 0 2px}
+.eyebrow{font-family:var(--font-mono);font-size:10px;letter-spacing:.25em;text-transform:uppercase;color:var(--mute)}
+
+.modes{display:flex;justify-content:center;gap:4px;margin:0 auto 8px;padding:3px;width:max-content;max-width:100%;
+  border:1px solid var(--hairline);border-radius:10px;background:var(--panel-2)}
+.modes button{font-family:var(--font-serif);font-size:15px;color:var(--mute);padding:5px 14px;border:1px solid transparent;border-radius:6px;
+  transition:color var(--dur-quick) var(--ease),background var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease)}
+.modes button:hover{color:var(--ivory)}
+.modes button[aria-checked="true"]{color:var(--ivory);background:var(--panel);border-color:var(--hairline);box-shadow:var(--lift)}
+.modes button:disabled{opacity:.55;cursor:not-allowed}
+.hint{margin:0 0 14px;text-align:center;color:var(--sage);font-size:13px;min-height:20px}
+.opt{position:relative}
+.opt[aria-checked="true"]::after{content:"";position:absolute;right:10px;top:13px;width:9px;height:5px;border-left:1.5px solid var(--brass);
+  border-bottom:1.5px solid var(--brass);transform:rotate(-45deg)}
+.money input[type=range]{flex:1;width:auto;padding:0;accent-color:var(--brass)}
+/* the desk */
+.desk{background:var(--panel);border:1px solid var(--hairline);border-radius:14px;box-shadow:var(--lift);
+  transition:border-color var(--dur-quick) var(--ease)}
+.desk:focus-within{border-color:var(--border-strong)}
+.desk textarea{display:block;width:100%;min-height:92px;max-height:240px;resize:none;border:0;outline:0;background:transparent;
+  color:var(--ivory);font-family:var(--font-serif);font-size:17px;line-height:1.5;padding:18px 20px 8px}
+.desk textarea::placeholder{color:var(--mute)}
+.tpl-chip{display:none;margin:14px 20px 0;align-items:center;gap:8px;font-family:var(--font-mono);font-size:11px;color:var(--sage)}
+.tpl-chip.on{display:inline-flex}
+.tpl-chip button{color:var(--mute);padding:0 4px}
+
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:10px 12px;border-top:1px solid var(--hairline)}
+.fact{position:relative}
+.fact>button{display:flex;align-items:baseline;gap:7px;padding:6px 9px;border:1px solid transparent;border-radius:6px;
+  transition:background var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease)}
+.fact>button:hover,.fact>button[aria-expanded="true"]{background:var(--panel-2);border-color:var(--hairline)}
+.fact .k{font-family:var(--font-mono);font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--mute)}
+.fact .v{font-size:12.5px;color:var(--ivory)}
+.fact .v.mono{font-family:var(--font-mono);font-size:12px}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:6px;color:var(--mute);
+  transition:color var(--dur-quick) var(--ease),background var(--dur-quick) var(--ease)}
+.icon-btn:hover{color:var(--ivory);background:var(--panel-2)}
+.icon-btn svg{width:15px;height:15px}
+.spacer{flex:1}
+.cta{font-family:var(--font-serif);font-size:16px;padding:7px 14px;border:1px solid var(--hairline);border-radius:6px;color:var(--mute);
+  cursor:not-allowed;transition:color var(--dur-standard) var(--ease),border-color var(--dur-standard) var(--ease),background var(--dur-standard) var(--ease)}
+.cta.ready{color:var(--ivory);border-color:var(--brass-dim);background:var(--brass-ghost);cursor:pointer}
+.cta.ready:hover{border-color:var(--brass)}
+.cta kbd{font-family:var(--font-mono);font-size:10px;color:var(--mute);margin-left:8px}
+
+/* popover = .octo-menu-enter */
+.pop{position:absolute;left:0;bottom:calc(100% + 8px);width:290px;z-index:5;background:var(--panel-2);border:1px solid var(--hairline);
+  border-radius:10px;padding:12px;box-shadow:var(--lift);opacity:0;transform:translateY(4px);pointer-events:none;
+  transition:opacity var(--dur-quick) var(--ease),transform var(--dur-quick) var(--ease)}
+.pop.open{opacity:1;transform:none;pointer-events:auto}
+.pop h3{margin:0 0 8px;font:400 9.5px var(--font-mono);letter-spacing:.2em;text-transform:uppercase;color:var(--mute)}
+.pop p{margin:0 0 6px;color:var(--sage);font-size:12.5px}
+.pop p.lead{font-family:var(--font-serif);font-size:15px;color:var(--ivory)}
+.opt{display:block;width:100%;text-align:left;padding:8px 9px;border:1px solid transparent;border-radius:6px;margin-top:4px}
+.opt:hover{background:var(--panel);border-color:var(--hairline)}
+.opt[aria-checked="true"]{border-color:var(--brass-dim)}
+.opt .t{display:block;font-family:var(--font-serif);font-size:15px;color:var(--ivory)}
+.opt .d{display:block;font-size:12px;color:var(--sage)}
+.money{display:flex;align-items:center;gap:6px;font-family:var(--font-mono);font-size:13px}
+.money input{width:74px;background:var(--panel);border:1px solid var(--hairline);border-radius:6px;color:var(--ivory);
+  font:inherit;padding:5px 7px}
+.note{font-family:var(--font-mono);font-size:10.5px;color:var(--mute);margin-top:8px}
+
+.connect{display:none;padding:12px 20px 14px;border-top:1px solid var(--hairline)}
+.connect.on{display:block}
+.connect .row{display:flex;align-items:center;gap:10px;padding:6px 0}
+.connect .row .n{flex:1;color:var(--ivory)}
+.connect .row .s{font-family:var(--font-mono);font-size:10.5px;color:var(--mute)}
+.connect .use{font-family:var(--font-serif);font-size:15px;color:var(--ivory);border:1px solid var(--brass-dim);border-radius:6px;padding:3px 10px}
+
+.line{margin:10px 4px 0;min-height:18px;color:var(--sage);font-size:12.5px;text-align:center}
+
+h2.eyebrow{margin:34px 2px 10px;font-weight:400}
+.tickets{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.ticket{text-align:left;padding:12px;border:1px solid var(--hairline);border-radius:10px;background:transparent;
+  transition:background var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease)}
+.ticket:hover{background:var(--panel);border-color:var(--border-strong)}
+.ticket[aria-checked="true"]{border-color:var(--brass-dim);background:var(--brass-ghost)}
+.ticket .h{display:flex;align-items:center;gap:8px;color:var(--ivory);font-size:13px}
+.ticket .h svg{width:14px;height:14px;color:var(--mute)}
+.ticket .e{margin-top:6px;font-size:12px;color:var(--sage)}
+.recent{display:flex;flex-wrap:wrap;gap:6px}
+.recent button{font-family:var(--font-mono);font-size:11px;color:var(--sage);padding:4px 8px;border:1px solid var(--hairline);border-radius:6px;
+  transition:color var(--dur-quick) var(--ease),border-color var(--dur-quick) var(--ease)}
+.recent button:hover{color:var(--ivory);border-color:var(--border-strong)}
+@media (max-width:620px){.tickets{grid-template-columns:repeat(2,1fr)}.pop{width:min(290px,84vw)}.cta kbd{display:none}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="proto" aria-label="Prototype controls">
+  <b>Prototype</b>
+  <span>theme <button data-theme="atelier" aria-pressed="true">Onyx</button> <button data-theme="vellum" aria-pressed="false">Vellum</button></span>
+  <span>connection <button data-conn="api" aria-pressed="true">API key</button> <button data-conn="cli" aria-pressed="false">Claude Code sign-in</button> <button data-conn="none" aria-pressed="false">nothing</button></span>
+</div>
+
+<main>
+  <section class="brand">
+    <svg viewBox="0 0 64 66" role="img" aria-label="Octopush">
+      <g fill="var(--brass-dim)"><circle cx="10" cy="48.5" r="5"/><circle cx="21" cy="50" r="5"/><circle cx="43" cy="50" r="5"/><circle cx="54" cy="48.5" r="5"/></g>
+      <path fill="var(--brass)" d="M10 30 C10 17.8 19.8 8 32 8 C44.2 8 54 17.8 54 30 L54 47 A5.5 5.5 0 0 1 43 47 A5.5 5.5 0 0 1 32 47 A5.5 5.5 0 0 1 21 47 A5.5 5.5 0 0 1 10 47 Z"/>
+      <circle cx="25" cy="27" r="3" fill="var(--bg)"/><circle cx="39" cy="27" r="3" fill="var(--bg)"/>
+    </svg>
+    <h1 class="wordmark">Octopush</h1>
+    <div class="eyebrow">An atelier for agentic developers</div>
+  </section>
+
+  <div class="modes" role="radiogroup" aria-label="How to begin">
+    <button role="radio" data-crew="own" aria-checked="true">A crew, on its own</button>
+    <button role="radio" data-crew="gates" aria-checked="false">Step by step</button>
+    <button role="radio" data-crew="talk" aria-checked="false">Think it through</button>
+  </div>
+  <p class="hint" id="hint" aria-live="polite"></p>
+
+  <section class="desk" id="desk">
+    <div class="tpl-chip" id="tplChip"><span id="tplName"></span><button id="tplClear" title="Clear the template" aria-label="Clear the template">✕</button></div>
+    <textarea id="prompt" placeholder="What shall we build?" aria-label="What shall we build?"></textarea>
+
+    <div class="connect" id="connect">
+      <div class="eyebrow" style="margin-bottom:4px">Found on this Mac</div>
+      <div class="row"><span class="n">Claude Code is installed</span><span class="s">2.1 · signed in</span><button class="use" data-use="cli">Use Claude Code</button></div>
+      <div class="row"><span class="n">Anthropic key in your shell</span><span class="s">ANTHROPIC_API_KEY</span><button class="use" data-use="api">Use that key</button></div>
+    </div>
+
+    <div class="bar" id="bar">
+      <div class="fact"><button aria-expanded="false" data-pop="popConn"><span class="k">Runs on</span><span class="v" id="connV">Claude · API</span></button>
+        <div class="pop" id="popConn" role="dialog" aria-label="What the crew runs on">
+          <h3>Crew runs on</h3>
+          <div role="radiogroup">
+            <button class="opt" role="radio" data-use="api" aria-checked="true"><span class="t">Claude · API key</span><span class="d">Can build on its own.</span></button>
+            <button class="opt" role="radio" data-use="cli" aria-checked="false"><span class="t">Claude Code · your sign-in</span><span class="d">Goes step by step, with your word at each gate.</span></button>
+          </div>
+          <p class="note">More in Settings · Models</p>
+        </div>
+      </div>
+      <div class="fact" id="factMost"><button aria-expanded="false" data-pop="popMost"><span class="k">At most</span><span class="v mono" id="mostV">$1.50</span></button>
+        <div class="pop" id="popMost" role="dialog" aria-label="Budget">
+          <h3>At most</h3>
+          <label class="money">$ <input id="budget" type="number" min="0.25" step="0.25" value="1.50" aria-label="Budget in dollars"><input id="budgetR" type="range" min="0.25" max="5" step="0.25" value="1.50" aria-label="Budget"></label>
+          <p class="note">est. $0.39–$0.74 · rough</p>
+          <p style="margin-top:8px">The crew stops and asks when it reaches this.</p>
+        </div>
+      </div>
+      <div class="fact" id="factRuns"><button aria-expanded="false" data-pop="popRuns"><span class="k">Runs in</span><span class="v">a sandbox on this Mac</span></button>
+        <div class="pop" id="popRuns" role="dialog" aria-label="Where it runs">
+          <h3>Runs in</h3>
+          <p class="lead">A sandbox on this Mac, tested before the crew starts.</p>
+          <p>Writes stay in the project folder, temp files and the build's cache.</p>
+          <p>It can't read your keys, tokens or keychains outside the project folder.</p>
+          <p>Its commands have no network except services on this Mac (localhost).</p>
+          <p>Nothing is pushed, published or deployed.</p>
+        </div>
+      </div>
+      <span class="spacer"></span>
+      <button class="icon-btn" title="Open a folder from disk  ⌘O" aria-label="Open a folder from disk">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+      </button>
+      <button class="cta" id="cta" aria-disabled="true"><span id="ctaT">Set a crew on it</span><kbd>⌘↵</kbd></button>
+    </div>
+  </section>
+  <p class="line" id="line" aria-live="polite"></p>
+
+  <h2 class="eyebrow">Start from a template</h2>
+  <div class="tickets" role="radiogroup" aria-label="Templates">
+    <button class="ticket" role="radio" aria-checked="false" data-q="Who is the page for?" data-brief="A landing page for " data-subject="a neighbourhood bakery" data-end="a page you can open"><span class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></svg>Landing page</span><span class="e">Ends with a page you can open</span></button>
+    <button class="ticket" role="radio" aria-checked="false" data-q="What should the tool do?" data-brief="A command-line tool that " data-subject="counts the words in a file" data-end="its help, run for you"><span class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>CLI tool</span><span class="e">Ends with its help, run for you</span></button>
+    <button class="ticket" role="radio" aria-checked="false" data-q="What does the API keep track of?" data-brief="A small REST API that keeps track of " data-subject="a team's bookmarks" data-end="a local server you can call"><span class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/></svg>REST API</span><span class="e">Ends with a local server you can call</span></button>
+    <button class="ticket" role="radio" aria-checked="false" data-q="What should the report answer?" data-brief="A script that reads the sample data and reports " data-subject="which month sold most" data-end="a report from sample data"><span class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>Data script</span><span class="e">Ends with a report from sample data</span></button>
+  </div>
+
+  <h2 class="eyebrow">Recently closed</h2>
+  <div class="recent"><button>sample-landing</button><button>sketchbook</button><button>bookmarks-api</button></div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const s = { conn: "api", crew: "own" };
+  const prompt = $("prompt"), cta = $("cta"), line = $("line");
+  const CTA = { own: "Set a crew on it", gates: "Begin it step by step", talk: "Think it through first" };
+  const HINT = { own: "A crew builds a first working slice on its own. You decide at the end.",
+    gates: "The crew stops at each step for your word.", talk: "Talk it over with one model before anything is built." };
+  const PH = { own: "What shall we build?", gates: "What shall we build, step by step?", talk: "What do you want to think through?" };
+  let tplQ = null;
+
+  function render() {
+    const none = s.conn === "none", cli = s.conn === "cli";
+    if (cli && s.crew === "own") s.crew = "gates";
+    $("connect").classList.toggle("on", none);
+    $("bar").style.display = none ? "none" : "flex";
+    document.querySelectorAll(".modes [data-crew]").forEach((b) => { b.setAttribute("aria-checked", b.dataset.crew === s.crew);
+      b.disabled = b.dataset.crew === "own" && cli; b.title = b.disabled ? "Needs an API key or a local model" : ""; });
+    $("hint").textContent = none ? "Connect a model to begin." : HINT[s.crew] + (cli && s.crew === "gates" ? " Add an API key to let it build on its own." : "");
+    prompt.placeholder = tplQ || PH[s.crew];
+    $("connV").textContent = cli ? "Claude Code · sign-in" : "Claude · API";
+    document.querySelectorAll("#popConn [data-use]").forEach((b) => b.setAttribute("aria-checked", b.dataset.use === s.conn));
+    $("factRuns").style.display = s.crew === "own" ? "" : "none";
+    $("factMost").style.display = s.crew === "talk" ? "none" : "";
+    $("ctaT").textContent = CTA[s.crew];
+    const ready = prompt.value.trim().length > 0 && !none;
+    cta.classList.toggle("ready", ready); cta.setAttribute("aria-disabled", String(!ready));
+  }
+  function closePops() {
+    document.querySelectorAll(".pop.open").forEach((p) => p.classList.remove("open"));
+    document.querySelectorAll("[data-pop]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+  }
+  document.querySelectorAll("[data-pop]").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation(); const p = $(b.dataset.pop), was = p.classList.contains("open");
+    closePops(); if (!was) { p.classList.add("open"); b.setAttribute("aria-expanded", "true"); }
+  }));
+  document.querySelectorAll(".pop").forEach((p) => p.addEventListener("click", (e) => e.stopPropagation()));
+  document.addEventListener("click", closePops);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePops(); });
+  document.querySelectorAll("[data-crew]").forEach((b) => b.addEventListener("click", () => { if (b.disabled) return; s.crew = b.dataset.crew; render(); closePops(); }));
+  function setBudget(v) { v = parseFloat(v) || 0; $("mostV").textContent = "$" + v.toFixed(2); $("budget").value = v.toFixed(2); $("budgetR").value = v; }
+  $("budget").addEventListener("change", (e) => setBudget(e.target.value));
+  $("budgetR").addEventListener("input", (e) => setBudget(e.target.value));
+  prompt.addEventListener("input", () => { prompt.style.height = "auto"; prompt.style.height = Math.min(prompt.scrollHeight, 240) + "px"; render(); });
+  prompt.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") cta.click(); });
+  cta.addEventListener("click", () => { if (cta.classList.contains("ready")) line.textContent = "Prototype: this is where “" + CTA[s.crew] + "” begins."; });
+  document.querySelectorAll(".ticket").forEach((t) => t.addEventListener("click", () => {
+    document.querySelectorAll(".ticket").forEach((x) => x.setAttribute("aria-checked", String(x === t)));
+    $("tplName").textContent = "template · " + t.querySelector(".h").textContent.trim() + " · ends with " + t.dataset.end;
+    $("tplChip").classList.add("on"); tplQ = t.dataset.q;
+    prompt.value = t.dataset.brief + t.dataset.subject; prompt.dispatchEvent(new Event("input")); prompt.focus();
+    prompt.setSelectionRange(t.dataset.brief.length, prompt.value.length);
+  }));
+  $("tplClear").addEventListener("click", () => {
+    document.querySelectorAll(".ticket").forEach((x) => x.setAttribute("aria-checked", "false"));
+    $("tplChip").classList.remove("on"); tplQ = null; prompt.value = ""; prompt.dispatchEvent(new Event("input")); prompt.focus();
+  });
+  document.querySelectorAll("[data-theme]").forEach((b) => b.addEventListener("click", () => {
+    document.documentElement.dataset.theme = b.dataset.theme === "vellum" ? "vellum" : "";
+    document.querySelectorAll("[data-theme]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+  }));
+  function setConn(c) { s.conn = c; if (c === "api") s.crew = "own";
+    document.querySelectorAll("[data-conn]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.conn === c))); render(); }
+  document.querySelectorAll("[data-conn]").forEach((b) => b.addEventListener("click", () => setConn(b.dataset.conn)));
+  document.querySelectorAll("[data-use]").forEach((b) => b.addEventListener("click", () => setConn(b.dataset.use)));
+  render();
+})();
+</script>
+</body>
+</html>

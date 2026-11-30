@@ -109,6 +109,10 @@ pub struct ProjectTemplate {
     pub icon: String,
     pub question: String,
     pub sample_subject: String,
+    /// What the prompt's sentence opens with, before the subject (`A landing
+    /// page for `); empty when the template gives none. Shown in the prompt
+    /// only: it never goes into the brief.
+    pub lead: String,
     pub brief: String,
     pub variants: Vec<Variant>,
 }
@@ -122,6 +126,8 @@ struct RawTemplate {
     icon: String,
     question: String,
     sample_subject: String,
+    #[serde(default)]
+    lead: String,
     brief: String,
     variants: Vec<RawVariant>,
 }
@@ -224,6 +230,10 @@ pub fn parse(text: &str) -> Result<ProjectTemplate, String> {
             return Err(why);
         }
     }
+    // A lead is optional; one that is there is one line, like the question.
+    if let Some(why) = (!t.lead.is_empty()).then(|| line_problem("lead", &t.lead)).flatten() {
+        return Err(why);
+    }
     if let Some(why) = text_problem("brief", &t.brief) {
         return Err(why);
     }
@@ -293,6 +303,7 @@ pub fn parse(text: &str) -> Result<ProjectTemplate, String> {
         icon: t.icon,
         question: t.question,
         sample_subject: t.sample_subject,
+        lead: t.lead,
         brief: t.brief,
         variants,
     })
@@ -350,6 +361,8 @@ pub struct ProjectTemplateCard {
     pub ends_with: String,
     pub question: String,
     pub sample_subject: String,
+    /// What the prompt's sentence opens with, before the subject.
+    pub lead: String,
     pub icon: String,
     pub variants: Vec<VariantCard>,
     /// A variant is ready, so the template can be chosen.
@@ -397,6 +410,7 @@ pub fn cards(templates: &[ProjectTemplate], present: impl Fn(&str) -> bool) -> V
                 ends_with: t.ends_with.clone(),
                 question: t.question.clone(),
                 sample_subject: t.sample_subject.clone(),
+                lead: t.lead.clone(),
                 icon: t.icon.clone(),
                 variants,
                 ready,
@@ -692,6 +706,12 @@ mod tests {
             ]
         );
         assert_eq!(template("landing-page").sample_subject, "a neighbourhood bakery");
+        // Each one opens the prompt's sentence, ending in a space before the subject.
+        let leads: Vec<String> = loaded.iter().map(|t| t.lead.clone()).collect();
+        assert_eq!(
+            leads,
+            ["A landing page for ", "A small CLI to ", "A small REST API for ", "A script that reads the sample data and reports "]
+        );
         // The landing page needs nothing, so it always works.
         assert!(template("landing-page").variants[0].needs.is_empty());
         // The CLI tool falls back from Node.js to Go to Rust.
@@ -732,6 +752,9 @@ mod tests {
         refused(|v| v["icon"] = serde_json::json!("icons/server.svg"), "icon must be one of");
         refused(|v| v["name"] = serde_json::json!("two\nlines"), "name must be one line");
         refused(|v| v["question"] = serde_json::json!(""), "question must be one line");
+        // A lead is optional; one that is there is one line.
+        assert_eq!(parsed(&sample()).unwrap().lead, "");
+        refused(|v| v["lead"] = serde_json::json!("two\nlines "), "lead must be one line");
         refused(|v| v["brief"] = serde_json::json!("No slot."), "exactly once");
         refused(|v| v["brief"] = serde_json::json!("Twice\n{{subject}}\n{{subject}}"), "exactly once");
         refused(|v| v["brief"] = serde_json::json!("Inline {{subject}} here."), "exactly once");

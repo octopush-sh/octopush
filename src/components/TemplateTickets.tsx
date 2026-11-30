@@ -14,7 +14,7 @@ const ICONS: Record<TemplateIcon, LucideIcon> = {
 const PLACEHOLDERS = 4;
 
 const TICKET =
-  "octo-rise-in flex min-h-[76px] flex-col gap-1 rounded-[10px] border px-2.5 pb-[9px] pt-2.5 text-left transition-colors duration-[180ms] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+  "octo-rise-in flex min-h-[76px] flex-col gap-1.5 rounded-[10px] border px-3 pb-2.5 pt-3 text-left transition-colors duration-[var(--dur-quick)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
 interface Props {
   status: "idle" | "loading" | "ready" | "failed";
@@ -27,9 +27,11 @@ interface Props {
 }
 
 /**
- * The genesis block's template row (#1320, Moment 3): one mono eyebrow over
- * four tickets, two by two under 720px. A ticket says how it ends; the chosen
- * one takes the selected skin, the only brass a ticket carries. A ticket whose
+ * The genesis block's template row (#1320, Moment 3; under the desk since
+ * #1341): one mono eyebrow over four tickets, two by two when narrow. A
+ * ticket is an icon, a name and how it ends; the chosen one takes the
+ * selected skin and a brass icon, the only brass a ticket carries. Choosing
+ * one writes its sentence in the prompt (`GenesisPrompt`). A ticket whose
  * toolchain is missing is mute, out of the tab order, and says what it needs.
  * The tickets are a radio group: the arrow keys move between them, Space or a
  * click chooses (choosing the chosen one again clears it), Escape clears.
@@ -65,16 +67,16 @@ export function TemplateTickets({ status, cards, chosen, onChoose, disabled = fa
   };
 
   return (
-    <div data-tour="genesis-templates" className="mt-5">
-      <p id={eyebrow} className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-        or start from a template
+    <div data-tour="genesis-templates" className="mt-7">
+      <p id={eyebrow} className="m-0 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
+        Start from a template
       </p>
       <div
         role="radiogroup"
         aria-labelledby={eyebrow}
         aria-busy={loading || undefined}
         onKeyDown={onKeyDown}
-        className="mt-2 grid grid-cols-2 gap-2 min-[720px]:grid-cols-4"
+        className="mt-2.5 grid grid-cols-2 gap-2 min-[620px]:grid-cols-4"
       >
         {loading
           ? Array.from({ length: PLACEHOLDERS }, (_, i) => (
@@ -87,8 +89,8 @@ export function TemplateTickets({ status, cards, chosen, onChoose, disabled = fa
               const skin = checked
                 ? "border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-ivory"
                 : off
-                  ? "cursor-default border-octo-hairline bg-octo-panel text-octo-mute"
-                  : "border-octo-hairline bg-octo-panel text-octo-sage hover:text-octo-ivory";
+                  ? "cursor-default border-octo-hairline text-octo-mute"
+                  : "border-octo-hairline text-octo-ivory hover:border-octo-border-strong hover:bg-octo-panel";
               return (
                 <button
                   key={card.id}
@@ -111,11 +113,15 @@ export function TemplateTickets({ status, cards, chosen, onChoose, disabled = fa
                   className={`${TICKET} ${skin}`}
                   style={{ animationDelay: `calc(var(--stagger-step) * ${i})` }}
                 >
-                  <span className="flex items-center gap-1.5 text-[12px]">
-                    <Icon size={13} aria-hidden className="shrink-0" />
+                  <span className="flex items-center gap-2 text-[13px]">
+                    <Icon
+                      size={14}
+                      aria-hidden
+                      className={`shrink-0 transition-colors duration-[var(--dur-quick)] ${checked ? "text-octo-brass" : "text-octo-mute"}`}
+                    />
                     <span className="min-w-0 truncate">{card.name}</span>
                   </span>
-                  <span className="text-[11px] leading-[1.35] text-octo-mute">{ticketLine(card)}</span>
+                  <span className={`text-[11px] leading-[1.35] ${off ? "text-octo-mute" : "text-octo-sage"}`}>{ticketLine(card)}</span>
                 </button>
               );
             })}
