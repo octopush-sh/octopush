@@ -745,3 +745,137 @@ fn loopback_works_inside_the_boundary() {
     cleanup(&boundary);
     assert!(run.stdout.contains("from-outside"), "{run:?}");
 }
+
+// ─── TEMPORARY diagnostics for #1349 (removed before review) ───────────
+
+#[cfg(target_os = "macos")]
+const DIAG_MACH_PROBE_C: &str = r#"#include <mach/mach.h>
+#include <servers/bootstrap.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        mach_port_t port = MACH_PORT_NULL;
+        kern_return_t kr = bootstrap_look_up(bootstrap_port, argv[i], &port);
+        printf("%s=%d\n", argv[i], kr);
+    }
+    return 0;
+}
+"#;
+
+#[cfg(target_os = "macos")]
+fn diag_log(predicate: &str) -> String {
+    let out = Command::new("/usr/bin/log").args(["show", "--last", "4m", "--style", "compact", "--predicate", predicate]).output();
+    match out {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(80);
+            lines[start..].join("\n")
+        }
+        Err(e) => format!("log failed: {e}"),
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn diag_1349_keychain_dialog() {
+    let (home, boundary) = real_boundary();
+    let ws = boundary.workspace().to_path_buf();
+    let mut r = String::from("\n===DIAG-1349===\n");
+    std::fs::write(ws.join("mach_probe.c"), DIAG_MACH_PROBE_C).unwrap();
+    let cc = Command::new("cc").args(["-o", "mach_probe", "mach_probe.c"]).current_dir(&ws).output().unwrap();
+    r += &format!("cc: {:?} {}\n", cc.status, String::from_utf8_lossy(&cc.stderr));
+    let services: Vec<String> = [
+        "com.apple.authd",
+        "com.apple.UNCUserNotification",
+        "com.apple.windowserver.active",
+        "com.apple.SecurityServer",
+        "com.apple.securityd",
+        "com.apple.security.agent",
+        "com.apple.security.agent.login",
+        "com.apple.system.opendirectoryd.libinfo",
+        "com.apple.coreservices.launchservicesd",
+        "com.apple.CoreAuthentication.daemon",
+        "com.apple.ctkd.token-client",
+        "com.apple.securityd.xpc",
+        "com.apple.security.keychainsyncingoverids",
+        "com.apple.trustd.agent",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let outside = Command::new(ws.join("mach_probe")).args(&services).output().unwrap();
+    r += &format!("mach outside:\n{}\n", String::from_utf8_lossy(&outside.stdout));
+    let run = inside(&boundary, r#"./mach_probe "$@""#, &services);
+    r += &format!("mach inside: {run:?}\n");
+    let run = inside(&boundary, "/usr/bin/security authorizationdb read system.keychain.create.loginkc", &[]);
+    r += &format!("authdb inside: {run:?}\n");
+    let out = Command::new("/usr/bin/security").args(["authorizationdb", "read", "system.keychain.create.loginkc"]).output().unwrap();
+    r += &format!("authdb outside: {:?} {}\n", out.status, String::from_utf8_lossy(&out.stdout));
+    let start = Instant::now();
+    let mut c = boundary.command("/usr/bin/security add-generic-password -a probe -s octopush-1349-probe -w x", &[]).unwrap();
+    c.env("LC_ALL", "C");
+    let run = run_probe_process(c, Duration::from_secs(30)).unwrap();
+    r += &format!("add-generic-password inside ({:?}): {run:?}\n", start.elapsed());
+    let run = inside(&boundary, "/usr/bin/security list-keychains; /usr/bin/security default-keychain; echo HOME=$HOME", &[]);
+    r += &format!("list/default inside: {run:?}\n");
+    let run = inside(&boundary, "ls -la /Applications 2>&1 | head -50; command -v google-chrome chromium chrome chromium-browser", &[]);
+    r += &format!("apps inside: {run:?}\n");
+    let apps = Command::new("/bin/ls").args(["-la", "/Applications"]).output().unwrap();
+    r += &format!("apps outside: {}\n", String::from_utf8_lossy(&apps.stdout));
+    let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string();
+    r += &format!("chrome exists: {}\n", Path::new(&chrome).exists());
+    if Path::new(&chrome).exists() {
+        let run = inside(&boundary, r#""$1" --version"#, std::slice::from_ref(&chrome));
+        r += &format!("chrome --version inside: {run:?}\n");
+        for (label, flags) in [
+            ("headless", "--headless=new"),
+            ("headless mock", "--headless=new --use-mock-keychain"),
+            ("headless basic", "--headless=new --password-store=basic"),
+        ] {
+            let start = Instant::now();
+            let script = format!(r#""$1" {flags} --no-first-run --no-default-browser-check --disable-gpu --user-data-dir="$TMPDIR/c-$RANDOM" --dump-dom about:blank"#);
+            let mut c = boundary.command(&script, std::slice::from_ref(&chrome)).unwrap();
+            c.env("LC_ALL", "C");
+            let run = run_probe_process(c, Duration::from_secs(60)).unwrap();
+            r += &format!("chrome {label} inside ({:?}): exit={:?} timed_out={} stdout={:.300} stderr={:.1500}\n", start.elapsed(), run.exit, run.timed_out, run.stdout, run.stderr);
+        }
+        // Outside the sandbox with an empty home, as the stage's: does the
+        // keychain prompt come up (CI only)?
+        if std::env::var_os("CI").is_some() {
+            let fake_home = tempfile::tempdir().unwrap();
+            for (label, flags) in [("outside headless", vec!["--headless=new"]), ("outside headed", vec![]), ("outside headed mock", vec!["--use-mock-keychain"])] {
+                let before = Command::new("/usr/bin/pgrep").args(["-lf", "SecurityAgent"]).output().unwrap();
+                let start = Instant::now();
+                let mut c = Command::new(&chrome);
+                c.args(&flags)
+                    .args(["--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+                    .arg(format!("--user-data-dir={}/c-{label}", fake_home.path().display()))
+                    .arg("--enable-logging=stderr")
+                    .arg("--v=0")
+                    .arg("about:blank")
+                    .env("HOME", fake_home.path())
+                    .env("CFFIXED_USER_HOME", fake_home.path());
+                if flags.contains(&"--headless=new") {
+                    c.arg("--dump-dom");
+                }
+                let run = run_probe_process(c, Duration::from_secs(25)).unwrap();
+                let after = Command::new("/usr/bin/pgrep").args(["-lf", "SecurityAgent"]).output().unwrap();
+                r += &format!(
+                    "chrome {label} ({:?}): exit={:?} timed_out={} SA before={} after={} stderr={:.2000}\n",
+                    start.elapsed(),
+                    run.exit,
+                    run.timed_out,
+                    String::from_utf8_lossy(&before.stdout).trim(),
+                    String::from_utf8_lossy(&after.stdout).trim(),
+                    run.stderr
+                );
+            }
+            r += &format!("authd log:\n{}\n", diag_log("process == \"authd\" OR process == \"SecurityAgent\""));
+        }
+    }
+    r += &format!("denials:\n{}\n", diag_log("eventMessage CONTAINS \"deny(\" AND (eventMessage CONTAINS \"Chrome\" OR eventMessage CONTAINS \"mach_probe\" OR eventMessage CONTAINS \"security(\")"));
+    cleanup(&boundary);
+    drop(home);
+    panic!("{r}");
+}
