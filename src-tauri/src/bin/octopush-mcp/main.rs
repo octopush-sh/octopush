@@ -20,6 +20,11 @@
 //! either refuses it or becomes the real program (`ship_barrier::shim_main`).
 //! It never opens the database or reads stdin, which is the program's.
 //!
+//! Run as `octopush-mcp boundary-lookup <service>…` (the first-build
+//! boundary's dialog probe, #1349), it looks each system service up and
+//! prints the kernel's answer (`orchestrator::boundary::lookup_main`). It
+//! never opens the database or reads stdin.
+//!
 //! Run as `octopush-mcp guard` (a Claude Code stage's `PreToolUse` hook in a
 //! mission that ships nothing), it reads one hook payload from stdin and
 //! prints a refusal or nothing (`ship_guard::guard_main`). It never opens the
@@ -48,6 +53,11 @@ fn main() {
     // mission that ships nothing (#1275).
     if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::ship_guard::HELPER_MODE) {
         std::process::exit(octopush_lib::ship_guard::guard_main(std::env::args_os().skip(2).collect()));
+    }
+    // `octopush-mcp boundary-lookup <service>…`: the first-build boundary's
+    // dialog probe (#1349).
+    if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::orchestrator::boundary::LOOKUP_MODE) {
+        std::process::exit(octopush_lib::orchestrator::boundary::lookup_main(std::env::args_os().skip(2).collect()));
     }
     // `octopush-mcp hook --octopush-hook`: what the Claude Code hooks Octopush
     // installs in a worktree run (#287) — one payload on stdin, one queued

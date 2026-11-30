@@ -90,6 +90,9 @@ export function SegmentedControl<T extends string>({
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (disabled || options.length === 0) return;
+    // A modified arrow is an app shortcut (⌘⌥← / → cycles sessions), never a
+    // choice: let it through untouched.
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const last = options.length - 1;
     let to: number | null = null;
     if (e.key === "ArrowRight" || e.key === "ArrowDown") to = stop === last ? 0 : stop + 1;

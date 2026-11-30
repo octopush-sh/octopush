@@ -242,3 +242,20 @@ describe("ModalShell — the sheet scrim (Atelier, refined, #1352)", () => {
     expect(backdrop.className.split(/\s+/)).toContain("octo-overlay-enter");
   });
 });
+
+describe("ModalShell — the scrim's blur is motion, so it obeys reduced motion", () => {
+  it("draws the blur only under prefers-reduced-motion: no-preference", async () => {
+    // Vitest blanks CSS imports, so read the stylesheet itself.
+    // @ts-expect-error node:fs is untyped in this project
+    const fs = await import("node:fs");
+    const css = (fs.readFileSync("src/styles.css", "utf8") as string).replace(/\/\*[\s\S]*?\*\//g, "");
+    // The base rule is the scrim alone: no blur for anyone who asked for less motion.
+    const base = css.match(/\n\s*\.octo-scrim\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(base).toMatch(/background:\s*var\(--scrim\)/);
+    expect(base).not.toMatch(/backdrop-filter/);
+    // WKWebView has no prefers-reduced-transparency, so the blur is gated on motion.
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.octo-scrim\s*\{[^}]*backdrop-filter:\s*blur\(6px\)/,
+    );
+  });
+});
