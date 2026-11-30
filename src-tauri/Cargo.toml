@@ -104,7 +104,7 @@ libc = "0.2"
 # caseless is MIT; unicode-normalization stays on 0.1.25 (MIT OR Apache-2.0),
 # since 0.1.26 adds the Unicode-3.0 license.
 caseless = "0.2.2"
-unicode-normalization = "=0.1.25"
+unicode-normalization = "=0.1.26"
 ctrlc = "3"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 # Reads a repo's `.conductor/settings.toml` to prefill the setup script
