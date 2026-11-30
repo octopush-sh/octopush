@@ -10,6 +10,8 @@
 //! system paths stay read-only). Nor can it touch the repo's git hooks, `info/`,
 //! config or `.git` pointers (`git_write_rules`), which would run code on the
 //! host outside the sandbox; a linked worktree can still `git add`/`git commit`.
+//! Nor can it ask the system to put a dialog in front of the user
+//! ([`DIALOG_SERVICES`], #1349).
 //!
 //! Enforcement lives at exactly one place — the spawn in `cli_runner.rs` — so it
 //! covers in-process runs and the detached worker identically. There is **no
@@ -1820,12 +1822,24 @@ pub fn restore_git_entry(workspace: &Path, before: &GitEntry) -> Option<String> 
 /// `deny_subpaths`, `deny_literals` and `deny_regexes`. In SBPL the last
 /// matching rule wins, so the trailing denies beat any allow above them.
 /// `(allow default)` keeps reads and network working — confinement is on
-/// writes only. Pure.
+/// writes only — except the services that put a system dialog in front of
+/// the user ([`render_dialog_denies`], #1349), denied last. Pure.
 fn render_profile(rules: &WriteRules) -> String {
     let mut p = String::new();
     p.push_str("(version 1)\n");
     p.push_str("(allow default)\n");
     p.push_str(&render_write_rules(rules));
+    p.push_str(&render_dialog_denies());
+    p
+}
+
+/// The lookup deny of [`DIALOG_SERVICES`] (#1349), which every sandboxed
+/// launch's profile ends with: a sandboxed process can't ask the system to
+/// show a password, keychain, Touch ID or alert dialog. Pure.
+fn render_dialog_denies() -> String {
+    let names: Vec<String> = DIALOG_SERVICES.iter().map(|(name, _)| name.to_string()).collect();
+    let mut p = String::new();
+    render_rule(&mut p, "deny mach-lookup", &[("global-name", names.as_slice())]);
     p
 }
 
@@ -2498,6 +2512,35 @@ pub const FIRST_BUILD_DENIED_SERVICES: &[(&str, &str)] = &[
     ("com.apple.pasteboard.1", "read the clipboard"),
     ("com.apple.cfprefsd.daemon", "read or change any app's settings"),
     ("com.apple.cfprefsd.agent", "read or change any app's settings"),
+    // #1349: a privacy consent prompt and any window. Only here: a crew in
+    // an ordinary sandboxed mission may open the app it built, and its
+    // project may sit in a folder macOS guards with consent.
+    ("com.apple.tccd", "ask for privacy consent"),
+    ("com.apple.tccd.system", "ask for privacy consent"),
+    ("com.apple.windowserver.active", "open a window"),
+];
+
+/// System services that put a dialog in front of the user on a process's
+/// behalf (#1349), denied last in every sandboxed launch's profile: the
+/// write-only one ([`render_dialog_denies`]) and the first-build one, with
+/// [`FIRST_BUILD_DENIED_SERVICES`]. The one the issue saw: when `HOME` has
+/// no default keychain (a first-build stage's own home, or a tool that sets
+/// `HOME` itself), a program that adds a keychain item (Chrome storing its
+/// "Chrome Safe Storage" key) makes the Security framework ask the
+/// authorization service for `system.keychain.create.loginkc`, whose
+/// mechanisms (`loginKC:queryCreate`) show SecurityAgent's "Keychain Not
+/// Found" panel; its **Reset To Defaults** acts on the user's keychain. With
+/// these out of reach that request fails at once, for every program at
+/// every path. Reading a keychain item (how a CLI reads its own sign-in)
+/// goes through the keychain service instead, which the write-only profile
+/// keeps open. `boundary::Probe::ShowDialog` proves a first build's before
+/// each run.
+pub const DIALOG_SERVICES: &[(&str, &str)] = &[
+    ("com.apple.authd", "show a password or keychain dialog"),
+    ("com.apple.security.agent", "show a password or keychain dialog"),
+    ("com.apple.security.agent.login", "show a password or keychain dialog"),
+    ("com.apple.CoreAuthentication.daemon", "ask for Touch ID or the login password"),
+    ("com.apple.UNCUserNotification", "show an alert"),
 ];
 
 /// Operations named and denied after the allows, and why: each would act
@@ -2797,11 +2840,12 @@ const FIRST_BUILD_NETWORK: &str = "(allow network-outbound (remote ip \"localhos
 (allow network-bind network-inbound (local ip \"localhost:*\"))\n";
 
 /// The services and operations named and denied last (#1318):
-/// [`FIRST_BUILD_DENIED_SERVICES`] and [`FIRST_BUILD_DENIED_OPERATIONS`].
-/// `(deny default)` denies them already; naming them keeps an allow added
-/// above from opening one. Pure.
+/// [`FIRST_BUILD_DENIED_SERVICES`], [`DIALOG_SERVICES`] (#1349)
+/// and [`FIRST_BUILD_DENIED_OPERATIONS`]. `(deny default)` denies them
+/// already; naming them keeps an allow added above from opening one. Pure.
 fn render_denied() -> String {
-    let names: Vec<String> = FIRST_BUILD_DENIED_SERVICES.iter().map(|(name, _)| name.to_string()).collect();
+    let names: Vec<String> =
+        FIRST_BUILD_DENIED_SERVICES.iter().chain(DIALOG_SERVICES).map(|(name, _)| name.to_string()).collect();
     let mut p = String::new();
     render_rule(&mut p, "deny mach-lookup", &[("global-name", names.as_slice())]);
     for (op, _) in FIRST_BUILD_DENIED_OPERATIONS {
@@ -5860,9 +5904,10 @@ mod tests {
     }
 
     #[test]
-    fn the_write_only_profile_renders_as_it_always_has() {
-        // Golden: the first-build work leaves the default confinement's
-        // profile byte for byte as it was.
+    fn the_write_only_profile_renders_its_writes_then_the_dialog_denies() {
+        // Golden: the first-build work leaves the default confinement's write
+        // rules byte for byte as they were (#1318); the dialog services are
+        // denied after them (#1349).
         let rules = WriteRules {
             subpaths: vec!["/private/tmp".into(), "/ws".into()],
             literals: vec!["/home/u/.claude.json".into()],
@@ -5897,9 +5942,23 @@ mod tests {
             denies,
             "(deny file-link\n",
             denies,
+            "(deny mach-lookup\n",
+            "  (global-name \"com.apple.authd\")\n",
+            "  (global-name \"com.apple.security.agent\")\n",
+            "  (global-name \"com.apple.security.agent.login\")\n",
+            "  (global-name \"com.apple.CoreAuthentication.daemon\")\n",
+            "  (global-name \"com.apple.UNCUserNotification\")\n",
+            ")\n",
         ]
         .concat();
         assert_eq!(render_profile(&rules), expected);
+        // Nothing else of the system is closed: reads, the network and every
+        // other service (the keychain's included) stay as they were.
+        let p = render_profile(&WriteRules::default());
+        assert_eq!(p.matches("(deny mach-lookup").count(), 1);
+        assert!(!p.contains("com.apple.SecurityServer") && !p.contains("windowserver") && !p.contains("tccd"));
+        assert!(!p.contains("(deny file-read") && !p.contains("(deny network"));
+        assert!(p.ends_with(&render_dialog_denies()));
     }
 
     #[test]
@@ -5981,7 +6040,7 @@ mod tests {
         }
         assert_eq!(allowed.matches("(global-name ").count(), FIRST_BUILD_SERVICES.len());
         assert_eq!(p.matches("(allow mach-lookup").count(), 1);
-        for (name, _) in FIRST_BUILD_DENIED_SERVICES {
+        for (name, _) in FIRST_BUILD_DENIED_SERVICES.iter().chain(DIALOG_SERVICES) {
             assert!(!allowed.contains(&sbpl_string(name)), "{name} isn't allowed");
             assert!(p[denied..].contains(&format!("(global-name {})", sbpl_string(name))), "{name} is denied last");
         }
@@ -5997,6 +6056,39 @@ mod tests {
         // No rule renders without filters: it would match everything.
         for head in ["(allow file-read*\n)", "(allow file-read-metadata\n)", "(allow mach-lookup\n)", "(deny mach-lookup\n)"] {
             assert!(!p.contains(head), "{head}");
+        }
+    }
+
+    #[test]
+    fn the_first_build_names_and_denies_every_service_that_shows_a_dialog() {
+        // #1349: the authorization service shows SecurityAgent's panels, the
+        // "Keychain Not Found" one included; the others Touch ID and alerts.
+        // A first build also closes consent prompts and windows.
+        let names: Vec<&str> = DIALOG_SERVICES.iter().chain(FIRST_BUILD_DENIED_SERVICES).map(|(n, _)| *n).collect();
+        for want in [
+            "com.apple.authd",
+            "com.apple.security.agent",
+            "com.apple.security.agent.login",
+            "com.apple.CoreAuthentication.daemon",
+            "com.apple.UNCUserNotification",
+            "com.apple.tccd",
+            "com.apple.tccd.system",
+            "com.apple.windowserver.active",
+        ] {
+            assert!(names.contains(&want), "{want} is named");
+        }
+        assert!(DIALOG_SERVICES.iter().all(|(n, _)| !FIRST_BUILD_DENIED_SERVICES.iter().any(|(m, _)| m == n)), "listed once");
+        for (name, why) in DIALOG_SERVICES {
+            assert!(!why.is_empty(), "{name} says why");
+            assert!(!FIRST_BUILD_SERVICES.iter().any(|(allowed, _)| allowed == name), "{name} is never allowed");
+        }
+        let p = render_first_build(&fb_writes(), &fb_reads(&[], &[]));
+        let denied = p.find("(deny mach-lookup\n").expect("the named denies render");
+        assert!(p.find("(allow mach-lookup\n").is_some_and(|allowed| allowed < denied), "denied after the allows");
+        let rule_end = denied + p[denied..].find("\n)\n").expect("the deny rule ends");
+        for name in names {
+            assert_eq!(p.matches(&format!("(global-name {})", sbpl_string(name))).count(), 1, "{name} once, in the deny");
+            assert!(p[denied..rule_end].contains(&format!("(global-name {})", sbpl_string(name))), "{name} is in the deny rule");
         }
     }
 

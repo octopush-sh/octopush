@@ -233,6 +233,7 @@ With no template, the helper line reads `A crew builds a first working slice on 
 > `start a background job outside the sandbox  refused ✓`
 > `change an app's settings                    refused ✓`
 > `read another program's environment          refused ✓`
+> `show a password or keychain dialog           refused ✓` (#1349)
 >
 > The crew runs with exactly this profile. `14:02:11` (the time the last check returned)
 
