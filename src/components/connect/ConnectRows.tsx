@@ -33,7 +33,7 @@ import { useProvidersStore } from "../../stores/providersStore";
 import { Listbox } from "../controls/Listbox";
 import { FadeSwap } from "../primitives/FadeSwap";
 import { Reveal } from "../primitives/Reveal";
-import { GENESIS_LINK_CLASS } from "../genesisStyles";
+import { GENESIS_ACTION_CLASS } from "../genesisStyles";
 
 export interface ConnectRowsProps {
   /** Keys typed in the rows, held by the host so its primary action can save them. */
@@ -267,13 +267,13 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
         middle: (
           <>
             <span className="truncate">{PROVIDER_LABEL[provider]} key saved in Octopush</span>
-            <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_LINK_CLASS}>
+            <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_ACTION_CLASS}>
               or paste another
             </button>
           </>
         ),
         action: (
-          <button type="button" onClick={() => void useConnectionStore.getState().choose(id)} className={GENESIS_LINK_CLASS}>
+          <button type="button" onClick={() => void useConnectionStore.getState().choose(id)} className={GENESIS_ACTION_CLASS}>
             Use it
           </button>
         ),
@@ -287,7 +287,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
             <span className="truncate">
               <Code>{key.detail}</Code> is set in your shell
             </span>
-            <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_LINK_CLASS}>
+            <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_ACTION_CLASS}>
               or paste a key
             </button>
           </>
@@ -297,7 +297,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
             type="button"
             title={USE_THAT_KEY_TITLE}
             onClick={() => void copyEnvironmentKey(provider)}
-            className={GENESIS_LINK_CLASS}
+            className={GENESIS_ACTION_CLASS}
           >
             Use that key
           </button>
@@ -334,7 +334,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
         </span>
       );
       action = (
-        <button type="button" onClick={() => void checkCli(cliId)} className={GENESIS_LINK_CLASS}>
+        <button type="button" onClick={() => void checkCli(cliId)} className={GENESIS_ACTION_CLASS}>
           Check again
         </button>
       );
@@ -346,13 +346,13 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
           <span className="truncate" title={line}>
             {line}
           </span>
-          <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_LINK_CLASS}>
+          <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_ACTION_CLASS}>
             or paste a key
           </button>
         </>
       );
       action = (
-        <button type="button" data-tour={tour} onClick={() => void checkCli(cliId)} className={GENESIS_LINK_CLASS}>
+        <button type="button" data-tour={tour} onClick={() => void checkCli(cliId)} className={GENESIS_ACTION_CLASS}>
           Use {CLI_LABEL[cliId]}
         </button>
       );
@@ -461,7 +461,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                     <button
                       type="button"
                       onClick={() => void useConnectionStore.getState().choose("ollama", ollamaPick)}
-                      className={GENESIS_LINK_CLASS}
+                      className={GENESIS_ACTION_CLASS}
                     >
                       Use Ollama
                     </button>
@@ -470,7 +470,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                       type="button"
                       title="Asks Ollama for its models again"
                       onClick={() => void useConnectionStore.getState().detect()}
-                      className={GENESIS_LINK_CLASS}
+                      className={GENESIS_ACTION_CLASS}
                     >
                       Check again
                     </button>
@@ -521,7 +521,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                       disabled={!compatPick}
                       title={compatPick ? undefined : "Add a model to it in Settings › Models"}
                       onClick={() => compatPick && void useConnectionStore.getState().choose("compatible", compatPick)}
-                      className={GENESIS_LINK_CLASS}
+                      className={GENESIS_ACTION_CLASS}
                     >
                       Use {compat.detail}
                     </button>
@@ -535,7 +535,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                         setCompatFormOpen((o) => !o);
                         setCompatNote(null);
                       }}
-                      className={GENESIS_LINK_CLASS}
+                      className={GENESIS_ACTION_CLASS}
                     >
                       {compatFormOpen ? "Not now" : "Add its base URL"}
                     </button>
@@ -565,7 +565,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
                           type="button"
                           disabled={pending?.id === "compatible"}
                           onClick={() => void addCompatibleServer()}
-                          className={GENESIS_LINK_CLASS}
+                          className={GENESIS_ACTION_CLASS}
                         >
                           Use this server
                         </button>

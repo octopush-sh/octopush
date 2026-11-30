@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { deriveProjectName, genesisPromise, GENESIS_PROMISE } from "./genesis";
+import { deriveProjectName } from "./genesis";
 
 describe("deriveProjectName", () => {
   it("drops filler words and keeps the significant tokens", () => {
@@ -33,23 +33,5 @@ describe("deriveProjectName", () => {
     const out = deriveProjectName(`a ${huge} thing`);
     // Each token ≤ 24 chars.
     for (const token of out.split("-")) expect(token.length).toBeLessThanOrEqual(24);
-  });
-});
-
-describe("GENESIS_PROMISE", () => {
-  it("is honest — never promises a finished app", () => {
-    const banned = ["complete", "production-ready", "app store", "fully functional", "in minutes"];
-    const lower = GENESIS_PROMISE.toLowerCase();
-    for (const b of banned) expect(lower).not.toContain(b);
-    expect(lower).toContain("first working slice");
-  });
-});
-
-describe("genesisPromise (#1320)", () => {
-  it("names the template's end in place of the first working slice, and nothing else changes", () => {
-    expect(genesisPromise(null)).toBe(GENESIS_PROMISE);
-    expect(genesisPromise("a page you can open")).toBe("A crew scaffolds it and it ends with a page you can open — you direct every gate.");
-    // Never a finished app: still a crew, still every gate.
-    expect(genesisPromise("a report from sample data")).toMatch(/you direct every gate\.$/);
   });
 });

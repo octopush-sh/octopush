@@ -125,19 +125,22 @@ describe("NewProjectFlow — Step I (type selection)", () => {
     fireEvent.click(genesisCard);
     await waitFor(() => {
       expect(screen.getByText("What do you want to build?")).toBeInTheDocument();
-      expect(screen.getByPlaceholderText(/Describe what you want to build/i)).toBeInTheDocument();
+      expect(screen.getByLabelText("What do you want to build")).toBeInTheDocument();
+      // The desk's ways to begin are here too (#1341).
+      expect(screen.getByRole("radiogroup", { name: "How to begin" })).toBeInTheDocument();
     });
   });
 
   it("the wizard genesis CTA calls onGenesis with prompt/name/location; a cleared location falls back", async () => {
     const { onGenesis } = render_flow();
     fireEvent.click(screen.getByRole("button", { name: /from a prompt/i }));
-    const textarea = await screen.findByPlaceholderText(/Describe what you want to build/i);
+    const textarea = await screen.findByLabelText("What do you want to build");
     fireEvent.change(textarea, { target: { value: "a todo cli in rust" } });
     // Clear the Location field — an empty location must never reach onGenesis
     // (it would make the backend scaffold at a relative/cwd path).
     fireEvent.change(screen.getByDisplayValue("~/Octopush"), { target: { value: "" } });
-    fireEvent.click(screen.getByText("Set a crew on it"));
+    // The block's one CTA, whatever the way to begin reads.
+    fireEvent.click(document.querySelector('[data-tour="genesis-begin"]')!);
     await waitFor(() => expect(onGenesis).toHaveBeenCalledTimes(1));
     const [prompt, name, location] = onGenesis.mock.calls[0];
     expect(prompt).toBe("a todo cli in rust");

@@ -39,10 +39,10 @@ export const UNDER_ESTIMATE = "Under the estimate. The crew will stop when it is
 /** The line a model Octopush can't price gives. */
 export const UNPRICED_LINE =
   "Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.";
-/** The link under a CLI sign-in's strip: opens the connect panel. */
-export const ADD_A_KEY = "add an API key to let it build on its own";
-/** The quiet route beside the quota line: stage the gated crew instead. */
-export const DIRECT_EVERY_GATE = "or direct every gate";
+/** In the **At most** popover of a build that runs on its own. */
+export const BUDGET_STOPS = "The crew stops and asks when it reaches this.";
+/** The same place, for a crew that stops at each gate. */
+export const BUDGET_CHECKED = "The budget is checked at every stage.";
 /** The launcher's own copy once Free's Direct runs are used up. */
 export const QUOTA_USED_UP = "Monthly Direct runs are used up.";
 /** The estimate's cold-start note, as the launcher titles it. */

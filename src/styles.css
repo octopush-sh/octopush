@@ -97,6 +97,13 @@
   --diff-add-bg: rgba(143, 201, 168, 0.08);
   --diff-del-bg: rgba(209, 139, 139, 0.08);
 
+  /* The soft lift a raised card may take on a light theme (#1341: the
+     Welcome desk and its chosen mode). A dark theme raises by brightening the
+     ground, so it has none; a light one has no headroom above `panel`, so
+     themeStore sets a soft shadow in the theme's own ink. Used as
+     `shadow-[var(--lift-soft)]`; never on a dark theme, never for emphasis. */
+  --lift-soft: 0 0 0 0 transparent;
+
   /* Solid traversed-connector ink (no gradients — lines are solid or hairline). */
   --brass-line:     rgba(212, 165, 116, 0.55);
   --brass-dim:      rgba(212, 165, 116, 0.4);

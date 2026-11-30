@@ -14,7 +14,7 @@ Most first runs of an AI tool ask the user to trust a claim, then show a transcr
 | **At most** | `$2.00` (editable) | `$0.31 of $2.00`, live | `$0.62 of $2.00` |
 | **Runs in** | `a sandbox on this Mac` | four boundary probes, each refused, timestamped | `sandbox held · 2 attempts refused` |
 
-One object carries this through the whole flow: the **promise strip**. It is three labelled clauses on hairlines (mono eyebrow over a value). It sits under the prompt before the click, in the run header while the crew works, and on the result card as a receipt. It replaces three separate lines the slices currently plan (the pre-flight line, the run-header chip and the decision-bar summary), so the user learns one grammar once.
+One object carries this through the whole flow: the **promise**, in the same three clauses each time (a mono eyebrow over a value). Before the click it is on the Welcome desk: the facts along the prompt card's foot, with how it ends said by the helper line or the template's chip (moments 1 to 4, redesigned on 2026-11-30, #1341). While the crew works it is the compact strip in the run header, and on the result card it comes back as a receipt. So the user learns one grammar once.
 
 The rest follows from that:
 
@@ -22,7 +22,7 @@ The rest follows from that:
 - **The reveal is the thing itself.** The result card holds a live window onto the page the crew built, served from this Mac. No screenshot, no sample.
 - **The first build is an exception, and the app says so.** The next run has gates. That is the product, and step 8 hands the user to it.
 
-No new top-level chrome: moments 1 to 4 live inside the existing genesis block on the Welcome screen; moments 5 to 7 live in Direct's canvas (run track, focus pane, decision bar, ledger strip); moment 8 lives in the result card's foot and the Welcome screen's Recent list.
+No new top-level chrome: moments 1 to 4 live inside the genesis block on the Welcome screen (since #1341, "the desk": three ways to begin above one prompt card; the approved clickable prototype is `2026-11-30-welcome-desk-prototype.html`, next to this file, and it is barer than the build, which adds an icon to every mode, fact, ticket and recent chip); moments 5 to 7 live in Direct's canvas (run track, focus pane, decision bar, ledger strip); moment 8 lives in the result card's foot and the Welcome screen's Recent list.
 
 ## 1. The story, moment by moment
 
@@ -30,19 +30,31 @@ Type roles used throughout: **serif** = Spectral upright (moments, CTAs, placeho
 
 ### Moment 1: first launch
 
-**Surface:** `WelcomeScreen` with the shared `GenesisPrompt` block. Same composition as today: The Octo (idle), the wordmark, the tagline, the block. A fresh install has no Recent list, so the foot is free for the template row.
+> Moments 1 to 4 were redesigned on 2026-11-30 (#1341, owner-approved). Reference: `2026-11-30-welcome-desk-prototype.html`. Why: the screen showed too many controls, lines and underlined links at once. Now one prompt card is the focal point, the details are one click away, and the ways to begin are visible and plain. Every behaviour of #1318 to #1321 and the launch rule of #1336 stand.
 
-**Layout, top to bottom (block max width 560px):**
+**Surface:** `WelcomeScreen` with the shared `GenesisPrompt` block. A fresh install has no Recent list, so the foot is free for the template row.
 
-1. The Octo, 96px on a cold install (116px once something is connected and the block is shorter; the size changes only between launches, never while the screen is open).
+**Layout, top to bottom (block max width 680px):**
+
+1. The Octo, 72px on a cold install (88px once something is connected; three quarters of its earlier size, so the desk is the focal point; the size changes only between launches, never while the screen is open).
 2. Wordmark `Octopush`, tagline `an atelier for agentic developers` (unchanged).
-3. The prompt textarea, serif placeholder: `Describe what you want to build…`
-4. The connect panel (moment 2) or, once connected, the connection line and the promise strip (moment 4).
-5. The CTA row: project name (appears with the first typed word, as today) and the one brass CTA, **Set a crew on it**.
-6. The quiet link line: `or think it through first · Begin a new study · open one from disk`.
-7. The template row (moment 3).
+3. **The ways to begin**: a radiogroup of three serif phrases in a hairline tray (6px-radius segments; not a pill, not navigation tabs), each with an icon: **A crew, on its own** · **Step by step** · **Think it through**. The chosen one takes the panel ground and a brass icon.
+4. **One helper line** under it (sans, sage), which says what the chosen way does.
+5. **The desk**: one card (panel ground, hairline, 14px radius; the soft `--lift-soft` shadow on a light theme) holding the prompt (upright serif, 16px) and, along its foot, a bar: the facts (moment 4), the icon actions **Begin a new study** and **Open a folder from disk** (`⌘O`), and the one brass CTA with a mono `⌘↵` hint.
+6. Under the card, one quiet column: the project name (appears with the first typed word, as before), then whatever the user must know now (the under-estimate line, the Free quota line, the git line).
+7. The template row (moment 3), then Recent and Recently closed, as chips.
 
-**What happens in the first second.** `detect_connections` runs on mount. While it runs, the panel's first slot (fixed height, S1) reads, in mono mute:
+**Each way to begin sets three things:**
+
+| Way | Helper line | Placeholder | CTA |
+|---|---|---|---|
+| A crew, on its own | `A crew builds a first working slice on its own. You decide at the end.` | `What shall we build?` | **Set a crew on it** |
+| Step by step | `The crew stops at each step for your word.` | `What shall we build, step by step?` | **Begin step by step** |
+| Think it through | `Talk it over with one model before anything is built.` | `What do you want to think through?` | **Think it through** |
+
+They replace the links "or direct every gate" and "or think it through first". The arrow keys move and choose; ⌘↵ does what the CTA does from anywhere in the block.
+
+**What happens in the first second.** `detect_connections` runs on mount. While it runs, the connect panel's first slot (fixed height, S1), inside the card, reads, in mono mute:
 
 > `looking at what is on this Mac…`
 
@@ -52,84 +64,91 @@ and The Octo takes the existing `search` role (eyes dart; the same class the Tal
 
 | State | What the user sees |
 |---|---|
-| Detecting | the fixed-slot line above; the textarea is already editable and focused |
+| Detecting | the fixed-slot line above; the prompt is already editable |
 | A CLI found | its row, already filled (moment 2) |
-| Nothing found | both provider rows show their key field; no error tone, this is a normal Mac |
-| Already connected (returning) | no panel; the connection line and the promise strip |
-| git missing | one plain sage line under the panel: `git isn't installed. Run xcode-select --install, then check again.` with a copy icon (`title="Copy the command"`) and the serif link **Check again**. The CTA is disabled, `title="A project needs git"` |
+| Nothing found | the card shows both provider rows with their key fields in place of the facts; the helper line reads `Connect a model to begin.`; no error tone, this is a normal Mac |
+| Already connected (returning) | no panel; the facts along the card's foot |
+| git missing | one plain sage line under the card: `git isn't installed. Run xcode-select --install, then check again.` with a copy icon (`title="Copy the command"`) and the quiet action **Check again**. The CTA is disabled, `title="A project needs git"` |
 | Offline | nothing changes here: detection is local. The first network need is a click in moment 2 |
 
-**Why it is memorable.** The first sentence the app says is a true fact about the user's own machine, found without asking. There is no carousel, no sign-up and no "welcome" copy between the user and the prompt.
+**Why it is memorable.** The first sentence the app says is a true fact about the user's own machine, found without asking. There is no carousel, no sign-up and no "welcome" copy between the user and the prompt, and the three ways to begin are honest about what this Mac and this connection can do.
 
 ### Moment 2: connect a model
 
-**Surface:** the connect panel inside the genesis block (`data-tour="connect-panel"`), `.octo-fade-in`. One row per provider, on hairlines, no nested frames. The row is one line high (36px) so the panel stays under 160px.
+**Surface:** the connect panel (`data-tour="connect-panel"`), `.octo-fade-in`, **inside the prompt card, in place of the facts**. One row per provider, on hairlines, no nested frames. The row is one line high (36px).
 
 ```
 CONNECT A MODEL                                               (mono eyebrow, mute)
 
-Claude    Claude Code is installed · 2.1.330    or paste a key      Use Claude Code
+Claude    Claude Code is installed · 2.1.330   [or paste a key]   [Use Claude Code]
 OpenAI    [ paste an OpenAI API key                             ]
 ▸ Other providers · Ollama is running
 Found by asking each CLI for its version and Ollama for its models, and by checking your shell for key variables. None of their files were read.
 Keys stay on this Mac, in ~/.octopush. No account needed.
 ```
 
-- Provider name: sans, ivory. Detection: mono, sage. **Use Claude Code** / **Use Codex**: serif, sage, the genesis link style. The block keeps exactly one brass element, its CTA.
-- `or paste a key` is a quiet link that swaps the row's middle for a key field (`<FadeSwap>`); a provider with no CLI shows the field directly.
+- Provider name: sans, ivory. Detection: mono, sage. **Use Claude Code** / **Use Codex** and every other action in the panel: the quiet framed action (a serif phrase in a hairline frame, 6px radius, sage ink, ivory on hover). **Nothing in the block is an underlined link**, and the block keeps exactly one brass element, its CTA.
+- `or paste a key` swaps the row's middle for a key field (`<FadeSwap>`); a provider with no CLI shows the field directly.
 - **Other providers** is collapsed (grid-rows `0fr↔1fr`). Its header names a detection when there is one. Open: Ollama (`Ollama is running · 3 models` + **Use Ollama** + a model `Listbox`, or `Ollama isn't running` + the mono hint `ollama serve`), DeepSeek (key field), OpenAI-compatible (base URL and key).
-- The two mute lines under the panel are the provenance line (new) and the storage line (#1319's).
+- The two mute lines under the panel are the provenance line and the storage line (#1319's).
 
 **One click.** **Use Claude Code** runs the sign-in check, the only step here that can take seconds (up to 15). The row's middle becomes a fixed-slot line:
 
 > `checking the sign-in…` and, after 3 s, `checking the sign-in… 4s`
 
-On success the panel folds away (`<Reveal>`) into one mono line, and The Octo gives one happy beat (the existing `pushed-beat` role: happy eyes, no halo):
+On success the panel folds away (`<Reveal>`), the facts appear on the card's bar (`.octo-fade-in`), and The Octo gives one happy beat (the existing `pushed-beat` role: happy eyes, no halo). The first fact names the connection:
 
-> `crew runs on Claude Code · change`
+> `RUNS ON` over `Claude Code`
+
+**Runs on** opens a popover (`.octo-menu-enter`) that lists the real connections, with a check on the chosen one and what each can do under its name (`Can build on its own.` / `Step by step, at each gate.`); a key Octopush already holds is one click away; a key connection adds its model `Listbox`; **Connect another** opens the panel in the card again, with **Keep Claude Code** to fold it. It replaces the line "crew runs on … · change".
 
 **States:**
 
 | State | Copy |
 |---|---|
-| CLI installed, not signed in | `Claude Code isn't signed in. Run claude in a terminal and sign in, then check again.` copy icon + serif **Check again** |
+| CLI installed, not signed in | `Claude Code isn't signed in. Run claude in a terminal and sign in, then check again.` copy icon + **Check again** |
 | CLI below the tested floor | `Claude Code 2.0.9 is older than Octopush has tested (2.1.300). It may still work.` The row still connects |
-| Key accepted | `crew runs on Claude Sonnet 5.5 · change` |
+| Key accepted | **Runs on** reads `Anthropic key`, or the model picked in its popover |
 | Key refused | the key stays in the field; rouge line: `Anthropic refused this key: invalid x-api-key.` (the provider's own one-line reason) |
-| Offline while checking a key | `Saved. Couldn't check it right now.` (sage; the key is saved, the build will say so if it fails) |
+| Offline while checking a key | `Saved. Couldn't check it right now.` (sage, under the card; the key is saved, the build will say so if it fails) |
 | Offline while checking a CLI sign-in | `Couldn't reach the sign-in check. Check again when you are online.` |
-| An environment key exists | `ANTHROPIC_API_KEY is set in your shell` + serif **Use that key**, `title="Copies the key into Octopush's settings on this Mac"` |
-| Only a CLI connected, user clicks "or think it through first" | `Talking it through needs an API key or a local model. Building works with Claude Code.` |
+| An environment key exists | `ANTHROPIC_API_KEY is set in your shell` + **Use that key**, `title="Copies the key into Octopush's settings on this Mac"` |
+| Only a CLI connected | **Think it through** is off, mute, `title="Needs an API key or a local model"` |
 
-**A CLI sign-in builds step by step.** A Claude Code or Codex sign-in connects exactly the same way, but the connection line is honest about what it gets. This is the standing behaviour, not an interim: an unattended CLI stage would need Octopush to collect or hold the CLI's sign-in inside the boundary, which the provider's terms don't allow a third-party app to do (#1318, #1334; slice B5 was dropped). The copy never says "yet" or "for now", and never promises a later unattended mode:
+**A CLI sign-in builds step by step.** A Claude Code or Codex sign-in connects exactly the same way, and the ways to begin are honest about what it gets. This is the standing behaviour, not an interim: an unattended CLI stage would need Octopush to collect or hold the CLI's sign-in inside the boundary, which the provider's terms don't allow a third-party app to do (#1318, #1334; slice B5 was dropped). The copy never says "yet" or "for now", and never promises a later unattended mode:
 
-> `crew runs on Claude Code · step by step · change`
+- **A crew, on its own** is off: mute, `aria-disabled`, with the `title` "With a CLI sign-in the crew stops at each stage for you. An API key or a local model can build unattended."
+- **Step by step** is the way in effect, and the helper line says why and offers the way out: `With a CLI sign-in, the crew stops at each step for your word.` and the quiet action **Add an API key**, which opens the connect panel.
 
-`step by step` carries a `title`: "With a CLI sign-in the crew stops at each stage for you. An API key or a local model can build unattended." It states what is true and promises nothing.
+It states what is true and promises nothing.
 
 **Why it is memorable.** A developer who uses Claude Code daily connects with one click and never sees a key field. The provenance line tells them exactly how Octopush knew, which is the question a careful developer asks next.
 
 ### Moment 3: choose a prompt or a template
 
-**Surface:** the same block. The template row sits below the quiet link line under one mono eyebrow, `or start from a template` (`data-tour="genesis-templates"`). Four tickets in a row; two by two under 720px.
+**Surface:** the same block. The template row sits under the prompt card, under one mono eyebrow, `Start from a template` (`data-tour="genesis-templates"`). Four tickets in a row; two by two when narrow. Each ticket is an icon, a name and how it ends.
 
-| Ticket | Line under the name | Question it sets as the placeholder |
-|---|---|---|
-| Landing page | `ends with a page you can open` | `What is the page for?` |
-| CLI tool | `ends with its help, run for you` | `What should the tool do?` |
-| REST API | `ends with a local server you can call` | `What does the API serve?` |
-| Data script | `ends with a report from sample data` | `What should the report show?` |
+| Ticket | Line under the name | Sentence it writes in the prompt (subject selected) | Question it sets as the placeholder |
+|---|---|---|---|
+| Landing page | `ends with a page you can open` | `A landing page for` **`a neighbourhood bakery`** | `What is the page for?` |
+| CLI tool | `ends with its help, run for you` | `A small CLI to` **`tally the lines, words and characters of a text file`** | `What should the tool do?` |
+| REST API | `ends with a local server you can call` | `A small REST API for` **`a reading list: books with a title, an author and a status`** | `What does the API serve?` |
+| Data script | `ends with a report from sample data` | `A script that reads the sample data and reports` **`sales by category and by month, and the best-selling product`** | `What should the report show?` |
 
-Tickets are sage on `--panel` with a hairline; the chosen one takes the selected skin (`--brass-dim` border, `--brass-ghost` fill), the only brass a ticket ever carries. They enter with `.octo-rise-in`.
+Tickets are hairline frames; the chosen one takes the selected skin (`--brass-dim` border, `--brass-ghost` fill) and a brass icon, the only brass a ticket ever carries. They enter with `.octo-rise-in`.
 
-**Choosing primes the block; it does not navigate.**
+**Choosing fills the prompt; it does not navigate.**
 
-- A mono chip appears above the textarea (`.octo-pop-in`): `template · landing page ✕`. `✕` or Escape clears it; typed text is never lost.
-- The placeholder becomes the template's question followed by its sample subject, so nothing is hidden: `What is the page for? e.g. a neighbourhood bakery`.
-- The CTA is enabled with an empty textarea; the sample subject is used.
-- **The promise strip's first clause changes to the ticket's line.** This is the link between D and B: the ticket is the first clause of the promise.
+- The prompt takes a short sentence, the template's lead and its sample subject, **with the subject selected**, so the user only replaces that. Words already typed become the subject.
+- A mono chip appears at the top of the card (`.octo-pop-in`): `template · landing page · ends with a page you can open ✕`. `✕` or Escape clears it; a sentence nobody edited goes with it, and typed text is never lost.
+- The placeholder (seen once the prompt is emptied) is the template's question followed by its sample subject, so nothing is hidden: `What is the page for? e.g. a neighbourhood bakery`.
+- The CTA is enabled even with an empty prompt; the sample subject is used.
+- Only the template's id and the user's words go to the backend. The lead is the template's own and never goes; the backend writes the brief.
+- **The chip is the promise's first clause.** This is the link between D and B: how the ticket says it ends is how the build is checked when it ends.
 
-With no template, the first clause reads `a first working slice`, with the `title`: "Octopush will look for a way to run it and say so plainly if it finds none."
+With no template, the helper line reads `A crew builds a first working slice on its own. You decide at the end.`, with the `title`: "Octopush will look for a way to run it and say so plainly if it finds none."
+
+**The briefs behind the tickets** are written like a professional brief (rewritten for #1341): audience and purpose; structure; a quality bar (responsive, accessible, sensible states and errors); tests where they apply, with the built-in runner and no dependency; and what "done" means. Each still needs no downloads.
 
 **States:**
 
@@ -138,28 +157,32 @@ With no template, the first clause reads `a first working slice`, with the `titl
 | Toolchain missing (no Node) | the ticket is mute and not focusable as a button; it keeps a `title` and a visible second line: `needs Node.js`. Landing page always works |
 | Templates still loading | four hairline placeholders of the ticket's size (no shimmer); they are replaced in place |
 | Templates failed to load | the row is not rendered; the open prompt is unaffected |
-| Long prompt | the textarea grows to 6 rows, then scrolls |
+| Long prompt | the prompt grows with its text to 240px, then scrolls |
 
 **Why it is memorable.** The shortest path is two clicks: a ticket, then the CTA. And a ticket does not say what it is; it says how it will end.
 
 ### Moment 4: consent and budget
 
-**Surface:** the promise strip (`data-tour="first-build-promise"`), under the connection line, inside the block. Three columns separated by hairlines; each is a mono eyebrow (9px, tracking 0.2em, mute) over a value (mono 12px, ivory).
+**Surface:** the facts along the prompt card's foot (`data-tour="first-build-promise"`), once connected. Each fact is an icon, a mono eyebrow (9px, tracking 0.2em, mute) and its value, readable at rest, and opens a popover above it (`.octo-menu-enter`; Escape or a click outside closes it; one at a time).
 
 ```
-A crew builds it on its own. You decide at the end.                    (sans, sage)
+  ( A crew, on its own )   Step by step    Think it through        (the ways to begin)
+        A crew builds a first working slice on its own. You decide at the end.
 
-ENDS WITH               │ AT MOST                    │ RUNS IN
-a page you can open     │ $ [2.00]                   │ a sandbox on this Mac  ▸
-                        │ est. $0.30–$0.90 · rough   │
-
-1 of your 25 Free runs this month · or direct every gate              (mono mute · serif link)
-
-                                              project landing-page-neighbourhood-bakery   [ Set a crew on it ]
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ What shall we build?                                                             │
+│                                                                                  │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│ RUNS ON        AT MOST   RUNS IN                         (icons)  Set a crew on it ⌘↵ │
+│ Anthropic key  $2.00     a sandbox on this Mac                                   │
+└──────────────────────────────────────────────────────────────────────────────────┘
+  project landing-page-neighbourhood-bakery
+  1 of your 25 Free runs this month                                  (mono mute)
 ```
 
-- **At most** is an inline editable amount (the launcher's budget field pattern), `aria-label="Budget for this build, in dollars"`. Default per #1318. The estimate sits under it in sage; `rough` keeps its cold-start `title`.
-- **Runs in** opens a disclosure (`<Reveal>`, chevron rotates through `transition`), which is the whole consent text:
+- **Runs on** is moment 2's fact.
+- **At most** is the budget, readable on the bar (`$2.00`). Its popover holds the editable amount (`aria-label="Budget for this build, in dollars"`) and a slider beside it, which move together; the estimate under them in sage (`est. $0.30–$0.90`; `rough` keeps its cold-start `title`); and one line: `The crew stops and asks when it reaches this.` Default per #1318.
+- **Runs in** reads `a sandbox on this Mac` on the bar. Its popover is the whole consent text, **word for word as shipped**:
 
   > Writes stay in the project folder, temp files and the build's cache.
   > It can't read your keys, tokens or keychains outside the project folder.
@@ -170,27 +193,30 @@ a page you can open     │ $ [2.00]                   │ a sandbox on this Mac
 
   The second and third lines carry the security reviews of #1324 and #1333 (the crew can read files inside the project folder; commands can reach services on loopback). `<the connection's provider>` is Anthropic, OpenAI, DeepSeek, `Ollama on this Mac`, or an added provider's name. With a template chosen, a seventh line: `This template needs no downloads.`
 
-- The quota line reads the real cap and count: the run this CTA starts, of the plan's cap (`FREE_DIRECT_RUNS_PER_MONTH`), so a first launch reads `1 of your 25 Free runs this month`. On Pro it is not shown.
-- **Set a crew on it** is the consent. It starts the run; there is no second screen. Enter does the same.
+- **The budget and "a sandbox on this Mac" stay readable on the bar without opening anything.** A First build starts only when its promise was on screen at the click (#1336's rule): only from **A crew, on its own**, whose bar states both, on the connection the promise was made for.
+- The quota line, under the card, reads the real cap and count: the run this CTA starts, of the plan's cap (`FREE_DIRECT_RUNS_PER_MONTH`), so a first launch reads `1 of your 25 Free runs this month`. On Pro it is not shown.
+- **Set a crew on it** is the consent. It starts the run; there is no second screen. ⌘↵ does the same, and so does Enter in the prompt.
+- **In Think it through** only **Runs on** shows: nothing is built, so there is no budget and no boundary to state.
 
 **States:**
 
 | State | What the user sees |
 |---|---|
-| Budget empty or zero | the field takes the rouge border; CTA disabled, `title="A first build needs a budget"` |
-| Budget under the estimate's low end | amber line under the field: `Under the estimate. The crew will stop when it is spent and ask you.` The CTA stays enabled: it is the user's money |
-| Estimate unavailable | `est. unavailable` in mute; the default budget falls back to the floor |
-| A stage's model is unpriced | the strip's first line becomes `A crew builds it step by step. You approve each stage.`, `AT MOST` reads `no budget`, the third clause becomes `step by step` (no disclosure), with the line: `Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.` The CTA stages Greenfield at the launcher |
+| Budget empty or zero | **At most** reads `set a budget` in rouge and the field takes the rouge border; CTA disabled, `title="A first build needs a budget"` |
+| Budget under the estimate's low end | amber line under the card: `Under the estimate. The crew will stop when it is spent and ask you.` The CTA stays enabled: it is the user's money |
+| Estimate unavailable | `est. unavailable` in the popover; the default budget falls back to the floor |
+| A stage's model is unpriced | **A crew, on its own** is off (`title="Needs models Octopush can price, to hold a budget"`), **Step by step** is in effect, the helper line reads `Octopush can't price one of these models, so it can't hold a budget. You will approve each stage.`, **At most** reads `no budget` and **Runs in** reads `step by step` (plain text, nothing to disclose). The CTA stages Greenfield at the launcher |
 | Not a new project | the backend refuses the posture (a First build runs only on a project born from a prompt or a template, with no other run, no commits past its genesis baseline and no file its first commit doesn't hold); the block can't know this before the click, so the CTA stages Greenfield at the launcher with the budget in its field, and a toast says `This build goes step by step` with the reason |
-| Local model | `AT MOST` reads `$ [1.00]` with `local model · est. $0.00` under it |
+| Local model | **At most** reads `$1.00`, with `local model · est. $0.00` in its popover |
 | Free quota used up | for a First build the CTA is disabled; the quota line reads the launcher's existing `Monthly Direct runs are used up.` and opens the existing upgrade sheet on its click. A step-by-step promise still creates the project and stages its crew, whose Begin says the same |
-| Not connected yet | the strip is not shown; the connect panel is in its place and the CTA is receded |
-| A key typed in the panel (nothing connected, or **add an API key…** from a CLI sign-in) | the CTA saves the key and stops; the strip appears, and only the next click, made on the promise and its budget, starts the build |
-| **CLI connection (step by step, for good)** | first line: `A crew builds it step by step. You approve each stage.` Third clause: `RUNS IN` → `a sandbox for writes`, with `4 approvals` under it (the real count of gated stages). Its disclosure says only what its sandbox holds: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` (on Codex: `Writes stay in the project folder, temp files and the build's cache.`, its session records being in the build's cache) / `With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Under the strip, one serif link: **add an API key to let it build on its own** (opens the connect panel). The CTA stages Greenfield at the launcher, as today, with the budget in the launcher's field |
+| Not connected yet | no facts; the connect panel is in their place and the CTA is receded |
+| A key typed in the panel (nothing connected, or **Add an API key** from a CLI sign-in) | the CTA saves the key and stops; the facts appear, and only the next click, made on the promise and its budget, starts the build |
+| **Step by step, chosen on an API key or a local model** | **Runs in** → `a sandbox for writes`, with `4 approvals` in its popover (the real count of gated stages); the budget is optional and its popover says `The budget is checked at every stage.` The CTA, **Begin step by step**, stages Greenfield at the launcher with the budget in the launcher's field |
+| **CLI connection (step by step, for good)** | **A crew, on its own** is off (moment 2). **Runs in** → `a sandbox for writes`, with `4 approvals` in its popover. Its disclosure says only what its sandbox holds: `Writes stay in the project folder, temp files, the build's cache and Claude Code's session records.` (on Codex: `Writes stay in the project folder, temp files and the build's cache.`, its session records being in the build's cache) / `With a CLI sign-in, reads and the network are not confined. So the crew stops after each stage and you approve it.` / `The budget is checked at every stage.` Beside the helper line, the quiet action **Add an API key** (opens the connect panel). The CTA stages Greenfield at the launcher, as before, with the budget in the launcher's field |
 
-**Motion.** The strip enters with `.octo-fade-in` when the connection becomes ready. When the first clause changes (template chosen or cleared) only that value crossfades (`<FadeSwap>`, 120ms out, 220ms in). The budget field has no motion.
+**Motion.** The facts enter with `.octo-fade-in` when the connection becomes ready. A popover enters with `.octo-menu-enter`. The helper line crossfades when the way to begin changes (`<FadeSwap>`, 120ms out, 220ms in). The budget field has no motion. All of it respects `prefers-reduced-motion`.
 
-**Why it is memorable.** Consent is three facts the user can check later, with the price as the only editable one, placed beside the button that spends it. It is one sentence long and has no checkbox.
+**Why it is memorable.** Consent is three facts the user can check later, with the price as the only editable one, placed beside the button that spends it. They are on the card before anything starts, and there is no checkbox.
 
 ### Moment 5: watching the crew work
 
@@ -474,6 +500,16 @@ These are design targets to hold the slices to. They are not measurements, and t
 5. **After Keep it,** the card's foot (moment 8a): the repository line, the handover sentence, the crew's left-out list and **Give it the next slice**, which prefills the launcher (`runsStore.setLauncherPrefill`) with a gated crew.
 6. **Recent list** (moment 8c): `kept <when> · opens as <kind>` and **Open it** for projects with a saved recipe. This needs the saved recipe's kind in the recent-project payload (additive).
 7. `data-tour` ids: `result-card`, `result-window`, `result-receipt`, `result-next-slice`.
+
+### #1341 · the desk (2026-11-30)
+
+The redesign of moments 1 to 4. Where the lists above disagree with it, this wins:
+
+1. **#1319, items 5 and 6:** the connection line `crew runs on … · change` is gone. The panel folds into the facts on the card's bar; **Runs on** names the connection and its popover lists the connections. A CLI sign-in's `step by step` marker became the "A crew, on its own" mode being off, with the same `title`.
+2. **#1318 B3, item 1:** the three-clause strip under the prompt is gone. `PromiseStrip` keeps its live form (the run header); before the click the promise is the facts **At most** and **Runs in** on the card's bar, each with a popover, and how it ends is the helper line or the template's chip.
+3. **#1318 B3, item 2:** the quota line is under the card, alone; **or direct every gate** became the **Step by step** way to begin.
+4. **#1320:** a ticket writes a sentence in the prompt with its subject selected (the format gains an optional `lead`), the chip says how it ends, and the briefs are rewritten.
+5. **Design system:** the mode choice, the fact with a popover and `--lift-soft` are documented in `docs/design-system.md`; every underlined link in the block became the quiet framed action.
 
 ### #1312 · the engine
 

@@ -41,7 +41,7 @@ The `vellum` theme is not atelier inverted. Seven rules govern it, and they gene
 2. **Darken *and* saturate.** On onyx an ink earns contrast by lightening, which desaturates it. On cream the move reverses. Darkening alone leaves the palette muddy, so accents gain saturation as they lose lightness.
 3. **`accent_dim` inverts.** On onyx it is the *brighter* sibling used for emphasis; on cream emphasis runs the other way and it becomes the *deeper* chestnut.
 4. **The hairline gets stronger, not fainter.** Vellum's reads at 1.63:1 against its canvas where atelier's reads 1.28:1 against onyx. This is the same principle as the next point: structure that dark mode carries with brightness, light mode carries with line.
-5. **Elevation inverts too.** Dark mode raises a surface by lightening it; a light theme has no headroom above `panel` before it hits paper-white. So `panel_2` **recesses**, and lift comes from border + shadow. Borders carry structure that brightness used to.
+5. **Elevation inverts too.** Dark mode raises a surface by lightening it; a light theme has no headroom above `panel` before it hits paper-white. So `panel_2` **recesses**, and lift comes from border + shadow. Borders carry structure that brightness used to. **The soft lift is a token (2026-11-30, #1341):** `--lift-soft` is the one soft shadow a raised card may take. It is `0 0 0 0 transparent` on a dark ground and `0 6px 22px -12px` in the theme's own ink at 28% on a light one; `themeStore` sets it from the theme, `styles.css` holds the dark first-paint value. Use it as `shadow-[var(--lift-soft)]`. It is allowed on the Welcome desk (the prompt card) and on the chosen segment of a mode choice, nowhere else without a spec update. It is never a glow, never coloured, and never the way to show emphasis. Menus and popovers keep `LIFTED_GROUND` (`lib/menuStyles.ts`).
 6. **Never `#000` on `#fff`.** 21:1 halates for astigmatic readers and fatigues everyone across a full-screen IDE. Off-black on off-white, ~13:1.
 7. **Amber is the token that fails.** A warning yellow essentially never clears AA on a light ground. Darken it to bronze, or put it in a chip with its own fill — and pair it with a glyph regardless, since WCAG 1.4.1 forbids carrying state in hue alone.
 
@@ -310,6 +310,53 @@ The one way to point at a piece of the real UI (What's new → **Show me**, and 
 - **Look, don't touch.** A transparent click-catcher sits over the app; the interactive tour never performs a step's `action` (only the recorder does). Escape closes (captured, so the surface underneath doesn't also close), ←/→ page, focus is trapped in the bubble and handed back when the tour ends.
 - Record mode (`window.__octoTour`, dev or `?octo-record=1`) shows the caption and counter only — no controls in the clip.
 
+### Mode choice (2026-11-30, #1341)
+
+A few ways to do **one** thing, exactly one chosen: how the Welcome desk begins (a crew on its own · step by step · think it through). Source: `src/components/genesis/ModeChoice.tsx`.
+
+```tsx
+<div role="radiogroup" aria-label="How to begin"
+     className="mx-auto flex w-max max-w-full gap-1 rounded-[10px] border border-octo-border-strong bg-octo-panel-2 p-[3px]">
+  <button role="radio" aria-checked title="…"
+          className="inline-flex items-center gap-1.5 rounded-md border border-octo-hairline bg-octo-panel
+                     px-3 py-1 font-serif text-[14px] text-octo-ivory shadow-[var(--lift-soft)]">
+    <Users size={13} aria-hidden className="text-octo-brass" /> A crew, on its own
+  </button>
+  <button role="radio" aria-checked={false} tabIndex={-1} title="…"
+          className="… border-transparent text-octo-mute hover:text-octo-ivory">
+    <Footprints size={13} aria-hidden /> Step by step
+  </button>
+</div>
+```
+
+- **A radiogroup, not navigation tabs.** It changes how one action behaves (its helper line, the prompt's placeholder, the CTA's phrase), never which surface is shown. Don't use it to switch views: that is the ModeSwitcher's job, and tabs stay retired.
+- **Serif phrases, 6px radius.** Each choice is an upright-serif phrase with voice in a 6px-radius segment, inside a 10px tray on `panel-2`. Never a pill, never uppercase mono. The tray is a control's boundary, so its border is `border-octo-border-strong` (3:1, WCAG 1.4.11), not the decorative hairline; `themePalette.drift.test.ts` holds every radiogroup to that.
+- **One brass detail.** The chosen segment takes the `panel` ground, ivory ink, a hairline and `--lift-soft`; its icon turns brass. Everything else is mute, ivory on hover. No brass border, no brass fill.
+- **Every choice has a `lucide-react` icon, a `title` and an `aria-label`.**
+- **Honest about what can't be chosen.** A choice this Mac or this connection can't do stays in place, mute at 60%, `aria-disabled`, with the reason as its `title`; the helper line under the group says why in words and offers the way out. Never hide it.
+- **Keyboard:** one tab stop (the chosen one); the arrow keys move and choose, wrap, and skip a choice that is off.
+- **One helper line under it** (sans, sage, `aria-live="polite"`), crossfading through `<FadeSwap>` when the choice changes.
+
+### Fact with a popover (2026-11-30, #1341)
+
+A fact the user should be able to read at rest and change or inspect one click away: what the crew runs on, the most it may cost, where it runs. Source: `src/components/genesis/Fact.tsx`.
+
+```tsx
+<Fact icon={CircleDollarSign} label="At most" value="$1.50" mono
+      title="The most this build may cost" popLabel="At most"
+      open={open} onToggle={toggle} onClose={close}>
+  …the detail…
+</Fact>
+```
+
+- **At rest:** a 14px `lucide-react` icon (mute), a mono eyebrow (9px, tracking 0.2em, mute) over its value (sans 12px ivory; mono and `.octo-tabular` for an amount). The value is always readable without opening anything: a fact is never an icon alone.
+- **Open:** the button takes the `panel-2` ground and a hairline, its icon turns brass (the only brass), and the detail opens in a popover above it: `LIFTED_GROUND`, hairline, 10px radius, 292px wide (340px for a disclosure of paragraphs, `wide`), entering with `.octo-menu-enter` (`transformOrigin: bottom left`). The popover repeats the eyebrow as its heading and is a `role="dialog"` with that name.
+- **One at a time.** The host holds which fact is open. Escape closes it and returns focus to the fact; so does a click outside, unless that click put focus on another control (the prompt, a ticket), which keeps it. A `Listbox` inside keeps its own Escape.
+- **A choice inside a popover** (the connections in **Runs on**) is a radiogroup with one tab stop: the arrow keys move between the options and wrap, Space, Enter or a click chooses. The arrows only move there, because choosing acts at once (it re-detects and closes the popover); the mode choice, whose choice only changes copy, moves and chooses.
+- **A fact with nothing behind it is plain text** (`role="group"`), not a button that opens an empty popover.
+- **A value that needs the user** (a required budget that is empty) reads in rouge, with the reason as the `title`.
+- **No underlined links.** An action inside a popover, or beside a helper line, is the quiet framed action (`GENESIS_ACTION_CLASS`: a serif phrase in a hairline frame, 6px radius, sage ink, ivory on hover). The genesis block has no underlined text link.
+
 ---
 
 ## 5. Signature details — structural glyphs and active patterns
@@ -352,7 +399,10 @@ in `src/components/icons/OctoMark.tsx` (`viewBox 0 0 64 66`). Spec:
   (one-shot rise + brass halo, happy eyes), `blocked` (freezes, eyes at
   half-mast — stillness is the signal). All motion ≤2.5px, reduced-motion safe
   (`octo-m-*` keyframes, §6).
-- **Placements:** app icon (`src-tauri/icons/source.svg`), Welcome hero (idle),
+- **Placements:** app icon (`src-tauri/icons/source.svg`), Welcome hero (idle;
+  72px on a Mac that wasn't connected at the last detection, 88px once it was:
+  three quarters of its earlier 96/116px, so the desk under it is the focal
+  point, #1341),
   top-bar live mascot (`useMascotState`: blocked > working > idle), Project
   empty state (idle), run-ledger completion moment (pushed),
   Settings/About/legacy-sidebar (static), dev favicon, and the **menu bar
