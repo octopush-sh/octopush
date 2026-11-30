@@ -12,6 +12,7 @@ const runRecipes = vi.fn();
 const readFile = vi.fn();
 const startRunRecipe = vi.fn();
 const revealInFinder = vi.fn();
+const gitLog = vi.fn();
 
 vi.mock("../../lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/ipc")>();
@@ -23,6 +24,7 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
       readFile: (...a: unknown[]) => readFile(...a),
       startRunRecipe: (...a: unknown[]) => startRunRecipe(...a),
       revealInFinder: (...a: unknown[]) => revealInFinder(...a),
+      gitLog: (...a: unknown[]) => gitLog(...a),
       recipePortAnswers: () => Promise.resolve(true),
     },
   };
@@ -71,6 +73,7 @@ beforeEach(() => {
   readFile.mockReset().mockResolvedValue(README);
   startRunRecipe.mockReset();
   revealInFinder.mockReset().mockResolvedValue(undefined);
+  gitLog.mockReset().mockRejectedValue(new Error("not in this test"));
   useRunsStore.setState({ launcherPrefill: null, selectedRunIdByWs: { [WS]: "r1" } });
   useMissionsStore.setState({ missionByWorkspaceId: { [WS]: { id: "m1", execIsolation: "sandbox", gitIsolation: "worktree" } } } as never);
 });
@@ -136,5 +139,26 @@ describe("DirectResult", () => {
     expect(useRunsStore.getState().selectedRunIdByWs[WS]).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Show in Finder" }));
     expect(revealInFinder).toHaveBeenCalledWith("/ws");
+  });
+
+  it("a First build kept hands over in its own words, with the repository it left (#1318, B4)", async () => {
+    gitLog.mockResolvedValue([{}, {}, {}]);
+    const proof = { kind: "boundary" as const, proven: true, at: "t", profile: "x", probes: [] };
+    const done = stages.map((s) => ({ ...s, status: "done" as const }));
+    const detail = { run: run({ status: "completed" }), stages: done, firstBuild: true, posture: "first_build", boundaryProof: proof, boundaryRefusals: 0 };
+    render(<DirectResult run={run({ status: "completed" })} stages={done} detail={detail} workspaceId={WS} workspacePath="/ws" focusTitle={false} focusNext />);
+    expect(await screen.findByText("That one ran on its own. From here, you direct.")).toBeInTheDocument();
+    expect(screen.getByText("The next run stops at each gate for your call: the plan, the diff, the review.")).toBeInTheDocument();
+    expect(await screen.findByText(/a git repository · 3 commits/)).toBeInTheDocument();
+    expect(gitLog).toHaveBeenCalledWith("/ws", 100, 0);
+    // The beacon comes to Give it the next slice once the celebration played.
+    const next = screen.getByRole("button", { name: "Give it the next slice" });
+    await waitFor(() => expect(next).toHaveClass("octo-stage-pulse"), { timeout: 2500 });
+  });
+
+  it("opened at a budget stop, the receipt says where the build stopped (#1318, B4)", () => {
+    render(<DirectResult run={run({ status: "paused", costUsd: 2 })} stages={stages} stoppedAt="First increment" workspaceId={WS} workspacePath="/ws" focusTitle={false} focusNext={false} />);
+    expect(screen.getByText("$2.00 of $2.00")).toBeInTheDocument();
+    expect(screen.getByText("stopped at First increment")).toBeInTheDocument();
   });
 });

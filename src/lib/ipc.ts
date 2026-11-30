@@ -479,6 +479,9 @@ export interface RunDetail {
   /** How a First build ends when its project came from a template (the
    *  template's own end: `a page you can open`); null otherwise. */
   endsWith?: string | null;
+  /** Review loops a First build took in rounds since sent back (a round
+   *  of changes resets the review's own count). */
+  earlierLoops?: number;
 }
 
 /** One check of a boundary proof (#1318): what it tried, and how it came out. */
@@ -1990,6 +1993,10 @@ export const ipc = {
   /** End a First build's posture for good ("Take it step by step"): every
    *  stage left waits for the director. False when it had none. */
   endFirstBuild: (runId: string) => invoke<boolean>("end_first_build", { runId }),
+
+  /** Raise a run's budget (#1318, B4): only upward, never on a run that
+   *  ended; refused with the reason. */
+  raiseRunBudget: (runId: string, budgetUsd: number) => invoke<void>("raise_run_budget", { runId, budgetUsd }),
 
   startRun: (runId: string, budgetUsd?: number | null) =>
     invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null }),

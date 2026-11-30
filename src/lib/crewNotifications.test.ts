@@ -3,8 +3,10 @@ import { describe, it, expect } from "vitest";
 import {
   decideCompletionNotification,
   decideCheckpointNotification,
+  isFirstBuildReady,
 } from "./crewNotifications";
-import type { Run } from "./ipc";
+import type { Run, RunStage } from "./ipc";
+import { useRunsStore } from "../stores/runsStore";
 
 const run = (status: Run["status"], over: Partial<Run> = {}): Run => ({
   id: "r1", workspaceId: "w1", pipelineId: "p", task: "Add CSV export to the reports module",
@@ -13,6 +15,26 @@ const run = (status: Run["status"], over: Partial<Run> = {}): Run => ({
 });
 
 describe("decideCheckpointNotification (needs you)", () => {
+  it("knows a First build's last gate from a stop before a stage started", () => {
+    const st = (id: string, position: number, startedAt: string | null) => ({ id, position, startedAt }) as unknown as RunStage;
+    useRunsStore.setState({
+      detailByRun: { r1: { run: null, stages: [st("a", 0, "t"), st("b", 1, "t")], firstBuild: true } },
+    });
+    expect(isFirstBuildReady("r1", "b")).toBe(true);
+    expect(isFirstBuildReady("r1", "a")).toBe(false);
+    useRunsStore.setState({ detailByRun: { r1: { run: null, stages: [st("a", 0, "t"), st("b", 1, null)], firstBuild: true } } });
+    expect(isFirstBuildReady("r1", "b")).toBe(false);
+    useRunsStore.setState({ detailByRun: { r1: { run: null, stages: [st("b", 1, "t")], firstBuild: false } } });
+    expect(isFirstBuildReady("r1", "b")).toBe(false);
+  });
+
+  it("a First build's last gate says the build is ready to look at (#1318)", () => {
+    const n = decideCheckpointNotification("decision", run("paused"), "bakery", true);
+    expect(n?.title).toBe("Your first build is ready to look at.");
+    expect(decideCheckpointNotification("decision", run("paused"), "bakery", false)?.title).toBe("The crew needs you");
+    expect(decideCheckpointNotification("director", run("paused"), "bakery", true)).toBeNull();
+  });
+
   it("fires for a decision park, with workspace and task", () => {
     const n = decideCheckpointNotification("decision", run("paused"), "checkout-flow");
     expect(n?.title).toBe("The crew needs you");

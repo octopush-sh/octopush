@@ -352,6 +352,7 @@ pub fn run() {
             commands::create_run,
             commands::start_run,
             commands::end_first_build,
+            commands::raise_run_budget,
             commands::get_run,
             commands::list_runs,
             commands::list_active_runs,
