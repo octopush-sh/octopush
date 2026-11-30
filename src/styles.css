@@ -332,7 +332,7 @@
      on a large Retina window, and the reduced-motion query is the one of the
      two that WKWebView honours: no Safari version supports
      `prefers-reduced-transparency`, so in the app that rule never matches. It
-     stays for engines that do. A follow-up reads macOS "Reduce
+     stays for engines that do. A follow-up (#1355) reads macOS "Reduce
      transparency" (`accessibilityDisplayShouldReduceTransparency`) into an
      attribute on the root element. The blur is unmeasured in a real WebKit
      build so far. */
