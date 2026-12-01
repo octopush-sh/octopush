@@ -103,7 +103,8 @@ describe("Companion chrome (Atelier, refined, #1352)", () => {
   it("sits on the window's ground under a header in the label voice, with no toggle of its own", () => {
     render(<Companion mode="talk" {...baseProps} />);
     const aside = screen.getByRole("complementary", { name: "Companion" });
-    expect(aside).toHaveClass("bg-octo-bg", "border-l", "border-octo-hairline-soft");
+    // Its own step of the surface ladder: a hair from the chrome toward the well.
+    expect(aside).toHaveClass("bg-octo-companion", "border-l", "border-octo-hairline-soft");
     expect(aside.className).not.toMatch(/bg-octo-panel\b/);
     const label = screen.getByText("Companion");
     expect(label).toHaveClass("octo-label");

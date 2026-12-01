@@ -1,5 +1,12 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { getXtermTheme, otherGroundPalette, terminalCellWidth, XTERM_FONT_FAMILY } from "./xtermTheme";
+import {
+  getXtermTheme,
+  minimumContrastFor,
+  otherGroundPalette,
+  terminalCellWidth,
+  xtermMinimumContrast,
+  XTERM_FONT_FAMILY,
+} from "./xtermTheme";
 
 describe("xtermTheme", () => {
   afterEach(() => {
@@ -22,7 +29,8 @@ describe("xtermTheme", () => {
   it("falls back to the Onyx & Brass palette when no CSS var is set", () => {
     // jsdom has no stylesheet, so getPropertyValue returns "" → fallbacks.
     const theme = getXtermTheme();
-    expect(theme.background).toBe("#0c0a08");
+    // Atelier's terminal ground is its card, `panel` (the surface ladder).
+    expect(theme.background).toBe("#14110d");
     expect(theme.foreground).toBe("#f4ecdb");
     expect(theme.cursor).toBe("#d4a574");
   });
@@ -68,6 +76,34 @@ describe("xtermTheme", () => {
     // The theme's own ground is untouched by the other one.
     expect(getXtermTheme().background).not.toBe("#c9d1d9");
     expect(getXtermTheme("theme")).toEqual(getXtermTheme());
+  });
+
+  it("never lets bold change a hue: every bright slot is its colour, but white and black", () => {
+    const root = document.documentElement;
+    for (const vellum of [false, true]) {
+      if (vellum) {
+        root.style.setProperty("--color-octo-terminal-bg", "#f2ece0");
+        root.style.setProperty("--color-octo-ivory", "#2a201a");
+        root.style.setProperty("--color-octo-sage", "#5b4c3d");
+        root.style.setProperty("--color-octo-mute", "#6f5f4a");
+      }
+      for (const ground of ["theme", "other"] as const) {
+        const t = getXtermTheme(ground) as Record<string, string>;
+        for (const c of ["red", "green", "yellow", "blue", "magenta", "cyan"]) {
+          expect(t[`bright${c[0].toUpperCase()}${c.slice(1)}`], `${ground} ${c}`).toBe(t[c]);
+        }
+        expect(t.brightWhite).toBe(t.foreground);
+        expect(t.brightBlack).not.toBe(t.black);
+      }
+    }
+  });
+
+  it("holds the minimum contrast to the ground's own target: AA, or 3:1 under a weak text pair", () => {
+    expect(xtermMinimumContrast("theme")).toBe(4.5);
+    expect(xtermMinimumContrast("other")).toBe(4.5);
+    // Solarized Dark's pair is 4.75:1: its inks were never held to AA.
+    expect(minimumContrastFor("#839496", "#002b36")).toBe(3);
+    expect(minimumContrastFor("not a colour", "#000000")).toBe(4.5);
   });
 
   it("falls back to atelier's reversed pair for the other ground before the tokens land", () => {

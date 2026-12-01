@@ -56,10 +56,10 @@ describe("HunkRail", () => {
     expect(revert).not.toHaveClass("uppercase");
     expect(turn.queryByRole("button", { name: /accept hunk/i })).toBeNull();
   });
-  it("is a 34px sticky bar on panel-2 between soft hairlines, the range in mono", () => {
+  it("is a 34px sticky bar on the card's head ground between soft hairlines, the range in mono", () => {
     const { container, getByText } = render(<HunkRail {...base} onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} />);
     const bar = container.querySelector("[data-hunk-header]")!;
-    expect(bar).toHaveClass("sticky", "top-0", "h-[34px]", "bg-octo-panel-2", "border-y", "border-octo-hairline-soft");
+    expect(bar).toHaveClass("sticky", "top-0", "h-[34px]", "bg-octo-card-head", "border-y", "border-octo-hairline-soft");
     expect(getByText("Lines 1–4").parentElement).toHaveClass("font-mono");
     expect(getByText("+2")).toHaveClass("text-octo-verdigris");
     expect(getByText("−1")).toHaveClass("text-octo-rouge");

@@ -52,7 +52,7 @@ function StatusIdentity({ projectName }: { projectName: string | null }) {
         role="img"
         aria-label={mascot.label}
         title={mascot.label}
-        className="flex shrink-0 items-center [--octo-eye:var(--color-octo-bg)]"
+        className="flex shrink-0 items-center [--octo-eye:var(--color-octo-chrome)]"
       >
         <OctoMark size={14} state={mascot.state} />
       </span>
@@ -104,7 +104,7 @@ export function PerfMonitorBar({
   }, [open, workspacePath]);
 
   return (
-    <footer className="relative flex h-[var(--status-h)] w-full flex-shrink-0 items-center justify-end gap-3 border-t border-octo-hairline-soft bg-octo-bg px-3 font-mono text-[10.5px] text-octo-mute">
+    <footer className="relative flex h-[var(--status-h)] w-full flex-shrink-0 items-center justify-end gap-3 border-t border-octo-hairline-soft bg-octo-chrome px-3 font-mono text-[10.5px] text-octo-mute">
       <StatusIdentity projectName={projectName} />
       {!stats ? (
         <span className="flex items-center gap-2">

@@ -507,7 +507,7 @@ describe("RunControlBar — the decision card (Atelier, refined, #1352 PR 8)", (
         loopTargetRole="Implement" loopState={{ iteration: 0, max: 3 }} {...h} />,
     );
     const card = container.firstElementChild!;
-    expect(card).toHaveClass("rounded-card", "bg-octo-panel", "border-octo-hairline-soft");
+    expect(card).toHaveClass("rounded-card", "bg-octo-card", "border-octo-card-edge", "shadow-[var(--lift-card)]");
     expect(card.textContent).toContain("holds the gate.");
     expect(variant(/^Approve$/)).toBe("ink");
     expect(variant(/^Send back to Implement$/)).toBe("ghost");

@@ -76,11 +76,11 @@ function surfaceColor(surface: string, chart: ChartColors): string {
 // The page's shells (Atelier, refined, #1352, spec §4.8): stats are cards,
 // lists are cards of rows split by the soft hairline, labels are sans and
 // figures mono. The skeleton is built from these same strings.
-const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
+const CARD = "rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]";
 const HEADLINE = "mt-3 grid grid-cols-2 gap-2.5 md:grid-cols-4";
 const SECTION = "mt-[22px]";
 const MODE_GRID = "grid grid-cols-2 gap-2.5 md:grid-cols-4";
-const CARD_SHELL = "rounded-card border px-3.5 py-3 text-left shadow-[var(--lift-soft)]";
+const CARD_SHELL = "rounded-card border px-3.5 py-3 text-left shadow-[var(--lift-card)]";
 const CARD_LABEL = "octo-label flex items-center gap-2";
 const CARD_VALUE = "octo-tabular mt-1.5 font-mono text-[18px] text-octo-ivory";
 const CARD_SHARE = "mt-2 h-[2px] rounded-sm";
@@ -708,7 +708,7 @@ function Ghost({ children }: { children: string }) {
   return <span className="select-none rounded-sm bg-octo-panel-2 text-transparent">{children}</span>;
 }
 
-const HAIRLINE_CARD = { borderColor: "var(--color-octo-hairline-soft)", background: "var(--color-octo-panel)" };
+const HAIRLINE_CARD = { borderColor: "var(--color-octo-card-edge)", background: "var(--color-octo-card)" };
 const HAIRLINE = { background: "var(--color-octo-panel-2)" };
 
 /** The page's frame before the first answer, in the order and with the

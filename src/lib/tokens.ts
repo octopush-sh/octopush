@@ -17,6 +17,16 @@ export const tokens = {
   // #1352). Atelier's hairline is already quiet on panel, so it is the same
   // value here; themeStore.deriveRefinedTokens solves it per theme.
   hairlineSoft: "#2a2419",
+  // The surface ladder (owner, 2026-12-01): atelier's answers, derived per
+  // theme by themeStore.deriveSurfaceLadder. Chrome is `bg` and the card is
+  // `panel`; the well, the Companion and a card's head sit on the line
+  // between them (the well a step deeper than the chrome on onyx).
+  chrome: "#0c0a08",
+  companion: "#080706",
+  well: "#040303",
+  cardHead: "#0a0907",
+  card: "#14110d",
+  cardEdge: "rgba(244, 236, 219, 0.065)",
 
   // Brass — the single accent
   brass: "#d4a574",
@@ -119,6 +129,40 @@ export const talkSeat = {
   chatMin: "44rem",
   seatMin: "21rem",
   chatFloor: "18rem",
+} as const;
+
+/** The terminal's curated monospace faces (Settings › Appearance › Terminal),
+ *  by key: the key is the stored choice and names the face's token in
+ *  styles.css, `--font-face-<key>`, which holds it as a font-family value.
+ *  Display names only here; the CSS lives in the stylesheet. JetBrains Mono
+ *  is the default, then the two faces macOS ships, then the rest. */
+export const terminalFaces = {
+  "jetbrains-mono": "JetBrains Mono",
+  "sf-mono": "SF Mono",
+  menlo: "Menlo",
+  monaco: "Monaco",
+  "fira-code": "Fira Code",
+  "cascadia-code": "Cascadia Code",
+  "ibm-plex-mono": "IBM Plex Mono",
+  "source-code-pro": "Source Code Pro",
+  hack: "Hack",
+  iosevka: "Iosevka",
+  "geist-mono": "Geist Mono",
+  "roboto-mono": "Roboto Mono",
+  inconsolata: "Inconsolata",
+  "berkeley-mono": "Berkeley Mono",
+} as const;
+export type TerminalFaceKey = keyof typeof terminalFaces;
+export const TERMINAL_FACE_KEYS = Object.keys(terminalFaces) as TerminalFaceKey[];
+
+/** The padding inside a session's pane, by density (mirrors
+ *  `--terminal-pad-{y,x}-*` in styles.css), and the session header's line
+ *  (`--session-header-h`, `lib/sessionHeader.ts` · `SESSION_HEADER_PX`). */
+export const terminalPad = {
+  compact: { y: "6px", x: "10px" },
+  comfortable: { y: "12px", x: "18px" },
+  roomy: { y: "20px", x: "30px" },
+  sessionHeader: "30px",
 } as const;
 
 /** Shell spacing (mirrors `--shell-*` in styles.css): `<main>`'s inset from

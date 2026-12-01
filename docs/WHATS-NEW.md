@@ -138,6 +138,7 @@ Current anchors:
 | `builder-stage-mcp` | Pipeline builder, Stage inspector: the "MCP servers" field (one toggle chip per server, all off by default; disabled on a CLI stage) | `builder/StageMcpServers.tsx` via `StageInspector.tsx` |
 | `builder-stage-track-record` | Pipeline builder, Stage inspector of a saved stage: the Track record section (its toggle, the record, the micro-history and suggestions) | `builder/TrackRecord.tsx` via `StageInspector.tsx` |
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
+| `run-session-header` | Run canvas, a pane running an agent CLI with room for it: the session header (the agent, its version and model where known, the worktree) | `run/SessionHeader.tsx` via `TerminalPane.tsx` |
 | `run-card` | Run, with a session: the terminal card (the session line in its head, the panes under their captions in its body) | `run/RunCard.tsx` |
 | `run-empty-open` | Run, with no session: the empty state's ink **Open terminal** | `run/RunEmptyState.tsx` |
 | `run-offline` | Run, only while offline: the line above the card, "You're offline. Sessions on this Mac keep working; …" | `run/RunCard.tsx` |
@@ -251,7 +252,8 @@ Current anchors:
 | `secret-guard-preview` | The secret guard's confirm, with one finding that has a masked preview: the mono `sk-ant-…9fQ2` line under the lead | `SecretGuardDialog.tsx` |
 | `talk-secret-approval` | Talk timeline, only while the secret guard holds an agent's commit, push or `gh pr create`: the inline "Possible secret" card ("Leave it out" · "Run regardless") | `chat/ApprovalCard.tsx` via `chat/ChatCanvas.tsx` |
 | `direct-secret-hold` | Direct run bar, on an Action stage held by the secret guard: "Held before Pull request: possible secret · …" | `RunControlBar.tsx` |
-| `settings-appearance-terminal-ground` | Settings › Appearance: the Terminal section with the **Terminal ground** row (Theme · Other) | `settings/AppearancePane.tsx` |
+| `settings-appearance-terminal-ground` | Settings › Appearance: the Terminal section (the **Terminal ground** row, Theme · Other, then the terminal options and the preview) | `settings/AppearancePane.tsx` |
+| `settings-terminal-font` · `settings-terminal-density` · `settings-terminal-preview` | Settings › Appearance › Terminal: the **Font** row · the **Density** row (Compact · Comfortable · Roomy) · the preview at the card's foot | `settings/TerminalOptions.tsx` |
 | `settings-appearance-legacy` | Settings › Appearance: the Legacy theme group (Dark, Midnight, Solarized Dark; only when the theme list has any) | `settings/AppearancePane.tsx` |
 | `about-whats-new` | Settings › About: "What's in this version" | `settings/AboutPane.tsx` |
 | `whats-new-digest` · `whats-new-digest-fixes` · `whats-new-digest-walk` · `whats-new-digest-changelog` | What's new dialog, only on the digest page of an upgrade with more than 12 tips: the list of feature and improvement titles · "and 21 fixes" (only with a fix) · "Walk through them" · "Read the changelog" (the dialog steps aside while a tour runs and no surface opens it, so no step points at these yet) | `WhatsNewModal.tsx` |
