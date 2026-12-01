@@ -107,7 +107,8 @@ describe("ApprovalCard", () => {
     expect(line.className).not.toContain("truncate");
     expect(container.querySelector('[data-tour="talk-approval-trust"]')).not.toBeNull();
     const tool = screen.getByRole("button", { name: "Always allow this tool" });
-    expect(tool).toHaveClass("font-serif");
+    // Everyday actions are sans, quiet (Atelier, refined, #1352).
+    expect(tool).toHaveClass("font-sans", "text-octo-sage");
     expect(tool.getAttribute("title")).toContain("let post_report run without asking in Edit freely, in every conversation");
     fireEvent.click(tool);
     expect(onRespond).toHaveBeenLastCalledWith("tool");
@@ -157,6 +158,10 @@ describe("ApprovalCard", () => {
     expect(screen.getByText(/This may hold credentials/)).toBeInTheDocument();
     const [first] = screen.getAllByRole("button");
     expect(first).toHaveTextContent("Deny");
+    // Where the safe answer leads it keeps the weight (a ghost), and the
+    // risky one is quiet: never the ink button.
+    expect(first).toHaveClass("border-octo-border-strong");
+    expect(screen.getByRole("button", { name: "Allow once" }).className).not.toContain("bg-octo-ink-fill");
     fireEvent.keyDown(card, { key: "Enter" });
     fireEvent.keyDown(card, { key: "Enter", metaKey: true });
     expect(onRespond.mock.calls).toEqual([["deny"], ["deny"]]);
@@ -267,6 +272,10 @@ describe("ApprovalCard at the keyboard", () => {
     // The keys answer the card's own focus, and the buttons say so.
     expect(screen.getByRole("button", { name: "Approve" })).toHaveAttribute("title", "Approve (⌘↵ with the card focused)");
     expect(screen.getByRole("button", { name: "Deny" })).toHaveAttribute("title", "Deny (Esc with the card focused)");
+    // Approve is the card's ink button, Deny quiet (spec §4.3).
+    expect(screen.getByRole("button", { name: "Approve" })).toHaveClass("bg-octo-ink-fill", "text-octo-ink-on");
+    expect(screen.getByRole("button", { name: "Deny" })).toHaveClass("text-octo-sage");
+    expect(screen.getByRole("button", { name: "Deny" }).className).not.toContain("bg-octo-ink-fill");
 
     fireEvent.keyDown(card, { key: "Enter", metaKey: true });
     expect(onRespond).toHaveBeenLastCalledWith("approve");

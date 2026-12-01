@@ -1,3 +1,4 @@
+import { tourId } from "../../lib/tour/ids";
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { clsx } from "clsx";
 import { useChatStore } from "../../stores/chatStore";
@@ -51,7 +52,11 @@ import { FadeSwap } from "../primitives/FadeSwap";
 import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
-import { Paperclip, TerminalSquare, HelpCircle } from "lucide-react";
+import { CircleHelp, Paperclip, Square, TerminalSquare, WifiOff } from "lucide-react";
+import { Button, IconAction } from "../controls/Button";
+import { LIFTED_GROUND } from "../../lib/menuStyles";
+import { usePopoverFit } from "../genesis/Fact";
+import { useOnline } from "../../hooks/useOnline";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 interface Props {
@@ -281,8 +286,10 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   // Mirrors historyIdxRef >= 0 for the UI — shows a "History" hint while the
   // user is navigating ↑/↓ through past prompts.
   const [historyActive, setHistoryActive] = useState(false);
-  // Toggles the `?` keyboard/mode reference popover beneath the composer.
+  // Toggles the `?` keyboard/mode reference popover above the bar.
   const [helpOpen, setHelpOpen] = useState(false);
+  const helpRef = useRef<HTMLDivElement>(null);
+  const online = useOnline();
 
   useEffect(() => {
     let cancelled = false;
@@ -915,7 +922,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
 
   return (
     <div
-      className="px-6 pb-4 pt-3"
+      className="mx-auto w-full max-w-[752px] px-4 pb-4 pt-2"
       // The permission mode's chord (#1231) answers only inside the Composer.
       onKeyDown={(e) => {
         if (!isModeChord(e) || isModalOpen()) return;
@@ -924,6 +931,18 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
         if (threadId) void cycleMode(threadId);
       }}
     >
+      {/* Offline (spec §4.3): one line above the card says what still
+          works; the model selector offers the local models first. */}
+      <Reveal open={!online}>
+        <p
+          role="status"
+          data-tour="talk-offline"
+          className="flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
+        >
+          <WifiOff size={14} aria-hidden className="shrink-0 text-octo-warning" />
+          You're offline. Cloud models can't answer; a local model still can.
+        </p>
+      </Reveal>
       {/* A reached budget cap: one quiet line above the box, not an alarm
           in the canvas. */}
       <Reveal open={capBlocks}>
@@ -934,15 +953,13 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           onSendAnyway={sendAnyway}
         />
       </Reveal>
+      {/* The composer card (spec §3.1): panel, a soft hairline that turns
+          strong while the focus is inside, 12px, the soft lift. */}
       <div
         onDrop={handleDrop}
         onDragOver={(e) => e.preventDefault()}
-        className={clsx(
-          "relative rounded-lg border bg-octo-onyx transition-colors duration-[180ms]",
-          streaming
-            ? "border-octo-hairline opacity-60"
-            : "border-octo-hairline focus-within:border-[var(--brass-dim)]",
-        )}
+        data-tour="talk-composer"
+        className="relative rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)] transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] focus-within:border-octo-border-strong"
       >
         <AttachmentTray
           attachments={attachments}
@@ -986,14 +1003,17 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
         {/* The draft and, behind it, its highlights: every `/skill` token
             the worktree knows gets a brass wash so the skills riding with
             THIS message read as such in the sentence itself. The backdrop
-            mirrors the textarea's metrics exactly and scrolls with it. */}
-        <div className="relative">
+            mirrors the textarea's metrics exactly and scrolls with it.
+            While a turn runs the draft dims and waits; the bar's Stop
+            stays at full ink. */}
+        <div className={clsx("relative transition-opacity duration-[var(--dur-quick)]", streaming && "opacity-60")}>
           <SkillHighlights text={input} skillNames={skillNames} scrollRef={highlightRef} />
         <textarea
           ref={textareaRef}
           data-tour="talk-composer-input"
           value={input}
           role="combobox"
+          aria-label="Message"
           aria-expanded={activePopover !== null}
           aria-controls={activePopover ? `${activePopover}-popover` : undefined}
           aria-activedescendant={activeDescendant}
@@ -1029,46 +1049,51 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
             }, 120);
           }}
           disabled={streaming}
-          placeholder="Ask anything…   @ file · / skill · $ run a command"
+          placeholder={"Ask anything.  @ file · / skill · $ command"}
           rows={1}
-          className="relative w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-[1.5] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute"
+          className="relative block min-h-[52px] w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5 font-sans text-[14px] leading-[1.5] text-octo-ivory outline-none placeholder:text-octo-mute"
           style={{ maxHeight: "calc(8 * 1.25rem + 1.5rem)" }}
         />
         </div>
 
-        {/* Control bar — model + effort on the left, cost + send/stop on the right.
-            The estimate and Send/Stop are one group held to the right: from a
-            zero basis it fills the room left on the line; the estimate never
-            squeezes or wraps, it sheds by rungs as the bar narrows, so the bar
-            stays on one line as long as the group's narrowest form fits. Only past that (Talk's seat at its
-            40-column minimum) does the group wrap, whole, onto a second line,
-            rather than run under the seat. The bar is the query container of
+        {/* The action bar (spec §3.1): a soft hairline, then the facts and
+            selectors (model · effort · mode), the icon actions, a spacer,
+            the estimate in its fixed slot and exactly one primary, Send
+            (ink) or Stop (ghost). The estimate and Send/Stop are one group
+            held to the right: from a zero basis it fills the room left on
+            the line; the estimate never squeezes or wraps, it sheds by rungs
+            as the bar narrows, so the bar stays on one line as long as the
+            group's narrowest form fits. Only past that (Talk's seat at its
+            40-column minimum) does the group wrap, whole, onto a second
+            line, keeping the right edge. The bar is the query container of
             the estimate's own demotion ladder (ComposerEstimate). */}
-        <div className="octo-composerbar flex flex-wrap items-center gap-x-3 gap-y-2 px-3 pb-2.5">
-          <ModelPicker activeModel={model} onSelectModel={setModel} autoOption />
+        <div className="octo-composerbar flex flex-wrap items-center gap-x-0.5 gap-y-1.5 border-t border-octo-hairline-soft px-2.5 py-2">
+          <ModelPicker activeModel={model} onSelectModel={setModel} autoOption variant="fact" offline={!online} tour={tourId("talk-model")} />
           <EffortSelector />
           {threadId && <PermissionModeControl threadId={threadId} streaming={streaming} />}
-          <button
-            type="button"
-            onClick={pickAttachments}
-            title="Attach an image"
-            aria-label="Attach an image"
-            className="flex items-center text-octo-mute transition-colors hover:text-octo-brass"
-          >
-            <Paperclip size={14} />
-          </button>
+          <IconAction icon={Paperclip} label="Attach an image" onClick={pickAttachments} tour={tourId("talk-attach")} />
+          <div ref={helpRef} className="relative">
+            <IconAction
+              icon={CircleHelp}
+              label="Shortcuts & input modes"
+              aria-expanded={helpOpen}
+              aria-haspopup="dialog"
+              onClick={() => setHelpOpen((v) => !v)}
+            />
+            {helpOpen && <ComposerHelp anchorRef={helpRef} onClose={() => setHelpOpen(false)} />}
+          </div>
 
           {cwdLabel && (
             <span
-              className="flex items-center gap-1 font-mono text-[10px] text-octo-sage"
+              className="ml-1 flex items-center gap-1 rounded-control bg-octo-panel-2 px-[7px] py-0.5 font-mono text-[11px] text-octo-sage"
               title={`TALK shell working directory: ${shellCwdAbs || shellCwd}`}
             >
-              <TerminalSquare size={11} className="text-octo-brass" />
+              <TerminalSquare size={12} aria-hidden className="text-octo-mute" />
               {cwdLabel}
             </span>
           )}
 
-          <div className="flex flex-1 basis-0 items-center justify-end gap-3">
+          <div className="flex flex-1 basis-0 items-center justify-end gap-2">
           <ComposerEstimate
             cost={inlineCost}
             tokens={estimatedTokens}
@@ -1080,50 +1105,40 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
               the bar never shifts (stability S2). */}
           <FadeSwap swapKey={streaming ? "stop" : "send"}>
             {streaming ? (
-              <ComposerActionButton
+              <Button
+                variant="ghost"
+                icon={Square}
                 onClick={() => stop(workspaceId)}
                 title="Stop (Esc)"
-                label="Stop"
-                glyph="◼"
-                color="var(--color-octo-rouge)"
-                bg="var(--rouge-ghost)"
-                border="1px solid var(--rouge-border)"
-              />
+                aria-label="Stop (Esc)"
+                tour={tourId("talk-stop")}
+              >
+                Stop
+              </Button>
             ) : (
-              <ComposerActionButton
+              <Button
+                variant="ink"
+                kbd="↵"
                 onClick={handleSend}
                 disabled={!canSend}
                 title="Send (Enter)"
-                label="Send"
-                glyph="⟶"
-                color={canSend ? "var(--color-octo-brass)" : "var(--color-octo-mute)"}
-                bg={canSend ? "var(--brass-ghost)" : "transparent"}
-                border={canSend ? "1px solid var(--brass-dim)" : "1px solid var(--color-octo-hairline)"}
-              />
+                aria-label="Send (Enter)"
+                tour={tourId("talk-send")}
+              >
+                Send
+              </Button>
             )}
           </FadeSwap>
           </div>
         </div>
       </div>
 
-      {/* Quiet hint line beneath the box. */}
-      <div className="relative mt-1.5 flex items-center gap-2 px-1">
-        <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-          {historyActive
-            ? "History · ↑↓ to navigate · Esc to exit"
-            : "Enter to send · ⇧↵ for newline · ↑ for history"}
-        </span>
-        <button
-          type="button"
-          onClick={() => setHelpOpen((v) => !v)}
-          aria-label="Shortcuts & input modes"
-          title="Shortcuts & input modes"
-          className="ml-auto flex items-center text-octo-mute transition-colors hover:text-octo-brass"
-        >
-          <HelpCircle size={12} />
-        </button>
-        {helpOpen && <ComposerHelp onClose={() => setHelpOpen(false)} />}
-      </div>
+      {/* While ↑ / ↓ walk the prompt history, one quiet line says so. */}
+      <Reveal open={historyActive}>
+        <p className="px-1 pt-1.5 text-[11.5px] text-octo-mute">
+          History · ↑↓ to navigate · Esc to exit
+        </p>
+      </Reveal>
       {/* A `$` command the secret guard refused (#819): ask, then re-run
           with exactly these findings confirmed, or leave it out. */}
       {shellSecret && (
@@ -1150,9 +1165,16 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   );
 }
 
-/** A small reference popover for the composer's input modes + key shortcuts —
- *  makes the `@`/`/`/`$` modes discoverable without cluttering the chrome. */
-function ComposerHelp({ onClose }: { onClose: () => void }) {
+/** The composer's input modes and keys, one click away in the bar (the `?`
+ *  icon): the `@` / `/` / `$` modes and the shortcuts, discoverable without
+ *  standing chrome. A popover above the bar (spec §3.2): Escape, a click
+ *  outside or the focus leaving it closes it (Escape gives the focus back to
+ *  the icon). It slides to stay inside the canvas (`usePopoverFit`). */
+function ComposerHelp({ anchorRef, onClose }: { anchorRef: React.RefObject<HTMLDivElement | null>; onClose: () => void }) {
+  // The bar sits in Talk's clipped canvas: the popover slides (and, in a
+  // narrow canvas, narrows) to stay whole, as a fact's does.
+  const pop = useRef<HTMLDivElement>(null);
+  const fit = usePopoverFit(true, pop);
   const rows: { key: string; desc: string }[] = [
     { key: "@ file", desc: "Reference a file — its contents ride along with the message" },
     { key: "@ more", desc: "path#L10-40 lines · folder/ listing · session:name output · diff · chat:name conversation · a name's definition" },
@@ -1160,77 +1182,53 @@ function ComposerHelp({ onClose }: { onClose: () => void }) {
     { key: "$ cmd", desc: "Run a command in the shared shell (also /run cmd)" },
     { key: "\\$ …", desc: "Send a literal $… to the agent instead of running it" },
     { key: "Enter", desc: "Send · ⇧↵ newline · ↑ ↓ history" },
+    { key: "Esc", desc: "Stop the running turn" },
     { key: "⌘⌥P", desc: "Next permission mode: Plan only, Ask first, Edit freely" },
   ];
+  useEffect(() => {
+    const giveBack = () => anchorRef.current?.querySelector<HTMLElement>("button")?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      giveBack();
+    };
+    const onDown = (e: MouseEvent) => {
+      if (anchorRef.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    const onFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget;
+      if (next instanceof Element && !anchorRef.current?.contains(next)) onClose();
+    };
+    const node = anchorRef.current;
+    node?.addEventListener("focusout", onFocusOut);
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      node?.removeEventListener("focusout", onFocusOut);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, [anchorRef, onClose]);
   return (
-    <>
-      {/* Click-away scrim (invisible) so any outside click dismisses the popover. */}
-      <button
-        type="button"
-        aria-hidden
-        tabIndex={-1}
-        onClick={onClose}
-        className="fixed inset-0 z-10 cursor-default"
-      />
-      <div
-        role="dialog"
-        aria-label="Composer help"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onClose();
-        }}
-        className="octo-pop-in absolute bottom-full right-0 z-20 mb-1.5 w-[min(22rem,90vw)] rounded-md border border-octo-hairline bg-octo-panel p-2.5 shadow-lg"
-      >
-        <div className="px-1 pb-1.5 font-mono text-[8px] uppercase tracking-[0.3em] text-octo-brass">
-          Input modes & shortcuts
-        </div>
-        <ul className="flex flex-col gap-1">
-          {rows.map((r) => (
-            <li key={r.key} className="flex items-baseline gap-2 px-1">
-              <span className="shrink-0 font-mono text-[11px] text-octo-brass">{r.key}</span>
-              <span className="text-[11px] leading-tight text-octo-sage">{r.desc}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-    </>
-  );
-}
-
-/** The composer's primary action button — Send (brass) or Stop (rouge). One
- *  shape, parameterized by accent tokens, so the two states can't drift. All
- *  colors are CSS-var tokens; no hardcoded literals. */
-function ComposerActionButton({
-  onClick,
-  disabled = false,
-  title,
-  label,
-  glyph,
-  color,
-  bg,
-  border,
-}: {
-  onClick: () => void;
-  disabled?: boolean;
-  title: string;
-  label: string;
-  glyph: string;
-  color: string;
-  bg: string;
-  border: string;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      disabled={disabled}
-      title={title}
-      aria-label={title}
-      className="flex h-7 items-center gap-1.5 rounded-md px-3 font-mono text-[10px] uppercase tracking-[0.2em] transition-colors duration-[180ms] disabled:cursor-not-allowed disabled:opacity-40"
-      style={{ color, background: bg, border }}
+    <div
+      ref={pop}
+      role="dialog"
+      aria-label="Composer help"
+      className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 w-[min(22rem,84vw)] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
+      style={{ transformOrigin: fit.left ? "bottom center" : "bottom left", left: fit.left || undefined, maxWidth: fit.maxWidth }}
     >
-      <span style={{ fontSize: 12, lineHeight: 1 }} aria-hidden>
-        {glyph}
-      </span>
-      {label}
-    </button>
+      <p className="octo-label m-0 mb-2 leading-none">Input modes & shortcuts</p>
+      <ul className="flex flex-col gap-1.5">
+        {rows.map((r) => (
+          <li key={r.key} className="flex items-baseline gap-2">
+            <span className="w-12 shrink-0 font-mono text-[11px] text-octo-ivory">{r.key}</span>
+            <span className="text-[12px] leading-snug text-octo-sage">{r.desc}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

@@ -30,6 +30,14 @@ export const PERMISSION_MODE_HINTS: Record<PermissionMode, string> = {
   edit: "Changes run without asking. Flagged commands, MCP writes and anything outside the workspace still have their cards.",
 };
 
+/** The one line under each mode in the Composer's selector (Atelier,
+ *  refined, #1352, spec §4.3); the fuller hint above is its tooltip. */
+export const PERMISSION_MODE_HELP: Record<PermissionMode, string> = {
+  plan: "Reads and plans. Changes nothing.",
+  ask: "Asks before each change.",
+  edit: "Edits inside this worktree.",
+};
+
 /** The chord that cycles the mode, only while the focus is in the Composer. */
 export const MODE_CHORD = "⌘⌥P";
 

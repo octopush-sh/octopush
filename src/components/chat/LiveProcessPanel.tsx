@@ -1,3 +1,4 @@
+import { buttonClass } from "../controls/Button";
 import { useEffect, useMemo, useState } from "react";
 import { Info, Square, SquareTerminal, User, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -61,11 +62,14 @@ export function LiveProcessPanel({ workspaceId }: Props) {
   if (!live && listed.length === 0 && !notice && !loadError) return null;
 
   return (
-    <div data-tour="talk-process-panel" className="octo-rise-in shrink-0 border-t border-octo-hairline bg-octo-onyx">
+    // A card of the composer's column (Atelier, refined, spec §4.3: the
+    // panels are cards of 3.1), above the composer card.
+    <div className="mx-auto w-full max-w-[752px] shrink-0 px-4 pt-2">
+    <div data-tour="talk-process-panel" className="octo-rise-in overflow-hidden rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]">
       {notice && (
         <div key={notice.n} role="status" data-tour="talk-process-notice" className="octo-fade-in flex items-center gap-2 px-3 py-1">
           <Info size={12} className="shrink-0 text-octo-sage" aria-hidden />
-          <span className="min-w-0 flex-1 truncate text-[11px] text-octo-sage" title={notice.text}>
+          <span className="min-w-0 flex-1 truncate text-[12px] text-octo-sage" title={notice.text}>
             {notice.text}
           </span>
           <button
@@ -81,20 +85,20 @@ export function LiveProcessPanel({ workspaceId }: Props) {
       )}
       {loadError && (
         <div role="alert" className="octo-fade-in flex items-center gap-2 px-3 py-1">
-          <span className="min-w-0 flex-1 truncate text-[11px] text-octo-rouge" title={loadError}>
+          <span className="min-w-0 flex-1 truncate text-[12px] text-octo-rouge" title={loadError}>
             The agent's background processes couldn't be listed.
           </span>
           <button
             type="button"
             onClick={() => void loadWorkspace(workspaceId)}
-            className="shrink-0 rounded border border-octo-hairline px-2 py-0.5 font-serif text-[12px] text-octo-sage transition-colors hover:text-octo-ivory"
+            className={buttonClass("quiet")}
           >
             Look again
           </button>
         </div>
       )}
       {listed.length > 0 && (
-        <ul aria-label="Background processes the agent started" className="divide-y divide-octo-hairline">
+        <ul aria-label="Background processes the agent started" className="divide-y divide-octo-hairline-soft">
           {listed.map((p) => (
             <BackgroundProcessRow
               key={`${p.threadId}/${p.id}`}
@@ -107,7 +111,7 @@ export function LiveProcessPanel({ workspaceId }: Props) {
         </ul>
       )}
       {live && (
-        <div className={listed.length > 0 || notice || loadError ? "border-t border-octo-hairline" : ""}>
+        <div className={listed.length > 0 || notice || loadError ? "border-t border-octo-hairline-soft" : ""}>
           <div className="flex items-center gap-2 px-3 py-1.5">
             <SquareTerminal size={13} className="shrink-0 text-octo-brass" />
             <span data-tour="talk-live-origin" className="flex shrink-0 items-center">
@@ -121,7 +125,7 @@ export function LiveProcessPanel({ workspaceId }: Props) {
             </span>
             {live.origin === "agent" && live.procId && <span className="shrink-0 font-mono text-[10px] text-octo-mute">{live.procId}</span>}
             <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-octo-ivory">{live.command}</span>
-            <span className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-sage">
+            <span className="flex items-center gap-1 text-[11.5px] text-octo-sage">
               <span className="octo-stage-pulse inline-block h-1.5 w-1.5 rounded-full bg-octo-sage" />
               running
             </span>
@@ -138,6 +142,7 @@ export function LiveProcessPanel({ workspaceId }: Props) {
           <TerminalView callId={live.callId} threadId={live.threadId} className="h-[200px] px-2 pb-2" />
         </div>
       )}
+    </div>
     </div>
   );
 }
