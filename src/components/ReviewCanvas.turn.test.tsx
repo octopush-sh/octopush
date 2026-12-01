@@ -70,7 +70,7 @@ describe("ReviewCanvas · This turn scope", () => {
   it("shows the This turn segment only while a turn is set, and reports the switch", () => {
     const onSourceChange = vi.fn();
     const { rerender } = renderCanvas({ onSourceChange });
-    expect(screen.queryByRole("button", { name: "This turn" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "This turn" })).toBeNull();
 
     rerender(
       <ReviewCanvas
@@ -82,11 +82,12 @@ describe("ReviewCanvas · This turn scope", () => {
         onSourceChange={onSourceChange}
       />,
     );
-    const turn = screen.getByRole("button", { name: "This turn" });
-    expect(turn).toHaveAttribute("aria-pressed", "false");
+    const turn = screen.getByRole("radio", { name: "This turn" });
+    expect(turn).toHaveAttribute("aria-checked", "false");
+    expect(turn).toHaveAttribute("data-tour", "review-diff-turn");
     expect(turn.getAttribute("title")).toContain("Make y three");
     // No commits ahead: no Since base segment beside it.
-    expect(screen.queryByRole("button", { name: /Since base/ })).toBeNull();
+    expect(screen.queryByRole("radio", { name: /Since base/ })).toBeNull();
     fireEvent.click(turn);
     expect(onSourceChange).toHaveBeenCalledWith("turn");
   });
@@ -94,10 +95,10 @@ describe("ReviewCanvas · This turn scope", () => {
   it("switches back to the working tree from the turn view", () => {
     const onSourceChange = vi.fn();
     renderCanvas({ source: "turn", turn: TURN, commitsAhead: 2, base: "main", onSourceChange });
-    expect(screen.getByRole("button", { name: "This turn" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "Working tree" })).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("button", { name: "Since base · 2 commits" })).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(screen.getByRole("button", { name: "Working tree" }));
+    expect(screen.getByRole("radio", { name: "This turn" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("radio", { name: "Working tree" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("radio", { name: "Since base · 2 commits" })).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("radio", { name: "Working tree" }));
     expect(onSourceChange).toHaveBeenCalledWith("working");
   });
 

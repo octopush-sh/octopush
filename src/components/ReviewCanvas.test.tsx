@@ -2,7 +2,7 @@
  * ReviewCanvas tests (G3 integration)
  *
  * Covers:
- *  - Inline/Split + whitespace toolbar toggles drive the prefs store
+ *  - Side by side + whitespace toolbar toggles drive the prefs store
  *  - Accept (hunk) calls ipc.stageHunk
  *  - Reject (hunk) calls ipc.revertHunk and shows the undo bar; Undo applies
  *  - Why? opens the agent-origin drawer and renders the linked message
@@ -37,6 +37,13 @@ vi.mock("../lib/ipc", () => ({
     // The diff reads each file for in-context highlighting; none on disk here.
     readFileChecked: vi.fn(() => Promise.resolve({ kind: "binary", size: 0, mtime: 0 })),
   },
+}));
+
+// The history browser has its own test file — here we only assert the wiring.
+vi.mock("./HistoryModal", () => ({
+  HistoryModal: ({ projectPath }: { projectPath: string }) => (
+    <div data-testid="history-modal">{projectPath}</div>
+  ),
 }));
 
 // Use unknown cast to avoid overlap error from partial mock typing.
@@ -116,17 +123,50 @@ beforeEach(() => {
 // ─── Toolbar toggles ───────────────────────────────────────────────
 
 describe("ReviewCanvas toolbar", () => {
-  it("Split toggle sets the store", () => {
+  it("Side by side is one toggle icon: on sets the store to sbs", () => {
     renderCanvas();
-    fireEvent.click(screen.getByRole("button", { name: /split|side.?by.?side/i }));
+    const sbs = screen.getByRole("button", { name: "Side by side" });
+    expect(sbs).toHaveAttribute("aria-pressed", "false");
+    expect(sbs).toHaveAttribute("title", "Side by side");
+    fireEvent.click(sbs);
     expect(useReviewPrefs.getState().readingMode).toBe("sbs");
+    expect(sbs).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("Inline toggle sets the store back", () => {
+  it("Side by side, pressed again, sets the store back to inline", () => {
     useReviewPrefs.setState({ readingMode: "sbs" });
     renderCanvas();
-    fireEvent.click(screen.getByRole("button", { name: /^inline$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Side by side" }));
     expect(useReviewPrefs.getState().readingMode).toBe("inline");
+  });
+
+  it("lays out like the spec (§4.5): Diff / Editor and the source first, icons, then Accept all at the end", () => {
+    const { container } = renderCanvas({ commitsAhead: 2, base: "main" });
+    const bar = container.querySelector("header.octo-reviewbar")!;
+    // On the canvas's ground: no panel band, no bottom rule.
+    expect(bar).not.toHaveClass("bg-octo-panel");
+    expect(bar.className).not.toMatch(/\bborder-b\b/);
+    const view = screen.getByRole("radiogroup", { name: "View" });
+    const source = screen.getByRole("radiogroup", { name: "Diff source" });
+    // Small segmented controls (22px segments).
+    expect(screen.getByRole("radio", { name: "Diff view" })).toHaveClass("h-[22px]");
+    const order = [view, source, screen.getByRole("button", { name: "Side by side" }), screen.getByRole("button", { name: "Ignore whitespace" }),
+      screen.getByRole("button", { name: /^tests$/i }), screen.getByRole("button", { name: "Commit history" }),
+      screen.getByRole("button", { name: "Review this change with a model" }), screen.getByRole("button", { name: "Accept all changes" })];
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    // Every icon button has a title and a name.
+    for (const name of ["Side by side", "Ignore whitespace", "Commit history"]) {
+      expect(screen.getByRole("button", { name })).toHaveAttribute("title", name);
+    }
+  });
+
+  it("Commit history opens the history browser from the toolbar (it left the navigator)", () => {
+    renderCanvas();
+    expect(screen.queryByTestId("history-modal")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Commit history" }));
+    expect(screen.getByTestId("history-modal")).toHaveTextContent("/tmp/ws");
   });
 
   it("whitespace toggle sets the store", () => {
@@ -138,39 +178,47 @@ describe("ReviewCanvas toolbar", () => {
   // Visual audit #358: on a narrow canvas the toolbar cut the AI button off at
   // its edge. The secondary toggles are one ladder rung (shed by the
   // `.octo-reviewbar` container query) and "More" grows in to replace them.
-  it("the secondary toggles are one shed rung; AI and Accept all are the floor", () => {
+  it("the secondary icons are one shed rung; the review pass and Accept all are the floor", () => {
     const { container } = renderCanvas();
     expect(container.querySelector("header")).toHaveClass("octo-reviewbar");
     const rung = screen.getByTestId("review-toolbar-secondary");
     expect(rung).toHaveClass("octo-demote", "octo-demote-secondary");
-    for (const name of [/^inline$/i, /side.?by.?side/i, /ignore whitespace/i, /^tests$/i]) {
+    for (const name of [/side.?by.?side/i, /ignore whitespace/i, /^tests$/i, /commit history/i]) {
       expect(rung).toContainElement(screen.getByRole("button", { name }));
     }
-    for (const name of [/review with ai/i, /accept all changes/i, /diff view/i]) {
+    for (const name of [/review this change with a model/i, /accept all changes/i]) {
       expect(rung).not.toContainElement(screen.getByRole("button", { name }));
     }
+    expect(rung).not.toContainElement(screen.getByRole("radio", { name: /diff view/i }));
     expect(screen.getByRole("button", { name: /more view options/i }).parentElement).toHaveClass(
       "octo-demote",
       "octo-reviewbar-more",
     );
   });
 
-  // Visual review #398: brass is for the one primary action and active states.
-  it("Accept all is the only brass action; AI and More are mute ghosts until open", () => {
+  // Visual review #398, Atelier refined #1352: brass is left for the ceremonial
+  // CTA. Accept all is the raised casting (it floats on the canvas's chrome);
+  // the icons are mute and take panel-2 while open or pressed, never brass.
+  it("Accept all is the raised button; the review pass and More are mute icons, never brass", () => {
     renderCanvas();
-    const ai = screen.getByRole("button", { name: /review with ai/i });
-    expect(ai).toHaveClass("border-octo-border-strong", "text-octo-mute");
-    expect(ai).not.toHaveClass("border-octo-hairline");
-    expect(ai).not.toHaveClass("text-octo-brass");
-    expect(ai.style.borderColor).toBe("");
+    const atRest = (el: Element) => el.className.split(/\s+/).filter((c) => !c.startsWith("focus-visible:")).join(" ");
+    const accept = screen.getByRole("button", { name: /accept all changes/i });
+    expect(accept).toHaveAttribute("data-variant", "raised");
+    expect(accept).toHaveAttribute("data-tour", "review-accept-all");
+    expect(accept).toHaveTextContent("Accept all");
+    expect(atRest(accept)).not.toMatch(/brass/);
+    const ai = screen.getByRole("button", { name: /review this change with a model/i });
+    expect(ai).toHaveClass("text-octo-mute", "aria-pressed:bg-octo-panel-2");
+    expect(ai).toHaveAttribute("data-tour", "review-ai-pass");
+    expect(atRest(ai)).not.toMatch(/brass/);
     const more = screen.getByRole("button", { name: /more view options/i });
     expect(more).toHaveClass("text-octo-mute");
-    expect(screen.getByRole("button", { name: /accept all changes/i })).toHaveClass("text-octo-brass");
     fireEvent.click(ai);
-    expect(ai).toHaveClass("text-octo-brass");
+    expect(ai).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
   });
 
-  it("More holds the shed controls: layout, whitespace and tests", () => {
+  it("More holds the shed controls: layout, whitespace, tests and history", () => {
     renderCanvas();
     const more = screen.getByRole("button", { name: /more view options/i });
     fireEvent.click(more);
@@ -178,13 +226,14 @@ describe("ReviewCanvas toolbar", () => {
     const menu = screen.getByRole("menu", { name: /more view options/i });
     expect(menu).toHaveClass("octo-menu-enter");
 
-    const inline = screen.getByRole("menuitemradio", { name: /inline diff/i });
-    expect(inline).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /side-by-side diff/i }));
+    const sbs = screen.getByRole("menuitemcheckbox", { name: /side by side/i });
+    expect(sbs).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(sbs);
     expect(useReviewPrefs.getState().readingMode).toBe("sbs");
     expect(screen.queryByRole("menu")).toBeNull();
 
     fireEvent.click(more);
+    expect(screen.getByRole("menuitemcheckbox", { name: /side by side/i })).toHaveAttribute("aria-checked", "true");
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /ignore whitespace/i }));
     expect(useReviewPrefs.getState().ignoreWhitespace).toBe(true);
 
@@ -192,6 +241,11 @@ describe("ReviewCanvas toolbar", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /set a test command/i }));
     expect(screen.queryByRole("menu")).toBeNull();
     expect(screen.getByPlaceholderText("npm test")).toBeInTheDocument();
+
+    fireEvent.click(more);
+    fireEvent.click(screen.getByRole("menuitem", { name: /commit history/i }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByTestId("history-modal")).toBeInTheDocument();
   });
 
   it("More closes on Escape and on an outside click, not on its own trigger", () => {
@@ -217,34 +271,38 @@ describe("ReviewCanvas toolbar", () => {
     more.focus();
     fireEvent.click(more); // Enter/Space on a focused button arrive as a click
     const menu = screen.getByRole("menu", { name: /more view options/i });
-    const inline = screen.getByRole("menuitemradio", { name: /inline diff/i });
-    const sbs = screen.getByRole("menuitemradio", { name: /side-by-side diff/i });
-    const tests = screen.getByRole("menuitem", { name: /set a test command/i });
-    expect(inline).toHaveFocus();
+    const sbs = screen.getByRole("menuitemcheckbox", { name: /side by side/i });
+    const ws = screen.getByRole("menuitemcheckbox", { name: /ignore whitespace/i });
+    const history = screen.getByRole("menuitem", { name: /commit history/i });
+    expect(sbs).toHaveFocus();
 
     fireEvent.keyDown(menu, { key: "ArrowDown" });
-    expect(sbs).toHaveFocus();
+    expect(ws).toHaveFocus();
     fireEvent.keyDown(menu, { key: "ArrowUp" });
     fireEvent.keyDown(menu, { key: "ArrowUp" });
-    expect(tests).toHaveFocus();
+    expect(history).toHaveFocus();
     fireEvent.keyDown(menu, { key: "Home" });
-    expect(inline).toHaveFocus();
+    expect(sbs).toHaveFocus();
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
     expect(more).toHaveFocus();
 
     fireEvent.click(more);
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "ArrowDown" });
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /side-by-side diff/i }));
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "End" });
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Home" });
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /side by side/i }));
     expect(useReviewPrefs.getState().readingMode).toBe("sbs");
     expect(more).toHaveFocus();
   });
 
-  it("More and Tests sit on the control edge token", () => {
+  it("More and Tests are the icon button: 28px, mute, panel-2 while open, with a title", () => {
     renderCanvas();
-    expect(screen.getByRole("button", { name: /more view options/i })).toHaveClass("border-octo-border-strong");
-    expect(screen.getByRole("button", { name: /^tests$/i })).toHaveClass("border-octo-border-strong");
+    for (const name of [/more view options/i, /^tests$/i]) {
+      const b = screen.getByRole("button", { name });
+      expect(b).toHaveClass("h-7", "w-7", "text-octo-mute", "aria-expanded:bg-octo-panel-2");
+      expect(b).toHaveAttribute("title");
+    }
   });
 
   // Review of #383: the toolbar's z-index escaped the canvas and competed
@@ -284,7 +342,7 @@ describe("ReviewCanvas toolbar", () => {
     renderCanvas();
     fireEvent.click(screen.getByRole("button", { name: /more view options/i }));
     expect(screen.getByRole("menu")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /editor view/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /editor view/i }));
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
@@ -373,6 +431,152 @@ describe("ReviewCanvas Why? drawer", () => {
     }, { timeout: 3000 });
   });
 
+  it("opens under the header of the hunk that asked, and a second Why? or Escape folds it away", async () => {
+    renderCanvas();
+    const whyBtn = await waitFor(() => screen.getByRole("button", { name: /why this change/i }));
+    fireEvent.click(whyBtn);
+    const drawer = await screen.findByTestId("review-why-drawer");
+    // Right under the hunk header (spec §3.10), inside the file's card.
+    expect(whyBtn.closest("[data-hunk-header]")!.nextElementSibling).toBe(drawer);
+    expect(drawer.closest("[data-file-card]")).not.toBeNull();
+    expect(whyBtn).toHaveAttribute("aria-expanded", "true");
+    expect(drawer).toHaveClass("bg-octo-panel");
+    expect(drawer.className).not.toMatch(/font-serif/);
+    fireEvent.click(whyBtn);
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+
+    fireEvent.click(whyBtn);
+    await screen.findByTestId("review-why-drawer");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  // Review of #1381: the drawer outlived its hunk. Its state stayed set after
+  // the file left the diff or the view changed, so Escape stopped reaching
+  // More and the review pass, and the drawer came back unasked.
+  const TWO_HUNKS = `diff --git a/src/foo.ts b/src/foo.ts
+index abc1234..def5678 100644
+--- a/src/foo.ts
++++ b/src/foo.ts
+@@ -1,3 +1,3 @@
+ const a = 1;
+-const b = 2;
++const b = 20;
+ const c = 3;
+@@ -20,3 +20,3 @@
+ const t = 1;
+-const u = 2;
++const u = 21;
+ const v = 3;
+`;
+  // The same file once its first hunk was accepted: the second is now first.
+  const SECOND_ONLY = `diff --git a/src/foo.ts b/src/foo.ts
+index abc1234..def5678 100644
+--- a/src/foo.ts
++++ b/src/foo.ts
+@@ -20,3 +20,3 @@
+ const t = 1;
+-const u = 2;
++const u = 21;
+ const v = 3;
+`;
+  const OTHER_FILE = SAMPLE_DIFF.replaceAll("src/foo.ts", "src/bar.ts");
+
+  function canvas(overrides?: Partial<Parameters<typeof ReviewCanvas>[0]>) {
+    return (
+      <ReviewCanvas
+        workspaceId="ws-1"
+        workspacePath="/tmp/ws"
+        gitStatus={SAMPLE_GIT_STATUS}
+        gitDiff={SAMPLE_DIFF}
+        {...overrides}
+      />
+    );
+  }
+
+  async function openWhy(index = 0) {
+    const buttons = await waitFor(() => {
+      const found = screen.getAllByRole("button", { name: /why this change/i });
+      expect(found.length).toBeGreaterThan(index);
+      return found;
+    });
+    fireEvent.click(buttons[index]);
+    return screen.findByTestId("review-why-drawer");
+  }
+
+  function expectEscapeClosesMore() {
+    fireEvent.click(screen.getByRole("button", { name: /more view options/i }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  }
+
+  it("closes when its file leaves the diff, frees Escape, and doesn't come back with the file", async () => {
+    const { rerender } = render(canvas());
+    await openWhy();
+    rerender(canvas({ gitDiff: OTHER_FILE }));
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expectEscapeClosesMore();
+    rerender(canvas({ gitDiff: SAMPLE_DIFF }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes when its hunk leaves, and never opens under the hunk that takes its index", async () => {
+    const { rerender } = render(canvas({ gitDiff: TWO_HUNKS }));
+    await openWhy(0);
+    rerender(canvas({ gitDiff: SECOND_ONLY }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expect(screen.getByRole("button", { name: /why this change/i })).toHaveAttribute("aria-expanded", "false");
+    expectEscapeClosesMore();
+  });
+
+  it("follows its hunk when one above it leaves", async () => {
+    const { rerender } = render(canvas({ gitDiff: TWO_HUNKS }));
+    const before = await openWhy(1);
+    expect(before.previousElementSibling).toHaveTextContent("Lines 20–22");
+    rerender(canvas({ gitDiff: SECOND_ONLY }));
+    const drawer = await screen.findByTestId("review-why-drawer");
+    const why = screen.getByRole("button", { name: /why this change/i });
+    expect(why).toHaveAttribute("aria-expanded", "true");
+    expect(why.closest("[data-hunk-header]")!.nextElementSibling).toBe(drawer);
+    expect(drawer.previousElementSibling).toHaveTextContent("Lines 20–22");
+    // Still one tap to fold it, on the hunk where it now stands.
+    fireEvent.click(why);
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes on a switch to the editor, and the diff comes back without it", async () => {
+    render(canvas({ children: <div data-testid="editor-content">Editor here</div> }));
+    await openWhy();
+    fireEvent.click(screen.getByRole("radio", { name: /editor view/i }));
+    expect(screen.getByTestId("editor-content")).toBeInTheDocument();
+    expectEscapeClosesMore();
+    fireEvent.click(screen.getByRole("radio", { name: /diff view/i }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes on a source switch, and the working tree comes back without it", async () => {
+    const { rerender } = render(canvas({ commitsAhead: 2, base: "main" }));
+    await openWhy();
+    // The committed diff can hold the very same hunk: it's another diff all the same.
+    rerender(canvas({ commitsAhead: 2, base: "main", source: "committed" }));
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expectEscapeClosesMore();
+    rerender(canvas({ commitsAhead: 2, base: "main", source: "working" }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes when the canvas moves to another workspace with the same change", async () => {
+    const { rerender } = render(canvas());
+    await openWhy();
+    rerender(canvas({ workspaceId: "ws-2", workspacePath: "/tmp/ws2" }));
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
   it("shows the not-linked message when no edit matches", async () => {
     renderCanvas();
     const whyBtn = await waitFor(
@@ -411,6 +615,40 @@ describe("ReviewCanvas misc", () => {
     });
   });
 
+  it("the reject undo is a card with a ghost Undo and a named Dismiss", async () => {
+    renderCanvas();
+    fireEvent.click(await waitFor(() => screen.getByRole("button", { name: /reject hunk/i })));
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    expect(undo).toHaveAttribute("data-variant", "ghost");
+    const card = undo.closest('[role="status"]')!;
+    expect(card).toHaveClass("rounded-card", "bg-octo-panel");
+    expect(card).toHaveTextContent("Hunk rejected.");
+    // The retired ✕ glyph gave way to an icon button with a name.
+    expect(card.textContent).not.toContain("✕");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("shows the loading card while the working diff is on its way for this workspace", () => {
+    renderCanvas({ gitDiff: "", diffWorkspaceId: null });
+    expect(screen.getByTestId("review-diff-loading")).toHaveTextContent("Reading the diff…");
+    expect(screen.queryByText(/Nothing to review/)).toBeNull();
+  });
+
+  it("says git couldn't read the diff, and Read it again asks for it", () => {
+    const onRetryDiff = vi.fn();
+    renderCanvas({ gitDiff: "", diffWorkspaceId: "ws-1", diffError: "git timed out", onRetryDiff });
+    expect(screen.getByText("Couldn't read the diff")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Read it again" }));
+    expect(onRetryDiff).toHaveBeenCalled();
+  });
+
+  it("keeps the committed view's own empty state while the working diff loads", () => {
+    renderCanvas({ gitDiff: "", diffWorkspaceId: null, source: "committed", commitsAhead: 1, base: "main" });
+    expect(screen.queryByTestId("review-diff-loading")).toBeNull();
+    expect(screen.getByText(/leave the code as it was/)).toBeInTheDocument();
+  });
+
   it("shows empty state when diff is empty", () => {
     renderCanvas({
       gitDiff: "",
@@ -441,24 +679,28 @@ describe("ReviewCanvas — markdown view control", () => {
     );
   }
 
-  const splitBtn = () => screen.queryByRole("button", { name: /markdown split view/i });
+  // A small segmented control of three icons (#1352): radios, each named
+  // and titled.
+  const splitBtn = () => screen.queryByRole("radio", { name: /markdown split view/i });
 
   it("shows all three layouts in editor mode for a markdown file", () => {
     seed({ path: "/r/README.md", lang: "markdown", kind: "text" });
     renderCanvas("editor");
-    expect(screen.getByRole("group", { name: /markdown view/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /markdown source only/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /markdown split view/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /markdown reading view/i })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: /markdown view/i })).toBeInTheDocument();
+    for (const name of [/markdown source only/i, /markdown split view/i, /markdown reading view/i]) {
+      const r = screen.getByRole("radio", { name });
+      expect(r).toHaveAttribute("title");
+      expect(r.querySelector("svg")).not.toBeNull();
+    }
   });
 
-  it("marks the active layout with aria-pressed", () => {
+  it("marks the active layout as checked", () => {
     seed({ path: "/r/README.md", lang: "markdown", kind: "text" });
     useReviewPrefs.setState({ mdView: "reading" });
     renderCanvas("editor");
-    expect(splitBtn()).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("button", { name: /markdown reading view/i })).toHaveAttribute(
-      "aria-pressed",
+    expect(splitBtn()).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("radio", { name: /markdown reading view/i })).toHaveAttribute(
+      "aria-checked",
       "true",
     );
   });
@@ -478,9 +720,9 @@ describe("ReviewCanvas — markdown view control", () => {
   it("clicking a layout writes it to the pref", () => {
     seed({ path: "/r/README.md", lang: "markdown", kind: "text" });
     renderCanvas("editor");
-    fireEvent.click(screen.getByRole("button", { name: /markdown reading view/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /markdown reading view/i }));
     expect(useReviewPrefs.getState().mdView).toBe("reading");
-    fireEvent.click(screen.getByRole("button", { name: /markdown source only/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /markdown source only/i }));
     expect(useReviewPrefs.getState().mdView).toBe("source");
   });
 
@@ -538,18 +780,25 @@ describe("ReviewCanvas source toggle", () => {
 
   it("shows no source toggle without commits ahead", () => {
     renderCanvas();
-    expect(screen.queryByRole("group", { name: "Diff source" })).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Diff source" })).toBeNull();
   });
 
   it("offers Working tree / Since base and reports the pick", () => {
     const onSourceChange = vi.fn();
     renderCanvas({ commitsAhead: 3, base: "main", onSourceChange });
-    const working = screen.getByRole("button", { name: "Working tree" });
-    const since = screen.getByRole("button", { name: "Since base · 3 commits" });
-    expect(working).toHaveAttribute("aria-pressed", "true");
-    expect(since).toHaveAttribute("aria-pressed", "false");
+    const group = screen.getByRole("radiogroup", { name: "Diff source" });
+    expect(group).toHaveAttribute("data-tour", "review-diff-source");
+    const working = screen.getByRole("radio", { name: "Working tree" });
+    const since = screen.getByRole("radio", { name: "Since base · 3 commits" });
+    expect(working).toHaveAttribute("aria-checked", "true");
+    expect(since).toHaveAttribute("aria-checked", "false");
+    expect(working).toHaveAttribute("title", "Uncommitted changes · 1 file");
+    expect(since.getAttribute("title")).toMatch(/^Commits since main · read-only$/);
     fireEvent.click(since);
     expect(onSourceChange).toHaveBeenCalledWith("committed");
+    // One tab stop, and the arrows choose, as in every segmented control.
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(onSourceChange).toHaveBeenLastCalledWith("committed");
   });
 
   it("puts the commit count on the toolbar's narrow-canvas rung, keeping it in the name (#903)", () => {
@@ -557,12 +806,12 @@ describe("ReviewCanvas source toggle", () => {
     const count = screen.getByTestId("review-source-count");
     expect(count.className).toContain("octo-demote-source-count");
     expect(count.textContent).toBe("\u00a0· 3 commits");
-    expect(screen.getByRole("button", { name: "Since base · 3 commits" })).toContainElement(count);
+    expect(screen.getByRole("radio", { name: "Since base · 3 commits" })).toContainElement(count);
   });
 
   it("makes the committed view read-only: no Accept / Reject, a lock with a tooltip", () => {
     renderCanvas({ gitStatus: CLEAN, source: "committed", commitsAhead: 2, base: "main", mergeBase: "abc1234" });
-    expect(screen.getByRole("button", { name: "Since base · 2 commits" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("radio", { name: "Since base · 2 commits" })).toHaveAttribute("aria-checked", "true");
     const lock = screen.getByRole("img", { name: "Read-only" });
     expect(lock.getAttribute("title")).toMatch(/Read-only: 2 commits since main.*Accept and Reject act on the working tree/);
     expect(screen.queryByRole("button", { name: "Accept hunk" })).toBeNull();
@@ -570,7 +819,7 @@ describe("ReviewCanvas source toggle", () => {
     expect(screen.queryByRole("button", { name: "Accept all changes" })).toBeNull();
     // The diff itself still renders, with Why? and the AI pass.
     expect(screen.getByText("src/foo.ts")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Review with AI" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review this change with a model" })).toBeInTheDocument();
   });
 
   it("ignores the a / x hunk keys in the committed view", () => {
