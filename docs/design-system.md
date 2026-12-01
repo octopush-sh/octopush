@@ -26,6 +26,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
+- *PR 11, New project:* a room (`OverlayRoom` with `closeOnEscape={false}`, its own Escape after the desk's popovers) with Back · the step index · Close; a 680px column with one serif 30px headline per step; the four large choice cards (§4 "Choice card, large"); fields with sans labels on `border-strong`; Begin a new study ceremonial, Clone it and Open the folder ink; the private-repo and SSH panels as cards; `PenLine` for From a prompt.
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -408,6 +409,10 @@ A few ways to do **one** thing, exactly one chosen: how the Welcome desk begins 
 - **Honest about what can't be chosen.** A choice this Mac or this connection can't do stays in place, mute at 60%, `aria-disabled`, with the reason as its `title`; the helper line under the group says why in words and offers the way out. Never hide it.
 - **Keyboard:** one tab stop (the chosen one); the arrow keys move and choose, wrap, and skip a choice that is off.
 - **One helper line under it** (sans, sage, `aria-live="polite"`), crossfading through `<FadeSwap>` when the choice changes.
+
+### Choice card, large (Atelier, refined, #1352, spec §3.7)
+
+New project's four types. A radio in a `radiogroup` with one tab stop: `panel` with the soft hairline, `rounded-pop` (10px) and `--lift-soft` on the room; `border-strong` under the pointer; chosen: a `brass-dim` edge on `brass-ghost`, the icon brass. The icon sits in a 30px `panel-2` square (`rounded-control`) above the title (sans 13.5/600), then one sage line (12.5). The arrows move between cards; choosing has a side effect (it opens the details), so only Enter, Space or a click chooses. In a sheet the small form uses `bg` as its ground so it recedes on `panel` (the New mission PR).
 
 ### Fact with a popover (2026-11-30, #1341)
 
@@ -1305,6 +1310,11 @@ frames a destination, not an interruption. Rules:
   columns (Models, Integrations' issue tracking) splits inside the column.
   `settings/contentWidth.test.ts` fails if a pane brings back a pixel
   `max-w-[…]` (a ModalShell panel is not pane content and is exempt).
+- `closeOnEscape={false}` leaves Escape to the room's content: New project
+  holds the genesis desk, whose facts take Escape on `document` in the
+  capture phase, after the room's window-level listener would already have
+  closed it. Such a room listens itself, in the bubble phase, and still
+  ignores Escape from a field or under a dialog.
 - A room is **entered from existing chrome** (the window bar, the rail foot, a shortcut) and never
   persistent — it adds zero standing pixels. One room per concept (§9).
 - Current residents: **Settings** (`⌘,`) and **Mission Control** (`⌘⇧M`) — the
