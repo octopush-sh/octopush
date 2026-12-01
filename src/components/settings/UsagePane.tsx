@@ -26,7 +26,7 @@ import { pushToast } from "../Toasts";
 import { formatUsd, modelCostCell } from "../../lib/cost";
 import { prefersReducedMotion } from "../../lib/motion";
 import {
-  PaneHeader, SectionLabel, Segments, Stat, Row, formatTokens, formatRelative, usd, useChartColors,
+  PaneHeader, SectionTitle, Segments, Stat, Row, formatTokens, formatRelative, usd, useChartColors,
   type ChartColors,
 } from "./shared";
 
@@ -359,9 +359,8 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
   return (
     <>
       <PaneHeader
-        eyebrow="Usage"
-        title="What the models cost, and where."
-        subtitle="Every billed call, by mode, model and workspace. Refreshes every 10 seconds."
+        title="Usage"
+        lead="Every billed call, by mode, model and workspace. Refreshes every 10 seconds."
       />
 
       {/* ── Period · mode ── */}
@@ -495,7 +494,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
 
           {/* ── By mode ── */}
           <div className={SECTION}>
-            <SectionLabel>By mode</SectionLabel>
+            <SectionTitle>By mode</SectionTitle>
             {surfaces.length === 0 ? (
               <div className="font-serif text-[12px] text-octo-mute">Nothing billed in this period.</div>
             ) : (
@@ -538,7 +537,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           {/* ── Trend ── */}
           {report.trend.length > 0 && (
             <div className={SECTION} data-shape="usage-trend">
-              <SectionLabel>{report.trendBucket === "hour" ? "Cost by hour" : "Cost by day"}</SectionLabel>
+              <SectionTitle>{report.trendBucket === "hour" ? "Cost by hour" : "Cost by day"}</SectionTitle>
               <div className={TREND_PANEL}>
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={report.trend}>
@@ -576,7 +575,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           {report.bySource.length > 0 && (
             <div className={SECTION} data-shape="usage-sources">
               <div className={SOURCES_HEAD}>
-                <SectionLabel>Where it went</SectionLabel>
+                <SectionTitle>Where it went</SectionTitle>
                 {surfacesPresent.length > 1 && (
                   <div className="mb-3 flex items-center gap-3 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
                     {surfacesPresent.map((s) => (
@@ -599,7 +598,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           {/* ── By model ── */}
           {report.byModel.length > 0 && (
             <div className={SECTION}>
-              <SectionLabel>By model</SectionLabel>
+              <SectionTitle>By model</SectionTitle>
               <ul className={LIST} data-testid="usage-models">
                 {report.byModel.map((m) => {
                   const share = report.totals.costUsd > 0 ? (m.costUsd / report.totals.costUsd) * 100 : 0;
@@ -631,7 +630,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
 
           {/* ── Prompt tokens ── */}
           <div className={SECTION} data-shape="usage-tokens">
-            <SectionLabel>Tokens</SectionLabel>
+            <SectionTitle>Tokens</SectionTitle>
             <div className={TOKENS_PANEL}>
               <Row label={TOKEN_ROWS[0]} value={formatTokens(report.totals.inputTokens)} />
               <Row label={TOKEN_ROWS[1]} value={formatTokens(report.totals.cacheReadTokens)} />
@@ -645,7 +644,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
 
           {breakdown && breakdown.localTokens > 0 && (
             <div className="mt-8">
-              <SectionLabel>Cloud vs local</SectionLabel>
+              <SectionTitle>Cloud vs local</SectionTitle>
               <div className="grid grid-cols-3 gap-3">
                 <Stat label="Cloud spend" value={usd(breakdown.cloudCostUsd)} />
                 <Stat label="Local volume" value={formatTokens(breakdown.localTokens)} />
@@ -667,7 +666,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
 
       {/* ── Export ── */}
       <div className="mt-8">
-        <SectionLabel>Export ledger</SectionLabel>
+        <SectionTitle>Export ledger</SectionTitle>
         <div className="flex items-center gap-3 rounded-md border border-octo-hairline bg-octo-panel px-4 py-3">
           <span className="min-w-0 flex-1 text-[12px] text-octo-sage">
             Every billed call in the selected period, as CSV.
@@ -714,7 +713,7 @@ function UsageSkeleton() {
         ))}
       </div>
       <div className={SECTION}>
-        <SectionLabel>By mode</SectionLabel>
+        <SectionTitle>By mode</SectionTitle>
         <div className={MODE_GRID}>
           {["Talk", "Run", "Review", "Direct"].map((m) => (
             <div key={m} data-shape="usage-mode-card" className={CARD_SHELL} style={HAIRLINE_CARD}>
@@ -727,12 +726,12 @@ function UsageSkeleton() {
         </div>
       </div>
       <div className={SECTION} data-shape="usage-trend">
-        <SectionLabel><Ghost>Cost by day</Ghost></SectionLabel>
+        <SectionTitle><Ghost>Cost by day</Ghost></SectionTitle>
         <div className={TREND_PANEL} />
       </div>
       <div className={SECTION} data-shape="usage-sources">
         <div className={SOURCES_HEAD}>
-          <SectionLabel>Where it went</SectionLabel>
+          <SectionTitle>Where it went</SectionTitle>
         </div>
         <ul className={LIST}>
           {[60, 40, 25].map((w) => (
@@ -749,7 +748,7 @@ function UsageSkeleton() {
         </ul>
       </div>
       <div className={SECTION}>
-        <SectionLabel>By model</SectionLabel>
+        <SectionTitle>By model</SectionTitle>
         <ul className={LIST}>
           {[0, 1].map((i) => (
             <li key={i} data-shape="usage-model" className={ROW_SHELL}>
@@ -764,7 +763,7 @@ function UsageSkeleton() {
         </ul>
       </div>
       <div className={SECTION} data-shape="usage-tokens">
-        <SectionLabel>Tokens</SectionLabel>
+        <SectionTitle>Tokens</SectionTitle>
         <div className={TOKENS_PANEL}>
           {TOKEN_ROWS.map((label) => (
             <Row key={label} label={label} value={<Ghost>00.0k</Ghost>} />

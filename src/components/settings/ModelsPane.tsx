@@ -233,9 +233,8 @@ export function ModelsPane() {
   return (
     <>
       <PaneHeader
-        eyebrow="Models & Providers"
-        title="Choose where your tokens go."
-        subtitle="API keys live on this machine in ~/.octopush/settings.json. They never leave the device except in requests to the providers themselves."
+        title="Models"
+        lead="API keys live on this machine in ~/.octopush/settings.json. They never leave the device except in requests to the providers themselves."
       />
 
       {/* Nothing connected yet: the genesis block's connect rows, so a CLI

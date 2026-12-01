@@ -3,7 +3,7 @@
 // finished PR waiting." CRUD only; live status lives in Mission Control.
 import { useEffect, useMemo, useState } from "react";
 import { CalendarClock, Loader2, Pencil, Play, Plus, Power, Trash2 } from "lucide-react";
-import { PaneHeader, SectionLabel } from "./shared";
+import { PaneHeader, SectionTitle } from "./shared";
 import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
 import { describeRoutinePhase, useRoutinesStore } from "../../stores/routinesStore";
@@ -103,9 +103,8 @@ export function RoutinesPane() {
   return (
     <>
       <PaneHeader
-        eyebrow="Routines"
-        title="Crews that clock in on their own."
-        subtitle="Put a pipeline on a schedule — a review each morning, a dependency sweep every few hours. Routines fire while Octopush is running (a window missed while it was closed catches up on next launch); once a run starts it's detached, so the crew keeps going even if you quit."
+        title="Routines"
+        lead="Put a pipeline on a schedule — a review each morning, a dependency sweep every few hours. Routines fire while Octopush is running (a window missed while it was closed catches up on next launch); once a run starts it's detached, so the crew keeps going even if you quit."
       />
 
       <div className="space-y-6">
@@ -136,7 +135,7 @@ export function RoutinesPane() {
         {(entitled || routines.length > 0) && (
           <>
             <div className="flex items-center justify-between">
-              <SectionLabel>Your routines</SectionLabel>
+              <SectionTitle>Your routines</SectionTitle>
               {entitled && (
                 <button
                   type="button"
