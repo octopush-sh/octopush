@@ -136,7 +136,7 @@ describe("Listbox", () => {
     const anchor = screen.getByRole("combobox", { name: "Stage role" });
     // Default surface is applied; structural classes are always present.
     expect(anchor.className).toContain("bg-octo-onyx");
-    expect(anchor.className).toContain("rounded-md");
+    expect(anchor.className).toContain("rounded-control");
 
     rerender(
       <Listbox
@@ -151,6 +151,6 @@ describe("Listbox", () => {
     expect(anchor.className).not.toContain("bg-octo-onyx");
     expect(anchor.className).toContain("bg-octo-bg");
     expect(anchor.className).toContain("focus:border-octo-brass");
-    expect(anchor.className).toContain("rounded-md");
+    expect(anchor.className).toContain("rounded-control");
   });
 });
