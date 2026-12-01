@@ -1,3 +1,4 @@
+import { ACTIVE_ROW } from "../../lib/menuStyles";
 import { Slash } from "lucide-react";
 import type { SkillMeta, SkippedDefinition } from "../../lib/types";
 
@@ -39,12 +40,12 @@ export function SlashMenu({ items, skipped = [], activeIndex, onSelect, onHover,
   const more = skipped.length - shown.length;
   return (
     <div
-      className={`octo-pop-in ${placement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5"} absolute left-0 z-20 max-h-64 w-[min(30rem,100%)] overflow-y-auto rounded-md border border-octo-hairline bg-octo-panel py-1 shadow-lg`}
+      className={`octo-menu-enter ${placement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5"} absolute left-0 z-20 max-h-64 w-[min(30rem,100%)] overflow-y-auto rounded-pop border border-octo-hairline bg-octo-panel py-1 shadow-[var(--lift-float)]`}
       role="listbox"
       id="slash-popover"
       aria-label="Skills"
     >
-      <div className="px-3 py-1 font-mono text-[8px] uppercase tracking-[0.3em] text-octo-brass">
+      <div className="octo-label px-3 pb-1 pt-1.5 leading-none">
         Skills
       </div>
       {items.length === 0 ? (
@@ -68,17 +69,17 @@ export function SlashMenu({ items, skipped = [], activeIndex, onSelect, onHover,
               }}
               onMouseMove={() => onHover(i)}
               className={`flex w-full flex-col gap-0.5 px-3 py-1.5 text-left transition-colors ${
-                active ? "bg-[var(--brass-ghost)]" : ""
+                active ? ACTIVE_ROW : ""
               }`}
             >
               <div className="flex items-baseline gap-2">
                 <span title="Skill" className="flex items-center text-octo-brass">
                   <Slash size={12} strokeWidth={1.75} />
                 </span>
-                <span className={`font-mono text-[11px] ${active ? "text-octo-brass" : "text-octo-ivory"}`}>
+                <span className={`font-mono text-[11px] ${active ? "text-octo-ivory" : "text-octo-sage"}`}>
                   {skill.name}
                 </span>
-                <span className="ml-auto font-mono text-[8px] uppercase tracking-[0.2em] text-octo-mute">
+                <span className="ml-auto text-[11px] text-octo-mute">
                   {skill.source}
                 </span>
               </div>

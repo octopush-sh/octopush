@@ -11,9 +11,19 @@ interface Props {
   selected: boolean;
   onSelect: () => void;
   onEdit: () => void;
+  /** Its tab stop in the crew radiogroup (one stop: the chosen ticket, or
+   *  the last one the arrows reached). */
+  tabIndex?: number;
+  /** The radiogroup's handle on the ticket, for the arrow keys. */
+  ticketRef?: (el: HTMLButtonElement | null) => void;
+  onFocus?: () => void;
 }
 
-/** A compact, always-readable pipeline ticket in the launcher's selector rail.
+/** A compact, always-readable pipeline ticket in the launcher's crew rail
+ *  (Atelier, refined, #1352 PR 7, spec §4.4): a 150px `panel` card with a soft
+ *  hairline, a radio in the rail's radiogroup; the chosen one takes the
+ *  brass-dim edge and the soft lift. Every crew reads at full ink (the
+ *  depth-of-field dimming is dropped in the launcher).
  *  The name never collapses (fixed min-width, graceful truncate); the shape line
  *  hints at the flow; an `&` brass seal marks an Octopush original. The full
  *  description lives by the selected pipeline's flow, not crammed in here.
@@ -21,7 +31,7 @@ interface Props {
  *  WebKit builds don't hand a flex `<button>`'s width down to its rows, so a
  *  long name would otherwise run over the next ticket (#312). The focus ring
  *  is the button's own box-shadow, which the clip doesn't touch. */
-export function PipelineTicket({ pipeline, selected, onSelect, onEdit }: Props) {
+export function PipelineTicket({ pipeline, selected, onSelect, onEdit, tabIndex, ticketRef, onFocus }: Props) {
   const { id, name, isBuiltin } = pipeline.pipeline;
   const stages = [...pipeline.stages].sort((a, b) => a.position - b.position);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -62,14 +72,18 @@ export function PipelineTicket({ pipeline, selected, onSelect, onEdit }: Props) 
         </MenuSurface>
       )}
       <button
+        ref={ticketRef}
         type="button"
+        role="radio"
+        aria-checked={selected}
+        tabIndex={tabIndex}
+        onFocus={onFocus}
         onClick={onSelect}
-        aria-pressed={selected}
         title={name}
-        className={`flex w-[184px] flex-col gap-2 overflow-hidden rounded-md border px-3.5 py-3 text-left transition-colors duration-[180ms] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
+        className={`flex w-[150px] flex-col gap-2 overflow-hidden rounded-pop border bg-octo-panel px-3 py-2.5 text-left transition-[color,border-color,box-shadow] duration-[var(--dur-quick)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
           selected
-            ? "border-octo-brass bg-[var(--brass-ghost)]"
-            : "border-octo-hairline bg-octo-panel-2 hover:border-[var(--brass-dim)]"
+            ? "border-[var(--brass-dim)] text-octo-ivory shadow-[var(--lift-soft)]"
+            : "border-octo-hairline-soft text-octo-sage hover:border-octo-border-strong hover:text-octo-ivory"
         }`}
       >
         <div className="flex w-full min-w-0 items-center gap-1.5">
@@ -78,7 +92,7 @@ export function PipelineTicket({ pipeline, selected, onSelect, onEdit }: Props) 
               &amp;
             </span>
           )}
-          <span className="min-w-0 flex-1 truncate pr-6 font-serif text-[14px] text-octo-ivory">{name}</span>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{name}</span>
         </div>
         {/* Shape line — the universal micro-track in its neutral tone; the dot
             run clips while the stage count always stays legible. */}
@@ -96,9 +110,9 @@ export function PipelineTicket({ pipeline, selected, onSelect, onEdit }: Props) 
         onClick={onEdit}
         aria-label={`Edit ${name}`}
         title="Edit pipeline"
-        className="absolute right-2 top-2 flex items-center justify-center rounded p-1 text-octo-mute opacity-0 transition-opacity duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass group-hover:opacity-100"
+        className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-control bg-octo-panel text-octo-mute opacity-0 transition-[opacity,color,background-color] duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory focus:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass group-hover:opacity-100"
       >
-        <Pencil size={11} strokeWidth={1.75} />
+        <Pencil size={13} strokeWidth={1.75} aria-hidden />
       </button>
     </div>
   );
