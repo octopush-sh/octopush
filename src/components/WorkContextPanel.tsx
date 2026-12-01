@@ -406,8 +406,11 @@ function WorkspaceJumpChip({
   workspace: Workspace;
   onJump: (workspaceId: string) => void;
 }) {
-  const tint = workspace.tint ?? "brass";
-  const accent = TINTS[tint].accent;
+  // The workspace's own tint, or mute ink when it has none (#1352): brass is
+  // only ever a tint the user picked.
+  const accent = workspace.tint ? TINTS[workspace.tint].accent : "var(--color-octo-mute)";
+  const wash = (pct: number) =>
+    workspace.tint ? hexToRgba(accent, pct / 100) : `color-mix(in srgb, var(--color-octo-mute) ${pct}%, transparent)`;
   return (
     <button
       type="button"
@@ -426,8 +429,8 @@ function WorkspaceJumpChip({
           // Expanded surface uses the tint at low alpha (same identity colour
           // shown in the rail). Driven via CSS vars so the group-hover Tailwind
           // utilities below can reference them.
-          "--tint-bg": hexToRgba(accent, 0.16),
-          "--tint-bd": hexToRgba(accent, 0.42),
+          "--tint-bg": wash(16),
+          "--tint-bd": wash(42),
         } as CSSProperties
       }
     >

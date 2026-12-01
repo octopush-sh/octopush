@@ -750,7 +750,9 @@ below, add their own):
    sage bar on a selected row, transparent at rest. The workspace tint never
    colours the edge.
 3. **The glyph is the one carrier of the tint.** A bare 20px **mono** glyph
-   (11px; 12px in the slim rail) in the tint accent — no border, no fill.
+   (11px; 12px in the slim rail) in the tint accent — no border, no fill. An
+   untinted glyph is **mute** ink: brass is only ever a tint the user picks
+   (PM decision, #1352; `resolveMonogram` returns `tint: null`).
    Customisation (glyph + tint) gains visibility because nothing else on the
    row is coloured. A mission group's tint sits on the group's own two marks
    (its chevron and its guide), beside the rows and never on one: a member's
@@ -785,7 +787,7 @@ below, add their own):
    expanded row (the active one raised), the same reserved edge at the
    cell's left, one cluster per project headed by its mark (a project group's
    clusters stand together between two `hairline-soft` lines that span the
-   rail), and a `fixed` hover/focus flyout in the MenuSurface chrome (where it
+   32px list), and a `fixed` hover/focus flyout in the MenuSurface chrome (where it
    sits in the label voice, outermost first: `project group · project ·
    mission group`; the name in sans; the status and `⌘N` in mono) instead of
    a native title. **Add a project** stays at its head.
@@ -978,7 +980,8 @@ a secondary cue (WCAG 1.4.1).
   returns each member to where it was, so the gesture leaves no trace. Once
   that first name is in, Escape on a rename only keeps the old name.
 - **Collapsed (44px).** A sub-cluster: the group's project clusters between
-  two `hairline-soft` lines that span the rail (`w-full`), where the line
+  two `hairline-soft` lines that span the 32px list (`w-full` inside its 6px
+  inset), where the line
   between two projects is 20px. No name, no fold and no header control at
   this width; a project's mark is titled `group · project` and the flyout's
   label starts with the group. Hexagons keep the inherited tint.

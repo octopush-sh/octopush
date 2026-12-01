@@ -9,6 +9,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { WorkspaceRail, type ProjectGroup } from "./WorkspaceRail";
 import { useAttentionStore } from "../stores/attentionStore";
+import { TINTS } from "../lib/monogram";
 import type { ProjectInfo, Workspace } from "../lib/types";
 
 function ws(overrides: Partial<Workspace> = {}): Workspace {
@@ -125,6 +126,25 @@ describe("the lines", () => {
     expect(glyph.getAttribute("style")).toMatch(/color/);
   });
 
+  it("draws an untinted monogram in mute ink, and brass only when the user chose it (#1352)", () => {
+    const projects: ProjectGroup[] = [
+      {
+        id: "proj-1",
+        name: "sample-shop",
+        workspaces: [ws({ id: "a", name: "Alpha" }), ws({ id: "b", name: "Beta", tint: "brass" })],
+      },
+    ];
+    const { rerender } = render(<Rail projects={projects} activeWorkspaceId="z" />);
+    expect(screen.getByLabelText("Alpha").style.color).toBe("var(--color-octo-mute)");
+    expect(screen.getByLabelText("Beta")).toHaveStyle({ color: TINTS.brass.accent });
+    // The slim rail's cells read the same.
+    rerender(<Rail projects={projects} activeWorkspaceId="z" isCollapsed />);
+    const glyphOf = (name: string) =>
+      Array.from(screen.getByLabelText(name).querySelectorAll("span")).find((el) => el.textContent === name[0])!;
+    expect(glyphOf("Alpha").style.color).toBe("var(--color-octo-mute)");
+    expect(glyphOf("Beta")).toHaveStyle({ color: TINTS.brass.accent });
+  });
+
   it("names ⌘N on the + of the project you are in, and only there", () => {
     const onNew = vi.fn();
     render(<Rail onNewWorkspaceForProject={onNew} />);
@@ -197,6 +217,20 @@ describe("the foot: Recently closed and Settings", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Restore bookmarks-api" }));
     expect(onReopen).toHaveBeenCalledWith("p-older");
+  });
+
+  it("lets the drawer go once nothing is closed, so the next close doesn't reopen it by itself", () => {
+    const props = { onReopenProject: vi.fn(), onOpenSettings: vi.fn() };
+    const { rerender } = render(<Rail {...props} closedProjects={[closed("p-old", "field-notes")]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Recently closed/ }));
+    expect(screen.getByRole("button", { name: /Recently closed/ })).toHaveAttribute("aria-expanded", "true");
+    // The last closed project is restored: the drawer and its button go.
+    rerender(<Rail {...props} closedProjects={[]} />);
+    expect(screen.queryByRole("button", { name: /Recently closed/ })).toBeNull();
+    // A project closed later shows the button again, folded.
+    rerender(<Rail {...props} closedProjects={[closed("p-new", "bookmarks-api")]} />);
+    expect(screen.getByRole("button", { name: /Recently closed/ })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("rail-recently-closed")).toHaveAttribute("aria-hidden", "true");
   });
 
   it("shows no Recently closed with nothing closed, nor on the slim rail", () => {
