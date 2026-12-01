@@ -2,33 +2,40 @@
  * ChangesPanel — interactive stage/commit/push rail for the Review mode.
  *
  * Job 1: a clickable index of changed files split into Staged / Unstaged.
- *        Click a row to toggle its stage status.
- * Job 2: type a commit message and commit the staged changes.
- * Job 3: publish the branch (push --set-upstream).
+ *        Click a row's box to toggle its stage status.
+ * Job 2: type a commit message and commit the staged changes (or commit and
+ *        push in one go, from the Commit button's chevron).
+ * Job 3: publish the branch (push --set-upstream), fetch and pull.
  *
- * Identity (branch name, project) lives in the workspace header above —
- * this panel deliberately doesn't restate it.
+ * Atelier, refined (#1352, spec §4.5): the lists sit on the canvas's ground
+ * under label-voice headings; the commit card (message, then a bar: Draft
+ * the message, Amend, the git menu) and the split ink Commit button sit at
+ * the foot, with Push, Fetch and Pull under them. Commit history moved to the
+ * Review toolbar's history icon.
+ *
+ * Identity (branch name, project) lives in the window bar above — this panel
+ * deliberately doesn't restate it.
  */
 
 import { useEffect, useState, useCallback, useRef } from "react";
 import {
-  FilePlus,
-  FileEdit,
-  FileX,
-  FileMinus,
-  ArrowUpRight,
+  ArrowDown,
+  ArrowUp,
   Check,
-  Loader2,
-  GitCommit,
-  History,
+  ChevronDown,
+  GitMerge,
+  GitPullRequest,
+  PenLine,
   Pencil,
-  Sparkles,
+  X,
 } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import { canOpenPrFrom } from "../lib/prDraft";
 import type { LastCommit } from "../lib/ipc";
 import type { FileChange, GitStatus } from "../lib/types";
-import { STATUS_LETTER } from "../lib/runChanges";
+import { STATUS_LETTER, STATUS_WORD } from "../lib/runChanges";
+import { Button, FOCUS_RING, IconAction } from "./controls/Button";
+import { LIFTED_GROUND } from "../lib/menuStyles";
 import { pushToast } from "./Toasts";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { SecretGuardDialog } from "./SecretGuardDialog";
@@ -36,7 +43,6 @@ import { secretRefusal, type SecretRefusal } from "../lib/secretGuard";
 import { ModalShell } from "./ModalShell";
 import { ConflictAiModal } from "./ConflictAiModal";
 import { GitOpsMenu } from "./GitOpsMenu";
-import { HistoryModal } from "./HistoryModal";
 import { ProvenanceTrailers } from "./review/ProvenanceTrailers";
 import { COMMIT_SYSTEM, buildCommitPrompt } from "../lib/commitMessage";
 import { resolveHelperModel } from "../lib/helperModels";
@@ -62,10 +68,6 @@ interface Props {
   /** Optional: hands the parent a function that focuses the commit textarea
    *  (wired to the `c` keyboard shortcut in App). */
   registerFocusCommit?: (fn: () => void) => void;
-  /** Optional node rendered at the start of the eyebrow in place of the
-   *  static "Changes" title — used by ReviewSidebar to host its Changes|Files
-   *  tab switcher and collapse control without stacking a second bar. */
-  headerLeading?: React.ReactNode;
 }
 
 const POLL_MS = 5_000;
@@ -79,15 +81,17 @@ const OP_LABEL = {
 
 const MAX_VISIBLE_FILES = 200;
 
-// Quiet conflict-row chips — rouge is the conflict hue; the tint only
-// surfaces on hover/focus so the section stays calm.
-const CONFLICT_CHIP =
-  "shrink-0 rounded border border-octo-hairline px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-sage transition-colors hover:border-[color:var(--rouge-border)] hover:bg-[var(--rouge-ghost)] hover:text-octo-rouge disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge";
+/** A status letter's ink. Never brass: modified sits in mute (#398). */
+const STATUS_INK: Record<FileChange["status"], string> = {
+  new: "text-octo-verdigris",
+  modified: "text-octo-mute",
+  deleted: "text-octo-rouge",
+  renamed: "text-octo-sage",
+  unknown: "text-octo-mute",
+  conflicted: "text-octo-rouge",
+};
 
-const CONFLICT_ICON_BTN =
-  "shrink-0 rounded p-1 text-octo-sage transition-colors hover:text-octo-brass disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
-
-export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick, onChange, registerFocusCommit, headerLeading }: Props) {
+export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick, onChange, registerFocusCommit }: Props) {
   const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
   const [busyPath, setBusyPath] = useState<string | null>(null);
@@ -97,14 +101,17 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   const [lastCommit, setLastCommit] = useState<LastCommit | null>(null);
   const [drafting, setDrafting] = useState(false);
   const [discardTarget, setDiscardTarget] = useState<string | null>(null);
-  const [secretHold, setSecretHold] = useState<{ action: "commit" | "push"; refusal: SecretRefusal } | null>(null);
+  // `thenPush`: the hold came from Commit and push, so a confirmed commit
+  // goes on to push.
+  const [secretHold, setSecretHold] = useState<{ action: "commit" | "push"; refusal: SecretRefusal; thenPush?: boolean } | null>(null);
+  // The Commit button's chevron menu (Commit and push).
+  const [commitMenu, setCommitMenu] = useState(false);
   const [reconcile, setReconcile] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [resolvingPath, setResolvingPath] = useState<string | null>(null);
   const [abortConfirm, setAbortConfirm] = useState(false);
   const [opBusy, setOpBusy] = useState(false);
   const [aiTarget, setAiTarget] = useState<string | null>(null);
-  const [showHistory, setShowHistory] = useState(false);
   const [trailers, setTrailers] = useState<string[]>([]);
   const commitRef = useRef<HTMLTextAreaElement>(null);
   const modelFor = useAiReview((s) => s.modelFor);
@@ -171,11 +178,11 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   // During a rebase git swaps sides: --ours is the upstream/onto branch,
   // --theirs is the commit being replayed (yours). Labels follow suit.
   const isRebase = operation === "rebase";
-  const oursLabel = isRebase ? "UPSTREAM" : "OURS";
+  const oursLabel = isRebase ? "Upstream" : "Ours";
   const oursTitle = isRebase
     ? "Keep the upstream version — git checkout --ours"
     : "Keep our version — git checkout --ours";
-  const theirsLabel = isRebase ? "MINE" : "THEIRS";
+  const theirsLabel = isRebase ? "Mine" : "Theirs";
   const theirsTitle = isRebase
     ? "Keep your commit's version — git checkout --theirs"
     : "Keep their version — git checkout --theirs";
@@ -258,11 +265,13 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
     }
   }
 
-  /** `allowFindings`: the fingerprint of the refusal the user confirmed. */
-  async function handleCommitOrAmend(allowFindings?: string) {
+  /** `allowFindings`: the fingerprint of the refusal the user confirmed.
+   *  `thenPush`: Commit and push — push once the commit landed. */
+  async function handleCommitOrAmend(allowFindings?: string, thenPush = false) {
     const msg = commitMessage.trim();
     if (!msg || (!amend && staged.length === 0)) return;
     setCommitting(true);
+    let committed = false;
     try {
       const commit = amend ? ipc.amendCommit : ipc.commitChanges;
       // Provenance trailers (#1262) go along only when there are some.
@@ -277,6 +286,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
       }
       pushToast({ level: "success", title: amend ? "Amended" : "Committed", body: sha });
       setCommitMessage(""); setAmend(false); setLastCommit(null);
+      committed = true;
       await refresh();
       onChange?.();
     } catch (e) {
@@ -284,11 +294,12 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
       // first instead of failing. A confirmed fingerprint that no longer
       // matches comes back as a new refusal with the new findings.
       const refusal = secretRefusal(e);
-      if (refusal) setSecretHold({ action: "commit", refusal });
+      if (refusal) setSecretHold({ action: "commit", refusal, thenPush });
       else pushToast({ level: "error", title: amend ? "Amend failed" : "Commit failed", body: String(e) });
     } finally {
       setCommitting(false);
     }
+    if (committed && thenPush) await handlePush();
   }
 
   async function confirmDiscard() {
@@ -433,7 +444,6 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
     }
   }
 
-  const canCommit = commitMessage.trim().length > 0 && (amend || staged.length > 0) && !committing;
   // Push enabled when:
   //  - there are commits ahead of upstream (normal case), OR
   //  - the branch has no upstream yet AND there's at least one commit to push
@@ -443,122 +453,104 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   //    a clear error if the branch is genuinely empty.
   const canPush = !pushing && (ahead > 0 || !hasUpstream);
 
+  const commitReason = committing
+    ? "Committing…"
+    : commitMessage.trim().length === 0
+      ? "Describe the change first"
+      : !amend && staged.length === 0
+        ? "Stage a change first: Accept a hunk, or tick a file"
+        : null;
+  const pushTitle = !hasUpstream
+    ? "Push this branch to origin for the first time."
+    : ahead === 0
+      ? "Nothing to publish — make a commit first."
+      : `Push ${ahead} commit${ahead !== 1 ? "s" : ""} to origin`;
+  const commitThenPushLabel = `${amend ? "Amend" : "Commit"} and ${hasUpstream ? "push" : "publish"}`;
+
   return (
-    <aside className="flex h-full w-full flex-col overflow-hidden bg-octo-panel">
-      {/* Eyebrow row — aligned with canvas toolbar and FILES rail. Clipped
-          to its own box (min-w-0 + overflow-hidden) so a narrow panel never
-          lets it paint into a neighbour's bar. */}
-      <header className="flex h-11 min-w-0 shrink-0 items-center gap-3 overflow-hidden border-b border-octo-hairline px-4">
-        {headerLeading ?? (
-          <span className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-            Changes
-          </span>
-        )}
-        {(addCount > 0 || delCount > 0) && (
-          <span className="ml-auto shrink-0 whitespace-nowrap font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute">
-            <span className="text-octo-verdigris">+{addCount}</span>
-            <span className="px-1 opacity-50">/</span>
-            <span className="text-octo-rouge">−{delCount}</span>
-          </span>
-        )}
-      </header>
+    <aside aria-label="Changes" className="flex h-full w-full min-w-0 flex-col overflow-hidden">
       {(conflicted > 0 || operation) && (
-        <div className="octo-rise-in shrink-0 border-b border-octo-hairline" data-testid="conflict-section">
-          {conflicted > 0 ? (
-            <div className="flex items-center px-4 py-1.5" style={{ background: "var(--rouge-ghost)" }}>
-              <span className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-rouge">
+        <div
+          className="octo-rise-in mt-2 shrink-0 rounded-card border border-octo-hairline-soft bg-octo-panel pb-1 shadow-[var(--lift-soft)]"
+          data-testid="conflict-section"
+        >
+          <div className="flex items-center gap-2 px-3 pb-1 pt-2.5">
+            {conflicted > 0 ? (
+              <span className="octo-label text-octo-rouge">
                 {conflicted} conflict{conflicted !== 1 ? "s" : ""}
                 {operation ? ` · ${operation}` : ""}
               </span>
-            </div>
-          ) : (
-            <div className="flex items-center px-4 py-1.5">
-              <span className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-sage">
-                All conflicts resolved{operation ? ` · ${operation}` : ""}
-              </span>
-            </div>
-          )}
+            ) : (
+              <span className="octo-label text-octo-sage">All conflicts resolved{operation ? ` · ${operation}` : ""}</span>
+            )}
+          </div>
 
           {conflictFiles.length > 0 && (
-            <ul className="pb-1.5 pt-0.5">
+            <ul className="pb-1">
               {conflictFiles.map((f) => (
-                <li key={f.path} className="flex items-center gap-1.5 px-4 py-1">
-                  <span
-                    className="min-w-0 flex-1 truncate font-mono text-[11px] text-octo-ivory"
-                    title={f.path}
-                  >
+                <li key={f.path} className="px-3 py-1">
+                  <span className="block truncate font-mono text-[11.5px] text-octo-ivory" title={f.path}>
                     {shortenPath(f.path)}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => takeSide(f.path, "ours")}
-                    disabled={resolvingPath === f.path}
-                    title={oursTitle}
-                    className={CONFLICT_CHIP}
-                  >
-                    {oursLabel}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => takeSide(f.path, "theirs")}
-                    disabled={resolvingPath === f.path}
-                    title={theirsTitle}
-                    className={CONFLICT_CHIP}
-                  >
-                    {theirsLabel}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onFileClick?.(f.path)}
-                    title="Open in editor"
-                    aria-label="Open in editor"
-                    className={CONFLICT_ICON_BTN}
-                  >
-                    <Pencil size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAiTarget(f.path)}
-                    disabled={resolvingPath === f.path}
-                    title="Resolve with AI"
-                    aria-label="Resolve with AI"
-                    className={CONFLICT_ICON_BTN}
-                  >
-                    <Sparkles size={12} />
-                  </button>
+                  <span className="-ml-2 mt-0.5 flex items-center gap-0.5">
+                    <Button
+                      size="sm"
+                      variant="quiet"
+                      onClick={() => takeSide(f.path, "ours")}
+                      disabledReason={resolvingPath === f.path ? "Resolving…" : null}
+                      title={oursTitle}
+                    >
+                      {oursLabel}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="quiet"
+                      onClick={() => takeSide(f.path, "theirs")}
+                      disabledReason={resolvingPath === f.path ? "Resolving…" : null}
+                      title={theirsTitle}
+                    >
+                      {theirsLabel}
+                    </Button>
+                    <span className="flex-1" />
+                    <IconAction icon={Pencil} label="Open in editor" onClick={() => onFileClick?.(f.path)} />
+                    <IconAction
+                      icon={GitMerge}
+                      label="Resolve with AI"
+                      onClick={() => setAiTarget(f.path)}
+                      disabledReason={resolvingPath === f.path ? "Resolving…" : null}
+                    />
+                  </span>
                 </li>
               ))}
             </ul>
           )}
 
           {conflicted === 0 && operation && (
-            <div className="flex items-center gap-2 px-4 pb-2">
-              <button
-                type="button"
+            <div className="flex items-center gap-1 px-2 pb-1.5 pt-1">
+              <Button
+                variant="ghost"
                 onClick={handleContinue}
-                disabled={opBusy}
+                disabledReason={opBusy ? "Working…" : null}
                 title={`Run git ${operation} --continue`}
-                className="rounded px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-brass transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                style={{ border: "1px solid var(--brass-dim)", background: "var(--brass-ghost)" }}
               >
-                {opBusy ? "…" : `Continue ${operation}`}
-              </button>
-              <button
-                type="button"
+                {`Continue ${operation}`}
+              </Button>
+              <Button
+                variant="quiet"
                 onClick={() => setAbortConfirm(true)}
-                disabled={opBusy}
+                disabledReason={opBusy ? "Working…" : null}
                 title={`Abort the ${operation} and return to the previous state`}
-                className="rounded px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-rouge opacity-70 transition-opacity hover:opacity-100 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge focus-visible:opacity-100"
+                className="hover:text-octo-rouge"
               >
                 Abort
-              </button>
+              </Button>
             </div>
           )}
         </div>
       )}
 
-      {/* Scrollable section list */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      {/* The lists: Staged, then Unstaged, under label-voice headings. */}
+      <div className="min-h-0 flex-1 overflow-y-auto pt-1.5" data-testid="changes-list">
         {files.length === 0 ? (
           <EmptyHint />
         ) : (
@@ -579,10 +571,10 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
                     type="button"
                     onClick={handleUnstageAll}
                     disabled={busyPath === "__all__"}
-                    className="font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute transition-colors hover:text-octo-brass disabled:opacity-50"
+                    className={`rounded-control px-1 text-[12px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory disabled:opacity-45 ${FOCUS_RING}`}
                     title="Move every staged file back to unstaged"
                   >
-                    {busyPath === "__all__" ? "…" : "unstage all"}
+                    {busyPath === "__all__" ? "Unstaging…" : "Unstage all"}
                   </button>
                 ) : null
               }
@@ -597,32 +589,56 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
               onDiscard={(p) => setDiscardTarget(p)}
               toggleMode="stage"
               emptyHint="Nothing pending."
+              // The diff the panel gets is the unstaged one: its line totals
+              // belong to this list.
+              meta={
+                addCount > 0 || delCount > 0 ? (
+                  <span className="font-mono text-[10.5px] octo-tabular" title="Lines added and removed in the unstaged changes">
+                    <span className="text-octo-verdigris">+{addCount}</span>{" "}
+                    <span className="text-octo-rouge">−{delCount}</span>
+                  </span>
+                ) : null
+              }
             />
           </>
         )}
       </div>
 
-      {/* Commit + Publish actions */}
-      <div className="space-y-2 border-t border-octo-hairline p-3">
-        {/* Sync row — git operations live with commit/push, not in the header,
-            so the navigator's eyebrow stays a clean Changes|Files switch. */}
-        <div className="flex items-center gap-1.5">
-          <span className="font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">sync</span>
-          <button type="button" onClick={handleFetch} disabled={syncing} title="Fetch from remote"
-            className="rounded px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-sage transition-colors hover:text-octo-ivory disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass">Fetch</button>
-          <button type="button" onClick={() => runPull("ffOnly")} disabled={syncing || behind === 0} title={behind > 0 ? `Pull ${behind} commit${behind !== 1 ? "s" : ""} from remote` : "Pull from remote"}
-            className="rounded px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-brass disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            style={{ border: "1px solid var(--brass-dim)" }}>Pull</button>
-          <span className="ml-auto flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setShowHistory(true)}
-              title="Commit history"
-              aria-label="Commit history"
-              className="flex items-center justify-center rounded p-1 text-octo-sage transition-colors hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
-              <History size={12} />
-            </button>
+      {/* The commit card, Commit, then Push / Fetch / Pull */}
+      <div className="shrink-0 space-y-2 pb-0.5 pt-2">
+        <div
+          data-testid="commit-card"
+          className="rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)] transition-colors duration-[var(--dur-quick)] focus-within:border-octo-border-strong"
+        >
+          <textarea
+            ref={commitRef}
+            value={commitMessage}
+            onChange={(e) => setCommitMessage(e.target.value)}
+            placeholder="Describe the change"
+            aria-label="Commit message"
+            rows={3}
+            disabled={committing}
+            className="block w-full resize-none bg-transparent px-3 py-2.5 text-[13px] leading-[1.5] text-octo-ivory outline-none placeholder:text-octo-mute disabled:opacity-50"
+          />
+          <div className="flex items-center gap-1 border-t border-octo-hairline-soft px-1.5 py-1">
+            <IconAction
+              icon={PenLine}
+              label="Draft the message from the staged diff"
+              onClick={handleDraft}
+              disabledReason={drafting ? "Drafting the message…" : staged.length === 0 ? "Stage a change first" : null}
+            />
+            <label className="flex cursor-pointer items-center gap-1.5 rounded-control px-1 text-[12px] text-octo-mute">
+              <input
+                type="checkbox"
+                checked={amend}
+                disabled={committing}
+                onChange={(e) => toggleAmend(e.target.checked)}
+                aria-label="Amend last commit"
+                className={`accent-octo-brass ${FOCUS_RING}`}
+              />
+              Amend
+            </label>
+            <span className="flex-1" />
             <GitOpsMenu
               projectPath={projectPath}
               branch={branchName}
@@ -633,49 +649,17 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
                 onChange?.();
               }}
             />
-          </span>
-        </div>
-        <div className="relative">
-          <textarea
-            ref={commitRef}
-            value={commitMessage}
-            onChange={(e) => setCommitMessage(e.target.value)}
-            placeholder="Describe the change…"
-            rows={3}
-            disabled={committing}
-            className="w-full resize-none rounded-md border border-octo-border-strong bg-octo-onyx p-2 pr-16 font-mono text-[12px] leading-[1.5] text-octo-ivory outline-none transition-colors placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:opacity-50"
-          />
-          <button
-            type="button"
-            onClick={handleDraft}
-            disabled={staged.length === 0 || drafting}
-            aria-label="Draft commit message with AI"
-            className="absolute right-2 top-2 rounded font-mono text-[9px] uppercase tracking-[0.12em] text-octo-brass transition disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            style={{ border: "1px solid var(--brass-dim)", padding: "1px 6px" }}
-          >
-            {drafting ? "…" : "✨ Draft"}
-          </button>
+          </div>
         </div>
 
-        <label className="flex items-center gap-2 text-[11px] text-octo-sage">
-          <input
-            type="checkbox"
-            checked={amend}
-            disabled={committing}
-            onChange={(e) => toggleAmend(e.target.checked)}
-            aria-label="Amend last commit"
-            className="accent-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          />
-          Amend last commit
-        </label>
         {amend && lastCommit && (
-          <div className="font-mono text-[9px] text-octo-mute">
-            ↳ folds staged into {lastCommit.shortSha} "{lastCommit.subject}"
+          <div className="truncate px-1 text-[11.5px] text-octo-mute" title={`Folds the staged changes into ${lastCommit.shortSha} "${lastCommit.subject}"`}>
+            Folds the staged changes into <span className="font-mono">{lastCommit.shortSha}</span> {`"${lastCommit.subject}"`}
           </div>
         )}
         {amend && ahead === 0 && hasUpstream && (
-          <div className="font-mono text-[9px] text-octo-rouge">
-            Last commit is pushed — amending rewrites history.
+          <div className="px-1 text-[11.5px] text-octo-rouge">
+            The last commit is pushed: amending rewrites history.
           </div>
         )}
         {workspaceId && (
@@ -690,65 +674,91 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
           />
         )}
 
-        <button
-          type="button"
-          onClick={() => void handleCommitOrAmend()}
-          disabled={!canCommit}
-          className="flex w-full items-center justify-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] transition-colors disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          style={{
-            color: canCommit ? "var(--color-octo-brass)" : "var(--color-octo-mute)",
-            background: canCommit ? "var(--brass-ghost)" : "transparent",
-            border: canCommit
-              ? "1px solid var(--brass-dim)"
-              : "1px solid var(--color-octo-hairline)",
-          }}
-        >
-          {committing ? (
-            <Loader2 size={11} className="animate-spin" />
-          ) : (
-            <GitCommit size={11} />
+        {/* Commit, as a split ink button: the chevron commits and pushes. */}
+        <div className="relative flex gap-px">
+          <Button
+            variant="ink"
+            onClick={() => void handleCommitOrAmend()}
+            disabledReason={commitReason}
+            title="Commit the staged changes (c focuses the message)"
+            className="min-w-0 flex-1 rounded-r-none"
+            data-testid="commit-button"
+          >
+            {committing ? "Committing…" : amend ? "Amend" : "Commit"}
+          </Button>
+          <Button
+            variant="ink"
+            onClick={() => setCommitMenu((v) => !v)}
+            disabledReason={commitReason}
+            aria-label="More ways to commit"
+            aria-haspopup="menu"
+            aria-expanded={commitMenu}
+            title={commitThenPushLabel}
+            className="rounded-l-none px-1.5"
+          >
+            <ChevronDown size={14} aria-hidden />
+          </Button>
+          {commitMenu && (
+            <CommitMenu
+              label={commitThenPushLabel}
+              onPick={() => {
+                setCommitMenu(false);
+                void handleCommitOrAmend(undefined, true);
+              }}
+              onDismiss={() => setCommitMenu(false)}
+            />
           )}
-          {amend ? "Amend" : "Commit"}
-        </button>
+        </div>
 
-        <button
-          onClick={() => void handlePush()}
-          disabled={!canPush}
-          title={
-            !hasUpstream
-              ? "Push this branch to origin for the first time."
-              : ahead === 0
-                ? "Nothing to publish — make a commit first."
-                : `Push ${ahead} commit${ahead !== 1 ? "s" : ""} to origin`
-          }
-          className="flex w-full items-center justify-center gap-1.5 rounded-md border border-octo-hairline bg-octo-onyx/50 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute transition-colors hover:text-octo-sage disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {pushing ? (
-            <Loader2 size={11} className="animate-spin" />
-          ) : (
-            <ArrowUpRight size={11} />
-          )}
-          {!hasUpstream ? "Publish branch" : "Push to origin"}
-          {ahead > 0 && (
-            <span className="ml-1 text-octo-brass">· {ahead} ahead</span>
-          )}
-        </button>
+        {/* Publish and sync — git's remote side lives with commit, not in a
+            header, so the navigator's head stays a clean Changes|Files. */}
+        <div className="flex items-center gap-0.5">
+          <Button
+            variant="ghost"
+            icon={ArrowUp}
+            onClick={() => void handlePush()}
+            disabledReason={pushing ? "Pushing…" : !canPush ? pushTitle : null}
+            title={pushTitle}
+          >
+            {!hasUpstream ? "Publish branch" : "Push"}
+            {ahead > 0 && <span className="font-mono text-[11px] text-octo-sage octo-tabular">{ahead}</span>}
+          </Button>
+          <span className="flex-1" />
+          <Button
+            variant="quiet"
+            onClick={handleFetch}
+            disabledReason={syncing ? "Syncing with the remote…" : null}
+            title="Fetch from remote"
+          >
+            Fetch
+          </Button>
+          <Button
+            variant="quiet"
+            icon={ArrowDown}
+            onClick={() => runPull("ffOnly")}
+            disabledReason={syncing ? "Syncing with the remote…" : behind === 0 ? "Nothing to pull from remote" : null}
+            title={behind > 0 ? `Pull ${behind} commit${behind !== 1 ? "s" : ""} from remote` : "Pull from remote"}
+          >
+            Pull
+            {behind > 0 && <span className="font-mono text-[11px] octo-tabular">{behind}</span>}
+          </Button>
+        </div>
 
         {prOffer === "open" && workspaceId && (
-          <button
-            type="button"
-            data-tour="review-open-pr"
+          <Button
+            variant="quiet"
+            icon={GitPullRequest}
+            tour="review-open-pr"
             onClick={() => usePrStore.getState().openComposer(workspaceId)}
             title="Draft a title and description from the diff, then open the PR on GitHub (⌘⇧P)"
-            className="octo-rise-in flex w-full items-center justify-center rounded-md px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            style={{ border: "1px solid var(--brass-dim)" }}
+            className="octo-rise-in -ml-0.5"
           >
             Open a pull request
-          </button>
+          </Button>
         )}
         {prOffer === "no-auth" && (
-          <p className="octo-rise-in text-center font-mono text-[10px] leading-[1.5] text-octo-mute">
-            Run <span className="text-octo-ivory">gh auth login</span> in a terminal to open a pull request from here.
+          <p className="octo-rise-in m-0 px-1 text-[12px] leading-[1.5] text-octo-mute">
+            Run <code className="font-mono text-[11.5px] text-octo-ivory">gh auth login</code> in a terminal to open a pull request from here.
           </p>
         )}
       </div>
@@ -764,9 +774,9 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
             if (first) onFileClick?.(first.file);
           }}
           onOverride={() => {
-            const { action, refusal } = secretHold;
+            const { action, refusal, thenPush } = secretHold;
             setSecretHold(null);
-            if (action === "commit") void handleCommitOrAmend(refusal.fingerprint);
+            if (action === "commit") void handleCommitOrAmend(refusal.fingerprint, thenPush);
             else void handlePush(refusal.fingerprint);
           }}
         />
@@ -797,17 +807,6 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
         />
       )}
 
-      {showHistory && (
-        <HistoryModal
-          projectPath={projectPath}
-          onClose={() => setShowHistory(false)}
-          onRepoChanged={() => {
-            void refresh();
-            onChange?.();
-          }}
-        />
-      )}
-
       {abortConfirm && operation && (
         <ConfirmDialog
           title={`Abort ${operation}`}
@@ -822,17 +821,62 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
       {reconcile && (
         <ModalShell onClose={() => setReconcile(false)} ariaLabel="Reconcile diverged branch">
           <div className="p-5">
-            <h2 className="mb-1 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">Diverged</h2>
-            <p className="mb-4 text-[12px] text-octo-sage">Your branch and its upstream have diverged. Reconcile by:</p>
+            <h2 className="m-0 mb-1 text-[13.5px] font-semibold text-octo-ivory">The branch has diverged</h2>
+            <p className="m-0 mb-4 text-[12.5px] text-octo-sage">Your branch and its upstream have diverged. Reconcile by:</p>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setReconcile(false)} className="rounded px-3 py-1.5 text-[11px] text-octo-mute focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass">Cancel</button>
-              <button type="button" onClick={() => reconcileWith("merge")} className="rounded px-3 py-1.5 text-[11px] text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass" style={{ border: "1px solid var(--brass-dim)" }}>Merge</button>
-              <button type="button" onClick={() => reconcileWith("rebase")} className="rounded px-3 py-1.5 text-[11px] font-semibold text-octo-onyx focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass" style={{ background: "var(--color-octo-brass)" }}>Rebase</button>
+              <Button variant="quiet" onClick={() => setReconcile(false)}>Cancel</Button>
+              <Button variant="ghost" onClick={() => reconcileWith("merge")}>Merge</Button>
+              <Button variant="ink" onClick={() => reconcileWith("rebase")}>Rebase</Button>
             </div>
           </div>
         </ModalShell>
       )}
     </aside>
+  );
+}
+
+/** Commit's chevron menu: one more way to commit (and push). It opens above
+ *  the button, closes on a pick, Escape or a click outside. */
+function CommitMenu({ label, onPick, onDismiss }: { label: string; onPick: () => void; onDismiss: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && ref.current?.parentElement?.contains(target)) return;
+      onDismiss();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onDismiss();
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [onDismiss]);
+  return (
+    <div
+      ref={ref}
+      role="menu"
+      aria-label="More ways to commit"
+      className={`octo-menu-enter absolute bottom-full right-0 z-30 mb-1.5 w-56 rounded-pop border border-octo-hairline p-1 ${LIFTED_GROUND}`}
+      style={{ transformOrigin: "bottom right" }}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        onClick={onPick}
+        className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-[12.5px] text-octo-ivory transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
+      >
+        <ArrowUp size={14} aria-hidden className="text-octo-mute" />
+        {label}
+      </button>
+    </div>
   );
 }
 
@@ -849,6 +893,7 @@ function Section({
   toggleMode,
   emptyHint,
   headerAction,
+  meta,
 }: {
   label: string;
   count: number;
@@ -860,22 +905,25 @@ function Section({
   toggleMode: "stage" | "unstage";
   emptyHint: string;
   headerAction?: React.ReactNode;
+  /** Data at the heading's right (the unstaged diff's line totals). */
+  meta?: React.ReactNode;
 }) {
   return (
-    <div className="border-b border-octo-hairline/60 last:border-b-0">
-      <div className="flex items-center gap-2 px-4 pt-2.5 pb-1">
-        <span className="font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">
-          {label}
-        </span>
-        <span className="font-mono text-[10px] text-octo-mute">{count}</span>
-        {headerAction && <span className="ml-auto">{headerAction}</span>}
+    <div className="pb-2">
+      <div className="flex h-6 items-center gap-1.5 px-1">
+        <span className="octo-label">{label}</span>
+        <span className="font-mono text-[10.5px] text-octo-mute octo-tabular">{count}</span>
+        {(meta || headerAction) && (
+          <span className="ml-auto flex items-center gap-2">
+            {meta}
+            {headerAction}
+          </span>
+        )}
       </div>
       {count === 0 ? (
-        <div className="px-4 pb-2 font-serif text-[11px] text-octo-mute">
-          {emptyHint}
-        </div>
+        <div className="px-1 pb-1 text-[12px] text-octo-mute">{emptyHint}</div>
       ) : (
-        <ul className="pb-2">
+        <ul>
           {files.slice(0, MAX_VISIBLE_FILES).map((file) => (
             <FileRow
               key={file.path}
@@ -888,9 +936,9 @@ function Section({
             />
           ))}
           {files.length > MAX_VISIBLE_FILES && (
-            <div className="px-3 py-2 font-mono text-[11px] text-octo-mute">
+            <li className="px-1 py-1.5 text-[12px] text-octo-mute">
               +{files.length - MAX_VISIBLE_FILES} more changed files
-            </div>
+            </li>
           )}
         </ul>
       )}
@@ -900,6 +948,9 @@ function Section({
 
 // ─── File row ──────────────────────────────────────────────────────
 
+/** A changed file: its stage box, its status letter and path (a click opens
+ *  its diff), and Discard on hover or focus. 30px, a `panel-2` wash under
+ *  the pointer. */
 function FileRow({
   file,
   busy,
@@ -916,7 +967,7 @@ function FileRow({
   toggleMode: "stage" | "unstage";
 }) {
   return (
-    <li className="group flex items-center gap-2 px-3 transition-colors hover:bg-[var(--brass-ghost)]">
+    <li className="group flex h-[30px] items-center gap-1 rounded-control pl-0.5 pr-0.5 transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2">
       {/* Stage / unstage toggle */}
       <button
         type="button"
@@ -924,41 +975,42 @@ function FileRow({
         disabled={busy}
         title={toggleMode === "stage" ? "Stage this file" : "Unstage this file"}
         aria-label={toggleMode === "stage" ? "Stage file" : "Unstage file"}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors hover:bg-octo-panel-2"
+        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-control ${FOCUS_RING}`}
       >
         {busy ? (
-          <Loader2 size={11} className="animate-spin text-octo-mute" />
-        ) : toggleMode === "stage" ? (
-          <span
-            aria-hidden
-            className="h-3 w-3 rounded-sm border border-octo-hairline transition-colors group-hover:border-octo-brass"
-          />
+          <span aria-hidden className="h-3.5 w-3.5 rounded-[3px] border border-octo-border-strong opacity-45" />
         ) : (
           <span
             aria-hidden
-            className="flex h-3 w-3 items-center justify-center rounded-sm border border-octo-brass"
-            style={{ background: "var(--brass-ghost)" }}
+            className={`flex h-3.5 w-3.5 items-center justify-center rounded-[3px] border border-octo-border-strong transition-colors duration-[var(--dur-quick)] ${
+              toggleMode === "unstage" ? "bg-octo-panel-2 text-octo-ivory" : "group-hover:border-octo-sage"
+            }`}
           >
-            <Check size={9} className="text-octo-brass" strokeWidth={3} />
+            {toggleMode === "unstage" && <Check size={10} strokeWidth={3} />}
           </span>
         )}
       </button>
 
-      {/* Clickable file label — scrolls canvas to this file */}
+      {/* The file — opens its diff */}
       <button
         type="button"
         onClick={onClick}
-        className="flex flex-1 items-center gap-2 truncate py-1.5 text-left text-[12px]"
+        className={`flex min-w-0 flex-1 items-center gap-2 rounded-control py-1 text-left ${FOCUS_RING}`}
         title={file.path}
       >
-        <FileStatusIcon status={file.status} />
-        <span className="flex-1 truncate font-mono text-octo-ivory">
+        <span
+          aria-label={STATUS_WORD[file.status]}
+          title={STATUS_WORD[file.status]}
+          className={`w-3 shrink-0 text-center font-mono text-[10.5px] ${STATUS_INK[file.status]}`}
+        >
+          {STATUS_LETTER[file.status]}
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-octo-ivory">
           {shortenPath(file.path)}
         </span>
-        <StatusGlyph status={file.status} />
       </button>
 
-      {/* Discard affordance — revealed on row hover / keyboard focus. */}
+      {/* Discard — revealed on row hover / keyboard focus. */}
       <button
         type="button"
         aria-label={`Discard changes to ${file.path.split("/").pop()}`}
@@ -967,45 +1019,11 @@ function FileRow({
           e.stopPropagation();
           onDiscard(file.path);
         }}
-        className="ml-1 shrink-0 rounded px-1 text-[12px] leading-none text-octo-sage opacity-0 transition group-hover:opacity-70 hover:!text-octo-rouge focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute opacity-0 transition-[opacity,color] duration-[var(--dur-quick)] group-hover:opacity-100 hover:text-octo-rouge focus-visible:opacity-100 ${FOCUS_RING}`}
       >
-        ×
+        <X size={13} aria-hidden />
       </button>
     </li>
-  );
-}
-
-function FileStatusIcon({ status }: { status: FileChange["status"] }) {
-  const props = { size: 12 };
-  switch (status) {
-    case "new":
-      return <FilePlus {...props} className="shrink-0 text-octo-verdigris" />;
-    case "modified":
-      return <FileEdit {...props} className="shrink-0 text-octo-brass" />;
-    case "deleted":
-      return <FileX {...props} className="shrink-0 text-octo-rouge" />;
-    case "renamed":
-      return <FileMinus {...props} className="shrink-0 text-octo-sage" />;
-    case "conflicted":
-      return <FileX {...props} className="shrink-0 text-octo-rouge" />;
-    default:
-      return <FileEdit {...props} className="shrink-0 text-octo-mute" />;
-  }
-}
-
-function StatusGlyph({ status }: { status: FileChange["status"] }) {
-  const color: Record<FileChange["status"], string> = {
-    new: "text-octo-verdigris",
-    modified: "text-octo-brass",
-    deleted: "text-octo-rouge",
-    renamed: "text-octo-sage",
-    unknown: "text-octo-mute",
-    conflicted: "text-octo-rouge",
-  };
-  return (
-    <span className={`font-mono text-[9px] uppercase tracking-[0.2em] ${color[status]}`}>
-      {STATUS_LETTER[status]}
-    </span>
   );
 }
 
@@ -1019,11 +1037,8 @@ function shortenPath(filePath: string): string {
 
 function EmptyHint() {
   return (
-    <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
-      <div className="font-serif text-[13px] text-octo-mute">
-        Working tree is clean.
-      </div>
-      <div className="h-px w-6 bg-octo-brass/40" aria-hidden />
+    <div className="px-1 py-6 text-center text-[12.5px] text-octo-sage">
+      The working tree is clean.
     </div>
   );
 }

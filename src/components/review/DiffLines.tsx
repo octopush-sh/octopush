@@ -54,7 +54,7 @@ export function DiffLines({ rows, filePath, mode, tokens, selected, onRowClick }
   const pick: Pick = { selected, onRowClick };
   if (mode === "sbs") return <SideBySide rows={rows} tokOf={tokOf} pick={pick} />;
   return (
-    <pre className="overflow-x-auto font-mono text-[11.5px] leading-[1.55]">
+    <pre className="overflow-x-auto font-mono text-[12px] leading-[24px]">
       {rows.map((row, i) => (
         <div key={i} data-diff-row data-kind={row.kind} data-picked={inPick(selected, i) || undefined} className={`flex ${ROW_FG[row.kind]}`} style={{ background: ROW_BG[row.kind], boxShadow: inPick(selected, i) ? PICKED : undefined }}>
           <LineNo n={row.oldLine} i={i} pick={pick} />
@@ -85,7 +85,7 @@ function SideBySide({ rows, tokOf, pick }: { rows: DiffRow[]; tokOf: TokOf; pick
     i = a;
   }
   return (
-    <div className="flex overflow-x-auto font-mono text-[11.5px] leading-[1.55]">
+    <div className="flex overflow-x-auto font-mono text-[12px] leading-[24px]">
       <Col rows={left} side="old" tokOf={tokOf} idxOf={idxOf} pick={pick} />
       <div className="w-px shrink-0 bg-octo-hairline" />
       <Col rows={right} side="new" tokOf={tokOf} idxOf={idxOf} pick={pick} />
@@ -97,7 +97,7 @@ function Col({ rows, side, tokOf, idxOf, pick }: { rows: (DiffRow | null)[]; sid
   return (
     <div data-sbs-col className="min-w-0 flex-1">
       {rows.map((row, i) => {
-        if (!row) return <div key={i} data-diff-row className="h-[1.55em] bg-octo-onyx/30" aria-hidden />;
+        if (!row) return <div key={i} data-diff-row className="h-[24px] bg-octo-onyx/30" aria-hidden />;
         const ln = side === "old" ? row.oldLine : row.newLine;
         const ri = idxOf.get(row) ?? 0;
         return (

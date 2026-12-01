@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FileDiffSection } from "./FileDiffSection";
-import { EmptyDiffState, type EmptyDiffContext } from "./EmptyDiffState";
+import { DiffErrorState, DiffLoadingState, EmptyDiffState, type EmptyDiffContext } from "./EmptyDiffState";
 import { useDiffKeyboard, type FlatHunk } from "./useDiffKeyboard";
 import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
 import { commentAnchor, liveHunkKeys, reanchorDraft, stepPick, type CommentDraft } from "../../lib/reviewComments";
 import { pushToast } from "../Toasts";
+import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { selectComments, useReviewComments } from "../../stores/reviewCommentsStore";
 
 export interface DiffAnchor { filePath: string; startLine: number; endLine: number; }
@@ -36,6 +37,14 @@ interface Props {
   /** What the empty state says: which source, and what the other one holds. */
   empty?: EmptyDiffContext;
   onShowCommitted?: () => void;
+  /** With no files on screen: the diff is still being read ("loading"), or
+   *  git couldn't read it ("error", with `onRetry`). Takes the empty state's
+   *  place, so the view (and its viewed marks) stays mounted. */
+  status?: "loading" | "error";
+  onRetry?: () => void;
+  /** The open Why? drawer: its hunk, and the drawer to show under that
+   *  hunk's header (spec §3.10). */
+  why?: { filePath: string; hunkIdx: number; drawer: ReactNode } | null;
   onAccept: (filePath: string, hunkIdx: number) => void;
   onReject: (filePath: string, hunkIdx: number) => void;
   onWhy: (filePath: string, hunkIdx: number) => void;
@@ -208,7 +217,13 @@ export function DiffView(props: Props) {
   if (files.length === 0) {
     return (
       <div className="absolute inset-0">
-        <EmptyDiffState stagedCount={stagedCount} context={props.empty} onShowCommitted={props.onShowCommitted} />
+        {props.status === "loading" ? (
+          <DiffLoadingState />
+        ) : props.status === "error" ? (
+          <DiffErrorState onRetry={props.onRetry} />
+        ) : (
+          <EmptyDiffState stagedCount={stagedCount} context={props.empty} onShowCommitted={props.onShowCommitted} />
+        )}
       </div>
     );
   }
@@ -221,7 +236,9 @@ export function DiffView(props: Props) {
       role="region"
       aria-label="Diff"
     >
-      <div className="space-y-6 px-4 py-4">
+      {/* One card per file, 12px apart (spec §4.5). The 2px side inset keeps
+          a card's edge clear of the region's own focus outline. */}
+      <div className="space-y-3 px-0.5 pb-3">
         {files.map((file, fi) => (
           <FileDiffSection
             key={file.filePath}
@@ -238,6 +255,8 @@ export function DiffView(props: Props) {
             onWhy={(hi) => props.onWhy(file.filePath, hi)}
             onToggleViewed={() => toggleViewed(file)}
             onToggleCollapsed={() => setCollapsed((m) => ({ ...m, [file.filePath]: !m[file.filePath] }))}
+            whyHunk={props.why?.filePath === file.filePath ? props.why.hunkIdx : -1}
+            whyDrawer={props.why?.filePath === file.filePath ? props.why.drawer : null}
             {...(commentWs && {
               draft: draft?.filePath === file.filePath ? draft : null,
               comments: comments.filter((c) => c.filePath === file.filePath),
@@ -276,12 +295,13 @@ export function keyboardHelpLine(readOnly: boolean, revertOnly = false): string 
 function KeyboardHelp({ readOnly, revertOnly, onClose }: { readOnly: boolean; revertOnly: boolean; onClose: () => void }) {
   return (
     <div
-      className="octo-fade-in fixed bottom-4 right-4 z-50 rounded-md border border-octo-hairline bg-octo-panel p-3 font-mono text-[10px] text-octo-sage shadow-2xl"
+      className={`octo-menu-enter fixed bottom-4 right-4 z-50 max-w-[420px] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
+      style={{ transformOrigin: "bottom right" }}
       role="dialog"
       aria-label="Keyboard shortcuts"
     >
-      <div className="mb-1 text-octo-brass">Keyboard · press ? to close</div>
-      <div>{keyboardHelpLine(readOnly, revertOnly)}</div>
+      <p className="octo-label m-0 mb-1.5 leading-none">Keyboard · ? closes</p>
+      <div className="font-mono text-[11px] leading-[1.6] text-octo-sage">{keyboardHelpLine(readOnly, revertOnly)}</div>
       <button onClick={onClose} className="sr-only">Close</button>
     </div>
   );

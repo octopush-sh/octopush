@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Check, ChevronRight } from "lucide-react";
 import { HunkRail } from "./HunkRail";
+import { FOCUS_RING, ICON_BUTTON_CLASS } from "../controls/Button";
+import { STATUS_LETTER, STATUS_WORD } from "../../lib/runChanges";
 import { DiffLines } from "./DiffLines";
 import { HunkCommentComposer, HunkCommentList } from "./HunkComments";
 import { MidTruncate } from "../primitives/MidTruncate";
@@ -32,6 +34,10 @@ interface Props {
   onWhy: (hunkIdx: number) => void;
   onToggleViewed: () => void;
   onToggleCollapsed: () => void;
+  /** The hunk whose Why? drawer is open, and the drawer (spec §3.10: it
+   *  opens under that hunk's header). */
+  whyHunk?: number;
+  whyDrawer?: ReactNode;
   /** Review comments (#956), working tree only. The draft comment open on
    *  this file (its hunk, rows and note); this file's comments, shown under
    *  their hunk. */
@@ -61,6 +67,8 @@ export function FileDiffSection({
   onWhy,
   onToggleViewed,
   onToggleCollapsed,
+  whyHunk = -1,
+  whyDrawer = null,
   draft = null,
   comments = [],
   onStartComment,
@@ -103,25 +111,24 @@ export function FileDiffSection({
     [file, newContent, grammarReady],
   );
 
-  const typeLabel =
-    file.changeType === "new"
-      ? "NEW"
-      : file.changeType === "deleted"
-        ? "DELETED"
-        : "MODIFIED";
-
-  // A status, never brass: MODIFIED sits in mute like the hunk count.
-  const typeColor =
-    file.changeType === "new"
-      ? "text-octo-verdigris"
-      : file.changeType === "deleted"
-        ? "text-octo-rouge"
-        : "text-octo-mute";
+  // The status letter, never brass: modified sits in mute like the hunk
+  // count (#398); new is verdigris, deleted rouge.
+  const status = file.changeType;
+  const statusColor =
+    status === "new" ? "text-octo-verdigris" : status === "deleted" ? "text-octo-rouge" : "text-octo-mute";
 
   const id = `review-file-${encodeURIComponent(file.filePath)}`;
+  const hunkLabel = `${file.hunks.length} hunk${file.hunks.length !== 1 ? "s" : ""}`;
 
   return (
-    <div className="scroll-mt-4" id={id}>
+    // A file is one card (spec §4.5). `overflow-clip`, not `hidden`: it rounds
+    // the rows into the corners without making the card a scroll container,
+    // so each hunk header still sticks to the top of the diff as it scrolls.
+    <div
+      className="scroll-mt-3 overflow-clip rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]"
+      id={id}
+      data-file-card
+    >
       {/* ── File header row ─────────────────────────────────────────── */}
       {/* The path is the only elastic item (middle-truncated, tail pinned);
           every other atom is flex-none + nowrap, and the hunk count is the
@@ -129,54 +136,61 @@ export function FileDiffSection({
           Its cell is `flex-1 min-w-0`, so the box elides into a DEFINITE
           width (design-system E1): a cell sized from its own text left
           WebKit cutting the path's head with no ellipsis (#868). */}
-      <div className="octo-filehead flex items-center gap-2 border-b border-octo-hairline pb-1.5">
+      <div className="octo-filehead flex h-10 items-center gap-2 pl-3 pr-1.5">
         <span
-          className={`flex-none whitespace-nowrap font-mono text-[9px] font-semibold uppercase tracking-[0.2em] ${typeColor}`}
+          role="img"
+          aria-label={STATUS_WORD[status]}
+          title={STATUS_WORD[status]}
+          className={`flex h-[18px] w-[18px] flex-none items-center justify-center rounded-[4px] bg-octo-panel-2 font-mono text-[10px] ${statusColor}`}
         >
-          {typeLabel}
+          {STATUS_LETTER[status]}
         </span>
-        <span className="flex-none text-octo-hairline">·</span>
         <span
           title={file.filePath}
-          className="flex min-w-0 flex-1 font-mono text-[12.5px] text-octo-ivory"
+          className="flex min-w-0 flex-1 font-mono text-[12px] text-octo-ivory"
         >
           <MidTruncate text={file.filePath} tail={pathTail(file.filePath)} />
         </span>
+        <span className="octo-demote octo-demote-hunks font-mono text-[11px] text-octo-mute">{hunkLabel}</span>
+        {changedSinceViewed && (
+          <span
+            data-tour="review-file-changed"
+            title="This file changed after you marked it viewed"
+            className="octo-pop-in flex-none whitespace-nowrap rounded-control bg-octo-panel-2 px-[7px] py-[2px] text-[11.5px] text-octo-verdigris"
+          >
+            Changed since viewed
+          </span>
+        )}
         <button
+          type="button"
           onClick={onToggleCollapsed}
           aria-label={collapsed ? "Expand file" : "Collapse file"}
-          className="flex-none text-octo-mute transition-colors hover:text-octo-sage focus-visible:ring-1 focus-visible:ring-octo-brass"
+          aria-expanded={!collapsed}
+          title={collapsed ? "Expand file (Space)" : "Collapse file (Space)"}
+          className={`${ICON_BUTTON_CLASS} flex-none`}
         >
           <ChevronRight
-            size={11}
+            size={14}
+            aria-hidden
             className={collapsed ? "" : "rotate-90"}
             style={{
               transition: "transform var(--dur-quick) var(--ease-octo)",
             }}
           />
         </button>
-        <span className="octo-demote octo-demote-hunks font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute">
-          {file.hunks.length} hunk{file.hunks.length !== 1 ? "s" : ""}
-        </span>
-        {changedSinceViewed && (
-          <span
-            data-tour="review-file-changed"
-            title="This file changed after you marked it viewed"
-            className="octo-pop-in ml-auto flex-none whitespace-nowrap rounded border border-octo-hairline px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-verdigris"
-          >
-            changed since viewed
-          </span>
-        )}
         <button
+          type="button"
           data-tour="review-file-viewed"
           onClick={onToggleViewed}
-          className={`${changedSinceViewed ? "" : "ml-auto "}flex-none whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] focus-visible:ring-1 focus-visible:ring-octo-brass ${
-            viewed
-              ? "text-octo-verdigris"
-              : "text-octo-mute hover:text-octo-sage"
+          aria-pressed={viewed}
+          aria-label={viewed ? "Viewed" : "Mark as viewed"}
+          title={viewed ? "Viewed. Click to mark as not viewed (v)" : "Mark as viewed (v)"}
+          // The icon button's frame, with its own ink: verdigris once viewed.
+          className={`inline-flex h-7 w-7 flex-none items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
+            viewed ? "text-octo-verdigris" : "text-octo-mute hover:text-octo-ivory"
           }`}
         >
-          {viewed ? "✓ viewed" : "mark viewed"}
+          <Check size={15} aria-hidden />
         </button>
       </div>
 
@@ -186,27 +200,34 @@ export function FileDiffSection({
         className="grid transition-[grid-template-rows] duration-[var(--dur-standard)]"
         style={{ gridTemplateRows: collapsed ? "0fr" : "1fr" }}
       >
-        <div className="min-h-0 overflow-hidden">
-          {file.hunks.map((hunk, i) => (
-            <div key={i} data-tour="review-diff-hunk" className="mt-3">
+        {/* `overflow-clip` for the same reason as the card: the fold clips,
+            and the hunk headers inside still stick. */}
+        <div className="min-h-0 overflow-clip">
+          {file.hunks.map((hunk, i) => {
+            const range = fmtRange(hunk.header);
+            return (
+            <div key={i} data-tour="review-diff-hunk">
               {/* staged is always false here: the Review diff source is the
                   index→workdir (unstaged) diff, so an accepted hunk leaves this
                   view on refetch rather than dimming in place. Per-hunk staged
                   dimming needs the staged diff too — that's part of G4's staging
                   model. HunkRail keeps the `staged` prop as the ready hook. */}
               <HunkRail
-                range={fmtRange(hunk.header)}
+                range={range.label}
+                rangeTitle={range.title}
                 additions={hunk.additions}
                 deletions={hunk.deletions}
                 focused={focusedHunk === i}
                 staged={false}
                 readOnly={readOnly}
                 revertOnly={revertOnly}
+                whyOpen={whyHunk === i && !!whyDrawer}
                 onAccept={() => onAccept(i)}
                 onReject={() => onReject(i)}
                 onWhy={() => onWhy(i)}
                 onComment={onStartComment && (() => onStartComment(i))}
               />
+              {whyHunk === i && whyDrawer}
               <DiffLines
                 rows={hunk.rows}
                 filePath={file.filePath}
@@ -233,7 +254,8 @@ export function FileDiffSection({
                 />
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>
@@ -247,11 +269,26 @@ export function pathTail(path: string): number {
   return Math.max(12, base);
 }
 
-/** Convert a raw @@ header into a human-readable line range string. */
-function fmtRange(header: string): string {
+/** A hunk's range as its header shows it (spec §3.10, `Lines 11–17`): the
+ *  new side's lines, or the old side's for a hunk that only removes. The
+ *  title keeps both sides. Exported for tests. */
+export function fmtRange(header: string): { label: string; title: string } {
   const m = header.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-  if (!m) return header;
-  const oEnd = parseInt(m[1], 10) + (parseInt(m[2] || "1", 10) - 1);
-  const nEnd = parseInt(m[3], 10) + (parseInt(m[4] || "1", 10) - 1);
-  return `lines ${m[1]}–${oEnd} → ${m[3]}–${nEnd}`;
+  if (!m) return { label: header, title: header };
+  const span = (start: string, count: string | undefined) => {
+    const a = parseInt(start, 10);
+    const n = parseInt(count ?? "1", 10);
+    return { n, text: n <= 1 ? `${a}` : `${a}–${a + n - 1}` };
+  };
+  const oldSide = span(m[1], m[2]);
+  const newSide = span(m[3], m[4]);
+  const word = (s: { n: number; text: string }) => (s.n === 1 ? `Line ${s.text}` : `Lines ${s.text}`);
+  const label = newSide.n === 0 ? `${word(oldSide)} (removed)` : word(newSide);
+  const title =
+    oldSide.n === 0
+      ? `New lines ${newSide.text}`
+      : newSide.n === 0
+        ? `Removed lines ${oldSide.text}`
+        : `Lines ${oldSide.text} before, ${newSide.text} after`;
+  return { label, title };
 }

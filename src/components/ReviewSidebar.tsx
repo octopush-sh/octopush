@@ -3,10 +3,11 @@
  *
  * Unifies the two "what's in this workspace" surfaces that used to live apart
  * (Changes on the left, Files in the right companion) behind one Changes|Files
- * toggle, and — like the workspace rail — collapses to a slim icon strip when
- * the user wants the canvas to themselves. The active panel keeps its own
- * eyebrow actions; the tab switcher + collapse control are injected into that
- * eyebrow via `headerLeading`, so there's a single top bar, never two.
+ * toggle, and — like the workspace rail — folds to a slim icon strip when the
+ * user wants the canvas to themselves. Atelier, refined (#1352, spec §4.5):
+ * it sits on the canvas's ground, with no frame; its head is the small
+ * segmented control (`Changes · N` / `Files`) and the fold button, and the
+ * panel under it carries its own list, then (Changes) the commit card.
  *
  * On a narrow Review area (below AUTO_COLLAPSE_BELOW) it starts collapsed
  * whatever the stored preference, so the diff keeps its width; expanding it
@@ -15,11 +16,13 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { PanelLeftClose, PanelLeftOpen, FileDiff, FolderTree } from "lucide-react";
+import { PanelLeft, FileDiff, FolderTree } from "lucide-react";
 import { ChangesPanel } from "./ChangesPanel";
 import { CompanionFileTree } from "./CompanionFileTree";
 import { NO_LOCATE } from "../lib/locate";
 import { FadeSwap } from "./primitives/FadeSwap";
+import { FOCUS_RING, IconAction } from "./controls/Button";
+import { SegmentedControl } from "./controls/SegmentedControl";
 
 type Tab = "changes" | "files";
 
@@ -27,9 +30,10 @@ const COLLAPSE_KEY = "reviewSidebarCollapsed";
 const TAB_KEY = "reviewSidebarTab";
 const WIDTH_KEY = "reviewSidebarWidth";
 
-/** Drag-resize bounds for the expanded sidebar. Deep trees (Java packages,
- *  monorepos) need room; the canvas still keeps the majority of the window. */
-export const SIDEBAR_DEFAULT_WIDTH = 280;
+/** Drag-resize bounds for the expanded sidebar. 232px by default (spec
+ *  §4.5); deep trees (Java packages, monorepos) need room, so it widens to
+ *  640px, and the canvas still keeps the majority of the window. */
+export const SIDEBAR_DEFAULT_WIDTH = 232;
 export const SIDEBAR_MIN_WIDTH = 200;
 export const SIDEBAR_MAX_WIDTH = 640;
 /** The canvas always keeps at least this much room, whatever the stored
@@ -304,92 +308,53 @@ export function ReviewSidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileTree.registerLocate, tab, effectiveCollapsed, setTab, setOpen]);
 
-  // ── Collapsed strip — slim icons, mirrors the workspace rail ────
+  // ── Folded strip — slim icons, mirrors the workspace rail ───────
   if (effectiveCollapsed) {
     return (
       <div
         ref={rootRef}
         data-tour="review-sidebar"
         data-testid="review-sidebar-strip"
-        className="flex w-[44px] shrink-0 flex-col items-center gap-1 border-r border-octo-hairline bg-octo-panel py-2 transition-all duration-[220ms]"
+        className="flex w-[44px] shrink-0 flex-col items-center gap-1 transition-all duration-[var(--dur-quick)]"
       >
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-label="Expand changes & files"
-          title="Expand changes & files"
-          className="flex h-7 w-7 items-center justify-center rounded text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-        >
-          <PanelLeftOpen size={16} />
-        </button>
-        <div className="mt-1 h-px w-5 bg-octo-hairline" aria-hidden />
+        <IconAction icon={PanelLeft} label="Show the navigator" onClick={() => setOpen(true)} />
         <StripButton
           active={tab === "changes"}
           onClick={() => { setTab("changes"); setOpen(true); }}
-          label="Changes"
+          label={changedCount > 0 ? `Changes · ${changedCount}` : "Changes"}
           badge={changedCount > 0 ? changedCount : undefined}
         >
-          <FileDiff size={15} />
+          <FileDiff size={15} aria-hidden />
         </StripButton>
         <StripButton
           active={tab === "files"}
           onClick={() => { setTab("files"); setOpen(true); }}
           label="Files"
         >
-          <FolderTree size={15} />
+          <FolderTree size={15} aria-hidden />
         </StripButton>
       </div>
     );
   }
 
-  // ── Expanded — tab switcher + collapse injected into the panel eyebrow ──
+  // ── Open — the head (Changes | Files, fold) over the active panel ──
   // A narrow sidebar (the canvas keeps MIN_CANVAS_WIDTH, so the stored width
   // can be squeezed well below SIDEBAR_MIN_WIDTH) must never push the switcher
-  // past its own edge into the canvas toolbar: every level is min-w-0 and the
-  // tab labels truncate, leaving the icons (with tooltips) as the floor.
-  const headerLeading = (
-    <div className="flex min-w-0 items-center gap-2">
-      <button
-        type="button"
-        onClick={() => setOpen(false)}
-        aria-label="Collapse changes & files"
-        title="Collapse changes & files"
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-      >
-        <PanelLeftClose size={14} />
-      </button>
-      <div className="flex min-w-0 items-center overflow-hidden rounded-md border border-octo-hairline">
-        <TabButton
-          active={tab === "changes"}
-          onClick={() => setTab("changes")}
-          icon={<FileDiff size={12} />}
-          label="Changes"
-          badge={changedCount > 0 ? changedCount : undefined}
-        />
-        <TabButton
-          active={tab === "files"}
-          onClick={() => setTab("files")}
-          icon={<FolderTree size={12} />}
-          label="Files"
-          borderLeft
-        />
-      </div>
-    </div>
-  );
-
+  // past its own edge into the canvas toolbar: the head is min-w-0 and clips.
   return (
     <div
       ref={rootRef}
       data-tour="review-sidebar"
-      className={`relative flex shrink-0 flex-col border-r border-octo-hairline ${
-        // Animate collapse/expand, never the live drag — a transition on
+      className={`relative flex shrink-0 flex-col ${
+        // Animate fold/unfold, never the live drag — a transition on
         // width would make the edge lag behind the cursor.
-        resizing ? "" : "transition-all duration-[220ms]"
+        resizing ? "" : "transition-all duration-[var(--dur-quick)]"
       }`}
       style={{ width, maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH}px)` }}
       data-testid="review-sidebar"
     >
-      {/* Resize handle on the right edge — the mirror of the Companion's. */}
+      {/* Resize handle on the right edge, in the gap to the canvas — the
+          mirror of the Companion's. */}
       <div
         role="separator"
         aria-orientation="vertical"
@@ -402,10 +367,31 @@ export function ReviewSidebar({
         onMouseDown={startResize}
         onDoubleClick={resetWidth}
         onKeyDown={onResizeKeyDown}
-        className={`absolute -right-[2px] top-0 bottom-0 z-10 w-[4px] cursor-col-resize transition-colors hover:bg-octo-brass focus-visible:bg-octo-brass focus-visible:outline-none ${
+        className={`absolute -right-[8px] top-0 bottom-0 z-10 w-[4px] cursor-col-resize rounded-[2px] transition-colors duration-[var(--dur-quick)] hover:bg-octo-border-strong focus-visible:bg-octo-brass focus-visible:outline-none ${
           resizing ? "bg-octo-brass" : "bg-transparent"
         }`}
       />
+      <div className="flex h-8 min-w-0 shrink-0 items-center gap-1.5 overflow-hidden" data-testid="review-sidebar-head">
+        <div className="min-w-0 flex-1 overflow-hidden">
+          <SegmentedControl<Tab>
+            size="sm"
+            fill
+            ariaLabel="Navigator"
+            value={tab}
+            onChange={setTab}
+            options={[
+              {
+                value: "changes",
+                label: changedCount > 0 ? `Changes · ${changedCount}` : "Changes",
+                title: changedCount > 0 ? `Changes · ${changedCount} file${changedCount === 1 ? "" : "s"}` : "Changes",
+                icon: FileDiff,
+              },
+              { value: "files", label: "Files", title: "Files", icon: FolderTree },
+            ]}
+          />
+        </div>
+        <IconAction icon={PanelLeft} label="Fold the navigator" onClick={() => setOpen(false)} />
+      </div>
       <FadeSwap swapKey={tab} className="flex min-h-0 flex-1 flex-col">
         {tab === "changes" ? (
           <ChangesPanel
@@ -415,7 +401,6 @@ export function ReviewSidebar({
             onFileClick={onChangesFileClick}
             onChange={onChangesChange}
             registerFocusCommit={handleChildFocusRegister}
-            headerLeading={headerLeading}
           />
         ) : (
           <CompanionFileTree
@@ -425,7 +410,6 @@ export function ReviewSidebar({
             onFileClick={fileTree.onFileClick}
             activePath={fileTree.activePath}
             registerLocate={handleTreeLocateRegister}
-            headerLeading={headerLeading}
           />
         )}
       </FadeSwap>
@@ -435,43 +419,8 @@ export function ReviewSidebar({
 
 // ─── Controls ─────────────────────────────────────────────────────
 
-function TabButton({
-  icon,
-  label,
-  active,
-  onClick,
-  borderLeft,
-  badge,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  active: boolean;
-  onClick: () => void;
-  borderLeft?: boolean;
-  badge?: number;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={active}
-      title={label}
-      className={`flex min-w-0 items-center gap-1 whitespace-nowrap px-2 py-1 font-mono text-[10px] uppercase tracking-[0.08em] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass [&>svg]:shrink-0 ${
-        borderLeft ? "border-l border-octo-hairline " : ""
-      }${active ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"}`}
-      style={active ? { background: "var(--brass-ghost)" } : undefined}
-    >
-      {icon}
-      <span className="min-w-0 truncate">{label}</span>
-      {badge != null && (
-        <span className="shrink-0 rounded-full bg-[var(--brass-ghost)] px-1 text-[9px] tabular-nums text-octo-brass">
-          {badge}
-        </span>
-      )}
-    </button>
-  );
-}
-
+/** A folded strip's icon: the icon button, raised on `panel` (no brass) while
+ *  its panel is the open one; Changes carries its count. */
 function StripButton({
   children,
   active,
@@ -492,14 +441,15 @@ function StripButton({
       aria-pressed={active}
       aria-label={label}
       title={label}
-      className={`relative flex h-7 w-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-        active ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
+      className={`relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control transition-[color,background-color,box-shadow] duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${FOCUS_RING} ${
+        active
+          ? "bg-octo-panel text-octo-ivory shadow-[var(--lift-soft)]"
+          : "text-octo-mute hover:bg-octo-panel-2 hover:text-octo-ivory"
       }`}
-      style={active ? { background: "var(--brass-ghost)" } : undefined}
     >
       {children}
       {badge != null && (
-        <span className="absolute -right-0.5 -top-0.5 flex h-3 min-w-3 items-center justify-center rounded-full bg-octo-brass px-0.5 font-mono text-[8px] tabular-nums text-octo-onyx">
+        <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-[4px] bg-octo-panel-2 px-0.5 font-mono text-[9px] leading-none text-octo-ivory octo-tabular">
           {badge}
         </span>
       )}
