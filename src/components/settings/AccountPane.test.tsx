@@ -59,6 +59,35 @@ beforeEach(() => {
   getSyncStatus.mockReset().mockResolvedValue({ history: null, library: null });
 });
 
+describe("AccountPane — plan chip", () => {
+  it("sets Pro in ivory and Free in sage, through the chip's own prop", async () => {
+    setup("pro");
+    const { unmount } = render(<AccountPane />);
+    await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
+    const pro = screen.getByTestId("account-plan");
+    expect(pro).toHaveTextContent("Pro");
+    expect(pro).toHaveClass("text-octo-ivory");
+    expect(pro).not.toHaveClass("text-octo-sage");
+    unmount();
+
+    setup("free");
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
+    const free = screen.getByTestId("account-plan");
+    expect(free).toHaveTextContent("Free");
+    expect(free).toHaveClass("text-octo-sage");
+    expect(free).not.toHaveClass("text-octo-ivory");
+  });
+
+  it("adds no new sign-in copy: signed out, the row is the existing sentence and Sign in", async () => {
+    useAuthStore.setState({ status: { signedIn: false, email: null, name: null }, loaded: true });
+    render(<AccountPane />);
+    expect(screen.getByText("Sign-in opens your browser — create an account or sign in there, then return to Octopush.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(screen.queryByText("Not signed in")).toBeNull();
+  });
+});
+
 describe("AccountPane — Sync (opt-in)", () => {
   it("renders both toggles, off by default, with the exact copy", async () => {
     setup("pro");

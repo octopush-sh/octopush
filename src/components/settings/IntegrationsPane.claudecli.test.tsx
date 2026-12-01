@@ -68,7 +68,7 @@ describe("Claude Code card — CLI version", () => {
     expect(screen.queryByTestId("claude-cli-update")).not.toBeInTheDocument();
   });
 
-  it("draws Connect and Copy as ghost buttons, leaving the page's brass CTA to Jira's Save changes", async () => {
+  it("draws Connect and Copy as ghost buttons, leaving the page's one ink primary to Jira's Save changes", async () => {
     cliVersionMock.mockResolvedValue({ version: "2.1.316", floor: "2.1.314", belowFloor: false });
     const { container } = render(<IntegrationsPane />);
     const connect = await screen.findByRole("button", { name: "Reconnect to Claude Code" });
@@ -76,8 +76,9 @@ describe("Claude Code card — CLI version", () => {
     for (const btn of [connect, copy]) {
       expect(btn.className).toContain("border-octo-border-strong");
       expect(btn.className).not.toContain("border-octo-hairline");
-      expect(btn.className).toContain("text-octo-sage");
+      expect(btn.className).toContain("font-sans");
       expect(btn.className).not.toContain("text-octo-brass");
+      expect(btn.className).not.toContain("bg-octo-ink-fill");
     }
     expect(container.querySelector("button.text-octo-brass")).toBeNull();
   });

@@ -4,13 +4,14 @@ import { render } from "@testing-library/react";
 import { ShortcutsPane } from "./ShortcutsPane";
 
 describe("ShortcutsPane", () => {
-  it("renders the keybinding chips in mute, not brass", () => {
+  it("renders the keybindings as chips (mono on panel-2, no border), not brass", () => {
     const { container } = render(<ShortcutsPane />);
     const chips = Array.from(container.querySelectorAll("kbd"));
     expect(chips.length).toBeGreaterThan(10);
     for (const chip of chips) {
-      expect(chip.className).toContain("text-octo-mute");
-      expect(chip.className).not.toMatch(/brass/);
+      // Atelier, refined (#1352, spec §3.9): a key binding is data.
+      expect(chip).toHaveClass("font-mono", "bg-octo-panel-2", "text-octo-sage", "rounded-control");
+      expect(chip.className).not.toMatch(/brass|(^|\s)border(\s|$)/);
     }
   });
 
