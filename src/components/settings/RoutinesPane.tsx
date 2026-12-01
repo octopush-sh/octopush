@@ -3,7 +3,11 @@
 // finished PR waiting." CRUD only; live status lives in Mission Control.
 import { useEffect, useMemo, useState } from "react";
 import { CalendarClock, Loader2, Pencil, Play, Plus, Power, Trash2 } from "lucide-react";
-import { PaneHeader, SectionTitle } from "./shared";
+import {
+  DIALOG_LABEL, PANE_SECTIONS, PaneHeader, ROW_HELP, ROW_INPUT, ROW_PAD, ROW_TITLE, SETTINGS_CARD, SectionTitle, SettingsCard,
+} from "./shared";
+import { Button, FOCUS_RING, buttonClass } from "../controls/Button";
+import { SegmentedControl } from "../controls/SegmentedControl";
 import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
 import { describeRoutinePhase, useRoutinesStore } from "../../stores/routinesStore";
@@ -104,18 +108,21 @@ export function RoutinesPane() {
     <>
       <PaneHeader
         title="Routines"
-        lead="Put a pipeline on a schedule — a review each morning, a dependency sweep every few hours. Routines fire while Octopush is running (a window missed while it was closed catches up on next launch); once a run starts it's detached, so the crew keeps going even if you quit."
+        lead="Crews that run on a schedule."
       />
 
-      <div className="space-y-6">
+      <div className={PANE_SECTIONS}>
+        <p className="-mt-2 text-[12.5px] leading-[1.55] text-octo-sage">
+          Put a pipeline on a schedule — a review each morning, a dependency sweep every few hours. Routines fire while Octopush is running (a window missed while it was closed catches up on next launch); once a run starts it's detached, so the crew keeps going even if you quit.
+        </p>
         {/* Upgrade banner (not a full replacement): a user who made routines
             while Pro then downgraded must still see and manage them. */}
         {!entitled && (
-          <div className="flex items-center gap-4 rounded-xl border border-octo-hairline bg-octo-panel px-5 py-4">
-            <CalendarClock size={20} className="shrink-0 text-octo-brass" aria-hidden />
+          <div className={`flex items-center gap-3.5 ${SETTINGS_CARD} px-3.5 py-3`}>
+            <CalendarClock size={18} className="shrink-0 text-octo-mute" aria-hidden />
             <div className="min-w-0 flex-1">
-              <p className="font-serif text-[14px] text-octo-ivory">Scheduled crews are a Pro craft.</p>
-              <p className="mt-0.5 text-[12px] leading-snug text-octo-sage">
+              <p className={ROW_TITLE}>Scheduled crews are a Pro craft.</p>
+              <p className={ROW_HELP}>
                 {routines.length > 0
                   ? "Your routines are paused until you upgrade — you can still manage them below."
                   : "Upgrade to let saved pipelines run themselves on a cadence you set."}
@@ -125,7 +132,7 @@ export function RoutinesPane() {
               type="button"
               onClick={() => void openUpgrade()}
               data-tour="routines-upsell-cta"
-              className="shrink-0 rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-1.5 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={buttonClass("ink")}
             >
               Put your crews on a schedule with Pro
             </button>
@@ -133,45 +140,34 @@ export function RoutinesPane() {
         )}
 
         {(entitled || routines.length > 0) && (
-          <>
-            <div className="flex items-center justify-between">
-              <SectionTitle>Your routines</SectionTitle>
-              {entitled && (
-                <button
-                  type="button"
-                  onClick={() => setEditing("new")}
-                  className="flex items-center gap-1.5 rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-ivory transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]"
-                >
-                  <Plus size={13} className="text-octo-brass" aria-hidden />
-                  Compose a routine
-                </button>
-              )}
-            </div>
+          <section>
+            <SectionTitle>Your routines</SectionTitle>
 
             <ClaudeLoginNote tourId={tourId("routines-login-expiry")} />
 
+            <SettingsCard>
             {routines.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-octo-hairline px-6 py-10 text-center text-[13px] text-octo-mute">
+              <p className={`${ROW_PAD} text-[12.5px] text-octo-mute`}>
                 No routines yet — compose one to put a pipeline on a schedule.
               </p>
             ) : (
-              <ul className="space-y-2">
+              <ul className="divide-y divide-octo-hairline-soft">
                 {routines.map((r) => (
                   <li
                     key={r.id}
-                    className="octo-rise-in flex items-center gap-3 rounded-lg border border-octo-hairline bg-octo-panel px-4 py-3"
+                    className={`octo-rise-in flex items-center gap-3 ${ROW_PAD}`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline gap-2">
-                        <span className="truncate font-serif text-[15px] text-octo-ivory">{r.name}</span>
+                        <span className={`truncate ${ROW_TITLE}`}>{r.name}</span>
                         {!r.enabled && (
-                          <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-                            paused
+                          <span className="shrink-0 text-[12px] text-octo-mute">
+                            Paused
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-octo-sage">
-                        <span className="text-octo-brass">{scheduleSummary(r.scheduleKind, r.scheduleSpec)}</span>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-octo-sage">
+                        <span className="text-octo-ivory">{scheduleSummary(r.scheduleKind, r.scheduleSpec)}</span>
                         <span>· {projectName(r.projectId)}</span>
                         <span>· {r.workspaceMode === "fresh" ? "fresh workspace" : "fixed workspace"}</span>
                         {r.fireCondition && <span title="This routine fires only when its condition command exits 0.">· conditional</span>}
@@ -183,13 +179,13 @@ export function RoutinesPane() {
                         <div
                           key={phaseById[r.id]}
                           data-tour="routines-run-now-phase"
-                          className="octo-fade-in mt-0.5 font-mono text-[10px] text-octo-sage"
+                          className="octo-fade-in mt-0.5 font-mono text-[11px] text-octo-sage"
                         >
                           {describeRoutinePhase(phaseById[r.id])}
                         </div>
                       ) : (
                         lastCheckLabel(r) && (
-                          <div className="mt-0.5 font-mono text-[10px] text-octo-mute">{lastCheckLabel(r)}</div>
+                          <div className="mt-0.5 font-mono text-[11px] text-octo-mute">{lastCheckLabel(r)}</div>
                         )
                       )}
                       {retiringById.has(r.id) && (
@@ -243,7 +239,15 @@ export function RoutinesPane() {
                 ))}
               </ul>
             )}
-          </>
+            {entitled && (
+              <div className={`flex items-center ${ROW_PAD}`}>
+                <Button variant="ghost" icon={Plus} onClick={() => setEditing("new")} className="ml-auto">
+                  Compose a routine
+                </Button>
+              </div>
+            )}
+            </SettingsCard>
+          </section>
         )}
       </div>
 
@@ -269,7 +273,7 @@ function RetirementLine({ notice, now, tour }: { notice: RoutineRetirementNotice
       data-testid="routine-model-retirement"
       data-phase={phase.kind}
       title={routineRetirementFix(notice)}
-      className={`octo-fade-in octo-tabular mt-0.5 font-mono text-[10px] ${phase.kind === "retired" ? "text-octo-rouge" : "text-octo-warning"}`}
+      className={`octo-fade-in octo-tabular mt-0.5 font-mono text-[11px] ${phase.kind === "retired" ? "text-octo-rouge" : "text-octo-warning"}`}
     >
       {retirementLine(retirement, phase, now, "this routine")}
     </div>
@@ -291,10 +295,12 @@ function IconButton({
   danger?: boolean;
   disabled?: boolean;
 }) {
+  // The spec's icon button (§3.8). An enabled routine's power icon is ivory,
+  // not brass: on is the switch's word, and brass stays for what is live now.
   const tone = danger
     ? "text-octo-mute hover:text-octo-rouge"
     : active
-      ? "text-octo-brass hover:text-octo-ivory"
+      ? "text-octo-ivory"
       : "text-octo-mute hover:text-octo-ivory";
   return (
     <button
@@ -303,7 +309,7 @@ function IconButton({
       aria-label={title}
       onClick={onClick}
       disabled={disabled}
-      className={`rounded p-1.5 transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent ${tone}`}
+      className={`inline-flex h-7 w-7 items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent ${FOCUS_RING} ${tone}`}
     >
       {children}
     </button>
@@ -391,12 +397,12 @@ function RoutineEditor({
 
   return (
     <ModalShell onClose={onClose} ariaLabel={routine ? "Edit routine" : "Compose a routine"} panelClassName="w-full max-w-[560px]">
-      <div className="flex max-h-[82vh] flex-col overflow-hidden rounded-xl border border-octo-hairline bg-octo-panel shadow-2xl">
-        <div className="border-b border-octo-hairline px-6 pt-5 pb-4">
-          <span className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
+      <div className="flex max-h-[82vh] flex-col overflow-hidden rounded-sheet border border-octo-border bg-octo-panel shadow-[var(--lift-float)]">
+        <div className="border-b border-octo-hairline-soft px-6 pb-4 pt-5">
+          <span className="octo-label">
             {routine ? "Edit routine" : "New routine"}
           </span>
-          <h2 className="mt-1 font-serif text-[18px] leading-tight text-octo-ivory">
+          <h2 className="mt-1 font-serif text-[22px] font-medium leading-tight text-octo-ivory">
             A pipeline, on a schedule.
           </h2>
         </div>
@@ -432,6 +438,7 @@ function RoutineEditor({
           <Field label="Schedule">
             <div className="flex flex-wrap items-center gap-2">
               <Segmented
+                ariaLabel="Schedule"
                 value={draft.scheduleKind}
                 options={
                   // Fresh routines fire ≤ once/day — offer Daily + Custom (single
@@ -455,7 +462,7 @@ function RoutineEditor({
                   value={draft.dailyTime}
                   onChange={(e) => set("dailyTime", e.target.value)}
                   aria-label="Daily time"
-                  className="rounded-md border border-octo-border-strong bg-octo-bg px-2 py-1.5 font-mono text-[12px] text-octo-ivory outline-none focus:border-octo-brass"
+                  className={`h-8 ${ROW_INPUT} font-mono text-[12px]`}
                 />
               )}
               {draft.scheduleKind === "interval" && (
@@ -466,9 +473,10 @@ function RoutineEditor({
                     value={draft.intervalValue}
                     onChange={(e) => set("intervalValue", e.target.value)}
                     aria-label="Interval amount"
-                    className="w-16 rounded-md border border-octo-border-strong bg-octo-bg px-2 py-1.5 font-mono text-[12px] text-octo-ivory outline-none focus:border-octo-brass"
+                    className={`h-8 w-16 ${ROW_INPUT} font-mono text-[12px]`}
                   />
                   <Segmented
+                    ariaLabel="Interval unit"
                     value={draft.intervalUnit}
                     options={[
                       { value: "minutes", label: "min" },
@@ -486,6 +494,7 @@ function RoutineEditor({
 
           <Field label="Workspace">
             <Segmented
+              ariaLabel="Workspace"
               value={draft.workspaceMode}
               options={[
                 { value: "fixed", label: "A fixed workspace" },
@@ -524,7 +533,7 @@ function RoutineEditor({
               onChange={(e) => set("task", e.target.value)}
               rows={3}
               placeholder="What should the crew do each run?"
-              className="w-full resize-none rounded-md border border-octo-border-strong bg-octo-bg px-3 py-2 text-[13px] leading-[1.5] text-octo-ivory outline-none focus:border-octo-brass placeholder:text-octo-mute"
+              className="w-full resize-none rounded-control border border-octo-border-strong bg-octo-onyx px-3 py-2 text-[13px] leading-[1.5] text-octo-ivory outline-none focus:border-octo-brass placeholder:text-octo-mute"
             />
           </Field>
 
@@ -547,22 +556,18 @@ function RoutineEditor({
             </div>
           </Field>
 
-          {error && <p className="font-mono text-[11px] text-octo-rouge">{error}</p>}
+          {error && <p className="text-[12px] text-octo-rouge">{error}</p>}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-octo-hairline px-6 py-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md px-3 py-1.5 text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory"
-          >
+        <div className="flex items-center justify-end gap-2 border-t border-octo-hairline-soft bg-octo-bg px-6 py-3">
+          <Button variant="quiet" onClick={onClose}>
             Cancel
-          </button>
+          </Button>
           <button
             type="button"
             onClick={() => void onSave()}
             disabled={saving}
-            className="rounded-md border border-octo-brass px-4 py-1.5 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] disabled:opacity-50"
+            className={buttonClass("ink", saving)}
           >
             {routine ? "Save the routine" : "Set it in motion"}
           </button>
@@ -575,7 +580,7 @@ function RoutineEditor({
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <label className="block">
-      <span className="mb-1.5 block font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">{label}</span>
+      <span className={`block ${DIALOG_LABEL}`}>{label}</span>
       {children}
     </label>
   );
@@ -602,7 +607,7 @@ function TextInput({
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
       spellCheck={mono ? false : undefined}
-      className={`w-full rounded-md border border-octo-border-strong bg-octo-bg px-3 py-1.5 text-octo-ivory outline-none focus:border-octo-brass placeholder:text-octo-mute ${
+      className={`h-8 w-full ${ROW_INPUT} ${
         mono ? "font-mono text-[12px]" : "text-[13px]"
       }`}
     />
@@ -613,27 +618,14 @@ function Segmented({
   value,
   options,
   onChange,
+  ariaLabel,
 }: {
   value: string;
   options: { value: string; label: string }[];
   onChange: (v: string) => void;
+  ariaLabel: string;
 }) {
-  return (
-    <div className="inline-flex overflow-hidden rounded-md border border-octo-hairline">
-      {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          onClick={() => onChange(o.value)}
-          className={`px-3 py-1.5 font-mono text-[11px] transition-colors duration-[180ms] ${
-            value === o.value ? "bg-[var(--brass-ghost)] text-octo-brass" : "text-octo-sage hover:text-octo-ivory"
-          }`}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
+  return <SegmentedControl size="sm" ariaLabel={ariaLabel} value={value} onChange={onChange} options={options} />;
 }
 
 // ISO weekday chips (1=Mon … 7=Sun), Monday-first.
@@ -744,14 +736,14 @@ function RecurringBuilder({
     : [...STEP_OPTIONS, { value: draft.recurStepMin, label: `${draft.recurStepMin} min` }];
 
   const timeInput =
-    "rounded-md border border-octo-border-strong bg-octo-bg px-2 py-1.5 font-mono text-[12px] text-octo-ivory outline-none focus:border-octo-brass";
+    `h-8 ${ROW_INPUT} font-mono text-[12px]`;
   // Local calendar date (not UTC) so a user at a negative offset can still pick
   // their own "today" for a one-shot.
   const now = new Date();
   const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 
   return (
-    <div className="octo-fade-in mt-3 space-y-3.5 rounded-md border border-octo-hairline bg-[var(--brass-faint)] p-3">
+    <div className="octo-fade-in mt-3 space-y-3.5 rounded-pop bg-octo-panel-2 p-3">
       {/* presets */}
       <div className="flex flex-wrap gap-1.5">
         {presets.map((p) => (
@@ -759,7 +751,7 @@ function RecurringBuilder({
             key={p.k}
             type="button"
             onClick={() => applyPreset(p.k)}
-            className="rounded-full border border-octo-hairline bg-octo-panel px-2.5 py-1 text-[11.5px] text-octo-sage transition-colors duration-200 hover:border-[var(--brass-quiet)] hover:text-octo-ivory"
+            className={`rounded-control border border-octo-border-strong bg-octo-panel px-2.5 py-1 text-[12px] text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING}`}
           >
             {p.label}
           </button>
@@ -777,10 +769,10 @@ function RecurringBuilder({
                 type="button"
                 aria-pressed={on}
                 onClick={() => toggleDay(day.v)}
-                className={`flex h-9 w-9 items-center justify-center rounded-md border font-mono text-[12px] transition-colors duration-200 ${
+                className={`flex h-8 w-8 items-center justify-center rounded-control border text-[12px] font-medium transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${FOCUS_RING} ${
                   on
-                    ? "border-[var(--brass-line)] bg-[var(--brass-ghost)] text-octo-brass"
-                    : "border-octo-hairline bg-octo-panel text-octo-mute hover:text-octo-ivory"
+                    ? "border-[var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-ivory"
+                    : "border-octo-border-strong bg-octo-panel text-octo-mute hover:text-octo-ivory"
                 }`}
               >
                 {day.lbl}
@@ -802,6 +794,7 @@ function RecurringBuilder({
       {/* times axis */}
       <div className="flex flex-wrap items-center gap-2">
         <Segmented
+          ariaLabel="Time"
           value={draft.recurTimeMode}
           options={freshOnce ? [{ value: "once", label: "Once" }] : [{ value: "once", label: "Once" }, { value: "window", label: "Window" }]}
           onChange={(v) => set("recurTimeMode", v as RoutineDraft["recurTimeMode"])}
@@ -830,15 +823,15 @@ function RecurringBuilder({
       </div>
 
       {/* live summary */}
-      <div className="rounded-md border border-octo-hairline border-l-2 border-l-octo-brass bg-octo-bg px-3 py-2.5">
-        <span className="mb-1 block font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">This routine runs</span>
-        <p className="font-serif text-[15px] leading-snug text-octo-ivory">{spec ? scheduleSummary("recurring", spec) : "—"}</p>
+      <div className="rounded-pop bg-octo-panel px-3 py-2.5">
+        <span className="octo-label mb-1 block">This routine runs</span>
+        <p className="text-[13.5px] font-medium leading-snug text-octo-ivory">{spec ? scheduleSummary("recurring", spec) : "—"}</p>
       </div>
 
       {/* next-runs preview */}
       <div>
-        <span className="mb-1.5 block font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Next runs</span>
-        <div className="divide-y divide-octo-hairline overflow-hidden rounded-md border border-octo-hairline">
+        <span className="octo-label mb-1.5 block">Next runs</span>
+        <div className="divide-y divide-octo-hairline-soft overflow-hidden rounded-pop bg-octo-panel">
           {runs.length === 0 ? (
             <div className="px-3 py-2 text-[12px] text-octo-mute">{spec ? "Nothing upcoming" : "Pick a day and time"}</div>
           ) : (
