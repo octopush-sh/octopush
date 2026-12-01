@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 // Hoist the mocks so they are available when the vi.mock factories run.
@@ -677,6 +677,120 @@ describe("ChangesPanel — the commit card (#1352)", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Commit regardless" }));
     await waitFor(() => expect(ipcMock.commitChanges).toHaveBeenLastCalledWith("/repo", "feat: x", "fp-c"));
     await waitFor(() => expect(ipcMock.pushBranch).toHaveBeenCalledWith("/repo"));
+  });
+
+  // Review of #1381: the push's guard scans everything the push sends, a
+  // scope of its own, so the commit's confirmation doesn't cover it. The
+  // push asks again (FEATURES.md says so); its guard is never bypassed.
+  it("Commit and push asks again at the push when the push's guard finds something too", async () => {
+    const finding = { file: "a.ts", line: 4, rule: "github-token", kind: "GitHub token", yours: false };
+    ipcMock.commitChanges
+      .mockRejectedValueOnce({ kind: "SecretsFound", message: "m", total: 1, partial: false, fingerprint: "fp-c", findings: [finding] })
+      .mockResolvedValueOnce("c0ffee1");
+    ipcMock.pushBranch
+      .mockRejectedValueOnce({ kind: "SecretsFound", message: "m", total: 1, partial: false, fingerprint: "fp-p", findings: [finding] })
+      .mockResolvedValueOnce("done");
+    ipcMock.findPrForBranch.mockResolvedValue(null);
+    render(<ChangesPanel projectPath="/repo" />);
+    await screen.findByText("a.ts");
+    await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: x");
+    await userEvent.click(screen.getByRole("button", { name: "More ways to commit" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Commit and push" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Commit regardless" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Push regardless" }));
+    await waitFor(() => expect(ipcMock.pushBranch).toHaveBeenLastCalledWith("/repo", "fp-p"));
+    // The commit's fingerprint never reaches the push.
+    expect(ipcMock.pushBranch).not.toHaveBeenCalledWith("/repo", "fp-c");
+    expect(ipcMock.pushBranch).toHaveBeenCalledTimes(2);
+  });
+
+  it("a held Commit and push left out pushes nothing", async () => {
+    ipcMock.commitChanges.mockRejectedValueOnce({ kind: "SecretsFound", message: "m", total: 1, partial: false, fingerprint: "fp-c", findings: [
+      { file: "a.ts", line: 4, rule: "github-token", kind: "GitHub token", yours: false },
+    ] });
+    const onFileClick = vi.fn();
+    render(<ChangesPanel projectPath="/repo" onFileClick={onFileClick} />);
+    await screen.findByText("a.ts");
+    await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: x");
+    await userEvent.click(screen.getByRole("button", { name: "More ways to commit" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Commit and push" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Leave it out" }));
+    expect(onFileClick).toHaveBeenCalledWith("a.ts");
+    expect(screen.queryByRole("button", { name: "Commit regardless" })).not.toBeInTheDocument();
+    // Let anything still queued settle before asserting nothing was sent.
+    await act(async () => {});
+    expect(ipcMock.commitChanges).toHaveBeenCalledTimes(1);
+    expect(ipcMock.pushBranch).not.toHaveBeenCalled();
+  });
+
+  it("Amend and push can't run when the last commit is pushed: it says why, and a pick does nothing", async () => {
+    ipcMock.getLastCommit.mockResolvedValue({ shortSha: "a3f12c8", subject: "fix: bug", body: "" });
+    render(<ChangesPanel projectPath="/repo" />);
+    await screen.findByText("a.ts");
+    await userEvent.click(screen.getByLabelText(/amend last commit/i));
+    await screen.findByDisplayValue("fix: bug");
+    await userEvent.click(screen.getByRole("button", { name: "More ways to commit" }));
+    const item = screen.getByRole("menuitem", { name: "Amend and push" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    expect(item).toHaveAccessibleDescription("The last commit is pushed: git would refuse to push the amend.");
+    expect(item).toHaveFocus();
+    await userEvent.click(item);
+    expect(ipcMock.amendCommit).not.toHaveBeenCalled();
+    expect(ipcMock.pushBranch).not.toHaveBeenCalled();
+  });
+
+  it("Amend and push runs while the last commit is still local", async () => {
+    ipcMock.getGitStatus.mockResolvedValue({ ...STATUS, ahead: 1 });
+    ipcMock.getLastCommit.mockResolvedValue({ shortSha: "a3f12c8", subject: "fix: bug", body: "" });
+    ipcMock.amendCommit.mockResolvedValue("b4c5d6e");
+    ipcMock.pushBranch.mockResolvedValue("done");
+    ipcMock.findPrForBranch.mockResolvedValue(null);
+    render(<ChangesPanel projectPath="/repo" />);
+    await screen.findByText("a.ts");
+    await userEvent.click(screen.getByLabelText(/amend last commit/i));
+    await screen.findByDisplayValue("fix: bug");
+    await userEvent.click(screen.getByRole("button", { name: "More ways to commit" }));
+    const item = screen.getByRole("menuitem", { name: "Amend and push" });
+    expect(item).not.toHaveAttribute("aria-disabled");
+    await userEvent.click(item);
+    await waitFor(() => expect(ipcMock.pushBranch).toHaveBeenCalledWith("/repo"));
+    expect(ipcMock.amendCommit).toHaveBeenCalledWith("/repo", "fix: bug");
+  });
+
+  it("Commit and push waits while a push is running", async () => {
+    ipcMock.getGitStatus.mockResolvedValue({ ...STATUS, ahead: 1 });
+    let finishPush: (v: string) => void = () => {};
+    ipcMock.pushBranch.mockReturnValueOnce(new Promise<string>((r) => { finishPush = r; }));
+    ipcMock.findPrForBranch.mockResolvedValue(null);
+    render(<ChangesPanel projectPath="/repo" />);
+    await screen.findByText("a.ts");
+    await userEvent.click(screen.getByRole("button", { name: "Push 1 commit" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: x");
+    await userEvent.click(screen.getByRole("button", { name: "More ways to commit" }));
+    const item = screen.getByRole("menuitem", { name: "Commit and push" });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    expect(item).toHaveAccessibleDescription("Pushing…");
+    await userEvent.click(item);
+    expect(ipcMock.commitChanges).not.toHaveBeenCalled();
+    expect(ipcMock.pushBranch).toHaveBeenCalledTimes(1);
+    await act(async () => finishPush("done"));
+  });
+
+  it("the menu hands focus back to the chevron on Escape, and fits a narrow navigator", async () => {
+    render(<ChangesPanel projectPath="/repo" />);
+    await screen.findByText("a.ts");
+    await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: x");
+    const chevron = screen.getByRole("button", { name: "More ways to commit" });
+    await userEvent.click(chevron);
+    const menu = screen.getByRole("menu", { name: "More ways to commit" });
+    expect(screen.getByRole("menuitem", { name: "Commit and push" })).toHaveFocus();
+    // 224px where there is room; never wider than the commit row it hangs from
+    // (the navigator's 200px minimum), anchored at the chevron's edge.
+    expect(menu).toHaveClass("w-56", "max-w-full", "right-0");
+    expect(menu.parentElement).toContainElement(chevron);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(chevron).toHaveFocus();
   });
 
   it("Push is the ghost casting with the ahead count in its name; Fetch and Pull are quiet", async () => {

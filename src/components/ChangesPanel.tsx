@@ -17,7 +17,7 @@
  * deliberately doesn't restate it.
  */
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback, useId, useRef } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -107,6 +107,13 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   const [secretHold, setSecretHold] = useState<{ action: "commit" | "push"; refusal: SecretRefusal; thenPush?: boolean } | null>(null);
   // The Commit button's chevron menu (Commit and push).
   const [commitMenu, setCommitMenu] = useState(false);
+  const commitMenuTrigger = useRef<HTMLButtonElement>(null);
+  // Closing the menu from inside it (a pick, Escape) hands focus back to the
+  // chevron, like the other menus; an outside click leaves focus where it went.
+  const closeCommitMenu = useCallback((refocus: boolean) => {
+    setCommitMenu(false);
+    if (refocus) commitMenuTrigger.current?.focus();
+  }, []);
   const [reconcile, setReconcile] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [resolvingPath, setResolvingPath] = useState<string | null>(null);
@@ -271,6 +278,8 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   async function handleCommitOrAmend(allowFindings?: string, thenPush = false) {
     const msg = commitMessage.trim();
     if (!msg || (!amend && staged.length === 0)) return;
+    // The menu says why; a pick that raced a push starting changes nothing.
+    if (thenPush && commitThenPushReason) return;
     setCommitting(true);
     let committed = false;
     try {
@@ -467,6 +476,14 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
       ? "Nothing to publish — make a commit first."
       : `Push ${ahead} commit${ahead !== 1 ? "s" : ""} to origin`;
   const commitThenPushLabel = `${amend ? "Amend" : "Commit"} and ${hasUpstream ? "push" : "publish"}`;
+  // Commit and push can't push now: a push is running, or the amend rewrites
+  // a commit origin already has, which git refuses without a force (and
+  // Octopush never forces).
+  const commitThenPushReason = pushing
+    ? "Pushing…"
+    : amend && hasUpstream && ahead === 0
+      ? "The last commit is pushed: git would refuse to push the amend."
+      : null;
 
   return (
     <aside aria-label="Changes" className="flex h-full w-full min-w-0 flex-col overflow-hidden">
@@ -688,6 +705,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
             {committing ? "Committing…" : amend ? "Amend" : "Commit"}
           </Button>
           <Button
+            ref={commitMenuTrigger}
             variant="ink"
             onClick={() => setCommitMenu((v) => !v)}
             disabledReason={commitReason}
@@ -702,11 +720,12 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
           {commitMenu && (
             <CommitMenu
               label={commitThenPushLabel}
+              disabledReason={commitThenPushReason}
               onPick={() => {
-                setCommitMenu(false);
+                closeCommitMenu(true);
                 void handleCommitOrAmend(undefined, true);
               }}
-              onDismiss={() => setCommitMenu(false)}
+              onDismiss={closeCommitMenu}
             />
           )}
         </div>
@@ -839,21 +858,36 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
 }
 
 /** Commit's chevron menu: one more way to commit (and push). It opens above
- *  the button, closes on a pick, Escape or a click outside. */
-function CommitMenu({ label, onPick, onDismiss }: { label: string; onPick: () => void; onDismiss: () => void }) {
+ *  the button, at most as wide as the commit row so a narrow navigator never
+ *  clips it, and closes on a pick, Escape or a click outside. With
+ *  `disabledReason` its item stays focusable and says why it can't run. */
+function CommitMenu({
+  label,
+  disabledReason,
+  onPick,
+  onDismiss,
+}: {
+  label: string;
+  disabledReason: string | null;
+  onPick: () => void;
+  /** `refocus`: closed from inside the menu (Escape), so focus goes back to
+   *  the chevron. */
+  onDismiss: (refocus: boolean) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
+  const reasonId = useId();
   useEffect(() => {
     ref.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (target && ref.current?.parentElement?.contains(target)) return;
-      onDismiss();
+      onDismiss(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      onDismiss();
+      onDismiss(true);
     };
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
@@ -867,17 +901,30 @@ function CommitMenu({ label, onPick, onDismiss }: { label: string; onPick: () =>
       ref={ref}
       role="menu"
       aria-label="More ways to commit"
-      className={`octo-menu-enter absolute bottom-full right-0 z-30 mb-1.5 w-56 rounded-pop border border-octo-hairline p-1 ${LIFTED_GROUND}`}
+      className={`octo-menu-enter absolute bottom-full right-0 z-30 mb-1.5 w-56 max-w-full rounded-pop border border-octo-hairline p-1 ${LIFTED_GROUND}`}
       style={{ transformOrigin: "bottom right" }}
     >
       <button
         type="button"
         role="menuitem"
-        onClick={onPick}
-        className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-[12.5px] text-octo-ivory transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
+        aria-label={label}
+        aria-disabled={disabledReason ? true : undefined}
+        aria-describedby={disabledReason ? reasonId : undefined}
+        title={disabledReason ?? undefined}
+        onClick={disabledReason ? undefined : onPick}
+        className={`flex min-h-7 w-full items-start gap-2 rounded-control px-2 py-1.5 text-left text-[12.5px] transition-colors duration-[var(--dur-quick)] focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass ${
+          disabledReason ? "cursor-default text-octo-mute" : "text-octo-ivory hover:bg-octo-panel-2 focus-visible:bg-octo-panel-2"
+        }`}
       >
-        <ArrowUp size={14} aria-hidden className="text-octo-mute" />
-        {label}
+        <ArrowUp size={14} aria-hidden className="mt-px shrink-0 text-octo-mute" />
+        <span className="min-w-0">
+          <span className="block">{label}</span>
+          {disabledReason && (
+            <span id={reasonId} className="mt-0.5 block text-[11.5px] leading-[1.4] text-octo-mute">
+              {disabledReason}
+            </span>
+          )}
+        </span>
       </button>
     </div>
   );
