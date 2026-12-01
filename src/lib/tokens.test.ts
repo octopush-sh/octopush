@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { tokens, fonts, ease, dur, stateInks, vellumInks, radius, bars } from "./tokens";
+import { tokens, fonts, ease, dur, stateInks, vellumInks, radius, bars, terminalPad, terminalFaces } from "./tokens";
+import { SESSION_HEADER_PX } from "./sessionHeader";
 
 describe("design tokens — Onyx & Brass", () => {
   it("exports the canonical color tokens with spec hex values", () => {
@@ -63,6 +64,43 @@ describe("Atelier, refined tokens (#1352) mirror styles.css", () => {
     }
     expect(radius.control).toBe("6px");
     expect(Object.values(radius).map((v) => parseInt(v, 10))).toEqual([6, 8, 10, 12, 14]);
+  });
+
+  it("declares the terminal's padding for each density, and the session header's line", async () => {
+    const src = await css();
+    for (const d of ["compact", "comfortable", "roomy"] as const) {
+      expect(declared(src, `--terminal-pad-y-${d}`), d).toBe(terminalPad[d].y);
+      expect(declared(src, `--terminal-pad-x-${d}`), d).toBe(terminalPad[d].x);
+    }
+    expect(declared(src, "--session-header-h")).toBe(terminalPad.sessionHeader);
+    expect(parseInt(terminalPad.sessionHeader, 10)).toBe(SESSION_HEADER_PX);
+    // Roomier is roomier, on both axes.
+    const px = (v: string) => parseInt(v, 10);
+    expect(px(terminalPad.compact.y)).toBeLessThan(px(terminalPad.comfortable.y));
+    expect(px(terminalPad.comfortable.x)).toBeLessThan(px(terminalPad.roomy.x));
+  });
+
+  it("declares each terminal face as a token, first in it the face the setting names", async () => {
+    const src = await css();
+    for (const [key, name] of Object.entries(terminalFaces)) {
+      const value = declared(src, `--font-face-${key}`);
+      expect(value, key).toBeDefined();
+      expect(value!.split(",")[0].trim().replace(/"/g, ""), key).toBe(name);
+    }
+    // SF Mono reaches the system face through ui-monospace.
+    expect(declared(src, "--font-face-sf-mono")).toBe('"SF Mono", ui-monospace');
+  });
+
+  it("writes no font family into the terminal options' code: the faces are tokens", async () => {
+    // @ts-expect-error node:fs is untyped in this project
+    const fs = await import("node:fs");
+    for (const file of ["src/lib/terminalOptions.ts", "src/components/settings/TerminalOptions.tsx"]) {
+      const code: string = fs.readFileSync(file, "utf8");
+      for (const name of Object.values(terminalFaces)) {
+        expect(code.includes(`"${name}"`) || code.includes(`'"${name}"`), `${file}: ${name}`).toBe(false);
+      }
+      expect(code, file).not.toMatch(/fontFamily:\s*["'`]/);
+    }
   });
 
   it("declares the window bar and the status bar heights", async () => {

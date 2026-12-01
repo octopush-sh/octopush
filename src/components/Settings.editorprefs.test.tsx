@@ -66,13 +66,15 @@ describe("Settings · Editor pane — font size stepper", () => {
     expect(screen.getByLabelText("Editor font size")).toHaveTextContent("12");
   });
 
-  it("clamps at both bounds and disables the buttons there", async () => {
+  it("clamps at both bounds and marks the buttons unavailable there, keeping them focusable", async () => {
     await renderEditorPane();
     act(() => useEditorPrefs.setState({ fontSize: FONT_MAX }));
-    expect(screen.getByRole("button", { name: "Increase" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Increase" })).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Increase" }));
+    expect(useEditorPrefs.getState().fontSize).toBe(FONT_MAX);
 
     act(() => useEditorPrefs.setState({ fontSize: FONT_MIN }));
-    expect(screen.getByRole("button", { name: "Decrease" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Decrease" })).toHaveAttribute("aria-disabled", "true");
   });
 });
 

@@ -291,10 +291,36 @@ describe("Stepper", () => {
   it("clamps at min and steps value", () => {
     const onChange = vi.fn();
     render(<Stepper value={1} min={1} max={9} onChange={onChange} ariaLabel="Max loop-backs" />);
-    expect(screen.getByRole("button", { name: "Decrease" })).toBeDisabled();
+    const dec = screen.getByRole("button", { name: "Decrease" });
+    expect(dec).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(dec);
+    expect(onChange).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Increase" }));
     expect(onChange).toHaveBeenCalledWith(2);
     expect(screen.getByText("1")).toBeInTheDocument();
+  });
+
+  it("is a labelled group whose value is announced as it changes", () => {
+    const { rerender } = render(<Stepper value={3} onChange={() => {}} ariaLabel="Font size" />);
+    const group = screen.getByRole("group", { name: "Font size" });
+    const value = group.querySelector("output")!;
+    expect(value).toHaveAttribute("aria-live", "polite");
+    expect(value).toHaveTextContent("3");
+    rerender(<Stepper value={4} onChange={() => {}} ariaLabel="Font size" />);
+    expect(value).toHaveTextContent("4");
+  });
+
+  it("keeps the keyboard on a button that reaches its limit", () => {
+    let v = 8;
+    const { rerender } = render(<Stepper value={v} max={9} onChange={(n) => (v = n)} ariaLabel="Size" />);
+    const inc = screen.getByRole("button", { name: "Increase" });
+    inc.focus();
+    fireEvent.click(inc);
+    rerender(<Stepper value={v} max={9} onChange={(n) => (v = n)} ariaLabel="Size" />);
+    expect(v).toBe(9);
+    expect(inc).toHaveAttribute("aria-disabled", "true");
+    expect(inc).not.toBeDisabled();
+    expect(inc).toHaveFocus();
   });
 });
 
