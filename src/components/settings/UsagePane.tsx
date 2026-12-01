@@ -77,7 +77,7 @@ function surfaceColor(surface: string, chart: ChartColors): string {
 // lists are cards of rows split by the soft hairline, labels are sans and
 // figures mono. The skeleton is built from these same strings.
 const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
-const HEADLINE = "mt-5 grid grid-cols-2 gap-2.5 md:grid-cols-4";
+const HEADLINE = "mt-3 grid grid-cols-2 gap-2.5 md:grid-cols-4";
 const SECTION = "mt-[22px]";
 const MODE_GRID = "grid grid-cols-2 gap-2.5 md:grid-cols-4";
 const CARD_SHELL = "rounded-card border px-3.5 py-3 text-left shadow-[var(--lift-soft)]";
@@ -373,8 +373,13 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       />
 
       {/* ── Period · mode ── */}
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <Segments ariaLabel="Period" testId="usage-period" value={period} options={PERIODS} onChange={setPeriod} />
+        <Segments ariaLabel="Mode" testId="usage-mode" value={mode} options={MODES} onChange={setMode} className="ml-auto" />
+      </div>
+      {/* The custom range and the status share one line under the bar, so
+          neither ever pushes the controls around. */}
+      <div className="mt-2 flex min-h-7 flex-wrap items-center gap-x-4 gap-y-2">
         {period === "custom" && (
           <div className="octo-fade-in flex items-center gap-2">
             <label htmlFor="usage-from" className="text-[12px] text-octo-sage">From</label>
@@ -402,12 +407,11 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           role="status"
           data-testid="usage-reading"
           aria-hidden={!reading}
-          className="font-mono text-[11px] text-octo-mute transition-opacity duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
+          className="ml-auto font-mono text-[11px] text-octo-mute transition-opacity duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
           style={{ opacity: reading ? 1 : 0 }}
         >
           reading the ledger…
         </span>
-        <Segments ariaLabel="Mode" testId="usage-mode" value={mode} options={MODES} onChange={setMode} className="ml-auto" />
       </div>
 
       {currentError && (

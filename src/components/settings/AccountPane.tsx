@@ -207,7 +207,7 @@ export function AccountPane() {
                 control={<Chip className={isPro ? "text-octo-ivory" : ""}>{isPro ? "Pro" : "Free"}</Chip>}
               />
               <div className={`flex flex-wrap items-center gap-2 ${ROW_PAD}`}>
-                <Button variant="quiet" onClick={() => void signOut()} className="hover:text-octo-rouge">
+                <Button variant="quiet" onClick={() => void signOut()} className="-ml-2.5 hover:text-octo-rouge">
                   Sign out of Octopush
                 </Button>
                 <Button variant="ghost" onClick={() => void openPortal()} className="ml-auto">
