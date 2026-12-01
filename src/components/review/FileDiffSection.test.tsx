@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, waitFor } from "@testing-library/react";
-import { FileDiffSection, pathTail } from "./FileDiffSection";
+import { FileDiffSection, fmtRange, pathTail } from "./FileDiffSection";
 import { parseFullDiff, type DiffFile } from "../../lib/diffParser";
 import { readable } from "../../test-utils/readable";
 
@@ -15,17 +15,61 @@ const file: DiffFile = {
 
 describe("FileDiffSection", () => {
   beforeEach(() => { readFileChecked.mockReset(); });
-  it("shows the file header with type + path", () => {
-    const { getByText } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
+  it("shows the file header with its status letter + path, as one card (spec §4.5)", () => {
+    const { getByText, getByRole, container } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
       onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
-    expect(getByText("MODIFIED")).toBeTruthy();
+    expect(getByRole("img", { name: "Modified" })).toHaveTextContent("M");
     expect(getByText("src/a.ts")).toBeTruthy();
+    const card = container.querySelector("[data-file-card]")!;
+    expect(card).toHaveClass("rounded-card", "border-octo-hairline-soft", "bg-octo-panel", "shadow-[var(--lift-soft)]");
+    // Clip, never hidden: a hidden card would be a scroll container, and the
+    // hunk headers inside would stop sticking to the diff.
+    expect(card).toHaveClass("overflow-clip");
+    expect(card).not.toHaveClass("overflow-hidden");
+    expect(container.querySelector("[data-collapsed]")!.firstElementChild).toHaveClass("overflow-clip", "min-w-0");
   });
-  it("sets MODIFIED in mute, like the hunk count — status is never brass (#398)", () => {
-    const { getByText } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
+  it("sets M in mute, like the hunk count — status is never brass (#398); new is verdigris, deleted rouge", () => {
+    const { getByRole, rerender } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
       onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
-    expect(getByText("MODIFIED")).toHaveClass("font-mono", "text-octo-mute");
-    expect(getByText("MODIFIED")).not.toHaveClass("text-octo-brass");
+    expect(getByRole("img", { name: "Modified" })).toHaveClass("font-mono", "text-octo-mute");
+    expect(getByRole("img", { name: "Modified" })).not.toHaveClass("text-octo-brass");
+    for (const [changeType, name, letter, ink] of [["new", "New file", "N", "text-octo-verdigris"], ["deleted", "Deleted", "D", "text-octo-rouge"]] as const) {
+      rerender(<FileDiffSection file={{ ...file, changeType }} focusedHunk={-1} viewed={false} collapsed={false}
+        onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
+      expect(getByRole("img", { name })).toHaveTextContent(letter);
+      expect(getByRole("img", { name })).toHaveClass(ink);
+    }
+  });
+  it("Mark as viewed is an icon with a name and a title; once viewed it is pressed, in verdigris", () => {
+    const onToggleViewed = vi.fn();
+    const { getByRole, rerender } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
+      onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={onToggleViewed} onToggleCollapsed={()=>{}} />);
+    const mark = getByRole("button", { name: "Mark as viewed" });
+    expect(mark).toHaveAttribute("title", "Mark as viewed (v)");
+    expect(mark).toHaveAttribute("aria-pressed", "false");
+    expect(mark).toHaveAttribute("data-tour", "review-file-viewed");
+    mark.click();
+    expect(onToggleViewed).toHaveBeenCalled();
+    rerender(<FileDiffSection file={file} focusedHunk={-1} viewed collapsed={false}
+      onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={onToggleViewed} onToggleCollapsed={()=>{}} />);
+    const viewed = getByRole("button", { name: "Viewed" });
+    expect(viewed).toHaveAttribute("aria-pressed", "true");
+    expect(viewed).toHaveClass("text-octo-verdigris");
+  });
+  it("names the hunk's range as `Lines a–b`, keeping both sides in the title", () => {
+    expect(fmtRange("@@ -12,7 +12,9 @@ fn")).toEqual({ label: "Lines 12–20", title: "Lines 12–18 before, 12–20 after" });
+    expect(fmtRange("@@ -1 +1 @@")).toEqual({ label: "Line 1", title: "Line 1 before, 1 after" });
+    expect(fmtRange("@@ -0,0 +1,3 @@")).toEqual({ label: "Lines 1–3", title: "New lines 1–3" });
+    expect(fmtRange("@@ -5,2 +4,0 @@")).toEqual({ label: "Lines 5–6 (removed)", title: "Removed lines 5–6" });
+    expect(fmtRange("not a header")).toEqual({ label: "not a header", title: "not a header" });
+  });
+  it("draws the Why? drawer under the header of the hunk that asked, and marks it open", () => {
+    const { getByTestId, getByRole } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
+      whyHunk={0} whyDrawer={<div data-testid="why" />}
+      onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
+    const header = getByRole("button", { name: /why this change/i }).closest("[data-hunk-header]")!;
+    expect(header.nextElementSibling).toBe(getByTestId("why"));
+    expect(getByRole("button", { name: /why this change/i })).toHaveAttribute("aria-expanded", "true");
   });
   it("middle-truncates a long path with the file name pinned and the full path in its title", () => {
     const long = { ...file, filePath: "src-tauri/src/very/deep/module/sync.rs" };
@@ -89,12 +133,12 @@ describe("FileDiffSection", () => {
       onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
     expect(getByText("src-tauri/a.rs")).toHaveClass("octo-midtrunc-whole");
   });
-  it("keeps the meta whole: hunk count is a demotion rung, mark viewed never wraps", () => {
+  it("keeps the meta whole: hunk count is a demotion rung, mark viewed never shrinks", () => {
     const { getByText, container } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}
       onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
     expect(container.querySelector(".octo-filehead")).toBeTruthy();
     expect(getByText("1 hunk")).toHaveClass("octo-demote", "octo-demote-hunks");
-    expect(getByText("mark viewed")).toHaveClass("flex-none", "whitespace-nowrap");
+    expect(container.querySelector('[data-tour="review-file-viewed"]')).toHaveClass("flex-none");
   });
   it("pins at least the file name and its slash", () => {
     expect(pathTail("a/b.rs")).toBe(12);

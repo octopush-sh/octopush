@@ -3,6 +3,11 @@ import { useRolesStore } from "../../stores/rolesStore";
 import type { Role } from "../../lib/ipc";
 import { archetypes } from "./graph";
 import { iconForRole } from "../../lib/roleIcons";
+import { buttonClass, FOCUS_RING } from "../controls/Button";
+
+/** The palette's small icon button (fold, edit a role): 24px, mute,
+ *  `panel-2` and ivory under the pointer. */
+const SMALL_ICON_BUTTON = `flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-[color,background-color,opacity] duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`;
 
 export const ARCHETYPE_DND_MIME = "application/octopush-archetype";
 
@@ -34,7 +39,11 @@ function groupFor(role: string, environment: string, isBuiltin: boolean): GroupN
 
 /** The well of stage archetypes. Drag one onto the canvas, or click to drop it
  *  at the center. Built-in roles are marked with a lock; custom roles show a
- *  "custom" badge. Groups: Plan & design / Build / Review / Action / Your roles. */
+ *  "custom" badge. Groups: Plan & design / Build / Review / Action / Your roles.
+ *
+ *  Atelier, refined (#1352 PR 8): a small `panel` card floating on the
+ *  canvas, groups in the label voice, roles in sans; folded, a raised
+ *  "Stages" button. */
 export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Props) {
   const { roles, loaded } = useRolesStore();
   const all = archetypes();
@@ -46,10 +55,10 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
         aria-label="Show stage palette"
         title="Show stage palette"
         onClick={onToggle}
-        className="octo-fade-in flex items-center gap-1.5 rounded-lg border border-octo-hairline bg-octo-panel/95 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass backdrop-blur-sm transition-colors duration-[150ms] hover:bg-[var(--brass-ghost)]"
+        className={`octo-fade-in ${buttonClass("raised")}`}
       >
         Stages
-        <ChevronsUpDown size={11} strokeWidth={1.75} />
+        <ChevronsUpDown size={13} strokeWidth={1.75} aria-hidden className="text-octo-mute" />
       </button>
     );
   }
@@ -74,22 +83,22 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
   }
 
   return (
-    <div className="octo-fade-in flex w-[188px] flex-col gap-1 rounded-lg border border-octo-hairline bg-octo-panel/95 p-2 backdrop-blur-sm">
-      <div className="flex items-center justify-between px-1 pb-1">
-        <p className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">Stages</p>
+    <div className="octo-fade-in flex w-[188px] flex-col gap-0.5 rounded-pop border border-octo-hairline-soft bg-octo-panel p-1.5 shadow-[var(--lift-soft)]">
+      <div className="flex items-center justify-between pb-0.5 pl-2">
+        <p className="octo-label m-0">Stages</p>
         <button
           type="button"
           aria-label="Hide stage palette"
           title="Hide stage palette"
           onClick={onToggle}
-          className="flex h-5 w-5 items-center justify-center rounded-sm text-octo-mute transition-colors duration-[150ms] hover:text-octo-brass"
+          className={SMALL_ICON_BUTTON}
         >
-          <ChevronsDownUp size={11} strokeWidth={1.75} />
+          <ChevronsDownUp size={13} strokeWidth={1.75} aria-hidden />
         </button>
       </div>
 
       {!loaded && (
-        <p className="px-2 py-2 font-mono text-[10px] text-octo-mute">Loading roles…</p>
+        <p className="m-0 px-2 py-2 text-[12px] text-octo-mute">Loading roles…</p>
       )}
 
       {loaded && (
@@ -99,7 +108,7 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
             if (items.length === 0) return null;
             return (
               <div key={group}>
-                <p className="mb-0.5 mt-1.5 px-2 font-mono text-[8px] uppercase tracking-[0.22em] text-octo-mute first:mt-0">
+                <p className="octo-label m-0 mb-0.5 mt-2.5 px-2 first:mt-1">
                   {group}
                 </p>
                 {items.map((a) => {
@@ -117,23 +126,23 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
                           e.dataTransfer.effectAllowed = "move";
                         }}
                         onClick={() => onAdd(a.role)}
-                        className="flex min-w-0 flex-1 cursor-grab items-center gap-2 rounded-sm px-2 py-1.5 text-left transition-colors duration-[150ms] hover:bg-[var(--brass-ghost)] active:cursor-grabbing"
+                        className="flex h-7 min-w-0 flex-1 cursor-grab items-center gap-1.5 rounded-control px-2 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass active:cursor-grabbing"
                       >
-                        <span className="text-octo-sage transition-colors duration-[150ms] group-hover:text-octo-brass">
-                          <Icon size={13} strokeWidth={1.75} />
+                        <span className="text-octo-mute transition-colors duration-[var(--dur-quick)] group-hover:text-octo-ivory">
+                          <Icon size={14} strokeWidth={1.75} aria-hidden />
                         </span>
-                        <span className="min-w-0 flex-1 truncate font-serif text-[13px] text-octo-ivory">{a.label}</span>
+                        <span className="min-w-0 flex-1 truncate text-[13px] text-octo-ivory">{a.label}</span>
                         {isBuiltin ? (
                           <span className="shrink-0 text-octo-mute" title="Built-in role">
-                            <Lock size={9} strokeWidth={1.75} />
+                            <Lock size={10} strokeWidth={1.75} aria-label="Built-in role" />
                           </span>
                         ) : (
-                          <span className="shrink-0 font-mono text-[8px] text-octo-brass" title="Custom role">
+                          <span className="shrink-0 font-mono text-[10px] text-octo-mute" title="Custom role">
                             custom
                           </span>
                         )}
                         {a.canLoop && (
-                          <span className="ml-0 shrink-0 font-mono text-[9px] text-octo-mute" title="Can loop work back">
+                          <span className="ml-0 shrink-0 font-mono text-[11px] text-octo-mute" title="Can loop work back">
                             ⟲
                           </span>
                         )}
@@ -142,13 +151,14 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
                         <button
                           type="button"
                           title={isBuiltin ? "Fork & edit" : "Edit role"}
+                          aria-label={isBuiltin ? `Fork & edit ${a.label}` : `Edit ${a.label}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             onEditRole(role);
                           }}
-                          className="mr-1 shrink-0 rounded p-0.5 text-octo-mute opacity-0 transition-opacity duration-[150ms] group-hover:opacity-100 hover:text-octo-brass"
+                          className={`${SMALL_ICON_BUTTON} opacity-0 focus-visible:opacity-100 group-hover:opacity-100`}
                         >
-                          <Pencil size={12} strokeWidth={1.75} />
+                          <Pencil size={12} strokeWidth={1.75} aria-hidden />
                         </button>
                       )}
                     </div>
@@ -161,14 +171,14 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
       )}
 
       {/* New role button */}
-      <div className="mt-1 border-t border-octo-hairline pt-1">
+      <div className="mt-1 border-t border-octo-hairline-soft pt-1">
         <button
           type="button"
           onClick={onNewRole}
           title="Create a custom role"
-          className="flex w-full items-center gap-1.5 rounded-sm px-2 py-1.5 font-mono text-[10px] text-octo-mute transition-colors duration-[150ms] hover:text-octo-brass"
+          className={`flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-[12.5px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
         >
-          <Plus size={11} strokeWidth={1.75} />
+          <Plus size={14} strokeWidth={1.75} aria-hidden />
           New role
         </button>
       </div>

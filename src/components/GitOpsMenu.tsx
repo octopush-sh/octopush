@@ -1,6 +1,7 @@
 /**
- * GitOpsMenu — the quiet "Branches & more" menu in the ChangesPanel header
- * (G7 slices IV/V). One GitBranch icon button opens a MenuSurface with:
+ * GitOpsMenu — the quiet "Branches & more" menu on the commit card's bar
+ * (G7 slices IV/V; the `⋯` of Atelier, refined, #1352). One icon button opens
+ * a MenuSurface with:
  * current-branch header → local branch list (click to switch; the current
  * one is checked; a branch checked out in another workspace errors friendly
  * — workspaces are worktrees) → create branch → stash push / stash browser
@@ -11,7 +12,7 @@
  */
 
 import { useEffect, useState } from "react";
-import { Archive, ArchiveRestore, Check, Eraser, GitBranch, Loader2, Plus, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, Check, Eraser, Loader2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { StashInfo } from "../lib/ipc";
 import { formatRelTime } from "../lib/relTime";
@@ -21,6 +22,7 @@ import { MENU_DANGER, MENU_HEADER, MENU_ITEM, MENU_SEP } from "../lib/menuStyles
 import { ModalShell } from "./ModalShell";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FileNameDialog } from "./FileNameDialog";
+import { ICON_BUTTON_CLASS } from "./controls/Button";
 
 interface Props {
   projectPath: string;
@@ -132,11 +134,11 @@ export function GitOpsMenu({ projectPath, branch, dirty, untrackedCount, onChang
         onClick={(e) => void openMenu(e)}
         aria-haspopup="menu"
         aria-expanded={menuAt !== null}
-        title="Branches & more"
+        title="Branches, stashes and more"
         aria-label="Branches & more"
-        className="flex items-center justify-center rounded p-1 text-octo-sage transition-colors hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className={ICON_BUTTON_CLASS}
       >
-        {busy ? <Loader2 size={12} className="animate-spin" /> : <GitBranch size={12} />}
+        {busy ? <Loader2 size={15} aria-hidden className="animate-spin" /> : <MoreHorizontal size={15} aria-hidden />}
       </button>
 
       {menuAt && (

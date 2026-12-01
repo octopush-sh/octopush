@@ -12,6 +12,23 @@ describe("EmptyProjectState", () => {
     mockIsModalOpen.mockReturnValue(false);
   });
 
+  it("leaves an Escape another layer already handled alone (#1352)", () => {
+    const onDismiss = vi.fn();
+    render(<EmptyProjectState projectName="Test" onCreateWorkspace={vi.fn()} onDismiss={onDismiss} />);
+    // A layer that took the key first (a sheet over this screen) calls
+    // preventDefault in an earlier listener.
+    const takeIt = (e: KeyboardEvent) => e.preventDefault();
+    window.addEventListener("keydown", takeIt, true);
+    try {
+      fireEvent.keyDown(window, { key: "Escape", cancelable: true });
+    } finally {
+      window.removeEventListener("keydown", takeIt, true);
+    }
+    expect(onDismiss).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape", cancelable: true });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
   it("renders the 'pick another project from the rail' hint and no Switch project button", () => {
     render(<EmptyProjectState projectName="Test" onCreateWorkspace={vi.fn()} />);
     expect(screen.getByText(/pick another project from the rail/i)).toBeInTheDocument();

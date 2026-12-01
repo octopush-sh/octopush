@@ -59,33 +59,38 @@ describe("DiffView", () => {
     const collapsedOf = (c: HTMLElement, path: string) =>
       section(c, path).querySelector("[data-collapsed]")!.getAttribute("data-collapsed");
 
+    // The mark is an icon button: "Mark as viewed", then pressed and named
+    // "Viewed" once marked.
+    const markIn = (c: HTMLElement, path: string) =>
+      section(c, path).querySelector('[data-tour="review-file-viewed"]') as HTMLElement;
+
     it("drops the mark, expands the file and shows the chip when its hunks change", () => {
       const onViewedChange = vi.fn();
-      const { container, getByText, queryByText, rerender } = render(view([file("src/a.ts", "one")], "/w", onViewedChange));
-      fireEvent.click(getByText("mark viewed"));
-      expect(getByText("✓ viewed")).toBeTruthy();
+      const { container, getByRole, getByText, queryByText, rerender } = render(view([file("src/a.ts", "one")], "/w", onViewedChange));
+      fireEvent.click(getByRole("button", { name: "Mark as viewed" }));
+      expect(getByRole("button", { name: "Viewed" })).toHaveAttribute("aria-pressed", "true");
       expect(collapsedOf(container, "src/a.ts")).toBe("true");
 
       rerender(view([file("src/a.ts", "one", "two")], "/w", onViewedChange));
-      expect(queryByText("✓ viewed")).toBeNull();
-      expect(getByText("mark viewed")).toBeTruthy();
+      expect(markIn(container, "src/a.ts")).toHaveAttribute("aria-pressed", "false");
+      expect(markIn(container, "src/a.ts")).toHaveAccessibleName("Mark as viewed");
       expect(collapsedOf(container, "src/a.ts")).toBe("false");
-      expect(getByText("changed since viewed").getAttribute("title")).toBe(
+      expect(getByText("Changed since viewed").getAttribute("title")).toBe(
         "This file changed after you marked it viewed",
       );
       expect(onViewedChange).toHaveBeenLastCalledWith("src/a.ts", false);
 
       // Re-marking clears the chip.
-      fireEvent.click(getByText("mark viewed"));
-      expect(queryByText("changed since viewed")).toBeNull();
-      expect(getByText("✓ viewed")).toBeTruthy();
+      fireEvent.click(getByRole("button", { name: "Mark as viewed" }));
+      expect(queryByText("Changed since viewed")).toBeNull();
+      expect(markIn(container, "src/a.ts")).toHaveAttribute("aria-pressed", "true");
     });
 
     it("keeps marks on unchanged files across a refetch, and after a hunk leaves", () => {
-      const { container, getAllByText, queryByText, rerender } = render(
+      const { container, queryByText, rerender } = render(
         view([file("src/a.ts", "one", "two"), file("src/b.ts", "b")]),
       );
-      fireEvent.click(getAllByText("mark viewed")[0]);
+      fireEvent.click(markIn(container, "src/a.ts"));
       // A fresh array with the same content, then the same file minus an accepted hunk
       // (its header shifted) — neither is a new change.
       rerender(view([file("src/a.ts", "one", "two"), file("src/b.ts", "b", "b2")]));
@@ -93,18 +98,51 @@ describe("DiffView", () => {
         { ...file("src/a.ts"), hunks: [hunk("two", "@@ -3 +3 @@")] },
         file("src/b.ts", "b", "b2"),
       ]));
-      expect(section(container, "src/a.ts").textContent).toContain("✓ viewed");
+      expect(markIn(container, "src/a.ts")).toHaveAttribute("aria-pressed", "true");
+      expect(markIn(container, "src/a.ts")).toHaveAccessibleName("Viewed");
       expect(collapsedOf(container, "src/a.ts")).toBe("true");
-      expect(queryByText("changed since viewed")).toBeNull();
+      expect(queryByText("Changed since viewed")).toBeNull();
     });
 
     it("resets marks when the workspace changes", () => {
       const fs = [file("src/a.ts", "one")];
-      const { getByText, queryByText, rerender } = render(view(fs, "/w1"));
-      fireEvent.click(getByText("mark viewed"));
+      const { container, getByRole, queryByText, rerender } = render(view(fs, "/w1"));
+      fireEvent.click(getByRole("button", { name: "Mark as viewed" }));
       rerender(view(fs, "/w2"));
-      expect(queryByText("✓ viewed")).toBeNull();
-      expect(queryByText("changed since viewed")).toBeNull();
+      expect(markIn(container, "src/a.ts")).toHaveAttribute("aria-pressed", "false");
+      expect(queryByText("Changed since viewed")).toBeNull();
+    });
+  });
+  describe("loading and error (#1352)", () => {
+    const empty = (status?: "loading" | "error", onRetry = vi.fn()) => (
+      <DiffView files={[]} status={status} onRetry={onRetry} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />
+    );
+    it("shows the loading card with skeleton rows, never a spinner, in place of the empty state", () => {
+      const { getByTestId, getByText, queryByText, container } = render(empty("loading"));
+      const card = getByTestId("review-diff-loading");
+      expect(card).toHaveAttribute("aria-busy", "true");
+      expect(card).toHaveClass("rounded-card", "bg-octo-panel");
+      expect(getByText("Reading the diff…")).toHaveClass("octo-label");
+      expect(card.querySelectorAll("div[aria-hidden]").length).toBe(3);
+      expect(container.querySelector(".animate-spin")).toBeNull();
+      expect(queryByText("Nothing to review.")).toBeNull();
+    });
+    it("says git couldn't read the diff, and Read it again asks for it", () => {
+      const onRetry = vi.fn();
+      const { getByRole, getByText } = render(empty("error", onRetry));
+      expect(getByText("Couldn't read the diff")).toHaveClass("octo-label", "text-octo-rouge");
+      expect(getByText("Git didn't answer for this worktree.")).toBeInTheDocument();
+      const again = getByRole("button", { name: "Read it again" });
+      expect(again).toHaveAttribute("data-variant", "ghost");
+      fireEvent.click(again);
+      expect(onRetry).toHaveBeenCalled();
+    });
+    it("shows the files, not the status, once there are some", () => {
+      const { getByText, queryByTestId } = render(
+        <DiffView files={files} status="loading" workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />,
+      );
+      expect(getByText("src/a.ts")).toBeTruthy();
+      expect(queryByTestId("review-diff-loading")).toBeNull();
     });
   });
   describe("ask for a change (#956)", () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { MissionCreator } from "./MissionCreator";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { useCompanionPrefs } from "../stores/companionPrefsStore";
@@ -59,13 +59,13 @@ const mockWorkspace: Workspace = {
   fromBranch: null,
 };
 
-const TASK_PLACEHOLDER = /e\.g\. Add dark mode/i;
+const TASK_PLACEHOLDER = /What should this mission accomplish/i;
 
 // ─── Flow helpers (3 steps: Intent → Task & branch → Setup) ──────────
 
 /** Step 1 (Intent) → Step 2 (Task & branch). Default intent is `build`. */
 async function gotoTask() {
-  fireEvent.click(screen.getByText("Continue"));
+  fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
   return (await screen.findByPlaceholderText(TASK_PLACEHOLDER)) as HTMLInputElement;
 }
 
@@ -74,7 +74,7 @@ async function gotoTask() {
 async function beginMission() {
   const taskInput = screen.getByPlaceholderText(TASK_PLACEHOLDER);
   fireEvent.keyDown(taskInput, { key: "Enter" });
-  fireEvent.click(await screen.findByText("Begin the mission"));
+  fireEvent.click(await screen.findByRole("button", { name: /^Begin the mission/ }));
 }
 
 beforeEach(() => {
@@ -106,8 +106,8 @@ describe("MissionCreator · Share with new missions", () => {
     render(<MissionCreator projectId="proj-1" projectPath="/p" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
     await gotoTask();
     fireEvent.keyDown(screen.getByPlaceholderText(TASK_PLACEHOLDER), { key: "Enter" });
-    await screen.findByText("Begin the mission");
-    expect(screen.queryByText("SHARE WITH NEW MISSIONS")).not.toBeInTheDocument();
+    await screen.findByRole("button", { name: /^Begin the mission/ });
+    expect(screen.queryByText("Share with new missions")).not.toBeInTheDocument();
   });
 
   it("offers what the checkout has, all off, and saves the choice before the worktree is made", async () => {
@@ -134,9 +134,9 @@ describe("MissionCreator · Share with new missions", () => {
     );
     expect(copyText).toHaveTextContent("so agents in the mission can read it");
     expect(copyText).toHaveTextContent("Routines and workspaces created over MCP don't share.");
-    expect(screen.getByText("copied into the worktree, readable by the mission's agents")).toBeInTheDocument();
+    expect(screen.getByText("Copied into the worktree, readable by the mission's agents.")).toBeInTheDocument();
     fireEvent.click(link);
-    fireEvent.click(screen.getByText("Begin the mission"));
+    fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
     await waitFor(() => expect(mockCreate).toHaveBeenCalled());
     expect(ipcModule.ipc.setShareWithMissions).toHaveBeenCalledWith("proj-1", { link: ["node_modules"], copy: [] });
     expect(order).toEqual(["save", "create"]);
@@ -174,7 +174,7 @@ describe("MissionCreator · Share with new missions", () => {
     await gotoTask();
     fireEvent.keyDown(screen.getByPlaceholderText(TASK_PLACEHOLDER), { key: "Enter" });
     expect(await screen.findByRole("switch", { name: "Copy .env into new missions" })).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(screen.getByText("Begin the mission"));
+    fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
     await waitFor(() => expect(mockCreate).toHaveBeenCalled());
     expect(ipcModule.ipc.setShareWithMissions).not.toHaveBeenCalled();
   });
@@ -188,7 +188,7 @@ describe("MissionCreator · Share with new missions", () => {
     await gotoTask();
     fireEvent.keyDown(screen.getByPlaceholderText(TASK_PLACEHOLDER), { key: "Enter" });
     fireEvent.click(await screen.findByRole("switch", { name: "Copy .env into new missions" }));
-    fireEvent.click(screen.getByText("Begin the mission"));
+    fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
     expect(await screen.findByText(/Couldn't save what this project shares with new missions: db locked/)).toBeInTheDocument();
     expect(mockCreate).not.toHaveBeenCalled();
   });
@@ -209,7 +209,9 @@ describe("MissionCreator", () => {
       <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={onCancel} initialTask="Add dark mode" />,
     );
     await gotoTask();
-    fireEvent.click(await screen.findByLabelText("Close"));
+    const close = await screen.findByRole("button", { name: "Close · Esc" });
+    expect(close).toHaveAttribute("title", "Close · Esc");
+    fireEvent.click(close);
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
@@ -339,9 +341,12 @@ describe("MissionCreator", () => {
       );
       fireEvent.click(screen.getByText("Review the work"));
       await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-      // The Isolation disclosure shows the fixed read-only note, not the writer Listboxes.
-      fireEvent.click(screen.getByRole("button", { name: "Isolation" }));
-      expect(await screen.findByText(/Read-only\./)).toBeInTheDocument();
+      // A read-only intent shows one chip in place of the Git and Runs in facts.
+      const chip = screen.getByLabelText(/^Read-only/);
+      expect(chip).toHaveTextContent("Read-only");
+      expect(chip.getAttribute("title")).toMatch(/enforced by the sandbox rather than asked of the agent/);
+      expect(screen.queryByRole("button", { name: /^Git:/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Runs in:/ })).toBeNull();
       expect(screen.queryByText("Own worktree")).not.toBeInTheDocument();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
@@ -409,13 +414,20 @@ describe("MissionCreator", () => {
       openOnTest(onCreated);
       const card = screen.getByText("Test a ticket").closest("button")!;
       expect(card).toHaveAttribute("data-tour", "mission-intent-test");
-      expect(card).toHaveAttribute("aria-pressed", "true");
+      expect(card).toHaveAttribute("role", "radio");
+      expect(card).toHaveAttribute("aria-checked", "true");
       expect(card.textContent).toContain("6");
       await gotoTask();
       await screen.findByTitle(/^Base branch: origin\/ENG-42-sign-in/);
       expect(screen.getByLabelText("Branch name")).toHaveValue("test/ENG-42");
-      fireEvent.click(screen.getByRole("button", { name: "Isolation" }));
-      expect(await screen.findByText(/Runs locally, ships nothing\./)).toBeInTheDocument();
+      // The ticket the mission links shows under the task.
+      expect(screen.getByText("ENG-42")).toBeInTheDocument();
+      // Git reads "Ships nothing"; its popover says what that allows.
+      const ships = screen.getByRole("button", { name: "Git: Ships nothing" });
+      expect(ships).toHaveAttribute("data-tour", "mission-ships-nothing");
+      fireEvent.click(ships);
+      expect(await screen.findByText(/Octopush refuses the git pushes, pull requests/)).toBeInTheDocument();
+      fireEvent.click(ships);
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       const call = mockCreate.mock.calls[0];
@@ -503,13 +515,74 @@ describe("MissionCreator", () => {
       expect(mockCreate.mock.calls[0][8]).toBe("worktree");
     });
 
-    it("the Isolation disclosure is collapsed by default", async () => {
+    it("the Isolation disclosure is gone: From, Git and Runs in read at rest (#1352)", async () => {
       render(
         <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />,
       );
       await gotoTask();
-      const toggle = screen.getByRole("button", { name: "Isolation" });
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("button", { name: "Isolation" })).toBeNull();
+      expect(await screen.findByRole("button", { name: "From: main" })).toBeInTheDocument();
+      const git = screen.getByRole("button", { name: "Git: Own worktree" });
+      const exec = screen.getByRole("button", { name: "Runs in: this Mac" });
+      // Facts: a button with a dialog popover, each with its key in the label voice.
+      for (const f of [git, exec]) {
+        expect(f).toHaveAttribute("aria-haspopup", "dialog");
+        expect(f).toHaveAttribute("aria-expanded", "false");
+        expect(f.querySelector(".octo-label")).not.toBeNull();
+      }
+    });
+
+    it("Git → Ephemeral, chosen in its popover, goes to create", async () => {
+      const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+      vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+      render(
+        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />,
+      );
+      await gotoTask();
+      fireEvent.click(screen.getByRole("button", { name: "Git: Own worktree" }));
+      const list = screen.getByRole("radiogroup", { name: "Git isolation" });
+      expect(screen.getByRole("dialog", { name: "Git" })).toHaveClass("octo-menu-enter");
+      fireEvent.click(within(list).getByRole("radio", { name: /Ephemeral/ }));
+      expect(screen.queryByRole("radiogroup", { name: "Git isolation" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Git: Ephemeral" })).toHaveFocus();
+      await beginMission();
+      await waitFor(() => expect(mockCreate).toHaveBeenCalled());
+      expect(mockCreate.mock.calls[0][8]).toBe("ephemeral");
+      expect(mockCreate.mock.calls[0][9]).toBe("none");
+    });
+
+    it("Runs in → a sandbox goes to create; one fact's popover at a time", async () => {
+      const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+      vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+      render(
+        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />,
+      );
+      await gotoTask();
+      fireEvent.click(screen.getByRole("button", { name: "Git: Own worktree" }));
+      expect(screen.getByRole("radiogroup", { name: "Git isolation" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Runs in: this Mac" }));
+      expect(screen.queryByRole("radiogroup", { name: "Git isolation" })).toBeNull();
+      const list = screen.getByRole("radiogroup", { name: "Execution isolation" });
+      expect(within(list).getByRole("radio", { name: /this Mac/ })).toHaveAttribute("aria-checked", "true");
+      fireEvent.click(within(list).getByRole("radio", { name: /a sandbox/ }));
+      expect(screen.getByRole("button", { name: "Runs in: a sandbox" })).toBeInTheDocument();
+      await beginMission();
+      await waitFor(() => expect(mockCreate).toHaveBeenCalled());
+      expect(mockCreate.mock.calls[0][8]).toBe("worktree");
+      expect(mockCreate.mock.calls[0][9]).toBe("sandbox");
+    });
+
+    it("Escape closes an open fact's popover, not the sheet", async () => {
+      const onCancel = vi.fn();
+      render(
+        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={onCancel} initialTask="Add dark mode" />,
+      );
+      await gotoTask();
+      fireEvent.click(screen.getByRole("button", { name: "Runs in: this Mac" }));
+      expect(screen.getByRole("radiogroup", { name: "Execution isolation" })).toBeInTheDocument();
+      fireEvent.keyDown(document, { key: "Escape", cancelable: true, bubbles: true });
+      expect(screen.queryByRole("radiogroup", { name: "Execution isolation" })).toBeNull();
+      expect(onCancel).not.toHaveBeenCalled();
     });
   });
 
@@ -572,7 +645,7 @@ describe("MissionCreator", () => {
         <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Add dark mode" />,
       );
       await gotoTask();
-      expect(screen.getByText("What are you setting out to do?")).toBeInTheDocument();
+      expect(screen.getByText("Name the task and its branch")).toBeInTheDocument();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       expect(mockCreate.mock.calls[0][5]).toBe("");
@@ -806,7 +879,7 @@ describe("MissionCreator", () => {
       fireEvent.keyDown(taskInput, { key: "Enter" });
       const textarea = (await screen.findByPlaceholderText("npm install")) as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "" } });
-      fireEvent.click(screen.getByText("Begin the mission"));
+      fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       expect(useCompanionPrefs.getState().setupScriptByProject["proj-1"]).toBe("");
     });
@@ -818,7 +891,7 @@ describe("MissionCreator", () => {
       fireEvent.keyDown(taskInput, { key: "Enter" });
       const textarea = (await screen.findByPlaceholderText("npm install")) as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "pnpm install" } });
-      fireEvent.click(screen.getByText("Begin the mission"));
+      fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       expect(ipcModule.ipc.setProjectSetupScript).toHaveBeenCalledWith("proj-1", "pnpm install");
       // A changed template is confirmed to the user.
@@ -842,7 +915,7 @@ describe("MissionCreator", () => {
       render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Add dark mode" />);
       const taskInput = await gotoTask();
       fireEvent.keyDown(taskInput, { key: "Enter" });
-      fireEvent.click(await screen.findByText("Begin the mission"));
+      fireEvent.click(await screen.findByRole("button", { name: /^Begin the mission/ }));
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       await waitFor(() => expect(ipcModule.ipc.setProjectSetupScript).toHaveBeenCalled());
       await Promise.resolve();
@@ -857,7 +930,7 @@ describe("MissionCreator", () => {
       fireEvent.keyDown(taskInput, { key: "Enter" });
       const textarea = (await screen.findByPlaceholderText("npm install")) as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "make setup" } });
-      fireEvent.click(screen.getByText("Begin the mission"));
+      fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       await waitFor(() =>
         expect(mockPushToast).toHaveBeenCalledWith(
@@ -872,9 +945,9 @@ describe("MissionCreator", () => {
       await screen.findByTitle(/^Base branch: main/);
       fireEvent.keyDown(taskInput, { key: "Enter" });
       expect(await screen.findByText(/Runs in a setup terminal inside the new worktree/)).toBeInTheDocument();
-      expect(screen.getByText(/These commands run in a setup terminal/)).toBeInTheDocument();
+      expect(screen.getByText("Runs once in the new worktree. Remembered for this project.")).toBeInTheDocument();
 
-      fireEvent.click(screen.getByText("Back"));
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
       const branchInput = await screen.findByLabelText("Branch name");
       fireEvent.change(branchInput, { target: { value: "release/1.0" } });
       fireEvent.keyDown(screen.getByPlaceholderText(TASK_PLACEHOLDER), { key: "Enter" });
@@ -890,7 +963,7 @@ describe("MissionCreator", () => {
       fireEvent.keyDown(taskInput, { key: "Enter" });
       const textarea = (await screen.findByPlaceholderText("npm install")) as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "make setup" } });
-      fireEvent.click(screen.getByText("Begin the mission"));
+      fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
       await screen.findByText(/boom/);
       expect(useCompanionPrefs.getState().setupScriptByProject["proj-1"]).toBeUndefined();
     });
@@ -915,7 +988,9 @@ describe("MissionCreator", () => {
       expect(ipcModule.ipc.conductorSetupScript).toHaveBeenCalledWith("proj-1");
       const line = screen.getByText(CONDUCTOR_LINE);
       expect(line).toHaveAttribute("data-tour", "mission-setup-conductor");
-      expect(line.className).toContain("font-mono");
+      // A sans line in mute now (#1352: mono is for data, not sentences).
+      expect(line.className).not.toContain("font-mono");
+      expect(line.className).toContain("text-octo-mute");
       expect(line.className).toContain("octo-rise-in");
       // Only a prefill: nothing was created or saved.
       expect(mockCreate).not.toHaveBeenCalled();
@@ -993,7 +1068,7 @@ describe("MissionCreator", () => {
       expect(screen.getByText(CONDUCTOR_LINE)).toBeInTheDocument();
       fireEvent.change(textarea, { target: { value: "pnpm i" } });
       expect(screen.queryByText(CONDUCTOR_LINE)).toBeNull();
-      fireEvent.click(screen.getByText("Begin the mission"));
+      fireEvent.click(screen.getByRole("button", { name: /^Begin the mission/ }));
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       expect(ipcModule.ipc.setProjectSetupScript).toHaveBeenCalledWith("proj-1", "pnpm i");
     });
@@ -1004,10 +1079,10 @@ describe("MissionCreator", () => {
       render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
       expect(screen.getByText("What is this mission about?")).toBeInTheDocument();
       const taskInput = await gotoTask();
-      expect(screen.getByText("What are you setting out to do?")).toBeInTheDocument();
+      expect(screen.getByText("Name the task and its branch")).toBeInTheDocument();
       fireEvent.keyDown(taskInput, { key: "Enter" });
-      expect(await screen.findByText("How does it start?")).toBeInTheDocument();
-      expect(screen.getByText("Begin the mission")).toBeInTheDocument();
+      expect(await screen.findByText("Set it up")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Begin the mission/ })).toBeInTheDocument();
       // The setup copy mentions "skip" — only a Skip *button* is forbidden.
       expect(screen.queryByRole("button", { name: /skip/i })).toBeNull();
     });
@@ -1042,11 +1117,39 @@ describe("MissionCreator", () => {
       expect(onCancel).not.toHaveBeenCalled();
     });
 
-    it("renders the continue hint as a <kbd>Enter</kbd> with no return glyph", () => {
+    it("Continue is the ink button with its key in a mono <kbd> (spec §3.6: Continue ↵)", () => {
       render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
-      const kbd = screen.getByText("Enter");
-      expect(kbd.tagName).toBe("KBD");
-      expect(document.body.textContent).not.toContain("↵");
+      const cont = screen.getByRole("button", { name: /^Continue/ });
+      expect(cont).toHaveAttribute("data-variant", "ink");
+      const kbd = cont.querySelector("kbd")!;
+      expect(kbd).toHaveTextContent("↵");
+      expect(kbd).toHaveClass("font-mono");
+      // The footer's key hints, in mono at its left.
+      expect(screen.getByText("1–6 to choose · Esc to cancel")).toHaveClass("font-mono");
+    });
+
+    it("every ↵ in the sheet is a key hint inside a <kbd>, on all three steps", async () => {
+      render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
+      /** The text nodes holding a ↵, and the ones that sit outside a <kbd>. */
+      const returns = () => {
+        const sheet = screen.getByTestId("mission-sheet");
+        const walker = document.createTreeWalker(sheet, NodeFilter.SHOW_TEXT);
+        const found: Text[] = [];
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.textContent?.includes("↵")) found.push(n as Text);
+        return { found, loose: found.filter((t) => !t.parentElement?.closest("kbd")) };
+      };
+      let r = returns();
+      expect(r.found.length).toBeGreaterThan(0);
+      expect(r.loose).toEqual([]);
+      const task = await gotoTask();
+      r = returns();
+      expect(r.found.length).toBeGreaterThan(0);
+      expect(r.loose).toEqual([]);
+      fireEvent.keyDown(task, { key: "Enter" });
+      await screen.findByPlaceholderText("npm install");
+      r = returns();
+      expect(r.found.map((t) => t.textContent)).toContain("⌘↵");
+      expect(r.loose).toEqual([]);
     });
 
     it("Back buttons carry no arrow glyphs in their text", async () => {
@@ -1057,8 +1160,210 @@ describe("MissionCreator", () => {
       const taskInput = await gotoTask();
       screen.queryAllByRole("button", { name: /back/i }).forEach(noArrows); // step 2 Back
       fireEvent.keyDown(taskInput, { key: "Enter" });
-      await screen.findByText("Begin the mission");
+      await screen.findByRole("button", { name: /^Begin the mission/ });
       screen.queryAllByRole("button", { name: /back/i }).forEach(noArrows); // step 3 Back
     });
+  });
+});
+
+// ─── Atelier, refined (#1352, PR 10): the wizard sheet ───────────────
+
+describe("MissionCreator · the sheet (#1352)", () => {
+  function open(props: Partial<React.ComponentProps<typeof MissionCreator>> = {}) {
+    const onCancel = vi.fn();
+    render(
+      <MissionCreator projectId="proj-1" projectPath="/home/user/sample-shop" onCreated={vi.fn()} onCancel={onCancel} initialTask="Add dark mode" {...props} />,
+    );
+    return { onCancel };
+  }
+
+  it("is a ModalShell sheet: a named modal dialog, 14px, panel, lifted, its header and footer", () => {
+    open();
+    const dialog = screen.getByRole("dialog", { name: "A new mission" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveClass("octo-scrim");
+    const sheet = screen.getByTestId("mission-sheet");
+    expect(sheet).toHaveClass("rounded-sheet", "bg-octo-panel", "border-octo-hairline", "shadow-[var(--lift-float)]");
+    // The project as a chip, named after the folder when the store doesn't know it.
+    expect(within(sheet).getByText("sample-shop")).toBeInTheDocument();
+    // One serif headline.
+    const h = screen.getByRole("heading", { name: "What is this mission about?" });
+    expect(h).toHaveClass("font-serif", "text-[24px]");
+    expect(h).not.toHaveClass("italic");
+    expect(sheet.querySelector("footer")).toHaveClass("bg-octo-onyx");
+  });
+
+  it("never closes on an outside click, like a macOS sheet", () => {
+    const { onCancel } = open();
+    fireEvent.click(screen.getByRole("dialog", { name: "A new mission" }));
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("names the steps 1 Intent · 2 Task & branch · 3 Setup, the current one marked", async () => {
+    open({ initialTask: "" });
+    const steps = within(screen.getByRole("navigation", { name: "Steps" })).getAllByRole("button");
+    expect(steps.map((b) => b.textContent)).toEqual(["1Intent", "2Task & branch", "3Setup"]);
+    expect(steps[0]).toHaveAttribute("aria-current", "step");
+    expect(steps[0]).toHaveClass("text-octo-ivory");
+    // Setup waits for a task.
+    expect(steps[2]).toHaveAttribute("aria-disabled", "true");
+    expect(steps[2]).toHaveAttribute("title", "Name the task first");
+    fireEvent.click(steps[2]);
+    expect(screen.getByText("What is this mission about?")).toBeInTheDocument();
+    fireEvent.click(steps[1]);
+    await screen.findByPlaceholderText(TASK_PLACEHOLDER);
+    expect(steps[0]).toHaveClass("text-octo-sage");
+    expect(steps[1]).toHaveAttribute("aria-current", "step");
+    // Continue says why it waits.
+    const cont = screen.getByRole("button", { name: /^Continue/ });
+    expect(cont).toHaveAttribute("aria-disabled", "true");
+    expect(cont).toHaveAttribute("title", "Name the task first");
+  });
+
+  it("the intents are one radiogroup with one tab stop; the arrows move the choice and the focus", () => {
+    open();
+    const group = screen.getByRole("radiogroup", { name: "Intent" });
+    const cards = within(group).getAllByRole("radio");
+    expect(cards).toHaveLength(6);
+    expect(cards.filter((c) => c.tabIndex === 0)).toEqual([cards[0]]);
+    expect(cards[0]).toHaveClass("border-[var(--brass-dim)]", "bg-[var(--brass-ghost)]");
+    expect(cards[1]).toHaveClass("bg-octo-onyx", "border-octo-hairline-soft");
+    // The chosen card's icon turns brass; titles are sans, not serif.
+    expect(cards[0].querySelector("svg")).toHaveClass("text-octo-brass");
+    expect(within(cards[0]).getByText("Build something new").className).not.toMatch(/font-serif/);
+    cards[0].focus();
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByRole("radio", { name: /Fix something broken/ })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("radio", { name: /Fix something broken/ })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(screen.getByRole("radio", { name: /Probe a question/ })).toHaveFocus();
+  });
+
+  it("⌘↵ begins the mission from the setup step", async () => {
+    const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+    vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+    open();
+    const task = await gotoTask();
+    // Not from the task step: only Setup begins it.
+    fireEvent.keyDown(window, { key: "Enter", metaKey: true });
+    expect(mockCreate).not.toHaveBeenCalled();
+    fireEvent.keyDown(task, { key: "Enter" });
+    const begin = await screen.findByRole("button", { name: /^Begin the mission/ });
+    expect(begin).toHaveAttribute("data-variant", "ceremonial");
+    expect(begin.querySelector("kbd")).toHaveTextContent("⌘↵");
+    fireEvent.keyDown(await screen.findByPlaceholderText("npm install"), { key: "Enter", metaKey: true });
+    await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+  });
+
+  it("⌘↵ twice, or held, starts one create only", async () => {
+    let finish!: (ws: typeof mockWorkspace) => void;
+    const mockCreate = vi.fn(() => new Promise<typeof mockWorkspace>((r) => { finish = r; }));
+    vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+    open();
+    const task = await gotoTask();
+    fireEvent.keyDown(task, { key: "Enter" });
+    const field = await screen.findByPlaceholderText("npm install");
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true, repeat: true });
+    // A click on Begin while it runs doesn't start another either.
+    fireEvent.click(screen.getByRole("button", { name: /^Begin/ }));
+    await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      finish(mockWorkspace);
+    });
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("a held ⌘↵ (a key repeat) never begins the mission", async () => {
+    const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+    vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+    open();
+    const task = await gotoTask();
+    fireEvent.keyDown(task, { key: "Enter" });
+    const field = await screen.findByPlaceholderText("npm install");
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true, repeat: true });
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focus in the sheet across steps: each step's first field takes it", async () => {
+    open();
+    const sheet = screen.getByTestId("mission-sheet");
+    // Step 1: the chosen card.
+    expect(screen.getByRole("radio", { name: /Build something new/ })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    // While the body crossfades, the sheet holds the focus.
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    // Step 2: the Task field.
+    expect(await screen.findByPlaceholderText(TASK_PLACEHOLDER)).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    // Step 3: the setup script.
+    expect(await screen.findByPlaceholderText("npm install")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    expect(await screen.findByPlaceholderText(TASK_PLACEHOLDER)).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Build something new/ })).toHaveFocus());
+  });
+
+  it("the Ships nothing account is a scroll region the keyboard can reach", async () => {
+    open();
+    fireEvent.keyDown(window, { key: "6" });
+    await screen.findByPlaceholderText(TASK_PLACEHOLDER);
+    fireEvent.click(screen.getByRole("button", { name: "Git: Ships nothing" }));
+    const region = await screen.findByRole("region", { name: "What a mission that ships nothing allows" });
+    expect(region).toHaveAttribute("tabindex", "0");
+    expect(region).toHaveClass("overflow-y-auto");
+    expect(region).toHaveTextContent(/Octopush refuses the git pushes/);
+    region.focus();
+    expect(region).toHaveFocus();
+    // Focus inside the popover keeps it open.
+    expect(screen.getByRole("dialog", { name: "Runs locally, ships nothing" })).toBeInTheDocument();
+  });
+
+  it("shows the branch preview under the Branch field: the base and the worktree path", async () => {
+    open();
+    await gotoTask();
+    await screen.findByRole("button", { name: "From: main" });
+    const preview = screen.getByTestId("mission-branch-preview");
+    expect(preview).toHaveTextContent(/^from main · \/home\/user\/\.octopus-worktrees\/add-dark-mode-<id>$/);
+    expect(preview).toHaveClass("font-mono");
+  });
+
+  it("offers Start from a pull request as a link under the task", async () => {
+    open();
+    await gotoTask();
+    const link = screen.getByRole("button", { name: "Start from a pull request" });
+    expect(link).toHaveTextContent("Start from a pull request");
+    expect(link.className).not.toMatch(/font-mono/);
+  });
+
+  it("a failed create keeps the sheet and says why above the footer, with a way to copy it", async () => {
+    vi.mocked(useWorkspaceStore).mockReturnValue(vi.fn().mockRejectedValue(new Error("worktree busy")));
+    open();
+    await gotoTask();
+    await beginMission();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("worktree busy");
+    expect(alert.nextElementSibling?.tagName).toBe("FOOTER");
+    expect(within(alert).getByRole("button", { name: "Copy the error" })).toBeInTheDocument();
+    expect(screen.getByTestId("mission-sheet")).toBeInTheDocument();
+  });
+
+  it("the share list is switch rows, sans help under mono names (the toggle pills retired)", async () => {
+    vi.mocked(ipcModule.ipc.shareWithMissions).mockResolvedValue({
+      saved: { link: ["node_modules"], copy: [] },
+      available: { link: ["node_modules"], copy: [".env"] },
+    });
+    open();
+    const task = await gotoTask();
+    fireEvent.keyDown(task, { key: "Enter" });
+    const link = await screen.findByRole("switch", { name: "Link node_modules into new missions" });
+    expect(link).toHaveAttribute("aria-checked", "true");
+    expect(link.textContent).toBe("");
+    expect(screen.getByText("Share with new missions")).toHaveClass("octo-label");
+    expect(screen.getByText("node_modules")).toHaveClass("font-mono");
+    expect(screen.getByText("Linked: the main checkout's own folder.").className).not.toMatch(/font-mono/);
   });
 });

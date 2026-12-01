@@ -1,11 +1,18 @@
 // src/components/controls/SegmentedControl.tsx
-import { useRef, type KeyboardEvent } from "react";
+import { useRef, type KeyboardEvent, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { FOCUS_RING } from "./Button";
 
 export interface SegmentedOption<T extends string> {
   value: T;
-  label: string;
+  /** What the segment says. Usually a word; a node where part of it is a
+   *  demotion rung (Review's `Since base · 3 commits`). */
+  label: ReactNode;
+  /** The segment's accessible name, when its label doesn't say it all (an
+   *  icon-only segment, or a label whose count can shed). */
+  ariaLabel?: string;
+  /** The segment's own `data-tour` id. */
+  tour?: string;
   /** Classes for the chosen segment's ground and ink instead of the default
    *  `panel` + ivory (e.g. the substrate's state colours). The chosen edge
    *  and lift stay. */
@@ -140,6 +147,8 @@ export function SegmentedControl<T extends string>({
             tabIndex={i === stop ? 0 : -1}
             disabled={disabled}
             title={o.title}
+            aria-label={o.ariaLabel}
+            data-tour={o.tour}
             onClick={() => onChange(o.value)}
             className={segmentClass({ chosen: active, size, fill, activeClass: o.activeClass })}
           >

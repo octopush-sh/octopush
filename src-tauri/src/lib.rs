@@ -229,6 +229,7 @@ pub fn run() {
             commands::list_themes,
             // Projects
             commands::open_project,
+            commands::path_is_dir,
             commands::list_recent_projects,
             commands::create_project,
             commands::list_project_templates,

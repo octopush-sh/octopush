@@ -13,9 +13,10 @@ interface Props {
 }
 
 /**
- * Quiet icon control for the workspace creator's branch row: a small
- * GitPullRequest button that opens the house menu (MenuSurface chrome)
- * listing the repo's open pull requests via the GitHub CLI.
+ * The New mission sheet's "Start from a pull request" link (Atelier,
+ * refined, #1352: under the Task field, sans with the GitPullRequest icon). It
+ * opens the house menu (MenuSurface chrome) listing the repo's open pull
+ * requests via the GitHub CLI.
  *
  * The list is fetched lazily on open. A missing or unauthenticated `gh`
  * degrades to a quiet "GitHub CLI not available" line — starting from a
@@ -50,9 +51,10 @@ export function PrPicker({ projectPath, onPick }: Props) {
         aria-label="Start from a pull request"
         title="Start from a pull request"
         onClick={open}
-        className="inline-flex items-center rounded-sm text-octo-mute transition-colors duration-[220ms] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className="group/pr inline-flex items-center gap-1.5 rounded-control text-[12px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
       >
-        <GitPullRequest size={11} className="shrink-0" />
+        <GitPullRequest size={13} aria-hidden className="shrink-0 text-octo-mute transition-colors duration-[var(--dur-quick)] group-hover/pr:text-octo-brass" />
+        Start from a pull request
       </button>
       {menuAt && (
         <MenuSurface

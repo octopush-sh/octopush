@@ -355,3 +355,51 @@ describe("edge disconnect wiring", () => {
     expect(await screen.findByText(/2 stages · ready/)).toBeTruthy();
   });
 });
+
+describe("Atelier, refined (#1352 PR 8)", () => {
+  beforeEach(() => setArchetypes(SEED_ROLES_FOR_TEST));
+
+  it("puts the one primary, an ink Save, at the action bar's right edge, and says why it can't save", () => {
+    render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+    const save = screen.getByRole("button", { name: /Save pipeline/ });
+    expect(save).toHaveAttribute("data-variant", "ink");
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    expect(save).toHaveAttribute("title", "Name the pipeline to save it");
+    expect(save.parentElement!.lastElementChild).toBe(save);
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute("data-variant", "quiet");
+  });
+
+  it("never reads ready while Save waits: an unnamed crew says why beside it", () => {
+    const { unmount } = render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+    expect(screen.getByTestId("builder-save-reason")).toHaveTextContent("Name the pipeline to save it");
+    expect(screen.queryByText(/· ready/)).toBeNull();
+    expect(screen.getByText(/1 stage ·/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Pipeline name"), { target: { value: "Mine" } });
+    expect(screen.queryByTestId("builder-save-reason")).toBeNull();
+    expect(screen.getByText(/1 stage · ready/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Save pipeline/ })).not.toHaveAttribute("aria-disabled");
+    unmount();
+  });
+
+  it("draws nodes as small panel cards with sans names and the substrate as plain mono", () => {
+    const { container } = render(<PipelineBuilder pipeline={custom} onClose={vi.fn()} />);
+    const node = container.querySelector('p[title="Plan"]')!.closest(".rounded-pop")!;
+    expect(node).toHaveClass("bg-octo-panel", "border-octo-hairline-soft");
+    expect(node.querySelector(".font-serif")).toBeNull();
+    const sub = within(node as HTMLElement).getByText("api");
+    expect(sub.className).not.toMatch(/uppercase|bg-|rounded/);
+  });
+
+  it("folds the palette to a raised Stages button", () => {
+    render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText("Hide stage palette"));
+    const show = screen.getByLabelText("Show stage palette");
+    expect(show).toHaveClass("bg-octo-panel", "shadow-[var(--lift-soft)]", "rounded-control");
+    expect(show.className).not.toMatch(/uppercase|tracking-\[/);
+  });
+
+  it("keeps the connect hint off the pill shape", () => {
+    render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+    expect(screen.getByTestId("connect-hint").className).not.toContain("rounded-full");
+  });
+});

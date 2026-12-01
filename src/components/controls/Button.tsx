@@ -31,42 +31,51 @@ const FRAME =
   "inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-control border transition-[color,background-color,border-color,opacity] duration-[var(--dur-quick)] ease-[var(--ease-octo)]";
 
 const EVERYDAY = "h-7 gap-1.5 px-2.5 font-sans text-[12.5px] font-medium";
+/** The small everyday size (24px, sans 12): actions inside a 34px bar, such
+ *  as a diff hunk's header in Review (spec §3.10). */
+const EVERYDAY_SM = "h-6 gap-1 px-2 font-sans text-[12px] font-medium";
 const CEREMONIAL = "h-8 gap-2 px-3.5 font-serif text-[15.5px]";
 
-/** Each casting at rest (with its hover) and while it can't be used. */
+export type ButtonSize = "md" | "sm";
+
+/** Each casting at rest (with its hover) and while it can't be used, without
+ *  its size. */
 const SKIN: Record<ButtonVariant, { on: string; off: string }> = {
   ink: {
-    on: `${EVERYDAY} border-transparent bg-octo-ink-fill text-octo-ink-on hover:opacity-[0.88]`,
-    off: `${EVERYDAY} cursor-not-allowed border-transparent bg-octo-ink-fill text-octo-ink-on opacity-45`,
+    on: "border-transparent bg-octo-ink-fill text-octo-ink-on hover:opacity-[0.88]",
+    off: "cursor-not-allowed border-transparent bg-octo-ink-fill text-octo-ink-on opacity-45",
   },
   ghost: {
-    on: `${EVERYDAY} border-octo-border-strong text-octo-ivory hover:bg-octo-panel-2`,
-    off: `${EVERYDAY} cursor-not-allowed border-octo-border-strong text-octo-ivory opacity-45`,
+    on: "border-octo-border-strong text-octo-ivory hover:bg-octo-panel-2",
+    off: "cursor-not-allowed border-octo-border-strong text-octo-ivory opacity-45",
   },
   quiet: {
-    on: `${EVERYDAY} border-transparent text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory`,
-    off: `${EVERYDAY} cursor-not-allowed border-transparent text-octo-sage opacity-45`,
+    on: "border-transparent text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory",
+    off: "cursor-not-allowed border-transparent text-octo-sage opacity-45",
   },
   raised: {
-    on: `${EVERYDAY} border-octo-hairline-soft bg-octo-panel text-octo-ivory shadow-[var(--lift-soft)] hover:border-octo-border-strong`,
-    off: `${EVERYDAY} cursor-not-allowed border-octo-hairline-soft bg-octo-panel text-octo-ivory opacity-45`,
+    on: "border-octo-hairline-soft bg-octo-panel text-octo-ivory shadow-[var(--lift-soft)] hover:border-octo-border-strong",
+    off: "cursor-not-allowed border-octo-hairline-soft bg-octo-panel text-octo-ivory opacity-45",
   },
   // Disabled, the frame stays and the fill goes: no opacity on the whole
   // button, which read as the screen being off (#585).
   ceremonial: {
-    on: `${CEREMONIAL} border-[var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-ivory hover:border-octo-brass`,
-    off: `${CEREMONIAL} cursor-not-allowed border-octo-hairline bg-transparent text-octo-mute`,
+    on: "border-[var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-ivory hover:border-octo-brass",
+    off: "cursor-not-allowed border-octo-hairline bg-transparent text-octo-mute",
   },
 };
 
 /** The class list of a button casting, for an element that can't be a
- *  `<Button>` (an anchor, a label). */
-export function buttonClass(variant: ButtonVariant, off = false): string {
-  return `${FRAME} ${FOCUS_RING} ${off ? SKIN[variant].off : SKIN[variant].on}`;
+ *  `<Button>` (an anchor, a label). The ceremonial casting has one size. */
+export function buttonClass(variant: ButtonVariant, off = false, size: ButtonSize = "md"): string {
+  const box = variant === "ceremonial" ? CEREMONIAL : size === "sm" ? EVERYDAY_SM : EVERYDAY;
+  return `${FRAME} ${FOCUS_RING} ${box} ${off ? SKIN[variant].off : SKIN[variant].on}`;
 }
 
 export interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "type"> {
   variant?: ButtonVariant;
+  /** `md` (28px, the default) or `sm` (24px, sans 12) for a dense bar. */
+  size?: ButtonSize;
   /** A lucide icon before the label, 14px (15px on a ceremonial CTA). */
   icon?: LucideIcon;
   /** A key hint after the label (`↵`, `⌘↵`), in mono. */
@@ -81,7 +90,7 @@ export interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement
 }
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { variant = "quiet", icon: Icon, kbd, disabledReason, tour, type = "button", className = "", title, disabled, onClick, children, ...rest },
+  { variant = "quiet", size = "md", icon: Icon, kbd, disabledReason, tour, type = "button", className = "", title, disabled, onClick, children, ...rest },
   ref,
 ) {
   const off = !!disabled || !!disabledReason;
@@ -101,10 +110,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       title={disabledReason ?? title}
       aria-disabled={off || undefined}
       onClick={block}
-      className={`${buttonClass(variant, off)} ${className}`}
+      className={`${buttonClass(variant, off, size)} ${className}`}
       {...rest}
     >
-      {Icon && <Icon size={variant === "ceremonial" ? 15 : 14} aria-hidden className="shrink-0" />}
+      {Icon && <Icon size={variant === "ceremonial" ? 15 : size === "sm" ? 13 : 14} aria-hidden className="shrink-0" />}
       {children}
       {kbd && <kbd className="font-mono text-[10px] font-normal opacity-70">{kbd}</kbd>}
     </button>
