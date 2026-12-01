@@ -137,7 +137,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
     for (const li of items()) expect(li.tagName).toBe("LI");
   });
 
-  it("opens every item with a serif lead-in", () => {
+  it("opens every item with a lead-in in the ivory sans voice", () => {
     render(<PrivacyPane />);
     const leads = items().map((li) => li.firstElementChild as HTMLElement);
     for (const lead of leads) {

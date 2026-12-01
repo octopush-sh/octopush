@@ -10,7 +10,7 @@ import {
   ageLabel, currentWindows, hasReset, orderWindows, pctLabel, planTone, planWarning, rejectedLabel, resetLabel, toneClass,
   toneColor, windowName, windowTone,
 } from "../../lib/claudePlan";
-import { SectionTitle } from "./shared";
+import { SETTINGS_CARD, SectionTitle } from "./shared";
 
 /** Only the clock: ages and "reset since" stay true. New windows arrive
  *  through the store's `plan://updated` listener. */
@@ -28,9 +28,9 @@ export function ClaudePlanCard() {
   if (windows.length === 0) return null;
   const warning = planWarning(windows, now);
   return (
-    <div className="octo-fade-in mt-8" data-tour="usage-claude-plan">
+    <div className="octo-fade-in mt-[22px]" data-tour="usage-claude-plan">
       <SectionTitle>Claude plan</SectionTitle>
-      <ul className="space-y-1.5" data-testid="usage-claude-plan">
+      <ul className={`divide-y divide-octo-hairline-soft ${SETTINGS_CARD}`} data-testid="usage-claude-plan">
         {orderWindows(windows).map((w) => {
           const reset = hasReset(w, now);
           const tone = windowTone(w, now);
@@ -47,20 +47,20 @@ export function ClaudePlanCard() {
             w.usingOverage ? "using extra usage" : null,
           ].filter(Boolean).join(" · ");
           return (
-            <li key={w.kind} className="octo-rise-in rounded-md border border-octo-hairline bg-octo-panel px-3 py-2">
+            <li key={w.kind} className="octo-rise-in px-3.5 py-2.5">
               <div className="flex items-baseline gap-3">
-                <span className="min-w-0 flex-1 truncate text-[13px] text-octo-ivory" title={w.kind}>
+                <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-octo-ivory" title={w.kind}>
                   {name.charAt(0).toUpperCase()}{name.slice(1)}
                 </span>
-                <span className={`octo-tabular shrink-0 font-mono text-[11px] ${toneClass(tone)}`}>{used}</span>
+                <span className={`octo-tabular shrink-0 font-mono text-[12px] ${toneClass(tone)}`}>{used}</span>
               </div>
-              <div className="mt-1.5 h-[2px] rounded-sm bg-octo-hairline">
+              <div className="mt-1.5 h-[2px] rounded-sm bg-octo-panel-2">
                 <div
                   className="h-full rounded-sm transition-[width] duration-[var(--dur-slow)] ease-[var(--ease-octo)]"
                   style={{ width: `${width}%`, background: toneColor(tone) }}
                 />
               </div>
-              <div className="octo-tabular mt-1 font-mono text-[10px] text-octo-mute">{meta}</div>
+              <div className="octo-tabular mt-1 font-mono text-[11px] text-octo-mute">{meta}</div>
             </li>
           );
         })}
@@ -70,7 +70,7 @@ export function ClaudePlanCard() {
           {warning}
         </p>
       )}
-      <p className="mt-2 text-[11px] leading-[1.55] text-octo-mute">
+      <p className="mt-2 text-[12px] leading-[1.5] text-octo-mute">
         As your Claude Code stages last reported it while running on your Claude plan. It updates when the next one runs.
       </p>
     </div>

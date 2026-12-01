@@ -33,10 +33,12 @@ describe("AboutPane — update channel", () => {
     expect(container.querySelector('[data-tour="about-check-updates"]')?.textContent).toMatch(/Look(ing)? for a newer version/);
   });
 
-  it("words the update check as an upright serif phrase in the ghost recipe", () => {
+  it("words the update check as a sans phrase in the ghost recipe", () => {
     const { container } = render(<AboutPane />);
     const btn = container.querySelector('[data-tour="about-check-updates"]')!;
-    expect(btn).toHaveClass("font-serif", "border-octo-border-strong");
+    // Atelier, refined (#1352, spec §4.8): pane actions that were serif are sans.
+    expect(btn).toHaveClass("font-sans", "border-octo-border-strong");
+    expect(btn).not.toHaveClass("font-serif");
     // An operable control is bounded by the strong border tier, never the hairline (WCAG 1.4.11).
     expect(btn).not.toHaveClass("border-octo-hairline");
     expect(btn).not.toHaveClass("font-mono");

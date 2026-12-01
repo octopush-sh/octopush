@@ -12,10 +12,17 @@ import { FOCUS_RING } from "./Button";
  * without saying so.
  */
 const CHIP =
-  "inline-flex max-w-full items-center gap-[5px] whitespace-nowrap rounded-control bg-octo-panel-2 px-[7px] py-[2px] font-mono text-[11px] leading-[1.45] text-octo-sage";
+  "inline-flex max-w-full items-center gap-[5px] whitespace-nowrap rounded-control bg-octo-panel-2 px-[7px] py-[2px] font-mono text-[11px] leading-[1.45]";
+
+/** The chip's ink: sage, or ivory for the one value that should read first
+ *  among its peers (the Pro plan beside Free). */
+const INK = { quiet: "text-octo-sage", strong: "text-octo-ivory" } as const;
 
 type Common = {
   children: ReactNode;
+  /** Ivory ink instead of sage, for the value that should read first. */
+  strong?: boolean;
+  testId?: string;
   /** A lucide icon before the text, 12px. */
   icon?: LucideIcon;
   tour?: string;
@@ -27,7 +34,8 @@ type Props =
   | (Common & { onClick?: undefined; title?: string })
   | (Common & { onClick: () => void; title: string });
 
-export function Chip({ children, icon: Icon, tour, className = "", title, onClick, "aria-label": ariaLabel }: Props) {
+export function Chip({ children, icon: Icon, tour, className = "", title, onClick, strong = false, testId, "aria-label": ariaLabel }: Props) {
+  const ink = strong ? INK.strong : INK.quiet;
   const body = (
     <>
       {Icon && <Icon size={12} aria-hidden className="shrink-0" />}
@@ -39,17 +47,18 @@ export function Chip({ children, icon: Icon, tour, className = "", title, onClic
       <button
         type="button"
         data-tour={tour}
+        data-testid={testId}
         title={title}
         aria-label={ariaLabel}
         onClick={onClick}
-        className={`${CHIP} transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING} ${className}`}
+        className={`${CHIP} ${ink} transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING} ${className}`}
       >
         {body}
       </button>
     );
   }
   return (
-    <span data-tour={tour} title={title} aria-label={ariaLabel} className={`${CHIP} ${className}`}>
+    <span data-tour={tour} data-testid={testId} title={title} aria-label={ariaLabel} className={`${CHIP} ${ink} ${className}`}>
       {body}
     </span>
   );

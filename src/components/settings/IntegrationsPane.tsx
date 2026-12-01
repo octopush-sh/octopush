@@ -7,7 +7,10 @@ import type { ClaudeCliVersion, McpStatus } from "../../lib/ipc";
 import { CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, loadClaudeCliVersion } from "../../lib/claudeCli";
 import { pushToast } from "../Toasts";
 import { copyToClipboard } from "../../lib/clipboard";
-import { PaneHeader, SectionTitle } from "./shared";
+import { Check } from "lucide-react";
+import { tourId } from "../../lib/tour/ids";
+import { buttonClass } from "../controls/Button";
+import { PANE_SECTIONS, PaneHeader, ROW_INPUT, SectionTitle, SettingRow, SettingsCard } from "./shared";
 import { IssueTrackingSection } from "./IssueTrackingSection";
 import { McpServersSection } from "./McpServersSection";
 import { ProjectMcpApprovals } from "./ProjectMcpApprovals";
@@ -17,18 +20,20 @@ export function IntegrationsPane({ onConfigSaved }: { onConfigSaved?: () => void
     <>
       <PaneHeader
         title="Integrations"
-        lead="Wire up external services so Octopush can surface context right where you work."
+        lead="Issue tracking, MCP servers and Claude Code."
       />
 
-      {/* ── Issue tracking — master-detail over trackers ── */}
-      <IssueTrackingSection onConfigSaved={onConfigSaved} />
+      <div className={PANE_SECTIONS}>
+        {/* ── Issue tracking — master-detail over trackers ── */}
+        <IssueTrackingSection onConfigSaved={onConfigSaved} />
 
-      {/* ── Coding Agents — Octopush MCP server ── */}
-      <ClaudeCodeCard />
+        {/* ── MCP servers Octopush connects to (chat tools) ── */}
+        <McpServersSection />
+        <ProjectMcpApprovals />
 
-      {/* ── MCP servers Octopush connects to (chat tools) ── */}
-      <McpServersSection />
-      <ProjectMcpApprovals />
+        {/* ── Coding Agents — Octopush MCP server ── */}
+        <ClaudeCodeCard />
+      </div>
     </>
   );
 }
@@ -93,101 +98,95 @@ function ClaudeCodeCard() {
   const cliNote = updateLabel ?? claudeSecurityLabel(cli);
 
   return (
-    <div className="mt-8">
-      <SectionTitle>Coding Agents</SectionTitle>
-      <p className="mb-4 text-[12px] leading-[1.55] text-octo-mute">
-        The Octopush MCP server lets agents in your terminal author DIRECT-mode pipelines and
-        read your projects, workspaces, and runs — over the same store this app uses.
-      </p>
+    <section>
+      <SectionTitle help="The Octopush MCP server lets agents in your terminal author DIRECT-mode pipelines and read your projects, workspaces, and runs — over the same store this app uses.">
+        Coding Agents
+      </SectionTitle>
 
-      <div
-        data-tour="settings-claude-code-card"
-        className="rounded-lg px-4 py-4"
-        style={{ border: "1px solid var(--color-octo-hairline)", background: "var(--color-octo-panel)" }}
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="font-serif text-[15px] leading-tight text-octo-ivory">Claude Code</div>
-            <div className="mt-0.5 text-[12px] text-octo-sage">
+      <SettingsCard tour={tourId("settings-claude-code-card")}>
+        <SettingRow
+          title="Claude Code"
+          help={
+            <>
               Register the bundled <span className="font-mono text-octo-mute">octopush-mcp</span> server.
+            </>
+          }
+          control={
+            registered ? (
+              <span className="octo-pop-in inline-flex items-center gap-1.5 text-[12px] font-medium text-octo-verdigris">
+                <Check size={13} aria-hidden />
+                Connected
+              </span>
+            ) : (
+              <span className="text-[12px] text-octo-mute">Not connected</span>
+            )
+          }
+        >
+          {/* Installed CLI version vs the tested floor — informational, never blocking. */}
+          {cli?.version && (
+            <div
+              data-tour="settings-claude-cli-version"
+              className="octo-fade-in mt-2 font-mono text-[11px] text-octo-mute"
+              title={`Octopush is tested with Claude Code ${cli.floor}`}
+            >
+              CLI <span className="octo-tabular text-octo-sage">{cli.version}</span>
             </div>
-          </div>
-          {registered ? (
-            <span className="octo-pop-in font-mono text-[10px] uppercase tracking-[0.2em] text-octo-verdigris">
-              ✓ Connected
-            </span>
-          ) : (
-            <span className="font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute">
-              Not connected
-            </span>
           )}
-        </div>
+          {cliNote && (
+            <div
+              data-testid="claude-cli-update"
+              data-tour="settings-claude-cli-update"
+              className="octo-rise-in mt-2 rounded-control bg-[var(--warning-ghost)] px-3 py-2"
+            >
+              <div className="font-mono text-[11px] text-octo-warning">{cliNote}</div>
+              {updateLabel && (
+                <p className="m-0 mt-0.5 text-[12px] leading-[1.5] text-octo-sage">{CLAUDE_UPDATE_REASON}</p>
+              )}
+            </div>
+          )}
 
-        {/* Installed CLI version vs the tested floor — informational, never blocking. */}
-        {cli?.version && (
-          <div
-            data-tour="settings-claude-cli-version"
-            className="octo-fade-in mt-3 font-mono text-[11px] text-octo-mute"
-            title={`Octopush is tested with Claude Code ${cli.floor}`}
-          >
-            CLI <span className="octo-tabular text-octo-sage">{cli.version}</span>
+          <div className="mt-3 flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void connect()}
+              disabled={busy}
+              className={`min-w-[180px] ${buttonClass("ghost", busy)}`}
+            >
+              {busy ? "Connecting…" : registered ? "Reconnect to Claude Code" : "Connect to Claude Code"}
+            </button>
           </div>
-        )}
-        {cliNote && (
-          <div
-            data-testid="claude-cli-update"
-            data-tour="settings-claude-cli-update"
-            className="octo-rise-in mt-2 rounded-md border-l-2 border-octo-warning bg-[var(--warning-ghost)] px-3 py-2"
-          >
-            <div className="font-mono text-[11px] text-octo-warning">{cliNote}</div>
-            {updateLabel && (
-              <p className="m-0 mt-0.5 text-[11px] leading-[1.55] text-octo-sage">{CLAUDE_UPDATE_REASON}</p>
-            )}
-          </div>
-        )}
 
-        <div className="mt-4 flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => void connect()}
-            disabled={busy}
-            className="min-w-[200px] rounded-md border border-octo-border-strong px-4 py-2 text-center font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory disabled:opacity-50"
-          >
-            {busy ? "Connecting…" : registered ? "Reconnect to Claude Code" : "Connect to Claude Code"}
-          </button>
-        </div>
-
-        {message && (
-          <p className="octo-pop-in mt-3 text-[12px] leading-[1.55] text-octo-sage">{message}</p>
-        )}
+          {message && (
+            <p className="octo-pop-in mt-2 text-[12px] leading-[1.5] text-octo-sage">{message}</p>
+          )}
+        </SettingRow>
 
         {/* Manual fallback — always available for non-Claude clients or a missing CLI. */}
-        <div className="mt-4">
-          <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
-            Or register manually
-          </div>
-          <div className="flex items-center gap-2">
+        <SettingRow title="Or register manually" htmlFor="claude-code-manual-command">
+          <div className="mt-2 flex items-center gap-2">
             <input
+              id="claude-code-manual-command"
               type="text"
               value={status?.manualCommand ?? "claude mcp add octopush -s user -- /path/to/octopush-mcp"}
               readOnly
-              className="flex-1 rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none"
+              className={`h-8 min-w-0 flex-1 ${ROW_INPUT} font-mono text-[12px]`}
             />
             <button
               type="button"
               onClick={() => void copyCommand()}
-              className="min-w-[80px] rounded-md border border-octo-border-strong px-3 py-2 text-center font-serif text-[12px] text-octo-sage transition-colors hover:text-octo-ivory"
+              className={`min-w-[80px] ${buttonClass("ghost")}`}
             >
-              {copied ? "✓ Copied" : "Copy"}
+              {copied && <Check size={13} aria-hidden />}
+              {copied ? "Copied" : "Copy"}
             </button>
           </div>
           {status && !status.claudeFound && (
-            <p className="mt-2 text-[11px] text-octo-mute">
+            <p className="mt-2 text-[12px] text-octo-mute">
               Claude Code CLI not detected — run the command above in your terminal.
             </p>
           )}
-        </div>
-      </div>
-    </div>
+        </SettingRow>
+      </SettingsCard>
+    </section>
   );
 }
