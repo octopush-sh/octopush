@@ -135,6 +135,7 @@ Current anchors:
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
 | `run-card` | Run, with a session: the terminal card (the session line in its head, the panes under their captions in its body) | `run/RunCard.tsx` |
 | `run-empty-open` | Run, with no session: the empty state's ink **Open terminal** | `run/RunEmptyState.tsx` |
+| `run-offline` | Run, only while offline: the line above the card, "You're offline. Sessions on this Mac keep working; …" | `run/RunCard.tsx` |
 | `run-session-line` · `run-session-cell` | The Run card's head: the session line (session cells, `+`, the layout button at the right end) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
 | `run-layout` · `run-layout-two` | Session line: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionLine.tsx` |
 | `run-setup-session` | Session line: the cell of a workspace's setup terminal (only while the workspace has one) | `run/SessionLine.tsx` |
