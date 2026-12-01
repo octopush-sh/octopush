@@ -190,7 +190,7 @@ describe("MissionControl", () => {
     expect(onJumpToRun).toHaveBeenCalledWith("ws-a");
   });
 
-  it("titles each card with its task (serif, full-task tooltip) and puts the workspace in the mono meta row", () => {
+  it("titles each card with its task (sans 14/500, full-task tooltip) and puts the workspace in the mono meta row", () => {
     useRunsStore.setState({
       runsByWs: {
         "ws-a": [
@@ -209,7 +209,9 @@ describe("MissionControl", () => {
       "Rotate the staging keys",
     ]);
     for (const t of titles) {
-      expect(t.className).toContain("font-serif");
+      // Serif is for headlines and ceremonial CTAs only (Atelier, refined, #1352).
+      expect(t.className).not.toContain("font-serif");
+      expect(t.className).toContain("text-[14px]");
       expect(t.getAttribute("title")).toBe(t.textContent);
     }
     const wsLabels = [...container.querySelectorAll('[data-tour="mission-control-card-workspace"]')];
@@ -768,7 +770,7 @@ describe("MissionControl", () => {
     fireEvent.click(accept);
     fireEvent.click(accept);
     expect(accept.textContent).toBe("Sending…");
-    expect(accept.disabled).toBe(true);
+    expect(accept).toHaveAttribute("aria-disabled", "true");
     expect(ipc.answerBlocker).toHaveBeenCalledTimes(1);
     await act(async () => settle());
     expect(ipc.answerBlocker).toHaveBeenCalledTimes(1);
