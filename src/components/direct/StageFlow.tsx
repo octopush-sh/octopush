@@ -46,7 +46,7 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
     <div>
       <div
         data-tour="direct-launcher-stage-line"
-        className="flex items-center gap-2 rounded-card border border-octo-hairline-soft bg-octo-panel py-2 pl-3.5 pr-2 shadow-[var(--lift-soft)]"
+        className="flex items-center gap-2 rounded-card border border-octo-card-edge bg-octo-card py-2 pl-3.5 pr-2 shadow-[var(--lift-card)]"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-y-2">
           {sorted.map((s, i) => {

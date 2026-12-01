@@ -27,7 +27,7 @@ import themeRs from "../../src-tauri/src/theme.rs?raw";
  *  palettes rather than against invented colours. */
 const THEMES = [
   { name: "atelier", bg: "#0c0a08", accent: "#d4a574", text: "#f4ecdb", muted: "#8c7f6c" },
-  { name: "vellum", bg: "#f2ece0", accent: "#91522c", text: "#2a201a", muted: "#6f5f4a" },
+  { name: "vellum", bg: "#f2efe9", accent: "#91522c", text: "#2a201a", muted: "#6f5f4a" },
   { name: "mossbank", bg: "#0a120c", accent: "#c89669", text: "#e8e5da", muted: "#7f8f84" },
   { name: "porcelain-indigo", bg: "#0a0e1c", accent: "#d4a5b8", text: "#e8e8ee", muted: "#858a9f" },
   { name: "ember", bg: "#100806", accent: "#d4805c", text: "#f0e0d0", muted: "#937f6c" },
@@ -118,9 +118,9 @@ describe("solveMatchWashAlpha", () => {
     // The old highlight used one fixed value for every palette. Atelier's
     // near-black onyx needs far less accent than vellum's cream to register.
     const atelier = solveMatchWashAlpha("#d4a574", "#0c0a08");
-    const vellum = solveMatchWashAlpha("#91522c", "#f2ece0");
+    const vellum = solveMatchWashAlpha("#91522c", "#f2efe9");
     expect(atelier).toBeCloseTo(0.235, 3);
-    expect(vellum).toBeCloseTo(0.295, 3);
+    expect(vellum).toBeCloseTo(0.29, 3);
     expect(vellum).toBeGreaterThan(atelier);
   });
 
@@ -296,7 +296,7 @@ describe("solveTintAlpha", () => {
     // Atelier's addition tint is unchanged at 8%; vellum's deletion tint lands
     // lower, because a dark red over cream reaches the same step sooner.
     expect(solveTintAlpha("#8fc9a8", "#0c0a08", DIFF_TINT_TARGET)).toBeCloseTo(0.08, 3);
-    expect(solveTintAlpha("#b33024", "#f2ece0", DIFF_TINT_TARGET)).toBeCloseTo(0.075, 3);
+    expect(solveTintAlpha("#b33024", "#f2efe9", DIFF_TINT_TARGET)).toBeCloseTo(0.075, 3);
   });
 
   it("sits far below the search-match target, since a diff row is a field not a hit", () => {
@@ -357,9 +357,9 @@ describe("atelier syntax inks", () => {
 // The Vellum palette the app renders with (mirrors theme.rs's palette;
 // see the "vellum, the light theme" gate below).
 const VELLUM = {
-  bg: "#f2ece0",
-  panel: "#faf6ec",
-  panel2: "#ece4d4",
+  bg: "#f2efe9",
+  panel: "#ffffff",
+  panel2: "#eae7e1",
   borderStrong: "#8a7a5f",
   inks: {
     text: "#2a201a",
@@ -469,7 +469,10 @@ describe("vellum, the light theme", () => {
     const ink = contrastRatio(hexToRgb(VELLUM.inks.text)!, hexToRgb(VELLUM.bg)!);
     expect(ink).toBeGreaterThanOrEqual(10);
     expect(ink).toBeLessThanOrEqual(16);
-    expect(contrastRatio(hexToRgb(VELLUM.panel)!, [255, 255, 255])).toBeGreaterThan(1.02);
+    // The card is paper-white since the surface ladder (owner, 2026-12-01),
+    // so the guard is on the ink: off-black even on the lightest surface.
+    const onCard = contrastRatio(hexToRgb(VELLUM.inks.text)!, hexToRgb(VELLUM.panel)!);
+    expect(onCard).toBeLessThanOrEqual(16);
   });
 
   it("inverts accent_dim: on cream, emphasis is DARKER than the accent", () => {
@@ -624,7 +627,7 @@ describe("the composer popovers' active-row edge (#1352)", () => {
   // edge is drawn in the accent on the panel ground, with no fill under it.
   const PANELS: Record<string, string> = {
     atelier: "#14110d",
-    vellum: "#faf6ec",
+    vellum: "#ffffff",
     mossbank: "#121b14",
     "porcelain-indigo": "#121830",
     ember: "#1a0e0a",

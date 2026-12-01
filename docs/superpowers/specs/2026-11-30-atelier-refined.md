@@ -4,7 +4,7 @@ A design-system revision for the whole Octopush app. Approved by the owner on 20
 
 - **Prototype:** [`2026-11-30-atelier-refined-prototype.html`](2026-11-30-atelier-refined-prototype.html) (same folder). Self-contained, all eight themes, four modes, five states per mode, New mission, New project, Settings. Deep links: `#mode=talk&st=error&theme=vellum`, `#overlay=mission&mStep=2`, `#overlay=settings&tab=appearance`.
 - **Read against:** `main` at `b0ed63d4` (v0.4.158): `CLAUDE.md`, `VISION.md`, `docs/design-system.md`, `docs/FEATURES.md`, `src/styles.css`, `src-tauri/src/theme.rs`, and the Welcome desk (#1341, `GenesisPrompt.tsx`, `genesis/ModeChoice.tsx`, `genesis/Fact.tsx`).
-- **Binding inputs:** every theme stays and the default stays atelier; serif CTAs only for actions that start something; no pure white; no `✦`, no ornamental `⟶`, no emoji; no pills; arrows are icons; no feature is lost.
+- **Binding inputs:** every theme stays and the default stays atelier; serif CTAs only for actions that start something; no pure white (since 2026-12-01, except Vellum's card: §7); no `✦`, no ornamental `⟶`, no emoji; no pills; arrows are icons; no feature is lost.
 
 Sections 1–3 are the system. Section 4 is one part per surface, each with layout, copy, states and an inventory. Section 7 lists what needs the owner.
 
@@ -13,7 +13,7 @@ Sections 1–3 are the system. Section 4 is one part per surface, each with layo
 ## 1. Principles
 
 1. **One bar, one card, one Companion.** The window has one bar (identity, modes, the mode's one action). Each mode has one card where you act (the composer, the session, the diff). The Companion says what surrounds it. Nothing else is standing chrome.
-2. **Ground, then card, then nothing.** Chrome (bar, rail, Companion, status) sits on `bg`. What you work on sits on `panel` cards with a 12px corner. Structure comes from that one step and from space. A border is drawn only where a control needs its boundary or two things would otherwise merge.
+2. **Ground, then card, then nothing.** Chrome (bar, rail, Companion, status) sits on `bg`. What you work on sits on `panel` cards with a 12px corner. Structure comes from that one step and from space. A border is drawn only where a control needs its boundary or two things would otherwise merge. *Since 2026-12-01 the ground is a ladder (§2.4): chrome, the Companion, the well under the cards, a card's head and the card, each its own tone in every theme.*
 3. **Three voices, strictly cast.** Spectral: headlines and the CTAs that start something. Sans: every label, control and sentence. Mono: data only (paths, branches, ids, amounts, counts, keys, code). Labels stop being mono; a label is not data.
 4. **Read at rest, change in one click.** Every setting of an action is a fact you can read without opening anything (`At most $1.50`, `Edit freely`) and change in a popover above it. No setting hides behind a disclosure, and no icon stands alone for a value.
 5. **Brass means "this is live or this begins".** It marks the chosen thing's icon, the focused session, the attention beacon, a meter's fill and the ceremonial CTA. Everyday primary actions use ink, not brass. Target stays ≤ 5% of pixels.
@@ -27,7 +27,7 @@ Sections 1–3 are the system. Section 4 is one part per surface, each with layo
 
 ### 2.1 What does not change
 
-All 15 `ThemeConfig` fields and their values in all eight themes; atelier as first paint and default; the three font stacks; `--ease-octo`, `--dur-*`; the motion primitives; the solved alphas (`--brass-*`, diff tints, match wash); `--lift-soft`; `border` vs `border_strong`; the shell spacing tokens.
+All 15 `ThemeConfig` fields and their values in all eight themes (since 2026-12-01, §2.4 and §7: Vellum's `bg`, `panel`, `panel_2`, `border` and `terminal_bg`, and every theme's `terminal_bg` but Solarized Dark's); atelier as first paint and default; the three font stacks; `--ease-octo`, `--dur-*`; the motion primitives; the solved alphas (`--brass-*`, diff tints, match wash); `--lift-soft`; `border` vs `border_strong`; the shell spacing tokens.
 
 ### 2.2 New tokens (all derived in `themeStore.applyThemeToDom`, first-paint values in `styles.css`)
 
@@ -46,7 +46,7 @@ Per theme (computed from `theme.rs`; the prototype computes the same way):
 | Theme | `hairline-soft` | ink fill / label (contrast) | terminal other ground bg / fg | `lift-soft` | `scrim` |
 |---|---|---|---|---|---|
 | atelier | `#2a2419` (= border) | `#f4ecdb` / `#0c0a08` (16.8) | `#f4ecdb` / `#0c0a08` | none | `rgba(12,10,8,.55)` |
-| vellum | `#e2d8c1` | `#2a201a` / `#f2ece0` (13.5) | `#2a201a` / `#f2ece0` | `0 6px 22px -12px rgba(42,32,26,.28)` | `rgba(42,32,26,.28)` |
+| vellum | `#e4e1db` (= border, since 2026-12-01; `#e2d8c1` before) | `#2a201a` / `#f2efe9` (13.9) | `#2a201a` / `#f2efe9` | `0 6px 22px -12px rgba(42,32,26,.28)` | `rgba(42,32,26,.28)` |
 | mossbank | `#233028` (= border) | `#e8e5da` / `#0a120c` (15.1) | `#e8e5da` / `#0a120c` | none | `rgba(10,18,12,.55)` |
 | porcelain-indigo | `#2a3252` (= border) | `#e8e8ee` / `#0a0e1c` (15.8) | `#e8e8ee` / `#0a0e1c` | none | `rgba(10,14,28,.55)` |
 | ember | `#2d1d15` (= border) | `#f0e0d0` / `#100806` (15.4) | `#f0e0d0` / `#100806` | none | `rgba(16,8,6,.55)` |
@@ -57,7 +57,7 @@ Per theme (computed from `theme.rs`; the prototype computes the same way):
 `--lift-float` is `0 18px 48px -18px rgba(0,0,0,.6)` in the seven dark themes and `0 18px 48px -18px rgba(42,32,26,.35)` in vellum.
 
 Notes:
-- **No pure white.** The lightest surface in any theme is vellum's `panel` `#faf6ec`. The references' white cards map to `panel`.
+- **No pure white,** with one exception the owner made on 2026-12-01: Vellum's card (`panel`, and so its terminal) is `#ffffff`. The ink stays off-black, 15.9:1 on it. The references' white cards map to `panel`.
 - **The terminal's other ground needs its own inks.** A theme's accent and muted inks fail on its inverted ground (atelier mute on ivory is 3.3:1). On the other ground xterm takes the opposite ground's solved set: `vellumInks` on a light ground, the Onyx set on a dark one. `contrast.test.ts` holds both to 4.5:1 (solarized-dark keeps its `NOT_AA_CAPABLE` exemption).
 - **Tests to extend:** `styles_css_first_paint_matches_atelier` (new first-paint lines), `themePalette.drift.test.ts` (ink button, hairline-soft never on a control), `contrast.test.ts` (ink fill ≥ 4.5 in every AA-capable theme; other-ground inks).
 
@@ -77,12 +77,30 @@ Notes:
 
 Unchanged and restated: tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the three sanctioned `⟶` sites; StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`.
 
+### 2.4 The surface ladder (owner, 2026-12-01)
+
+Every theme paints five grounds, derived in `themeStore.deriveSurfaceLadder` from the 15 fields (no field is added), first-paint values in `styles.css` and `tokens.ts`, restored before first paint by `index.html`:
+
+| Token | Rule | Use |
+|---|---|---|
+| `--color-octo-chrome` | `bg` | The window bar, the rail, the status bar. |
+| `--color-octo-companion` | halfway from the chrome to the well | The Companion. |
+| `--color-octo-well` | chrome + w · (card − chrome); w = 0.6 light, −0.5 dark | Every mode's canvas, behind the cards. |
+| `--color-octo-card-head` | 40% of the way from the well to the card | The strip at the top of a card: Run's session line, Review's file and hunk headers, Direct's stage header. |
+| `--color-octo-card` | `panel` | A card's body: the terminal, Talk's composer and asks, Review's diff, Direct's and Settings' cards. |
+| `--color-octo-card-edge` | `text` at the alpha that makes a 1.14 step on the card | A card's own edge. Decorative only. |
+| `--lift-card` | light: `0 4px 20px` text 4%, `0 1px 3px` text 3%; dark: the same in black at 24% / 18% | A card's lift on the well. |
+
+On paper the card is the lightest surface (white in Vellum); in the dark it is raised, and the well is a touch deeper than the chrome. Every built-in theme sets `terminal_bg` to `panel` so the terminal is the card, except Solarized Dark (its body text clears AA only on its base03). The per-theme values and the ΔL* between neighbours are in `docs/design-system.md` §1.3; `surfaceLadder.test.ts` pins them, the ordering and AA on every step.
+
+Vellum, retuned toward the owner's reference: chrome `#f2efe9` (was `#f2ece0`, less yellow), card and terminal `#ffffff` (was `#faf6ec` / `#f2ece0`), `panel_2` `#eae7e1` (the ink at about 4% over the chrome), `border` `#e4e1db` (the ink at about 7%; was the strong `#c9ba95`). Its inks, accent included, are unchanged and clear AA on every surface (accent 4.94:1 on `panel_2`, its worst).
+
 ---
 
 ## 3. Component patterns
 
 **3.1 Composer card.** One card where the user says what they want. Shared by Welcome (shipped), Talk, Direct and New project › From a prompt; Run's session card uses the same frame and bar anatomy.
-- Frame: `panel`, `hairline-soft`, 12px, `--lift-soft`; `border-strong` while focus is inside. Max width 720px, centred (Direct: the launcher column, 760px).
+- Frame: `panel`, `hairline-soft`, 12px, `--lift-soft`; `border-strong` while focus is inside. (Since 2026-12-01: `card`, `card-edge`, `--lift-card`, §2.4.) Max width 720px, centred (Direct: the launcher column, 760px).
 - Text: sans 14/1.5 (Talk); serif 17/1.5 for a brief. Placeholder in mute. Grows to 8 lines.
 - **Action bar:** a `hairline-soft` top line, 8px 10px padding. Left to right: facts and selectors, icon actions, a spacer, the estimate (mono, mute, fixed slot), then exactly one primary. It wraps as a whole group; the primary keeps the right edge.
 - One primary per card: ceremonial where the card starts a run, ink where it sends.
@@ -111,7 +129,7 @@ Unchanged and restated: tokens only; three families plus Fraunces for the wordma
 
 **3.10 Diff hunk header.** A 34px bar on `panel-2` between `hairline-soft` lines, sticky. Left: the range in mono (`Lines 11–17`), `+1` verdigris, `−1` rouge. Right, in order: **Why?** (quiet, `CircleHelp`; opens the origin drawer under the header), **Ask for a change** (icon, `MessageSquarePlus`), **Reject** (quiet), **Accept** (ghost). Sans, sentence case; the mono caps are retired. The range is the elastic atom. Since base shows Why? only; This turn shows Why? and Revert.
 
-**3.11 Terminal surface.** A card: 12px, `border`, `--lift-soft`. Head (38px, `panel`): the session line, then the terminal ground toggle and the layout button. Under it each pane keeps its 32px caption. Body: xterm on `terminal_bg`.
+**3.11 Terminal surface.** A card: 12px, `border`, `--lift-soft`. Head (38px, `panel`): the session line, then the terminal ground toggle and the layout button. (Since 2026-12-01: the card's quiet `card-edge` and `--lift-card`, the head on `card-head`, the body on the card, §2.4.) Under it each pane keeps its 32px caption. Body: xterm on `terminal_bg`.
 - **Ground toggle:** a `Moon`/`Sun` icon button, "Terminal ground: switch to the other one". Off (default): the theme's `terminal_bg`. On: the other ground (`text` as ground, `bg` as ink, the opposite ink set). Global, persisted in `settings.json` (`terminalGround: "theme" | "other"`), mirrored in Settings › Appearance. It changes only xterm's theme; the card's head and captions stay on the theme.
 - **Session cell:** 26px, role icon + name in mono 11.5, mute; ivory on `bg` when shown in a pane. The 2px underline keeps its two channels: colour is focus (brass), motion is work.
 
@@ -427,13 +445,19 @@ PRs 1–2 first and in order. 3–4 next. 5–12 are independent of each other.
 
 ---
 
-## 7. Owner decisions (2026-11-30)
+## 7. Owner decisions (2026-11-30; 2026-12-01)
 
 1. **No prompt line under the terminal.** A PTY has its own input.
 2. **The wordmark and the live Octo move to the status bar** at 14px. The mode switcher sits in the window's centre.
 3. **Accept all stays in Review's own toolbar, next to the diff.** Review has no window-bar action.
 4. **Effort becomes a selector**, the same pattern as model and permission mode.
 5. **`Sparkles` retires along with `✦`** (PM decision, consistent with the retired glyph). Use the replacements in 2.3.
+
+On 2026-12-01, after v0.4.169 (follow-up R1, the surface ladder):
+
+6. **Depth in every theme.** In Vellum everything shared one beige tone and the terminal was the darkest surface. Every theme now paints a surface ladder, chrome, Companion, well, card-head and card, each its own tone (§2.4). In light themes the card is the lightest; in dark themes it is raised and the well is a touch deeper than the chrome.
+7. **Vellum toward the owner's reference.** Less yellow and more white: chrome `#f2efe9`, a white card and terminal, a quiet hairline. This is a palette change made on the owner's word, so "no new colours without a spec update" is met here and in `docs/design-system.md` §1.3. The reference's typefaces, accent and colour names are not imported: Vellum keeps its own inks and our three voices.
+8. **Softer containers.** A card's border is a faint hairline (`card-edge`, about the reference's 7% ink) and a card takes a soft shadow (`--lift-card`): the separation comes from tone and shadow. The terminal card gives up the strong `border` it kept.
 
 Also binding:
 - every existing theme is kept and adapted, and the default theme is unchanged;

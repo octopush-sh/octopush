@@ -78,9 +78,10 @@
   --color-octo-warning:    #dfae4a; /* amber — distinct from brass: warning/caution, never the accent */
   --color-octo-danger:     #d18b8b;
 
-  /* xterm.js background — may differ from --color-octo-bg per theme.
-     Read by lib/xtermTheme.ts · getXtermTheme() since xterm can't use var(--…). */
-  --color-octo-terminal-bg: #0c0a08;
+  /* xterm.js background. The terminal is content, so every built-in theme
+     puts it on the card (`panel`; Solarized Dark keeps its base03). Read by
+     lib/xtermTheme.ts · getXtermTheme() since xterm can't use var(--…). */
+  --color-octo-terminal-bg: #14110d;
 
   /* ── Atelier, refined (#1352, spec §2.2) — derived per theme by
      themeStore.deriveRefinedTokens; these are atelier's answers, for first
@@ -96,6 +97,22 @@
   /* The terminal's other ground (spec §3.11): the same reversal, for xterm. */
   --color-octo-terminal-alt-bg: #f4ecdb;
   --color-octo-terminal-alt-fg: #0c0a08;
+
+  /* ── The surface ladder (owner, 2026-12-01) — derived per theme by
+     themeStore.deriveSurfaceLadder; these are atelier's answers, for first
+     paint (index.html's pre-paint script restores a light theme's from the
+     mirror). Chrome is `bg`, the card is `panel`; the well sits half a step
+     deeper than the chrome on a dark ground (0.6 of the way to the card on a
+     light one), the Companion halfway from the chrome to the well, and a
+     card's head 40% of the way from the well to the card. */
+  --color-octo-chrome:    #0c0a08;  /* window bar, rail, status bar */
+  --color-octo-companion: #0a0907;  /* the Companion */
+  --color-octo-well:      #080706;  /* every mode's canvas, behind the cards */
+  --color-octo-card-head: #0d0b09;  /* the strip at the top of a card */
+  --color-octo-card:      #14110d;  /* a card's body, the terminal */
+  /* A card's own edge: the ink at the alpha that makes a 1.14 step on the
+     card (CARD_EDGE_STEP). Decorative only, never a control's resting edge. */
+  --color-octo-card-edge: rgba(244, 236, 219, 0.065);
 
   /* ── Radii — `rounded-control` · `-tray` · `-pop` · `-card` · `-sheet`.
      Controls 6px (never a pill), a segmented tray 8px, popovers and small
@@ -127,6 +144,12 @@
      themeStore sets a soft shadow in the theme's own ink. Used as
      `shadow-[var(--lift-soft)]`; never on a dark theme, never for emphasis. */
   --lift-soft: 0 0 0 0 transparent;
+
+  /* A card's soft elevation on the well (the surface ladder, owner
+     2026-12-01): two layers in the theme's ink on a light ground, black on a
+     dark one (themeStore.deriveSurfaceLadder). Atelier's answer, for first
+     paint. Used as `shadow-[var(--lift-card)]` on the mode cards. */
+  --lift-card: 0 4px 20px rgba(0, 0, 0, 0.24), 0 1px 3px rgba(0, 0, 0, 0.18);
 
   /* What floats above the app — popovers, menus, sheets (LIFTED_GROUND). One
      geometry; a dark theme shades in black, a light one in its own ink at 35%

@@ -76,7 +76,10 @@ export function terminalCellWidth(fontSize = XTERM_FONT_SIZE): number {
 // non-DOM test environments. Mirrors components/editor/atelierTheme.ts's
 // FALLBACK, which resolves the same class of problem for CodeMirror.
 const FALLBACK = {
-  terminalBg: "#0c0a08",
+  // Atelier's terminal sits on its card (`panel`) since the surface ladder;
+  // the other ground's ink is still its `bg`.
+  terminalBg: "#14110d",
+  onyx: "#0c0a08",
   panel2: "#1a160f",
   border: "#2a2419",
   borderStrong: "#786747",
@@ -227,7 +230,7 @@ export function getXtermTheme(ground: TerminalGround = "theme"): ITheme {
  *  theme's text) as the ground, `-alt-fg` (its background) as the ink. */
 function otherGroundTheme(): ITheme {
   const ground = readVar("--color-octo-terminal-alt-bg", FALLBACK.ivory);
-  const ink = readVar("--color-octo-terminal-alt-fg", FALLBACK.terminalBg);
+  const ink = readVar("--color-octo-terminal-alt-fg", FALLBACK.onyx);
   const p = otherGroundPalette(ground, ink);
   return {
     background: p.background,

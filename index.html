@@ -28,7 +28,14 @@
         // Both are #rrggbb literals from the corresponding entry in
         // src-tauri/src/theme.rs; keep the pairs in sync with it.
         var ATELIER = { bg: "#0c0a08", panel: "#14110d", text: "#f4ecdb", dark: true };
-        var VELLUM = { bg: "#f2ece0", panel: "#faf6ec", text: "#2a201a", dark: false };
+        var VELLUM = { bg: "#f2efe9", panel: "#ffffff", text: "#2a201a", dark: false };
+        // Their surface ladders (themeStore.deriveSurfaceLadder): the chrome,
+        // the Companion, the well, a card's head and the card. The canvas and
+        // the bars paint these, so without them a vellum window would show
+        // onyx chrome until the store runs.
+        var ATELIER_LADDER = { chrome: "#0c0a08", companion: "#0a0907", well: "#080706", cardHead: "#0d0b09", card: "#14110d" };
+        var VELLUM_LADDER = { chrome: "#f2efe9", companion: "#f6f4f0", well: "#faf9f6", cardHead: "#fcfbfa", card: "#ffffff" };
+        var LADDER_KEYS = ["chrome", "companion", "well", "cardHead", "card"];
         var t = null;
         try {
           t = JSON.parse(localStorage.getItem("octo:theme"));
@@ -45,6 +52,15 @@
           typeof t.panel === "string" &&
           typeof t.text === "string" &&
           typeof t.dark === "boolean";
+        // The ladder is checked the same way, key by key.
+        var ladder = usable && t.ladder && typeof t.ladder === "object" ? t.ladder : null;
+        for (var i = 0; ladder && i < LADDER_KEYS.length; i++) {
+          if (typeof ladder[LADDER_KEYS[i]] !== "string") ladder = null;
+        }
+        if (usable && !ladder) {
+          // A mirror from a build before the ladder: the two grounds it has.
+          ladder = { chrome: t.bg, companion: t.bg, well: t.bg, cardHead: t.panel, card: t.panel };
+        }
         if (!usable) {
           // No usable mirror — either the first ever launch, or the user has
           // never chosen a theme (themeStore clears the mirror while it is
@@ -56,6 +72,7 @@
             window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
               ? ATELIER
               : VELLUM;
+          ladder = t === ATELIER ? ATELIER_LADDER : VELLUM_LADDER;
         }
         var root = document.documentElement;
         root.style.setProperty("color-scheme", t.dark ? "dark" : "light");
@@ -63,6 +80,11 @@
         root.style.setProperty("--color-octo-onyx", t.bg);
         root.style.setProperty("--color-octo-panel", t.panel);
         root.style.setProperty("--color-octo-ivory", t.text);
+        root.style.setProperty("--color-octo-chrome", ladder.chrome);
+        root.style.setProperty("--color-octo-companion", ladder.companion);
+        root.style.setProperty("--color-octo-well", ladder.well);
+        root.style.setProperty("--color-octo-card-head", ladder.cardHead);
+        root.style.setProperty("--color-octo-card", ladder.card);
         root.style.backgroundColor = t.bg;
       })();
     </script>

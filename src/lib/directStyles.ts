@@ -14,7 +14,7 @@ import { FOCUS_RING } from "../components/controls/Button";
 /** A card on the canvas: `panel`, the soft hairline, a 12px corner, the soft
  *  lift (the focus pane, the decision card). */
 export const DIRECT_CARD =
-  "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
+  "rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]";
 
 /** The spec's icon button (§3.8: 28px, mute, `panel-2` under the pointer)
  *  for a native `<button>` that can be natively disabled (a hidden run

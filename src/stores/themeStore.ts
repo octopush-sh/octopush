@@ -53,6 +53,17 @@ interface ThemeState {
   adopt: (theme: ThemeConfig) => void;
 }
 
+/** The theme to paint for a stored choice. `theme.json` holds a whole copy of
+ *  the palette the user picked, but a built-in is chosen by its name (the
+ *  Appearance grid marks the current one by name), so a stored built-in takes
+ *  this release's palette: otherwise a retune such as the surface ladder
+ *  (owner, 2026-12-01) would never reach anyone who had already picked the
+ *  theme. A theme under a name no built-in uses is the user's own and is
+ *  painted exactly as written. */
+export function resolveStored(stored: ThemeConfig, themes: ThemeConfig[]): ThemeConfig {
+  return themes.find((t) => t.name === stored.name) ?? stored;
+}
+
 /** The built-in theme to seed with when the user has no stored preference.
  *  Falls back to the first built-in (atelier) if a name ever goes missing. */
 function seedTheme(themes: ThemeConfig[], prefersDark: boolean): ThemeConfig | null {
@@ -92,8 +103,9 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
       }
 
       if (stored) {
-        set({ theme: stored, themes, loading: false, followingSystem: false });
-        applyThemeToDom(stored);
+        const chosen = resolveStored(stored, themes);
+        set({ theme: chosen, themes, loading: false, followingSystem: false });
+        applyThemeToDom(chosen);
         return;
       }
 
@@ -136,10 +148,11 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   },
 }));
 
-/** A card's own edge is the theme's hairline wherever that hairline is already
- *  quiet against `panel`. Above this step it would frame every card loudly
- *  (Vellum's hairline is deliberately strong; solarized-dark's is a published
- *  base tone), so the soft edge takes the half-way mix toward `panel`. */
+/** The soft hairline is the theme's hairline wherever that hairline is already
+ *  quiet against `panel`. Above this step it would frame every surface loudly
+ *  (solarized-dark's is a published base tone), so the soft edge takes the
+ *  half-way mix toward `panel`. Vellum's own hairline has been quiet since the
+ *  surface ladder (owner, 2026-12-01). */
 export const HAIRLINE_SOFT_MAX_STEP = 1.4;
 
 /** The tokens "Atelier, refined" derives from a theme (epic #1352, spec §2.2).
@@ -187,6 +200,98 @@ export function deriveRefinedTokens(t: ThemeConfig): RefinedTokens {
     "--color-octo-ink-on": t.bg,
     "--color-octo-terminal-alt-bg": t.text,
     "--color-octo-terminal-alt-fg": t.bg,
+  };
+}
+
+/** The surface ladder (owner, 2026-12-01): one formula, every theme.
+ *
+ *  Five grounds, from the frame inward. **Chrome** (the window bar, the rail,
+ *  the status bar) is `bg`. **Card** (a card's body, the terminal, Talk's
+ *  composer, Review's diff) is `panel`. The rest are derived on the straight
+ *  line between the two, in sRGB (`mixHex`, which extrapolates past either end):
+ *
+ *  - **well** (the canvas behind the cards) = chrome + w · (card − chrome),
+ *    w = `WELL_STEP.light` (0.6, toward the card) on a light ground and
+ *    `WELL_STEP.dark` (−0.5, half a step past the chrome, away from the card)
+ *    on a dark one. On paper the card is the lightest thing and the well a
+ *    lighter desk under it; in the dark the card is raised and the well is a
+ *    touch deeper than the chrome.
+ *  - **companion** = halfway from the chrome to the well: a hair lighter than
+ *    the chrome in a light theme, a hair deeper in a dark one.
+ *  - **card-head** (the strip at the top of a card) = the well washed over
+ *    the card, 40% of the way from the well to the card.
+ *
+ *  So in every theme `well < card-head < card` in lightness, and the chrome
+ *  sits below the well on a light ground and between the well and the card on
+ *  a dark one. The ΔL* between neighbours is recorded in design-system §1.3
+ *  and held by surfaceLadder.test.ts. Each step falls between `bg`, `panel`
+ *  and a ground deeper than `bg` on a dark theme, so every ink that clears AA
+ *  on those clears it on the ladder too.
+ *
+ *  A card's edge is the theme's text at the alpha that makes one constant,
+ *  quiet step on the card (`CARD_EDGE_STEP`, the reference's 7% ink over
+ *  white), and its lift a soft two-layer shadow in the theme's ink on a light
+ *  ground, in black on a dark one. Tone and shadow separate a card from the
+ *  well; the edge only finishes it. */
+export const WELL_STEP = { light: 0.6, dark: -0.5 } as const;
+export const COMPANION_STEP = 0.5;
+export const CARD_HEAD_STEP = 0.4;
+/** The contrast step a card's edge makes against the card itself: the
+ *  owner's reference draws its card edges in its ink at 7% over white, which
+ *  is a 1.14 step. Solved per theme, so the edge is equally quiet on paper
+ *  and on onyx, and never louder than the soft hairline it replaces. */
+export const CARD_EDGE_STEP = 1.14;
+
+export interface SurfaceLadder {
+  /** The window bar, the rail and the status bar. */
+  "--color-octo-chrome": string;
+  /** The Companion: a hair from the chrome toward the well. */
+  "--color-octo-companion": string;
+  /** Every mode's canvas: the ground the cards sit on. */
+  "--color-octo-well": string;
+  /** The strip at the top of a card: Run's session line, Review's file and
+   *  hunk headers, Direct's stage header. */
+  "--color-octo-card-head": string;
+  /** A card's body: the terminal, Talk's composer and asks, Review's diff,
+   *  Direct's and Settings' cards. */
+  "--color-octo-card": string;
+  /** A card's own edge: the quiet hairline (decorative, never a control's). */
+  "--color-octo-card-edge": string;
+  /** A card's soft elevation on the well. */
+  "--lift-card": string;
+}
+
+export function deriveSurfaceLadder(t: ThemeConfig): SurfaceLadder {
+  const dark = isDarkBackground(t.bg);
+  const chrome = t.bg;
+  const card = t.panel;
+  // An unreadable colour in a hand-written theme.json flattens the ladder to
+  // the two grounds it was given rather than writing a broken value.
+  const well = mixHex(chrome, card, dark ? WELL_STEP.dark : WELL_STEP.light) ?? chrome;
+  const edgeAlpha = solveTintAlpha(t.text, card, CARD_EDGE_STEP);
+  return {
+    "--color-octo-chrome": chrome,
+    "--color-octo-companion": mixHex(chrome, well, COMPANION_STEP) ?? chrome,
+    "--color-octo-well": well,
+    "--color-octo-card-head": mixHex(well, card, CARD_HEAD_STEP) ?? card,
+    "--color-octo-card": card,
+    "--color-octo-card-edge": edgeAlpha === null ? hairlineSoft(t.border, t.panel) : rgba(t.text, edgeAlpha),
+    "--lift-card": dark
+      ? "0 4px 20px rgba(0, 0, 0, 0.24), 0 1px 3px rgba(0, 0, 0, 0.18)"
+      : `0 4px 20px ${rgba(t.text, 0.04)}, 0 1px 3px ${rgba(t.text, 0.03)}`,
+  };
+}
+
+/** The ladder's grounds the pre-paint script in index.html restores from the
+ *  mirror before React mounts, so a light theme's chrome and well never
+ *  flash onyx (keys match that script). */
+export function ladderMirror(l: SurfaceLadder) {
+  return {
+    chrome: l["--color-octo-chrome"],
+    companion: l["--color-octo-companion"],
+    well: l["--color-octo-well"],
+    cardHead: l["--color-octo-card-head"],
+    card: l["--color-octo-card"],
   };
 }
 
@@ -244,6 +349,13 @@ function applyThemeToDom(t: ThemeConfig, { following = false } = {}) {
     root.style.setProperty(token, value);
   }
 
+  // The surface ladder (owner, 2026-12-01): chrome, companion, well,
+  // card-head and card, the card's quiet edge and its lift.
+  const ladder = deriveSurfaceLadder(t);
+  for (const [token, value] of Object.entries(ladder)) {
+    root.style.setProperty(token, value);
+  }
+
   // State hues have no ThemeConfig field, so they follow the ground instead:
   // the Onyx values were 2.5:1 on cream. The editor inks types and constants
   // with them (lib/syntaxPalette.ts).
@@ -298,12 +410,14 @@ function applyThemeToDom(t: ThemeConfig, { following = false } = {}) {
   root.style.setProperty("--onyx-40", rgba(t.bg, 0.4));
 
   // A group's chevron and guide in a pale tint (bone, smoke): the tint where
-  // it clears 3:1 on the rail's panel, as on onyx, and mixed toward the text
-  // just enough to clear it where it doesn't, as on cream. Consumed by
-  // `groupMarkColor` (RailMissionGroup.tsx).
+  // it clears 3:1 on the rail's ground, as on onyx, and mixed toward the text
+  // just enough to clear it where it doesn't, as on paper. The rail sits on
+  // the chrome (`bg`); solving on `panel` was only right while the two were
+  // close, and Vellum's white card would leave the marks at 2.6:1 on the rail.
+  // Consumed by `groupMarkColor` (RailMissionGroup.tsx).
   for (const name of PALE_TINTS) {
     const accent = TINTS[name].accent;
-    root.style.setProperty(`--tint-mark-${name}`, solveMarkInk(accent, t.text, t.panel) ?? accent);
+    root.style.setProperty(`--tint-mark-${name}`, solveMarkInk(accent, t.text, t.bg) ?? accent);
   }
 
   // Diff row tints. A flat 0.08 was correct only for atelier: the same alpha
@@ -379,7 +493,7 @@ function applyThemeToDom(t: ThemeConfig, { following = false } = {}) {
     } else {
       window.localStorage.setItem(
         MIRROR_KEY,
-        JSON.stringify({ bg: t.bg, panel: t.panel, text: t.text, dark }),
+        JSON.stringify({ bg: t.bg, panel: t.panel, text: t.text, dark, ladder: ladderMirror(ladder) }),
       );
     }
   } catch {

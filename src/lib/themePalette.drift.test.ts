@@ -155,13 +155,26 @@ describe("static fallbacks track theme.rs", () => {
         tokensSrc,
         // hairlineSoft is atelier's border because atelier's hairline is
         // already quiet on its panel (themeStore.hairlineSoft).
-        { ivory: a.text, sage: a.text_dim, mute: a.text_muted, hairlineSoft: a.border, inkFill: a.text, inkOn: a.bg },
+        // chrome and card are atelier's bg and panel (the surface ladder);
+        // the steps between them are held by surfaceLadder.test.ts.
+        {
+          ivory: a.text,
+          sage: a.text_dim,
+          mute: a.text_muted,
+          hairlineSoft: a.border,
+          inkFill: a.text,
+          inkOn: a.bg,
+          chrome: a.bg,
+          card: a.panel,
+        },
       ],
       // xterm + CodeMirror: used before `octo:theme` lands and in jsdom tests.
       [
         "xtermTheme.ts",
         xtermSrc,
         {
+          terminalBg: a.terminal_bg,
+          onyx: a.bg,
           brass: a.accent,
           ivory: a.text,
           sage: a.text_dim,
