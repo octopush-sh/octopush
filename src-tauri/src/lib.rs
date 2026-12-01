@@ -236,6 +236,7 @@ pub fn run() {
             commands::sketchbook_path,
             commands::claim_genesis_rename,
             commands::update_project_customization,
+            commands::clear_project_tint,
             commands::set_project_pinned,
             commands::set_project_order,
             commands::close_project,

@@ -185,21 +185,30 @@ export function WorkContextPanel({
   const refreshable = activePill === "mine" || activePill === "epic";
 
   // Whether the lists overflow the room they have: only then does their
-  // wrapper scroll and fade (measured, and re-measured as the Companion is
-  // resized or the lists change).
+  // wrapper scroll (measured, and re-measured as the Companion is resized or
+  // the lists change). The right edge fades only while more of the lists lies
+  // past it, so at the end of the scroll the last segment reads in full.
   const listsRef = useRef<HTMLDivElement | null>(null);
   const [listsOverflow, setListsOverflow] = useState(false);
+  const [listsMore, setListsMore] = useState(false);
   const listsKey = visiblePills.map((p) => `${p.key}:${p.count}`).join("|");
   useLayoutEffect(() => {
     const el = listsRef.current;
     if (!el) return;
-    const measure = () => setListsOverflow(el.scrollWidth > el.clientWidth + 1);
+    const measure = () => {
+      const over = el.scrollWidth > el.clientWidth + 1;
+      setListsOverflow(over);
+      setListsMore(over && el.scrollLeft + el.clientWidth < el.scrollWidth - 1);
+    };
     measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    if (el.firstElementChild) ro.observe(el.firstElementChild);
-    return () => ro.disconnect();
+    el.addEventListener("scroll", measure, { passive: true });
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(el);
+    if (el.firstElementChild) ro?.observe(el.firstElementChild);
+    return () => {
+      el.removeEventListener("scroll", measure);
+      ro?.disconnect();
+    };
   }, [listsKey]);
 
   function handleRefresh() {
@@ -214,16 +223,19 @@ export function WorkContextPanel({
       {/* ── Lists (a small segmented control) + refresh + fold ───── */}
       <div className="flex items-center gap-1">
         {/* The tray keeps its natural width; when it is wider than the room
-            this wrapper scrolls it sideways and fades its right edge, and only
-            then. Its 4px of padding keeps the segments' focus ring inside the
-            scroll box, so the ring is never clipped. */}
+            this wrapper scrolls it sideways, and only then. Its 4px of padding
+            keeps the segments' focus ring inside the scroll box, so the ring
+            is never clipped. The right-edge fade is 24px, and the scroll
+            padding matches it: a focused segment is scrolled clear of the
+            fade (or to the end, where the fade is gone). */}
         <div
           ref={listsRef}
           data-testid="work-context-lists"
           data-overflow={listsOverflow || undefined}
+          data-more={listsMore || undefined}
           className={`-my-1 min-w-0 flex-1 py-1 pl-1 -ml-1 ${
-            listsOverflow ? "overflow-x-auto pr-1 [mask-image:linear-gradient(to_right,black_85%,transparent)]" : ""
-          }`}
+            listsOverflow ? "overflow-x-auto scroll-pl-1 scroll-pr-6 pr-1" : ""
+          } ${listsMore ? "[mask-image:linear-gradient(to_left,transparent,black_24px)]" : ""}`}
         >
           <div role="tablist" aria-label="Work context" className={`${SEGMENT_TRAY} inline-flex`}>
             {visiblePills.map((p) => {
@@ -235,6 +247,9 @@ export function WorkContextPanel({
                   role="tab"
                   aria-selected={active}
                   onClick={() => setActivePill(p.key)}
+                  // `nearest` honours the wrapper's scroll padding, so the
+                  // focused segment never rests under the fade.
+                  onFocus={(e) => e.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
                   className={`shrink-0 ${segmentClass({ chosen: active, size: "sm" })}`}
                 >
                   {p.label}
