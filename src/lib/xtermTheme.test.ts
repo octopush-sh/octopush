@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { getXtermTheme, terminalCellWidth, XTERM_FONT_FAMILY } from "./xtermTheme";
+import { getXtermTheme, otherGroundPalette, terminalCellWidth, XTERM_FONT_FAMILY } from "./xtermTheme";
 
 describe("xtermTheme", () => {
   afterEach(() => {
@@ -43,6 +43,37 @@ describe("xtermTheme", () => {
     expect(theme.brightWhite).toBe("#2a201a");
     // Foreground must not equal background — the bug this fixes.
     expect(theme.foreground).not.toBe(theme.background);
+  });
+
+  it("paints the other ground from the reversed pair: the theme's text as ground, its background as ink", () => {
+    // Midnight's pair, as themeStore.deriveRefinedTokens writes it.
+    const root = document.documentElement;
+    root.style.setProperty("--color-octo-terminal-alt-bg", "#c9d1d9");
+    root.style.setProperty("--color-octo-terminal-alt-fg", "#0d1117");
+    const theme = getXtermTheme("other");
+    const p = otherGroundPalette("#c9d1d9", "#0d1117");
+    expect(theme.background).toBe("#c9d1d9");
+    expect(theme.foreground).toBe("#0d1117");
+    expect(theme.brightWhite).toBe("#0d1117");
+    expect(theme.black).toBe("#c9d1d9");
+    expect(theme.cursorAccent).toBe("#c9d1d9");
+    // Every ANSI slot comes from the solved set, never from the theme's own
+    // inks, which fail on this ground.
+    expect([theme.red, theme.brightRed]).toEqual([p.red, p.red]);
+    expect([theme.green, theme.yellow, theme.blue, theme.magenta, theme.cyan]).toEqual([p.green, p.yellow, p.blue, p.magenta, p.blue]);
+    expect([theme.white, theme.brightBlack, theme.cursor]).toEqual([p.dim, p.faint, p.cursor]);
+    expect(theme.selectionBackground).toBe(p.selection);
+    expect(theme.scrollbarSliderBackground).toBe(p.scrollbar);
+    expect(theme.scrollbarSliderActiveBackground).toBe(p.scrollbarActive);
+    // The theme's own ground is untouched by the other one.
+    expect(getXtermTheme().background).not.toBe("#c9d1d9");
+    expect(getXtermTheme("theme")).toEqual(getXtermTheme());
+  });
+
+  it("falls back to atelier's reversed pair for the other ground before the tokens land", () => {
+    const theme = getXtermTheme("other");
+    expect(theme.background).toBe("#f4ecdb");
+    expect(theme.foreground).toBe("#0c0a08");
   });
 
   it("keeps a column width only once the terminal font has loaded, never the estimate", () => {

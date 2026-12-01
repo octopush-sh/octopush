@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Check, List, Plus } from "lucide-react";
+import { Check, List, Moon, Plus, Sun } from "lucide-react";
 import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -15,6 +15,9 @@ import {
   type PaneLayout,
 } from "../../stores/terminalLayoutStore";
 import { useAttentionStore } from "../../stores/attentionStore";
+import { useTerminalPrefs, type TerminalGround } from "../../stores/terminalPrefsStore";
+import { useThemeStore } from "../../stores/themeStore";
+import { isDarkBackground } from "../../lib/contrast";
 import { useModifierPeek } from "../../hooks/useModifierPeek";
 import { useAnchoredMenu } from "../../lib/useAnchoredMenu";
 import { iconForSessionRole } from "../../lib/roleIcons";
@@ -48,8 +51,9 @@ const GAP_PX = 2;
 const MORE_PX = 34;
 /** The folded line's `N sessions` button (mono 11px, two digits). */
 const SESSIONS_PX = 88;
-/** The controls after the cells, at the line's right end: the layout button. */
-const TAIL_PX = [CONTROL_PX];
+/** The controls after the cells, at the line's right end: the terminal ground
+ *  toggle and the layout button. */
+const TAIL_PX = [CONTROL_PX, CONTROL_PX];
 
 /** The root's padding each side: room inside its clip for the one focus ring
  *  (1.5px, 2px off the control). Not room for cells. */
@@ -119,7 +123,8 @@ export function namedLineWidth(labels: readonly string[]): number {
 
 /**
  * The line's floor: the fold button as an icon, the focused session's cell,
- * `+` and the layout button, plus the root's padding each side. The line is
+ * `+`, the ground toggle and the layout button, plus the root's padding each
+ * side. The line is
  * the head of the Run card (#1352), so this is its own floor rather than a
  * track reserved beside the mode switcher.
  */
@@ -323,7 +328,7 @@ const CELL = `flex h-[26px] items-center rounded-control transition-colors durat
  * is doing, its jump key — with no actions: a session's actions live on its
  * pane's caption. Dragging a cell along the line reorders the sessions
  * (`reorderTerminals`), and ⌘⌥N follows. After the cells: `+`; at the right
- * end, the layout button.
+ * end, the view's controls: the terminal ground toggle and the layout button.
  */
 export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
   const terminals = useTerminalsStore((s) => s.getTerminals(workspaceId));
@@ -342,6 +347,9 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
   const waits = useAttentionStore((s) => s.waitsByTerminal);
   const peek = useModifierPeek();
   const label = useInstantLabel();
+  const ground = useTerminalPrefs((s) => s.ground);
+  const toggleGround = useTerminalPrefs((s) => s.toggleGround);
+  const theme = useThemeStore((s) => s.theme);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [available, setAvailable] = useState(0);
@@ -679,6 +687,8 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
 
           {/* The view's controls sit at the head's right end, apart from the
               sessions they lay out. */}
+          <GroundToggle ground={ground} dark={groundIsDark(ground, theme)} onToggle={toggleGround} />
+
           <button
             type="button"
             data-line-stop
@@ -688,7 +698,7 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
             aria-label="Layout"
             title={`Layout · ${count} ${count === 1 ? "pane" : "panes"}`}
             {...layoutMenu.buttonProps}
-            className={`octo-fade-in ml-auto ${CONTROL}`}
+            className={`octo-fade-in ${CONTROL}`}
           >
             <PaneLayoutIcon layout={current} orientation={orientation} />
           </button>
@@ -775,5 +785,44 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
           document.body,
         )}
     </div>
+  );
+}
+
+// ─── The terminal ground ──────────────────────────────────────────
+
+/** Whether the terminals sit on a dark ground now: the theme's `terminal_bg`,
+ *  or on the other ground its text. Atelier's answer before the theme loads. */
+export function groundIsDark(
+  ground: TerminalGround,
+  theme: { terminalBg: string; text: string } | null,
+): boolean {
+  if (!theme) return ground === "theme";
+  return isDarkBackground(ground === "theme" ? theme.terminalBg : theme.text);
+}
+
+/**
+ * The terminal ground toggle (spec §3.11): an icon button at the head's right
+ * end that puts every session's terminal on the theme's other ground, or back.
+ * The icon is the ground the terminals are on now (a moon on a dark one, a sun
+ * on a light one), so it reads the same in every theme; pressed means the
+ * other ground. The same choice is in Settings › Appearance.
+ */
+function GroundToggle({ ground, dark, onToggle }: { ground: TerminalGround; dark: boolean; onToggle: () => void }) {
+  const Icon = dark ? Moon : Sun;
+  return (
+    <button
+      type="button"
+      data-line-stop
+      tabIndex={-1}
+      data-testid="session-ground"
+      data-tour={tourId("run-terminal-ground")}
+      aria-label="Terminal ground: switch to the other one"
+      title="Terminal ground: switch to the other one"
+      aria-pressed={ground === "other"}
+      onClick={onToggle}
+      className={`octo-fade-in ml-auto ${CONTROL}`}
+    >
+      <Icon size={15} strokeWidth={1.75} aria-hidden />
+    </button>
   );
 }
