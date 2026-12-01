@@ -978,8 +978,12 @@ export const ipc = {
       nameOverride: args.nameOverride ?? null,
       credentials: args.credentials ?? null,
     }),
+  /** `null` leaves that field as it is: a rename never touches the tint. */
   updateProjectCustomization: (projectId: string, name: string | null, tint: string | null) =>
     invoke<void>("update_project_customization", { projectId, name, tint }),
+  /** The Customize menu's No tint (#1352): the stored tint goes back to NULL.
+   *  Called only through `saveProjectCustomization`. */
+  clearProjectTint: (projectId: string) => invoke<void>("clear_project_tint", { projectId }),
   closeProject: (projectId: string) =>
     invoke<void>("close_project", { projectId }),
   deleteProject: (projectId: string) =>

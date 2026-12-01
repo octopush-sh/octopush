@@ -9,6 +9,7 @@ vi.mock("./ipc", async (importOriginal) => {
       claimGenesisRename: vi.fn(),
       aiComplete: vi.fn(),
       updateProjectCustomization: vi.fn(),
+      clearProjectTint: vi.fn(),
       suggestModel: vi.fn(),
     },
   };
@@ -27,6 +28,7 @@ const m = {
   candidate: vi.mocked(ipc.claimGenesisRename),
   ai: vi.mocked(ipc.aiComplete),
   rename: vi.mocked(ipc.updateProjectCustomization),
+  clearTint: vi.mocked(ipc.clearProjectTint),
 };
 
 const run = (over: Partial<Run> = {}): Run => ({
@@ -54,6 +56,26 @@ describe("genesis post-build rename", () => {
     // The action performs the rename.
     toast.action.onClick();
     expect(m.rename).toHaveBeenCalledWith("proj1", "task-tracker", null);
+  });
+
+  it("keeps a tint the project already has (#1352)", async () => {
+    // The backend's contract: a null field is left as it is; only
+    // `clear_project_tint` clears the tint.
+    const row = { name: "untitled", tint: "rouge" as string | null };
+    m.rename.mockImplementation(async (_id, name, tint) => {
+      if (name !== null) row.name = name;
+      if (tint !== null) row.tint = tint;
+    });
+    m.clearTint.mockImplementation(async () => {
+      row.tint = null;
+    });
+    m.candidate.mockResolvedValue({ projectId: "proj1", prompt: "a CLI to track daily tasks" });
+    m.ai.mockResolvedValue({ text: "task-tracker", inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    await maybeOffer(run());
+    pushToastMock.mock.calls[0][0].action.onClick();
+    await vi.waitFor(() => expect(row.name).toBe("task-tracker"));
+    expect(row.tint).toBe("rouge");
+    expect(m.clearTint).not.toHaveBeenCalled();
   });
 
   it("does nothing for a non-genesis (or already-offered) project", async () => {

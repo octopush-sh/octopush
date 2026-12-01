@@ -5424,12 +5424,30 @@ pub async fn update_project_customization(
     name: Option<String>,
     tint: Option<String>,
 ) -> AppResult<()> {
-    // The Customize menu always sends the tint it shows: a name to set, or
-    // null for No tint, which clears the stored one (#1352). The name keeps
-    // `update_project`'s "None leaves it" rule.
-    let db = state.db.lock();
-    db.update_project(&project_id, name.as_deref(), None)?;
-    db.set_project_tint(&project_id, tint.as_deref())
+    update_project_customization_in(&state.db.lock(), &project_id, name.as_deref(), tint.as_deref())
+}
+
+/// `None` leaves a field as it is: a caller that only renames (the genesis
+/// "Rename to …", the legacy customization migration) never touches the tint.
+/// Clearing a tint is its own command, `clear_project_tint`.
+pub(crate) fn update_project_customization_in(
+    db: &crate::db::Db,
+    project_id: &str,
+    name: Option<&str>,
+    tint: Option<&str>,
+) -> AppResult<()> {
+    db.update_project(project_id, name, tint)
+}
+
+/// The Customize menu's No tint (#1352): the project's stored tint goes back to
+/// NULL, so its hexagon reads in mute ink. Nothing else calls it.
+#[tauri::command]
+pub async fn clear_project_tint(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    clear_project_tint_in(&state.db.lock(), &project_id)
+}
+
+pub(crate) fn clear_project_tint_in(db: &crate::db::Db, project_id: &str) -> AppResult<()> {
+    db.clear_project_tint(project_id)
 }
 
 #[tauri::command]
