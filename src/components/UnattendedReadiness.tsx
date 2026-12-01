@@ -24,13 +24,40 @@ import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
  *  - **Unattended** (Pro): Pro reads "Runs unattended" (the crew survives app
  *    quit); Free reads `Pro`, whose popover offers the `runs.detached` upsell.
  */
-export function UnattendedReadiness({ workspaceId }: { workspaceId: string }) {
+export function UnattendedReadiness({ workspaceId, openFact, onOpenFact }: { workspaceId: string } & FactHost) {
   return (
     <>
-      <RunsInFact workspaceId={workspaceId} />
-      <UnattendedFact />
+      <RunsInFact workspaceId={workspaceId} openFact={openFact} onOpenFact={onOpenFact} />
+      <UnattendedFact openFact={openFact} onOpenFact={onOpenFact} />
     </>
   );
+}
+
+/** The two facts here, by the name the launcher's host keeps open. */
+export type LaunchFact = "runs-in" | "unattended";
+
+/** The launcher holds which of its facts is open, so one is open at a time
+ *  (its own At most included). Left out, each fact keeps its own state. */
+interface FactHost {
+  openFact?: string | null;
+  onOpenFact?: (fact: LaunchFact | null) => void;
+}
+
+/** One fact's open state: the host's when it has one, else its own. */
+function useFactOpen(name: LaunchFact, host: FactHost): [boolean, () => void, () => void] {
+  const [own, setOwn] = useState(false);
+  const hosted = host.onOpenFact !== undefined;
+  const open = hosted ? host.openFact === name : own;
+  const toggle = useCallback(() => {
+    if (host.onOpenFact) host.onOpenFact(host.openFact === name ? null : name);
+    else setOwn((v) => !v);
+  }, [host, name]);
+  const close = useCallback(() => {
+    if (host.onOpenFact) {
+      if (host.openFact === name) host.onOpenFact(null);
+    } else setOwn(false);
+  }, [host, name]);
+  return [open, toggle, close];
 }
 
 const SANDBOX_TITLE =
@@ -39,15 +66,14 @@ const OFF_TITLE =
   "Turn the sandbox off, if a build needs to write outside the workspace. It asks first.";
 
 /** The sandbox as a fact: where the crew's agents run. */
-export function RunsInFact({ workspaceId }: { workspaceId: string }) {
+export function RunsInFact({ workspaceId, openFact, onOpenFact }: { workspaceId: string } & FactHost) {
   const missionId = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.id ?? null);
   const execIso = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.execIsolation ?? null);
   const gitIso = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.gitIsolation ?? null);
   const setExecIsolation = useMissionsStore((s) => s.setExecIsolation);
   const endsFirstBuild = useFirstBuildOnItsOwn(workspaceId);
   const [enabling, setEnabling] = useState(false);
-  const [open, setOpen] = useState(false);
-  const close = useCallback(() => setOpen(false), []);
+  const [open, toggle, close] = useFactOpen("runs-in", { openFact, onOpenFact });
 
   const sandboxed = execIso === "sandbox";
   // Turning it off asks first (#1230), on the mission it was opened for.
@@ -93,7 +119,7 @@ export function RunsInFact({ workspaceId }: { workspaceId: string }) {
   if (!missionId) return null;
 
   const choose = (next: "sandbox" | "none") => {
-    setOpen(false);
+    close();
     if (enabling || next === (sandboxed ? "sandbox" : "none")) return;
     if (next === "none") setConfirmFor(missionId);
     else void change(missionId, "sandbox");
@@ -108,7 +134,7 @@ export function RunsInFact({ workspaceId }: { workspaceId: string }) {
         popLabel="Runs in"
         tour={tourId("direct-launcher-runs-in")}
         open={open}
-        onToggle={() => setOpen((v) => !v)}
+        onToggle={toggle}
         onClose={close}
       >
         <OptionList
@@ -134,12 +160,11 @@ export function RunsInFact({ workspaceId }: { workspaceId: string }) {
 
 /** Unattended runs as a fact: Pro reads it; Free reads `Pro` and its popover
  *  offers the upgrade. */
-export function UnattendedFact() {
+export function UnattendedFact({ openFact, onOpenFact }: FactHost = {}) {
   const { hasFeature } = useEntitlement();
   const detached = hasFeature("runs.detached");
   const showUpgrade = useUpgradeStore((s) => s.show);
-  const [open, setOpen] = useState(false);
-  const close = useCallback(() => setOpen(false), []);
+  const [open, toggle, close] = useFactOpen("unattended", { openFact, onOpenFact });
   if (detached) {
     return (
       <Fact
@@ -167,7 +192,7 @@ export function UnattendedFact() {
       popLabel="Runs while you're away"
       tour={tourId("direct-launcher-unattended")}
       open={open}
-      onToggle={() => setOpen((v) => !v)}
+      onToggle={toggle}
       onClose={close}
     >
       <p className="m-0 mb-2.5 text-[12.5px] leading-[1.5] text-octo-sage">
@@ -176,7 +201,7 @@ export function UnattendedFact() {
       <Button
         variant="ghost"
         onClick={() => {
-          setOpen(false);
+          close();
           showUpgrade({ feature: "runs.detached", used: 0, limit: 0 });
         }}
       >

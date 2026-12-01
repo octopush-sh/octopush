@@ -908,4 +908,72 @@ describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
       setOnline(true);
     }
   });
+
+  it("offline with a cloud crew, Begin is not ready: no beacon, and ⌘⏎ does nothing", () => {
+    setOnline(false);
+    try {
+      const onBegin = vi.fn();
+      const { container } = render0("build it", onBegin);
+      expect(container.querySelectorAll(".octo-stage-pulse")).toHaveLength(0);
+      fireEvent.keyDown(screen.getByLabelText("The brief"), { key: "Enter", metaKey: true });
+      expect(onBegin).not.toHaveBeenCalled();
+    } finally {
+      setOnline(true);
+    }
+  });
+
+  it("offline, an API crew on local models can begin, unless a stage escalates to a cloud model", async () => {
+    const { useProvidersStore } = await import("../stores/providersStore");
+    const before = useProvidersStore.getState().providers;
+    useProvidersStore.setState({
+      providers: [{ name: "ollama", enabled: true, local: true, models: [{ id: "m" }, { id: "m2" }] }] as never,
+    });
+    setOnline(false);
+    try {
+      const onBegin = vi.fn();
+      const { unmount, container } = render0("build it", onBegin);
+      expect(container.querySelectorAll(".octo-stage-pulse")).toHaveLength(1);
+      fireEvent.keyDown(screen.getByLabelText("The brief"), { key: "Enter", metaKey: true });
+      expect(onBegin).toHaveBeenCalledTimes(1);
+      unmount();
+      storeState.pipelines = [{ ...PIPE, stages: PIPE.stages.map((st, i) => (i === 1 ? { ...st, escalateModel: "cloud-model" } : st)) }];
+      render0("build it", onBegin);
+      expect(screen.getByRole("button", { name: "Begin the run" })).toHaveAttribute("title", "Offline: pick a crew that runs on Claude Code or a local model");
+    } finally {
+      setOnline(true);
+      useProvidersStore.setState({ providers: before });
+    }
+  });
+
+  it("says every reason Begin can't be used in the line under the card", () => {
+    render0("");
+    expect(screen.getByText("Write the brief first")).toBeInTheDocument();
+  });
+
+  it("keeps the arrow keys to the tickets: the pencil and a ticket's menu keep theirs", async () => {
+    storeState.pipelines = [PIPE, PERF];
+    render0();
+    const group = screen.getByRole("radiogroup", { name: "Crew" });
+    const [ff] = Array.from(group.querySelectorAll<HTMLElement>('[role="radio"]'));
+    const pencil = screen.getByRole("button", { name: "Edit Feature Factory" });
+    pencil.focus();
+    fireEvent.keyDown(pencil, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(pencil);
+    fireEvent.contextMenu(ff);
+    const item = await screen.findByRole("menuitem", { name: /Export crew/ });
+    item.focus();
+    fireEvent.keyDown(item, { key: "ArrowDown" });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(group.contains(document.activeElement)).toBe(false);
+  });
+
+  it("opens one fact at a time: the host holds which", () => {
+    render0();
+    fireEvent.click(screen.getByRole("button", { name: "At most: no budget" }));
+    expect(screen.getByRole("dialog", { name: "At most" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Runs unattended: Pro" }));
+    expect(screen.queryByRole("dialog", { name: "At most" })).toBeNull();
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "Runs while you're away" })).toBeInTheDocument();
+  });
 });

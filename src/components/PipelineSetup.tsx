@@ -31,7 +31,7 @@ import { Reveal } from "./primitives/Reveal";
 import { useOnline } from "../hooks/useOnline";
 import { useProvidersStore } from "../stores/providersStore";
 import { tourId } from "../lib/tour/ids";
-import { UnattendedReadiness } from "./UnattendedReadiness";
+import { UnattendedReadiness, type LaunchFact } from "./UnattendedReadiness";
 import { RichPromptTextarea } from "./direct/RichPromptTextarea";
 import { useMissionsStore } from "../stores/missionsStore";
 import {
@@ -356,10 +356,32 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
           .map((s) => [s.position, overrides[s.position]] as [number, string])
       : [];
 
+  // Offline (spec §4.4): a crew whose stages call a cloud model over the API
+  // can't start; one on Claude Code or a local model can, so Begin is held
+  // back only for the first. A stage's escalation model counts too: the
+  // stage may need it mid-run.
+  const online = useOnline();
+  const providers = useProvidersStore((s) => s.providers);
+  const refreshCatalog = useProvidersStore((s) => s.refresh);
+  useEffect(() => {
+    if (!online) void refreshCatalog();
+  }, [online, refreshCatalog]);
+  const needsNetwork = useMemo(() => {
+    if (!selected) return false;
+    const local = new Set(providers.filter((p) => p.local).flatMap((p) => p.models.map((m) => m.id)));
+    return effectiveStages.some(
+      (st) =>
+        st.substrate !== "cli" &&
+        [overrides[st.position] ?? st.agentModel, st.escalateModel].some((m) => !!m && !local.has(m)),
+    );
+  }, [selected, effectiveStages, overrides, providers]);
+  const offlineBlocks = !online && needsNetwork;
+
   // Law 2 — the launcher is ready when brief + ensemble + concurrency + quota
-  // all hold; only then does the beacon land on the CTA.
+  // (+ the network, offline) all hold; only then does the beacon land on the
+  // CTA. Not ready, ⌘⏎ does nothing either (`beginNow`).
   const quotaExhausted = !!usage && usage.limit != null && usage.used >= usage.limit;
-  const ready = !!selected && task.trim().length > 0 && !executingRun && !quotaExhausted;
+  const ready = !!selected && task.trim().length > 0 && !executingRun && !quotaExhausted && !offlineBlocks;
   const beacon =
     beaconAnchor({ run: null, blockedStage: null, runningStage: null, launcherReady: ready })?.kind === "launcher";
 
@@ -388,21 +410,6 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   };
 
 
-  // Offline (spec §4.4): a crew whose stages call a cloud model over the API
-  // can't start; one on Claude Code or a local model can, so Begin is held
-  // back only for the first.
-  const online = useOnline();
-  const providers = useProvidersStore((s) => s.providers);
-  const refreshCatalog = useProvidersStore((s) => s.refresh);
-  useEffect(() => {
-    if (!online) void refreshCatalog();
-  }, [online, refreshCatalog]);
-  const needsNetwork = useMemo(() => {
-    if (!selected) return false;
-    const local = new Set(providers.filter((p) => p.local).flatMap((p) => p.models.map((m) => m.id)));
-    return effectiveStages.some((st) => st.substrate !== "cli" && !local.has(overrides[st.position] ?? st.agentModel));
-  }, [selected, effectiveStages, overrides, providers]);
-  const offlineBlocks = !online && needsNetwork;
 
   // The crew rail is a radiogroup with one tab stop: the chosen ticket, or the
   // last one the arrows reached. The arrows move; Space, Enter or a click
@@ -415,8 +422,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const onTicketKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const n = pipelines.length;
     if (n < 2) return;
-    const from = ticketRefs.current.findIndex((el) => el === document.activeElement);
-    const base = from < 0 ? stopAt : from;
+    // Only a ticket's own keys: a ticket's context menu (its events bubble
+    // out of the portal) and its pencil keep theirs.
+    const from = ticketRefs.current.findIndex((el) => el === e.target);
+    if (from < 0) return;
+    const base = from;
     let next = -1;
     if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (base + 1) % n;
     else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (base - 1 + n) % n;
@@ -428,9 +438,12 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     ticketRefs.current[next]?.focus();
   };
 
-  // The brief bar's budget fact: its value at rest, the input one click away.
-  const [budgetOpen, setBudgetOpen] = useState(false);
-  const closeBudget = useCallback(() => setBudgetOpen(false), []);
+  // The brief bar's facts open one at a time: the host holds which one is
+  // open (as the Welcome desk does). The budget's value reads at rest, its
+  // input one click away.
+  const [openFact, setOpenFact] = useState<LauncherFact | null>(null);
+  const budgetOpen = openFact === "budget";
+  const closeFact = useCallback(() => setOpenFact(null), []);
   const budget = parseBudget(budgetText);
 
   const beginReason = executingRun
@@ -446,7 +459,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
             : !task.trim()
               ? "Write the brief first"
               : null;
-  const reasonLine = executingRun || quotaExhausted || offlineBlocks ? beginReason : null;
+  // The reason sits beside the CTA too, whatever it is (spec §3.8).
+  const reasonLine = beginReason;
   const runsLeft = usage
     ? usage.limit != null
       ? `${Math.max(0, usage.limit - usage.used)} ${usage.limit - usage.used === 1 ? "run" : "runs"} left this month${plan === "free" ? " · Free" : ""}`
@@ -515,8 +529,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               popLabel="At most"
               tour={tourId("direct-launcher-budget")}
               open={budgetOpen}
-              onToggle={() => setBudgetOpen((v) => !v)}
-              onClose={closeBudget}
+              onToggle={() => setOpenFact((f) => (f === "budget" ? null : "budget"))}
+              onClose={closeFact}
             >
               <div className="flex items-center gap-2">
                 <label
@@ -535,7 +549,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         e.preventDefault();
-                        setBudgetOpen(false);
+                        setOpenFact(null);
                       }
                     }}
                     placeholder="no budget"
@@ -551,7 +565,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               </div>
               <p className="m-0 mt-2 text-[12.5px] leading-[1.5] text-octo-sage">The crew stops and asks when it reaches this.</p>
             </Fact>
-            {workspaceId && <UnattendedReadiness workspaceId={workspaceId} />}
+            {workspaceId && <UnattendedReadiness workspaceId={workspaceId} openFact={openFact} onOpenFact={setOpenFact} />}
             <span className="flex-1" />
             <Button
               variant="ceremonial"
@@ -948,6 +962,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     </div>
   );
 }
+
+/** The facts of the brief bar, of which the host keeps one open at a time. */
+type LauncherFact = "budget" | LaunchFact;
 
 /** A note line between the brief card and Crew: an icon, then one sentence. */
 const NOTE = "m-0 flex items-start gap-2 px-1 text-[12.5px] leading-[1.5]";

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { ChevronDown, type LucideIcon } from "lucide-react";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { FOCUS_RING } from "../controls/Button";
@@ -63,22 +63,7 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
   const button = useRef<HTMLButtonElement>(null);
   const popId = useId();
   const pop = useRef<HTMLDivElement>(null);
-  // The popover rises above the fact, aligned to its left edge; where that
-  // would run past the right edge of what clips it (a narrow canvas, the
-  // window), it slides left just enough to fit, never past the left edge.
-  const [shift, setShift] = useState(0);
-  useLayoutEffect(() => {
-    if (!open) {
-      setShift(0);
-      return;
-    }
-    const el = pop.current;
-    if (!el) return;
-    const box = el.getBoundingClientRect();
-    const clip = clipBox(el);
-    const over = box.right - (clip.right - CLIP_GAP);
-    if (over > 0) setShift(-Math.min(over, Math.max(0, box.left - (clip.left + CLIP_GAP))));
-  }, [open]);
+  const fit = usePopoverFit(open, pop);
 
   useEffect(() => {
     if (!open) return;
@@ -104,10 +89,22 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
         if (!at || at === document.body || !at.isConnected) button.current?.focus({ preventScroll: true });
       }, 0);
     };
+    // Focus leaving the fact (Tab, or a click that focuses another control)
+    // closes it, so one popover is open at a time from the keyboard too. A
+    // listbox inside draws its options in a portal: focus there stays.
+    const onFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget;
+      if (!(next instanceof Element)) return;
+      if (wrap.current?.contains(next) || next.closest('[role="listbox"]')) return;
+      onClose();
+    };
+    const node = wrap.current;
+    node?.addEventListener("focusout", onFocusOut);
     // Capture, so Escape closes the popover before anything behind it.
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onDown);
     return () => {
+      node?.removeEventListener("focusout", onFocusOut);
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onDown);
     };
@@ -174,7 +171,7 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
           role="dialog"
           aria-label={popLabel}
           className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 ${wide ? "w-[340px]" : "w-[292px]"} max-w-[84vw] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
-          style={{ transformOrigin: shift ? "bottom center" : "bottom left", left: shift || undefined }}
+          style={{ transformOrigin: fit.left ? "bottom center" : "bottom left", left: fit.left || undefined, maxWidth: fit.maxWidth }}
         >
           <p className="octo-label m-0 mb-2 leading-none">{popLabel}</p>
           {children}
@@ -186,6 +183,37 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
 
 /** The room a popover keeps from the edge that clips it. */
 const CLIP_GAP = 8;
+
+/**
+ * Keeps a popover inside what clips it. The popover is anchored at its
+ * (positioned) parent's left edge; where that would run past the right edge
+ * of the nearest ancestor that clips it sideways (a narrow canvas) or of the
+ * window, it slides left just enough to fit, never past the left edge; one
+ * wider than that room is capped to it. Measured from layout boxes
+ * (`offsetLeft` / `offsetWidth`), which ignore the entrance's scale, so the
+ * slide is exact. Returns the `left` (≤ 0, px) and the `maxWidth` to apply.
+ */
+export function usePopoverFit(open: boolean, pop: RefObject<HTMLElement | null>): { left: number; maxWidth?: number } {
+  const [fit, setFit] = useState<{ left: number; maxWidth?: number }>({ left: 0 });
+  useLayoutEffect(() => {
+    if (!open) {
+      setFit({ left: 0 });
+      return;
+    }
+    const el = pop.current;
+    const anchor = el?.parentElement;
+    if (!el || !anchor) return;
+    const clip = clipBox(el);
+    const room = clip.right - clip.left - 2 * CLIP_GAP;
+    const width = Math.min(el.offsetWidth, room);
+    const left = anchor.getBoundingClientRect().left + el.offsetLeft;
+    const over = left + width - (clip.right - CLIP_GAP);
+    const slide = over > 0 ? -Math.min(over, Math.max(0, left - (clip.left + CLIP_GAP))) : 0;
+    const maxWidth = el.offsetWidth > room && room > 0 ? room : undefined;
+    if (slide || maxWidth) setFit({ left: slide, maxWidth });
+  }, [open, pop]);
+  return fit;
+}
 
 /** The sides of the nearest ancestor that clips `el` sideways (a scrolling
  *  canvas), else the window's. */
