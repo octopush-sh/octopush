@@ -218,6 +218,22 @@ describe("ReviewCanvas toolbar", () => {
     expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
   });
 
+  it("leaves an Escape another surface already took: the review pass stays open (#1352 review)", () => {
+    renderCanvas();
+    fireEvent.click(screen.getByRole("button", { name: /review this change with a model/i }));
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
+    // The narrow navigator's drawer folds on this Escape and prevents it.
+    const taken = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    taken.preventDefault();
+    act(() => {
+      window.dispatchEvent(taken);
+    });
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
+    // An Escape nothing took still closes it.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("complementary", { name: "Review pass" })).toBeNull();
+  });
+
   it("More holds the shed controls: layout, whitespace, tests and history", () => {
     renderCanvas();
     const more = screen.getByRole("button", { name: /more view options/i });
