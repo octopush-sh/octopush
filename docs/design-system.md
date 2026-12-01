@@ -26,7 +26,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
-- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The other panes take the header and the section titles now and their cards in the second half.
+- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The second half carries it to Models, Usage, Routines, Integrations, Account, Shortcuts, Privacy and About: lists as cards of rows, stats as cards, master lists on the room's ground with the raised current line, every pane action a sans `Button` casting, and the Settings dialogs on the sheet's frame (`DIALOG_FRAME`).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -1312,6 +1312,16 @@ frames a destination, not an interruption. Rules:
   ("Saved") is mono 11px verdigris. The `Switch` is 30 × 18: off, a
   `border-strong` track and a sage knob; on, brass-ghost under a brass-dim
   edge with a brass knob (the one place a setting spends brass: it is live).
+- **Master and detail inside a pane** (Models' providers, Issue tracking's
+  trackers): the master list sits on the room's ground like the nav (32px
+  lines, the current one the raised `panel` line, `aria-pressed`); the detail
+  is a card headed by the item's name (sans 13.5/600) and a chip.
+- **Stats** (`Stat`): a card; the label in the label voice, the figure mono
+  18, its note mono 11. Usage's mode cards are choice-like buttons: the soft
+  hairline at rest, brass-dim edge on brass-ghost when chosen.
+- **A Settings dialog** (`DIALOG_FRAME`): the sheet's frame at 360–420px,
+  `DIALOG_LABEL` (sans 12.5/500) over `DIALOG_FIELD`s, Cancel quiet and the
+  primary ink at the right.
 - **Choosing a theme** (Appearance): `panel` cards (10px, soft hairline) in a
   2-column `radiogroup`; the chosen card takes a brass-dim edge, the soft lift
   and a brass check. Arrows move focus without applying (applying repaints

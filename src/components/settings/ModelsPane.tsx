@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pencil, Plus, X, RefreshCw } from "lucide-react";
 import { formatContextTokens } from "../../lib/cost";
+import { tourId } from "../../lib/tour/ids";
 import { ipc } from "../../lib/ipc";
 import { useProvidersStore } from "../../stores/providersStore";
 import type { ModelInfo, ProviderConfig } from "../../lib/types";
@@ -266,7 +267,7 @@ export function ModelsPane() {
               <Button
                 variant="ghost"
                 icon={Plus}
-                tour="settings-models-add-provider"
+                tour={tourId("settings-models-add-provider")}
                 onClick={() => setShowAddProvider(true)}
                 className="mt-2 justify-start"
               >
@@ -547,7 +548,7 @@ function ProviderDetail({
           <Button
             variant="ghost"
             icon={Plus}
-            tour="settings-models-add-model"
+            tour={tourId("settings-models-add-model")}
             onClick={onAddModel}
             className="ml-auto"
           >
