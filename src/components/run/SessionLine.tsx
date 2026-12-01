@@ -25,6 +25,7 @@ import { tourId } from "../../lib/tour/ids";
 import { dur, ease } from "../../lib/tokens";
 import { MenuSurface } from "../MenuSurface";
 import { PaneLayoutIcon } from "../icons/PaneLayoutIcon";
+import { FOCUS_RING, ICON_BUTTON_CLASS } from "../controls/Button";
 
 interface Props {
   workspaceId: string;
@@ -37,14 +38,32 @@ interface Props {
 /** Most session cells the line shows; past it the last one reads `+N`. */
 export const MAX_CELLS = 8;
 
-const CELL_PX = 24;
+/** A session cell without its name: 26px (spec §3.11). */
+const CELL_PX = 26;
+/** A control of the line that is not a session (`+`, the layout button, the
+ *  folded line's list button): the 28px icon button of spec §3.8. */
+const CONTROL_PX = 28;
 const GAP_PX = 2;
-/** The hairline before the layout button: 1px and 6px of air each side. */
-const RULE_PX = 13;
-/** The `+N` cell (mono, two digits). */
-const MORE_PX = 30;
-/** The folded line's `N sessions` button (mono, two digits). */
-const SESSIONS_PX = 78;
+/** The `+N` cell (mono 11px, two digits). */
+const MORE_PX = 34;
+/** The folded line's `N sessions` button (mono 11px, two digits). */
+const SESSIONS_PX = 88;
+/** The controls after the cells, at the line's right end: the layout button. */
+const TAIL_PX = [CONTROL_PX];
+
+/** The root's padding each side: room inside its clip for the one focus ring
+ *  (1.5px, 2px off the control). Not room for cells. */
+export const LINE_PAD_PX = 4;
+
+/** Most cells that carry their session's name (spec §4.2: "cells gain the
+ *  session name while four or fewer fit, then shed to icons"). */
+export const NAMED_MAX = 4;
+/** A name longer than this many characters truncates in its cell. */
+const NAME_MAX_CH = 16;
+/** One character of a name in mono 11.5px: JetBrains Mono's advance is 0.6em. */
+const NAME_CH_PX = 6.9;
+/** A named cell around its name: 9px each side, the 13px icon and a 6px gap. */
+const NAMED_FRAME_PX = 9 + 13 + 6 + 9;
 
 /**
  * The sessions that get a cell, in session order. Up to `capacity` all do;
@@ -73,50 +92,73 @@ export interface LinePlan {
   /** The button that opens ⌘⌥K: `+N` after the cells, or the folded line's
    *  `N sessions`, which becomes a list icon when that is all that fits. */
   counter: "none" | "more" | "sessions" | "list";
+  /** Every cell carries its session's name beside the icon: the first rung,
+   *  for four sessions or fewer. Left out on the rungs below it. */
+  named?: true;
 }
 
 /** Atoms laid in a row with the line's gap between them. */
 const row = (...atoms: number[]) => atoms.reduce((sum, w) => sum + w, 0) + Math.max(0, atoms.length - 1) * GAP_PX;
 
-/** The line's width with `cells` session cells (and the `+N` cell), beside
- *  its fixed tail: `+`, the hairline and the layout button. */
+/** A cell's width with its session's name: the name truncates past
+ *  `NAME_MAX_CH` characters, so a long one costs no more than that. */
+export function namedCellWidth(label: string): number {
+  return Math.ceil(NAMED_FRAME_PX + Math.min([...label].length, NAME_MAX_CH) * NAME_CH_PX);
+}
+
+/** The line's width with `cells` icon cells (and the `+N` cell), beside its
+ *  fixed parts: `+` after the cells and the layout button at the right end. */
 export function lineWidth(cells: number, hasMore: boolean): number {
-  return row(...Array<number>(cells).fill(CELL_PX), ...(hasMore ? [MORE_PX] : []), CELL_PX, RULE_PX, CELL_PX);
+  return row(...Array<number>(cells).fill(CELL_PX), ...(hasMore ? [MORE_PX] : []), CONTROL_PX, ...TAIL_PX);
+}
+
+/** The line's width with a named cell for each of `labels`. */
+export function namedLineWidth(labels: readonly string[]): number {
+  return row(...labels.map(namedCellWidth), CONTROL_PX, ...TAIL_PX);
 }
 
 /**
  * The line's floor: the fold button as an icon, the focused session's cell,
- * `+`, the hairline and the layout button, plus the root's 1px padding each
- * side. The line heads the Run canvas (#1352), whose row is far wider, so
- * this is the line's own floor rather than a track reserved beside the
- * mode switcher.
+ * `+` and the layout button, plus the root's padding each side. The line is
+ * the head of the Run card (#1352), so this is its own floor rather than a
+ * track reserved beside the mode switcher.
  */
-export const LINE_FLOOR_PX = row(CELL_PX, CELL_PX, CELL_PX, RULE_PX, CELL_PX) + 2;
+export const LINE_FLOOR_PX = row(CONTROL_PX, CELL_PX, CONTROL_PX, ...TAIL_PX) + 2 * LINE_PAD_PX;
 
 /**
  * The line's last rung: the list button alone, plus the root's padding. On a
  * row too narrow for the floor the line keeps this much, so switching is
  * never lost to a narrow canvas: ⌘⌥K lists every session and opens a new one.
  */
-export const LINE_LAST_PX = CELL_PX + 2;
+export const LINE_LAST_PX = CONTROL_PX + 2 * LINE_PAD_PX;
 
 /**
  * The line on its demotion ladder: it sheds whole atoms, never half of one.
- * While the cells fit they all show. Too narrow, they fold from the left into
- * one `N sessions` button that opens ⌘⌥K; narrower still that button is a
- * list icon beside the focused session's cell, `+` and the layout button.
- * Narrower than those, the list button is all that is left, and it never
- * goes. An unmeasured track (jsdom, a hidden canvas) decides nothing, and
- * the cells stay.
+ * Four sessions or fewer carry their names while every named cell fits; then
+ * the cells shed their names to icons. Too narrow for every icon, they fold
+ * from the left into one `N sessions` button that opens ⌘⌥K; narrower still
+ * that button is a list icon beside the focused session's cell, `+` and the
+ * layout button. Narrower than those, the list button is all that is left,
+ * and it never goes. An unmeasured track (jsdom, a hidden canvas) decides
+ * nothing, and the cells stay, named where they may be.
  */
-export function planLine(available: number, cells: number, hasMore: boolean): LinePlan {
+export function planLine(
+  available: number,
+  cells: number,
+  hasMore: boolean,
+  labels: readonly string[] = [],
+): LinePlan {
+  const nameable = !hasMore && labels.length > 0 && labels.length === cells && cells <= NAMED_MAX;
+  if (nameable && (available <= 0 || namedLineWidth(labels) <= available)) {
+    return { cells: "all", counter: "none", named: true };
+  }
   if (available <= 0 || lineWidth(cells, hasMore) <= available) {
     return { cells: "all", counter: hasMore ? "more" : "none" };
   }
-  if (row(SESSIONS_PX, CELL_PX, CELL_PX, RULE_PX, CELL_PX) <= available) {
+  if (row(SESSIONS_PX, CELL_PX, CONTROL_PX, ...TAIL_PX) <= available) {
     return { cells: "focused", counter: "sessions" };
   }
-  if (LINE_FLOOR_PX - 2 <= available) {
+  if (LINE_FLOOR_PX - 2 * LINE_PAD_PX <= available) {
     return { cells: "focused", counter: "list" };
   }
   return { cells: "none", counter: "list" };
@@ -126,8 +168,8 @@ export function planLine(available: number, cells: number, hasMore: boolean): Li
 
 interface Tip {
   id: string;
-  /** Viewport coordinates of the label's top-right corner. */
-  right: number;
+  /** Viewport coordinates of the label's top-left corner. */
+  left: number;
   top: number;
 }
 
@@ -148,7 +190,9 @@ function useInstantLabel() {
     const r = anchor.getBoundingClientRect();
     current.current = id;
     setLeaving(false);
-    setTip({ id, right: Math.max(8, window.innerWidth - r.right - 2), top: r.bottom + 5 });
+    // Under the cell, from its left edge: the line starts at the card's left,
+    // so a label hung from the cell's right would run off toward the rail.
+    setTip({ id, left: Math.max(8, r.left - 2), top: r.bottom + 5 });
   }, []);
 
   const hide = useCallback((id: string) => {
@@ -196,6 +240,8 @@ interface SortableCellProps {
   id: string;
   /** A folded line shows one cell, which has nowhere to go. */
   disabled: boolean;
+  /** The cell carries its session's name, so its width is its content's. */
+  named: boolean;
   tour?: string;
   onMouseEnter: (el: HTMLElement) => void;
   onMouseLeave: () => void;
@@ -203,11 +249,11 @@ interface SortableCellProps {
 }
 
 /**
- * A cell's 24px box, draggable along the line. It moves by a horizontal
+ * A cell's 26px box, draggable along the line. It moves by a horizontal
  * translation only, on the house curve; the cell it is dragged over makes
  * room. A press that travels under 5px is still a click.
  */
-function SortableCell({ id, disabled, tour, onMouseEnter, onMouseLeave, children }: SortableCellProps) {
+function SortableCell({ id, disabled, named, tour, onMouseEnter, onMouseLeave, children }: SortableCellProps) {
   const { setNodeRef, listeners, transform, transition, isDragging } = useSortable({
     id,
     disabled,
@@ -221,8 +267,8 @@ function SortableCell({ id, disabled, tour, onMouseEnter, onMouseLeave, children
       data-testid={`session-cell-box-${id}`}
       data-dragging={isDragging ? "true" : undefined}
       style={{ transform: CSS.Translate.toString(transform && { ...transform, y: 0 }), transition }}
-      className={`octo-fade-in relative h-6 w-6 shrink-0 ${
-        isDragging ? "z-[1] cursor-grabbing rounded bg-octo-panel" : ""
+      className={`octo-fade-in relative h-[26px] shrink-0 ${named ? "" : "w-[26px]"} ${
+        isDragging ? "z-[1] cursor-grabbing rounded-control bg-octo-panel-2" : ""
       }`}
       {...listeners}
       onMouseEnter={(e) => onMouseEnter(e.currentTarget)}
@@ -243,24 +289,29 @@ const LAYOUTS: { value: PaneLayout; label: string; hint?: string }[] = [
   { value: "four", label: "Four" },
 ];
 
-/** A 24px control of the line that is not a session: `+`, the layout button. */
-const CONTROL =
-  "flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+/** A control of the line that is not a session (`+`, the layout button): the
+ *  28px icon button. */
+const CONTROL = ICON_BUTTON_CLASS;
 
 /** The buttons that stand for sessions without a cell: `+N`, `N sessions`. */
-const COUNTER =
-  "octo-fade-in relative flex h-6 min-w-6 shrink-0 items-center justify-center whitespace-nowrap rounded px-1.5 font-mono text-[10px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+const COUNTER = `octo-fade-in relative flex h-7 min-w-7 shrink-0 items-center justify-center whitespace-nowrap rounded-control px-1.5 font-mono text-[11px] text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`;
+
+/** A session cell: 26px, 6px corner; ivory on `bg` while in a pane (spec §3.11). */
+const CELL = `flex h-[26px] items-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${FOCUS_RING}`;
 
 /**
- * Run's session line — the head of the Run canvas (#1352; it was the mode
- * band's right track), the navigation for open terminals (it replaced the
- * 44px rail on the canvas's left and the band's one-session anchor).
+ * Run's session line — the head of the Run card (#1352, spec §3.11; it was
+ * the mode band's right track), the navigation for open terminals (it
+ * replaced the 44px rail on the canvas's left and the band's one-session
+ * anchor).
  *
- * One 24px cell per session, in session order. Each fact has one channel:
+ * One 26px cell per session, in session order; with four sessions or fewer,
+ * while they fit, each cell carries its session's name in mono beside the
+ * icon. Each fact has one channel:
  *
  *  - **the icon** is the session's role (`iconForSessionRole`), and flips to
  *    its ⌘⌥N number while ⌥ is held;
- *  - **the icon's ink** is presence: ivory in a pane, mute off screen;
+ *  - **the cell's ink** is presence: ivory on `bg` in a pane, mute off screen;
  *  - **the underline's colour** is focus (brass: the focused pane's session,
  *    the line's only brass besides attention);
  *  - **the underline's motion** is work: it marches while a command runs —
@@ -271,8 +322,8 @@ const COUNTER =
  * Hover or keyboard focus puts an instant label under a cell — name, what it
  * is doing, its jump key — with no actions: a session's actions live on its
  * pane's caption. Dragging a cell along the line reorders the sessions
- * (`reorderTerminals`), and ⌘⌥N follows. After the cells: `+`, a hairline,
- * and the layout button.
+ * (`reorderTerminals`), and ⌘⌥N follows. After the cells: `+`; at the right
+ * end, the layout button.
  */
 export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
   const terminals = useTerminalsStore((s) => s.getTerminals(workspaceId));
@@ -303,13 +354,13 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
   // Past 5px a press is a drag; dnd-kit then swallows the click that ends it.
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
-  // The row's width is set by the Run canvas, never by this content, so
-  // folding the cells can't feed back into the measurement. The root's 1px
+  // The row's width is set by the Run card, never by this content, so
+  // folding the cells can't feed back into the measurement. The root's
   // padding (room for a focus ring inside its clip) is not room for cells.
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    const measure = () => setAvailable(Math.max(0, el.clientWidth - 2));
+    const measure = () => setAvailable(Math.max(0, el.clientWidth - 2 * LINE_PAD_PX));
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
@@ -324,7 +375,9 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
 
   const ids = terminals.map((t) => t.id);
   const all = visibleSessions(ids, focusedId);
-  const plan = planLine(available, all.shown.length, all.more > 0);
+  const shownLabels = all.shown.map((id) => terminals.find((t) => t.id === id)?.label ?? "");
+  const plan = planLine(available, all.shown.length, all.more > 0, shownLabels);
+  const named = plan.named === true;
   const folded = plan.cells !== "all";
   /** The last rung: the list button is the whole line. */
   const bare = plan.cells === "none";
@@ -447,9 +500,9 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
       data-testid="session-line"
       data-folded={folded ? "true" : "false"}
       onKeyDown={onKeyDown}
-      // Clipped to its row; the 1px padding (and the margin that takes it
-      // back) keeps focus rings inside the clip.
-      className="-m-px flex min-w-0 flex-1 items-center justify-end gap-[2px] overflow-hidden p-px"
+      // Clipped to its row; the padding (and the margin that takes it back)
+      // keeps focus rings inside the clip.
+      className="-m-1 flex min-w-0 flex-1 items-center gap-[2px] overflow-hidden p-1"
     >
       {(plan.counter === "sessions" || plan.counter === "list") &&
         counter(
@@ -488,6 +541,7 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
               key={t.id}
               id={t.id}
               disabled={folded}
+              named={named}
               tour={setup ? tourId("run-setup-session") : undefined}
               onMouseEnter={(el) => label.show(t.id, el)}
               onMouseLeave={() => {
@@ -533,14 +587,24 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
                   if (keyboardId.current === t.id) keyboardId.current = null;
                   label.hide(t.id);
                 }}
-                className={`flex h-6 w-6 items-center justify-center rounded transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-                  shown ? "text-octo-ivory" : "text-octo-mute"
+                className={`${CELL} ${named ? "gap-1.5 px-[9px]" : "w-[26px] justify-center"} ${
+                  shown ? "bg-octo-bg text-octo-ivory" : "text-octo-mute hover:bg-octo-panel-2 hover:text-octo-ivory"
                 }`}
               >
+                {/* The icon's 13px slot holds the number while ⌥ is held, so
+                    a name beside it never shifts. */}
                 {peek && i < 9 ? (
-                  <span className="octo-tabular font-mono text-[10px]">{i + 1}</span>
+                  <span className="octo-tabular w-[13px] shrink-0 text-center font-mono text-[10.5px]">{i + 1}</span>
                 ) : (
-                  <Icon size={13} strokeWidth={1.75} aria-hidden />
+                  <Icon size={13} strokeWidth={1.75} aria-hidden className="shrink-0" />
+                )}
+                {named && (
+                  <span
+                    data-testid={`session-name-${t.id}`}
+                    className="max-w-[16ch] truncate font-mono text-[11.5px] leading-none"
+                  >
+                    {t.label}
+                  </span>
                 )}
               </button>
 
@@ -553,7 +617,9 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
                 data-focus={focused ? "true" : "false"}
                 data-busy={t.busy ? "true" : "false"}
                 // Classes, not inline styles: the colour is a token either way.
-                className={`pointer-events-none absolute bottom-px left-[5px] right-[5px] h-0.5 rounded-[1px] ${
+                className={`pointer-events-none absolute bottom-px h-0.5 rounded-[1px] ${
+                  named ? "left-[9px] right-[9px]" : "left-[6px] right-[6px]"
+                } ${
                   t.busy
                     ? `rail-bar-running-x ${
                         focused ? "[--rail-bar:var(--color-octo-brass)]" : "[--rail-bar:var(--color-octo-sage)]"
@@ -608,11 +674,11 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
             onClick={() => createTerminal(workspaceId).catch(console.error)}
             className={`octo-fade-in ${CONTROL}`}
           >
-            <Plus size={13} strokeWidth={1.75} aria-hidden />
+            <Plus size={15} strokeWidth={1.75} aria-hidden />
           </button>
 
-          <span aria-hidden className="octo-fade-in mx-1.5 h-3.5 w-px shrink-0 bg-octo-hairline" />
-
+          {/* The view's controls sit at the head's right end, apart from the
+              sessions they lay out. */}
           <button
             type="button"
             data-line-stop
@@ -622,7 +688,7 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
             aria-label="Layout"
             title={`Layout · ${count} ${count === 1 ? "pane" : "panes"}`}
             {...layoutMenu.buttonProps}
-            className={`octo-fade-in ${CONTROL}`}
+            className={`octo-fade-in ml-auto ${CONTROL}`}
           >
             <PaneLayoutIcon layout={current} orientation={orientation} />
           </button>
@@ -656,7 +722,7 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
                 </span>
                 <PaneLayoutIcon layout={l.value} orientation={orientation} className="shrink-0" />
                 {l.label}
-                {l.hint && <span className="ml-auto text-[10px] text-octo-mute">{l.hint}</span>}
+                {l.hint && <span className="ml-auto font-mono text-[10.5px] text-octo-mute">{l.hint}</span>}
               </button>
             );
           })}
@@ -683,7 +749,7 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
             </>
           )}
           <div className={MENU_SEP} />
-          <p className="px-3 pb-1 pt-2 font-mono text-[10px] leading-[1.5] text-octo-mute">
+          <p className="px-3 pb-1 pt-2 text-[11.5px] leading-[1.5] text-octo-mute">
             Fills new panes with the next sessions not on screen.
           </p>
         </MenuSurface>
@@ -695,8 +761,8 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
           <div
             aria-hidden
             data-testid="session-label"
-            className={`${label.leaving ? "octo-fade-out" : "octo-fade-in"} pointer-events-none fixed z-[60] flex max-w-[min(420px,calc(100vw-16px))] items-baseline gap-2 whitespace-nowrap rounded-[5px] border border-octo-hairline bg-octo-panel-2 px-2 py-1`}
-            style={{ right: label.tip.right, top: label.tip.top }}
+            className={`${label.leaving ? "octo-fade-out" : "octo-fade-in"} pointer-events-none fixed z-[60] flex max-w-[min(420px,calc(100vw-16px))] items-baseline gap-2 whitespace-nowrap rounded-control border border-octo-border bg-octo-panel px-2 py-1 shadow-[var(--lift-float)]`}
+            style={{ left: label.tip.left, top: label.tip.top }}
           >
             <span className="max-w-[16rem] shrink-0 truncate text-[12px] text-octo-ivory">
               {tipSession.label}

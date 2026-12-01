@@ -8,6 +8,10 @@ interface Props {
   mode: SlotMode;
   /** The session this slot shows, or null for none. */
   terminalId: string | null;
+  /** The corners the pane over it rounds (a CSS `border-radius`), when the
+   *  slot sits in a rounded card's corner: the host draws panes in a layer
+   *  of its own, so the card's clip never reaches them. */
+  radius?: string;
   className?: string;
 }
 
@@ -16,7 +20,7 @@ interface Props {
  * itself and publishes its rect to `terminalSlotsStore`; `TerminalHost` draws
  * the pane over it. It renders nothing of the terminal itself.
  */
-export function TerminalSlot({ mode, terminalId, className }: Props) {
+export function TerminalSlot({ mode, terminalId, radius, className }: Props) {
   const key = useId();
   const ref = useRef<HTMLDivElement>(null);
   const measureRef = useRef<(() => void) | null>(null);
@@ -36,6 +40,7 @@ export function TerminalSlot({ mode, terminalId, className }: Props) {
         mode,
         terminalId,
         rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        ...(radius ? { radius } : {}),
       });
     };
     measure();
@@ -72,7 +77,7 @@ export function TerminalSlot({ mode, terminalId, className }: Props) {
       measureRef.current = null;
       withdraw(key);
     };
-  }, [key, mode, terminalId]);
+  }, [key, mode, terminalId, radius]);
 
   // Every render of the layout around it (a divider step, a change of count
   // or orientation) is measured at commit, before paint: the pane follows in

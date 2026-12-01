@@ -571,6 +571,14 @@ describe("TerminalPane — spawn failure", () => {
     expect(getByText("Session didn't start")).toBeTruthy();
     expect(getByText("The background terminal service isn't responding.")).toBeTruthy();
     expect(getByText("Try the shell again")).toBeTruthy();
+    // Atelier, refined (#1352): a rouge label, not a mono eyebrow, and a ghost
+    // everyday button, not a serif phrase.
+    expect(getByText("Session didn't start").className).toContain("octo-label");
+    expect(getByText("Session didn't start").className).toContain("text-octo-rouge");
+    const retry = getByText("Try the shell again").closest("button")!;
+    expect(retry.dataset.variant).toBe("ghost");
+    expect(retry.className).not.toContain("font-serif");
+    expect(retry.getAttribute("data-tour")).toBe("run-spawn-retry");
     expect(onSpawnError).toHaveBeenCalledTimes(1);
     expect(onSpawn).not.toHaveBeenCalled();
     // Nothing is written into xterm itself.

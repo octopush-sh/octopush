@@ -18,10 +18,20 @@ export interface SlotRect {
   height: number;
 }
 
+/** Where the host draws a session: its slot's box, relative to the host, and
+ *  the corners it rounds (a CSS `border-radius`) when the slot sits in a
+ *  rounded card's corner. */
+export interface Placement extends SlotRect {
+  radius?: string;
+}
+
 export interface SlotEntry {
   mode: SlotMode;
   terminalId: string;
   rect: SlotRect;
+  /** The corners the pane over this slot rounds, so it stays inside the
+   *  card that holds the slot (Run's terminal card, #1352). */
+  radius?: string;
 }
 
 export function sameRect(a: SlotRect, b: SlotRect): boolean {
@@ -30,15 +40,16 @@ export function sameRect(a: SlotRect, b: SlotRect): boolean {
 
 /**
  * The rect each session gets in `mode`, relative to `origin` (the host's own
- * viewport rect). Other modes' slots are ignored; a session sits in at most
- * one slot per mode, so if two ever claim it the first registered wins.
+ * viewport rect), with its slot's corners when it rounds any. Other modes'
+ * slots are ignored; a session sits in at most one slot per mode, so if two
+ * ever claim it the first registered wins.
  */
 export function placements(
   slots: Record<string, SlotEntry>,
   mode: SlotMode | null,
   origin: { left: number; top: number },
-): Record<string, SlotRect> {
-  const out: Record<string, SlotRect> = {};
+): Record<string, Placement> {
+  const out: Record<string, Placement> = {};
   if (mode === null) return out;
   for (const slot of Object.values(slots)) {
     if (slot.mode !== mode || slot.terminalId in out) continue;
@@ -47,6 +58,7 @@ export function placements(
       top: slot.rect.top - origin.top,
       width: slot.rect.width,
       height: slot.rect.height,
+      ...(slot.radius ? { radius: slot.radius } : {}),
     };
   }
   return out;
@@ -81,6 +93,7 @@ export const useTerminalSlotsStore = create<TerminalSlotsStore>((set) => ({
         prev &&
         prev.mode === entry.mode &&
         prev.terminalId === entry.terminalId &&
+        prev.radius === entry.radius &&
         sameRect(prev.rect, entry.rect)
       ) {
         return s;

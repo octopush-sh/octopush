@@ -27,6 +27,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
 - *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
+- *PR 6, Run:* the canvas is one terminal card (§8 "Run mode — the terminal card"): the session line in its 38px `panel` head (cells carry names while four or fewer fit), the panes and their captions on the theme's terminal ground in its body, the card's corners kept by the panes' slots; the empty state with an ink **Open terminal**; the spawn failure with a rouge label and a ghost **Try the shell again**; the offline line above the card.
 - *PR 7, the Direct launcher:* the brief card with its facts (At most, Runs in, unattended) and the ceremonial Begin, the notes between the card and Crew, the ticket rail as a radiogroup of 150px cards at full ink, the stage line as a card, the runs-left line, and the offline rule (§8 "Direct mode — canvas patterns").
 - *PR 8, the Direct run view and builder:* the run view on the canvas's ground (run header in the label voice, stage cards as small `panel` cards, the focus pane the one card, the ledger a mono line, the decision bar a card whose actions are cast ink / ghost / quiet), the journal as ledger rows, and the builder's nodes, palette, toolbar and inspector in the card, label and button patterns; `Switch` replaces the gate's `TogglePill` there (§8 "Direct mode — canvas patterns", `src/lib/directStyles.ts`).
 - *PR 11, New project:* a room (`OverlayRoom` with `closeOnEscape={false}`, its own Escape after the desk's popovers) with Back · the step index · Close; a 680px column with one serif 30px headline per step; the four large choice cards (§4 "Choice card, large"); fields with sans labels on `border-strong`; Begin a new study ceremonial, Clone it and Open the folder ink; the private-repo and SSH panels as cards; `PenLine` for From a prompt.
@@ -737,7 +738,7 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 
 **Mode canvases at a glance:**
 - **Talk** — chat timeline. Companion: Context + History.
-- **Run** — terminal panes, each under its caption; the session line heads the canvas. Companion: context · changes · mission.
+- **Run** — one terminal card: the session line in its head, the panes under their captions in its body. Companion: context · changes · mission.
 - **Review** — the navigator and one card per file (see "Review mode — the canvas" below). Companion: ready to commit + how the change was built + branch & publish.
 - **Direct** — horizontal assembly-line track + focus pane. Companion: runs + logbook. The 4th mode is per-workspace and optional; the trinity is always present.
 
@@ -1105,18 +1106,63 @@ a secondary cue (WCAG 1.4.1).
   `Clear selection`) is plain MenuSurface rows. Missions only: projects have
   no multi-select.
 
+### Run mode — the terminal card (Atelier, refined, 2026-11-30, #1352)
+
+Spec §3.11 and §4.2. Run's canvas is **one card** and nothing else: the card
+is where you act, the Companion says what surrounds it (principle 1).
+
+- **The card.** `rounded-card` (12px), the `border` edge (the terminal card
+  keeps the stronger hairline, like popovers and sheets; other cards take
+  `hairline-soft`), `--lift-soft`, on `terminal-bg`. `RunCard.tsx`.
+- **The head** (38px, `panel`, a `hairline-soft` line under it) is the session
+  line: cells and `+` from the left, the view's controls (the layout button;
+  the terminal ground toggle in PR 6b) at the right end. Controls are the 28px
+  icon button; cells are 26px.
+- **The body** is the panes, each under its 32px caption. Captions sit on the
+  theme's terminal ground over a `hairline-soft` line, so a caption reads as
+  the top of its pane rather than as more chrome; panes split by
+  `hairline-soft`. A pane in a split keeps the `border-strong` focus line
+  under its caption.
+- **Corners survive the host.** The terminals are drawn by `TerminalHost` in a
+  layer of their own, outside the card, so the card's clip never reaches
+  them. Each `TerminalSlot` publishes the corners its pane rounds
+  (`paneCorners`: the card's bottom corners, `calc(var(--radius-card) - 1px)`,
+  on the panes that reach them), and the host rounds the frame. Any new
+  surface that hosts slots in a rounded card does the same.
+- **No entrance on the card itself.** A filled entrance (`.octo-fade-in`,
+  `.octo-pop-in`: anything that keeps its opacity or transform) makes an
+  element a stacking context, the rail's trap (see "A dragged block is a
+  lifted surface"). On the card, it would rank the pane dividers' `z-10`
+  inside the card, under the `TerminalHost` frames, so their ±3px grip and
+  its washes would be lost over the terminals, leaving a 1px target. The
+  head fades in; the panes enter on their own (the frames fade, the
+  captions rise). `RunCard.test.tsx` holds the dividers' ancestors free of
+  filled entrances.
+- **No prompt line under the terminal** (owner, 2026-11-30): a PTY has its
+  own input.
+- **States.** *Empty:* the idle Octo, a serif headline, one sans line, an ink
+  **Open terminal** (opening a terminal is everyday, not ceremonial).
+  *Loading:* "Starting shell in ‹workspace›…" in the prompt's slot, the
+  caption reads `starting`. *Running:* the cell's underline marches, the
+  caption shows the live command. *Error:* a rouge label **Session didn't
+  start**, one sentence, a **Technical detail** disclosure, a ghost **Try
+  the shell again**. *Offline:* one line above the card (`WifiOff` in amber,
+  as in Talk): sessions on this Mac keep working; agent CLIs can't reach
+  their models.
+
 ### Run mode — session navigation (shipped 2026-11-18)
 
 Spec: `docs/superpowers/specs/2026-11-18-run-mode-and-rail-groups-design.md`,
-Parts 2 and 3. Terminal navigation lives in the session line at the head of
-the Run canvas (#1352; it was the mode band's right track), never in the
-Companion: the Companion collapses, and a collapse must not remove the only
-way to change session. Two surfaces, each with one job:
+Parts 2 and 3. Terminal navigation lives in the session line in the head of
+the Run card (#1352; it was the mode band's right track, then a row above
+the canvas), never in the Companion: the Companion collapses, and a collapse
+must not remove the only way to change session. Two surfaces, each with one
+job:
 
-- **The session line switches.** The band's right track holds one 24px cell per
-  session, in session order, then `+`, a hairline and the layout button. It
-  costs no chrome of its own. (It replaced a 44px rail on the canvas's left
-  and a one-session anchor in the band.)
+- **The session line switches.** The card's head holds one 26px cell per
+  session, in session order, then `+`, and the layout button at the right
+  end. It costs no chrome of its own. (It replaced a 44px rail on the
+  canvas's left and a one-session anchor in the band.)
 - **The pane caption is the session's one home.** Name, rename, what it is
   doing, the waiting state, the Restored badge, its `⌘⌥N` and its actions are
   on the caption of the pane that shows it, and nowhere else. Every pane has
@@ -1124,26 +1170,31 @@ way to change session. Two surfaces, each with one job:
 
 The rules, reusable wherever a set of live things needs a compact switcher:
 
-- **The icon is the identity; the number is the address.** A 24px cell holds
+- **The icon is the identity; the number is the address.** An icon cell holds
   one glyph well and two badly, so it carries the session's **role icon** at
   rest and flips to its `⌘⌥N` number while **⌥** is held (`useModifierPeek` —
   ⌥ only, or every plain ⌘ shortcut would flash the line on its way past).
   The hint arrives when the hand is already on the modifier — and nothing lives
   only behind the gesture: the number is also in the instant label, on the pane
   caption and in the `⌘⌥K` switcher.
+- **Names while there is room** (#1352). With four sessions or fewer, while
+  every named cell fits, a cell carries its session's name in mono 11.5px
+  beside the icon (truncated past 16 characters); the ⌥ number takes the
+  icon's 13px slot, so the name never shifts. More sessions, or less room, and
+  the cells shed their names to icons: the first rung of the ladder below.
 - **An icon must encode difference.** A terminal glyph on every session says
   "this is a terminal" once per session — information the user already has. The
   session icon names what is *running* instead (`lib/sessionRole.ts` →
   `iconForSessionRole`): shell `ChevronRight` · dev `Globe` · build `Hammer` ·
-  test `FlaskConical` · deps `Package` · git `GitBranch` · agent `Sparkles` ·
+  test `FlaskConical` · deps `Package` · git `GitBranch` · agent `Bot` ·
   editor `PenLine` · unclassified `Terminal`. Roles are **sticky** — only a
   placeable command replaces one — so identity survives the quiet between
   rebuilds (S1: slots hold their meaning while things run).
 - **One channel per fact.** Two facts on one channel fight: a focused session
   that was busy could only show one of them. So:
-  - the icon's **ink is presence** — ivory in a pane, mute off screen. Never
-    brass: five busy sessions must not put five brass icons on screen (§7,
-    "no status in brass");
+  - the cell's **ink is presence** — ivory on `bg` in a pane, mute off screen.
+    Never brass: five busy sessions must not put five brass icons on screen
+    (§7, "no status in brass");
   - the underline's **colour is focus** — a reserved 2px slot under the icon,
     brass on the focused pane's session and nowhere else;
   - the underline's **motion is work** — it marches while a command runs
@@ -1172,12 +1223,12 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   (`PaneLayoutIcon`: one frame and its dividers, a single family for one to
   four panes). Pane count and orientation are chosen there, not in a pane's
   menu: they belong to the view, not to a session.
-- **Narrow, it sheds whole atoms, down to a floor** (E2). The cells fold from
-  the left into one `N sessions` button that opens `⌘⌥K`; narrower still that
-  button is a list icon. The fold button, the focused session's cell, `+` and
-  the layout button are the floor and never go: the line measures its own
-  row, which spans the Run canvas, so it never competes with the mode
-  switcher for a track (#1352). Past eight
+- **Narrow, it sheds whole atoms, down to a floor** (E2). Named cells shed
+  their names first; then the cells fold from the left into one `N sessions`
+  button that opens `⌘⌥K`; narrower still that button is a list icon. The
+  fold button, the focused session's cell, `+` and the layout button are the
+  floor and never go: the line measures its own row, the Run card's head, so
+  it never competes with the mode switcher for a track (#1352). Past eight
   sessions the last cell reads `+N`.
 - **A menu's button toggles it, and gets the focus back.** A press on `⋯` or
   on the layout button while its menu is open closes it and does not open it
@@ -1194,8 +1245,8 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   under the focused pane's caption is drawn only in a split view; alone, a
   caption keeps its hairline.
 
-Run's switcher is a visible line, not a keyboard-only one: it heads the
-canvas it switches (#1352; it was the mode band's tail). A keyboard-only
+Run's switcher is a visible line, not a keyboard-only one: it is the head of
+the card it switches (#1352; it was the mode band's tail). A keyboard-only
 switcher is a switcher nobody finds.
 
 **Where the shipped work differs from the spec**, each because of what the

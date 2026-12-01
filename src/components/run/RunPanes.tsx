@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Minus, MoreHorizontal } from "lucide-react";
+import { Minus, MoreHorizontal, Plus } from "lucide-react";
 import { useTerminalsStore } from "../../stores/terminalsStore";
 import {
   EMPTY_RUN_LAYOUT,
@@ -25,6 +25,7 @@ import { useAnchoredMenu } from "../../lib/useAnchoredMenu";
 import { MenuSurface } from "../MenuSurface";
 import { TerminalSlot } from "../TerminalSlot";
 import { FadeSwap } from "../primitives/FadeSwap";
+import { Button, FOCUS_RING, ICON_BUTTON_CLASS } from "../controls/Button";
 import { PaneWaiting } from "./PaneWaiting";
 import { closeAsksFirst, useCloseSession, useSessionWait } from "./useCloseSession";
 
@@ -38,14 +39,16 @@ const STEP = 0.05;
 const FINE_STEP = 0.01;
 
 /**
- * Run's panes (docs/superpowers/specs/2026-11-03-run-session-pair-design.md).
- * One to four sit in fixed positions in one 2×2 grid (`paneGrid`), each under
- * a caption that is its session's one home (name, what it is doing, its
- * actions) — a lone pane keeps its caption too. Two to four are split by 1px
- * dividers; two and three side by side or stacked (`resolveOrientation`), four
- * a 2×2 grid around one shared cross. Each pane is only a `TerminalSlot`:
- * `TerminalHost` draws the session's terminal over it. An empty seat (at most
- * one) invites a session instead.
+ * Run's panes (docs/superpowers/specs/2026-11-03-run-session-pair-design.md),
+ * the body of the Run card (#1352, spec §3.11). One to four sit in fixed
+ * positions in one 2×2 grid (`paneGrid`), each under a caption that is its
+ * session's one home (name, what it is doing, its actions) — a lone pane
+ * keeps its caption too. Two to four are split by 1px `hairline-soft`
+ * dividers; two and three side by side or stacked (`resolveOrientation`),
+ * four a 2×2 grid around one shared cross. Each pane is only a
+ * `TerminalSlot`: `TerminalHost` draws the session's terminal over it, with
+ * the card's corner where the pane sits in one. An empty seat (at most one)
+ * invites a session instead.
  */
 export function RunPanes({ workspaceId, onOpenBeside }: Props) {
   const activeId = useTerminalsStore((s) => s.getActiveId(workspaceId));
@@ -170,7 +173,7 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
             // A 1px hairline with a wider, invisible grip around it. The
             // TerminalHost frames paint over the Run canvas, so the divider
             // lifts itself (and its grip) above them.
-            className={`group absolute z-10 bg-octo-border focus-visible:outline-none ${
+            className={`group absolute z-10 bg-octo-hairline-soft focus-visible:outline-none ${
               x ? "cursor-col-resize" : "cursor-row-resize"
             }`}
             style={
@@ -226,7 +229,7 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
                 onCreate={() => createBeside(workspaceId).catch(console.error)}
               />
             ) : (
-              <TerminalSlot mode="run" terminalId={id} />
+              <TerminalSlot mode="run" terminalId={id} radius={paneCorners(grid.areas[i])} />
             )}
           </div>
         </div>
@@ -242,6 +245,23 @@ const pct = (f: number) => `${f * 100}%`;
 function paneInset({ column, row }: GridArea): React.CSSProperties {
   const px = (line: number) => (line === 2 ? "0.5px" : 0);
   return { marginLeft: px(column[0]), marginRight: px(column[1]), marginTop: px(row[0]), marginBottom: px(row[1]) };
+}
+
+/** The card's inner corner: its 12px radius inside its 1px border. */
+const CARD_INNER_RADIUS = "calc(var(--radius-card) - 1px)";
+
+/**
+ * The corners a pane's terminal rounds: the card's bottom corners, where the
+ * pane reaches them (its area ends on the last grid line, 3). The head holds
+ * the card's top corners, so no pane ever reaches those. Undefined for a pane
+ * that touches no corner.
+ */
+export function paneCorners({ column, row }: GridArea): string | undefined {
+  if (row[1] !== 3) return undefined;
+  const left = column[0] === 1;
+  const right = column[1] === 3;
+  if (!left && !right) return undefined;
+  return `0 0 ${right ? CARD_INNER_RADIUS : "0"} ${left ? CARD_INNER_RADIUS : "0"}`;
 }
 
 /**
@@ -265,21 +285,22 @@ export function EmptySeat({
       // In Talk, ⌘D closes the seat rather than filling it.
       title={mode === "run" ? "Choose a session for this seat · ⌘D" : "Choose a session for this seat"}
       onClick={onOpen}
-      className="octo-fade-in flex h-full w-full cursor-pointer flex-col items-center justify-center gap-3 px-6 text-center"
+      className="octo-fade-in flex h-full w-full cursor-pointer flex-col items-center justify-center gap-2.5 px-6 text-center"
     >
-      <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">Beside</span>
-      <p className="font-serif text-[15px] text-octo-ivory">Bring a session alongside.</p>
-      <button
-        type="button"
+      <span className="octo-label">Beside</span>
+      <p className="m-0 font-serif text-[17px] leading-[1.3] text-octo-ivory">Bring a session alongside.</p>
+      <Button
+        variant="ghost"
+        icon={Plus}
         data-testid={`${mode}-empty-seat-new`}
+        className="mt-1"
         onClick={(e) => {
           e.stopPropagation();
           onCreate();
         }}
-        className="rounded-lg border border-octo-border-strong px-3 py-2 font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
       >
         Open a new session here
-      </button>
+      </Button>
     </div>
   );
 }
@@ -304,18 +325,21 @@ interface CaptionProps {
  *  later (`TerminalPane`), which can land on a quick double-click's input. */
 const RENAME_SETTLE_MS = 250;
 
-const CAPTION_BUTTON =
-  "flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+/** The caption's icon buttons (`⋯`, the minus): the spec's 28px icon button. */
+const CAPTION_BUTTON = ICON_BUTTON_CLASS;
 
 /** A menu row's right-hand hint: a shortcut, or how else to get there. */
-const MENU_HINT = "ml-auto shrink-0 pl-3 text-[10px] text-octo-mute";
+const MENU_HINT = "ml-auto shrink-0 pl-3 text-[10.5px] text-octo-mute";
 
 /**
- * One pane's caption — its session's one home. Left to right: the role icon,
- * the name (double-click renames it in place), what the session is doing and
- * whether Claude Code waits on the user there, the Restored badge, the ⌘⌥N
- * jump key (on the focused pane, or under the pointer), the session's menu,
- * and, in a split view only, the minus that takes the pane off screen.
+ * One pane's caption — its session's one home. A 32px line on the theme's
+ * terminal ground, between the card's head and the terminal (spec §3.11; the
+ * terminal ground toggle changes only xterm, never this line). Left to right:
+ * the role icon, the name (double-click renames it in place), what the
+ * session is doing and whether Claude Code waits on the user there, the
+ * Restored badge, the ⌘⌥N jump key (on the focused pane, or under the
+ * pointer), the session's menu, and, in a split view only, the minus that
+ * takes the pane off screen.
  *
  * A pane has no `×`. Leaving the view keeps the session running, and `×`
  * reads as "close" everywhere else: closing lives in the menu, by name.
@@ -392,7 +416,7 @@ function PaneCaption({
       onClick={(e) => {
         if (e.currentTarget.contains(e.target as Node)) onFocus();
       }}
-      className={`octo-rise-in group/caption flex h-8 shrink-0 items-center gap-2 border-b border-octo-hairline bg-octo-panel pl-2.5 pr-1.5 transition-shadow duration-[var(--dur-standard)] ${
+      className={`octo-rise-in group/caption flex h-8 shrink-0 items-center gap-2 border-b border-octo-hairline-soft bg-octo-terminal-bg pl-3 pr-1.5 transition-shadow duration-[var(--dur-standard)] ${
         // The line says which pane has the focus, so it is drawn only where
         // there is more than one to tell apart.
         focused && split ? "shadow-[inset_0_-1px_0_var(--color-octo-border-strong)]" : ""
@@ -441,7 +465,7 @@ function PaneCaption({
                     setDraft(null);
                   }
                 }}
-                className="w-[200px] min-w-0 max-w-full rounded border border-octo-border-strong bg-octo-onyx px-1 py-px text-[12px] text-octo-ivory outline-none"
+                className="w-[200px] min-w-0 max-w-full rounded-control border border-octo-border-strong bg-octo-bg px-1.5 py-px text-[12.5px] text-octo-ivory outline-none"
               />
             ) : (
               <button
@@ -456,7 +480,7 @@ function PaneCaption({
                   e.preventDefault();
                   startRename();
                 }}
-                className={`-ml-[3px] min-w-0 cursor-text truncate rounded-[3px] px-[3px] py-px text-left text-[12px] transition-colors duration-[var(--dur-standard)] hover:bg-[var(--brass-faint)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
+                className={`-ml-1 min-w-0 cursor-text truncate rounded-control px-1 py-px text-left text-[12.5px] font-medium transition-colors duration-[var(--dur-standard)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
                   focused ? "text-octo-ivory" : "text-octo-sage"
                 }`}
               >
@@ -468,7 +492,7 @@ function PaneCaption({
             <span
               data-testid={`run-pane-doing-${slot}`}
               title={doing.text}
-              className={`min-w-0 flex-[1_1_6rem] truncate font-mono text-[10px] ${
+              className={`min-w-0 flex-[1_1_6rem] truncate font-mono text-[11px] ${
                 doing.tone === "failed"
                   ? "text-octo-rouge"
                   : doing.tone === "live"
@@ -489,7 +513,7 @@ function PaneCaption({
               <span
                 data-testid={`run-pane-restored-${slot}`}
                 title="Reattached from the previous Octopush run"
-                className="font-mono text-[9px] uppercase tracking-[0.15em] text-octo-verdigris"
+                className="octo-label text-octo-verdigris"
               >
                 Restored
               </span>
@@ -499,7 +523,7 @@ function PaneCaption({
             <span
               data-testid={`run-pane-jump-${slot}`}
               title={`Jump to this session from anywhere in Run · ${jump}`}
-              className={`shrink-0 font-mono text-[9px] text-octo-mute transition-opacity duration-[var(--dur-quick)] ${
+              className={`shrink-0 font-mono text-[10.5px] text-octo-mute transition-opacity duration-[var(--dur-quick)] ${
                 focused ? "opacity-100" : "opacity-0 group-hover/caption:opacity-100"
               }`}
             >
@@ -517,11 +541,11 @@ function PaneCaption({
             {...actions.buttonProps}
             className={CAPTION_BUTTON}
           >
-            <MoreHorizontal size={14} strokeWidth={1.75} aria-hidden />
+            <MoreHorizontal size={15} strokeWidth={1.75} aria-hidden />
           </button>
         </>
       ) : (
-        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-octo-mute">Empty seat</span>
+        <span className="min-w-0 flex-1 truncate text-[12.5px] text-octo-mute">Empty seat</span>
       )}
       {split && (
         <button
@@ -535,7 +559,7 @@ function PaneCaption({
           }}
           className={CAPTION_BUTTON}
         >
-          <Minus size={14} strokeWidth={1.75} aria-hidden />
+          <Minus size={15} strokeWidth={1.75} aria-hidden />
         </button>
       )}
 

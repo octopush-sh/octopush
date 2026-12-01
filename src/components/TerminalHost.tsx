@@ -77,6 +77,7 @@ export function TerminalHost({ mode, terminalIds, renderPane, onPaneFocus }: Pro
                       top: rect.top,
                       width: rect.width,
                       height: rect.height,
+                      borderRadius: rect.radius,
                       pointerEvents: "auto",
                     }
                   : { display: "none" }
