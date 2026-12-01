@@ -15,12 +15,14 @@
  * stored preference. On an area too narrow to hold the navigator beside the
  * canvas at their least widths (below OVERLAY_BELOW: a 960px window with the
  * rail and the Companion open leaves Review about 368px), it opens **over**
- * the canvas instead, as a lifted panel beside the strip, and folds again on
- * Escape, a click outside it or a file picked from it (#1352 sweep: it used
- * to open a few px wide and show nothing).
+ * the canvas instead: a lifted panel beside the strip and under the canvas's
+ * toolbar, which both stay in reach. It takes the focus as it opens, and
+ * folds on Escape, a click outside it or a file picked from it, giving the
+ * focus back to what opened it (#1352 sweep: it used to open a few px wide
+ * and show nothing).
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { PanelLeft, FileDiff, FolderTree } from "lucide-react";
 import { ChangesPanel } from "./ChangesPanel";
 import { CompanionFileTree } from "./CompanionFileTree";
@@ -53,6 +55,15 @@ export const AUTO_COLLAPSE_BELOW = 760;
  *  canvas (its least width, the canvas's and the 12px gap between them), so
  *  it opens over the canvas. */
 export const OVERLAY_BELOW = SIDEBAR_MIN_WIDTH + MIN_CANVAS_WIDTH + 12;
+/** The folded strip's width (`w-[44px]`). */
+const STRIP_WIDTH = 44;
+/** The Review canvas's toolbar row and the gap under it (ReviewCanvas's
+ *  header: `h-8 mb-2.5`). The overlay starts below it, so the toolbar,
+ *  Accept all included, is never covered, whatever the stored width. */
+export const CANVAS_TOOLBAR_CLEARANCE = 32 + 10;
+/** What can take the focus inside the overlay, first one first. */
+const TABBABLE =
+  'button:not([disabled]):not([tabindex="-1"]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function clampWidth(w: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, w));
@@ -324,23 +335,71 @@ export function ReviewSidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileTree.registerLocate, tab, effectiveCollapsed, setTab, setOpen]);
 
-  // ── Over the canvas (a cramped area): Escape, a click outside or a
-  // picked file folds it, as a drawer does. The strip stays in flow under
-  // it, so the canvas never moves.
+  // ── Over the canvas (a cramped area): a drawer. It takes the focus as it
+  // opens; Escape, a click outside it or a picked file folds it and gives
+  // the focus back to what opened it. The strip stays in flow beside it, so
+  // the canvas never moves.
   const overlayOpen = overlay && !effectiveCollapsed;
   const overlayRef = useRef<HTMLDivElement>(null);
+  const overlayId = useId();
+  const showRef = useRef<HTMLButtonElement>(null);
+  // The strip button that opened it, and whether that press should move the
+  // focus in (a shortcut that opens it focuses its own target).
+  const openerRef = useRef<HTMLElement | null>(null);
+  const focusInRef = useRef(false);
+  // The mousedown that started inside the panel's React tree. A menu or a
+  // confirm the panel opens is portaled out of its DOM, but React fires the
+  // panel's capture handler for it first, before the document's listener.
+  const pressInsideRef = useRef<Event | null>(null);
+
+  const openFromStrip = (e: React.MouseEvent<HTMLElement>) => {
+    if (overlay && !overlayOpen) {
+      openerRef.current = e.currentTarget;
+      focusInRef.current = true;
+    }
+    setOpen(true);
+  };
+
+  const foldOverlay = useCallback(
+    (after: "now" | "click") => {
+      const opener = openerRef.current?.isConnected ? openerRef.current : showRef.current;
+      openerRef.current = null;
+      // Before the panel unmounts, or the focus inside it falls to the body.
+      if (after === "now") opener?.focus();
+      setOpen(false);
+      // A click elsewhere moves the focus itself; only when it took it
+      // nowhere does the opener get it back.
+      if (after === "click")
+        setTimeout(() => {
+          const a = document.activeElement;
+          if (!a || a === document.body) opener?.focus();
+        }, 0);
+    },
+    [setOpen],
+  );
+
+  useEffect(() => {
+    if (!overlayOpen || !focusInRef.current) return;
+    focusInRef.current = false;
+    const panel = overlayRef.current;
+    if (!panel || panel.contains(document.activeElement)) return;
+    (panel.querySelector<HTMLElement>(TABBABLE) ?? panel).focus();
+  }, [overlayOpen]);
+
   useEffect(() => {
     if (!overlayOpen) return;
     const onDown = (e: MouseEvent) => {
+      if (pressInsideRef.current === e) return;
       const t = e.target as Node | null;
-      if (t && (overlayRef.current?.contains(t) || rootRef.current?.contains(t))) return;
-      setOpen(false);
+      if (t && rootRef.current?.contains(t)) return;
+      foldOverlay("click");
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (!overlayRef.current?.contains(document.activeElement)) return;
+      // The panel or the strip beside it (its opener) holds the focus.
+      if (!rootRef.current?.contains(document.activeElement)) return;
       e.preventDefault();
-      setOpen(false);
+      foldOverlay("now");
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -348,12 +407,12 @@ export function ReviewSidebar({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [overlayOpen, setOpen]);
+  }, [overlayOpen, foldOverlay]);
   const pickThenFold = <A extends unknown[]>(fn?: (...args: A) => void) =>
     fn && overlayOpen
       ? (...args: A) => {
           fn(...args);
-          setOpen(false);
+          foldOverlay("now");
         }
       : fn;
 
@@ -366,10 +425,17 @@ export function ReviewSidebar({
         data-testid="review-sidebar-strip"
         className="relative flex w-[44px] shrink-0 flex-col items-center gap-1 transition-all duration-[var(--dur-quick)]"
       >
-        <IconAction icon={PanelLeft} label="Show the navigator" onClick={() => setOpen(true)} />
+        <IconAction
+          ref={showRef}
+          icon={PanelLeft}
+          label="Show the navigator"
+          aria-expanded={overlayOpen}
+          aria-controls={overlayOpen ? overlayId : undefined}
+          onClick={openFromStrip}
+        />
         <StripButton
           active={tab === "changes"}
-          onClick={() => { setTab("changes"); setOpen(true); }}
+          onClick={(e) => { setTab("changes"); openFromStrip(e); }}
           label={changedCount > 0 ? `Changes · ${changedCount}` : "Changes"}
           badge={changedCount > 0 ? changedCount : undefined}
         >
@@ -377,7 +443,7 @@ export function ReviewSidebar({
         </StripButton>
         <StripButton
           active={tab === "files"}
-          onClick={() => { setTab("files"); setOpen(true); }}
+          onClick={(e) => { setTab("files"); openFromStrip(e); }}
           label="Files"
         >
           <FolderTree size={15} aria-hidden />
@@ -385,14 +451,21 @@ export function ReviewSidebar({
         {overlayOpen && (
           <div
             ref={overlayRef}
+            id={overlayId}
             data-testid="review-sidebar"
             data-overlay=""
             role="dialog"
             aria-label="Navigator"
-            className={`octo-menu-enter absolute inset-y-0 left-0 z-30 flex flex-col rounded-r-card border border-l-0 border-octo-hairline px-2 pb-2 ${LIFTED_GROUND}`}
-            style={{ width: Math.min(width, areaWidth - 12) }}
+            tabIndex={-1}
+            onMouseDownCapture={(e) => {
+              pressInsideRef.current = e.nativeEvent;
+            }}
+            // Beside the strip and under the canvas's toolbar: both stay in
+            // reach, and the panel never covers what opened it.
+            className={`octo-menu-enter absolute bottom-0 left-full z-30 flex flex-col rounded-card border border-octo-hairline px-2 pb-2 outline-none ${LIFTED_GROUND}`}
+            style={{ top: CANVAS_TOOLBAR_CLEARANCE, width: Math.min(width, areaWidth - STRIP_WIDTH - 12) }}
           >
-            {renderPanel(pickThenFold(onChangesFileClick), pickThenFold(fileTree.onFileClick))}
+            {renderPanel(pickThenFold(onChangesFileClick), pickThenFold(fileTree.onFileClick), () => foldOverlay("now"))}
           </div>
         )}
       </div>
@@ -433,13 +506,14 @@ export function ReviewSidebar({
           resizing ? "bg-octo-brass" : "bg-transparent"
         }`}
       />
-      {renderPanel(onChangesFileClick, fileTree.onFileClick)}
+      {renderPanel(onChangesFileClick, fileTree.onFileClick, () => setOpen(false))}
     </div>
   );
 
   function renderPanel(
     onChangesPick: ((filePath: string) => void) | undefined,
     onTreePick: ((absPath: string) => void) | undefined,
+    onFold: () => void,
   ) {
     return (
       <>
@@ -462,7 +536,7 @@ export function ReviewSidebar({
             ]}
           />
         </div>
-        <IconAction icon={PanelLeft} label="Fold the navigator" onClick={() => setOpen(false)} />
+        <IconAction icon={PanelLeft} label="Fold the navigator" onClick={onFold} />
       </div>
       <FadeSwap swapKey={tab} className="flex min-h-0 flex-1 flex-col">
         {tab === "changes" ? (
@@ -503,7 +577,7 @@ function StripButton({
 }: {
   children: React.ReactNode;
   active: boolean;
-  onClick: () => void;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   label: string;
   badge?: number;
 }) {
