@@ -1231,9 +1231,12 @@ i {
    does NOT give native <button> a pointer cursor by default — this was
    previously addressed piecemeal with `cursor-pointer` Tailwind classes on
    specific components. This global rule covers native buttons, ARIA
-   buttons, and menu items, and skips anything actually disabled. Native
+   buttons, and menu items, and skips anything actually disabled, natively
+   or by `aria-disabled` (the Button family's "disabled says why" keeps a
+   button focusable and `aria-disabled`, and its `cursor-not-allowed` must
+   win: this rule is unlayered, so it would beat the utility). Native
    <a href> already gets the pointer cursor by default and is not listed. */
-button:not(:disabled),
+button:not(:disabled):not([aria-disabled="true"]),
 [role="button"]:not([aria-disabled="true"]),
 [role="menuitem"]:not([aria-disabled="true"]) {
   cursor: pointer;

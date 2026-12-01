@@ -61,6 +61,9 @@ import {
 
 const nodeTypes = { stage: StageNode };
 
+/** Why Save waits on an unnamed crew: its title, and the line beside it. */
+const NAME_TO_SAVE = "Name the pipeline to save it";
+
 /** A quiet action whose ink turns rouge under the pointer (Delete). */
 const QUIET_DANGER = `inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-control border border-transparent px-2.5 font-sans text-[12.5px] font-medium text-octo-sage transition-[color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-rouge ${FOCUS_RING}`;
 const edgeTypes = { flow: FlowEdge, loop: LoopEdge };
@@ -437,7 +440,13 @@ function BuilderInner({ pipeline, onClose }: Props) {
   const hasFlowEdges = edges.some((e) => (e.data?.kind ?? "flow") === "flow");
   const hintVisible = !hintDismissed && nodes.length >= 2 && !hasFlowEdges;
 
+  const unnamed = name.trim().length === 0;
+  const canSave = !saving && !unnamed && validation.ok;
+
   const onSave = async () => {
+    // The button's own guard isn't the only one: a save can't start while
+    // one runs, without a name, or while a blocker stands.
+    if (!canSave) return;
     setSaving(true);
     setError(null);
     try {
@@ -464,8 +473,6 @@ function BuilderInner({ pipeline, onClose }: Props) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
-
-  const canSave = !saving && name.trim().length > 0 && validation.ok;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col octo-fade-in">
@@ -680,7 +687,9 @@ function BuilderInner({ pipeline, onClose }: Props) {
           then Delete, Cancel and the one primary at the right edge. */}
       <div className="flex items-center gap-1.5 border-t border-octo-hairline-soft px-6 py-2.5">
         {/* Live validation read-out: the first blocker, else the first caution
-            (stated, not just counted), else a ready note. */}
+            (stated, not just counted), else the stage count and either "ready"
+            or, for an unnamed crew, why Save waits (the reason beside the
+            disabled button, spec §3.8; never "ready" while Save can't run). */}
         <div className="min-w-0 flex-1 truncate text-[12.5px]">
           {error ? (
             <span className="text-octo-rouge">{error}</span>
@@ -694,7 +703,16 @@ function BuilderInner({ pipeline, onClose }: Props) {
               {warnCount > 1 ? ` (+${warnCount - 1} more)` : ""}
             </span>
           ) : (
-            <span className="font-mono text-[11px] text-octo-mute">{nodes.length === 1 ? "1 stage" : `${nodes.length} stages`} · ready</span>
+            <span>
+              <span className="font-mono text-[11px] text-octo-mute">
+                {nodes.length === 1 ? "1 stage" : `${nodes.length} stages`} ·{unnamed ? " " : " ready"}
+              </span>
+              {unnamed && (
+                <span className="text-octo-sage" data-testid="builder-save-reason">
+                  {NAME_TO_SAVE}
+                </span>
+              )}
+            </span>
           )}
         </div>
 
@@ -731,8 +749,8 @@ function BuilderInner({ pipeline, onClose }: Props) {
               ? null
               : saving
                 ? "Saving the pipeline"
-                : name.trim().length === 0
-                  ? "Name the pipeline to save it"
+                : unnamed
+                  ? NAME_TO_SAVE
                   : (firstBlocking ?? "Fix the flagged stage to save")
           }
           onClick={() => void onSave()}

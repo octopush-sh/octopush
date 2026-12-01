@@ -369,6 +369,18 @@ describe("Atelier, refined (#1352 PR 8)", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute("data-variant", "quiet");
   });
 
+  it("never reads ready while Save waits: an unnamed crew says why beside it", () => {
+    const { unmount } = render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+    expect(screen.getByTestId("builder-save-reason")).toHaveTextContent("Name the pipeline to save it");
+    expect(screen.queryByText(/· ready/)).toBeNull();
+    expect(screen.getByText(/1 stage ·/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Pipeline name"), { target: { value: "Mine" } });
+    expect(screen.queryByTestId("builder-save-reason")).toBeNull();
+    expect(screen.getByText(/1 stage · ready/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Save pipeline/ })).not.toHaveAttribute("aria-disabled");
+    unmount();
+  });
+
   it("draws nodes as small panel cards with sans names and the substrate as plain mono", () => {
     const { container } = render(<PipelineBuilder pipeline={custom} onClose={vi.fn()} />);
     const node = container.querySelector('p[title="Plan"]')!.closest(".rounded-pop")!;
