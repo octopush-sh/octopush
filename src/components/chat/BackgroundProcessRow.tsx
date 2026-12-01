@@ -13,7 +13,7 @@ import { XtermSurface } from "./XtermSurface";
 
 /** The panel's Stop, for a `$` process and an agent's alike. */
 export const STOP_BUTTON =
-  "flex items-center gap-1 rounded border border-octo-hairline px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-rouge transition-colors hover:border-[var(--rouge-border)] hover:bg-[var(--rouge-ghost)] disabled:opacity-50";
+  "flex h-6 shrink-0 items-center gap-1 rounded-control border border-octo-border-strong px-2 text-[12px] font-medium text-octo-rouge transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass disabled:opacity-50";
 
 const ICON_BUTTON =
   "flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-mono text-[10px] text-octo-sage transition-colors hover:text-octo-ivory";
@@ -75,7 +75,7 @@ export function BackgroundProcessRow({ process: p, workspaceName, threadTitle, n
           </button>
         )}
         <span
-          className={`flex shrink-0 items-center gap-1 font-mono text-[9px] uppercase tracking-[0.2em] ${p.running ? "text-octo-verdigris" : "text-octo-mute"}`}
+          className={`flex shrink-0 items-center gap-1 text-[11.5px] ${p.running ? "text-octo-verdigris" : "text-octo-mute"}`}
           data-tour="talk-process-status"
         >
           {p.running && <span className="octo-pop-in inline-block h-1.5 w-1.5 rounded-full bg-octo-verdigris" aria-hidden />}
@@ -151,7 +151,7 @@ export function ProcessOutputView({ threadId, id }: { threadId: string; id: stri
     return <p className="octo-fade-in px-3 pb-2 pl-[30px] font-mono text-[10px] text-octo-mute">Reading what it printed…</p>;
   }
   if (output.total === 0) {
-    return <p className="octo-fade-in px-3 pb-2 pl-[30px] font-serif text-[12px] text-octo-mute">Nothing printed yet.</p>;
+    return <p className="octo-fade-in px-3 pb-2 pl-[30px] text-[12px] text-octo-mute">Nothing printed yet.</p>;
   }
   return (
     <XtermSurface

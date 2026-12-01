@@ -1,3 +1,4 @@
+import { buttonClass } from "../controls/Button";
 import { useState } from "react";
 import { Hourglass } from "lucide-react";
 import type { PendingCap } from "../../stores/chatStore";
@@ -30,14 +31,14 @@ export function SubagentCapCard({ cap, onRespond }: Props) {
   return (
     <div
       data-testid="subagent-cap-card"
-      className="octo-rise-in my-2 rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-2.5"
+      className="octo-rise-in my-2 rounded-card border border-octo-hairline-soft bg-octo-panel px-3 py-2.5 shadow-[var(--lift-soft)]"
     >
       <div className="flex items-center gap-2">
-        <Hourglass size={14} className="shrink-0 text-octo-brass" />
-        <span className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">
+        <Hourglass size={14} aria-hidden className="shrink-0 text-octo-brass" />
+        <span className="octo-label">
           Turn limit reached
         </span>
-        <span className="ml-auto font-mono text-[10px] text-octo-mute">
+        <span className="ml-auto text-[11.5px] text-octo-mute">
           the director is waiting
         </span>
       </div>
@@ -52,14 +53,14 @@ export function SubagentCapCard({ cap, onRespond }: Props) {
         </span>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <label className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-          turns
+        <label className="flex items-center gap-1.5 text-[12px] text-octo-sage">
+          Turns
           <select
             value={turns}
             onChange={(e) => setTurns(Number(e.target.value))}
             aria-label="More turns to give"
             title="How many more tool turns the sub-agent may take"
-            className="rounded bg-octo-onyx px-1 py-0.5 font-mono text-[10px] tracking-normal text-octo-ivory outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            className="h-7 rounded-control border border-octo-border-strong bg-octo-panel-2 px-1.5 font-mono text-[11px] text-octo-ivory outline-none focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
           >
             {CAP_TURN_OPTIONS.map((n) => (
               <option key={n} value={n}>
@@ -72,8 +73,7 @@ export function SubagentCapCard({ cap, onRespond }: Props) {
           type="button"
           onClick={() => onRespond(turns)}
           title="Resume this sub-agent where it left off; the director waits for the full report"
-          className="rounded-md px-3 py-1 font-serif text-[12px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi"
-          style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+          className={buttonClass("ink")}
         >
           {grantLabel(turns)}
         </button>
@@ -81,7 +81,7 @@ export function SubagentCapCard({ cap, onRespond }: Props) {
           type="button"
           onClick={() => onRespond(null)}
           title="Hand the director the partial report as it stands; it will say what is done and what is not"
-          className="ml-auto font-mono text-[10px] text-octo-mute transition-colors hover:text-octo-sage"
+          className={`ml-auto ${buttonClass("quiet")}`}
         >
           Accept what it has
         </button>

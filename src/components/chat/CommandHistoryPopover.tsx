@@ -1,3 +1,4 @@
+import { ACTIVE_ROW } from "../../lib/menuStyles";
 interface Props {
   items: string[];
   activeIndex: number;
@@ -15,12 +16,12 @@ export function CommandHistoryPopover({ items, activeIndex, onSelect, onHover }:
   if (items.length === 0) return null;
   return (
     <div
-      className="octo-pop-in absolute bottom-full left-0 z-20 mb-1.5 max-h-64 w-[min(36rem,100%)] overflow-y-auto rounded-md border border-octo-hairline bg-octo-panel py-1 shadow-lg"
+      className="octo-menu-enter absolute bottom-full left-0 z-20 mb-1.5 max-h-64 w-[min(36rem,100%)] overflow-y-auto rounded-pop border border-octo-hairline bg-octo-panel py-1 shadow-[var(--lift-float)]"
       role="listbox"
       id="cmdhist-popover"
       aria-label="Recent commands"
     >
-      <div className="px-3 py-1 font-mono text-[8px] uppercase tracking-[0.3em] text-octo-brass">
+      <div className="octo-label px-3 pb-1 pt-1.5 leading-none">
         Recent commands
       </div>
       {items.map((command, i) => {
@@ -38,12 +39,12 @@ export function CommandHistoryPopover({ items, activeIndex, onSelect, onHover }:
             }}
             onMouseMove={() => onHover(i)}
             className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left transition-colors ${
-              active ? "bg-[var(--brass-ghost)]" : ""
+              active ? ACTIVE_ROW : ""
             }`}
           >
             <span className="font-mono text-[11px] text-octo-brass">$</span>
             <span
-              className={`truncate font-mono text-[11px] ${active ? "text-octo-brass" : "text-octo-ivory"}`}
+              className={`truncate font-mono text-[11px] ${active ? "text-octo-ivory" : "text-octo-sage"}`}
             >
               {command}
             </span>

@@ -36,6 +36,7 @@ import { CrewCard, crewAgentsFromLive, crewAgentsFromTools } from "./CrewCard";
 import { ApprovalCard } from "./ApprovalCard";
 import { SubagentCapCard } from "./SubagentCapCard";
 import { OctoStatus } from "./OctoStatus";
+import { Button, FOCUS_RING } from "../controls/Button";
 
 interface Props {
   workspaceId: string;
@@ -141,8 +142,23 @@ export function ChatCanvas({
   const liveAgents = useMemo(() => liveTools.filter((t) => isAgentToolName(t.toolName)), [liveTools]);
   const liveOthers = useMemo(() => liveTools.filter((t) => !isAgentToolName(t.toolName)), [liveTools]);
 
+  // Loading (spec §4.3): until this workspace's conversation has been read
+  // once, the canvas shows a label and skeleton lines, never the empty
+  // state's invitation. A load that fails or is skipped (one already in
+  // flight) settles it, so the canvas never waits forever.
+  const loaded = useChatStore((s) => s.messagesByWs[workspaceId] !== undefined);
+  const [settled, setSettled] = useState(false);
   useEffect(() => {
-    loadHistory(workspaceId);
+    setSettled(false);
+    let live = true;
+    void Promise.resolve(loadHistory(workspaceId))
+      .catch(() => {})
+      .finally(() => {
+        if (live) setSettled(true);
+      });
+    return () => {
+      live = false;
+    };
   }, [workspaceId, loadHistory]);
 
   // The user turns whose files can be rewound (#958): each turn that could
@@ -275,6 +291,7 @@ export function ChatCanvas({
   );
 
   const isEmpty = messages.length === 0 && !streaming && !canvasError;
+  const loading = isEmpty && !loaded && !settled;
   const showJump = !atBottom && !isEmpty;
 
   // Player visibility with a linger: OctoStatus stays mounted ~640ms after
@@ -390,14 +407,16 @@ export function ChatCanvas({
     <div
       ref={scrollRef}
       onScroll={handleScroll}
-      className={`octo-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-8 pt-6 ${
+      className={`octo-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pt-6 ${
         playerVisible ? "pb-[118px]" : "pb-6"
       }`}
     >
-      {isEmpty ? (
+      {loading ? (
+        <LoadingState />
+      ) : isEmpty ? (
         <EmptyState areaRef={scrollRef} workspaceId={workspaceId} />
       ) : (
-        <section aria-label="Conversation" className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+        <section aria-label="Conversation" className="mx-auto flex w-full max-w-[720px] flex-col gap-6">
           {blocks.flatMap((item, index) => [renderBlock(item, index), turnChangesAfter(index)])}
 
           {/* Live sub-agents — every in-flight `Agent` call of the turn as ONE
@@ -506,11 +525,11 @@ export function ChatCanvas({
           onClick={() => scrollToBottom(true)}
           aria-label="Jump to latest"
           title="Jump to latest"
-          className={`octo-pop-in absolute left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-octo-hairline bg-octo-panel px-3 py-1.5 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-sage shadow-lg transition-colors hover:text-octo-brass ${
+          className={`octo-pop-in absolute left-1/2 flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-control border border-octo-hairline-soft bg-octo-panel px-2.5 text-[12.5px] font-medium text-octo-ivory shadow-[var(--lift-soft)] transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong ${FOCUS_RING} ${
             playerVisible ? "bottom-16" : "bottom-3"
           }`}
         >
-          <ArrowDown size={12} />
+          <ArrowDown size={14} aria-hidden className="text-octo-mute" />
           Latest
         </button>
       )}
@@ -586,9 +605,10 @@ function MessageRow({
 
   if (editing) {
     return (
-      <div className="octo-fade-in rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] p-2">
+      <div className="octo-fade-in ml-auto w-full max-w-[84%] rounded-card border border-octo-border-strong bg-octo-panel shadow-[var(--lift-soft)]">
         <textarea
           autoFocus
+          aria-label="Edit the message"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -596,24 +616,15 @@ function MessageRow({
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit();
           }}
           rows={Math.min(10, Math.max(2, draft.split("\n").length))}
-          className="w-full resize-none bg-transparent font-sans text-[13px] leading-[1.6] text-octo-ivory outline-none"
+          className="block w-full resize-none bg-transparent px-3.5 pb-1 pt-3 font-sans text-[14px] leading-[1.5] text-octo-ivory outline-none"
         />
-        <div className="mt-1.5 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => setEditing(false)}
-            className="font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute transition-colors hover:text-octo-sage"
-          >
+        <div className="flex items-center justify-end gap-1 border-t border-octo-hairline-soft px-2.5 py-2">
+          <Button variant="quiet" onClick={() => setEditing(false)}>
             Cancel
-          </button>
-          <button
-            type="button"
-            onClick={saveEdit}
-            title="Resend from this message (⌘↵)"
-            className="rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-brass"
-          >
+          </Button>
+          <Button variant="ink" kbd="⌘↵" onClick={saveEdit} title="Resend from this message (⌘↵)" aria-label="Resend">
             Resend
-          </button>
+          </Button>
         </div>
       </div>
     );
@@ -637,7 +648,7 @@ function MessageRow({
           tour={tourId("talk-turn-rewind")}
           onClick={() => onRewind(message.id)}
           disabled={disabled}
-          icon={<History size={12} />}
+          icon={<History size={13} aria-hidden />}
         />
       )}
       {!onRewind && noCheckpoint !== undefined && (
@@ -646,9 +657,9 @@ function MessageRow({
           data-tour={tourId("talk-turn-no-checkpoint")}
           aria-label={skippedLabel(noCheckpoint)}
           title={skippedLabel(noCheckpoint)}
-          className="flex h-6 w-6 items-center justify-center rounded p-1 text-octo-mute opacity-60"
+          className="flex h-6 w-6 items-center justify-center rounded-control text-octo-mute opacity-60"
         >
-          <CircleSlash size={12} aria-hidden />
+          <CircleSlash size={13} aria-hidden />
         </span>
       )}
       {onFork && (
@@ -657,7 +668,7 @@ function MessageRow({
           tour={tourId("talk-turn-fork")}
           onClick={() => onFork(message.id)}
           disabled={disabled}
-          icon={<GitFork size={12} />}
+          icon={<GitFork size={13} aria-hidden />}
         />
       )}
       {onEdit && (
@@ -665,7 +676,7 @@ function MessageRow({
           label="Edit & resend"
           onClick={startEdit}
           disabled={disabled}
-          icon={<Pencil size={12} />}
+          icon={<Pencil size={13} aria-hidden />}
         />
       )}
       {onRegenerate && (
@@ -673,7 +684,7 @@ function MessageRow({
           label="Regenerate"
           onClick={() => onRegenerate(message.id)}
           disabled={disabled}
-          icon={<RefreshCw size={12} />}
+          icon={<RefreshCw size={13} aria-hidden />}
         />
       )}
       <RowAction
@@ -681,9 +692,9 @@ function MessageRow({
         onClick={handleCopy}
         icon={
           copied ? (
-            <Check size={12} className="text-octo-verdigris" />
+            <Check size={13} aria-hidden className="text-octo-verdigris" />
           ) : (
-            <Copy size={12} />
+            <Copy size={13} aria-hidden />
           )
         }
       />
@@ -691,7 +702,7 @@ function MessageRow({
         <RowAction
           label={copiedAll ? "Copied" : "Copy with context"}
           onClick={() => copyAll(message.content)}
-          icon={copiedAll ? <Check size={12} className="text-octo-verdigris" /> : <CopyPlus size={12} />}
+          icon={copiedAll ? <Check size={13} aria-hidden className="text-octo-verdigris" /> : <CopyPlus size={13} aria-hidden />}
         />
       )}
     </div>
@@ -736,7 +747,7 @@ function RowAction({
       disabled={disabled}
       aria-label={label}
       title={label}
-      className="flex h-6 w-6 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:cursor-not-allowed disabled:opacity-30"
+      className={`flex h-6 w-6 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory disabled:cursor-not-allowed disabled:opacity-30 ${FOCUS_RING}`}
     >
       {icon}
     </button>
@@ -759,32 +770,50 @@ function EmptyState({
   workspaceId: string;
 }) {
   const queueDraftInsert = useChatStore((s) => s.queueDraftInsert);
+  // The empty conversation (spec §4.3): the Watcher Octo, one serif
+  // headline, one sans line and three starters as raised buttons.
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
-      <OctoWatcher size={72} areaRef={areaRef} />
-      <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-mute">
-        Talk
-      </div>
-      <div className="font-serif text-[22px] leading-tight tracking-[-0.005em] text-octo-ivory">
+    <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
+      <OctoWatcher size={56} areaRef={areaRef} />
+      <h2 className="mt-1 font-serif text-[26px] font-medium leading-[1.2] tracking-[-0.01em] text-octo-ivory">
         Begin a conversation.
-      </div>
-      <p className="max-w-md text-[12px] leading-[1.6] text-octo-sage">
-        Ask anything — Octopush will read files, run commands, and write changes
-        inside this workspace's worktree.
+      </h2>
+      <p className="max-w-[440px] text-[13.5px] leading-[1.55] text-octo-sage">
+        Octopush reads files, runs commands and writes changes inside this worktree.
       </p>
-      <div data-tour="talk-empty-starters" className="flex flex-wrap items-center justify-center gap-2">
+      <div data-tour="talk-empty-starters" className="mt-1.5 flex flex-wrap items-center justify-center gap-2">
         {TALK_STARTERS.map(([label, draft]) => (
-          <button
+          <Button
             key={label}
-            type="button"
+            variant="raised"
             onClick={() => queueDraftInsert(workspaceId, draft)}
             title={`Add “${draft.trim()}” to the draft; nothing is sent`}
-            className="rounded-md border border-octo-border-strong px-3 py-1 font-serif text-[13px] text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
           >
             {label}
-          </button>
+          </Button>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** Opening a conversation (spec §4.3): a label and skeleton lines in the
+ *  column's shape (the ask to the right, the answer under it). It fades in
+ *  after a beat, so a conversation that opens at once never flashes it. The
+ *  composer below stays usable. */
+function LoadingState() {
+  return (
+    <div
+      aria-busy="true"
+      data-testid="talk-loading"
+      className="octo-fade-in mx-auto flex w-full max-w-[720px] flex-col gap-3.5 pt-2"
+      style={{ animationDelay: "120ms" }}
+    >
+      <span className="octo-label">Opening the conversation…</span>
+      <div aria-hidden className="h-2.5 w-[46%] self-end rounded-[5px] bg-octo-panel-2" />
+      <div aria-hidden className="h-2.5 w-[82%] rounded-[5px] bg-octo-panel-2" />
+      <div aria-hidden className="h-2.5 w-[74%] rounded-[5px] bg-octo-panel-2" />
+      <div aria-hidden className="h-2.5 w-[58%] rounded-[5px] bg-octo-panel-2" />
     </div>
   );
 }
@@ -814,38 +843,32 @@ function ErrorBlock({
     (wanted === "retry" && !onRetry) || (wanted === "configure" && !onConfigureApiKey) ? "copy" : wanted;
   const run = action === "retry" ? onRetry : action === "configure" ? onConfigureApiKey : () => copy(error);
   const label = action === "copy" && copied ? "Copied" : ACTION_LABEL[action];
-  const icon =
-    action === "retry" ? <RefreshCw size={11} /> : action === "configure" ? <Settings size={11} /> : copied ? <Check size={11} className="text-octo-verdigris" /> : <Copy size={11} />;
+  // The error card (spec §4.3): a panel card with a 2px rouge left edge;
+  // what happened, what is kept, the provider's own text in mono, and one
+  // ghost action for its kind.
   return (
     <div
       data-error-kind={kind}
-      className="octo-fade-in mx-auto max-w-lg rounded-md p-4"
-      style={{
-        borderLeft: "1px solid var(--color-octo-rouge)",
-        background: "var(--rouge-ghost)",
-      }}
+      className="octo-fade-in rounded-control border border-l-2 border-octo-hairline-soft border-l-octo-rouge bg-octo-panel px-3 py-2.5"
     >
-      <div className="flex items-start gap-2">
-        <AlertTriangle size={14} className="mt-0.5 shrink-0 text-octo-rouge" />
+      <div className="flex items-start gap-2.5">
+        <AlertTriangle size={14} aria-hidden className="mt-[3px] shrink-0 text-octo-rouge" />
         <div className="min-w-0 flex-1">
-          <div className="font-serif text-[14px] text-octo-rouge">
-            {errorHeadline(kind)}
-            {kept && <span className="text-octo-ivory"> {kept}</span>}
-          </div>
-          <div className="mt-1 break-words text-[12px] leading-[1.55] text-octo-sage">{error}</div>
-          <button
-            type="button"
-            data-tour="talk-error-action"
+          <p className="m-0 text-[13px] font-semibold leading-[1.45] text-octo-ivory">{errorHeadline(kind)}</p>
+          {kept && <p className="m-0 mt-0.5 text-[13px] leading-[1.45] text-octo-sage">{kept}</p>}
+          <p className="m-0 mt-1 break-words font-mono text-[11.5px] leading-[1.5] text-octo-mute">{error}</p>
+          <Button
+            variant="ghost"
+            icon={action === "retry" ? RefreshCw : action === "configure" ? Settings : copied ? Check : Copy}
+            tour={tourId("talk-error-action")}
             title={label}
             onClick={() => run?.()}
-            className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-octo-border-strong px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            className="mt-2.5"
           >
-            {icon}
             {label}
-          </button>
+          </Button>
         </div>
       </div>
     </div>
   );
 }
-
