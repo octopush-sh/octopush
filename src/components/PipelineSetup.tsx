@@ -491,7 +491,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
             CTA at the right edge. ⌘⏎ begins. */}
         <div
           data-tour="direct-launcher-brief"
-          className="rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)] transition-colors duration-[var(--dur-quick)] focus-within:border-octo-border-strong"
+          className="rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)] transition-colors duration-[var(--dur-quick)] focus-within:border-octo-border-strong"
         >
           {/* `@file` points the crew at code; `/skill` is resolved when the
               stage runs, so the role that needs it gets its instructions. */}

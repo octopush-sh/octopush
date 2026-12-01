@@ -54,23 +54,26 @@ beforeEach(() => {
 });
 
 describe("RunCard", () => {
-  it("is one card: a 12px corner, the terminal card's border, the soft lift, the terminal ground", () => {
+  it("is one card: a 12px corner, the card's quiet edge, its lift, the terminal ground", () => {
     seed(["a"], ["a"]);
     render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
     const card = screen.getByTestId("run-card");
     expect(card).toHaveAttribute("data-tour", "run-card");
-    for (const cls of ["rounded-card", "border-octo-border", "shadow-[var(--lift-soft)]", "bg-octo-terminal-bg", "overflow-hidden"]) {
+    for (const cls of ["rounded-card", "border-octo-card-edge", "shadow-[var(--lift-card)]", "bg-octo-terminal-bg", "overflow-hidden"]) {
       expect(card.className).toContain(cls);
     }
+    // The strong hairline is gone: the card stands off the well by tone and
+    // shadow (the surface ladder, owner 2026-12-01).
+    expect(card.className).not.toMatch(/\bborder-octo-border\b/);
   });
 
-  it("holds the session line in its 38px head, on panel, over the captioned panes", () => {
+  it("holds the session line in its 38px head, on the card's head ground, over the captioned panes", () => {
     seed(["a", "b"], ["a"]);
     render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
     const head = screen.getByTestId("run-card-head");
     expect(head.className).toContain("h-[38px]");
-    expect(head.className).toContain("bg-octo-panel");
-    expect(head.className).toContain("border-octo-hairline-soft");
+    expect(head.className).toContain("bg-octo-card-head");
+    expect(head.className).toContain("border-octo-card-edge");
     // The line, its cells, + and the layout button are all in the head.
     const line = within(head).getByTestId("session-line");
     expect(line).toHaveAttribute("data-tour", "run-session-line");

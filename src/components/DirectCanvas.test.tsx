@@ -92,7 +92,7 @@ describe("DirectCanvas viewed-run routing", () => {
     expect(label).toHaveClass("octo-label");
     expect(screen.getByRole("button", { name: "View the full brief" })).toHaveTextContent("Fix the cart total");
     const pane = container.querySelector('[data-tour="direct-focus-pane"]')!;
-    expect(pane).toHaveClass("rounded-card", "bg-octo-panel");
+    expect(pane).toHaveClass("rounded-card", "bg-octo-card", "border-octo-card-edge", "shadow-[var(--lift-card)]");
     expect(pane).toHaveTextContent("STAGEFOCUS");
     // The run controls are the spec's icon buttons, each named.
     for (const name of ["Pause at the next stage", "Stop the current stage", "Abort the run"]) {

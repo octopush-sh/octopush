@@ -30,15 +30,15 @@ const ATELIER: ThemeConfig = {
   text: "#f4ecdb",
   textDim: "#95897a",
   textMuted: "#8c7f6c",
-  terminalBg: "#0c0a08",
+  terminalBg: "#14110d",
 };
 
 const VELLUM: ThemeConfig = {
   name: "vellum",
-  bg: "#f2ece0",
-  panel: "#faf6ec",
-  panel2: "#ece4d4",
-  border: "#c9ba95",
+  bg: "#f2efe9",
+  panel: "#ffffff",
+  panel2: "#eae7e1",
+  border: "#e4e1db",
   borderStrong: "#8a7a5f",
   accent: "#91522c",
   accentDim: "#6d3710",
@@ -48,7 +48,7 @@ const VELLUM: ThemeConfig = {
   text: "#2a201a",
   textDim: "#6d5e4b",
   textMuted: "#6f5f4a",
-  terminalBg: "#f2ece0",
+  terminalBg: "#ffffff",
 };
 
 const read = (token: string) =>
@@ -104,6 +104,26 @@ describe("themeStore · stored choice vs system preference", () => {
 
     expect(useThemeStore.getState().theme?.name).toBe("vellum");
     expect(useThemeStore.getState().followingSystem).toBe(false);
+  });
+
+  it("paints this release's palette for a stored built-in, and the user's own theme as written", async () => {
+    // theme.json holds a whole copy of the palette picked, so a Vellum chosen
+    // before the surface ladder (owner, 2026-12-01) still carries the old
+    // cream. A built-in is chosen by name: it takes this release's values.
+    const before = { ...VELLUM, bg: "#f2ece0", panel: "#faf6ec", panel2: "#ece4d4", terminalBg: "#f2ece0" };
+    ipcMock.getTheme.mockResolvedValue(before);
+    await useThemeStore.getState().load();
+    expect(useThemeStore.getState().theme).toEqual(VELLUM);
+    expect(read("--color-octo-bg")).toBe(VELLUM.bg);
+    expect(read("--color-octo-card")).toBe("#ffffff");
+
+    // A theme under a name no built-in uses is the user's own.
+    const mine: ThemeConfig = { ...VELLUM, name: "my-paper", bg: "#efefef" };
+    useThemeStore.setState({ theme: null, followingSystem: false });
+    ipcMock.getTheme.mockResolvedValue(mine);
+    await useThemeStore.getState().load();
+    expect(useThemeStore.getState().theme).toEqual(mine);
+    expect(read("--color-octo-bg")).toBe("#efefef");
   });
 
   it("seeds vellum from prefers-color-scheme when nothing is stored", async () => {
@@ -243,10 +263,10 @@ describe("themeStore · applyThemeToDom", () => {
     // #7f5300 -> 127, 83, 0
     expect(read("--warning-ghost")).toBe("rgba(127, 83, 0, 0.08)");
     // The scrim composites over the canvas, so it must be the theme's own bg.
-    expect(read("--onyx-40")).toBe("rgba(242, 236, 224, 0.4)");
+    expect(read("--onyx-40")).toBe("rgba(242, 239, 233, 0.4)");
   });
 
-  it("gives a group's pale tints an ink that reads on the rail's panel", async () => {
+  it("gives a group's pale tints an ink that reads on the rail's ground", async () => {
     const { contrastRatio, hexToRgb } = await import("../lib/contrast");
     const { TINTS } = await import("../lib/monogram");
     const on = (ink: string, ground: string) => contrastRatio(hexToRgb(ink)!, hexToRgb(ground)!);
@@ -254,14 +274,16 @@ describe("themeStore · applyThemeToDom", () => {
     await useThemeStore.getState().apply(ATELIER);
     expect(read("--tint-mark-bone")).toBe(TINTS.bone.accent);
     expect(read("--tint-mark-smoke")).toBe(TINTS.smoke.accent);
-    // On cream bone sat near 1.4:1: deepened to clear 3:1, and no further.
-    expect(on(TINTS.bone.accent, VELLUM.panel)).toBeLessThan(2);
+    // On paper bone sat near 1.4:1: deepened to clear 3:1, and no further.
+    // Solved on the chrome (`bg`), the ground the rail sits on, not on the
+    // white card, where it would land at 2.6:1 on the rail.
+    expect(on(TINTS.bone.accent, VELLUM.bg)).toBeLessThan(2);
     await useThemeStore.getState().apply(VELLUM);
     for (const name of ["bone", "smoke"] as const) {
       const ink = read(`--tint-mark-${name}`);
       expect(ink).not.toBe(TINTS[name].accent);
-      expect(on(ink, VELLUM.panel)).toBeGreaterThanOrEqual(3);
-      expect(on(ink, VELLUM.panel)).toBeLessThan(3.5);
+      expect(on(ink, VELLUM.bg)).toBeGreaterThanOrEqual(3);
+      expect(on(ink, VELLUM.bg)).toBeLessThan(3.5);
     }
   });
 
@@ -310,6 +332,8 @@ describe("themeStore · applyThemeToDom", () => {
       panel: VELLUM.panel,
       text: VELLUM.text,
       dark: false,
+      // The ladder's grounds, so the chrome and the well paint before React.
+      ladder: { chrome: "#f2efe9", companion: "#f6f4f0", well: "#faf9f6", cardHead: "#fcfbfa", card: "#ffffff" },
     });
 
     await useThemeStore.getState().apply(ATELIER);
@@ -380,10 +404,12 @@ describe("themeStore · Atelier, refined tokens (#1352, spec §2.2)", () => {
 
   it("derives the spec's soft hairline in every theme", () => {
     // The hairline wherever it is already quiet on panel; half-way to panel
-    // where it isn't (Vellum's strong hairline, Solarized's base tone).
+    // where it isn't (Solarized's base tone).
     const want: Record<string, string> = {
       atelier: "#2a2419",
-      vellum: "#e2d8c1",
+      // Vellum's hairline is quiet since the surface ladder (owner,
+      // 2026-12-01): it is its own soft edge, as in the dark themes.
+      vellum: "#e4e1db",
       mossbank: "#233028",
       "porcelain-indigo": "#2a3252",
       ember: "#2d1d15",

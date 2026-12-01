@@ -504,7 +504,7 @@ export function ChatCanvas({
         <div
           aria-hidden
           className="octo-fade-in pointer-events-none absolute inset-x-0 bottom-0 h-[110px]"
-          style={{ background: "linear-gradient(transparent, var(--color-octo-bg) 76%)" }}
+          style={{ background: "linear-gradient(transparent, var(--color-octo-well) 76%)" }}
         />
       )}
 
@@ -605,7 +605,7 @@ function MessageRow({
 
   if (editing) {
     return (
-      <div className="octo-fade-in ml-auto w-full max-w-[84%] rounded-card border border-octo-border-strong bg-octo-panel shadow-[var(--lift-soft)]">
+      <div className="octo-fade-in ml-auto w-full max-w-[84%] rounded-card border border-octo-border-strong bg-octo-card shadow-[var(--lift-card)]">
         <textarea
           autoFocus
           aria-label="Edit the message"

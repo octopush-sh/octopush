@@ -130,7 +130,7 @@ export function FileDiffSection({
     // the rows into the corners without making the card a scroll container,
     // so each hunk header still sticks to the top of the diff as it scrolls.
     <div
-      className="scroll-mt-3 overflow-clip rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]"
+      className="scroll-mt-3 overflow-clip rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]"
       id={id}
       data-file-card
     >
@@ -141,7 +141,7 @@ export function FileDiffSection({
           Its cell is `flex-1 min-w-0`, so the box elides into a DEFINITE
           width (design-system E1): a cell sized from its own text left
           WebKit cutting the path's head with no ellipsis (#868). */}
-      <div className="octo-filehead flex h-10 items-center gap-2 pl-3 pr-1.5">
+      <div className="octo-filehead flex h-10 items-center gap-2 bg-octo-card-head pl-3 pr-1.5">
         <span
           role="img"
           aria-label={STATUS_WORD[status]}

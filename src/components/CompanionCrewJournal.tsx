@@ -190,7 +190,7 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
       {agent.meta != null && (
         <div
           data-testid="crew-continue"
-          className="sticky bottom-0 shrink-0 border-t border-octo-hairline-soft bg-octo-bg px-3.5 py-3"
+          className="sticky bottom-0 shrink-0 border-t border-octo-hairline-soft bg-octo-companion px-3.5 py-3"
         >
           {continuing ? (
             <div className="flex items-center gap-2 text-[12.5px] text-octo-sage">

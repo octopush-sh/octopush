@@ -968,7 +968,7 @@ export function WorkspaceRail({
       data-tour="rail"
       // On the window's ground with a soft hairline toward the canvas
       // (Atelier, refined, #1352): the rail is chrome, not a card.
-      className={`flex h-full shrink-0 flex-col border-r border-octo-hairline-soft bg-octo-bg transition-[width] duration-[220ms] ${EASE} ${
+      className={`flex h-full shrink-0 flex-col border-r border-octo-hairline-soft bg-octo-chrome transition-[width] duration-[220ms] ${EASE} ${
         isCollapsed ? RAIL_WIDTH_COLLAPSED : RAIL_WIDTH_EXPANDED
       }`}
       aria-label="Missions"
