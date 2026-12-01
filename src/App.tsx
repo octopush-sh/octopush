@@ -48,8 +48,8 @@ import { PrComposer } from "./components/PrComposer";
 import { focus as focusGlobal } from "./lib/focus";
 import { TerminalPane } from "./components/TerminalPane";
 import { TerminalHost } from "./components/TerminalHost";
-import { RunPanes } from "./components/run/RunPanes";
-import { SessionLine } from "./components/run/SessionLine";
+import { RunCard } from "./components/run/RunCard";
+import { RunEmptyState } from "./components/run/RunEmptyState";
 import { SessionSwitcher } from "./components/run/SessionSwitcher";
 import { ConversationSwitcher } from "./components/chat/ConversationSwitcher";
 import { focusOldestCard } from "./components/chat/ApprovalCard";
@@ -2733,41 +2733,30 @@ function App() {
                 </ErrorBoundary>
               </ModeOverlay>
 
-              {/* Run panel — the captioned slots the sessions' panes are
-                  drawn over. The panes themselves live in the TerminalHost
-                  below, so they survive project switches, new-project
-                  creation and a crash here. Switching session lives in the
-                  session line at the head of this canvas, not in the
-                  Companion: collapsing the Companion must never remove the
-                  only way to change session. */}
+              {/* Run panel — one terminal card (#1352, spec §3.11): the
+                  session line in its head, the captioned slots the sessions'
+                  panes are drawn over in its body. The panes themselves live
+                  in the TerminalHost below, so they survive project switches,
+                  new-project creation and a crash here. Switching session
+                  lives in the card's head, not in the Companion: collapsing
+                  the Companion must never remove the only way to change
+                  session. */}
               <ModeOverlay active={!!activeWorkspace && activeMode === "run"}>
                 <ErrorBoundary surface="Run">
-                <div className="flex h-full w-full min-h-0 flex-col">
-                  {/* The session line heads the Run canvas (#1352): one cell
-                      per session, a new-session control and the layout
-                      button, over the panes it switches. It measures this
-                      row, so it sheds cells, never the switcher. */}
-                  {activeWorkspace && activeWorkspaceId && terminals.length > 0 && (
-                    <div className="octo-fade-in mb-[var(--shell-stack)] flex h-8 shrink-0 items-center">
-                      <SessionLine
-                        workspaceId={activeWorkspaceId}
-                        onOpenSwitcher={() => setSessionSwitcher("switch")}
-                      />
-                    </div>
-                  )}
-                  <div className="relative min-h-0 min-w-0 flex-1">
-                  {activeWorkspace && activeWorkspaceId && terminals.length > 0 && (
-                    <RunPanes workspaceId={activeWorkspaceId} onOpenBeside={openBeside} />
-                  )}
-                  {activeWorkspace && terminals.length === 0 && (
-                    <RunEmptyState
-                      onStart={() => {
-                        createTerminal(activeWorkspaceId!, "Main").catch(console.error);
-                      }}
-                    />
-                  )}
-                  </div>
-                </div>
+                {activeWorkspace && activeWorkspaceId && terminals.length > 0 && (
+                  <RunCard
+                    workspaceId={activeWorkspaceId}
+                    onOpenSwitcher={() => setSessionSwitcher("switch")}
+                    onOpenBeside={openBeside}
+                  />
+                )}
+                {activeWorkspace && terminals.length === 0 && (
+                  <RunEmptyState
+                    onStart={() => {
+                      createTerminal(activeWorkspaceId!, "Main").catch(console.error);
+                    }}
+                  />
+                )}
                 </ErrorBoundary>
               </ModeOverlay>
 
@@ -3839,30 +3828,6 @@ function App() {
         <LogbookRoom open onClose={() => setLogbookOpen(false)} project={project} />
         </ErrorBoundary>
       )}
-    </div>
-  );
-}
-
-function RunEmptyState({ onStart }: { onStart: () => Promise<void> | void }) {
-  return (
-    <div className="flex h-full flex-col items-center justify-center gap-4 px-8 text-center">
-      <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-mute">
-        Run
-      </div>
-      <div className="font-serif text-[20px] leading-tight tracking-[-0.005em] text-octo-ivory">
-        Start a new terminal.
-      </div>
-      <p className="max-w-md text-[12px] leading-[1.6] text-octo-sage">
-        A terminal opens in the workspace's worktree directory. You can keep several sessions open, switch between them from the line above, or open them side by side.
-      </p>
-      <button
-        type="button"
-        onClick={() => onStart()}
-        className="mt-2 rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition"
-        style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-      >
-        Open terminal
-      </button>
     </div>
   );
 }

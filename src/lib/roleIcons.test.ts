@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  BookOpen, ChevronRight, CircleDashed, Eye, FlaskConical, GitBranch, Globe, Hammer,
+  BookOpen, Bot, ChevronRight, CircleDashed, Eye, FlaskConical, GitBranch, Globe, Hammer,
   Package, PenLine, Pencil, Search, Sparkles, SquareTerminal, Terminal, Wrench,
 } from "lucide-react";
 import { iconForRole, iconForSessionRole, iconForTool } from "./roleIcons";
@@ -55,7 +55,9 @@ describe("iconForSessionRole", () => {
       test: FlaskConical,
       deps: Package,
       git: GitBranch,
-      agent: Sparkles,
+      // `Sparkles` retired with `✦` (Atelier, refined, #1352): an agent CLI
+      // is a bot, as in the tool vocabulary's sub-agent row.
+      agent: Bot,
       edit: PenLine,
       unknown: Terminal,
     };
@@ -64,6 +66,10 @@ describe("iconForSessionRole", () => {
     }
     const distinct = new Set(Object.values(expected));
     expect(distinct.size).toBe(Object.keys(expected).length);
+    // No session role wears the retired Sparkles.
+    for (const role of Object.keys(expected)) {
+      expect(iconForSessionRole(role as SessionRole)).not.toBe(Sparkles);
+    }
   });
 
   it("falls back to the neutral terminal glyph for anything unrecognised", () => {

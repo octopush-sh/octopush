@@ -1,5 +1,5 @@
 /**
- * Tests for Run's session line (the mode band's right track).
+ * Tests for Run's session line (the head of the Run card, #1352).
  *
  * The line reads terminalsStore, terminalLayoutStore and attentionStore
  * directly, so each test seeds the stores and asserts on what a cell actually
@@ -23,9 +23,19 @@ vi.mock("../../lib/ipc", () => ({ ipc: mockIpc }));
 const { useTerminalsStore } = await import("../../stores/terminalsStore");
 const { useAttentionStore } = await import("../../stores/attentionStore");
 const { useTerminalLayoutStore, evenRatios } = await import("../../stores/terminalLayoutStore");
-const { SessionLine, MAX_CELLS, LINE_FLOOR_PX, LINE_LAST_PX, lineWidth, planLine, visibleSessions } = await import(
-  "./SessionLine"
-);
+const {
+  SessionLine,
+  MAX_CELLS,
+  NAMED_MAX,
+  LINE_FLOOR_PX,
+  LINE_LAST_PX,
+  LINE_PAD_PX,
+  lineWidth,
+  namedCellWidth,
+  namedLineWidth,
+  planLine,
+  visibleSessions,
+} = await import("./SessionLine");
 
 const WS = "ws-line";
 const noop = () => {};
@@ -82,7 +92,7 @@ afterEach(() => {
 });
 
 describe("SessionLine — cells", () => {
-  it("shows one cell per session, in session order, with its role icon", () => {
+  it("shows one cell per session, in session order, with its role icon and its name", () => {
     seed([
       { id: "a", label: "zsh" },
       { id: "b", label: "claude", role: "agent" },
@@ -91,11 +101,49 @@ describe("SessionLine — cells", () => {
     render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
     const cells = within(screen.getByRole("tablist", { name: "Terminal sessions" })).getAllByRole("tab");
     expect(cells.map((c) => c.dataset.testid)).toEqual(["session-cell-a", "session-cell-b", "session-cell-c"]);
-    // 24px cells, each holding one glyph.
+    // 26px cells, each holding one glyph, then the name in mono: four
+    // sessions or fewer carry their names while they fit.
     for (const c of cells) {
-      expect(c.className).toContain("h-6 w-6");
+      expect(c.className).toContain("h-[26px]");
+      expect(c.className).not.toContain("w-[26px]");
       expect(c.querySelectorAll("svg")).toHaveLength(1);
     }
+    expect(screen.getByTestId("session-name-a")).toHaveTextContent("zsh");
+    expect(screen.getByTestId("session-name-b")).toHaveTextContent("claude");
+    expect(screen.getByTestId("session-name-b").className).toContain("font-mono");
+    // The underline spans the named cell, inside its padding.
+    expect(underline("a").className).toContain("left-[9px] right-[9px]");
+  });
+
+  it("sheds the names to 26px icon cells past four sessions, or when they don't fit", () => {
+    seed(many(NAMED_MAX + 1));
+    const { unmount } = render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    expect(screen.getAllByRole("tab")).toHaveLength(5);
+    expect(screen.queryByTestId("session-name-s1")).toBeNull();
+    expect(cell("s1").className).toContain("w-[26px]");
+    expect(underline("s1").className).toContain("left-[6px] right-[6px]");
+    unmount();
+
+    // Three named cells need more room than three icons: between the two,
+    // every cell stays, without its name.
+    const labels = ["Session 1", "Session 2", "Session 3"];
+    track(namedLineWidth(labels) - 1 + 2 * LINE_PAD_PX);
+    seed(many(3));
+    render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    expect(screen.getByTestId("session-line").dataset.folded).toBe("false");
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(screen.queryByTestId("session-name-s1")).toBeNull();
+  });
+
+  it("keeps a name at the cell's width cap and its full text in the cell's name", () => {
+    const long = "a deliberately long session name";
+    track(2000);
+    seed([{ id: "a", label: long }]);
+    render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    const name = screen.getByTestId("session-name-a");
+    expect(name).toHaveTextContent(long);
+    expect(name.className).toContain("max-w-[16ch] truncate");
+    expect(cell("a").getAttribute("aria-label")).toContain(long);
   });
 
   it("inks a session by presence: ivory in a pane, mute off screen", () => {
@@ -650,7 +698,7 @@ describe("SessionLine — a narrow band", () => {
   });
 
   it("keeps every cell while they fit", () => {
-    track(lineWidth(6, false) + 2);
+    track(lineWidth(6, false) + 2 * LINE_PAD_PX);
     seed(many(6));
     render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
     expect(screen.getByTestId("session-line").dataset.folded).toBe("false");
@@ -674,18 +722,39 @@ describe("SessionLine — a narrow band", () => {
     expect(planLine(lineWidth(7, true), 7, true)).toEqual({ ...full, counter: "more" });
     expect(planLine(lineWidth(6, false) - 1, 6, false)).toEqual({ cells: "focused", counter: "sessions" });
     // Narrower: the button is an icon beside the focused cell, + and layout.
-    for (const width of [140, LINE_FLOOR_PX - 2]) {
+    for (const width of [140, LINE_FLOOR_PX - 2 * LINE_PAD_PX]) {
       expect(planLine(width, 6, false)).toEqual({ cells: "focused", counter: "list" });
     }
     // Narrower than those: the list button alone, which never goes.
-    for (const width of [LINE_FLOOR_PX - 3, 90, 60, LINE_LAST_PX - 2, 1]) {
+    for (const width of [LINE_FLOOR_PX - 2 * LINE_PAD_PX - 1, 90, 60, LINE_LAST_PX - 2 * LINE_PAD_PX, 1]) {
       expect(planLine(width, 6, false)).toEqual({ cells: "none", counter: "list" });
     }
-    // The floor the mode band reserves holds the focused rung exactly: four
-    // 24px controls, the 13px hairline, the gaps, and the root's 1px padding
-    // each side. The last rung's is one 24px button and that padding.
-    expect(LINE_FLOOR_PX).toBe(24 * 4 + 13 + 2 * 4 + 2);
-    expect(LINE_LAST_PX).toBe(24 + 2);
+    // The floor holds the focused rung exactly: the 28px list button, the
+    // 26px cell, the 28px + and layout button, the gaps, and the root's 4px
+    // padding each side (room for the focus ring). The last rung's is one
+    // 28px button and that padding.
+    expect(LINE_FLOOR_PX).toBe(28 + 26 + 28 + 28 + 2 * 3 + 2 * 4);
+    expect(LINE_LAST_PX).toBe(28 + 2 * 4);
+  });
+
+  it("names four sessions or fewer only while every named cell fits", () => {
+    const three = ["zsh", "claude", "dev"];
+    const named = { cells: "all", counter: "none", named: true };
+    // Unmeasured: the names stay.
+    expect(planLine(0, 3, false, three)).toEqual(named);
+    expect(planLine(namedLineWidth(three), 3, false, three)).toEqual(named);
+    // A pixel short: the names go first, every cell stays.
+    expect(planLine(namedLineWidth(three) - 1, 3, false, three)).toEqual({ cells: "all", counter: "none" });
+    // Past four sessions, never, however wide.
+    const five = ["a", "b", "c", "d", "e"];
+    expect(planLine(4000, 5, false, five)).toEqual({ cells: "all", counter: "none" });
+    expect(planLine(4000, 4, false, five.slice(0, 4))).toEqual({ ...named });
+    // A cell is its frame (9px each side, the 13px icon, a 6px gap) and its
+    // name in 0.6em mono at 11.5px, capped at sixteen characters.
+    expect(namedCellWidth("dev")).toBe(Math.ceil(9 + 13 + 6 + 9 + 3 * 6.9));
+    expect(namedCellWidth("x".repeat(40))).toBe(namedCellWidth("x".repeat(16)));
+    // The named line is never narrower than the icon line it sheds to.
+    expect(namedLineWidth(["a"])).toBeGreaterThan(lineWidth(1, false));
   });
 
   it("keeps the focused cell, + and the layout button down to the floor", () => {

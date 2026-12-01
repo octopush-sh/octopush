@@ -12,7 +12,8 @@ const noop = () => {};
 const { useTerminalsStore } = await import("../../stores/terminalsStore");
 const { useTerminalLayoutStore, evenRatios, leaveView, setOrientation } = await import("../../stores/terminalLayoutStore");
 const { useTerminalSlotsStore } = await import("../../stores/terminalSlotsStore");
-const { RunPanes } = await import("./RunPanes");
+const { RunPanes, paneCorners } = await import("./RunPanes");
+const { paneGrid } = await import("../../stores/terminalLayoutStore");
 const { useAttentionStore } = await import("../../stores/attentionStore");
 
 const WS = "ws-panes";
@@ -69,8 +70,12 @@ describe("RunPanes", () => {
     expect(caption).toHaveTextContent("shell at the prompt");
     expect(caption.dataset.focused).toBe("true");
     expect(caption.className).toContain("h-8");
+    // On the theme's terminal ground, under the card's head (#1352): the
+    // terminal ground toggle changes xterm alone, never this line.
+    expect(caption.className).toContain("bg-octo-terminal-bg");
     // Alone there is no other pane to tell it from: no focus line, only the
-    // hairline every caption has.
+    // soft hairline every caption has.
+    expect(caption.className).toContain("border-octo-hairline-soft");
     expect(caption.className).not.toContain("border-strong");
     expect(screen.getByTestId("run-pane-name-0").className).toContain("text-octo-ivory");
     expect(screen.queryByRole("separator")).toBeNull();
@@ -494,6 +499,13 @@ describe("RunPanes", () => {
     const seat = screen.getByTestId("run-empty-seat");
     expect(seat).toHaveTextContent("Beside");
     expect(seat).toHaveTextContent("Bring a session alongside.");
+    // The label voice, not a brass mono eyebrow; the CTA is an everyday
+    // ghost button in sans, not a serif phrase.
+    expect(screen.getByText("Beside").className).toContain("octo-label");
+    expect(screen.getByText("Beside").className).not.toContain("brass");
+    const cta = screen.getByRole("button", { name: "Open a new session here" });
+    expect(cta.dataset.variant).toBe("ghost");
+    expect(cta.className).not.toContain("font-serif");
     expect(published()).toEqual(["a"]);
 
     fireEvent.click(seat);
@@ -505,6 +517,33 @@ describe("RunPanes", () => {
     });
     expect(onOpenBeside).toHaveBeenCalledTimes(1);
     expect(run().slots).toEqual(["a", "n"]);
+  });
+
+  it("rounds the card's bottom corners on the panes that reach them, and no other corner", () => {
+    const r = "calc(var(--radius-card) - 1px)";
+    const corners = (count: number, orientation: "side" | "stacked") =>
+      paneGrid(count, orientation, evenRatios(count)).areas.map(paneCorners);
+    // One pane holds both bottom corners.
+    expect(corners(1, "side")).toEqual([`0 0 ${r} ${r}`]);
+    // Two side by side: one corner each. Stacked: the lower pane holds both.
+    expect(corners(2, "side")).toEqual([`0 0 0 ${r}`, `0 0 ${r} 0`]);
+    expect(corners(2, "stacked")).toEqual([undefined, `0 0 ${r} ${r}`]);
+    // Three around a large slot 0.
+    expect(corners(3, "side")).toEqual([`0 0 0 ${r}`, undefined, `0 0 ${r} 0`]);
+    expect(corners(3, "stacked")).toEqual([undefined, `0 0 0 ${r}`, `0 0 ${r} 0`]);
+    // Four: only the bottom row.
+    expect(corners(4, "side")).toEqual([undefined, undefined, `0 0 0 ${r}`, `0 0 ${r} 0`]);
+  });
+
+  it("publishes each pane's corners with its slot, and splits the panes with the soft hairline", () => {
+    sized(1400);
+    seed(["a", "b"], ["a", "b"]);
+    render(<RunPanes workspaceId={WS} onOpenBeside={noop} />);
+    const radiusOf = (id: string) =>
+      Object.values(useTerminalSlotsStore.getState().slots).find((s) => s.terminalId === id)?.radius;
+    expect(radiusOf("a")).toBe("0 0 0 calc(var(--radius-card) - 1px)");
+    expect(radiusOf("b")).toBe("0 0 calc(var(--radius-card) - 1px) 0");
+    expect(screen.getByRole("separator").className).toContain("bg-octo-hairline-soft");
   });
 
   it("lays three panes around a large slot 0, with a main and a side divider", () => {
