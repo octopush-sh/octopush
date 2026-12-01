@@ -2868,6 +2868,17 @@ impl Db {
         Ok(())
     }
 
+    /// Set a project's tint, or clear it with `None` (the Customize menu's
+    /// No tint, #1352): an untinted project's hexagon reads in mute ink.
+    /// `update_project` leaves the tint alone on `None`; this writes it.
+    pub fn set_project_tint(&self, id: &str, tint: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE projects SET tint = ?1 WHERE id = ?2",
+            params![tint, id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_project_pinned(&self, id: &str, pinned: bool) -> AppResult<()> {
         self.conn.execute(
             "UPDATE projects SET pinned = ?1 WHERE id = ?2",

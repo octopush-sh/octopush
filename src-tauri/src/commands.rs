@@ -5424,11 +5424,12 @@ pub async fn update_project_customization(
     name: Option<String>,
     tint: Option<String>,
 ) -> AppResult<()> {
-    state.db.lock().update_project(
-        &project_id,
-        name.as_deref(),
-        tint.as_deref(),
-    )
+    // The Customize menu always sends the tint it shows: a name to set, or
+    // null for No tint, which clears the stored one (#1352). The name keeps
+    // `update_project`'s "None leaves it" rule.
+    let db = state.db.lock();
+    db.update_project(&project_id, name.as_deref(), None)?;
+    db.set_project_tint(&project_id, tint.as_deref())
 }
 
 #[tauri::command]

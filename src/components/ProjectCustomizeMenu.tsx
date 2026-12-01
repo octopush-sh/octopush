@@ -1,11 +1,15 @@
 import { useState } from "react";
-import { TINTS, TINT_NAMES } from "../lib/monogram";
+import { TintSwatches } from "./TintSwatches";
 import type { TintName } from "../lib/types";
 
 interface Props {
   currentName: string;
-  currentTint: TintName;
-  onCustomized: (name: string, tint: TintName) => void;
+  /** The project's stored tint, or null when it has none (its hexagon is
+   *  mute ink, #1352): the menu starts from it, so saving a rename never
+   *  gives an untinted project a tint. */
+  currentTint: TintName | null;
+  /** `tint` is null for No tint. */
+  onCustomized: (name: string, tint: TintName | null) => void;
   onCancel: () => void;
 }
 
@@ -16,7 +20,7 @@ export function ProjectCustomizeMenu({
   onCancel,
 }: Props) {
   const [name, setName] = useState(currentName);
-  const [tint, setTint] = useState<TintName>(currentTint);
+  const [tint, setTint] = useState<TintName | null>(currentTint);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -49,31 +53,7 @@ export function ProjectCustomizeMenu({
       <div className="mt-3 font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">
         Tint
       </div>
-      <div className="mt-2 grid grid-cols-7 gap-1.5">
-        {TINT_NAMES.map((tintName) => {
-          const tintValue = TINTS[tintName];
-          const selected = tintName === tint;
-          return (
-            <button
-              key={tintName}
-              type="button"
-              onClick={() => setTint(tintName)}
-              title={tintName}
-              aria-label={tintName}
-              aria-pressed={selected}
-              className="h-7 w-7 rounded-md border transition"
-              style={{
-                background: tintValue.bg,
-                borderColor: selected ? tintValue.accent : "transparent",
-                outline: selected ? `1px solid ${tintValue.accent}` : "none",
-                outlineOffset: "1px",
-              }}
-            >
-              <span className="font-serif" style={{ color: tintValue.accent }}>•</span>
-            </button>
-          );
-        })}
-      </div>
+      <TintSwatches value={tint} onChange={setTint} />
 
       <div className="mt-4 flex items-center gap-2">
         <button

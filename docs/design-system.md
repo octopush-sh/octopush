@@ -751,7 +751,10 @@ below, add their own):
 3. **The glyph is the one carrier of the tint.** A bare 20px **mono** glyph
    (11px; 12px in the slim rail) in the tint accent — no border, no fill. An
    untinted glyph is **mute** ink: brass is only ever a tint the user picks
-   (PM decision, #1352; `resolveMonogram` returns `tint: null`).
+   (PM decision, #1352; `resolveMonogram` returns `tint: null`). The
+   Customize menus offer **No tint** first, the way back to it
+   (`TintSwatches`). In solarized-dark (`NOT_AA_CAPABLE`) the mute glyph is
+   2.79:1; the name beside it carries the information.
    Customisation (glyph + tint) gains visibility because nothing else on the
    row is coloured. A mission group's tint sits on the group's own two marks
    (its chevron and its guide), beside the rows and never on one: a member's
