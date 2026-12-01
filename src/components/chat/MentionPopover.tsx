@@ -1,3 +1,4 @@
+import { ACTIVE_ROW } from "../../lib/menuStyles";
 import type { MentionGroup } from "../../lib/talkContext";
 import { tourId } from "../../lib/tour/ids";
 
@@ -38,7 +39,7 @@ const GROUP_TOUR: Record<Exclude<MentionGroup, "context">, string> = {
 
 function Eyebrow({ children }: { children: string }) {
   return (
-    <div className="px-3 py-1 font-mono text-[8px] uppercase tracking-[0.3em] text-octo-brass">{children}</div>
+    <div className="octo-label px-3 pb-1 pt-1.5 leading-none">{children}</div>
   );
 }
 
@@ -91,18 +92,18 @@ export function MentionPopover({
         onMouseMove={() => onHover(i)}
         title={label ? `@${path}` : undefined}
         className={`flex w-full items-baseline gap-0 truncate px-3 py-1.5 text-left font-mono text-[11px] transition-colors ${
-          active ? "bg-[var(--brass-ghost)]" : ""
+          active ? ACTIVE_ROW : ""
         }`}
       >
         {label ? (
           <>
-            <span className={`shrink-0 ${active ? "text-octo-brass" : "text-octo-ivory"}`}>{lead}</span>
+            <span className={`shrink-0 ${active ? "text-octo-ivory" : "text-octo-sage"}`}>{lead}</span>
             <span className="ml-2 truncate text-octo-mute">{dim}</span>
           </>
         ) : (
           <>
             <span className="shrink-0 text-octo-mute">{dim}</span>
-            <span className={active ? "text-octo-brass" : "text-octo-ivory"}>{lead}</span>
+            <span className={active ? "text-octo-ivory" : "text-octo-sage"}>{lead}</span>
           </>
         )}
       </button>
@@ -121,7 +122,7 @@ export function MentionPopover({
 
   return (
     <div
-      className={`octo-pop-in ${placement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5"} absolute left-0 z-20 max-h-64 w-[min(28rem,100%)] overflow-y-auto rounded-md border border-octo-hairline bg-octo-panel py-1 shadow-lg`}
+      className={`octo-menu-enter ${placement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5"} absolute left-0 z-20 max-h-64 w-[min(28rem,100%)] overflow-y-auto rounded-pop border border-octo-hairline bg-octo-panel py-1 shadow-[var(--lift-float)]`}
       role="listbox"
       id="mention-popover"
       aria-label="Worktree files"

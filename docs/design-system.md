@@ -20,12 +20,13 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 | `Sparkles` on "From a prompt" and the AI review | Retired with `✦`: `PenLine` (From a prompt), `ScanSearch` (the review pass), `CircleHelp` (Why?). Each surface's PR swaps it. |
 | `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR). |
 
-**Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the three sanctioned `⟶` sites; StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
+**Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the sanctioned `⟶` sites (two since the Talk PR: `InlineTicketPicker`'s prompt and `HunkRail`'s focus marker; `CLAUDE.md` names three until the sweep); StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
 
 **Shipped so far:**
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
+- *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -210,37 +211,38 @@ Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment
 ```
 Being replaced by the **Label** above as each surface's PR of #1352 lands. Don't add new ones.
 
-### Key phrase (model response lead sentence)
-```tsx
-<p className="font-serif text-[22px] leading-[1.15] tracking-[-0.005em] text-octo-ivory">
-  Because <code className="font-mono text-octo-brass">skipRefreshCheck</code> is true.
-</p>
-```
+### Key phrase (retired, #1352 PR 5)
+The serif lead sentence of a Talk answer is gone: an answer reads as one sans body (below). Serif is for a surface's headline and its ceremonial CTA only. Don't bring it back.
 
-### Talk turns: the ask, the work, the answer (2026-11-24)
+### Talk turns: the ask, the work, the answer (2026-11-24; refined 2026-11-30, #1352 PR 5)
 
-A long Talk thread reads in three registers, so whose turn is whose shows at a glance:
+A long Talk thread reads in three registers, so whose turn is whose shows at a glance. The column is 720px, centred, the composer card pinned under it.
 
 | Register | Treatment | Brass |
 |---|---|---|
-| **The ask** (the director's turn) | `panel` inset, hairline border, 6px radius; header = eyebrow, hover/focus actions, time | the `— You` eyebrow, nothing else |
+| **The ask** (the director's turn) | a `panel-2` block, 12px corner (`rounded-card`), no border, set to the right (`ml-auto w-fit max-w-[84%]`); a slim header with the turn's actions (on hover and focus) and the time | none |
 | **The work** (narration + tool calls) | one hairline on the left; narration lines and one ledger row per call hang from it; a round of more than five calls folds into one summary row | none |
-| **The answer** | flush on the canvas; mute eyebrow, serif key phrase, sage body, mute usage footer | inline code only, as in any prose |
+| **The answer** | flush on the canvas; the model's name in a quiet mono line (10.5px, mute), then the body in sans 14/1.6 ivory; the usage footer in mono 10.5 mute | inline code only, as in any prose |
 
-The ask is the one filled surface in the thread that isn't code. Brass goes to the director's eyebrow because the human directs (VISION §3.1); the model's eyebrow is meta, so it is mute.
+The side says whose turn it is, so the ask has no eyebrow; brass is not spent on either turn.
 
 ```tsx
 {/* The ask — ChatMessage, user branch */}
 <article data-role="user" aria-label="You, 14:02"
-         className="rounded-md border border-octo-hairline bg-octo-panel px-4 pb-3 pt-2">
-  <div className="mb-1 flex h-6 items-center gap-2">
-    <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">— You</span>
-    <div className="ml-auto flex items-center">{/* RowActions, opacity-0 until hover/focus */}</div>
+         className="ml-auto w-fit max-w-[84%] rounded-card bg-octo-panel-2 px-[13px] pb-2.5 pt-1.5">
+  <div data-turn-header className="-mr-1.5 mb-0.5 flex h-6 items-center justify-end gap-2">
+    <div className="flex items-center">{/* RowActions, opacity-0 until hover/focus */}</div>
     {/* turnTime / turnTimeFull: English and 24-hour, never the system locale */}
     <time dateTime={iso} title={turnTimeFull(iso)}
-          className="octo-tabular font-mono text-[9px] tracking-[0.15em] text-octo-mute">14:02</time>
+          className="octo-tabular mr-1.5 font-mono text-[10px] text-octo-mute">14:02</time>
   </div>
   <div className="whitespace-pre-wrap break-words text-[14px] leading-[1.55] text-octo-ivory">{text}</div>
+</article>
+
+{/* The answer — ChatMessage, assistant branch */}
+<article data-role="assistant" aria-label="Opus 5.5" className="relative flex flex-col gap-1.5">
+  <div data-answer-model className="flex h-6 items-center font-mono text-[10.5px] text-octo-mute">Opus 5.5</div>
+  <div data-answer-body className="text-[14px] leading-[1.6] text-octo-ivory"><ChatMarkdown … /></div>
 </article>
 
 {/* The thread is <section aria-label="Conversation">; each turn is an <article>.
@@ -253,6 +255,8 @@ The ask is the one filled surface in the thread that isn't code. Brass goes to t
   </div>
 </article>
 ```
+
+**States of the thread** (spec §4.3): *empty*, the Watcher Octo (56px), the serif headline **Begin a conversation.**, one sans line and three starters as raised buttons; *loading*, the label "Opening the conversation…" and four static skeleton bars (`panel-2`) in the column's shape, fading in after 120ms so a fast open never flashes them; *error*, a `panel` card with a 2px rouge left edge (`ErrorBlock`): an alert icon, what happened (sans 13/600 ivory), what is kept (sage), the provider's text in mono mute, one ghost action for its kind. A turn's row actions are 24px icon buttons in the icon-button look (mute, `panel-2` and ivory on hover). The "Latest" jump is a raised 28px button, never a pill.
 
 ### Tool call (a ledger row)
 A resolved call is a row, never a card: no border, no fill, 24px high, on the work block's hairline. The chevron is always the last column, so a round's chevrons line up.
@@ -270,15 +274,49 @@ A resolved call is a row, never a card: no border, no fill, 24px high, on the wo
 ```
 `ToolCallCard` writes this with inline styles (it renders beside react-markdown, where Tailwind's cascade leaked once), and they hold tokens only: `var(--color-octo-*)` and `var(--font-mono)` / `var(--font-sans)`, never a literal. The whole-row hover wash, the actions' reveal and the inset focus rings live in `styles.css` (`.octo-ledger`, `.octo-ledger-head`, `.octo-ledger-actions`, `.octo-ledger-action`). The row's actions (Send to terminal, Open in editor, Reveal in Finder) are titled icons that keep their room while hidden, so nothing moves; they turn brass on hover. A **running** call (`LiveToolCard`) is the same row with a 6px verdigris status dot sitting on the hairline, pulsing on `.octo-stage-pulse` + `.octo-stage-pulse-running` (static halo under reduced motion; running work is never brass), placed exactly where its resolved row will land, so it settles in place. A resolved call that **failed** keeps that dot, rouge, and adds a rouge mono meta after the summary (`exit 1`, `timed out`) with a `title` in words; a **denied** one gets the same two marks in mute (`denied`); a pass gets neither, so twenty good calls carry no noise. A folded round's count says what its rows can't: `6 tool calls · 1 failed` (rouge) `· 1 denied` (mute). Status colours only: never brass for a verdict. A round of more than five calls folds into one summary row once its turn has ended, never while it streams, and always as one tree (the rows stay under the same `Reveal`). The `§` prefix is retired: the tool identity is a `lucide-react` icon from `src/lib/roleIcons.ts` (`iconForTool`), always with a `title`. Same icon recipe for Direct focus-pane journal lines and role eyebrows (`iconForRole`).
 
-### Input with serif placeholder
+### Composer card (Atelier, refined, #1352; Talk since PR 5)
+
+The one card where the user says what they want (spec §3.1). Talk's is `chat/Composer.tsx`; the Welcome desk, Direct and New project › From a prompt share the frame.
+
 ```tsx
-<input
-  className="border border-octo-hairline rounded-lg px-3 py-2 bg-octo-onyx
-             text-octo-ivory focus:border-octo-brass-dim
-             placeholder:font-serif placeholder:text-octo-mute"
-  placeholder="Ask Octopush anything…"
-/>
+<div data-tour="talk-composer"
+     className="rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]
+                focus-within:border-octo-border-strong">
+  <textarea className="block min-h-[52px] w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5
+                       font-sans text-[14px] leading-[1.5] text-octo-ivory placeholder:text-octo-mute"
+            placeholder="Ask anything.  @ file · / skill · $ command" />
+  <div className="octo-composerbar flex flex-wrap items-center gap-x-0.5 gap-y-1.5
+                  border-t border-octo-hairline-soft px-2.5 py-2">
+    <ModelPicker variant="fact" … />  <EffortSelector />  <PermissionModeControl … />
+    <IconAction icon={Paperclip} label="Attach an image" />  <IconAction icon={CircleHelp} label="Shortcuts & input modes" />
+    <div className="flex flex-1 basis-0 items-center justify-end gap-2">
+      <ComposerEstimate … />   {/* mono 10.5 mute, a fixed slot with its own ladder */}
+      <Button variant="ink" kbd="↵">Send</Button>   {/* crossfades to <Button variant="ghost" icon={Square}>Stop</Button> */}
+    </div>
+  </div>
+</div>
 ```
+
+- **Text:** sans 14/1.5 for a message; serif 17/1.5 only for a brief. The placeholder is sans, mute (the serif placeholder is retired). Grows to 8 lines.
+- **The bar** reads left to right: facts and selectors, icon actions, a spacer, the estimate, exactly one primary. It wraps as one group; the primary keeps the right edge. A card that starts a run takes the ceremonial CTA instead of Send.
+- **Lines around it, not in it:** the offline line and the budget line sit above the card in `Reveal`s; the history hint ("History · ↑↓ to navigate · Esc to exit") sits under it only while ↑ / ↓ walk the history. No standing hint line: the keys live in the help popover.
+- While a turn runs the draft dims to 60% and waits; Stop stays at full ink.
+- **Its popovers' active row** (`@`, `/`, `$`): an inset 2px brass edge on the panel ground and ivory text (`ACTIVE_ROW`), the other rows sage. Never a `panel-2` fill alone: on `panel` it reads at about 1.05:1.
+
+### Selector (Atelier, refined, #1352)
+
+A setting whose value is one of a list, read at rest and changed one click away (spec §3.2): `controls/Selector.tsx` puts an `OptionList` (`controls/OptionList.tsx`) in the keyless `Fact`'s popover.
+
+```tsx
+<Selector icon={Gauge} label="Effort" value={effort} onChoose={setEffort}
+          title="Effort: how much the model reasons, and how long it may answer"
+          options={[{ value: "swift", label: "Swift", help: "Short answers, least reasoning.", title: "…what it sends" }, …]} />
+```
+
+- **At rest:** the option's own icon if it has one (the mode's `Eye` / `Hand` / `PencilLine`), else the selector's; the value in sans 12.5 ivory; the chevron. The key starts the accessible name (`Effort: Standard`) and heads the popover in the label voice.
+- **The options:** a radiogroup, one tab stop; a brass check on the current one (the popover's one brass, with the open icon), the label in sans 13 ivory and one line of help in sage under it; a longer tooltip on each. The arrows move and wrap (Home / End jump) and never choose; Space, Enter or a click chooses, closes and gives the focus back to the selector. ↑ / ↓ on the closed selector opens it.
+- **Locked:** a value the user can't change now (Plan only under a read-only mission) is the same 28px line with a `Lock`, `aria-disabled`, the reason as its title, and no popover.
+- The model picker is a selector drawn by `ModelPicker variant="fact"` (`Cpu`, the model's name, the chevron), because its list is long and lives in a portal; `factTriggerClass(open)` gives it the same frame.
 
 ### Solid connector line (traversed vs. pending)
 ```tsx
@@ -424,6 +462,8 @@ A fact the user should be able to read at rest and change or inspect one click a
 - **At rest:** a 14px `lucide-react` icon (mute), its key in the label voice (`.octo-label`, #1352) over its value (sans 12.5px ivory; mono 12px and `.octo-tabular` for an amount or a path). The value is always readable without opening anything: a fact is never an icon alone.
 - **The keyless form (`keyless`, #1352):** when the value names itself (`Claude Sonnet 5.5`, not `$1.50`), the key is not shown and the fact is one 28px line, icon then value. The key still starts its accessible name (`Model: Claude Sonnet 5.5`) and heads its popover.
 - **A selector (`caret`, #1352):** when the value is one of a list, a small `ChevronDown` (11px, mute) follows it.
+- **It stays whole and alone.** The popover slides left just enough to stay inside what clips it (a narrow canvas, the window), never past its left edge, and narrows to the room when it is wider (`usePopoverFit`, measured from layout boxes so the entrance's scale doesn't skew it; the composer's help popover uses it too). Focus leaving the fact (Tab, a click on another control) closes it, so only one popover is ever open.
+- **Its trigger** may take an `ariaLabel` when `label: value` doesn't say enough (`Permission mode: Edit freely`), `keyShortcuts` (its `aria-keyshortcuts`) and `onTriggerKeyDown` (a selector opens on ↑ / ↓). The `Selector` (above) is the fact for a list.
 - **Open:** the button takes the `panel-2` ground and the soft hairline, its icon turns brass (the only brass), and the detail opens in a popover above it: `LIFTED_GROUND` (`--lift-float`), hairline, `rounded-pop` (10px), 292px wide (340px for a disclosure of paragraphs, `wide`), entering with `.octo-menu-enter` (`transformOrigin: bottom left`). The popover repeats the key as its heading, in the label voice, and is a `role="dialog"` with that name.
 - **One at a time.** The host holds which fact is open. Escape closes it and returns focus to the fact; so does a click outside, unless that click put focus on another control (the prompt, a ticket), which keeps it. A `Listbox` inside keeps its own Escape.
 - **A choice inside a popover** (the connections in **Runs on**) is a radiogroup with one tab stop: the arrow keys move between the options and wrap, Space, Enter or a click chooses. The arrows only move there, because choosing acts at once (it re-detects and closes the popover); the mode choice, whose choice only changes copy, moves and chooses.
@@ -444,7 +484,7 @@ A fact the user should be able to read at rest and change or inspect one click a
 | `⟲` in brass — structural | Active | Loop badge (`⟲ {iter}/{max}`) on a looping run-track card, and the builder's review-loop edge pill. |
 | `§`           | **RETIRED (app-wide, 2026-07-11)** | Was: tool call cards (`§ READ`), Direct focus-pane role headers (`§ PLANNER`), the Welcome logomark, Markdown export tool headings, the Composer/SlashMenu skill chip, the CommandPalette settings glyph, `@path` mention fences, EditorBinaryPane. All replaced by a `lucide-react` icon (`src/lib/roleIcons.ts` `iconForRole`/`iconForTool`, or a one-off like `FileWarning`/`Slash`) with a `title`, or dropped outright where the surrounding fence/label already carried the meaning. `grep -rn "§ " src` should only match doc comments citing a spec section number (`§4.1`), never a rendered string. |
 | Roman numerals | **RETIRED (app-wide, 2026-07-11)** | Was: multi-step wizards (`I · II`), Direct run-track stage numbers, Mission Control's micro-track. All wizards (`NewProjectFlow`, `WorkspaceCreator`, `AddProviderDialog`) now render plain arabic (`STEP 1 OF 2`, `1 · 2`); run-track/Mission-Control position numbers are arabic in the mono meta line (`3 · sonnet · api`); the miniature run shape is `StageDots` (below), not numerals at all. |
-| `⟶`           | **RETIRED as ornament and as the Direct connector/Mission-Control micro-track glyph.** Sanctioned structural survivors (exactly three, nowhere else): Composer's send-button glyph, `InlineTicketPicker`'s input prompt, `HunkRail`'s focus marker. | Do not add anywhere else. Flow between stages is now drawn as a **solid 1px line** (`--brass-line` traversed / `--hairline` pending) — see §6, §8. |
+| `⟶`           | **RETIRED as ornament and as the Direct connector/Mission-Control micro-track glyph.** Sanctioned structural survivors (nowhere else): `InlineTicketPicker`'s input prompt, `HunkRail`'s focus marker. The Composer's send glyph retired with the Talk PR of #1352 (Send is the ink button `Send ↵`; arrows are icons); `CLAUDE.md` takes the shorter list in the epic's sweep. | Do not add anywhere else. Flow between stages is now drawn as a **solid 1px line** (`--brass-line` traversed / `--hairline` pending) — see §6, §8. |
 | Gradient lines | **BANNED — solid ink only.** Any `linear-gradient` used *as a rule, divider, or connector* is forbidden, full stop (not just "retired for new surfaces"). `.animate-brass-grow`/`@keyframes brassgrow` are deleted; the completion sweep (`.octo-sweep`) is a solid brass line, not a gradient streak. Radial/mask washes (`OverlayRoom`, `WelcomeScreen` background, `WorkContextPanel` edge-fades) are surfaces, not lines — untouched. | n/a |
 | `StageDots` + the single beacon | **Active — the new signature mechanics.** `StageDots` (`src/components/direct/StageDots.tsx`) is the universal micro-track (5px dots, one per stage) replacing every bespoke shape line and the roman-numeral track. Dot colours: done verdigris, running verdigris + faint `--verdigris-strong` halo, awaiting gate brass, failed rouge, stalled amber, pending hairline — a running stage is never brass, so five busy crews put no brass on screen. `tone="shape"` (launcher tickets) paints every dot sage; `tone="pager"` (What's new modal page indicator, statuses `seen` / `current` / `upcoming`) paints seen pages verdigris, the current page brass (the active mark) and upcoming pages hairline — never pass a run status to mark a page. Exactly one pulsing element per attention scope at a time (brass for needs-you anchors, amber on an amber halt's Resume, verdigris while a stage runs) (`lib/beacon.ts`'s `beaconAnchor`; fleet scope = the longest-waiting needs-you card, FIFO by `statusSince`) — see §6. | Launcher tickets, Companion, Mission Control, run history, Talk crew cards, What's new pager. |
 | Italic phrases| Active — **upright only** | CTAs and placeholders use upright serif phrases (italics banned app-wide; see §9) |

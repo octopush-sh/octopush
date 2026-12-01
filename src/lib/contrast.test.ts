@@ -479,3 +479,23 @@ describe("vellum, the light theme", () => {
     );
   });
 });
+
+describe("the composer popovers' active-row edge (#1352)", () => {
+  // Each built-in theme's accent and panel (src-tauri/src/theme.rs): the
+  // edge is drawn in the accent on the panel ground, with no fill under it.
+  const PANELS: Record<string, string> = {
+    atelier: "#14110d",
+    vellum: "#faf6ec",
+    mossbank: "#121b14",
+    "porcelain-indigo": "#121830",
+    ember: "#1a0e0a",
+    dark: "#101013",
+    midnight: "#161b22",
+    "solarized-dark": "#073642",
+  };
+  it("keeps 3:1 against the panel in every built-in theme", () => {
+    for (const t of THEMES) {
+      expect(contrastRatio(hexToRgb(t.accent)!, hexToRgb(PANELS[t.name])!), t.name).toBeGreaterThanOrEqual(3);
+    }
+  });
+});
