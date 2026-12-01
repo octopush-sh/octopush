@@ -12,6 +12,11 @@ interface Props {
   onClose: () => void;
   ariaLabel: string;
   children: React.ReactNode;
+  /** Default true. False leaves Escape to the room's content, for a room
+   *  whose content holds popovers that must take Escape first (New project's
+   *  genesis desk: its facts listen on `document`, after this window-level
+   *  capture listener would already have closed the room). */
+  closeOnEscape?: boolean;
 }
 
 /** Mounted-room stack so Escape only dismisses the topmost (most recently
@@ -21,11 +26,12 @@ interface Props {
  *  ModalShell's escStack. */
 const roomStack: symbol[] = [];
 
-export function OverlayRoom({ onClose, ariaLabel, children }: Props) {
+export function OverlayRoom({ onClose, ariaLabel, children, closeOnEscape = true }: Props) {
   // Esc closes the room. Registered in the capture phase and consuming the
   // event so it never reaches the webview/OS — otherwise, in a maximized
   // (macOS full-screen) window, Escape would exit full-screen instead.
   useEffect(() => {
+    if (!closeOnEscape) return;
     const id = Symbol("overlay-room");
     roomStack.push(id);
     const onKey = (e: KeyboardEvent) => {
@@ -53,7 +59,7 @@ export function OverlayRoom({ onClose, ariaLabel, children }: Props) {
       const idx = roomStack.indexOf(id);
       if (idx !== -1) roomStack.splice(idx, 1);
     };
-  }, [onClose]);
+  }, [onClose, closeOnEscape]);
 
   return (
     <div

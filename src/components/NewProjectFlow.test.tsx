@@ -108,19 +108,19 @@ describe("NewProjectFlow — Step I (type selection)", () => {
 
   it("Open card is enabled (not disabled)", () => {
     render_flow();
-    const openCard = screen.getByRole("button", { name: /open/i });
+    const openCard = screen.getByRole("radio", { name: /open/i });
     expect(openCard).not.toBeDisabled();
   });
 
   it("Clone card is selectable (not disabled)", () => {
     render_flow();
-    const cloneCard = screen.getByRole("button", { name: /clone/i });
+    const cloneCard = screen.getByRole("radio", { name: /clone/i });
     expect(cloneCard).not.toBeDisabled();
   });
 
   it("the 'From a prompt' card is selectable and opens the genesis step", async () => {
     render_flow();
-    const genesisCard = screen.getByRole("button", { name: /from a prompt/i });
+    const genesisCard = screen.getByRole("radio", { name: /from a prompt/i });
     expect(genesisCard).not.toBeDisabled();
     fireEvent.click(genesisCard);
     await waitFor(() => {
@@ -133,7 +133,7 @@ describe("NewProjectFlow — Step I (type selection)", () => {
 
   it("the wizard genesis CTA calls onGenesis with prompt/name/location; a cleared location falls back", async () => {
     const { onGenesis } = render_flow();
-    fireEvent.click(screen.getByRole("button", { name: /from a prompt/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /from a prompt/i }));
     const textarea = await screen.findByLabelText("What do you want to build");
     fireEvent.change(textarea, { target: { value: "a todo cli in rust" } });
     // Clear the Location field — an empty location must never reach onGenesis
@@ -150,31 +150,31 @@ describe("NewProjectFlow — Step I (type selection)", () => {
 
   it("clicking Clone advances to Step II with URL field", async () => {
     render_flow();
-    const cloneBtn = screen.getByRole("button", { name: /clone/i });
+    const cloneBtn = screen.getByRole("radio", { name: /clone/i });
     fireEvent.click(cloneBtn);
 
     await waitFor(() => {
-      expect(screen.getByText("REPOSITORY URL")).toBeInTheDocument();
+      expect(screen.getByText("Git URL")).toBeInTheDocument();
     });
-    expect(screen.getByText("STEP 2 OF 2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("Details");
   });
 
   it("clicking Empty advances to Step II with project name field", async () => {
     render_flow();
-    const emptyBtn = screen.getByRole("button", { name: /empty/i });
+    const emptyBtn = screen.getByRole("radio", { name: /empty/i });
     fireEvent.click(emptyBtn);
 
     await waitFor(() => {
-      expect(screen.getByText("PROJECT NAME")).toBeInTheDocument();
+      expect(screen.getByText("Name")).toBeInTheDocument();
     });
-    expect(screen.getByText(/bring it to life/i)).toBeInTheDocument();
+    expect(screen.getByText(/begin a new study/i)).toBeInTheDocument();
   });
 });
 
 describe("NewProjectFlow — Step II Clone: URL auto-detection", () => {
   function goToCloneStep() {
     render_flow();
-    fireEvent.click(screen.getByRole("button", { name: /clone/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
   }
 
   it("typing a GitHub URL populates the name field with the repo name", async () => {
@@ -183,7 +183,7 @@ describe("NewProjectFlow — Step II Clone: URL auto-detection", () => {
     fireEvent.change(urlInput, { target: { value: "https://github.com/octocat/Hello-World.git" } });
 
     await waitFor(() => {
-      const nameInput = screen.getByLabelText(/project name/i) as HTMLInputElement;
+      const nameInput = screen.getByLabelText("Name") as HTMLInputElement;
       expect(nameInput.value).toBe("Hello-World");
     });
   });
@@ -199,7 +199,7 @@ describe("NewProjectFlow — Step II Clone: URL auto-detection", () => {
     expect(screen.getByTitle("Git host")).toBeInTheDocument();
     // The badge sits inside the field's label; it must not become part of
     // the input's accessible name.
-    expect(screen.getByRole("textbox", { name: "REPOSITORY URL" })).toBe(urlInput);
+    expect(screen.getByRole("textbox", { name: "Git URL" })).toBe(urlInput);
   });
 
   it("manually editing name detaches it from URL parsing", async () => {
@@ -208,7 +208,7 @@ describe("NewProjectFlow — Step II Clone: URL auto-detection", () => {
     fireEvent.change(urlInput, { target: { value: "https://github.com/octocat/Hello-World.git" } });
 
     // Let auto-detection fire
-    const nameInput = await screen.findByLabelText(/project name/i) as HTMLInputElement;
+    const nameInput = await screen.findByLabelText("Name") as HTMLInputElement;
     expect(nameInput.value).toBe("Hello-World");
 
     // Manually override
@@ -224,7 +224,7 @@ describe("NewProjectFlow — Step II Clone: URL auto-detection", () => {
 
   it("Clone & open button is disabled when URL is invalid", async () => {
     goToCloneStep();
-    const cloneBtn = await screen.findByRole("button", { name: /clone & open/i });
+    const cloneBtn = await screen.findByRole("button", { name: /clone it/i });
     expect(cloneBtn).toBeDisabled();
   });
 
@@ -234,7 +234,7 @@ describe("NewProjectFlow — Step II Clone: URL auto-detection", () => {
     fireEvent.change(urlInput, { target: { value: "https://github.com/octocat/Hello-World.git" } });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /clone & open/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled();
     });
   });
 });
@@ -254,7 +254,7 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
 
   function goToCloneStep() {
     render_flow();
-    fireEvent.click(screen.getByRole("button", { name: /clone/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
   }
 
   async function fillAndClone() {
@@ -263,11 +263,11 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
     fireEvent.change(urlInput, { target: { value: "https://github.com/octocat/private.git" } });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /clone & open/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled();
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /clone & open/i }));
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
     });
   }
 
@@ -282,8 +282,8 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
       expect(screen.getByText(/private repository/i)).toBeInTheDocument();
       expect(screen.getByText(/sign in to github\.com/i)).toBeInTheDocument();
     });
-    expect(screen.getByText("USERNAME")).toBeInTheDocument();
-    expect(screen.getByText("PERSONAL ACCESS TOKEN")).toBeInTheDocument();
+    expect(screen.getByText("Username")).toBeInTheDocument();
+    expect(screen.getByText("Personal access token")).toBeInTheDocument();
   });
 
   it("Try again calls cloneProject with credentials", async () => {
@@ -296,7 +296,7 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
     await fillAndClone();
 
     // Wait for auth panel
-    await waitFor(() => screen.getByText(/USERNAME/));
+    await waitFor(() => screen.getByText(/Username/));
 
     // Fill credentials
     const usernameInput = screen.getByLabelText(/username/i) as HTMLInputElement;
@@ -325,7 +325,7 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
 
     await fillAndClone();
 
-    await waitFor(() => screen.getByText(/USERNAME/));
+    await waitFor(() => screen.getByText(/Username/));
 
     const usernameInput = screen.getByLabelText(/username/i) as HTMLInputElement;
     const tokenInput = screen.getByLabelText(/personal access token/i) as HTMLInputElement;
@@ -333,8 +333,8 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
     fireEvent.change(tokenInput, { target: { value: "ghp_secret" } });
 
     // Remember is checked by default
-    const rememberCheckbox = screen.getByRole("checkbox") as HTMLInputElement;
-    expect(rememberCheckbox.checked).toBe(true);
+    const rememberSwitch = screen.getByRole("switch", { name: /remember for github\.com/i });
+    expect(rememberSwitch).toHaveAttribute("aria-checked", "true");
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /try again/i }));
@@ -358,13 +358,13 @@ describe("NewProjectFlow — AuthRequired error flow", () => {
 
     await fillAndClone();
 
-    await waitFor(() => screen.getByText(/USERNAME/));
+    await waitFor(() => screen.getByText(/Username/));
 
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "user" } });
     fireEvent.change(screen.getByLabelText(/personal access token/i), { target: { value: "tok" } });
 
     // Uncheck Remember
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("switch", { name: /remember for/i }));
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /try again/i }));
@@ -388,19 +388,19 @@ describe("NewProjectFlow — credentialed retry behaves like a clone", () => {
 
   async function cloneUrl(url: string) {
     render_flow();
-    fireEvent.click(screen.getByRole("button", { name: /clone/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
     const urlInput = await screen.findByPlaceholderText(/paste a git remote url/i);
     fireEvent.change(urlInput, { target: { value: url } });
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /clone & open/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled();
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /clone & open/i }));
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
     });
   }
 
   async function typeCredentials(username: string, token: string) {
-    await waitFor(() => screen.getByText(/USERNAME/));
+    await waitFor(() => screen.getByText(/Username/));
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: username } });
     fireEvent.change(screen.getByLabelText(/personal access token/i), { target: { value: token } });
   }
@@ -492,7 +492,7 @@ describe("NewProjectFlow — credentialed retry behaves like a clone", () => {
       target: { value: "https://org@dev.azure.com/org/project/_git/repo" },
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /clone & open/i }));
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
     });
 
     await waitFor(() => screen.getByText(/sign in to dev\.azure\.com/i));
@@ -512,13 +512,13 @@ describe("NewProjectFlow — credentialed retry behaves like a clone", () => {
   it("hints the GitHub token shape only on github.com", async () => {
     cloneProjectMock.mockRejectedValueOnce(JSON.stringify({ kind: "AuthRequired", host: "dev.azure.com" }));
     await cloneUrl("https://dev.azure.com/org/project/_git/repo");
-    await waitFor(() => screen.getByText(/USERNAME/));
+    await waitFor(() => screen.getByText(/Username/));
     expect((screen.getByLabelText(/personal access token/i) as HTMLInputElement).placeholder).toBe("your token");
 
     cleanup();
     cloneProjectMock.mockRejectedValueOnce(JSON.stringify({ kind: "AuthRequired", host: "github.com" }));
     await cloneUrl("https://github.com/octocat/private.git");
-    await waitFor(() => screen.getByText(/USERNAME/));
+    await waitFor(() => screen.getByText(/Username/));
     expect((screen.getByLabelText(/personal access token/i) as HTMLInputElement).placeholder).toBe("ghp_…");
   });
 });
@@ -537,7 +537,7 @@ describe("NewProjectFlow — SshKeyMissing error flow", () => {
 
   function goToCloneStep() {
     render_flow();
-    fireEvent.click(screen.getByRole("button", { name: /clone/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
   }
 
   async function fillSshAndClone() {
@@ -546,11 +546,11 @@ describe("NewProjectFlow — SshKeyMissing error flow", () => {
     fireEvent.change(urlInput, { target: { value: "git@github.com:octocat/private.git" } });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /clone & open/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled();
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /clone & open/i }));
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
     });
   }
 
@@ -561,7 +561,7 @@ describe("NewProjectFlow — SshKeyMissing error flow", () => {
 
     await fillSshAndClone();
 
-    // The panel heading contains "SSH KEY · github.com" — match it exactly via the mono eyebrow element
+    // The panel heading contains "SSH key · github.com" — matched in one text node
     await waitFor(() => {
       expect(screen.getByText(/SSH KEY · github\.com/i)).toBeInTheDocument();
     });
@@ -620,7 +620,7 @@ describe("NewProjectFlow — clone progress bar (new payload shape)", () => {
 
   function goToCloneStep() {
     render_flow();
-    fireEvent.click(screen.getByRole("button", { name: /clone/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
   }
 
   it("progress bar appears while cloning and shows phase · current/total · percent% label", async () => {
@@ -632,12 +632,12 @@ describe("NewProjectFlow — clone progress bar (new payload shape)", () => {
     fireEvent.change(urlInput, { target: { value: "https://github.com/octocat/Hello-World.git" } });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /clone & open/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled();
     });
 
     // Start cloning (don't await — it never resolves).
     act(() => {
-      fireEvent.click(screen.getByRole("button", { name: /clone & open/i }));
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
     });
 
     // Wait for the listener to be registered.
@@ -669,11 +669,11 @@ describe("NewProjectFlow — clone progress bar (new payload shape)", () => {
     fireEvent.change(urlInput, { target: { value: "https://github.com/octocat/Hello-World.git" } });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /clone & open/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled();
     });
 
     act(() => {
-      fireEvent.click(screen.getByRole("button", { name: /clone & open/i }));
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
     });
 
     await waitFor(() => {
@@ -720,11 +720,11 @@ describe("NewProjectFlow — Open existing folder flow", () => {
     fireEvent.click(screen.getByText("Open").closest("button")!);
   }
 
-  it("clicking Open card advances to Step II with Pick a folder button", async () => {
+  it("clicking Open card advances to Step II with a Choose a folder button", async () => {
     goToOpenStep();
     await waitFor(() => {
-      expect(screen.getByText("STEP 2 OF 2")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /pick a folder/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("Details");
+      expect(screen.getByRole("button", { name: /choose a folder/i })).toBeInTheDocument();
     });
   });
 
@@ -732,10 +732,10 @@ describe("NewProjectFlow — Open existing folder flow", () => {
     openDialogMock.mockResolvedValueOnce("/Users/jonathan/some/repo");
 
     goToOpenStep();
-    await waitFor(() => screen.getByRole("button", { name: /pick a folder/i }));
+    await waitFor(() => screen.getByRole("button", { name: /choose a folder/i }));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /pick a folder/i }));
+      fireEvent.click(screen.getByRole("button", { name: /choose a folder/i }));
     });
 
     await waitFor(() => {
@@ -755,10 +755,10 @@ describe("NewProjectFlow — Open existing folder flow", () => {
     });
 
     goToOpenStep();
-    await waitFor(() => screen.getByRole("button", { name: /pick a folder/i }));
+    await waitFor(() => screen.getByRole("button", { name: /choose a folder/i }));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /pick a folder/i }));
+      fireEvent.click(screen.getByRole("button", { name: /choose a folder/i }));
     });
 
     // Wait for preview row
@@ -766,7 +766,7 @@ describe("NewProjectFlow — Open existing folder flow", () => {
 
     // Click Open
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^open$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^open the folder$/i }));
     });
 
     await waitFor(() => {
@@ -779,16 +779,16 @@ describe("NewProjectFlow — Open existing folder flow", () => {
     openProjectMock.mockRejectedValueOnce("not a git repository");
 
     goToOpenStep();
-    await waitFor(() => screen.getByRole("button", { name: /pick a folder/i }));
+    await waitFor(() => screen.getByRole("button", { name: /choose a folder/i }));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /pick a folder/i }));
+      fireEvent.click(screen.getByRole("button", { name: /choose a folder/i }));
     });
 
     await waitFor(() => screen.getByText("not-a-repo"));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^open$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^open the folder$/i }));
     });
 
     await waitFor(() => {
@@ -800,17 +800,114 @@ describe("NewProjectFlow — Open existing folder flow", () => {
     openDialogMock.mockResolvedValueOnce(null);
 
     goToOpenStep();
-    await waitFor(() => screen.getByRole("button", { name: /pick a folder/i }));
+    await waitFor(() => screen.getByRole("button", { name: /choose a folder/i }));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /pick a folder/i }));
+      fireEvent.click(screen.getByRole("button", { name: /choose a folder/i }));
     });
 
-    // No preview row — still shows the Pick a folder button
+    // No preview row — still shows the Choose a folder button
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /pick a folder/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /choose a folder/i })).toBeInTheDocument();
     });
     // Open CTA button should remain disabled
-    expect(screen.getByRole("button", { name: /^open$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^open the folder$/i })).toBeDisabled();
+  });
+});
+
+// ─── The room (Atelier, refined, #1352, spec §4.7) ──────────────────────────
+
+describe("NewProjectFlow — the room", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    cleanup();
+  });
+
+  it("heads the room with Back, the step index and Close, and Close calls onBack", () => {
+    const { onBack } = render_flow();
+    expect(screen.getByRole("region", { name: "A new project" })).toBeInTheDocument();
+    const steps = screen.getByRole("list", { name: "Steps" });
+    expect(steps).toHaveTextContent("1Type");
+    expect(steps).toHaveTextContent("2Details");
+    expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("Type");
+    fireEvent.click(screen.getByRole("button", { name: "Close (Esc)" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("Back on the details returns to the types; on the types it leaves the room", async () => {
+    const { onBack } = render_flow();
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
+    await screen.findByText("Clone a repository");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("Where does it begin?")).toBeInTheDocument();
+    expect(onBack).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("Escape leaves the room, but not while a field has focus", async () => {
+    const { onBack } = render_flow();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onBack).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
+    const url = await screen.findByPlaceholderText(/paste a git remote url/i);
+    fireEvent.keyDown(url, { key: "Escape" });
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("the type cards are a radiogroup with one tab stop; arrows move and never choose", async () => {
+    render_flow();
+    const group = screen.getByRole("radiogroup", { name: "Project type" });
+    const cards = Array.from(group.querySelectorAll('[role="radio"]')) as HTMLElement[];
+    expect(cards.map((c) => c.getAttribute("aria-checked"))).toEqual(["false", "false", "false", "false"]);
+    expect(cards.map((c) => c.tabIndex)).toEqual([0, -1, -1, -1]);
+    cards[0].focus();
+    fireEvent.keyDown(cards[0], { key: "ArrowRight" });
+    expect(cards[1]).toHaveFocus();
+    fireEvent.keyDown(cards[1], { key: "ArrowDown" });
+    expect(cards[3]).toHaveFocus();
+    expect(screen.getByText("Where does it begin?")).toBeInTheDocument();
+    // A click chooses, and the room opens that type's details.
+    fireEvent.click(cards[3]);
+    expect(await screen.findByText("What do you want to build?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    const chosen = await screen.findByRole("radio", { name: /from a prompt/i });
+    expect(chosen).toHaveAttribute("aria-checked", "true");
+    expect(chosen.className).toContain("border-[var(--brass-dim)]");
+  });
+
+  it("names its cards with the spec's words and retires Sparkles for PenLine", () => {
+    const { container } = render_flow();
+    expect(screen.getByText("A fresh git repository on this Mac.")).toBeInTheDocument();
+    expect(screen.getByText("From a remote Git URL.")).toBeInTheDocument();
+    expect(screen.getByText("A folder already on this Mac.")).toBeInTheDocument();
+    expect(screen.getByText("Describe it. A crew builds the first slice.")).toBeInTheDocument();
+    expect(screen.getByText("You can also drop a folder anywhere on this window.")).toBeInTheDocument();
+    expect(container.querySelector(".lucide-sparkles")).toBeNull();
+    expect(container.querySelector(".lucide-pen-line")).not.toBeNull();
+  });
+
+  it("a dropped folder opens the Open details with that folder chosen", async () => {
+    render_flow();
+    const file = Object.assign(new File([""], "sketchbook"), { path: "/Users/sample-person/Projects/sketchbook" });
+    const room = screen.getByRole("region", { name: "A new project" }).firstElementChild as HTMLElement;
+    fireEvent.drop(room, {
+      dataTransfer: { items: [{ kind: "file", getAsFile: () => file }] },
+    });
+    expect(await screen.findByText("Open a folder")).toBeInTheDocument();
+    expect(screen.getByText("/Users/sample-person/Projects/sketchbook")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^open the folder$/i })).not.toBeDisabled();
+  });
+
+  it("Begin a new study is the ceremonial CTA, and says why it waits for a name", async () => {
+    render_flow();
+    fireEvent.click(screen.getByRole("radio", { name: /empty/i }));
+    const cta = await screen.findByRole("button", { name: /begin a new study/i });
+    expect(cta).toHaveAttribute("data-variant", "ceremonial");
+    expect(cta).toHaveAttribute("aria-disabled", "true");
+    expect(cta).toHaveAttribute("title", "Name the project first");
+    expect(screen.getByText("Name the project first.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "sample-notes" } });
+    expect(cta).not.toHaveAttribute("aria-disabled");
   });
 });

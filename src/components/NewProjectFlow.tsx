@@ -3,9 +3,13 @@ import type { TemplateChoice } from "../lib/projectTemplate";
 import type { GenesisStart } from "../lib/genesis";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
-import { Folder, Globe, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, Folder, FolderPlus, Globe, PenLine, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { GenesisPrompt } from "./GenesisPrompt";
+import { isModalOpen } from "./ModalShell";
+import { OverlayRoom } from "./primitives/OverlayRoom";
+import { Button, FOCUS_RING, IconAction, buttonClass } from "./controls/Button";
+import { Switch } from "./settings/shared";
 import { useProjectStore } from "../stores/projectStore";
 import { ipc } from "../lib/ipc";
 import { parseGitUrl } from "../lib/parseGitUrl";
@@ -118,6 +122,8 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
   // Step navigation
   const [step, setStep] = useState<Step>(1);
   const [projectType, setProjectType] = useState<ProjectType>("empty");
+  // The card chosen on step 1; none until the user picks one (the empty state).
+  const [chosen, setChosen] = useState<ProjectType | null>(null);
 
   // Empty-project fields
   const [repoName, setRepoName] = useState("");
@@ -202,6 +208,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
 
   function handleTypeSelect(type: ProjectType) {
     setProjectType(type);
+    setChosen(type);
     setStep(2);
     if (type !== "open") {
       // Reset open-folder state when switching away
@@ -320,562 +327,420 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
 
   const displayError = cloneError ?? createError;
 
+  // ── Escape closes the room ─────────────────────────────────────────
+  // In the bubble phase on `document`: a fact's popover in the desk takes
+  // Escape first in the capture phase and stops it, a dialog on top handles
+  // its own, and a field keeps its own Escape (spec §5: the innermost thing
+  // closes first).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (isModalOpen()) return;
+      const target = e.target;
+      if (
+        target instanceof Element &&
+        target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+      ) {
+        return;
+      }
+      e.preventDefault();
+      onBack();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onBack]);
+
+  // ── A folder dropped anywhere on the room opens the Open step with it ─
+  const [dragOver, setDragOver] = useState(false);
+  function handleDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setDragOver(false);
+    for (const item of Array.from(e.dataTransfer.items)) {
+      if (item.kind !== "file") continue;
+      const path = (item.getAsFile() as (File & { path?: string }) | null)?.path;
+      if (path) {
+        setProjectType("open");
+        setChosen("open");
+        setOpenFolderPath(path);
+        setOpenFolderError(null);
+        setStep(2);
+        return;
+      }
+    }
+  }
+
+  function goToTypes() {
+    setStep(1);
+  }
+
   // ── Render ──────────────────────────────────────────────────────────
   return (
-    <div
-      data-tauri-drag-region
-      className="flex h-full w-full bg-octo-bg"
-      style={{
-        background:
-          "radial-gradient(ellipse at 30% 25%, rgba(212,165,116,0.05), transparent 50%), var(--color-octo-onyx)",
-      }}
-    >
-      {/* Left index pane */}
-      <aside className="w-[220px] shrink-0 border-r border-octo-hairline bg-octo-panel px-6 py-10">
-        <button
-          type="button"
-          onClick={onBack}
-          className="mb-10 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute hover:text-octo-sage"
-        >
-          ← Back
-        </button>
+    <OverlayRoom onClose={onBack} ariaLabel="A new project" closeOnEscape={false}>
+      <div
+        className="relative flex min-h-0 flex-1 flex-col"
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+      >
+        {/* Header (spec §4.7): Back · the step index · Close. */}
+        <header className="flex h-[52px] shrink-0 items-center gap-2.5 px-4" data-tauri-drag-region>
+          <Button variant="quiet" icon={ArrowLeft} onClick={step === 2 ? goToTypes : onBack}>
+            Back
+          </Button>
+          <span className="flex-1" />
+          <ol aria-label="Steps" className="flex items-center gap-2.5 text-[12.5px]">
+            <li>
+              <StepIndex n="1" label="Type" current={step === 1} done={step === 2} onClick={goToTypes} />
+            </li>
+            <li>
+              <StepIndex n="2" label="Details" current={step === 2} done={false} onClick={() => setStep(2)} disabled={step === 1} />
+            </li>
+          </ol>
+          <span className="flex-1" />
+          <IconAction icon={X} label="Close (Esc)" onClick={onBack} />
+        </header>
 
-        <div className="font-serif text-[18px] text-octo-ivory">
-          A new project
-        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <div key={step === 1 ? "type" : projectType} className="octo-fade-in mx-auto w-full max-w-[680px] px-5 pb-10 pt-[9vh]">
+            {step === 1 ? (
+              /* ── Step 1 — Type ──────────────────────────────────────── */
+              <>
+                <Headline title="Where does it begin?">
+                  Start empty, clone a repository, open a folder, or let a crew scaffold it.
+                </Headline>
+                <TypeChoices chosen={chosen} onChoose={handleTypeSelect} />
+                <p className="mt-3.5 text-[12px] text-octo-mute">You can also drop a folder anywhere on this window.</p>
+              </>
+            ) : projectType === "open" ? (
+              /* ── Step 2 — Open a folder ─────────────────────────────── */
+              <>
+                <Headline title="Open a folder">If it isn't a git repository yet, Octopush makes it one.</Headline>
 
-        <div className="mt-6 space-y-1">
-          <StepIndex
-            active={step === 1}
-            numeral="1"
-            label="Type"
-            onClick={() => setStep(1)}
-          />
-          <StepIndex
-            active={step === 2}
-            numeral="2"
-            label="Details"
-            onClick={() => setStep(2)}
-            disabled={step === 1}
-          />
-        </div>
-      </aside>
-
-      {/* Right content pane */}
-      <main className="flex flex-1 flex-col justify-center px-14 py-10">
-        {step === 1 ? (
-          /* ── Step I — Type selection ─────────────────────────────── */
-          <>
-            <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-              STEP 1 OF 2
-            </div>
-            <h1 className="mt-3 font-serif text-[26px] leading-[1.05] tracking-[-0.005em] text-octo-ivory">
-              Where does it begin?
-            </h1>
-            <p className="mt-3 max-w-[48ch] text-[13px] leading-[1.6] text-octo-sage">
-              Start from scratch, clone an existing repository, open a local folder, or scaffold from a template.
-            </p>
-
-            <div className="mt-8 grid max-w-[860px] grid-cols-4 gap-3">
-              <TypeCard
-                glyph="∅"
-                label="Empty"
-                description="A fresh git repository."
-                selected={projectType === "empty"}
-                disabled={false}
-                onClick={() => handleTypeSelect("empty")}
-              />
-              <TypeCard
-                glyph="⎘"
-                label="Clone"
-                description="From a remote URL."
-                selected={projectType === "clone"}
-                disabled={false}
-                onClick={() => handleTypeSelect("clone")}
-              />
-              <TypeCard
-                glyph="⌖"
-                label="Open"
-                description="From an existing folder."
-                selected={projectType === "open"}
-                disabled={false}
-                onClick={() => handleTypeSelect("open")}
-              />
-              <TypeCard
-                icon={Sparkles}
-                label="From a prompt"
-                description="Describe it; a crew scaffolds it."
-                selected={projectType === "genesis"}
-                onClick={() => handleTypeSelect("genesis")}
-              />
-            </div>
-          </>
-        ) : projectType === "open" ? (
-          /* ── Step II — Open existing folder ─────────────────────── */
-          <>
-            <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-              STEP 2 OF 2
-            </div>
-            <h1 className="mt-3 font-serif text-[26px] leading-[1.05] tracking-[-0.005em] text-octo-ivory">
-              Open a folder.
-            </h1>
-            <p className="mt-3 max-w-[52ch] text-[13px] leading-[1.6] text-octo-sage">
-              Point Octopush at an existing repository on your machine. We'll register it as a project and load its workspaces.
-            </p>
-
-            <div className="mt-8 max-w-[520px]">
-              {!openFolderPath ? (
-                <button
-                  type="button"
-                  onClick={handlePickFolder}
-                  className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition"
-                  style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-                >
-                  Pick a folder…
-                </button>
-              ) : (
-                <div
-                  className="rounded-md px-4 py-3"
-                  style={{
-                    border: "1px solid var(--brass-dim)",
-                    background: "var(--brass-ghost)",
-                  }}
-                >
-                  <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-brass">
-                    <span title="Local folder" className="flex items-center text-octo-mute">
-                      <Folder size={11} strokeWidth={1.75} />
-                    </span>
-                    {openFolderPath.split("/").filter(Boolean).pop() ?? openFolderPath}
-                  </div>
-                  <div className="mt-1 font-mono text-[11px] text-octo-mute">
-                    {openFolderPath}
-                  </div>
-                  <div className="mt-3 flex items-center gap-4">
-                    <button
-                      type="button"
-                      onClick={handlePickFolder}
-                      className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute hover:text-octo-sage transition"
-                    >
-                      Change folder
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenFolderPath(null);
-                        setOpenFolderError(null);
-                      }}
-                      className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute hover:text-octo-rouge transition"
-                    >
-                      × Clear
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Inline error */}
-            {openFolderError && (
-              <div
-                className="mt-6 max-w-[520px] rounded-md px-3 py-2 text-[12px] text-octo-rouge"
-                style={{
-                  borderLeft: "1px solid var(--color-octo-rouge)",
-                  background: "rgba(209, 139, 139, 0.08)",
-                }}
-              >
-                {openFolderError}
-              </div>
-            )}
-
-            <div className="mt-10 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setStep(1);
-                  setOpenFolderPath(null);
-                  setOpenFolderError(null);
-                }}
-                className="rounded-md px-3 py-2 text-[12px] text-octo-mute hover:text-octo-sage"
-              >
-                ← Back
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenFolder}
-                disabled={!openFolderPath || openFolderLoading}
-                className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition disabled:cursor-not-allowed disabled:opacity-40"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-              >
-                {openFolderLoading ? "Opening…" : "Open"}
-              </button>
-            </div>
-          </>
-        ) : projectType === "clone" ? (
-          /* ── Step II — Clone details ─────────────────────────────── */
-          <>
-            <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-              STEP 2 OF 2
-            </div>
-            <h1 className="mt-3 font-serif text-[26px] leading-[1.05] tracking-[-0.005em] text-octo-ivory">
-              Clone a repository.
-            </h1>
-            <p className="mt-3 max-w-[48ch] text-[13px] leading-[1.6] text-octo-sage">
-              Paste the remote URL and Octopush will detect the name automatically.
-            </p>
-
-            <div className="mt-8 max-w-[520px] space-y-5">
-              <Field label="REPOSITORY URL">
-                {/* The field's border lives on the wrapper so the host badge
-                    sits beside the text instead of over it: a long URL scrolls
-                    inside the input and never runs under the badge. The badge
-                    is hidden from the accessibility tree: the label wraps it,
-                    and the host is already in the value. */}
-                <div className="flex items-center rounded-md border border-octo-border-strong bg-octo-onyx focus-within:border-octo-brass">
-                  <input
-                    ref={urlInputRef}
-                    autoFocus
-                    value={cloneUrl}
-                    disabled={cloning}
-                    onChange={(e) => {
-                      setCloneUrl(e.target.value);
-                      // A different URL may mean a different host: the panels,
-                      // errors and credentials of the previous one no longer
-                      // apply — never offer one host's token to another.
-                      setAuthHost(null);
-                      setSshKeyMissingHost(null);
-                      setCloneError(null);
-                      setAuthUsername("");
-                      setAuthToken("");
-                    }}
-                    placeholder="Paste a git remote URL…"
-                    className="min-w-0 flex-1 bg-transparent px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute"
-                  />
-                  {parsedCloneUrl && (
-                    <span
-                      aria-hidden="true"
-                      className="octo-pop-in flex min-w-0 max-w-[45%] items-center gap-1 pr-3 font-mono text-[9px] tracking-[0.15em] text-octo-brass"
-                    >
-                      <span title="Git host" className="flex shrink-0 items-center text-octo-mute">
-                        <Globe size={11} strokeWidth={1.75} />
-                      </span>
-                      <span className="truncate">{parsedCloneUrl.host}</span>
-                    </span>
+                <div className={`flex items-center gap-3 px-3.5 py-3 ${CARD}`}>
+                  <span title="Local folder" className="flex shrink-0 items-center text-octo-mute">
+                    <Folder size={16} strokeWidth={1.75} aria-hidden />
+                  </span>
+                  {openFolderPath ? (
+                    <>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13px] font-semibold text-octo-ivory">
+                          {openFolderPath.split("/").filter(Boolean).pop() ?? openFolderPath}
+                        </div>
+                        <div className="truncate font-mono text-[11.5px] text-octo-mute" title={openFolderPath}>
+                          {openFolderPath}
+                        </div>
+                      </div>
+                      <Button
+                        variant="quiet"
+                        onClick={() => {
+                          setOpenFolderPath(null);
+                          setOpenFolderError(null);
+                        }}
+                        className="hover:text-octo-rouge"
+                      >
+                        Clear
+                      </Button>
+                      <Button variant="quiet" onClick={handlePickFolder}>
+                        Choose another
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <div className="min-w-0 flex-1 text-[13px] text-octo-mute">No folder chosen yet.</div>
+                      <Button variant="ghost" onClick={handlePickFolder}>
+                        Choose a folder…
+                      </Button>
+                    </>
                   )}
                 </div>
-              </Field>
 
-              <Field label="PROJECT NAME">
-                <input
-                  value={cloneName}
-                  disabled={cloning}
-                  onChange={(e) => {
-                    setCloneName(e.target.value);
-                    setCloneNameManual(true);
-                  }}
-                  placeholder="auto-detected from URL"
-                  className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-sans text-[14px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute focus:border-octo-brass"
-                />
-              </Field>
+                {openFolderError && <ErrorLine message={openFolderError} />}
 
-              <Field label="LOCATION">
-                <input
-                  value={cloneLocation}
-                  disabled={cloning}
-                  onChange={(e) => setCloneLocation(e.target.value)}
-                  placeholder="~/.octopush/projects"
-                  className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
-                />
-              </Field>
-            </div>
-
-            {/* Progress bar */}
-            {cloning && (
-              <div className="mt-5 max-w-[520px]">
-                <div className="h-[2px] w-full overflow-hidden rounded-full bg-octo-hairline">
-                  <div
-                    className="h-full rounded-full transition-all duration-200"
-                    style={{
-                      width: `${progressPct}%`,
-                      background: "var(--color-octo-brass)",
-                    }}
-                  />
+                <div className="mt-6 flex items-center">
+                  <button
+                    type="button"
+                    onClick={handleOpenFolder}
+                    disabled={!openFolderPath || openFolderLoading}
+                    title={!openFolderPath ? "Choose a folder first" : undefined}
+                    className={buttonClass("ink", !openFolderPath || openFolderLoading)}
+                  >
+                    {openFolderLoading ? "Opening…" : "Open the folder"}
+                  </button>
                 </div>
-                {cloneProgress && (
-                  <div className="mt-1 font-mono text-[9px] text-octo-mute">
-                    {cloneProgress.phase}
-                    {" · "}
-                    {cloneProgress.current}/{cloneProgress.total}
-                    {" · "}
-                    {cloneProgress.percent}%
+              </>
+            ) : projectType === "clone" ? (
+              /* ── Step 2 — Clone a repository ────────────────────────── */
+              <>
+                <Headline title="Clone a repository">Uses your own git sign-in.</Headline>
+
+                <div className="space-y-3.5">
+                  <Field label="Git URL">
+                    <input
+                      ref={urlInputRef}
+                      autoFocus
+                      value={cloneUrl}
+                      disabled={cloning}
+                      onChange={(e) => {
+                        setCloneUrl(e.target.value);
+                        // A different URL may mean a different host: the panels,
+                        // errors and credentials of the previous one no longer
+                        // apply — never offer one host's token to another.
+                        setAuthHost(null);
+                        setSshKeyMissingHost(null);
+                        setCloneError(null);
+                        setAuthUsername("");
+                        setAuthToken("");
+                      }}
+                      placeholder="Paste a git remote URL…"
+                      spellCheck={false}
+                      className={`${FIELD} font-mono text-[12px]`}
+                    />
+                    {/* The host, under the field: hidden from the
+                        accessibility tree, since the label wraps it and the
+                        host is already in the value. */}
+                    {parsedCloneUrl && (
+                      <span aria-hidden="true" className="octo-fade-in mt-1.5 flex min-w-0 items-center gap-1 font-mono text-[11px] text-octo-mute">
+                        <span title="Git host" className="flex shrink-0 items-center">
+                          <Globe size={12} strokeWidth={1.75} />
+                        </span>
+                        <span className="truncate">{parsedCloneUrl.host}</span>
+                      </span>
+                    )}
+                  </Field>
+
+                  <Field label="Name">
+                    <input
+                      value={cloneName}
+                      disabled={cloning}
+                      onChange={(e) => {
+                        setCloneName(e.target.value);
+                        setCloneNameManual(true);
+                      }}
+                      placeholder="auto-detected from URL"
+                      className={`${FIELD} text-[13px]`}
+                    />
+                  </Field>
+
+                  <Field label="Location">
+                    <input
+                      value={cloneLocation}
+                      disabled={cloning}
+                      onChange={(e) => setCloneLocation(e.target.value)}
+                      placeholder="~/.octopush/projects"
+                      spellCheck={false}
+                      className={`${FIELD} font-mono text-[12px]`}
+                    />
+                  </Field>
+                </div>
+
+                {/* The clone's progress: a brass meter and its mono line. */}
+                {cloning && (
+                  <div className="octo-fade-in mt-4">
+                    <div
+                      role="progressbar"
+                      aria-label="Clone progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={progressPct}
+                      className="h-1 w-full overflow-hidden rounded-sm bg-octo-panel-2"
+                    >
+                      <div
+                        className="h-full rounded-sm bg-octo-brass transition-[width] duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                    {cloneProgress && (
+                      <div className="octo-tabular mt-1.5 font-mono text-[11px] text-octo-mute">
+                        {cloneProgress.phase}
+                        {" · "}
+                        {cloneProgress.current}/{cloneProgress.total}
+                        {" · "}
+                        {cloneProgress.percent}%
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
-            )}
 
-            {/* HTTPS auth fallback panel */}
-            {authHost && (
-              <div
-                className="mt-6 max-w-[520px] rounded-md p-4 space-y-4"
-                style={{
-                  border: "1px solid var(--brass-dim)",
-                  background: "var(--brass-ghost)",
-                }}
-              >
-                <div className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">
-                  Private repository · sign in to {authHost}
+                {/* HTTPS auth fallback panel */}
+                {authHost && (
+                  <div className={`octo-rise-in mt-5 space-y-3.5 p-4 ${CARD}`}>
+                    <div className="text-[13px] font-semibold text-octo-ivory">
+                      Private repository · sign in to {authHost}
+                    </div>
+
+                    <Field label="Username">
+                      <input
+                        value={authUsername}
+                        disabled={cloning}
+                        onChange={(e) => setAuthUsername(e.target.value)}
+                        placeholder="your username"
+                        className={`${FIELD} text-[13px]`}
+                      />
+                    </Field>
+
+                    <Field label="Personal access token">
+                      <input
+                        type="password"
+                        value={authToken}
+                        disabled={cloning}
+                        onChange={(e) => setAuthToken(e.target.value)}
+                        placeholder={authHost === "github.com" ? "ghp_…" : "your token"}
+                        autoComplete="off"
+                        className={`${FIELD} font-mono text-[12px]`}
+                      />
+                    </Field>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[12.5px] text-octo-sage">Remember for {authHost}</span>
+                      <Switch
+                        checked={authRemember}
+                        onChange={setAuthRemember}
+                        disabled={cloning}
+                        ariaLabel={`Remember for ${authHost}`}
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleAuthRetry}
+                      disabled={cloning || !authUsername.trim() || !authToken}
+                      className={buttonClass("ghost", cloning || !authUsername.trim() || !authToken)}
+                    >
+                      {cloning ? "Trying…" : "Try again"}
+                    </button>
+                  </div>
+                )}
+
+                {/* SSH key missing panel */}
+                {sshKeyMissingHost && (
+                  <div className={`octo-rise-in mt-5 space-y-3 p-4 ${CARD}`}>
+                    <div className="text-[13px] font-semibold text-octo-ivory">SSH key · {sshKeyMissingHost}</div>
+                    <p className="text-[12.5px] leading-[1.55] text-octo-sage">
+                      Octopush couldn't find an SSH key in your agent for{" "}
+                      <span className="font-mono text-octo-ivory">{sshKeyMissingHost}</span>.
+                      Add one in a terminal, then click <span className="font-medium text-octo-ivory">Try again</span>:
+                    </p>
+                    <div className="rounded-control bg-octo-panel-2 px-3 py-2 font-mono text-[12px] text-octo-ivory">
+                      ssh-add ~/.ssh/id_ed25519
+                    </div>
+                    <p className="text-[12.5px] leading-[1.55] text-octo-sage">
+                      Or paste an HTTPS URL instead — Octopush will ask for a Personal Access Token.
+                    </p>
+                    <div className="flex gap-2">
+                      <Button variant="ghost" onClick={() => void handleClone()}>
+                        Try again
+                      </Button>
+                      <Button variant="quiet" onClick={switchToHttps}>
+                        Switch to HTTPS
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {displayError && <ErrorLine message={displayError} />}
+
+                <div className="mt-6 flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => void handleClone()}
+                    disabled={cloning || !cloneUrlValid || !cloneNameValid}
+                    title={!cloneUrlValid ? "Paste a git remote URL first" : !cloneNameValid ? "Name the project first" : undefined}
+                    className={buttonClass("ink", cloning || !cloneUrlValid || !cloneNameValid)}
+                  >
+                    {cloning ? "Cloning…" : "Clone it"}
+                  </button>
                 </div>
+              </>
+            ) : projectType === "genesis" ? (
+              /* ── Step 2 — From a prompt (genesis) ───────────────────── */
+              <>
+                <Headline title="What do you want to build?">
+                  A project is born from your prompt, and a crew builds its first slice.
+                </Headline>
 
-                <div className="space-y-3">
-                  <Field label="USERNAME">
-                    <input
-                      value={authUsername}
-                      disabled={cloning}
-                      onChange={(e) => setAuthUsername(e.target.value)}
-                      placeholder="your username"
-                      className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-sans text-[13px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute focus:border-octo-brass"
-                    />
-                  </Field>
-
-                  <Field label="PERSONAL ACCESS TOKEN">
-                    <input
-                      type="password"
-                      value={authToken}
-                      disabled={cloning}
-                      onChange={(e) => setAuthToken(e.target.value)}
-                      placeholder={authHost === "github.com" ? "ghp_…" : "your token"}
-                      className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute focus:border-octo-brass"
-                    />
-                  </Field>
-                </div>
-
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={authRemember}
-                    disabled={cloning}
-                    onChange={(e) => setAuthRemember(e.target.checked)}
-                    className="rounded border-octo-border-strong"
+                <div className="space-y-3.5">
+                  <GenesisPrompt
+                    loading={createLoading}
+                    onSubmit={(prompt, name, model, template, start) =>
+                      onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model, template, start)
+                    }
+                    onSketch={onSketch}
                   />
-                  <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-sage">
-                    Remember for {authHost}
-                  </span>
-                </label>
-
-                <button
-                  type="button"
-                  onClick={handleAuthRetry}
-                  disabled={cloning || !authUsername.trim() || !authToken}
-                  className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition disabled:cursor-not-allowed disabled:opacity-40"
-                  style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-                >
-                  {cloning ? "Trying…" : "Try again"}
-                </button>
-              </div>
-            )}
-
-            {/* SSH key missing panel */}
-            {sshKeyMissingHost && (
-              <div
-                className="mt-6 max-w-[520px] rounded-md p-4 space-y-4"
-                style={{
-                  border: "1px solid var(--brass-dim)",
-                  background: "var(--brass-ghost)",
-                }}
-              >
-                <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
-                  SSH KEY · {sshKeyMissingHost}
+                  <Field label="Location">
+                    <input
+                      value={genesisLocation}
+                      onChange={(e) => setGenesisLocation(e.target.value)}
+                      placeholder="~/Octopush"
+                      spellCheck={false}
+                      className={`${FIELD} font-mono text-[12px]`}
+                    />
+                  </Field>
                 </div>
-                <p className="text-[13px] leading-[1.55] text-octo-sage">
-                  Octopush couldn't find an SSH key in your agent for{" "}
-                  <span className="font-mono text-octo-ivory">{sshKeyMissingHost}</span>.
-                  Add one in a terminal, then click{" "}
-                  <em className="font-serif text-octo-ivory">Try again</em>:
-                </p>
-                <div className="rounded-md border border-octo-hairline bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-sage">
-                  ssh-add ~/.ssh/id_ed25519
+
+                {displayError && <ErrorLine message={displayError} />}
+              </>
+            ) : (
+              /* ── Step 2 — Empty project ─────────────────────────────── */
+              <>
+                <Headline title="Name your new study">A folder, a git repository and a first commit.</Headline>
+
+                <div className="space-y-3.5">
+                  <Field label="Name">
+                    <input
+                      autoFocus
+                      value={repoName}
+                      onChange={(e) => setRepoName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && emptyNameValid) void handleCreate();
+                      }}
+                      placeholder="sample-notes"
+                      className={`${FIELD} text-[13px]`}
+                    />
+                  </Field>
+
+                  <Field label="Location">
+                    <input
+                      value={location}
+                      onChange={(e) => setLocation(e.target.value)}
+                      placeholder="~/.octopush/projects"
+                      spellCheck={false}
+                      className={`${FIELD} font-mono text-[12px]`}
+                    />
+                  </Field>
                 </div>
-                <p className="text-[13px] leading-[1.55] text-octo-sage">
-                  Or paste an HTTPS URL instead — Octopush will ask for a Personal Access Token.
-                </p>
-                <div className="flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handleClone()}
-                    className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition"
-                    style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+
+                {displayError && <ErrorLine message={displayError} />}
+
+                <div className="mt-6 flex items-center gap-3">
+                  <Button
+                    variant="ceremonial"
+                    kbd="↵"
+                    onClick={() => void handleCreate()}
+                    disabledReason={createLoading ? "Creating the project" : !emptyNameValid ? "Name the project first" : null}
                   >
-                    Try again
-                  </button>
-                  <button
-                    type="button"
-                    onClick={switchToHttps}
-                    className="rounded-md px-4 py-2 font-mono text-[11px] uppercase tracking-[0.15em] text-octo-sage transition hover:text-octo-ivory"
-                    style={{ border: "1px solid var(--color-octo-hairline)" }}
-                  >
-                    Switch to HTTPS
-                  </button>
+                    {createLoading ? "Creating…" : "Begin a new study"}
+                  </Button>
+                  {!emptyNameValid && !createLoading && (
+                    <span className="text-[12px] text-octo-mute">Name the project first.</span>
+                  )}
                 </div>
-              </div>
+              </>
             )}
+          </div>
+        </div>
 
-            {/* Error message */}
-            {displayError && (
-              <div
-                className="mt-6 max-w-[520px] rounded-md px-3 py-2 text-[12px] text-octo-rouge"
-                style={{
-                  borderLeft: "1px solid var(--color-octo-rouge)",
-                  background: "rgba(209, 139, 139, 0.08)",
-                }}
-              >
-                {displayError}
-              </div>
-            )}
-
-            <div className="mt-10 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setStep(1)}
-                className="rounded-md px-3 py-2 text-[12px] text-octo-mute hover:text-octo-sage"
-              >
-                ← Back
-              </button>
-              <button
-                type="button"
-                onClick={() => handleClone()}
-                disabled={cloning || !cloneUrlValid || !cloneNameValid}
-                className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition disabled:cursor-not-allowed disabled:opacity-40"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-              >
-                {cloning ? "Cloning…" : "Clone & open"}
-              </button>
-            </div>
-          </>
-        ) : projectType === "genesis" ? (
-          /* ── Step II — From a prompt (genesis) ───────────────────── */
-          <>
-            <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-              STEP 2 OF 2
-            </div>
-            <h1 className="mt-3 font-serif text-[26px] leading-[1.05] tracking-[-0.005em] text-octo-ivory">
-              What do you want to build?
-            </h1>
-            <p className="mt-3 max-w-[48ch] text-[13px] leading-[1.6] text-octo-sage">
-              A project is born from your prompt, and a crew builds its first slice.
-            </p>
-
-            <div className="mt-8 max-w-[520px] space-y-5">
-              <GenesisPrompt
-                loading={createLoading}
-                onSubmit={(prompt, name, model, template, start) =>
-                  onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model, template, start)
-                }
-                onSketch={onSketch}
-              />
-              <Field label="LOCATION">
-                <input
-                  value={genesisLocation}
-                  onChange={(e) => setGenesisLocation(e.target.value)}
-                  placeholder="~/Octopush"
-                  className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
-                />
-              </Field>
-            </div>
-
-            {displayError && (
-              <div
-                className="mt-6 max-w-[520px] rounded-md px-3 py-2 text-[12px] text-octo-rouge"
-                style={{
-                  borderLeft: "1px solid var(--color-octo-rouge)",
-                  background: "rgba(209, 139, 139, 0.08)",
-                }}
-              >
-                {displayError}
-              </div>
-            )}
-
-            <div className="mt-10 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setStep(1)}
-                className="rounded-md px-3 py-2 text-[12px] text-octo-mute hover:text-octo-sage"
-              >
-                ← Back
-              </button>
-            </div>
-          </>
-        ) : (
-          /* ── Step II — Empty project details ─────────────────────── */
-          <>
-            <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-              STEP 2 OF 2
-            </div>
-            <h1 className="mt-3 font-serif text-[26px] leading-[1.05] tracking-[-0.005em] text-octo-ivory">
-              Name your new study.
-            </h1>
-            <p className="mt-3 max-w-[48ch] text-[13px] leading-[1.6] text-octo-sage">
-              A project is the home for your codebase. Each project can hold many workspaces — one per branch you're working on.
-            </p>
-
-            <div className="mt-8 max-w-[520px] space-y-5">
-              <Field label="PROJECT NAME">
-                <input
-                  autoFocus
-                  value={repoName}
-                  onChange={(e) => setRepoName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && emptyNameValid) void handleCreate();
-                  }}
-                  placeholder="Hyperion"
-                  className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-sans text-[14px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute focus:border-octo-brass"
-                />
-              </Field>
-
-              <Field label="LOCATION">
-                <input
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  placeholder="~/.octopush/projects"
-                  className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
-                />
-              </Field>
-            </div>
-
-            {displayError && (
-              <div
-                className="mt-6 max-w-[520px] rounded-md px-3 py-2 text-[12px] text-octo-rouge"
-                style={{
-                  borderLeft: "1px solid var(--color-octo-rouge)",
-                  background: "rgba(209, 139, 139, 0.08)",
-                }}
-              >
-                {displayError}
-              </div>
-            )}
-
-            <div className="mt-10 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setStep(1)}
-                className="rounded-md px-3 py-2 text-[12px] text-octo-mute hover:text-octo-sage"
-              >
-                ← Back
-              </button>
-              <button
-                type="button"
-                onClick={handleCreate}
-                disabled={!emptyNameValid || createLoading}
-                className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition disabled:cursor-not-allowed disabled:opacity-40"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-              >
-                {createLoading ? "Creating…" : "Bring it to life"}
-              </button>
-              <div className="ml-auto font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-                ↵ to create
-              </div>
-            </div>
-          </>
+        {/* Where a dropped folder lands: the whole room, outlined. */}
+        {dragOver && (
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-6 rounded-sheet border border-dashed border-[var(--brass-dim)] bg-[var(--brass-faint)]"
+          />
         )}
-      </main>
-    </div>
+      </div>
+    </OverlayRoom>
   );
 }
 
@@ -883,16 +748,44 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
 // Sub-components
 // ──────────────────────────────────────────────────────────────────────────────
 
+/** A card on the room: `panel`, the soft hairline, 12px, the soft lift. */
+const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
+
+/** A field: full width, `border-strong` at rest (3:1), brass while focused. */
+const FIELD =
+  "h-9 w-full rounded-control border border-octo-border-strong bg-octo-onyx px-3 text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60";
+
+/** The step's one serif headline and its one sans line. */
+function Headline({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <>
+      <h1 className="font-serif text-[30px] font-medium leading-[1.2] tracking-[-0.01em] text-octo-ivory">{title}</h1>
+      <p className="mb-[22px] mt-1.5 text-[13px] leading-[1.55] text-octo-sage">{children}</p>
+    </>
+  );
+}
+
+function ErrorLine({ message }: { message: string }) {
+  return (
+    <div role="alert" className="octo-fade-in mt-4 flex items-start gap-2 text-octo-rouge">
+      <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0" />
+      <span className="min-w-0 break-words font-mono text-[12px] leading-[1.55]">{message}</span>
+    </div>
+  );
+}
+
 function StepIndex({
-  active,
-  numeral,
+  n,
   label,
+  current,
+  done,
   onClick,
   disabled = false,
 }: {
-  active: boolean;
-  numeral: string;
+  n: string;
   label: string;
+  current: boolean;
+  done: boolean;
   onClick: () => void;
   disabled?: boolean;
 }) {
@@ -901,24 +794,13 @@ function StepIndex({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="flex w-full items-baseline gap-3 py-1.5 text-left disabled:cursor-not-allowed"
+      aria-current={current ? "step" : undefined}
+      className={`inline-flex items-center rounded-control px-1 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] disabled:cursor-default ${FOCUS_RING} ${
+        current ? "font-medium text-octo-ivory" : done ? "text-octo-sage hover:text-octo-ivory" : "text-octo-mute"
+      }`}
     >
-      <span
-        className={`w-6 font-mono text-[10px] uppercase tracking-[0.2em] ${
-          active ? "text-octo-brass" : "text-octo-mute"
-        }`}
-      >
-        {numeral}
-      </span>
-      <span
-        className={
-          active
-            ? "font-serif text-[14px] text-octo-ivory"
-            : "font-sans text-[12px] text-octo-mute"
-        }
-      >
-        {label}
-      </span>
+      <span className="mr-1.5 font-mono text-[11px]">{n}</span>
+      {label}
     </button>
   );
 }
@@ -926,59 +808,75 @@ function StepIndex({
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <label className="block">
-      <div className="mb-2 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
-        {label}
-      </div>
+      <span className="mb-1.5 block text-[12.5px] font-medium text-octo-ivory">{label}</span>
       {children}
     </label>
   );
 }
 
-function TypeCard({
-  glyph,
-  icon: Icon,
-  label,
-  description,
-  selected,
-  disabled = false,
-  onClick,
-}: {
-  glyph?: string;
-  icon?: LucideIcon;
-  label: string;
-  description: string;
-  selected: boolean;
-  disabled?: boolean;
-  onClick: () => void;
-}) {
+const TYPES: Array<{ type: ProjectType; icon: LucideIcon; label: string; description: string }> = [
+  { type: "empty", icon: FolderPlus, label: "Empty", description: "A fresh git repository on this Mac." },
+  { type: "clone", icon: Download, label: "Clone", description: "From a remote Git URL." },
+  { type: "open", icon: Folder, label: "Open", description: "A folder already on this Mac." },
+  { type: "genesis", icon: PenLine, label: "From a prompt", description: "Describe it. A crew builds the first slice." },
+];
+
+/** The four large choice cards (spec §3.7): a radiogroup with one tab stop.
+ *  The arrows move between cards (two columns); Enter, Space or a click
+ *  chooses, which also opens the details, so an arrow never does. */
+function TypeChoices({ chosen, onChoose }: { chosen: ProjectType | null; onChoose: (t: ProjectType) => void }) {
+  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const at = TYPES.findIndex((t) => t.type === chosen);
+  const stop = at === -1 ? 0 : at;
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const from = refs.current.findIndex((el) => el === document.activeElement);
+    const here = from === -1 ? stop : from;
+    const last = TYPES.length - 1;
+    let to: number | null = null;
+    if (e.key === "ArrowRight") to = here === last ? 0 : here + 1;
+    else if (e.key === "ArrowLeft") to = here === 0 ? last : here - 1;
+    else if (e.key === "ArrowDown") to = Math.min(last, here + 2);
+    else if (e.key === "ArrowUp") to = Math.max(0, here - 2);
+    else if (e.key === "Home") to = 0;
+    else if (e.key === "End") to = last;
+    if (to === null) return;
+    e.preventDefault();
+    refs.current[to]?.focus();
+  };
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="flex flex-col items-start gap-3 rounded-md p-4 text-left transition disabled:cursor-not-allowed disabled:opacity-40"
-      style={{
-        border: selected ? "1px solid var(--brass-dim)" : "1px solid var(--color-octo-hairline)",
-        background: selected ? "var(--brass-ghost)" : "transparent",
-      }}
-    >
-      <span
-        className="flex h-[24px] items-center font-serif text-[20px]"
-        style={{ color: selected ? "var(--color-octo-brass)" : "var(--color-octo-sage)" }}
-      >
-        {Icon ? <Icon size={20} strokeWidth={1.5} aria-hidden /> : glyph}
-      </span>
-      <div>
-        <div
-          className="font-mono text-[10px] uppercase tracking-[0.2em]"
-          style={{ color: selected ? "var(--color-octo-brass)" : "var(--color-octo-ivory)" }}
-        >
-          {label}
-        </div>
-        <div className="mt-1 font-serif text-[12px] text-octo-sage">
-          {description}
-        </div>
-      </div>
-    </button>
+    <div role="radiogroup" aria-label="Project type" onKeyDown={onKeyDown} className="grid grid-cols-2 gap-2">
+      {TYPES.map(({ type, icon: Icon, label, description }, i) => {
+        const on = chosen === type;
+        return (
+          <button
+            key={type}
+            ref={(el) => {
+              refs.current[i] = el;
+            }}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            tabIndex={i === stop ? 0 : -1}
+            onClick={() => onChoose(type)}
+            className={`group flex flex-col items-start rounded-pop border p-4 text-left shadow-[var(--lift-soft)] transition-[border-color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${FOCUS_RING} ${
+              on
+                ? "border-[var(--brass-dim)] bg-[var(--brass-ghost)]"
+                : "border-octo-hairline-soft bg-octo-panel hover:border-octo-border-strong"
+            }`}
+          >
+            <span
+              className={`mb-3 inline-flex h-[30px] w-[30px] items-center justify-center rounded-control bg-octo-panel-2 ${
+                on ? "text-octo-brass" : "text-octo-sage"
+              }`}
+            >
+              <Icon size={15} strokeWidth={1.75} aria-hidden />
+            </span>
+            <span className="text-[13.5px] font-semibold text-octo-ivory">{label}</span>
+            <span className="mt-0.5 text-[12.5px] leading-[1.45] text-octo-sage">{description}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
