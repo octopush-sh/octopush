@@ -47,6 +47,29 @@ describe("SegmentedControl", () => {
     expect(onChange).toHaveBeenLastCalledWith("api");
   });
 
+  it("moveOnly: the arrows walk focus from the focused segment and never choose; a click still does", () => {
+    const three = [...opts, { value: "both", label: "Both" }];
+    const onChange = vi.fn();
+    render(<SegmentedControl options={three} value="cli" onChange={onChange} ariaLabel="Substrate" moveOnly />);
+    const [api, cli, both] = screen.getAllByRole("radio");
+    const group = screen.getByRole("radiogroup", { name: "Substrate" });
+    cli.focus();
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(both);
+    // From the focused segment, not the chosen one: wraps to the first.
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(api);
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(both);
+    fireEvent.keyDown(group, { key: "Home" });
+    expect(document.activeElement).toBe(api);
+    expect(onChange).not.toHaveBeenCalled();
+    // The tab stop stays on the chosen segment.
+    expect(cli).toHaveAttribute("tabindex", "0");
+    fireEvent.click(both);
+    expect(onChange).toHaveBeenCalledWith("both");
+  });
+
   it("lets a modified arrow through: ⌘, ⌃ or ⌥ make it an app shortcut, not a choice", () => {
     const onChange = vi.fn();
     render(<SegmentedControl options={opts} value="api" onChange={onChange} ariaLabel="Substrate" />);

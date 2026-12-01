@@ -12,7 +12,7 @@ import { useSyncPrefsStore } from "../../stores/syncPrefsStore";
 import { syncStatusLine, syncUnsentLine, rejectionReason } from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
 import type { LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
-import { PaneHeader, SectionLabel, ToggleRow } from "./shared";
+import { PaneHeader, SectionTitle, SettingsCard, ToggleRow } from "./shared";
 
 /** Toggle + helper copy for the two cloud syncs. Exported so the website and
  *  tests quote the exact same words. */
@@ -71,7 +71,7 @@ export function SyncStatusNote({
   return (
     <p
       key={line.text}
-      className={`octo-fade-in px-4 pt-1.5 font-mono text-[11px] leading-[1.5] ${
+      className={`octo-fade-in -mt-1.5 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] ${
         line.tone === "warning" ? "text-octo-warning" : "text-octo-mute"
       }`}
       data-testid={`sync-${kind}-status`}
@@ -104,7 +104,7 @@ export function SyncUnsentNote({
   return (
     <p
       key={line.text}
-      className="octo-fade-in px-4 pt-1 font-mono text-[11px] leading-[1.5] text-octo-warning"
+      className="octo-fade-in -mt-1 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] text-octo-warning"
       title={title}
       data-testid="sync-library-unsent"
       data-tour="settings-account-sync-library-unsent"
@@ -181,15 +181,14 @@ export function AccountPane() {
   return (
     <>
       <PaneHeader
-        eyebrow="Account"
-        title="Your account."
-        subtitle="Octopush is free and local-first. An account unlocks Pro — the multi-agent orchestration harness and optional sync across your Macs. Your provider keys never leave this device; your runs and library stay local unless you turn on sync."
+        title="Account"
+        lead="Octopush is free and local-first. An account unlocks Pro — the multi-agent orchestration harness and optional sync across your Macs. Your provider keys never leave this device; your runs and library stay local unless you turn on sync."
       />
 
       <div className="space-y-8">
         {status.signedIn ? (
           <div className="space-y-4">
-            <SectionLabel>Signed in</SectionLabel>
+            <SectionTitle>Signed in</SectionTitle>
             <div className="rounded-lg border border-octo-hairline bg-octo-panel-2 px-4 py-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -248,7 +247,7 @@ export function AccountPane() {
           </div>
         ) : (
           <div className="space-y-4">
-            <SectionLabel>Sign in</SectionLabel>
+            <SectionTitle>Sign in</SectionTitle>
             <p className="text-[13px] leading-relaxed text-octo-mute">
               Sign-in opens your browser — create an account or sign in there, then return to Octopush.
             </p>
@@ -276,7 +275,8 @@ export function AccountPane() {
         )}
 
         <div className="space-y-2" data-testid="sync-section">
-          <SectionLabel>Sync</SectionLabel>
+          <SectionTitle>Sync</SectionTitle>
+          <SettingsCard>
           <div>
             <ToggleRow
               label={SYNC_COPY.historyLabel}
@@ -304,6 +304,7 @@ export function AccountPane() {
             <SyncStatusNote kind="library" enabled={librarySync} attempt={syncStatus.library} />
             <SyncUnsentNote enabled={librarySync} rejected={syncStatus.libraryRejected} />
           </div>
+          </SettingsCard>
           <p className="pt-1 text-[12px] leading-[1.55] text-octo-mute" data-testid="sync-note">
             {SYNC_COPY.note}
           </p>

@@ -8,7 +8,7 @@ import { MODES, MODE_LABELS } from "../../lib/modes";
 import { ipc } from "../../lib/ipc";
 import { Stepper } from "../controls/Stepper";
 import { Reveal } from "../primitives/Reveal";
-import { PaneHeader, SectionLabel, SegmentedRow, Switch, ToggleRow } from "./shared";
+import { PANE_SECTIONS, PaneHeader, SectionTitle, SegmentedRow, SettingRow, SettingsCard, Switch, ToggleRow } from "./shared";
 import { ReadinessCard } from "./ReadinessCard";
 import { useNotifyPrefs } from "../../stores/notifyPrefsStore";
 import { NotifyElsewhereRow } from "./NotifyElsewhereRow";
@@ -34,69 +34,73 @@ export function GeneralPane({ onShowCaches }: { onShowCaches?: () => void } = {}
 
   return (
     <>
-      <PaneHeader
-        eyebrow="General"
-        title="The basics."
-        subtitle="Application-wide preferences live here. More options will appear as the app grows."
-      />
+      <PaneHeader title="General" lead="How Octopush behaves on this Mac." />
 
-      <div className="space-y-8">
+      <div className={PANE_SECTIONS}>
         <ReadinessCard onShowCaches={onShowCaches} />
 
-        <div className="space-y-4">
-          <SectionLabel>Workspace defaults</SectionLabel>
-          <SegmentedRow
-            label="Default mode for new workspaces"
-            description="The mode a workspace opens in when you create it. Existing workspaces fall back to this too until you switch them."
-            value={defaultMode}
-            options={MODE_OPTIONS}
-            onChange={setDefaultMode}
-            ariaLabel="Default workspace mode"
-            testId="default-mode-segmented"
-          />
-        </div>
+        <section>
+          <SectionTitle>Workspace defaults</SectionTitle>
+          <SettingsCard>
+            <SegmentedRow
+              label="Default mode for new workspaces"
+              description="The mode a workspace opens in when you create it. Existing workspaces fall back to this too until you switch them."
+              value={defaultMode}
+              options={MODE_OPTIONS}
+              onChange={setDefaultMode}
+              ariaLabel="Default workspace mode"
+              testId="default-mode-segmented"
+            />
+          </SettingsCard>
+        </section>
 
-        <div className="space-y-4">
-          <SectionLabel>Talk</SectionLabel>
-          <LimitTurnsRow
-            field="talkMaxIterations"
-            label="Limit tool turns per message"
-            description="Off, a message runs as many rounds of tool calls as the answer needs, until the model answers or you stop it. On, Octopush asks the model to answer with what it has after this many rounds."
-            stepperLabel="Tool turns per message"
-            testId="talk-turns-row"
-          />
-          <LimitTurnsRow
-            field="subagentMaxTurns"
-            label="Limit sub-agent tool turns"
-            description="Off, a sub-agent runs until it finishes or you stop it, so the director never builds on a report cut mid-work. On, one run may take this many rounds of tool calls; a definition's own max-turns applies under it, and a sub-agent that writes and runs out of turns pauses the conversation until you give it more or accept what it has."
-            stepperLabel="Sub-agent tool turns"
-            testId="subagent-turns-row"
-          />
-        </div>
+        <section>
+          <SectionTitle>Talk</SectionTitle>
+          <SettingsCard>
+            <LimitTurnsRow
+              field="talkMaxIterations"
+              label="Limit tool turns per message"
+              description="Off, a message runs as many rounds of tool calls as the answer needs, until the model answers or you stop it. On, Octopush asks the model to answer with what it has after this many rounds."
+              stepperLabel="Tool turns per message"
+              testId="talk-turns-row"
+            />
+            <LimitTurnsRow
+              field="subagentMaxTurns"
+              label="Limit sub-agent tool turns"
+              description="Off, a sub-agent runs until it finishes or you stop it, so the director never builds on a report cut mid-work. On, one run may take this many rounds of tool calls; a definition's own max-turns applies under it, and a sub-agent that writes and runs out of turns pauses the conversation until you give it more or accept what it has."
+              stepperLabel="Sub-agent tool turns"
+              testId="subagent-turns-row"
+            />
+          </SettingsCard>
+        </section>
 
-        <div className="space-y-4">
-          <SectionLabel>Safety</SectionLabel>
-          <SecretGuardRow />
-        </div>
+        <section>
+          <SectionTitle>Safety</SectionTitle>
+          <SettingsCard>
+            <SecretGuardRow />
+          </SettingsCard>
+        </section>
 
-        <div className="space-y-4">
-          <SectionLabel>Attention</SectionLabel>
-          <ToggleRow
-            label="Play sound when an agent or terminal needs attention"
-            description="A short chime plays when a chat finishes a response or a terminal rings the bell in a workspace you're not currently looking at."
-            checked={soundEnabled}
-            onChange={setSoundEnabled}
-          />
-          <ToggleRow
-            label="Notify when a crew needs you"
-            description="A native notification when a crew needs a decision (gate, halt, budget) — always — or finishes while Octopush isn't focused, when Claude Code in a terminal you can't see waits on permission or your input, and when a command in Talk waits for your approval. So a fleet can work unattended."
-            checked={crewNotifications}
-            onChange={setCrewNotifications}
-          />
-          <NotifyElsewhereRow />
-          <MenuBarRow />
-          <ClaudeHooksRow />
-        </div>
+        <section>
+          <SectionTitle>Attention</SectionTitle>
+          <SettingsCard>
+            <ToggleRow
+              label="Play sound when an agent or terminal needs attention"
+              description="A short chime plays when a chat finishes a response or a terminal rings the bell in a workspace you're not currently looking at."
+              checked={soundEnabled}
+              onChange={setSoundEnabled}
+            />
+            <ToggleRow
+              label="Notify when a crew needs you"
+              description="A native notification when a crew needs a decision (gate, halt, budget) — always — or finishes while Octopush isn't focused, when Claude Code in a terminal you can't see waits on permission or your input, and when a command in Talk waits for your approval. So a fleet can work unattended."
+              checked={crewNotifications}
+              onChange={setCrewNotifications}
+            />
+            <NotifyElsewhereRow />
+            <MenuBarRow />
+            <ClaudeHooksRow />
+          </SettingsCard>
+        </section>
       </div>
     </>
   );
@@ -257,27 +261,27 @@ function LimitTurnsRow({
 
   const limited = limit !== null;
   return (
-    <div
-      data-testid={testId}
-      className="rounded-lg px-4 py-3"
-      style={{ border: "1px solid var(--color-octo-hairline)", background: "var(--color-octo-panel)" }}
-    >
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <div className="font-serif text-[14px] leading-tight text-octo-ivory">{label}</div>
-          <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">{description}</div>
-          {saved && <div className="mt-1 font-mono text-[10px] text-octo-verdigris">Saved</div>}
-        </div>
+    <SettingRow
+      testId={testId}
+      title={label}
+      help={
+        <>
+          {description}
+          {saved && <span className="octo-fade-in mt-0.5 block font-mono text-[11px] text-octo-verdigris">Saved</span>}
+        </>
+      }
+      control={
         <Switch
           checked={limited}
           onChange={(on) => void persist(on ? TALK_TURNS_DEFAULT : null)}
           ariaLabel={label}
           testId={`${testId}-switch`}
         />
-      </div>
+      }
+    >
       <Reveal open={limited}>
-        <div className="mt-3 flex items-center justify-between gap-4">
-          <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">rounds</span>
+        <div className="flex items-center justify-between gap-4 pt-2.5">
+          <span className="text-[12px] text-octo-sage">Rounds</span>
           <Stepper
             value={limit ?? TALK_TURNS_DEFAULT}
             min={TALK_TURNS_MIN}
@@ -288,6 +292,6 @@ function LimitTurnsRow({
           />
         </div>
       </Reveal>
-    </div>
+    </SettingRow>
   );
 }
