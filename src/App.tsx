@@ -123,6 +123,7 @@ import { titleFailureToast } from "./lib/chatTitleGen";
 import type { ModelWithProvider } from "./lib/types";
 import type { SettingsTab } from "./lib/settingsTabs";
 import { resolveMonogram, storedTint } from "./lib/monogram";
+import { saveProjectCustomization } from "./lib/projectCustomization";
 import { type WorkspaceMode } from "./lib/modes";
 import { useGlobalShortcuts, type ShortcutContext } from "./hooks/useGlobalShortcuts";
 import { useCompanionFold } from "./hooks/useCompanionFold";
@@ -2368,8 +2369,9 @@ function App() {
   );
 
   // ── Project customized handler ──
-  // `tint` is null for No tint: the backend then clears the stored tint, so
-  // the hexagon goes back to mute ink (#1352).
+  // `tint` is null for No tint: `saveProjectCustomization` then clears the
+  // stored tint with its own command, so the hexagon goes back to mute ink
+  // (#1352).
   const handleProjectCustomized = async (name: string, tint: TintName | null) => {
     if (!customizingProjectId) return;
     try {
@@ -2382,7 +2384,7 @@ function App() {
       setProjectCustomizationsVersion((v) => v + 1);
 
       // Durably persist to the backend too (survives a localStorage clear).
-      await ipc.updateProjectCustomization(customizingProjectId, name, tint);
+      await saveProjectCustomization(customizingProjectId, name, tint);
       // Refresh recentProjects so name-derived surfaces (archive modal title,
       // context menus) reflect the new name immediately.
       await loadRecentProjects();
