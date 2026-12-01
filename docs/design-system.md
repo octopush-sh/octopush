@@ -151,6 +151,8 @@ A changed word in the diff (`.wd-add` / `.wd-del`) is painted in the text ink, n
 - **Sans** — every label, control and sentence: body text, settings, messages, everyday buttons, and labels in the label voice.
 - **Mono** — data only: paths, branches, ids, amounts, counts, keys, code, kbd, the terminal. Not labels. The mono eyebrow (`— Claude`, `WORKSPACE`) is being replaced by `.octo-label` surface by surface.
 
+**Bundled faces.** The app ships its own faces as WOFF2 files in `src/assets/fonts/`, each declared with `@font-face` (`font-display: swap`) at the top of `styles.css`, with its SIL Open Font License 1.1 beside it: **Spectral** 400 and 500 (`OFL.txt`), **Fraunces** variable, for the wordmark only (`OFL-Fraunces.txt`), and **JetBrains Mono** 400, 500 and 700, v2.304 from the upstream release (`OFL-JetBrainsMono.txt`; owner, 2026-12-01). So the mono token resolves to JetBrains Mono on every Mac, installed or not, and the 0.6em advance that column math assumes (`terminalCellWidth`, the session line's named cells, the status bar) holds everywhere. Upright only; 600 (the editor's headings) resolves to 700. The terminal measures its cell again once the face has loaded (`TerminalPane`, `remeasureCells`), since xterm measures only once on its own. `bundledFonts.test.ts` holds the faces, their files and their licenses. No other face is bundled, and none is added without the owner.
+
 ---
 
 ## 3. Spacing · Radii · Borders

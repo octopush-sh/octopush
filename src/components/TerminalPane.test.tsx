@@ -1073,3 +1073,43 @@ describe("TerminalPane — the terminal ground (#1352, spec §3.11)", () => {
     expect(term.options.theme).toBe(before);
   });
 });
+
+describe("TerminalPane — the bundled face (JetBrains Mono)", () => {
+  it("loads the terminal's face, then has xterm measure its cell again and refits", async () => {
+    const load = vi.fn((_font: string) => Promise.resolve([]));
+    Object.defineProperty(document, "fonts", { configurable: true, value: { load } });
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    try {
+      // Record every size xterm is given: a re-measure is a step and a step back.
+      const sizes: number[] = [];
+      render(<TerminalPane terminalId="tf-face" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+      const term = xtermHoisted.last! as unknown as { options: Record<string, unknown> };
+      let size = term.options.fontSize as number;
+      Object.defineProperty(term.options, "fontSize", {
+        configurable: true,
+        get: () => size,
+        set: (v: number) => {
+          sizes.push(v);
+          size = v;
+        },
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      // The face at the terminal's size (the mock keeps only its size).
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(load.mock.calls[0][0]).toMatch(/^13px /);
+      expect(sizes).toEqual([14, 13]);
+      expect(term.options.fontSize).toBe(13);
+    } finally {
+      width.mockRestore();
+      height.mockRestore();
+      delete (document as unknown as { fonts?: unknown }).fonts;
+    }
+  });
+
+  it("does nothing where the page has no font loading API", async () => {
+    render(<TerminalPane terminalId="tf-none" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    expect(xtermHoisted.last!.options.fontSize).toBe(13);
+  });
+});
