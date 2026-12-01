@@ -13,6 +13,7 @@ import { Command } from "cmdk";
 import { useEffect, useRef } from "react";
 import type { DefinitionCandidate } from "../../lib/definitionSearch";
 import { ModalShell } from "../ModalShell";
+import { PALETTE_FRAME, PALETTE_QUERY, PALETTE_ROW } from "../../lib/sheetStyles";
 
 interface Props {
   /** The symbol the reader asked about — shown so the list has a subject. */
@@ -30,26 +31,18 @@ export function DefinitionPicker({ symbol, candidates, onPick, onClose }: Props)
 
   return (
     <ModalShell onClose={onClose} align="top" topOffset="pt-[16vh]" ariaLabel="Go to definition">
-      <div
-        className="w-[620px] rounded-xl bg-octo-panel"
-        style={{
-          border: "1px solid var(--brass-dim)",
-          boxShadow: "0 30px 60px -10px rgba(0,0,0,0.6), 0 0 0 6px var(--brass-faint)",
-        }}
-      >
-        <Command loop shouldFilter={false} className="overflow-hidden rounded-xl">
-          <div className="flex items-baseline gap-3 border-b border-octo-hairline px-4 py-3">
-            <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
-              Definitions
-            </span>
+      <div className={`${PALETTE_FRAME} w-[620px] max-w-[92vw]`}>
+        <Command loop shouldFilter={false}>
+          <div className={PALETTE_QUERY}>
+            <span className="octo-label shrink-0">Definitions</span>
             <span className="truncate font-mono text-[13px] text-octo-ivory">{symbol}</span>
-            <span className="ml-auto shrink-0 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute">
+            <span className="ml-auto shrink-0 font-mono text-[11px] text-octo-mute">
               {candidates.length} candidates
             </span>
           </div>
           <Command.List
             ref={listRef}
-            className="max-h-[380px] overflow-y-auto py-2"
+            className="max-h-[380px] overflow-y-auto py-1.5"
             // cmdk owns arrow/Enter once something inside has focus.
             tabIndex={-1}
           >
@@ -58,19 +51,13 @@ export function DefinitionPicker({ symbol, candidates, onPick, onClose }: Props)
                 key={`${c.file}:${c.line}`}
                 value={`${c.file}:${c.line}`}
                 onSelect={() => onPick(c)}
-                className="mx-1 flex cursor-pointer flex-col gap-0.5 rounded-md px-3 py-1.5 text-[12.5px] text-octo-sage aria-selected:text-octo-ivory"
+                className={`${PALETTE_ROW} flex-col items-stretch gap-0.5 py-1.5 text-[12.5px]`}
               >
                 <div className="flex items-baseline gap-2">
-                  <span className="truncate font-mono text-[12px] text-octo-ivory">
-                    {c.file}
-                  </span>
-                  <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass">
-                    :{c.line}
-                  </span>
+                  <span className="truncate font-mono text-[12px] text-octo-ivory">{c.file}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-octo-sage">:{c.line}</span>
                 </div>
-                <div className="truncate font-mono text-[11px] leading-[1.5] text-octo-sage">
-                  {c.preview}
-                </div>
+                <div className="truncate font-mono text-[11px] leading-[1.5] text-octo-sage">{c.preview}</div>
               </Command.Item>
             ))}
           </Command.List>
