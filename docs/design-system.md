@@ -26,6 +26,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
+- *PR 9, Review:* the navigator on the ground (head: the small segmented `Changes · N` / `Files` and the fold; the lists under label-voice headings; the commit card and the split ink Commit at its foot); the toolbar as one row of named icons with Accept all (raised) at its end; one card per file; the hunk header of spec §3.10 in sans; the loading card, the error state and the empty state (§8 "Review mode — the canvas").
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -176,6 +177,7 @@ One component, five castings: `src/components/controls/Button.tsx`. Height 28px,
 | `raised` | `panel`, `hairline-soft`, `--lift-soft` | An action that floats on chrome: the window bar's mode action, Talk's suggestions. |
 | `ceremonial` | upright serif 15.5px, 32px, `brass-dim` edge on `brass-ghost`, ivory | Starts a run, a mission or a project. One per surface; the only casting that spends brass. |
 
+- **The small size** (`size="sm"`): 24px, sans 12, for actions inside a 34px bar (a diff hunk's header in Review). Every casting but the ceremonial one has it.
 - **Disabled says why.** Pass `disabledReason`: the button stays focusable, is `aria-disabled`, keeps the reason as its `title` (a natively disabled button fires no mouse events in WebKit, so its tooltip never shows) and ignores clicks. Say the reason in a line beside it too. An everyday casting drops to 45%; the ceremonial one keeps its frame in mute ink on a hairline with no fill (no opacity on the whole button, #585).
 - **The icon button** (`IconAction`, or `ICON_BUTTON_CLASS`): 28px, mute, `panel-2` and ivory on hover, while pressed or while its menu is open. Always a `title` and an `aria-label` (the component takes one `label` for both).
 - **One focus ring** (`FOCUS_RING`): 1.5px brass, 2px off the control.
@@ -200,7 +202,7 @@ Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on 
 <SegmentedControl ariaLabel="Tab width" size="sm" value={w} onChange={setW}
                   options={[{ value: "2", label: "2" }, { value: "4", label: "4" }]} />
 ```
-Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
+Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. `fill` stretches 5+ options across the width (or two across a narrow column: the Review navigator's head). An option may carry its own `ariaLabel` (an icon-only segment, or a label with a count that sheds) and its own `tour` id, and its `label` may be a node (Review's `Since base` with its shedding count). Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
 
 ### Eyebrow label (retiring)
 ```tsx
@@ -573,7 +575,7 @@ Four rules generalise:
 
 A dot-for-label swap (the retired header ladder's last rung) is §9's "a state shown by a dot does not also get a label" applied to width rather than to taste: both are mounted, and the ladder animates their widths so exactly one is visible.
 
-**Shedding controls into "More" (2026-11-01; born in the Review toolbar).** When the shed atoms are *controls* rather than meta, a tooltip can't hold them — so the rung that sheds them is paired with an inverse rung: a `MoreHorizontal` button that grows in (same animated width) only once they are gone, opening a `.octo-menu-enter` menu with the same controls. The Review toolbar (`.octo-reviewbar`) sheds Inline/Side-by-side, ±WS and Tests together at ≤ 600px; its floor is Diff/Editor, AI and Accept all. Popovers belonging to shed controls anchor to the band, never to the rung, whose `overflow: hidden` would clip them.
+**Shedding controls into "More" (2026-11-01; born in the Review toolbar).** When the shed atoms are *controls* rather than meta, a tooltip can't hold them — so the rung that sheds them is paired with an inverse rung: a `MoreHorizontal` button that grows in (same animated width) only once they are gone, opening a `.octo-menu-enter` menu with the same controls. The Review toolbar (`.octo-reviewbar`) sheds Side by side, Ignore whitespace, Tests and Commit history together at ≤ 600px; its floor is Diff/Editor, the diff's source, the review pass and Accept all. Popovers belonging to shed controls anchor to the band, never to the rung, whose `overflow: hidden` would clip them.
 
 **Shedding by measured width (2026-11-03; born in the Review status tail).** A fixed container breakpoint only works when the rungs have fixed widths. The Review tail's rungs hold counts ("changed", then "· +2 −1"; floor "2 files"), so `ReviewTail.tsx` measures each rung's natural width against the track's and sheds through `.octo-demote-shed` (`rungsToShed`). The motion is the same. This only works when the measured box is sized by its parent (a grid track) and never by the content it sheds, so shedding can't feed back into the measurement.
 
@@ -676,7 +678,7 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 **Mode canvases at a glance:**
 - **Talk** — chat timeline. Companion: Context + History.
 - **Run** — terminal panes, each under its caption; the session line heads the canvas. Companion: context · changes · mission.
-- **Review** — unified diff. Companion: how the change was built + branch & publish.
+- **Review** — the navigator and one card per file (see "Review mode — the canvas" below). Companion: ready to commit + how the change was built + branch & publish.
 - **Direct** — horizontal assembly-line track + focus pane. Companion: runs + logbook. The 4th mode is per-workspace and optional; the trinity is always present.
 
 Don't add chrome outside these surfaces. If a feature needs something new, propose extending the grammar in the spec — don't add it ad-hoc.
@@ -1237,6 +1239,17 @@ What they share, for any Companion section built after them:
 - **Brass in Run** is the context meter's fill and a link's arrow under the
   pointer. A file path keeps its file name whole (`MidTruncate`, the tail
   pinned to the name).
+
+### Review mode — the canvas (Atelier, refined, 2026-11-30, #1352)
+
+Spec §4.5. The navigator and the canvas sit on the window's ground, 12px apart; what you act on is a card.
+
+- **Navigator** (`ReviewSidebar`): 232px by default (200–640, the resize handle in the gap), folds to a 44px strip (folded by default on a narrow Review area). Head: the small segmented control filling the width (`Changes · N` / `Files`, each with its icon) and the fold icon (`PanelLeft`). The folded strip's open panel is raised on `panel` with `--lift-soft`, never brass. Changes: the conflict card when there is one, then "Staged" and "Unstaged" in the label voice (count in mono; the unstaged diff's `+N −M` at Unstaged's right; **Unstage all** as a quiet text action), 30px rows (stage box on the control edge, status letter in mono, never brass, the shortened mono path, Discard as an `X` icon on hover or focus). At the foot, the **commit card** (`panel`, `hairline-soft`, 12px, `--lift-soft`; `border-strong` while the focus is in it): the message in sans 13, then a bar on a `hairline-soft` top line with Draft (`PenLine` icon), Amend (checkbox) and the git menu (`⋯`). Under it the provenance switch row, then **Commit** as a split ink button (the chevron's menu: Commit and push), then Push (ghost) · Fetch · Pull (quiet), then Open a pull request (quiet). Files: "Files" in the label voice with the filter and show-ignored icons at its right.
+- **Toolbar**: one row on the ground, 10px above the diff. Diff / Editor and the diff's source are small segmented controls; the Markdown layout is a small segmented control of icons. At the right, icon buttons (Side by side, Ignore whitespace, Tests, Commit history), the review pass (`ScanSearch`), then **Accept all** as the raised casting at the end, next to the diff. Nothing in the toolbar spends brass.
+- **File card**: one per file, 12px apart; `overflow: clip` (never `hidden`, which would make it a scroll container and unstick the hunk headers). Header 40px: the status letter in an 18px `panel-2` square, the mono path (middle-truncated), the hunk count, then the fold chevron and **Mark as viewed** (a check icon, verdigris once viewed).
+- **Hunk header** (spec §3.10): 34px on `panel-2` between `hairline-soft` lines, sticky. The range in mono (`Lines 12–20`, both sides in its title), `+N` verdigris, `−N` rouge; then Why? (quiet, `CircleHelp`), Ask for a change (icon), Reject (quiet), Accept (ghost), at the small button size. The focused hunk: the sanctioned `⟶` in brass before the range and a 2px brass edge inside its left side. Code rows are 24px, mono 12. The Why? drawer opens under the header that asked, on `panel`.
+- **States**: *Empty*, a serif headline (26px), one sans line in sage, and a sans link with an arrow icon where one applies. *Loading*, a card with the label "Reading the diff…" and three static skeleton rows, fading in after 120ms; never a spinner. *Error*, the label "Couldn't read the diff" in rouge, one sentence, and a ghost **Read it again**.
+- The reject undo and the test output are cards under the diff; the review pass is a card over the diff's right side on `--lift-float`.
 
 ### Direct mode — canvas patterns
 

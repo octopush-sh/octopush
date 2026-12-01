@@ -44,7 +44,8 @@ describe("review source copy", () => {
     const ctx = { source: "working" as const, commitsAhead: 0, base: "main", workingCount: 0 };
     expect(emptyDiffCopy(0, ctx)).toMatchObject({
       title: "Nothing to review.",
-      body: expect.stringContaining("no commits since main"),
+      // Spec §4.5's copy (#1352).
+      body: "The working tree is clean, and there are no commits since main.",
       showCommitted: false,
     });
     expect(emptyDiffCopy(0, { ...ctx, commitsAhead: 2 })).toMatchObject({

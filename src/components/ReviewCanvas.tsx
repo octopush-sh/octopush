@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { ipc } from "../lib/ipc";
+import { tourId } from "../lib/tour/ids";
 import { pushToast } from "./Toasts";
 import { parseFullDiff } from "../lib/diffParser";
 import { revealDiffTarget } from "../lib/diffJump";
@@ -412,7 +413,7 @@ export function ReviewCanvas({
         pushToast({
           level: "info",
           title: "This hunk can't be reverted with whitespace ignored.",
-          body: "Turn off ±WS and try again. The files were left as they are.",
+          body: "Turn off Ignore whitespace and try again. The files were left as they are.",
         });
       } else {
         pushToast({ level: "error", title: "Couldn't reject hunk", body: String(e) });
@@ -457,7 +458,7 @@ export function ReviewCanvas({
     });
   }
   if (turn !== null) {
-    sourceOptions.push({ value: "turn", label: "This turn", title: turnTitle, tour: "review-diff-turn" });
+    sourceOptions.push({ value: "turn", label: "This turn", title: turnTitle, tour: tourId("review-diff-turn") });
   }
   const shownSource: ReviewSource = readOnly ? "committed" : turnView ? "turn" : "working";
 
@@ -503,7 +504,7 @@ export function ReviewCanvas({
             <SegmentedControl<ReviewSource>
               size="sm"
               ariaLabel="Diff source"
-              tour="review-diff-source"
+              tour={tourId("review-diff-source")}
               value={shownSource}
               onChange={(next) => onSourceChange?.(next)}
               options={sourceOptions}
@@ -693,7 +694,7 @@ export function ReviewCanvas({
                   variant="raised"
                   icon={Check}
                   onClick={handleAcceptAll}
-                  tour="review-accept-all"
+                  tour={tourId("review-accept-all")}
                   aria-label="Accept all changes"
                   title="Stage every change. Commit from the navigator."
                   className="ml-1"

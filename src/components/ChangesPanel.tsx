@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { ipc } from "../lib/ipc";
+import { tourId } from "../lib/tour/ids";
 import { canOpenPrFrom } from "../lib/prDraft";
 import type { LastCommit } from "../lib/ipc";
 import type { FileChange, GitStatus } from "../lib/types";
@@ -675,7 +676,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
         )}
 
         {/* Commit, as a split ink button: the chevron commits and pushes. */}
-        <div className="relative flex gap-px">
+        <div className="relative flex gap-px" data-tour="review-commit">
           <Button
             variant="ink"
             onClick={() => void handleCommitOrAmend()}
@@ -719,6 +720,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
             onClick={() => void handlePush()}
             disabledReason={pushing ? "Pushing…" : !canPush ? pushTitle : null}
             title={pushTitle}
+            aria-label={!hasUpstream ? "Publish branch" : ahead > 0 ? `Push ${ahead} commit${ahead !== 1 ? "s" : ""}` : "Push"}
           >
             {!hasUpstream ? "Publish branch" : "Push"}
             {ahead > 0 && <span className="font-mono text-[11px] text-octo-sage octo-tabular">{ahead}</span>}
@@ -738,6 +740,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
             onClick={() => runPull("ffOnly")}
             disabledReason={syncing ? "Syncing with the remote…" : behind === 0 ? "Nothing to pull from remote" : null}
             title={behind > 0 ? `Pull ${behind} commit${behind !== 1 ? "s" : ""} from remote` : "Pull from remote"}
+            aria-label={behind > 0 ? `Pull ${behind} commit${behind !== 1 ? "s" : ""}` : "Pull"}
           >
             Pull
             {behind > 0 && <span className="font-mono text-[11px] octo-tabular">{behind}</span>}
@@ -748,7 +751,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
           <Button
             variant="quiet"
             icon={GitPullRequest}
-            tour="review-open-pr"
+            tour={tourId("review-open-pr")}
             onClick={() => usePrStore.getState().openComposer(workspaceId)}
             title="Draft a title and description from the diff, then open the PR on GitHub (⌘⇧P)"
             className="octo-rise-in -ml-0.5"

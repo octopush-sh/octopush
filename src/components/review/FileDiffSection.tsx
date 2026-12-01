@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, ChevronRight } from "lucide-react";
 import { HunkRail } from "./HunkRail";
-import { FOCUS_RING, ICON_BUTTON_CLASS } from "../controls/Button";
+import { FOCUS_RING } from "../controls/Button";
 import { STATUS_LETTER, STATUS_WORD } from "../../lib/runChanges";
 import { DiffLines } from "./DiffLines";
 import { HunkCommentComposer, HunkCommentList } from "./HunkComments";
@@ -11,6 +11,11 @@ import { ipc } from "../../lib/ipc";
 import { diffGrammarReady, highlightFile, loadDiffGrammar } from "../../lib/diffSyntax";
 import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
 import { commentLocation, type CommentDraft, type ReviewComment } from "../../lib/reviewComments";
+
+/** The file header's icon buttons: the icon button's frame (28px, 6px,
+ *  `panel-2` under the pointer) with no pressed fill, since an open fold and
+ *  a viewed mark are states, not a held button. */
+const HEAD_ICON = `inline-flex h-7 w-7 flex-none items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 ${FOCUS_RING}`;
 
 /** Larger files are highlighted hunk by hunk, without the rest of the file. */
 const MAX_CONTEXT_BYTES = 1_000_000;
@@ -167,7 +172,7 @@ export function FileDiffSection({
           aria-label={collapsed ? "Expand file" : "Collapse file"}
           aria-expanded={!collapsed}
           title={collapsed ? "Expand file (Space)" : "Collapse file (Space)"}
-          className={`${ICON_BUTTON_CLASS} flex-none`}
+          className={`${HEAD_ICON} text-octo-mute hover:text-octo-ivory`}
         >
           <ChevronRight
             size={14}
@@ -185,10 +190,8 @@ export function FileDiffSection({
           aria-pressed={viewed}
           aria-label={viewed ? "Viewed" : "Mark as viewed"}
           title={viewed ? "Viewed. Click to mark as not viewed (v)" : "Mark as viewed (v)"}
-          // The icon button's frame, with its own ink: verdigris once viewed.
-          className={`inline-flex h-7 w-7 flex-none items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
-            viewed ? "text-octo-verdigris" : "text-octo-mute hover:text-octo-ivory"
-          }`}
+          // Verdigris once viewed: the check is the state, the word is in its name.
+          className={`${HEAD_ICON} ${viewed ? "text-octo-verdigris" : "text-octo-mute hover:text-octo-ivory"}`}
         >
           <Check size={15} aria-hidden />
         </button>
@@ -197,12 +200,14 @@ export function FileDiffSection({
       {/* ── Collapsible content — grid-rows 0fr↔1fr idiom ──────────── */}
       <div
         data-collapsed={collapsed}
-        className="grid transition-[grid-template-rows] duration-[var(--dur-standard)]"
+        className="grid grid-cols-[minmax(0,1fr)] transition-[grid-template-rows] duration-[var(--dur-standard)]"
         style={{ gridTemplateRows: collapsed ? "0fr" : "1fr" }}
       >
         {/* `overflow-clip` for the same reason as the card: the fold clips,
-            and the hunk headers inside still stick. */}
-        <div className="min-h-0 overflow-clip">
+            and the hunk headers inside still stick. Clip makes no scroll
+            container, so `min-w-0` keeps a long code line from widening the
+            column (the rows scroll sideways inside their own `pre`). */}
+        <div className="min-h-0 min-w-0 overflow-clip">
           {file.hunks.map((hunk, i) => {
             const range = fmtRange(hunk.header);
             return (
@@ -289,6 +294,6 @@ export function fmtRange(header: string): { label: string; title: string } {
       ? `New lines ${newSide.text}`
       : newSide.n === 0
         ? `Removed lines ${oldSide.text}`
-        : `Lines ${oldSide.text} before, ${newSide.text} after`;
+        : `${word(oldSide)} before, ${newSide.text} after`;
   return { label, title };
 }
