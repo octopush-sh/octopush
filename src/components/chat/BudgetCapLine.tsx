@@ -1,5 +1,6 @@
 import { capSentence, type CapStanding } from "../../lib/budgetCaps";
 import { formatUsd } from "../../lib/cost";
+import { Button } from "../controls/Button";
 
 interface Props {
   /** The cap that blocks; `null` when the backend named one Talk can't read. */
@@ -14,15 +15,15 @@ interface Props {
 /**
  * The quiet line beside the Composer while a budget cap blocks Talk (#1309):
  * the scope and the amount that block, "Raise the cap" and "Send this turn
- * anyway". Information, not an alarm: sage text, the one brass action, no
- * rouge and no card in the canvas.
+ * anyway". Information, not an alarm: sage text, two quiet buttons (Atelier,
+ * refined, #1352), no rouge and no card in the canvas.
  */
 export function BudgetCapLine({ cap, armed, onRaise, onSendAnyway }: Props) {
   return (
     <div
       role="status"
       data-tour="talk-budget-cap"
-      className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1 pb-2 text-[12px] text-octo-sage"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pb-2 text-[12.5px] text-octo-sage"
     >
       <span
         className="min-w-0"
@@ -30,26 +31,18 @@ export function BudgetCapLine({ cap, armed, onRaise, onSendAnyway }: Props) {
       >
         {cap ? capSentence(cap) : "A budget cap is spent."}
       </span>
-      <span className="ml-auto flex items-baseline gap-3">
+      <span className="ml-auto flex items-center gap-1">
         {onRaise && (
-          <button
-            type="button"
-            onClick={onRaise}
-            className="rounded font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
+          <Button variant="quiet" onClick={onRaise}>
             Raise the cap
-          </button>
+          </Button>
         )}
         {armed ? (
-          <span className="font-mono text-[10px] text-octo-mute">your next turn sends anyway</span>
+          <span className="px-2.5 text-[12px] text-octo-mute">Your next turn sends anyway.</span>
         ) : (
-          <button
-            type="button"
-            onClick={onSendAnyway}
-            className="rounded font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
+          <Button variant="quiet" onClick={onSendAnyway}>
             Send this turn anyway
-          </button>
+          </Button>
         )}
       </span>
     </div>
