@@ -1,3 +1,4 @@
+import { tourId } from "../lib/tour/ids";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, Lock } from "lucide-react";
 import { OverlayRoom, RoomClose } from "./primitives/OverlayRoom";
@@ -318,7 +319,7 @@ function Upsell({ onUpgrade }: { onUpgrade: () => void }) {
         time, spend, and savings across a whole project or your entire studio, in one view, with
         export.
       </p>
-      <Button variant="ink" onClick={onUpgrade} tour="logbook-upsell-cta" className="mt-2">
+      <Button variant="ink" onClick={onUpgrade} tour={tourId("logbook-upsell-cta")} className="mt-2">
         Open the full logbook with Pro
       </Button>
     </div>

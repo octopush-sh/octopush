@@ -1,3 +1,4 @@
+import { tourId } from "../lib/tour/ids";
 import { useEffect, useRef, useState } from "react";
 import { ModalShell } from "./ModalShell";
 import { Button, FOCUS_RING, buttonClass } from "./controls/Button";
@@ -465,7 +466,7 @@ export function OpenItDialog({
             {outcome ? "Close" : "Not now"}
           </Button>
           {runnable && (
-            <Button ref={confirm} variant="ink" tour="open-it-begin" disabled={busy} onClick={() => void begin()}>
+            <Button ref={confirm} variant="ink" tour={tourId("open-it-begin")} disabled={busy} onClick={() => void begin()}>
               {outcome ? "Again" : ctaFor(recipe!.kind)}
             </Button>
           )}

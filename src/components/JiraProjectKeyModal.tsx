@@ -1,3 +1,4 @@
+import { tourId } from "../lib/tour/ids";
 import { useEffect, useRef, useState } from "react";
 import { ModalShell } from "./ModalShell";
 import { Button } from "./controls/Button";
@@ -74,7 +75,7 @@ export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave
             <div className="mb-4">
               <SegmentedControl
                 ariaLabel="Tracker"
-                tour="project-issue-tracker"
+                tour={tourId("project-issue-tracker")}
                 value={choice}
                 onChange={setChoice}
                 options={CHOICES.map((c) => ({ value: c.id, label: c.label }))}

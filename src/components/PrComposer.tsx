@@ -10,6 +10,7 @@
  * commits are pushed first, then `gh pr create` runs with the body in a file.
  */
 
+import { tourId } from "../lib/tour/ids";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { GitBranch, Loader2, PenLine } from "lucide-react";
 import { ipc } from "../lib/ipc";
@@ -364,7 +365,7 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
           {phase.kind === "ready" && (
             <Button
               variant="ink"
-              tour="pr-composer-create"
+              tour={tourId("pr-composer-create")}
               onClick={() => void handleCreate()}
               disabled={!canCreate}
             >

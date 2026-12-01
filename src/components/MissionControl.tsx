@@ -823,7 +823,7 @@ function AskPanel({
               <Button
                 variant="ink"
                 size="sm"
-                tour="mission-control-ask-accept"
+                tour={tourId("mission-control-ask-accept")}
                 onClick={accept}
                 disabled={sending}
                 title="Answer every question with the crew's recommended default"

@@ -11,6 +11,7 @@
  * A rewind that stops part-way keeps the dialog open with the reason and
  * its own "Undo the rewind".
  */
+import { tourId } from "../../lib/tour/ids";
 import { useEffect, useState } from "react";
 import { History } from "lucide-react";
 import { ModalShell } from "../ModalShell";
@@ -213,14 +214,14 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
             {stopped ? "Close" : "Cancel"}
           </Button>
           {stopped?.canUndo && (
-            <Button variant="ghost" disabled={busy} tour="talk-rewind-undo" onClick={() => void undoStopped()}>
+            <Button variant="ghost" disabled={busy} tour={tourId("talk-rewind-undo")} onClick={() => void undoStopped()}>
               Undo the rewind
             </Button>
           )}
           <Button variant="ghost" disabled={disabled} onClick={() => void confirm(true)}>
             Rewind and fork from here
           </Button>
-          <Button variant="ink" autoFocus disabled={disabled} tour="talk-rewind-confirm" onClick={() => void confirm(false)}>
+          <Button variant="ink" autoFocus disabled={disabled} tour={tourId("talk-rewind-confirm")} onClick={() => void confirm(false)}>
             Rewind the files
           </Button>
         </div>

@@ -2,6 +2,7 @@
 // demand from the palette / Settings › About). Tips come from the bundled
 // changesets (lib/whatsNew.ts); "Show me" hands over to the guided tour. A
 // long upgrade opens on a digest page first (DigestPage).
+import { tourId } from "../lib/tour/ids";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pause, Play } from "lucide-react";
 import { ModalShell } from "./ModalShell";
@@ -190,13 +191,13 @@ function DigestPage({ tips, since }: { tips: Tip[]; since: string | null }) {
       <SheetFoot>
         <Button
           variant="quiet"
-          tour="whats-new-digest-changelog"
+          tour={tourId("whats-new-digest-changelog")}
           onClick={() => void ipc.openFileInSystem(CHANGELOG_URL).catch(() => {})}
           title="Every release's notes, in the browser"
         >
           Read the changelog
         </Button>
-        <Button variant="ink" autoFocus tour="whats-new-digest-walk" onClick={next} title="One tip per page (→)">
+        <Button variant="ink" autoFocus tour={tourId("whats-new-digest-walk")} onClick={next} title="One tip per page (→)">
           Walk through them
         </Button>
       </SheetFoot>

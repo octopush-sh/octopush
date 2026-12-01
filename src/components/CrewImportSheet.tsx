@@ -1,3 +1,4 @@
+import { tourId } from "../lib/tour/ids";
 import { useEffect, useMemo, useState } from "react";
 import { FileUp } from "lucide-react";
 import { ipc, type CrewPreview } from "../lib/ipc";
@@ -325,7 +326,7 @@ export function CrewImportSheet({ text, origin }: { text: string; origin: string
           <Button variant="quiet" onClick={close}>
             Cancel
           </Button>
-          <Button variant="ink" tour="crew-import-add" disabled={!preview?.ok || saving} onClick={() => void add()}>
+          <Button variant="ink" tour={tourId("crew-import-add")} disabled={!preview?.ok || saving} onClick={() => void add()}>
             Add this crew to my library
           </Button>
         </SheetFoot>
