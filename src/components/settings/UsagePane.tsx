@@ -101,7 +101,7 @@ const TOKENS_NOTE_CLASS = "mt-2 text-[12px] leading-[1.5] text-octo-mute";
 /** A quiet sans text link inside a sentence (Price them now). */
 const INLINE_LINK = `rounded-control text-[12.5px] font-medium text-octo-ivory underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:underline disabled:opacity-50 ${FOCUS_RING}`;
 /** A date field in the period bar. */
-const DATE_FIELD = `h-7 ${ROW_INPUT} py-0 font-mono text-[11.5px]`;
+const DATE_FIELD = `h-7 ${ROW_INPUT} font-mono text-[11.5px]`;
 const TOKENS_NOTE =
   "Cache hit is cache read over all prompt tokens (input + cache read + cache write). A write is a miss: it is billed at a premium and only pays off when a later call reads it.";
 const TOKEN_ROWS = ["Input, uncached", "Cache read", "Cache write", "Output"];

@@ -463,7 +463,7 @@ function RoutineEditor({
                   value={draft.dailyTime}
                   onChange={(e) => set("dailyTime", e.target.value)}
                   aria-label="Daily time"
-                  className={`h-8 ${ROW_INPUT} py-0 font-mono text-[12px]`}
+                  className={`h-8 ${ROW_INPUT} font-mono text-[12px]`}
                 />
               )}
               {draft.scheduleKind === "interval" && (
@@ -474,7 +474,7 @@ function RoutineEditor({
                     value={draft.intervalValue}
                     onChange={(e) => set("intervalValue", e.target.value)}
                     aria-label="Interval amount"
-                    className={`h-8 w-16 ${ROW_INPUT} py-0 font-mono text-[12px]`}
+                    className={`h-8 w-16 ${ROW_INPUT} font-mono text-[12px]`}
                   />
                   <Segmented
                     ariaLabel="Interval unit"
@@ -737,7 +737,7 @@ function RecurringBuilder({
     : [...STEP_OPTIONS, { value: draft.recurStepMin, label: `${draft.recurStepMin} min` }];
 
   const timeInput =
-    `h-8 ${ROW_INPUT} py-0 font-mono text-[12px]`;
+    `h-8 ${ROW_INPUT} font-mono text-[12px]`;
   // Local calendar date (not UTC) so a user at a negative offset can still pick
   // their own "today" for a one-shot.
   const now = new Date();

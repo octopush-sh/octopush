@@ -22,7 +22,7 @@ import { DIALOG_LABEL, ROW_INPUT } from "./shared";
 
 // Atelier, refined (#1352): fields on `border-strong`, sans labels, the spec's
 // icon button and button castings, a sans disclosure.
-export const inputClass = `w-full ${ROW_INPUT} font-mono text-[12px]`;
+export const inputClass = `w-full ${ROW_INPUT} py-1.5 font-mono text-[12px]`;
 const labelClass = DIALOG_LABEL;
 export const iconButtonClass = `inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`;
 const ghostButtonClass = `${buttonClass("ghost")} disabled:cursor-not-allowed disabled:opacity-45`;

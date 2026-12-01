@@ -59,6 +59,27 @@ describe("AboutPane — update channel", () => {
     expect(screen.getByRole("radio", { name: "Beta" })).toHaveAttribute("aria-checked", "true");
   });
 
+  it("arrowing across the update channel neither saves it nor starts a check; Enter or a click does", async () => {
+    render(<AboutPane />);
+    await waitFor(() => expect(useUpdaterStore.getState().phase).not.toBe("checking"));
+    ipcMock.updaterCheck.mockClear();
+    ipcMock.setUpdateChannel.mockClear();
+    const stable = screen.getByRole("radio", { name: "Stable" });
+    const beta = screen.getByRole("radio", { name: "Beta" });
+    const group = screen.getByRole("radiogroup", { name: "Update channel" });
+    stable.focus();
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(beta).toHaveFocus();
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    fireEvent.keyDown(group, { key: "End" });
+    expect(ipcMock.setUpdateChannel).not.toHaveBeenCalled();
+    expect(ipcMock.updaterCheck).not.toHaveBeenCalled();
+    expect(stable).toHaveAttribute("aria-checked", "true");
+    // Choosing is a click (Enter and Space click a focused button).
+    fireEvent.click(beta);
+    await waitFor(() => expect(ipcMock.setUpdateChannel).toHaveBeenCalledWith("beta"));
+  });
+
   it("renders an available update's notes as Markdown", () => {
     useUpdaterStore.setState({
       phase: "available",
