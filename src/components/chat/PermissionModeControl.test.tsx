@@ -26,8 +26,8 @@ beforeEach(() => {
 
 const labels = (menu: HTMLElement) =>
   within(menu)
-    .getAllByRole("menuitemradio")
-    .map((item) => `${item.querySelector(".font-serif")?.textContent}:${item.getAttribute("aria-checked")}`);
+    .getAllByRole("radio")
+    .map((item) => `${item.querySelector("[data-option-label]")?.textContent}:${item.getAttribute("aria-checked")}`);
 
 describe("PermissionModeControl", () => {
   it("shows the mode the turns run in, and its menu sets another (#1231)", async () => {
@@ -37,22 +37,28 @@ describe("PermissionModeControl", () => {
     expect(chip.getAttribute("title")).toContain("⌘⌥P switches to Plan only (with the focus in the composer)");
 
     fireEvent.click(chip);
-    const menu = screen.getByRole("menu", { name: "Permission mode" });
+    // A selector (#1352): the modes in a popover named by its key, each a
+    // radio with one line of help, the current one checked and focused.
+    const menu = screen.getByRole("dialog", { name: "Permission mode" });
     expect(labels(menu)).toEqual(["Plan only:false", "Ask first:false", "Edit freely:true"]);
-    const items = within(menu).getAllByRole("menuitemradio");
+    const items = within(menu).getAllByRole("radio");
+    expect(within(menu).getByText("Asks before each change.")).toBeInTheDocument();
+    expect(items[1].getAttribute("title")).toContain("Each change waits for your OK");
     expect(document.activeElement).toBe(items[2]);
-    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    // The arrows move and wrap; they never choose.
+    fireEvent.keyDown(items[2], { key: "ArrowDown" });
     expect(document.activeElement).toBe(items[0]);
+    expect(ipcMock.setThreadPermissionMode).not.toHaveBeenCalled();
 
     fireEvent.click(items[1]);
-    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("button", { name: "Permission mode: Ask first" })).toBeInTheDocument();
     await waitFor(() => expect(ipcMock.setThreadPermissionMode).toHaveBeenCalledWith("t1", "ask"));
 
-    // Esc closes the menu and hands the focus back, choosing nothing.
+    // Esc closes the popover and hands the focus back, choosing nothing.
     fireEvent.click(screen.getByRole("button", { name: "Permission mode: Ask first" }));
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Permission mode: Ask first" }));
     expect(ipcMock.setThreadPermissionMode).toHaveBeenCalledTimes(1);
   });
@@ -64,7 +70,7 @@ describe("PermissionModeControl", () => {
     expect(chip).toHaveAttribute("aria-disabled", "true");
     expect(chip.getAttribute("title")).toContain("can't be changed");
     fireEvent.click(chip);
-    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
     await act(() => usePermissionModeStore.getState().cycle("t1"));
     await act(() => usePermissionModeStore.getState().set("t1", "edit"));
     expect(ipcMock.setThreadPermissionMode).not.toHaveBeenCalled();
@@ -76,7 +82,7 @@ describe("PermissionModeControl", () => {
     const chip = await screen.findByRole("button", { name: /^Permission mode: Plan only\. This workspace's mission is read-only/ });
     expect(chip).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(chip);
-    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
     await act(() => usePermissionModeStore.getState().cycle("t1"));
     expect(ipcMock.setThreadPermissionMode).not.toHaveBeenCalled();
   });

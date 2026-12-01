@@ -1,5 +1,6 @@
+import { buttonClass, FOCUS_RING } from "../controls/Button";
 import { useEffect, useState } from "react";
-import { FileDiff, History } from "lucide-react";
+import { FileDiff, History, ArrowRight } from "lucide-react";
 import { ipc } from "../../lib/ipc";
 import { navigate } from "../../lib/tour/surfaces";
 import { turnChangesNames, turnChangesSummary, turnLabel, type TurnChange } from "../../lib/turnChanges";
@@ -66,12 +67,12 @@ export function TurnChanges({
     <div
       data-tour="talk-turn-changes"
       data-testid="talk-turn-changes"
-      className="octo-rise-in -mt-3 flex min-w-0 items-center gap-2 rounded-md border border-octo-hairline bg-octo-panel px-3 py-1.5"
+      className="octo-rise-in -mt-3 flex min-w-0 items-center gap-2 rounded-control border border-octo-hairline-soft bg-octo-panel py-1 pl-3 pr-1 shadow-[var(--lift-soft)]"
     >
       <span title="Files this turn changed" className="flex shrink-0">
         <FileDiff size={13} className="text-octo-mute" aria-hidden />
       </span>
-      <span className="shrink-0 whitespace-nowrap font-mono text-[10px] uppercase tracking-[0.15em] text-octo-sage octo-tabular">
+      <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-octo-sage octo-tabular">
         {turnChangesSummary(changes)}
       </span>
       <span title={changes.map((c) => c.path).join("\n")} className="flex min-w-0 flex-1 font-mono text-[11px] text-octo-mute">
@@ -82,9 +83,10 @@ export function TurnChanges({
         onClick={review}
         data-tour="talk-turn-changes-review"
         title="Open this turn's diff in Review"
-        className="shrink-0 whitespace-nowrap rounded font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className={buttonClass("quiet")}
       >
         Review these changes
+        <ArrowRight size={14} aria-hidden className="text-octo-mute" />
       </button>
       {onRewind && (
         <button
@@ -93,9 +95,9 @@ export function TurnChanges({
           disabled={disabled}
           aria-label="Rewind files to here"
           title="Rewind files to here"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:cursor-not-allowed disabled:opacity-30"
+          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory disabled:cursor-not-allowed disabled:opacity-30 ${FOCUS_RING}`}
         >
-          <History size={12} aria-hidden />
+          <History size={13} aria-hidden />
         </button>
       )}
     </div>

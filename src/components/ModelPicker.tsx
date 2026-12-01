@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { clsx } from "clsx";
+import { Check, ChevronDown, Cpu } from "lucide-react";
 import { ipc } from "../lib/ipc";
+import { LIFTED_GROUND } from "../lib/menuStyles";
+import { factTriggerClass } from "./genesis/Fact";
 import type { ModelInfo } from "../lib/types";
 import { AUTO_MODEL } from "../lib/policy";
 import { formatContextTokens, formatUsd } from "../lib/cost";
@@ -64,6 +67,16 @@ interface Props {
   /** Offer **Auto** (the economy director) above the models: the strong tier
    *  decides, tiered sub-agents do the legwork. Talk's composer only. */
   autoOption?: boolean;
+  /** How the closed picker reads. `chip` (the default) is the framed mono
+   *  chip; `fact` is the composer bar's selector (Atelier, refined, #1352,
+   *  spec §3.2): `Cpu`, the model's name in sans, a chevron, and the list
+   *  headed by the label "Model". */
+  variant?: "chip" | "fact";
+  /** The Mac is offline (Talk's composer): the local models come first,
+   *  since only they can answer (spec §4.3). */
+  offline?: boolean;
+  /** The trigger's `data-tour` id. */
+  tour?: string;
 }
 
 export function ModelPicker({
@@ -71,6 +84,9 @@ export function ModelPicker({
   onSelectModel,
   allowedProviders,
   autoOption = false,
+  variant = "chip",
+  offline = false,
+  tour,
 }: Props) {
   // Shared catalog — a model saved in Settings · Models shows up here live.
   const catalog = useProvidersStore((s) => s.providers);
@@ -209,6 +225,16 @@ export function ModelPicker({
     if (allowedProviders) result = result.filter((p) => allowedProviders.includes(p.name));
     return result;
   }, [providers, localOnly, allowedProviders]);
+  // Offline, the models on this Mac lead the list, above the pinned
+  // sections: they are the only ones that can answer.
+  const localFirst = useMemo(
+    () => (offline ? visibleProviders.filter((p) => p.local) : []),
+    [offline, visibleProviders],
+  );
+  const restProviders = useMemo(
+    () => (offline ? visibleProviders.filter((p) => !p.local) : visibleProviders),
+    [offline, visibleProviders],
+  );
 
   function handleSelect(modelId: string) {
     onSelectModel(modelId);
@@ -228,6 +254,15 @@ export function ModelPicker({
     document.addEventListener("pointerdown", handlePointerDown);
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [open]);
+
+  // Tabbing away from the picker closes it, so one popover is open at a
+  // time from the keyboard too (focus inside the list keeps it open).
+  const closeOnFocusOut = (e: React.FocusEvent) => {
+    const next = e.relatedTarget;
+    if (!(next instanceof Node)) return;
+    if (containerRef.current?.contains(next) || panelRef.current?.contains(next)) return;
+    setOpen(false);
+  };
 
   // Close on Escape
   useEffect(() => {
@@ -274,7 +309,28 @@ export function ModelPicker({
 
   return (
     <div ref={containerRef} className="relative flex items-center gap-2">
-      {/* Chip button */}
+      {variant === "fact" ? (
+        <button
+          ref={buttonRef}
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          onBlur={closeOnFocusOut}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-label={`Model: ${activeInfo.displayName}`}
+          title={`Model: ${activeInfo.displayName}`}
+          data-tour={tour}
+          className={`min-w-0 ${factTriggerClass(open)}`}
+        >
+          <Cpu
+            size={14}
+            aria-hidden
+            className={`shrink-0 transition-colors duration-[var(--dur-quick)] ${open ? "text-octo-brass" : "text-octo-mute"}`}
+          />
+          <span className="min-w-0 max-w-[180px] truncate text-[12.5px] leading-[1.3] text-octo-ivory">{activeInfo.displayName}</span>
+          <ChevronDown size={11} aria-hidden className="-ml-0.5 shrink-0 text-octo-mute" />
+        </button>
+      ) : (
       <button
         ref={buttonRef}
         onClick={() => setOpen((v) => !v)}
@@ -300,6 +356,7 @@ export function ModelPicker({
           ▾
         </span>
       </button>
+      )}
 
       {/* Dropdown panel — rendered via a portal to document.body so it
           escapes any overflow-clipped or transform ancestors (e.g. the
@@ -311,7 +368,7 @@ export function ModelPicker({
             ref={panelRef}
             role="listbox"
             aria-label="Select model"
-            className="octo-menu-enter fixed z-[60] overflow-y-auto overflow-x-hidden rounded-lg border border-octo-hairline bg-octo-panel shadow-xl"
+            className={`octo-menu-enter fixed z-[60] overflow-y-auto overflow-x-hidden rounded-pop border border-octo-hairline ${LIFTED_GROUND}`}
             style={{
               left: pos.left,
               top: pos.top,
@@ -322,7 +379,7 @@ export function ModelPicker({
             }}
           >
             {providers.length === 0 ? (
-              <div className="px-4 py-3 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute">
+              <div className="px-4 py-3 text-[12.5px] text-octo-mute">
                 No models configured
               </div>
             ) : (
@@ -331,29 +388,36 @@ export function ModelPicker({
                     apply to the per-provider list at the bottom; pinned
                     sections (Recommended, Recents) are always shown so the
                     user doesn't lose access to their go-to picks. */}
-                <div className="flex items-center justify-end px-3 pb-1.5">
+                <div className="flex items-center justify-between gap-2 px-3 pb-1.5">
+                  {variant === "fact" ? <span className="octo-label leading-none">Model</span> : <span />}
                   <button
                     type="button"
                     onClick={() => setLocalOnly((v) => !v)}
                     aria-pressed={localOnly}
+                    title="Show only the models that run on this Mac"
                     className={clsx(
-                      "rounded-sm px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.25em] transition-colors",
+                      "rounded-control border px-1.5 py-0.5 text-[11.5px] font-medium transition-colors duration-[var(--dur-quick)]",
                       localOnly
-                        ? "text-octo-brass"
-                        : "text-octo-mute hover:text-octo-sage",
+                        ? "border-octo-hairline-soft bg-octo-panel-2 text-octo-ivory"
+                        : "border-transparent text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory",
                     )}
-                    style={
-                      localOnly
-                        ? {
-                            background: "var(--brass-ghost)",
-                            border: "1px solid var(--brass-dim)",
-                          }
-                        : { border: "1px solid var(--color-octo-hairline)" }
-                    }
                   >
                     Local only
                   </button>
                 </div>
+                {localFirst.length > 0 && (
+                  <>
+                    {localFirst.map((provider) => (
+                      <ProviderGroup
+                        key={`local-${provider.name}`}
+                        provider={provider}
+                        activeModel={activeModel}
+                        onSelect={handleSelect}
+                      />
+                    ))}
+                    <div className="mx-3 my-1.5 h-px bg-octo-hairline-soft" />
+                  </>
+                )}
 
                 {/* Auto — the economy director. Pinned above everything: the
                     policy is the default a cost-conscious Talk should start
@@ -366,27 +430,25 @@ export function ModelPicker({
                       data-testid="model-picker-auto"
                       onClick={() => handleSelect(AUTO_MODEL)}
                       className={clsx(
-                        "flex w-full flex-col gap-0.5 overflow-hidden px-3 py-1.5 text-left transition-colors",
-                        isAuto
-                          ? "border-l-2 bg-octo-brass/8 text-octo-brass"
-                          : "border-l-2 border-transparent text-octo-ivory hover:bg-octo-onyx/60",
+                        "flex w-full flex-col gap-0.5 overflow-hidden px-3 py-1.5 text-left text-octo-ivory transition-colors",
+                        isAuto ? "bg-octo-panel-2" : "hover:bg-octo-panel-2",
                       )}
-                      style={isAuto ? { borderLeftColor: "var(--color-octo-brass)" } : undefined}
                     >
                       <span className="flex w-full min-w-0 items-center gap-2">
                         <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: "var(--color-octo-brass)" }} />
-                        <span className="min-w-0 flex-1 truncate text-[12px]">Auto</span>
-                        <span className="shrink-0 font-mono text-[9px] text-octo-mute">
+                        <span className="min-w-0 flex-1 truncate text-[12.5px]">Auto</span>
+                        {isAuto && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
+                        <span className="shrink-0 font-mono text-[10px] text-octo-mute">
                           {strongName ? `director on ${strongName}` : "strong tier not mapped"}
                         </span>
                       </span>
-                      <span className="pl-3.5 font-serif text-[10px] leading-snug text-octo-sage">
+                      <span className="pl-3.5 text-[11.5px] leading-snug text-octo-sage">
                         {strongName
                           ? "The strong model decides with a lean context; tiered sub-agents do the reading, testing and reviewing."
                           : "Map the strong tier in Settings › Models to run the economy director."}
                       </span>
                     </button>
-                    <div className="mx-3 my-1.5 h-px bg-octo-hairline" />
+                    <div className="mx-3 my-1.5 h-px bg-octo-hairline-soft" />
                   </>
                 )}
 
@@ -395,7 +457,7 @@ export function ModelPicker({
                     matching model row. Always visible regardless of filters. */}
                 {recommendations.length > 0 && (
                   <>
-                    <div className="px-3 pb-1 pt-1.5 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
+                    <div className="octo-label px-3 pb-1 pt-1.5 leading-none">
                       Recommended
                     </div>
                     {recommendations.map(({ intent, entry }) => (
@@ -403,7 +465,7 @@ export function ModelPicker({
                         key={`rec-${intent}`}
                         className="flex items-center gap-1.5"
                       >
-                        <span className="w-[68px] shrink-0 pl-3 font-serif text-[10px] text-octo-sage">
+                        <span className="w-[68px] shrink-0 pl-3 text-[11px] text-octo-sage">
                           {intent}
                         </span>
                         <div className="flex-1">
@@ -416,7 +478,7 @@ export function ModelPicker({
                         </div>
                       </div>
                     ))}
-                    <div className="mx-3 my-1.5 h-px bg-octo-hairline" />
+                    <div className="mx-3 my-1.5 h-px bg-octo-hairline-soft" />
                   </>
                 )}
 
@@ -425,7 +487,7 @@ export function ModelPicker({
                     scanning every provider. */}
                 {recentEntries.length > 0 && (
                   <>
-                    <div className="px-3 pb-1 pt-1.5 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
+                    <div className="octo-label px-3 pb-1 pt-1.5 leading-none">
                       Recents
                     </div>
                     {recentEntries.map(({ model, providerName }) => (
@@ -437,38 +499,21 @@ export function ModelPicker({
                         onClick={() => handleSelect(model.id)}
                       />
                     ))}
-                    <div className="mx-3 my-1.5 h-px bg-octo-hairline" />
+                    <div className="mx-3 my-1.5 h-px bg-octo-hairline-soft" />
                   </>
                 )}
 
                 {visibleProviders.length === 0 ? (
-                  <div className="px-3 py-2 font-serif text-[11px] text-octo-mute">
+                  <div className="px-3 py-2 text-[12px] text-octo-mute">
                     No models match the current filter.
                   </div>
                 ) : (
-                  visibleProviders.map((provider, idx) => (
+                  restProviders.map((provider, idx) => (
                     <div key={provider.name}>
                       {idx > 0 && (
-                        <div className="mx-3 my-1.5 h-px bg-octo-hairline" />
+                        <div className="mx-3 my-1.5 h-px bg-octo-hairline-soft" />
                       )}
-
-                      {/* Provider eyebrow */}
-                      <div className="px-3 pb-1 pt-1.5 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
-                        {provider.name === "ollama"
-                          ? "OLLAMA · local"
-                          : provider.name.toUpperCase()}
-                      </div>
-
-                      {/* Model rows */}
-                      {provider.models.map((model) => (
-                        <ModelRow
-                          key={model.id}
-                          model={model}
-                          providerName={provider.name}
-                          isActive={activeModel === model.id}
-                          onClick={() => handleSelect(model.id)}
-                        />
-                      ))}
+                      <ProviderGroup provider={provider} activeModel={activeModel} onSelect={handleSelect} />
                     </div>
                   ))
                 )}
@@ -515,12 +560,9 @@ function ModelRow({
       aria-selected={isActive}
       onClick={onClick}
       className={clsx(
-        "flex w-full flex-col gap-0.5 overflow-hidden px-3 py-1.5 text-left transition-colors",
-        isActive
-          ? "border-l-2 bg-octo-brass/8 text-octo-brass"
-          : "border-l-2 border-transparent text-octo-ivory hover:bg-octo-onyx/60",
+        "flex w-full flex-col gap-0.5 overflow-hidden px-3 py-1.5 text-left text-octo-ivory transition-colors",
+        isActive ? "bg-octo-panel-2" : "hover:bg-octo-panel-2",
       )}
-      style={isActive ? { borderLeftColor: "var(--color-octo-brass)" } : undefined}
     >
       {/* Line 1 — dot · name (truncates) · cost/ctx (right) */}
       <span className="flex w-full min-w-0 items-center gap-2">
@@ -529,20 +571,18 @@ function ModelRow({
           className="h-1.5 w-1.5 shrink-0 rounded-full"
           style={{ backgroundColor: dot }}
         />
-        <span className="min-w-0 flex-1 truncate text-[12px]">{label}</span>
-        <span className="shrink-0 font-mono text-[9px] text-octo-mute">{meta}</span>
+        <span className="min-w-0 flex-1 truncate text-[12.5px]">{label}</span>
+        {isActive && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
+        <span className="shrink-0 font-mono text-[10px] text-octo-mute">{meta}</span>
       </span>
-      {/* Line 2 — curated tag pills, wrapping under the name. */}
+      {/* Line 2 — the curated tags, as data chips (Atelier, refined: no
+          pills, no brass), wrapping under the name. */}
       {model.tags && model.tags.length > 0 && (
         <span className="flex flex-wrap items-center gap-1 pl-3.5">
           {model.tags.map((tag) => (
             <span
               key={tag}
-              className="rounded-sm px-1.5 py-px font-serif text-[9px] leading-tight text-octo-brass/80"
-              style={{
-                background: "var(--brass-ghost)",
-                border: "1px solid var(--brass-dim)",
-              }}
+              className="rounded-control bg-octo-panel-2 px-1.5 py-px font-mono text-[10px] leading-tight text-octo-mute"
             >
               {tag}
             </span>
@@ -550,5 +590,34 @@ function ModelRow({
         </span>
       )}
     </button>
+  );
+}
+
+/** One provider's heading (in the label voice; its text stays the
+ *  provider's name in capitals) and its model rows. */
+function ProviderGroup({
+  provider,
+  activeModel,
+  onSelect,
+}: {
+  provider: { name: string; models: ModelInfo[] };
+  activeModel: string;
+  onSelect: (modelId: string) => void;
+}) {
+  return (
+    <>
+      <div className="octo-label px-3 pb-1 pt-1.5 leading-none">
+        {provider.name === "ollama" ? "OLLAMA · local" : provider.name.toUpperCase()}
+      </div>
+      {provider.models.map((model) => (
+        <ModelRow
+          key={model.id}
+          model={model}
+          providerName={provider.name}
+          isActive={activeModel === model.id}
+          onClick={() => onSelect(model.id)}
+        />
+      ))}
+    </>
   );
 }
