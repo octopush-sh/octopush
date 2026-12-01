@@ -67,6 +67,35 @@ describe("WorkspaceCustomizeMenu", () => {
     expect(onSubmit).toHaveBeenCalledWith("§", null);
   });
 
+  it("presses no swatch for an untinted item, and the item's own tint for a tinted one", () => {
+    const { rerender } = render(<WorkspaceCustomizeMenu {...defaults()} initialTint={null} />);
+    expect(screen.queryAllByRole("button", { pressed: true })).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "brass" })).toHaveAttribute("aria-pressed", "false");
+    rerender(<WorkspaceCustomizeMenu {...defaults()} initialTint="rouge" />);
+    expect(screen.getByRole("button", { name: "rouge" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "brass" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("saves brass when brass is chosen on an untinted item (it is a real choice, #1352)", () => {
+    const onSubmit = vi.fn();
+    render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "brass" }));
+    expect(screen.getByRole("button", { name: "brass" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenCalledWith(null, "brass");
+  });
+
+  it("leaves an untinted item untinted when no tint is picked, and keeps a chosen tint as it is", () => {
+    const onSubmit = vi.fn();
+    const { unmount } = render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint={null} />);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenLastCalledWith(null, null);
+    unmount();
+    render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint="lavender" />);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenLastCalledWith(null, "lavender");
+  });
+
   it("calls onCancel when the cancel button is clicked", () => {
     const onCancel = vi.fn();
     render(<WorkspaceCustomizeMenu {...defaults()} onCancel={onCancel} />);

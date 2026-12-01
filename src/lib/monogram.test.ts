@@ -41,9 +41,16 @@ describe("monogram resolution", () => {
     expect(m.isCustom).toBe(true);
   });
 
-  it("defaults tint to brass when not set", () => {
+  it("has no tint when none is set: no default hue, an untinted glyph is mute (#1352)", () => {
     const m = resolveMonogram(makeWorkspace({ tint: null }));
+    expect(m.tint).toBeNull();
+    expect(m.isCustom).toBe(false);
+  });
+
+  it("keeps brass when the user chose it", () => {
+    const m = resolveMonogram(makeWorkspace({ tint: "brass" }));
     expect(m.tint).toBe("brass");
+    expect(m.isCustom).toBe(true);
   });
 
   it("uses the custom tint when set", () => {

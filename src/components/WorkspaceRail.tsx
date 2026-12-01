@@ -392,7 +392,13 @@ export function WorkspaceRail({
   // Recently closed: its drawer and the foot's button that opens it, in the
   // expanded rail and only while something is closed.
   const [closedOpen, setClosedOpen] = useState(false);
-  const showClosed = !isCollapsed && !!onReopenProject && (closedProjects?.length ?? 0) > 0;
+  const closedCount = closedProjects?.length ?? 0;
+  const showClosed = !isCollapsed && !!onReopenProject && closedCount > 0;
+  // Once nothing is closed the drawer lets go, so the next close shows the
+  // button folded instead of the drawer reopening by itself.
+  useEffect(() => {
+    if (closedCount === 0) setClosedOpen(false);
+  }, [closedCount]);
   const runStateByWs = useRunsStore(useShallow((s) => runStatesByWs(s.runsByWs)));
   const mergedPrByWs = useWorkspaceStore((s) => s.mergedPrByWs);
   // Every mission's state, on the fleet chip's terms (`missionState`), and
@@ -1335,7 +1341,10 @@ function RailDragGhost({
   const mono = resolveMonogram(ws);
   return (
     <div className={box}>
-      <span className="font-mono text-[11px] leading-none" style={{ color: TINTS[mono.tint]?.accent }}>
+      <span
+        className="font-mono text-[11px] leading-none"
+        style={{ color: mono.tint ? TINTS[mono.tint].accent : "var(--color-octo-mute)" }}
+      >
         {mono.glyph}
       </span>
       <span className="truncate text-[13px] text-octo-ivory">{ws.name || "Mission"}</span>
@@ -1979,7 +1988,7 @@ function WorkspaceRow({
   let tint: { accent: string; bg: string } | undefined;
   try {
     mono = resolveMonogram(workspace);
-    tint = TINTS[mono.tint];
+    tint = mono.tint ? TINTS[mono.tint] : undefined;
   } catch (e) {
     console.error("Error resolving monogram for workspace:", workspace.id, e);
     return null;
@@ -2086,7 +2095,7 @@ function WorkspaceRow({
         className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-control font-mono text-[11px] leading-none ${RAIL_PRIMARY} ${
           attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""
         }`}
-        style={{ color: tint?.accent || "var(--color-octo-sage)" }}
+        style={{ color: tint?.accent ?? "var(--color-octo-mute)" }}
       >
         {mono?.glyph || "?"}
       </button>
@@ -2541,7 +2550,7 @@ function CollapsedCell({
   let tint: { accent: string; bg: string } | undefined;
   try {
     mono = resolveMonogram(workspace);
-    tint = TINTS[mono.tint];
+    tint = mono.tint ? TINTS[mono.tint] : undefined;
   } catch (e) {
     console.error("Error resolving monogram for workspace:", workspace.id, e);
     return null;
@@ -2607,7 +2616,7 @@ function CollapsedCell({
           className={`flex h-6 w-6 items-center justify-center rounded-control font-mono text-[12px] leading-none ${
             attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""
           }`}
-          style={{ color: tint?.accent || "var(--color-octo-sage)" }}
+          style={{ color: tint?.accent ?? "var(--color-octo-mute)" }}
         >
           {mono?.glyph || "?"}
         </span>

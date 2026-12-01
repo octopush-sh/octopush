@@ -217,9 +217,9 @@ describe("mission group: the folder signature", () => {
 
   it("never recolours a member's monogram", () => {
     render(<Rail />);
-    // Its own tint, not the group's rouge; the default brass when it has none.
+    // Its own tint, not the group's rouge; mute ink when it has none (#1352).
     expect(glyph("fix-parser")).toHaveStyle({ color: TINTS.verdigris.accent });
-    expect(glyph("fix-codec")).toHaveStyle({ color: TINTS.brass.accent });
+    expect(glyph("fix-codec").style.color).toBe("var(--color-octo-mute)");
   });
 
   it("a mission whose group is unknown is a plain loose row", () => {
@@ -520,8 +520,8 @@ describe("mission group: the header menu", () => {
     expect(within(groupEl(REVIEWS.id)).getByTestId("rail-group-guide")).toHaveStyle({
       backgroundColor: TINTS.indigo.accent,
     });
-    // The member's monogram is untouched.
-    expect(glyph("review-billing")).toHaveStyle({ color: TINTS.brass.accent });
+    // The member's monogram is untouched (untinted: mute ink).
+    expect(glyph("review-billing").style.color).toBe("var(--color-octo-mute)");
 
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "No tint" }));
     expect(mockIpc.setGroupTint).toHaveBeenLastCalledWith(REVIEWS.id, null);
