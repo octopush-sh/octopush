@@ -370,11 +370,6 @@
   to   { opacity: 1; }
 }
 
-@keyframes keyfade-key {
-  from { opacity: 0; transform: translateY(6px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
 @keyframes keyfade-body {
   from { opacity: 0; }
   to   { opacity: 1; }
@@ -485,11 +480,6 @@
 /* Utility classes that wire keyframes to Phase 1 ease/dur variables. */
 .animate-keyfade-eyebrow {
   animation: keyfade-eyebrow 180ms ease-out forwards;
-  opacity: 0;
-}
-
-.animate-keyfade-key {
-  animation: keyfade-key var(--dur-standard) ease-out 80ms forwards;
   opacity: 0;
 }
 
@@ -952,7 +942,7 @@
   --estimate-chars: 22;   /* "≈ <$0.01 · 1.2M tokens" */
   display: inline-flex; align-items: center; justify-content: flex-end; flex: none;
   white-space: nowrap; overflow: hidden;
-  width: calc(var(--estimate-chars) * (1ch + 0.2em));
+  width: calc(var(--estimate-chars) * 1ch);
   transition: width var(--dur-standard) var(--ease-octo);
 }
 .octo-estimate-rung {

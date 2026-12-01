@@ -135,6 +135,7 @@ Current anchors:
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
 | `run-card` | Run, with a session: the terminal card (the session line in its head, the panes under their captions in its body) | `run/RunCard.tsx` |
 | `run-empty-open` | Run, with no session: the empty state's ink **Open terminal** | `run/RunEmptyState.tsx` |
+| `run-offline` | Run, only while offline: the line above the card, "You're offline. Sessions on this Mac keep working; …" | `run/RunCard.tsx` |
 | `run-terminal-ground` | The Run card's head, before the layout button: the terminal ground toggle (Moon / Sun) | `run/SessionLine.tsx` |
 | `run-session-line` · `run-session-cell` | The Run card's head: the session line (session cells, `+`, the layout button at the right end) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
 | `run-layout` · `run-layout-two` | Session line: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionLine.tsx` |
@@ -154,7 +155,7 @@ Current anchors:
 | `talk-turn-changes` · `talk-turn-changes-review` | Talk, under the answer of a finished turn that changed files: its changes row ("4 files changed · +38 −6" and the file names; a tour finds the first) · its "Review these changes" | `chat/TurnChanges.tsx` via `chat/ChatCanvas.tsx` |
 | `review-diff-turn` | Review toolbar, in the diff source control: the "This turn" segment (only once a Talk turn's "Review these changes" was used in the workspace) | `ReviewCanvas.tsx` |
 | `talk-turn-no-checkpoint` | Talk, on a message you sent whose checkpoint was skipped (in its hover/focus action row): the "This turn has no checkpoint" mark | `chat/ChatCanvas.tsx` |
-| `talk-turn-ask` | Talk: a message you sent, set on the panel surface with "— You" and the time (every such turn carries it; a tour finds the first) | `ChatMessage.tsx` |
+| `talk-turn-ask` | Talk: a message you sent, a `panel-2` block to the right with its actions and the time (every such turn carries it; a tour finds the first) | `ChatMessage.tsx` |
 | `talk-turn-context` | Talk, under a message you sent with `@` context: its row of chips, one per block, each opening the block as sent (only on such a message; a tour finds the first) | `chat/SentContext.tsx` |
 | `talk-work` · `talk-work-fold` | Talk: the model's work in a turn, its narration and tool calls on one hairline (only when a turn has some) · the summary row of a round of more than five calls (only when one has) | `chat/WorkBlock.tsx` |
 | `talk-crew-ending` | Talk crew card, on a finished sub-agent's row: its ending word (`stopped`, `turn limit`, `needs a decision`; only on a row that ended one of those ways; a tour finds the first) | `chat/CrewCard.tsx` |
@@ -164,9 +165,13 @@ Current anchors:
 | `talk-approval` | Talk: an approval card waiting on you for a command the agent flagged (focused only by a click, Tab or ⌘⌥A, never by itself; with it focused, ⌘↵ approves and Esc denies; only while one waits) | `chat/ApprovalCard.tsx` |
 | `talk-ask-first-approval` | Talk: an Ask first card waiting on you, a file change with its diff or a command that may write (only while one waits; never focused by itself) | `chat/ApprovalCard.tsx` |
 | `talk-approval-trust` | Talk: an MCP approval card's lasting answers, "Always allow this tool" and "Trust <server>" (only in Edit freely, on a tool not marked destructive, while the card waits) | `chat/ApprovalCard.tsx` |
+| `talk-composer` | Talk: the composer card (the draft and its bar) | `chat/Composer.tsx` |
 | `talk-composer-input` | Talk composer: the draft textarea | `chat/Composer.tsx` |
+| `talk-model` · `talk-effort` | Talk composer bar: the model selector (`Cpu`, the model's name, a chevron) · the effort selector (`Gauge`, Swift · Standard · Deep) | `ModelPicker.tsx` via `chat/Composer.tsx` · `chat/EffortSelector.tsx` |
+| `talk-attach` · `talk-send` · `talk-stop` | Talk composer bar: Attach an image · Send (the ink button; while no turn runs) · Stop (a ghost; while a turn runs) | `chat/Composer.tsx` |
+| `talk-offline` | Talk composer: the line above the card while the Mac is offline ("You're offline. Cloud models can't answer; a local model still can.") | `chat/Composer.tsx` |
 | `talk-budget-cap` | Talk composer: the budget line above the box (only while a cap covering the conversation is reached): the cap's scope and amount, "Raise the cap", "Send this turn anyway" | `chat/BudgetCapLine.tsx` via `chat/Composer.tsx` |
-| `talk-permission-mode` | Talk composer bar: the permission-mode chip (Plan only · Ask first · Edit freely; a lock while a read-only mission forces Plan only) | `chat/PermissionModeControl.tsx` |
+| `talk-permission-mode` | Talk composer bar: the permission-mode selector (Plan only · Ask first · Edit freely; a lock while a read-only mission forces Plan only) | `chat/PermissionModeControl.tsx` |
 | `talk-empty-starters` | Talk, in a conversation with no messages yet: the row of starters ("Review what changed" · "Ask about a file" · "Explain this workspace"), each filling the draft without sending | `chat/ChatCanvas.tsx` |
 | `talk-context-chip` | Talk composer, above the draft: the first context chip (a file, line range, folder, Run session or diff the draft's `@` tokens name; only while there is one) | `chat/ContextChips.tsx` |
 | `talk-mention-chats` · `talk-mention-symbols` | Talk composer, `@` popover: the Conversations group (the workspace's other conversations; only while one is listed) · the Definitions group (where the identifier typed is defined; only once the search found one) | `chat/MentionPopover.tsx` via `chat/Composer.tsx` |

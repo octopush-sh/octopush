@@ -3,7 +3,7 @@
  * line in its head, the captioned panes in its body, and the empty state
  * when the workspace has no session.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act, within } from "@testing-library/react";
 
 const mockIpc = {
@@ -101,6 +101,32 @@ describe("RunCard", () => {
     render(<RunCard workspaceId={WS} onOpenSwitcher={onOpenSwitcher} onOpenBeside={noop} />);
     fireEvent.click(screen.getByTestId("session-more"));
     expect(onOpenSwitcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("RunCard — offline (spec §4.2)", () => {
+  const setOnline = (v: boolean) => {
+    Object.defineProperty(navigator, "onLine", { configurable: true, get: () => v });
+    window.dispatchEvent(new Event(v ? "online" : "offline"));
+  };
+  afterEach(() => setOnline(true));
+
+  it("says what still works in one line above the card, only while offline", () => {
+    seed(["a"], ["a"]);
+    render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
+    const line = screen.getByTestId("run-offline");
+    expect(line).toHaveTextContent("You're offline. Sessions on this Mac keep working; agent CLIs can't reach their models.");
+    // Online, the line is folded away (the grid-rows reveal) and inert.
+    expect(line.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByTestId("run-card").contains(line)).toBe(false);
+
+    act(() => setOnline(false));
+    expect(line.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
+    expect(line).toHaveAttribute("role", "status");
+    expect(line).toHaveAttribute("data-tour", "run-offline");
+
+    act(() => setOnline(true));
+    expect(line.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
   });
 });
 

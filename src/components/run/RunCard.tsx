@@ -1,4 +1,7 @@
+import { WifiOff } from "lucide-react";
 import { tourId } from "../../lib/tour/ids";
+import { useOnline } from "../../hooks/useOnline";
+import { Reveal } from "../primitives/Reveal";
 import { SessionLine } from "./SessionLine";
 import { RunPanes } from "./RunPanes";
 
@@ -24,15 +27,29 @@ interface Props {
  *   card's bottom corners where they reach them (`paneCorners`).
  *
  * There is no prompt line under the terminal (owner, 2026-11-30): a PTY has
- * its own input.
+ * its own input. Offline, one line above the card says what still works
+ * (spec §4.2): sessions on this Mac do; agent CLIs can't reach their models.
  */
 export function RunCard({ workspaceId, onOpenSwitcher, onOpenBeside }: Props) {
+  const online = useOnline();
   return (
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col">
+    <Reveal open={!online} className="shrink-0">
+      <p
+        role="status"
+        data-testid="run-offline"
+        data-tour="run-offline"
+        className="m-0 flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
+      >
+        <WifiOff size={14} aria-hidden className="shrink-0 text-octo-warning" />
+        You're offline. Sessions on this Mac keep working; agent CLIs can't reach their models.
+      </p>
+    </Reveal>
     <section
       aria-label="Run"
       data-testid="run-card"
       data-tour={tourId("run-card")}
-      className="octo-fade-in flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden rounded-card border border-octo-border bg-octo-terminal-bg shadow-[var(--lift-soft)]"
+      className="octo-fade-in flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-card border border-octo-border bg-octo-terminal-bg shadow-[var(--lift-soft)]"
     >
       <div
         data-testid="run-card-head"
@@ -44,5 +61,6 @@ export function RunCard({ workspaceId, onOpenSwitcher, onOpenBeside }: Props) {
         <RunPanes workspaceId={workspaceId} onOpenBeside={onOpenBeside} />
       </div>
     </section>
+    </div>
   );
 }
