@@ -451,6 +451,132 @@ describe("ReviewCanvas Why? drawer", () => {
     expect(screen.queryByTestId("review-why-drawer")).toBeNull();
   });
 
+  // Review of #1381: the drawer outlived its hunk. Its state stayed set after
+  // the file left the diff or the view changed, so Escape stopped reaching
+  // More and the review pass, and the drawer came back unasked.
+  const TWO_HUNKS = `diff --git a/src/foo.ts b/src/foo.ts
+index abc1234..def5678 100644
+--- a/src/foo.ts
++++ b/src/foo.ts
+@@ -1,3 +1,3 @@
+ const a = 1;
+-const b = 2;
++const b = 20;
+ const c = 3;
+@@ -20,3 +20,3 @@
+ const t = 1;
+-const u = 2;
++const u = 21;
+ const v = 3;
+`;
+  // The same file once its first hunk was accepted: the second is now first.
+  const SECOND_ONLY = `diff --git a/src/foo.ts b/src/foo.ts
+index abc1234..def5678 100644
+--- a/src/foo.ts
++++ b/src/foo.ts
+@@ -20,3 +20,3 @@
+ const t = 1;
+-const u = 2;
++const u = 21;
+ const v = 3;
+`;
+  const OTHER_FILE = SAMPLE_DIFF.replaceAll("src/foo.ts", "src/bar.ts");
+
+  function canvas(overrides?: Partial<Parameters<typeof ReviewCanvas>[0]>) {
+    return (
+      <ReviewCanvas
+        workspaceId="ws-1"
+        workspacePath="/tmp/ws"
+        gitStatus={SAMPLE_GIT_STATUS}
+        gitDiff={SAMPLE_DIFF}
+        {...overrides}
+      />
+    );
+  }
+
+  async function openWhy(index = 0) {
+    const buttons = await waitFor(() => {
+      const found = screen.getAllByRole("button", { name: /why this change/i });
+      expect(found.length).toBeGreaterThan(index);
+      return found;
+    });
+    fireEvent.click(buttons[index]);
+    return screen.findByTestId("review-why-drawer");
+  }
+
+  function expectEscapeClosesMore() {
+    fireEvent.click(screen.getByRole("button", { name: /more view options/i }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  }
+
+  it("closes when its file leaves the diff, frees Escape, and doesn't come back with the file", async () => {
+    const { rerender } = render(canvas());
+    await openWhy();
+    rerender(canvas({ gitDiff: OTHER_FILE }));
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expectEscapeClosesMore();
+    rerender(canvas({ gitDiff: SAMPLE_DIFF }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes when its hunk leaves, and never opens under the hunk that takes its index", async () => {
+    const { rerender } = render(canvas({ gitDiff: TWO_HUNKS }));
+    await openWhy(0);
+    rerender(canvas({ gitDiff: SECOND_ONLY }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expect(screen.getByRole("button", { name: /why this change/i })).toHaveAttribute("aria-expanded", "false");
+    expectEscapeClosesMore();
+  });
+
+  it("follows its hunk when one above it leaves", async () => {
+    const { rerender } = render(canvas({ gitDiff: TWO_HUNKS }));
+    const before = await openWhy(1);
+    expect(before.previousElementSibling).toHaveTextContent("Lines 20–22");
+    rerender(canvas({ gitDiff: SECOND_ONLY }));
+    const drawer = await screen.findByTestId("review-why-drawer");
+    const why = screen.getByRole("button", { name: /why this change/i });
+    expect(why).toHaveAttribute("aria-expanded", "true");
+    expect(why.closest("[data-hunk-header]")!.nextElementSibling).toBe(drawer);
+    expect(drawer.previousElementSibling).toHaveTextContent("Lines 20–22");
+    // Still one tap to fold it, on the hunk where it now stands.
+    fireEvent.click(why);
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes on a switch to the editor, and the diff comes back without it", async () => {
+    render(canvas({ children: <div data-testid="editor-content">Editor here</div> }));
+    await openWhy();
+    fireEvent.click(screen.getByRole("radio", { name: /editor view/i }));
+    expect(screen.getByTestId("editor-content")).toBeInTheDocument();
+    expectEscapeClosesMore();
+    fireEvent.click(screen.getByRole("radio", { name: /diff view/i }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes on a source switch, and the working tree comes back without it", async () => {
+    const { rerender } = render(canvas({ commitsAhead: 2, base: "main" }));
+    await openWhy();
+    // The committed diff can hold the very same hunk: it's another diff all the same.
+    rerender(canvas({ commitsAhead: 2, base: "main", source: "committed" }));
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expectEscapeClosesMore();
+    rerender(canvas({ commitsAhead: 2, base: "main", source: "working" }));
+    await screen.findByRole("button", { name: /why this change/i });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("closes when the canvas moves to another workspace with the same change", async () => {
+    const { rerender } = render(canvas());
+    await openWhy();
+    rerender(canvas({ workspaceId: "ws-2", workspacePath: "/tmp/ws2" }));
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
   it("shows the not-linked message when no edit matches", async () => {
     renderCanvas();
     const whyBtn = await waitFor(

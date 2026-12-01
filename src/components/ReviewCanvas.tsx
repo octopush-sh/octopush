@@ -29,7 +29,7 @@ import type { LucideIcon } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import { tourId } from "../lib/tour/ids";
 import { pushToast } from "./Toasts";
-import { parseFullDiff } from "../lib/diffParser";
+import { parseFullDiff, hunkFingerprint, type DiffFile } from "../lib/diffParser";
 import { revealDiffTarget } from "../lib/diffJump";
 import type { ChatMessage, FileEdit, GitStatus, TestRunResult } from "../lib/types";
 import { useReviewPrefs } from "../stores/reviewPrefsStore";
@@ -192,7 +192,9 @@ export function ReviewCanvas({
   const [undo, setUndo] = useState<{ rawText: string; error?: boolean } | null>(null);
 
   // Why? drawer: opens under the header of the hunk that asked (spec §3.10).
-  const [why, setWhy] = useState<{ filePath: string; hunkIdx: number } | null>(null);
+  // It remembers which diff it was asked in and the hunk's content, not just
+  // its index, so it can follow the hunk or close with it (`liveWhy` below).
+  const [why, setWhy] = useState<WhyTarget | null>(null);
   // Commit history (the toolbar's history icon; it left the navigator).
   const [showHistory, setShowHistory] = useState(false);
 
@@ -230,6 +232,26 @@ export function ReviewCanvas({
   // diff string actually changes, not on every unrelated re-render.
   const diffFiles = useMemo(() => parseFullDiff(gitDiff), [gitDiff]);
 
+  // Which diff is on screen: a source switch or another turn is a different
+  // diff (DiffView remounts on it), and so is another workspace. This turn
+  // (#1152) is `turnView`.
+  const turnView = source === "turn" && turn !== null;
+  const diffKey = turnView && turn ? `turn-${turn.threadId}-${turn.messageId}` : source;
+  const whyScope = `${workspaceId}\u0000${diffKey}`;
+  // The drawer as it stands in the diff on screen. Its hunk can leave (Accept,
+  // Reject, an agent edit), its file can leave, the view can turn to the
+  // editor or another diff: the drawer goes with it, and Escape is free again.
+  // A hunk that only moved (one above it was accepted) keeps its drawer.
+  const liveWhy = useMemo(
+    () => (viewMode === "diff" ? resolveWhy(why, whyScope, diffFiles) : null),
+    [why, whyScope, diffFiles, viewMode],
+  );
+  // Drop a drawer that no longer resolves, so it never comes back unasked
+  // (the same hunk returning, or another taking its index). Follow a move.
+  useEffect(() => {
+    if (why && liveWhy !== why) setWhy(liveWhy);
+  }, [why, liveWhy]);
+
   // Load file edits for this workspace
   useEffect(() => {
     if (!workspaceId) return;
@@ -255,7 +277,7 @@ export function ReviewCanvas({
       // drawer owns Escape while open, so leave it alone here. `active` gates
       // it for the same reason as ⌥⌘M — this canvas stays mounted under
       // ModeOverlay, and Escape from TALK must not reach invisible drawers.
-      if (!active || e.key !== "Escape" || why) return;
+      if (!active || e.key !== "Escape" || liveWhy) return;
       if (moreOpen) { closeMore(); return; }
       if (testsOpen) { setTestsOpen(false); return; }
       if (aiOpen) { setAiOpen(false); return; }
@@ -263,7 +285,7 @@ export function ReviewCanvas({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, why, moreOpen, testsOpen, aiOpen, closeMore]);
+  }, [active, liveWhy, moreOpen, testsOpen, aiOpen, closeMore]);
 
   // Auto-clear the reject-undo bar after 6s — but keep the error message
   // visible until the user dismisses it (don't let a failed undo vanish).
@@ -278,8 +300,8 @@ export function ReviewCanvas({
   // disagree with a missing toggle.
   const readOnly = source === "committed";
   // This turn (#1152): a record of what the turn did. Nothing to stage; `x`
-  // reverts a hunk in the working tree, only while it still applies.
-  const turnView = source === "turn" && turn !== null;
+  // reverts a hunk in the working tree, only while it still applies
+  // (`turnView`, above).
   const fileCount = readOnly || turnView ? diffFiles.length : gitStatus?.changedFiles.length ?? 0;
   useEffect(() => {
     if (fileCount === 0) setAiOpen(false);
@@ -714,7 +736,7 @@ export function ReviewCanvas({
           <DiffView
             // A source switch is a different diff: its viewed/collapsed marks
             // and focus start fresh rather than reading as "changed since viewed".
-            key={turnView && turn ? `turn-${turn.threadId}-${turn.messageId}` : source}
+            key={diffKey}
             active={active}
             files={diffFiles}
             workspacePath={workspacePath}
@@ -736,19 +758,22 @@ export function ReviewCanvas({
             onReject={reject}
             onWhy={(filePath, hunkIdx) => {
               // A second Why? on the same hunk folds the drawer away.
-              if (why && why.filePath === filePath && why.hunkIdx === hunkIdx) {
+              if (liveWhy && liveWhy.filePath === filePath && liveWhy.hunkIdx === hunkIdx) {
                 setWhy(null);
                 return;
               }
+              const hunk = diffFiles.find((f) => f.filePath === filePath)?.hunks[hunkIdx];
+              if (!hunk) return;
               // Refresh the edit→message links each time so the drawer reflects
               // edits the agent made after this canvas mounted (not a stale snapshot).
               ipc.listFileEdits(workspaceId).then(setFileEdits).catch(() => {});
-              setWhy({ filePath, hunkIdx });
+              setWhy({ filePath, hunkIdx, fingerprint: hunkFingerprint(hunk), scope: whyScope });
             }}
             why={
-              why && {
-                ...why,
-                drawer: <WhyDrawer filePath={why.filePath} fileEdits={fileEdits} onClose={() => setWhy(null)} />,
+              liveWhy && {
+                filePath: liveWhy.filePath,
+                hunkIdx: liveWhy.hunkIdx,
+                drawer: <WhyDrawer filePath={liveWhy.filePath} fileEdits={fileEdits} onClose={() => setWhy(null)} />,
               }
             }
             onOpen={(filePath, line) => onOpenFileAtLine?.(filePath, line)}
@@ -875,6 +900,32 @@ interface WhyDrawerProps {
   filePath: string;
   fileEdits: FileEdit[];
   onClose: () => void;
+}
+
+/** The hunk a Why? was asked on: its file, its index then, its content, and
+ *  the diff it was asked in (workspace and source). */
+interface WhyTarget {
+  filePath: string;
+  hunkIdx: number;
+  fingerprint: string;
+  scope: string;
+}
+
+/** Where the Why? drawer stands in the diff on screen: `why` itself while its
+ *  hunk is still at its index, the same target at the hunk's new index if it
+ *  moved, or null once the hunk, its file or its diff is gone. */
+export function resolveWhy(
+  why: WhyTarget | null,
+  scope: string,
+  files: DiffFile[],
+): WhyTarget | null {
+  if (!why || why.scope !== scope) return null;
+  const file = files.find((f) => f.filePath === why.filePath);
+  if (!file) return null;
+  const at = file.hunks[why.hunkIdx];
+  if (at && hunkFingerprint(at) === why.fingerprint) return why;
+  const moved = file.hunks.findIndex((h) => hunkFingerprint(h) === why.fingerprint);
+  return moved < 0 ? null : { ...why, hunkIdx: moved };
 }
 
 function WhyDrawer({ filePath, fileEdits, onClose }: WhyDrawerProps) {
