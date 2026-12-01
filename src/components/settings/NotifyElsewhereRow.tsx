@@ -12,6 +12,7 @@ import { FadeSwap } from "../primitives/FadeSwap";
 import { Reveal } from "../primitives/Reveal";
 import { FOCUS_RING, buttonClass } from "../controls/Button";
 import { ROW_INPUT, SettingRow, Switch } from "./shared";
+import { tourId } from "../../lib/tour/ids";
 
 export const NOTIFY_LABEL = "Notify me elsewhere";
 export const NOTIFY_HELP =
@@ -161,7 +162,7 @@ export function NotifyElsewhereRow() {
 
   return (
     <SettingRow
-      tour="settings-notify-elsewhere"
+      tour={tourId("settings-notify-elsewhere")}
       testId="notify-elsewhere-row"
       title={NOTIFY_LABEL}
       help={NOTIFY_HELP}

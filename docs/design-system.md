@@ -26,6 +26,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
+- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The other panes take the header and the section titles now and their cards in the second half.
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -1289,8 +1290,32 @@ frames a destination, not an interruption. Rules:
   `octo-fade-in`) and the capture-phase Escape handling (defers to ModalShell
   dialogs stacked on top at z-50; never hijacks Escape from a focused field).
   `<RoomClose>` is the canonical `ESC · CLOSE` affordance.
-- Header: the Settings recipe — mono eyebrow + serif title (or app-scoped live
-  meta) + right-aligned quiet actions + RoomClose.
+- Header (Settings, Atelier, refined, #1352, spec §4.8): 52px; the Octo at
+  18px, the room's name in the label voice (`.octo-label`), and at the right a
+  quiet `Button` reading `Esc` (mono, mute) + "Close". No serif headline in the
+  header: each pane carries one. Mission Control keeps the older recipe (mono
+  eyebrow + serif title + `RoomClose`) until the sweep (PR 13).
+- **Settings nav:** 220px on the room's ground, a `hairline-soft` right edge;
+  groups in the label voice; rows 32px, 6px, sans 13 in sage (ivory on
+  `panel-2` under the pointer); the current row takes `panel` + `--lift-soft`
+  and ivory ink, never a brass fill or a brass edge. Weight and height never
+  change between states, so switching tabs moves nothing.
+- **Settings panes — cards of rows** (`settings/shared.tsx`): `PaneHeader`
+  (one serif 24px headline, the pane's name, over one sans 13px line in sage),
+  `SectionTitle` (sans 12.5/600 ivory, optional sage help line; never mono,
+  never brass), `SettingsCard` (`panel`, `hairline-soft`, `rounded-card`,
+  `--lift-soft`, rows split by the soft hairline) and `SettingRow` (title sans
+  13/500, help sans 12 sage, the control at the right: a `Switch`, a field on
+  `border-strong` (`ROW_INPUT`), a small `SegmentedControl`, a `Stepper`, a
+  quiet or ghost `Button`). `ToggleRow` and `SegmentedRow` are rows of that
+  shape. Sections are 22px apart (`PANE_SECTIONS`). A row's status line
+  ("Saved") is mono 11px verdigris. The `Switch` is 30 × 18: off, a
+  `border-strong` track and a sage knob; on, brass-ghost under a brass-dim
+  edge with a brass knob (the one place a setting spends brass: it is live).
+- **Choosing a theme** (Appearance): `panel` cards (10px, soft hairline) in a
+  2-column `radiogroup`; the chosen card takes a brass-dim edge, the soft lift
+  and a brass check. Arrows move focus without applying (applying repaints
+  the window); Enter, Space or a click applies.
 - Settings panes share one content column: `Settings.tsx` renders every pane
   inside `max-w-[var(--settings-content)]`, so cards and notes end at the same
   x on every tab. A pane never sets a width of its own; one that needs two

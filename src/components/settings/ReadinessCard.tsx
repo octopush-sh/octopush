@@ -87,7 +87,7 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
       <SectionTitle help="The things a crew needs in its first minute, checked with local commands, each given 3 seconds.">
         Is this Mac ready for a crew?
       </SectionTitle>
-      <SettingsCard tour="settings-readiness-card" testId="readiness-card">
+      <SettingsCard tour={tourId("settings-readiness-card")} testId="readiness-card">
         {error && (
           <p className={`octo-pop-in ${ROW_PAD} text-[12px] text-octo-rouge`}>Couldn't run the checks: {error}</p>
         )}

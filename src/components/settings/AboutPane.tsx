@@ -3,6 +3,7 @@ import { useEffect, useMemo } from "react";
 import { Download, RefreshCw, CheckCircle, Loader2 } from "lucide-react";
 import { useUpdaterStore, type UpdateChannel } from "../../stores/updaterStore";
 import { PaneHeader, SegmentedRow, SettingsCard, formatRelative } from "./shared";
+import { tourId } from "../../lib/tour/ids";
 import { OctoMark } from "../icons/OctoMark";
 import { openWhatsNewForCurrentVersion } from "../../lib/whatsNewLaunch";
 import { ReleaseNotes } from "../ReleaseNotes";
@@ -83,7 +84,7 @@ export function AboutPane() {
         </div>
 
         {/* Update channel */}
-        <SettingsCard tour="about-update-channel">
+        <SettingsCard tour={tourId("about-update-channel")}>
           <SegmentedRow
             label="Update channel"
             description="Beta gets the nightly builds first; Stable gets them once they are promoted. Going back to Stable never downgrades — it just stops offering betas."

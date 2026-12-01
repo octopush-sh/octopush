@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import { ipc } from "../../lib/ipc";
 import { PaneHeader, SettingsCard, ToggleRow } from "./shared";
+import { tourId } from "../../lib/tour/ids";
 
 /** Inline file path inside body copy: plain content, so ivory mono on the
  *  onyx code chip (as in What's New) — never brass, which stays on the
@@ -166,7 +167,7 @@ function QuietClaudeCodeRow() {
   }
 
   return (
-    <SettingsCard tour="settings-quiet-claude-code">
+    <SettingsCard tour={tourId("settings-quiet-claude-code")}>
       <ToggleRow
         label={QUIET_LABEL}
         description={
