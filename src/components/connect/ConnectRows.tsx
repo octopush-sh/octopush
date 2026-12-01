@@ -53,7 +53,7 @@ export const ROW_CLASS = "flex min-h-9 items-center gap-3 border-b border-octo-h
 const NAME_CLASS = "w-16 shrink-0 text-[13px] text-octo-ivory";
 const MIDDLE_CLASS = "flex min-w-0 items-center gap-2 font-mono text-[11px] text-octo-sage";
 const FIELD_CLASS =
-  "h-7 w-full min-w-0 rounded-md border border-octo-border-strong bg-octo-onyx px-2.5 font-mono text-[12px] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:font-serif placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60";
+  "h-7 w-full min-w-0 rounded-md border border-octo-border-strong bg-octo-onyx px-2.5 font-mono text-[12px] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60";
 const CODE_CLASS = "rounded bg-octo-onyx px-1 font-mono text-[11px] text-octo-ivory";
 const QUIET_ICON_CLASS =
   "inline-flex items-center justify-center rounded p-0.5 text-octo-mute transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";

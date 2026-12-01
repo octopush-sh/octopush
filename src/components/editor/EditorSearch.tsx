@@ -181,7 +181,7 @@ export function EditorSearch({ view, focusSignal, scope = "file", onClose }: Pro
           autoCorrect="off"
           autoCapitalize="off"
           placeholder={`Find in ${scope}`}
-          className={`min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute ${
+          className={`min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:not-italic placeholder:text-octo-mute ${
             invalidRegex ? "text-octo-rouge" : ""
           }`}
         />
@@ -245,7 +245,7 @@ export function EditorSearch({ view, focusSignal, scope = "file", onClose }: Pro
               autoCorrect="off"
               autoCapitalize="off"
               placeholder="Replace with"
-              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute"
+              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:not-italic placeholder:text-octo-mute"
             />
             <button
               type="button"
