@@ -21,6 +21,7 @@ import { copyToClipboard } from "../../lib/clipboard";
 import { pushToast } from "../Toasts";
 import { Reveal } from "../primitives/Reveal";
 import { McpServerForm, iconButtonClass } from "./McpServerForm";
+import { SectionTitle } from "./shared";
 import { configFromDraft, draftFrom, emptyDraft, type Draft } from "./mcpDraft";
 
 export { draftFrom } from "./mcpDraft";
@@ -260,7 +261,7 @@ export function McpServersSection() {
 
   return (
     <div className="mt-10" data-tour="settings-mcp-servers">
-      <SectionLabel>MCP Servers</SectionLabel>
+      <SectionTitle>MCP servers</SectionTitle>
       <p className="mb-4 text-[12px] leading-[1.55] text-octo-mute">
         Model Context Protocol servers whose tools become available to Talk: a
         local command Octopush runs, or a remote URL it reaches through{" "}
@@ -455,13 +456,5 @@ function FailureLine({ failure }: { failure: McpFailure }) {
         </div>
       )}
     </div>
-  );
-}
-
-function SectionLabel({ children }: { children: React.ReactNode }) {
-  return (
-    <h2 className="mb-1 font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-      {children}
-    </h2>
   );
 }

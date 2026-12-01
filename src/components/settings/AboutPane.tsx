@@ -2,7 +2,8 @@
 import { useEffect, useMemo } from "react";
 import { Download, RefreshCw, CheckCircle, Loader2 } from "lucide-react";
 import { useUpdaterStore, type UpdateChannel } from "../../stores/updaterStore";
-import { PaneHeader, SegmentedRow, formatRelative } from "./shared";
+import { PaneHeader, SegmentedRow, SettingsCard, formatRelative } from "./shared";
+import { tourId } from "../../lib/tour/ids";
 import { OctoMark } from "../icons/OctoMark";
 import { openWhatsNewForCurrentVersion } from "../../lib/whatsNewLaunch";
 import { ReleaseNotes } from "../ReleaseNotes";
@@ -52,9 +53,8 @@ export function AboutPane() {
     <>
       <div className="mb-4"><OctoMark size={48} /></div>
       <PaneHeader
-        eyebrow="About"
-        title="Octopush."
-        subtitle="The IDE for agentic developers — eight arms, zero wasted tokens."
+        title="About"
+        lead="The IDE for agentic developers — eight arms, zero wasted tokens."
       />
 
       <div className="space-y-6">
@@ -84,7 +84,7 @@ export function AboutPane() {
         </div>
 
         {/* Update channel */}
-        <div data-tour="about-update-channel">
+        <SettingsCard tour={tourId("about-update-channel")}>
           <SegmentedRow
             label="Update channel"
             description="Beta gets the nightly builds first; Stable gets them once they are promoted. Going back to Stable never downgrades — it just stops offering betas."
@@ -94,7 +94,7 @@ export function AboutPane() {
             ariaLabel="Update channel"
             testId="update-channel-segmented"
           />
-        </div>
+        </SettingsCard>
 
         {/* State feedback */}
         {(phase === "available" || phase === "downloading" || phase === "installing") && update && (
