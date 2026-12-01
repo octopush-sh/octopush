@@ -55,6 +55,7 @@ import { BudgetCapLine } from "./BudgetCapLine";
 import { CircleHelp, Paperclip, Square, TerminalSquare, WifiOff } from "lucide-react";
 import { Button, IconAction } from "../controls/Button";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
+import { usePopoverFit } from "../genesis/Fact";
 import { useOnline } from "../../hooks/useOnline";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
@@ -1166,9 +1167,14 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
 
 /** The composer's input modes and keys, one click away in the bar (the `?`
  *  icon): the `@` / `/` / `$` modes and the shortcuts, discoverable without
- *  standing chrome. A popover above the bar (spec §3.2): Escape or a click
- *  outside closes it and gives the focus back to the icon. */
+ *  standing chrome. A popover above the bar (spec §3.2): Escape, a click
+ *  outside or the focus leaving it closes it (Escape gives the focus back to
+ *  the icon). It slides to stay inside the canvas (`usePopoverFit`). */
 function ComposerHelp({ anchorRef, onClose }: { anchorRef: React.RefObject<HTMLDivElement | null>; onClose: () => void }) {
+  // The bar sits in Talk's clipped canvas: the popover slides (and, in a
+  // narrow canvas, narrows) to stay whole, as a fact's does.
+  const pop = useRef<HTMLDivElement>(null);
+  const fit = usePopoverFit(true, pop);
   const rows: { key: string; desc: string }[] = [
     { key: "@ file", desc: "Reference a file — its contents ride along with the message" },
     { key: "@ more", desc: "path#L10-40 lines · folder/ listing · session:name output · diff · chat:name conversation · a name's definition" },
@@ -1192,19 +1198,27 @@ function ComposerHelp({ anchorRef, onClose }: { anchorRef: React.RefObject<HTMLD
       if (anchorRef.current?.contains(e.target as Node)) return;
       onClose();
     };
+    const onFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget;
+      if (next instanceof Element && !anchorRef.current?.contains(next)) onClose();
+    };
+    const node = anchorRef.current;
+    node?.addEventListener("focusout", onFocusOut);
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onDown);
     return () => {
+      node?.removeEventListener("focusout", onFocusOut);
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onDown);
     };
   }, [anchorRef, onClose]);
   return (
     <div
+      ref={pop}
       role="dialog"
       aria-label="Composer help"
       className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 w-[min(22rem,84vw)] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
-      style={{ transformOrigin: "bottom left" }}
+      style={{ transformOrigin: fit.left ? "bottom center" : "bottom left", left: fit.left || undefined, maxWidth: fit.maxWidth }}
     >
       <p className="octo-label m-0 mb-2 leading-none">Input modes & shortcuts</p>
       <ul className="flex flex-col gap-1.5">

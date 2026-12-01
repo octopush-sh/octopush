@@ -25,10 +25,9 @@ export function looksLikeFilePath(s: string): boolean {
   return /^[\w.\-]+\.[A-Za-z0-9]{1,8}$/.test(trimmed);
 }
 
-// Markdown renderers using Onyx & Brass design tokens. Body text only —
-// ChatMessage renders the lead sentence (key phrase) separately as upright
-// serif. Chat-tuned (h3 is a brass eyebrow); REVIEW's document-grade map
-// lives in lib/markdownComponents.tsx.
+// Markdown renderers using Onyx & Brass design tokens: the whole answer's
+// body (the serif key phrase is retired, #1352). Chat-tuned (h3 is a brass
+// eyebrow); REVIEW's document-grade map lives in lib/markdownComponents.tsx.
 export function makeMarkdownComponents(
   onOpenInEditor?: (path: string) => void,
 ): Components {

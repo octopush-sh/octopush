@@ -255,6 +255,15 @@ export function ModelPicker({
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [open]);
 
+  // Tabbing away from the picker closes it, so one popover is open at a
+  // time from the keyboard too (focus inside the list keeps it open).
+  const closeOnFocusOut = (e: React.FocusEvent) => {
+    const next = e.relatedTarget;
+    if (!(next instanceof Node)) return;
+    if (containerRef.current?.contains(next) || panelRef.current?.contains(next)) return;
+    setOpen(false);
+  };
+
   // Close on Escape
   useEffect(() => {
     if (!open) return;
@@ -305,6 +314,7 @@ export function ModelPicker({
           ref={buttonRef}
           type="button"
           onClick={() => setOpen((v) => !v)}
+          onBlur={closeOnFocusOut}
           aria-haspopup="listbox"
           aria-expanded={open}
           aria-label={`Model: ${activeInfo.displayName}`}

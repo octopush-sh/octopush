@@ -1,3 +1,4 @@
+import { ACTIVE_ROW } from "../../lib/menuStyles";
 interface Props {
   items: string[];
   activeIndex: number;
@@ -38,12 +39,12 @@ export function CommandHistoryPopover({ items, activeIndex, onSelect, onHover }:
             }}
             onMouseMove={() => onHover(i)}
             className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left transition-colors ${
-              active ? "bg-octo-panel-2" : ""
+              active ? ACTIVE_ROW : ""
             }`}
           >
             <span className="font-mono text-[11px] text-octo-brass">$</span>
             <span
-              className={`truncate font-mono text-[11px] text-octo-ivory`}
+              className={`truncate font-mono text-[11px] ${active ? "text-octo-ivory" : "text-octo-sage"}`}
             >
               {command}
             </span>

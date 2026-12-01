@@ -1,3 +1,4 @@
+import { ACTIVE_ROW } from "../../lib/menuStyles";
 import type { MentionGroup } from "../../lib/talkContext";
 import { tourId } from "../../lib/tour/ids";
 
@@ -91,18 +92,18 @@ export function MentionPopover({
         onMouseMove={() => onHover(i)}
         title={label ? `@${path}` : undefined}
         className={`flex w-full items-baseline gap-0 truncate px-3 py-1.5 text-left font-mono text-[11px] transition-colors ${
-          active ? "bg-octo-panel-2" : ""
+          active ? ACTIVE_ROW : ""
         }`}
       >
         {label ? (
           <>
-            <span className={`shrink-0 text-octo-ivory`}>{lead}</span>
+            <span className={`shrink-0 ${active ? "text-octo-ivory" : "text-octo-sage"}`}>{lead}</span>
             <span className="ml-2 truncate text-octo-mute">{dim}</span>
           </>
         ) : (
           <>
             <span className="shrink-0 text-octo-mute">{dim}</span>
-            <span className="text-octo-ivory">{lead}</span>
+            <span className={active ? "text-octo-ivory" : "text-octo-sage"}>{lead}</span>
           </>
         )}
       </button>

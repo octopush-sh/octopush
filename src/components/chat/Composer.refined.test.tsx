@@ -112,6 +112,23 @@ describe("Composer card", () => {
     expect(document.activeElement).toBe(help);
   });
 
+  it("keeps one popover open at a time: focus leaving a selector closes it", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    const mode = await screen.findByRole("button", { name: "Permission mode: Edit freely" });
+    fireEvent.click(screen.getByRole("button", { name: "Effort: Standard" }));
+    const current = within(screen.getByRole("dialog", { name: "Effort" })).getAllByRole("radio")[1];
+    // Tab from the open Effort list to the Mode selector.
+    fireEvent.focusOut(current, { relatedTarget: mode });
+    expect(screen.queryByRole("dialog", { name: "Effort" })).toBeNull();
+    fireEvent.click(mode);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    // The help popover follows the same rule.
+    const help = screen.getByRole("button", { name: "Shortcuts & input modes" });
+    fireEvent.click(help);
+    fireEvent.focusOut(help, { relatedTarget: screen.getByRole("combobox") });
+    expect(screen.queryByRole("dialog", { name: "Composer help" })).toBeNull();
+  });
+
   it("offline, says what still works and offers the local models first", async () => {
     setOnline(false);
     render(<Composer workspaceId="w1" workspacePath="/ws" />);

@@ -1,3 +1,4 @@
+import { ACTIVE_ROW } from "../../lib/menuStyles";
 import { Slash } from "lucide-react";
 import type { SkillMeta, SkippedDefinition } from "../../lib/types";
 
@@ -68,14 +69,14 @@ export function SlashMenu({ items, skipped = [], activeIndex, onSelect, onHover,
               }}
               onMouseMove={() => onHover(i)}
               className={`flex w-full flex-col gap-0.5 px-3 py-1.5 text-left transition-colors ${
-                active ? "bg-octo-panel-2" : ""
+                active ? ACTIVE_ROW : ""
               }`}
             >
               <div className="flex items-baseline gap-2">
                 <span title="Skill" className="flex items-center text-octo-brass">
                   <Slash size={12} strokeWidth={1.75} />
                 </span>
-                <span className={`font-mono text-[11px] text-octo-ivory`}>
+                <span className={`font-mono text-[11px] ${active ? "text-octo-ivory" : "text-octo-sage"}`}>
                   {skill.name}
                 </span>
                 <span className="ml-auto text-[11px] text-octo-mute">

@@ -20,7 +20,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 | `Sparkles` on "From a prompt" and the AI review | Retired with `✦`: `PenLine` (From a prompt), `ScanSearch` (the review pass), `CircleHelp` (Why?). Each surface's PR swaps it. |
 | `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR). |
 
-**Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the three sanctioned `⟶` sites; StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
+**Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the sanctioned `⟶` sites (two since the Talk PR: `InlineTicketPicker`'s prompt and `HunkRail`'s focus marker; `CLAUDE.md` names three until the sweep); StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
 
 **Shipped so far:**
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
@@ -301,6 +301,7 @@ The one card where the user says what they want (spec §3.1). Talk's is `chat/Co
 - **The bar** reads left to right: facts and selectors, icon actions, a spacer, the estimate, exactly one primary. It wraps as one group; the primary keeps the right edge. A card that starts a run takes the ceremonial CTA instead of Send.
 - **Lines around it, not in it:** the offline line and the budget line sit above the card in `Reveal`s; the history hint ("History · ↑↓ to navigate · Esc to exit") sits under it only while ↑ / ↓ walk the history. No standing hint line: the keys live in the help popover.
 - While a turn runs the draft dims to 60% and waits; Stop stays at full ink.
+- **Its popovers' active row** (`@`, `/`, `$`): an inset 2px brass edge on the panel ground and ivory text (`ACTIVE_ROW`), the other rows sage. Never a `panel-2` fill alone: on `panel` it reads at about 1.05:1.
 
 ### Selector (Atelier, refined, #1352)
 
@@ -461,6 +462,7 @@ A fact the user should be able to read at rest and change or inspect one click a
 - **At rest:** a 14px `lucide-react` icon (mute), its key in the label voice (`.octo-label`, #1352) over its value (sans 12.5px ivory; mono 12px and `.octo-tabular` for an amount or a path). The value is always readable without opening anything: a fact is never an icon alone.
 - **The keyless form (`keyless`, #1352):** when the value names itself (`Claude Sonnet 5.5`, not `$1.50`), the key is not shown and the fact is one 28px line, icon then value. The key still starts its accessible name (`Model: Claude Sonnet 5.5`) and heads its popover.
 - **A selector (`caret`, #1352):** when the value is one of a list, a small `ChevronDown` (11px, mute) follows it.
+- **It stays whole and alone.** The popover slides left just enough to stay inside what clips it (a narrow canvas, the window), never past its left edge, and narrows to the room when it is wider (`usePopoverFit`, measured from layout boxes so the entrance's scale doesn't skew it; the composer's help popover uses it too). Focus leaving the fact (Tab, a click on another control) closes it, so only one popover is ever open.
 - **Its trigger** may take an `ariaLabel` when `label: value` doesn't say enough (`Permission mode: Edit freely`), `keyShortcuts` (its `aria-keyshortcuts`) and `onTriggerKeyDown` (a selector opens on ↑ / ↓). The `Selector` (above) is the fact for a list.
 - **Open:** the button takes the `panel-2` ground and the soft hairline, its icon turns brass (the only brass), and the detail opens in a popover above it: `LIFTED_GROUND` (`--lift-float`), hairline, `rounded-pop` (10px), 292px wide (340px for a disclosure of paragraphs, `wide`), entering with `.octo-menu-enter` (`transformOrigin: bottom left`). The popover repeats the key as its heading, in the label voice, and is a `role="dialog"` with that name.
 - **One at a time.** The host holds which fact is open. Escape closes it and returns focus to the fact; so does a click outside, unless that click put focus on another control (the prompt, a ticket), which keeps it. A `Listbox` inside keeps its own Escape.
