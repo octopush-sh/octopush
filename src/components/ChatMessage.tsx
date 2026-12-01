@@ -129,7 +129,7 @@ export function ChatMessage({ message, onOpenInEditor, skillNames, actions }: Pr
         data-role="user"
         data-tour={tourId("talk-turn-ask")}
         aria-label={time ? `You, ${time}` : "You"}
-        className="octo-selectable ml-auto w-fit max-w-[84%] rounded-card bg-octo-panel-2 px-[13px] pb-2.5 pt-1.5"
+        className="octo-selectable ml-auto w-fit max-w-[84%] rounded-card border border-octo-card-edge bg-octo-card px-[12px] pb-[9px] pt-[5px]"
       >
         {(actions || time) && (
           <div data-turn-header className="-mr-1.5 mb-0.5 flex h-6 items-center justify-end gap-2">

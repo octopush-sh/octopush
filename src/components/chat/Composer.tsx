@@ -959,7 +959,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
         onDrop={handleDrop}
         onDragOver={(e) => e.preventDefault()}
         data-tour="talk-composer"
-        className="relative rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)] transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] focus-within:border-octo-border-strong"
+        className="relative rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)] transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] focus-within:border-octo-border-strong"
       >
         <AttachmentTray
           attachments={attachments}

@@ -170,7 +170,7 @@ export function WindowBar({
     <header
       data-tauri-drag-region="deep"
       data-tour="window-bar"
-      className="octo-bar h-[var(--bar-h)] w-full flex-shrink-0 border-b border-octo-hairline-soft bg-octo-bg"
+      className="octo-bar h-[var(--bar-h)] w-full flex-shrink-0 border-b border-octo-hairline-soft bg-octo-chrome"
     >
       {/* The grid is a child of the container, not the container itself: a
           container query styles only what is inside it, and the ladder's

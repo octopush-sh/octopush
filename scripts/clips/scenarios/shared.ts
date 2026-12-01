@@ -23,15 +23,15 @@ export const ATELIER: ThemeConfig = {
   text: "#f4ecdb",
   textDim: "#95897a",
   textMuted: "#8c7f6c",
-  terminalBg: "#0c0a08",
+  terminalBg: "#14110d",
 };
 
 export const VELLUM: ThemeConfig = {
   name: "vellum",
-  bg: "#f2ece0",
-  panel: "#faf6ec",
-  panel2: "#ece4d4",
-  border: "#c9ba95",
+  bg: "#f2efe9",
+  panel: "#ffffff",
+  panel2: "#eae7e1",
+  border: "#e4e1db",
   borderStrong: "#8a7a5f",
   accent: "#91522c",
   accentDim: "#6d3710",
@@ -41,7 +41,7 @@ export const VELLUM: ThemeConfig = {
   text: "#2a201a",
   textDim: "#6d5e4b",
   textMuted: "#6f5f4a",
-  terminalBg: "#f2ece0",
+  terminalBg: "#ffffff",
 };
 
 export const MOSSBANK: ThemeConfig = {
@@ -59,7 +59,7 @@ export const MOSSBANK: ThemeConfig = {
   text: "#e8e5da",
   textDim: "#95a098",
   textMuted: "#7f8f84",
-  terminalBg: "#0a120c",
+  terminalBg: "#121b14",
 };
 
 export const PORCELAIN_INDIGO: ThemeConfig = {
@@ -77,7 +77,7 @@ export const PORCELAIN_INDIGO: ThemeConfig = {
   text: "#e8e8ee",
   textDim: "#999fb5",
   textMuted: "#858a9f",
-  terminalBg: "#0a0e1c",
+  terminalBg: "#121830",
 };
 
 export const EMBER: ThemeConfig = {
@@ -95,7 +95,7 @@ export const EMBER: ThemeConfig = {
   text: "#f0e0d0",
   textDim: "#a09080",
   textMuted: "#937f6c",
-  terminalBg: "#100806",
+  terminalBg: "#1a0e0a",
 };
 
 export const DARK: ThemeConfig = {
@@ -113,7 +113,7 @@ export const DARK: ThemeConfig = {
   text: "#e4e4e7",
   textDim: "#a1a1aa",
   textMuted: "#7f7f8c",
-  terminalBg: "#0a0a0b",
+  terminalBg: "#101013",
 };
 
 export const MIDNIGHT: ThemeConfig = {
@@ -131,7 +131,7 @@ export const MIDNIGHT: ThemeConfig = {
   text: "#c9d1d9",
   textDim: "#8b949e",
   textMuted: "#7e8996",
-  terminalBg: "#0d1117",
+  terminalBg: "#161b22",
 };
 
 export const SOLARIZED_DARK: ThemeConfig = {

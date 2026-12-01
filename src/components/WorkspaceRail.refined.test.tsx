@@ -60,10 +60,10 @@ function Rail(props: Partial<React.ComponentProps<typeof WorkspaceRail>> = {}) {
 }
 
 describe("the rail's ground and head", () => {
-  it("sits on the window's ground with a soft hairline toward the canvas", () => {
+  it("sits on the chrome with a soft hairline toward the canvas", () => {
     const { container } = render(<Rail />);
     const aside = container.querySelector("aside")!;
-    expect(aside).toHaveClass("bg-octo-bg", "border-r", "border-octo-hairline-soft");
+    expect(aside).toHaveClass("bg-octo-chrome", "border-r", "border-octo-hairline-soft");
     expect(aside).not.toHaveClass("bg-octo-panel");
   });
 

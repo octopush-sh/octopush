@@ -15,19 +15,20 @@ interface Props {
 
 /**
  * Run's one card (Atelier, refined, #1352, spec §3.11 and §4.2): the canvas
- * is this card and nothing else. A 12px corner, the `border` edge (the
- * terminal card keeps the stronger hairline, like popovers and sheets) and
- * `--lift-soft`.
+ * is this card and nothing else. A 12px corner, the card's quiet edge and
+ * `--lift-card` (the surface ladder, owner 2026-12-01: the card stands off
+ * the well by tone and shadow, not by a strong border).
  *
- * - **Head** (38px, `panel`): the session tabs, with the ground toggle and
- *   the layout button at their right end. They are the one row that names a
- *   session: a lone pane has no line of its own under them (owner feedback
- *   on v0.4.169).
- * - **Body** (the theme's terminal ground): the panes, up to four split by
- *   `hairline-soft`; in a split view each under a 28px label that says which
- *   session it shows. The terminals themselves live in `TerminalHost` and are
- *   drawn over the panes' slots, rounding the card's bottom corners where
- *   they reach them (`paneCorners`).
+ * - **Head** (38px, `card-head`): the session tabs, with the ground toggle
+ *   and the layout button at their right end. They are the one row that
+ *   names a session: a lone pane has no line of its own under them (owner
+ *   feedback on v0.4.169).
+ * - **Body** (the theme's terminal ground, which every built-in theme puts on
+ *   the card, `panel`; Solarized Dark keeps its base03): the panes, up to
+ *   four split by `hairline-soft`; in a split view each under a 28px label
+ *   that says which session it shows. The terminals themselves live in
+ *   `TerminalHost` and are drawn over the panes' slots, rounding the card's
+ *   bottom corners where they reach them (`paneCorners`).
  *
  * The card itself has no entrance animation. A filled `.octo-fade-in` (or
  * any entrance that keeps its opacity or transform) would make the card a
@@ -60,11 +61,11 @@ export function RunCard({ workspaceId, onOpenSwitcher, onOpenBeside }: Props) {
       aria-label="Run"
       data-testid="run-card"
       data-tour={tourId("run-card")}
-      className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-card border border-octo-border bg-octo-terminal-bg shadow-[var(--lift-soft)]"
+      className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-card border border-octo-card-edge bg-octo-terminal-bg shadow-[var(--lift-card)]"
     >
       <div
         data-testid="run-card-head"
-        className="octo-fade-in flex h-[38px] shrink-0 items-center border-b border-octo-hairline-soft bg-octo-panel pl-2 pr-1.5"
+        className="octo-fade-in flex h-[38px] shrink-0 items-center border-b border-octo-card-edge bg-octo-card-head pl-2 pr-1.5"
       >
         <SessionTabs workspaceId={workspaceId} onOpenSwitcher={onOpenSwitcher} onOpenBeside={onOpenBeside} />
       </div>

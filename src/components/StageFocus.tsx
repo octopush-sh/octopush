@@ -362,7 +362,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
           the author's own, the model and the attempt navigator; at the right
           the figures (cost in ivory: a cost is data, #1017) and the director's
           controls. It wraps as a whole on a narrow canvas. */}
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-octo-hairline-soft px-3.5 py-2">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-octo-hairline-soft bg-octo-card-head px-3.5 py-2">
         {(() => {
           const RoleIcon = iconForRole(stage.role);
           return (

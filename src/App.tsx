@@ -2638,7 +2638,10 @@ function App() {
         companionFoldedForPanes={companionFold.folded}
         onToggleCompanion={toggleCompanion}
       />
-      <div className="flex min-h-0 flex-1">
+      {/* The body row paints the well (the surface ladder, owner 2026-12-01):
+          the rail and the Companion paint their own grounds over it, so the
+          well is the canvas and the gutters beside it. */}
+      <div className="flex min-h-0 flex-1 bg-octo-well">
       <WorkspaceRail
         projects={projectGroups}
         activeWorkspaceId={activeWorkspaceId}
@@ -2994,7 +2997,7 @@ function App() {
                 render picks up `activeWorkspace`, so the screen never lies
                 about a project having no workspaces. */}
             {!activeWorkspace && !hasStaleActiveState && (
-              <div className="absolute inset-0 z-40 bg-octo-bg octo-fade-in">
+              <div className="absolute inset-0 z-40 bg-octo-well octo-fade-in">
                 <ErrorBoundary surface="New mission">
                 <EmptyProjectState
                   projectName={project.name}

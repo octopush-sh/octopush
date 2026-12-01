@@ -402,8 +402,8 @@ interface MenuAt {
  *
  *  - **the icon** is the session's role (`iconForSessionRole`), and flips to
  *    its ⌘⌥N number while ⌥ is held;
- *  - **the tab's ink and ground** are presence: ivory on `bg` in a pane, mute
- *    off screen;
+ *  - **the tab's ink and ground** are presence: ivory on the card's ground
+ *    in a pane, mute off screen;
  *  - **the underline** is focus: brass under the focused pane's session;
  *  - **the dot** is the session's state (`sessionDotTone`): brass when it
  *    needs the user, rouge when it failed, verdigris while something runs, a
@@ -774,7 +774,13 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
               id={t.id}
               disabled={folded || renaming}
               tour={setup ? tourId("run-setup-session") : undefined}
-              className={`${named ? "" : "w-[26px]"} ${shown ? "bg-octo-bg" : "hover:bg-octo-panel-2"}`}
+              // On screen, the tab takes the card's ground and the soft lift
+              // (a light theme's only; none on a dark one): the session in a
+              // pane reads as part of the card under the head (the surface
+              // ladder's next step up from `card-head`, in every theme).
+              className={`${named ? "" : "w-[26px]"} ${
+                shown ? "bg-octo-card shadow-[var(--lift-soft)]" : "hover:bg-octo-panel-2"
+              }`}
               onMouseEnter={(el) => {
                 if (!named) label.show(t.id, el);
               }}

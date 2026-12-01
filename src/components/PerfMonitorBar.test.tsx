@@ -105,10 +105,11 @@ describe("the status bar's identity", () => {
     // The divider is decoration (aria-hidden): a reader hears the two names.
     expect(identity.textContent).toContain("Octopush·octopush");
     expect(screen.getByText("Octopush")).toHaveClass("text-octo-sage");
-    // The bar is the 24px status bar, on the ground, not a panel slab.
+    // The bar is the 24px status bar, on the chrome (the surface ladder),
+    // not a panel slab.
     const bar = identity.closest("footer")!;
     expect(bar.className).toContain("h-[var(--status-h)]");
-    expect(bar.className).toContain("bg-octo-bg");
+    expect(bar.className).toContain("bg-octo-chrome");
   });
 
   it("omits the divider and the name before a project resolves", () => {

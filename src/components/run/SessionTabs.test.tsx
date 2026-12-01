@@ -215,14 +215,16 @@ describe("SessionTabs — the tabs", () => {
     expect(screen.queryByTestId("session-chevron-s2")).toBeNull();
   });
 
-  it("inks a session by presence: ivory on the ground in a pane, mute off screen", () => {
+  it("inks a session by presence: ivory on the card's ground in a pane, mute off screen", () => {
     seed([{ id: "a", label: "a" }, { id: "b", label: "b" }, { id: "c", label: "c" }], ["a", "b"], 0);
     renderTabs();
     expect(tab("a").className).toContain("text-octo-ivory");
-    expect(box("a").className).toContain("bg-octo-bg");
+    // The surface ladder's step above the card's head: the card itself.
+    expect(box("a").className).toContain("bg-octo-card");
+    expect(box("a").className).toContain("shadow-[var(--lift-soft)]");
     expect(tab("b").className).toContain("text-octo-ivory");
     expect(tab("c").className).toContain("text-octo-mute");
-    expect(box("c").className).not.toContain("bg-octo-bg");
+    expect(box("c").className).not.toContain("bg-octo-card");
     expect(box("c").className).toContain("hover:bg-octo-panel-2");
     // Shown is aria-current; selected is the focused pane's session alone.
     expect(tab("a")).toHaveAttribute("aria-current", "true");

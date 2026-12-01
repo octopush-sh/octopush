@@ -53,7 +53,7 @@ export const PANE_SECTIONS = "space-y-[22px]";
 
 /** A card's frame, for an element that isn't a `SettingsCard`. */
 export const SETTINGS_CARD =
-  "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
+  "rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]";
 
 /** A card of rows. Its rows are split by the soft hairline. */
 export function SettingsCard({ children, className = "", testId, tour, ariaLabel }: {
