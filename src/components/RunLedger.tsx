@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import type { Run, RunStage } from "../lib/ipc";
 import { savingsVsBaseline } from "../lib/runStatus";
 import { labelForRole, fmtTokens } from "../lib/stageMeta";
@@ -27,7 +28,11 @@ interface Props {
 /** The ledger strip — Direct's cost surface, savings-first (the differentiator
  *  leads). A single calm line, no progress bar: the printed "N% under
  *  all-premium" is the one encoding of that fact. Click to unfold the per-stage
- *  breakdown. On run completion, a one-shot brass sweep + serif phrase. */
+ *  breakdown. On run completion, a one-shot brass sweep + serif phrase.
+ *
+ *  Atelier, refined (#1352 PR 8, spec §4.4): a mono line on the canvas's
+ *  ground between the focus card and the decision card, no band of its own;
+ *  the budget reads "at most", the launcher's own word for it. */
 export function RunLedger({ run, stages, kept = false }: Props) {
   const { saved, pct } = savingsVsBaseline(run.costUsd, run.baselineUsd);
   const tokIn = stages.reduce((a, s) => a + s.inputTokens, 0);
@@ -65,13 +70,14 @@ export function RunLedger({ run, stages, kept = false }: Props) {
   ].filter(Boolean).join(" ");
 
   return (
-    <div className="border-t border-octo-hairline bg-octo-panel">
+    <div className="pt-1.5">
       <button
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((e) => !e)}
         data-tour="direct-ledger-strip"
-        className="flex w-full items-center gap-2 px-4 py-2 text-left font-mono text-[11px]"
+        title={expanded ? "Fold the per-stage costs" : "Unfold the per-stage costs"}
+        className="group flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-1 py-1 text-left font-mono text-[10.5px] [&>*]:whitespace-nowrap transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
       >
         <span className="text-octo-mute">saved</span>
         {run.baselineUsd > 0 ? (
@@ -100,7 +106,7 @@ export function RunLedger({ run, stages, kept = false }: Props) {
               run.costUsd >= run.budgetUsd ? "text-octo-rouge" : "text-octo-mute"
             }`}
           >
-            · budget {formatUsd(run.budgetUsd)}
+            · at most {formatUsd(run.budgetUsd)}
           </span>
         )}
         {run.budgetUsd != null && unpriced.length > 0 && (
@@ -117,10 +123,14 @@ export function RunLedger({ run, stages, kept = false }: Props) {
             · ↑{fmtTokens(tokIn)} ↓{fmtTokens(tokOut)}
           </span>
         )}
-        <span className="font-mono text-[9px] text-octo-mute">{expanded ? "▾" : "▸"}</span>
+        <ChevronRight
+          size={12}
+          aria-hidden
+          className={`shrink-0 text-octo-mute transition-transform duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover:text-octo-ivory ${expanded ? "rotate-90" : ""}`}
+        />
       </button>
       <Reveal open={expanded}>
-        <div className="flex flex-wrap gap-x-5 gap-y-1 px-4 py-2 font-mono text-[10px] text-octo-mute">
+        <div className="flex flex-wrap gap-x-5 gap-y-1 px-1 py-1.5 font-mono text-[10.5px] text-octo-mute">
           {billed.map((s) => (
             <span key={s.id}>
               {labelForRole(s.role)}{" "}
@@ -152,14 +162,14 @@ export function RunLedger({ run, stages, kept = false }: Props) {
         </div>
       </Reveal>
       <Reveal open={moment}>
-        <div className="px-4 pb-3 pt-2">
+        <div className="px-1 pb-1 pt-2">
           <div className="octo-sweep mb-2 h-px bg-octo-brass" />
           <div className="flex items-center gap-2.5">
             {/* Mount only when the moment opens — Reveal keeps closed content
                 mounted, and the one-shot rise/halo would otherwise play
                 invisibly at first render. */}
             {moment && (
-              <OctoMark size={20} state="pushed" className="[--octo-eye:var(--color-octo-panel)]" />
+              <OctoMark size={20} state="pushed" className="[--octo-eye:var(--color-octo-bg)]" />
             )}
             {kept ? (
               <div className="min-w-0" data-tour="first-build-kept">
@@ -182,7 +192,6 @@ export function RunLedger({ run, stages, kept = false }: Props) {
           </div>
         </div>
       </Reveal>
-      <div className="pb-1.5" />
     </div>
   );
 }

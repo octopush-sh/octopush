@@ -1,12 +1,16 @@
 import { memo } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
-import { X, AlertTriangle } from "lucide-react";
+import { X, AlertTriangle, ArrowUp } from "lucide-react";
 import { archetypeFor, stageLabel, TOOLS, type StageNode as StageNodeT } from "./graph";
 import { iconForRole } from "../../lib/roleIcons";
 import { shortModel } from "../../lib/modelLabel";
 import { effortApplies } from "../../lib/claudeCli";
 import { useBuilder } from "./BuilderContext";
 
+/** A stage on the builder's canvas (Atelier, refined, #1352 PR 8): a small
+ *  `panel` card (10px) with the soft lift, its name in sans, its meta in
+ *  mono. The selected node takes the brass-dim edge and its icon turns brass:
+ *  there is no beacon in an editor, brass marks the chosen thing only. */
 function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
   const a = archetypeFor(data.role);
   const Icon = iconForRole(data.role);
@@ -15,12 +19,12 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
 
   // Ring priority: error > selected > warning > resting.
   const ring = issue?.error
-    ? "border-octo-rouge"
+    ? "border-octo-rouge shadow-[var(--lift-soft)]"
     : selected
       ? "border-[var(--brass-dim)] shadow-[0_0_0_3px_var(--brass-ghost)]"
       : issue?.warning
-        ? "border-octo-warning"
-        : "border-octo-hairline";
+        ? "border-octo-warning shadow-[var(--lift-soft)]"
+        : "border-octo-hairline-soft shadow-[var(--lift-soft)]";
 
   // The CLI agent manages its own tools, so the allowlist doesn't apply there —
   // show it as "managed" rather than implying a restriction we don't enforce.
@@ -43,7 +47,7 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
 
   return (
     <div
-      className={`group octo-rise-in relative w-[228px] rounded-lg border bg-octo-panel-2 px-3 py-2.5 transition-[border-color,box-shadow] duration-[180ms] ${ring}`}
+      className={`group octo-rise-in relative w-[228px] rounded-pop border bg-octo-panel px-3 py-2.5 transition-[border-color,box-shadow] duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${ring}`}
     >
       {/* Inputs arrive at the top; the stage's output leaves from the bottom. */}
       <Handle type="target" position={Position.Top} className="octo-flow-handle" title="Inputs from upstream stages" />
@@ -55,23 +59,23 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
             ⟜
           </span>
         )}
-        <span className={`mt-0.5 ${selected ? "text-octo-brass" : "text-octo-sage"}`}>
+        <span className={`mt-0.5 transition-colors duration-[var(--dur-quick)] ${selected ? "text-octo-brass" : "text-octo-mute"}`} title={a.label}>
           <Icon size={14} strokeWidth={1.75} />
         </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate font-serif text-[14px] leading-tight text-octo-ivory" title={stageLabel(data)}>
+          <p className="m-0 truncate text-[13px] font-semibold leading-tight text-octo-ivory" title={stageLabel(data)}>
             {stageLabel(data)}
           </p>
-          <p className="mt-0.5 truncate font-mono text-[10px] text-octo-mute">
+          <p className="m-0 mt-1 truncate font-mono text-[10.5px] text-octo-mute">
             {a.label.toLowerCase()} · {shortModel(data.agentModel)}
-            {data.effort && showEffort && <span className="text-octo-brass"> · {data.effort}</span>}
+            {data.effort && showEffort && <span className="text-octo-sage"> · {data.effort}</span>}
             {escLabel && (
               <span
-                className="text-octo-brass"
+                className="text-octo-sage"
                 title={`Escalates to ${data.escalateModel ?? "higher effort"} on failure`}
               >
-                {" "}
-                · ↑ {escLabel}
+                {" · "}
+                <ArrowUp size={10} strokeWidth={1.75} aria-hidden className="inline align-[-1px]" /> {escLabel}
               </span>
             )}
           </p>
@@ -82,25 +86,22 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
             aria-label={`Remove ${stageLabel(data)}`}
             title="Remove stage"
             // nodrag keeps a click on the X from starting a node drag.
-            className="nodrag pointer-events-auto -mr-1 -mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-octo-mute opacity-0 transition-[color,opacity] duration-[150ms] hover:text-octo-rouge focus:opacity-100 group-hover:opacity-100"
+            className="nodrag pointer-events-auto -mr-1.5 -mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute opacity-0 transition-[color,opacity,background-color] duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-rouge focus:opacity-100 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass group-hover:opacity-100"
             onClick={(e) => {
               e.stopPropagation();
               onRemove(id);
             }}
           >
-            <X size={12} />
+            <X size={13} aria-hidden />
           </button>
         )}
       </div>
 
       <div className="mt-2 flex items-center gap-2">
-        {/* Substrate chip */}
+        {/* The substrate: plain mono in its state ink, no pill (#1352). */}
         <span
-          className={`rounded-sm px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.18em] ${
-            data.substrate === "cli"
-              ? "bg-[var(--state-purple-ghost)] text-octo-state-purple"
-              : "bg-[var(--state-blue-ghost)] text-octo-state-blue"
-          }`}
+          className={`font-mono text-[10.5px] ${data.substrate === "cli" ? "text-octo-state-purple" : "text-octo-state-blue"}`}
+          title={data.substrate === "cli" ? "Runs on a CLI agent in the worktree" : "Runs on the API"}
         >
           {data.substrate}
         </span>
