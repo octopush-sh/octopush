@@ -1,6 +1,6 @@
 // src/components/primitives/primitives.test.tsx
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { Reveal } from "./Reveal";
 import { FadeSwap } from "./FadeSwap";
 import {
@@ -641,5 +641,27 @@ describe("MidTruncate — a cut head keeps its own ellipsis (#864)", () => {
     // then the engine's `…`, so it ends exactly where the tail starts.
     expect(head.style.maxWidth).toBe(`${10 * GLYPH + ELL + 0.5}px`);
     expect(readable(container)).toBe(name);
+  });
+});
+
+describe("OverlayRoom — Escape", () => {
+  it("closes on Escape by default, and leaves it to its content with closeOnEscape={false}", async () => {
+    const { OverlayRoom } = await import("./OverlayRoom");
+    const onClose = vi.fn();
+    const { rerender, unmount } = render(
+      <OverlayRoom onClose={onClose} ariaLabel="Room">
+        <p>inside</p>
+      </OverlayRoom>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    rerender(
+      <OverlayRoom onClose={onClose} ariaLabel="Room" closeOnEscape={false}>
+        <p>inside</p>
+      </OverlayRoom>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
   });
 });

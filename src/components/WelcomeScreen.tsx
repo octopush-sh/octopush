@@ -5,6 +5,7 @@ import type { GenesisStart } from "../lib/genesis";
 import { useProjectStore } from "../stores/projectStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useConnectionStore, wasConnected } from "../stores/connectionStore";
+import { FOLDER_DROP_OUTLINE, useFolderDrop } from "../hooks/useFolderDrop";
 import type { ProjectInfo } from "../lib/types";
 import { keptWhen, opensAs } from "../lib/resultCard";
 import { OctoMark } from "./icons/OctoMark";
@@ -24,7 +25,6 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
   const { open, loadRecent, recent, loading, error, closed, loadClosed } = useProjectStore();
   const [showPathInput, setShowPathInput] = useState(false);
   const [pathValue, setPathValue] = useState("");
-  const [dragOver, setDragOver] = useState(false);
   // The Octo looks while detection runs, gives one happy beat when a click
   // connects, and idles otherwise. Its size follows the last launch (72px
   // cold, 88px once connected: three quarters of what it was before the
@@ -78,40 +78,17 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
     }
   }
 
-  function handleDragOver(e: React.DragEvent) {
-    e.preventDefault();
-    setDragOver(true);
-  }
-
-  function handleDragLeave() {
-    setDragOver(false);
-  }
-
-  function handleDrop(e: React.DragEvent) {
-    e.preventDefault();
-    setDragOver(false);
-    const items = Array.from(e.dataTransfer.items);
-    for (const item of items) {
-      if (item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) {
-          const path = (file as File & { path?: string }).path;
-          if (path) {
-            open(path);
-            return;
-          }
-        }
-      }
-    }
-    setShowPathInput(true);
-  }
+  // ── A folder dropped anywhere on the window opens it as a project ─
+  // Through `ipc.onFileDrop` (DOM `drop` never fires for files in Tauri),
+  // only while this screen is mounted: App never mounts it beside the New
+  // project room, so one drop is handled once. Ignored while a project is
+  // being opened or created.
+  const { dragOver, dropError } = useFolderDrop((path) => void open(path), loading);
+  const shownError = dropError ?? error;
 
   return (
     <div
       data-tauri-drag-region
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
       className="relative flex h-full w-full flex-col items-center overflow-y-auto bg-octo-bg px-6 *:shrink-0"
       style={{
         background:
@@ -203,22 +180,21 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
         </div>
       )}
 
-      {/* Error */}
-      {error && (
+      {/* Error: an open or a creation that failed, or a drop that wasn't a
+          folder (the newer of the two; a drop's line clears when work begins). */}
+      {shownError && (
         <div
-          className="mt-4 max-w-md rounded-md px-3 py-2 text-[12px] text-octo-rouge octo-fade-in"
-          style={{ borderLeft: "1px solid var(--color-octo-rouge)", background: "rgba(209, 139, 139, 0.08)" }}
+          role="alert"
+          data-testid={dropError ? "welcome-drop-error" : undefined}
+          className="mt-4 max-w-md rounded-md border-l border-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2 text-[12px] text-octo-rouge octo-fade-in"
         >
-          {error}
+          {shownError}
         </div>
       )}
 
-      {/* Dropzone hint when dragging */}
-      {dragOver && (
-        <div className="pointer-events-none absolute inset-8 rounded-2xl"
-          style={{ border: "1px dashed var(--brass-dim)", background: "rgba(212, 165, 116, 0.04)" }}
-        />
-      )}
+      {/* Where a dropped folder lands: the whole window, outlined as in the
+          New project room. */}
+      {dragOver && <div aria-hidden className={FOLDER_DROP_OUTLINE} />}
 
       <div aria-hidden className="min-h-10 flex-1" />
 

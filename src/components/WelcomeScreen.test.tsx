@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { WelcomeScreen } from "./WelcomeScreen";
 import { useProjectStore } from "../stores/projectStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
@@ -14,8 +14,32 @@ const CONNECTED = {
   git: "found",
 };
 const { detectConnections } = vi.hoisted(() => ({ detectConnections: vi.fn() }));
+// The ipc wrapper's OS drag-drop channel (Tauri's onDragDropEvent): tests fire
+// its events by hand, as Tauri would.
+type FileDrop = { type: "enter" | "over" | "leave" } | { type: "drop"; paths: string[] };
+const { fileDropHandlers, fileDropUnlisten, onFileDrop, pathIsDir } = vi.hoisted(() => {
+  const fileDropHandlers = new Set<(e: FileDrop) => void>();
+  const fileDropUnlisten = vi.fn();
+  return {
+    fileDropHandlers,
+    fileDropUnlisten,
+    onFileDrop: vi.fn((handler: (e: FileDrop) => void) => {
+      fileDropHandlers.add(handler);
+      return Promise.resolve(() => {
+        fileDropHandlers.delete(handler);
+        fileDropUnlisten();
+      });
+    }),
+    pathIsDir: vi.fn(async (path: string) => !path.endsWith(".txt")),
+  };
+});
+function fireFileDrop(event: FileDrop) {
+  for (const h of [...fileDropHandlers]) h(event);
+}
 vi.mock("../lib/ipc", () => ({
   ipc: {
+    onFileDrop,
+    pathIsDir,
     listRecentProjects: vi.fn().mockResolvedValue([]),
     listClosedProjects: vi.fn().mockResolvedValue([]),
     listModels: vi.fn().mockResolvedValue([]),
@@ -202,5 +226,93 @@ describe("WelcomeScreen — Recent's kept recipe (#1321)", () => {
     expect(open).toHaveBeenCalledWith("/p/sketchbook");
     vi.mocked(ipc.listRecentProjects).mockResolvedValue([]);
     vi.mocked(ipc.listClosedProjects).mockResolvedValue([]);
+  });
+});
+
+describe("WelcomeScreen — a dropped folder (#1379)", () => {
+  const FOLDER = "/Users/sample-person/Projects/sample-shop";
+
+  beforeEach(() => {
+    onFileDrop.mockClear();
+    pathIsDir.mockClear();
+    fileDropUnlisten.mockClear();
+  });
+
+  it("listens through Tauri's drag-drop channel, outlines the window, and opens a dropped folder", async () => {
+    const open = vi.fn(async () => {});
+    useProjectStore.setState({ open });
+    const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    act(() => fireFileDrop({ type: "enter" }));
+    const outline = container.querySelector(".border-dashed");
+    expect(outline).not.toBeNull();
+    expect(outline).toHaveClass("border-[var(--brass-dim)]", "bg-[var(--brass-faint)]", "pointer-events-none");
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: [FOLDER] });
+    });
+    expect(pathIsDir).toHaveBeenCalledWith(FOLDER);
+    await waitFor(() => expect(open).toHaveBeenCalledWith(FOLDER));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".border-dashed")).toBeNull();
+    expect(screen.queryByTestId("welcome-drop-error")).toBeNull();
+  });
+
+  it("a dropped file that isn't a folder opens nothing and says so in rouge", async () => {
+    const open = vi.fn(async () => {});
+    useProjectStore.setState({ open });
+    render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: ["/Users/sample-person/notes.txt"] });
+    });
+    const line = await screen.findByTestId("welcome-drop-error");
+    expect(line).toHaveTextContent("notes.txt isn't a folder. Drop a folder to open it as a project.");
+    expect(line).toHaveClass("text-octo-rouge");
+    expect(line).toHaveAttribute("role", "alert");
+    expect(open).not.toHaveBeenCalled();
+    // A folder dropped next clears the line and opens.
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: [FOLDER] });
+    });
+    await waitFor(() => expect(open).toHaveBeenCalledWith(FOLDER));
+    expect(screen.queryByTestId("welcome-drop-error")).toBeNull();
+  });
+
+  it("ignores drops, and draws no outline, while a project is being created", async () => {
+    const open = vi.fn(async () => {});
+    useProjectStore.setState({ open, loading: true });
+    const { container } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    act(() => fireFileDrop({ type: "enter" }));
+    expect(container.querySelector(".border-dashed")).toBeNull();
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: [FOLDER] });
+    });
+    expect(pathIsDir).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("welcome-drop-error")).toBeNull();
+  });
+
+  it("drops a folder check that answers after a creation began", async () => {
+    const open = vi.fn(async () => {});
+    useProjectStore.setState({ open });
+    let answer!: (isDir: boolean) => void;
+    pathIsDir.mockImplementationOnce(() => new Promise<boolean>((r) => (answer = r)));
+    render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: [FOLDER] });
+    });
+    act(() => useProjectStore.setState({ loading: true }));
+    await act(async () => answer(true));
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("stops listening when the screen goes", async () => {
+    const { unmount } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    unmount();
+    expect(fileDropUnlisten).toHaveBeenCalledTimes(1);
+    expect(fileDropHandlers.size).toBe(0);
   });
 });
