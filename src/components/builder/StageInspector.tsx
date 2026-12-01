@@ -3,7 +3,7 @@ import { ChevronRight, X } from "lucide-react";
 import { ModelPicker } from "../ModelPicker";
 import { Listbox } from "../controls/Listbox";
 import { SegmentedControl } from "../controls/SegmentedControl";
-import { Switch } from "../controls/Switch";
+import { Switch } from "../settings/shared";
 import { FOCUS_RING, IconAction } from "../controls/Button";
 import { Stepper } from "../controls/Stepper";
 import { Reveal } from "../primitives/Reveal";

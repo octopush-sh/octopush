@@ -14,7 +14,7 @@ import { Reveal } from "./primitives/Reveal";
 import { StageOctoStatus } from "./direct/StageOctoStatus";
 import { buildJournalItems } from "./direct/JournalItems";
 import { Button, IconAction } from "./controls/Button";
-import { Switch } from "./controls/Switch";
+import { Switch } from "./settings/shared";
 import { Stepper } from "./controls/Stepper";
 import { SegmentedControl } from "./controls/SegmentedControl";
 import { ModelPicker } from "./ModelPicker";
