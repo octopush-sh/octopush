@@ -29,6 +29,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
 - *PR 7, the Direct launcher:* the brief card with its facts (At most, Runs in, unattended) and the ceremonial Begin, the notes between the card and Crew, the ticket rail as a radiogroup of 150px cards at full ink, the stage line as a card, the runs-left line, and the offline rule (§8 "Direct mode — canvas patterns").
 - *PR 8, the Direct run view and builder:* the run view on the canvas's ground (run header in the label voice, stage cards as small `panel` cards, the focus pane the one card, the ledger a mono line, the decision bar a card whose actions are cast ink / ghost / quiet), the journal as ledger rows, and the builder's nodes, palette, toolbar and inspector in the card, label and button patterns; `Switch` replaces the gate's `TogglePill` there (§8 "Direct mode — canvas patterns", `src/lib/directStyles.ts`).
+- *PR 11, New project:* a room (`OverlayRoom` with `closeOnEscape={false}`, its own Escape after the desk's popovers) with Back · the step index · Close; a 680px column with one serif 30px headline per step; the four large choice cards (§4 "Choice card, large"); fields with sans labels on `border-strong`; Begin a new study ceremonial, Clone it and Open the folder ink; the private-repo and SSH panels as cards; `PenLine` for From a prompt.
 - *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The second half carries it to Models, Usage, Routines, Integrations, Account, Shortcuts, Privacy and About: lists as cards of rows, stats as cards, master lists on the room's ground with the raised current line, every pane action a sans `Button` casting, and the Settings dialogs on the sheet's frame (`DIALOG_FRAME`).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
@@ -460,6 +461,10 @@ A few ways to do **one** thing, exactly one chosen: how the Welcome desk begins 
 - **Honest about what can't be chosen.** A choice this Mac or this connection can't do stays in place, mute at 60%, `aria-disabled`, with the reason as its `title`; the helper line under the group says why in words and offers the way out. Never hide it.
 - **Keyboard:** one tab stop (the chosen one); the arrow keys move and choose, wrap, and skip a choice that is off.
 - **One helper line under it** (sans, sage, `aria-live="polite"`), crossfading through `<FadeSwap>` when the choice changes.
+
+### Choice card, large (Atelier, refined, #1352, spec §3.7)
+
+New project's four types. A radio in a `radiogroup` with one tab stop: `panel` with the soft hairline, `rounded-pop` (10px) and `--lift-soft` on the room; `border-strong` under the pointer; chosen: a `brass-dim` edge on `brass-ghost`, the icon brass. The icon sits in a 30px `panel-2` square (`rounded-control`) above the title (sans 13.5/600), then one sage line (12.5). The arrows move between cards; choosing has a side effect (it opens the details), so only Enter, Space or a click chooses. In a sheet the small form uses `bg` as its ground so it recedes on `panel` (the New mission PR).
 
 ### Fact with a popover (2026-11-30, #1341)
 
@@ -1407,6 +1412,13 @@ frames a destination, not an interruption. Rules:
   columns (Models, Integrations' issue tracking) splits inside the column.
   `settings/contentWidth.test.ts` fails if a pane brings back a pixel
   `max-w-[…]` (a ModalShell panel is not pane content and is exempt).
+- `closeOnEscape={false}` leaves Escape to the room's content: New project
+  holds the genesis desk, whose facts take Escape on `document` in the
+  capture phase, after the room's window-level listener would already have
+  closed it. Such a room listens itself, in the bubble phase, and still
+  ignores Escape from a field or under a dialog; once it handles one it stops
+  its propagation, so nothing behind the room acts on it. A room moves focus
+  into itself when it opens and back to its opener when it closes.
 - A room is **entered from existing chrome** (the window bar, the rail foot, a shortcut) and never
   persistent — it adds zero standing pixels. One room per concept (§9).
 - Current residents: **Settings** (`⌘,`) and **Mission Control** (`⌘⇧M`) — the
