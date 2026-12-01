@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CHANGELOG_URL, PAGER_DOTS, WhatsNewModal, pagerWindow, parseInline } from "./WhatsNewModal";
 import { TourOverlay, placeBubble } from "./TourOverlay";
+import { bars } from "../lib/tokens";
 import { useWhatsNewStore } from "../stores/whatsNewStore";
 import { useTourStore } from "../stores/tourStore";
 import { playTour, stopTour } from "../lib/tour/runner";
@@ -258,6 +259,15 @@ describe("placeBubble", () => {
   it("clamps horizontally inside the viewport", () => {
     expect(placeBubble({ top: 100, left: 980, width: 20, height: 20 }, size, vp).left).toBe(1000 - 300 - 12);
     expect(placeBubble({ top: 100, left: 0, width: 20, height: 20 }, size, vp).left).toBe(12);
+  });
+  it("never lands in the traffic lights' corner (#1402)", () => {
+    // A tall spot at the left leaves room neither above nor below: the
+    // bubble is clamped to the top-left edge, then steps right of the lights.
+    const tall = placeBubble({ top: 60, left: 0, width: 200, height: 700 }, size, vp);
+    expect(tall.top).toBe(12);
+    expect(tall.left).toBe(parseFloat(bars.windowControls));
+    // Under the bar's line, the left edge stays where it was.
+    expect(placeBubble({ top: 100, left: 0, width: 20, height: 20 }, size, vp)).toMatchObject({ top: 130, left: 12 });
   });
 });
 

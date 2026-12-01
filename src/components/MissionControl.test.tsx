@@ -37,6 +37,8 @@ const { useMissionsStore } = await import("../stores/missionsStore");
 const { useGroupsStore } = await import("../stores/groupsStore");
 const { ipc } = await import("../lib/ipc");
 const { useDiffSizeStore, resetDiffSizeQueueForTests } = await import("../stores/diffSizeStore");
+const { expectRoomHeader } = await import("./primitives/roomHeaderExpect");
+const { WINDOW_CONTROLS_ROOM } = await import("../lib/windowControls");
 
 const mkRun = (id: string, status: RunStatus, over: Partial<Run> = {}): Run => ({
   id,
@@ -451,6 +453,25 @@ describe("MissionControl", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Dismiss from the board" })[0]);
     expect(useRunsStore.getState().settledAt).toEqual({ z: expect.any(Number) });
     expect(container.querySelector('[data-tour="mission-control-away"]')).toBeNull();
+  });
+
+  it("heads the room with a RoomHeader; the away line stays under it, out of the drag region (#1402)", () => {
+    useRunsStore.setState({
+      runsByWs: { "ws-x": [mkRun("x", "completed", { costUsd: 0.4, baselineUsd: 2 })] },
+      settledAt: { x: 1 },
+      awayRunIds: ["x"],
+      awayStatus: "loaded",
+    });
+    renderRoom();
+    const header = expectRoomHeader(screen.getByRole("region", { name: "Mission Control" }));
+    expect(header).toContainElement(screen.getByRole("heading", { level: 1, name: "Mission Control" }));
+    expect(header).toContainElement(screen.getByRole("button", { name: "Close Mission Control" }));
+    // Notes under the line (the away line, the sign-in command) can be
+    // selected, so they sit outside the deep drag region, aligned with the Octo.
+    const away = document.querySelector('[data-tour="mission-control-away"]')!;
+    expect(header).not.toContainElement(away as HTMLElement);
+    expect(away.closest("[data-tauri-drag-region]")?.getAttribute("data-tauri-drag-region") ?? null).not.toBe("deep");
+    expect(away.parentElement).toHaveClass(WINDOW_CONTROLS_ROOM);
   });
 
   it("has no away line while loading, when nothing settled, or for session-only settles", () => {

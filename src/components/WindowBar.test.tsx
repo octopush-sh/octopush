@@ -19,6 +19,13 @@ vi.mock("../stores/upgradeStore", () => ({
 import { WindowBar, type ModeAction } from "./WindowBar";
 import { useScratchpadStore } from "../stores/scratchpadStore";
 import barSrc from "./WindowBar.tsx?raw";
+import overlayRoomSrc from "./primitives/OverlayRoom.tsx?raw";
+import settingsSrc from "./Settings.tsx?raw";
+import logbookSrc from "./LogbookRoom.tsx?raw";
+import missionControlSrc from "./MissionControl.tsx?raw";
+import newProjectSrc from "./NewProjectFlow.tsx?raw";
+import quickViewSrc from "../quickview/QuickViewApp.tsx?raw";
+import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
 
 /** The real stylesheet (Vitest blanks CSS imports, so read the file). */
 async function readStylesCss(): Promise<string> {
@@ -86,6 +93,27 @@ describe("WindowBar (#1352)", () => {
       const value = el.getAttribute("data-tauri-drag-region");
       expect(value === null || value === "false", el.outerHTML.slice(0, 80)).toBe(true);
     }
+  });
+
+  it("leaves the traffic lights the room every room header leaves them: one class, one token (#1402)", () => {
+    renderBar();
+    const bar = document.querySelector('[data-tour="window-bar"]')!;
+    const left = bar.firstElementChild!.firstElementChild as HTMLElement;
+    // The room is the left track's padding, so the first thing in it is the
+    // rail toggle; no spacer or literal width of its own.
+    expect(left.className.split(/\s+/)).toContain(WINDOW_CONTROLS_ROOM);
+    expect(left.firstElementChild).toHaveAttribute("data-tour", "bar-rail-toggle");
+    expect(barSrc).not.toMatch(/w-\[\d+px\]\s+flex-none/);
+    // The rooms and Quick View take the same class, not a copy of the value.
+    for (const [name, src] of Object.entries({ OverlayRoom: overlayRoomSrc, QuickViewApp: quickViewSrc })) {
+      expect(src, name).toContain("WINDOW_CONTROLS_ROOM");
+      expect(src, name).not.toContain("--window-controls-w");
+    }
+    for (const [name, src] of Object.entries({ Settings: settingsSrc, LogbookRoom: logbookSrc, MissionControl: missionControlSrc, NewProjectFlow: newProjectSrc })) {
+      expect(src, name).toContain("<RoomHeader");
+      expect(src, name).not.toMatch(/h-\[52px\]/);
+    }
+    expect(WINDOW_CONTROLS_ROOM).toBe("pl-[var(--window-controls-w)]");
   });
 
   it("holds, left to right: the rail toggle, the identity; the switcher; the tail, fleet, action, Scratchpad, History, Companion", () => {

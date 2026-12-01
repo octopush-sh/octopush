@@ -98,6 +98,7 @@ const { NewProjectFlow } = await import("./NewProjectFlow");
 const { useProjectStore } = await import("../stores/projectStore");
 const { Fact } = await import("./genesis/Fact");
 const { CircleDollarSign } = await import("lucide-react");
+const { expectRoomHeader } = await import("./primitives/roomHeaderExpect");
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -127,6 +128,18 @@ describe("NewProjectFlow — Step I (type selection)", () => {
     expect(screen.getByText("Clone")).toBeInTheDocument();
     expect(screen.getByText("Open")).toBeInTheDocument();
     expect(screen.getByText("From a prompt")).toBeInTheDocument();
+  });
+
+  it("heads the room with a RoomHeader: Back clear of the traffic lights, the steps at the window's centre (#1402)", () => {
+    render_flow();
+    const header = expectRoomHeader(screen.getByRole("region", { name: "A new project" }));
+    expect(header).toContainElement(screen.getByRole("button", { name: "Back" }));
+    expect(header).toContainElement(screen.getByRole("button", { name: "Close (Esc)" }));
+    // The step index is centred on the window, not between Back and Close,
+    // so the lights' room on the left doesn't push it off the column.
+    const steps = screen.getByRole("list", { name: "Steps" });
+    expect(header).toHaveClass("relative");
+    expect(steps).toHaveClass("absolute", "left-1/2", "-translate-x-1/2");
   });
 
   it("Open card is enabled (not disabled)", () => {

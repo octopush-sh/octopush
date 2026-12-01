@@ -107,6 +107,7 @@ describe("Atelier, refined tokens (#1352) mirror styles.css", () => {
     const src = await css();
     expect(declared(src, "--bar-h")).toBe(bars.bar);
     expect(declared(src, "--status-h")).toBe(bars.status);
+    expect(declared(src, "--window-controls-w")).toBe(bars.windowControls);
     expect(declared(src, "--bar-left-floor")).toBe(bars.leftFloor);
     expect(declared(src, "--bar-fact-min")).toBe(bars.factMin);
     expect(declared(src, "--bar-project-max")).toBe(bars.projectMax);

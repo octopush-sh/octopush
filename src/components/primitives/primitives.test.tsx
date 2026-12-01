@@ -644,6 +644,27 @@ describe("MidTruncate — a cut head keeps its own ellipsis (#864)", () => {
   });
 });
 
+describe("RoomHeader — the window controls' room (#1402)", () => {
+  it("leaves the traffic lights the bar's room on a bar-height line and drags the window", async () => {
+    const { OverlayRoom, RoomHeader } = await import("./OverlayRoom");
+    const { expectRoomHeader } = await import("./roomHeaderExpect");
+    render(
+      <OverlayRoom onClose={vi.fn()} ariaLabel="Room">
+        <RoomHeader className="gap-2.5 pr-4">
+          <h1>Room</h1>
+          <button type="button">Close</button>
+        </RoomHeader>
+        <p>body</p>
+      </OverlayRoom>,
+    );
+    const header = expectRoomHeader(screen.getByRole("region", { name: "Room" }));
+    // The caller's classes are added, not swapped for the room's.
+    expect(header).toHaveClass("gap-2.5", "pr-4", "flex", "items-center", "shrink-0");
+    // Its control is left to Tauri's own skip: no drag attribute of its own.
+    expect(screen.getByRole("button", { name: "Close" })).not.toHaveAttribute("data-tauri-drag-region");
+  });
+});
+
 describe("OverlayRoom — Escape", () => {
   it("closes on Escape by default, and leaves it to its content with closeOnEscape={false}", async () => {
     const { OverlayRoom } = await import("./OverlayRoom");

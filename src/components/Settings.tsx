@@ -20,7 +20,7 @@ import { PrivacyPane } from "./settings/PrivacyPane";
 import { IntegrationsPane } from "./settings/IntegrationsPane";
 import { AboutPane } from "./settings/AboutPane";
 import { AccountPane } from "./settings/AccountPane";
-import { OverlayRoom } from "./primitives/OverlayRoom";
+import { OverlayRoom, RoomHeader } from "./primitives/OverlayRoom";
 import { Button, FOCUS_RING } from "./controls/Button";
 import { usePerfStore } from "../stores/perfStore";
 
@@ -46,8 +46,9 @@ export function Settings({ open, initialTab = "general", focus = null, onClose, 
   return (
     <OverlayRoom onClose={onClose} ariaLabel="Settings">
       {/* Header (spec §4.8): the Octo, the label, and Close. The room has no
-          headline of its own; each pane carries one. */}
-      <header className="flex h-[52px] shrink-0 items-center gap-2.5 pl-5 pr-4">
+          headline of its own; each pane carries one. `RoomHeader` leaves the
+          traffic lights their room and drags the window (#1402). */}
+      <RoomHeader className="gap-2.5 pr-4">
         <OctoMark size={18} />
         <h1 className="octo-label">Settings</h1>
         <Button
@@ -60,7 +61,7 @@ export function Settings({ open, initialTab = "general", focus = null, onClose, 
           <kbd className="font-mono text-[10.5px] font-normal text-octo-mute">Esc</kbd>
           Close
         </Button>
-      </header>
+      </RoomHeader>
 
       {/* Body: grouped nav + pane */}
       <div className="flex min-h-0 flex-1 overflow-hidden">

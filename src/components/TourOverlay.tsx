@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useTourStore } from "../stores/tourStore";
 import { stopTour, tourBack, tourNext } from "../lib/tour/runner";
+import { bars } from "../lib/tokens";
 
 export interface Box { top: number; left: number; width: number; height: number }
 
@@ -15,9 +16,15 @@ const GAP = 10;
 const EDGE = 12;
 export const BUBBLE_WIDTH = 300;
 
+/** The window's top-left corner, where macOS draws the traffic lights over
+ *  the webview (#1402): the window controls' room on a bar-height line. */
+const CONTROLS_CORNER = { width: parseFloat(bars.windowControls), height: parseFloat(bars.bar) };
+
 /** Where the caption bubble goes: below the spot when it fits, else above,
  *  else wherever it overflows least; horizontally centred on the spot and
- *  clamped inside the viewport. */
+ *  clamped inside the viewport. A bubble clamped into the traffic lights'
+ *  corner (a tall spot that leaves room neither above nor below) steps right
+ *  of it, so the lights never draw over its text. */
 export function placeBubble(
   spot: Box,
   size: { width: number; height: number },
@@ -32,7 +39,8 @@ export function placeBubble(
   const rawTop = side === "below" ? below : above;
   const top = Math.max(EDGE, Math.min(rawTop, viewport.height - size.height - EDGE));
   const maxLeft = Math.max(EDGE, viewport.width - size.width - EDGE);
-  const left = Math.max(EDGE, Math.min(spot.left + spot.width / 2 - size.width / 2, maxLeft));
+  let left = Math.max(EDGE, Math.min(spot.left + spot.width / 2 - size.width / 2, maxLeft));
+  if (top < CONTROLS_CORNER.height && left < CONTROLS_CORNER.width) left = Math.min(CONTROLS_CORNER.width, maxLeft);
   return { top, left, side };
 }
 

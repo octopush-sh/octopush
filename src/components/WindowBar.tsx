@@ -11,6 +11,7 @@ import { useEntitlement } from "../hooks/useEntitlement";
 import type { WorkspaceMode } from "../lib/modes";
 import { tourId } from "../lib/tour/ids";
 import { measureBar } from "../lib/barFloor";
+import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
 
 /** The mode's one action on the bar (spec §4.1): Run `New session`, Talk
  *  `New chat`, Direct `Import crew`. Review has none: Accept all stays in its
@@ -178,12 +179,12 @@ export function WindowBar({
       <div ref={gridRef} className="octo-bar-grid">
       {/* Left: the traffic lights' room (the window places them; see
           `trafficLightPosition` in tauri.conf.json), the rail toggle, then
-          the identity cluster. */}
+          the identity cluster. The room is the track's left padding, the
+          same class every room header takes (`WINDOW_CONTROLS_ROOM`, #1402). */}
       {/* The tracks carry the bar's side padding, not the bar: a container
           query reads its container's content box, and the ladder's rungs are
           the window's widths. */}
-      <div ref={leftRef} className="flex h-full min-w-0 items-center gap-1 pl-2.5">
-        <span aria-hidden className="h-full w-[70px] flex-none" />
+      <div ref={leftRef} className={`flex h-full min-w-0 items-center gap-1 ${WINDOW_CONTROLS_ROOM}`}>
         <IconAction
           icon={PanelLeft}
           label={railCollapsed ? "Unfold the rail" : "Fold the rail"}
