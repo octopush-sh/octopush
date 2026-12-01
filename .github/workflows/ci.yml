@@ -3,6 +3,10 @@ name: CI
 # Every PR (including the ones agents open) must pass this before review.
 on:
   pull_request:
+  # Ready for a merge queue on main (#1399): the queue tests each group of PRs
+  # on top of main before it merges them, through this event.
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
   # The nightly workflows push with GITHUB_TOKEN, which starts no workflows;
@@ -12,6 +16,11 @@ on:
 permissions:
   contents: read
 
+# One run per ref: a new push to a branch cancels its older run. Each merge
+# group has a ref of its own (gh-readonly-queue/main/pr-<n>-<base sha>), so
+# groups never cancel each other; only a re-run of the same group would. When
+# the queue rebuilds a group (one ahead of it failed), the new group gets a new
+# ref and the old one's run just finishes unused.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -31,8 +40,59 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  changes:
+    # Does this run need the macOS backend? Only a pull request or a merge group
+    # that changes something the Rust build or its tests read does
+    # (scripts/ci-changes.mjs lists those paths). Pushes to main and manual runs
+    # always run it, so every merge is still built and tested in full on main.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.classify.outputs.rust }}
+    steps:
+      # Full history, without file contents: the PR's merge base must be
+      # reachable. Only the classifier itself is checked out.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+          sparse-checkout: scripts/ci-changes.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v7
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          node-version: 22
+      - id: classify
+        shell: bash
+        # The base commit's classifier runs, never the PR's own: a change can't
+        # decide its own skip (and one that edits the classifier runs the
+        # backend). Anything but an explicit `rust=false` runs the backend: a
+        # base without the classifier, a git error, an odd answer.
+        run: |
+          set -uo pipefail
+          rust=true
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")" ;;
+            merge_group) base="$(jq -r '.merge_group.base_sha // empty' "$GITHUB_EVENT_PATH")" ;;
+            *) base="" ; echo "$GITHUB_EVENT_NAME: the backend always runs" ;;
+          esac
+          if [ -n "$base" ]; then
+            if git show "$base:scripts/ci-changes.mjs" > "$RUNNER_TEMP/ci-changes.mjs"; then
+              out="$(node "$RUNNER_TEMP/ci-changes.mjs")" && [ "$out" = "rust=false" ] && rust=false
+            else
+              echo "no scripts/ci-changes.mjs at the base ($base): the backend runs"
+            fi
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "backend: $([ "$rust" = true ] && echo runs || echo "skipped, no change the Rust build reads")" >> "$GITHUB_STEP_SUMMARY"
+
   backend:
     # Keychain, the seatbelt sandbox and PTY code are macOS-only.
+    # Skipped only when `changes` succeeded and said `false`. A skipped job
+    # counts as passed for a required check, so when `changes` fails or times
+    # out this runs rather than skip on a guess.
+    needs: changes
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false') }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -94,6 +154,8 @@ jobs:
       - name: clip recorder logic
         # Pure parts only (selection, size fitting). Browser recording is not run in CI.
         run: node --test scripts/clips/lib.test.mjs
+      - name: CI path classifier (the backend skip)
+        run: node --test scripts/ci-changes.test.mjs
       - name: release helpers and the nightly beta routine
         run: node --test scripts/release.test.mjs scripts/release-beta.test.mjs scripts/web-version.test.mjs scripts/rerun-starved.test.mjs scripts/homebrew-cask.test.mjs
       - name: routine scripts

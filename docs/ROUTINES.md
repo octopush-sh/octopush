@@ -39,6 +39,38 @@ You approve ideas; everything else runs continuously (VISION.md §8–§9): the 
 
 Every workflow also has **Run workflow** (Actions tab) for a manual run. Schedules sit off the hour on purpose: GitHub delays (and sometimes drops) scheduled runs at :00 under load.
 
+### CI
+
+[`ci.yml`](../.github/workflows/ci.yml) runs on pull requests, on merge groups (`merge_group`, for a
+merge queue on `main`), on every push to `main` and on **Run workflow**. Its jobs: `frontend`
+(typecheck and Vitest, Linux), `backend` (`cargo build --bins`, `cargo test`, `cargo clippy` on a
+macOS runner: 7–14 minutes, plus the wait for one), `repo-rules` (the `AGENTS.md` mirror,
+changesets and the scripts' `node --test` suites) and `sandbox-end`; on `main` also `main-red`,
+and on an agent branch `review-next`.
+
+**When the backend runs.** A first job, `changes` (Linux, a few seconds), decides:
+
+- **Push to `main` and Run workflow: always.** Every merge is built and tested in full on `main`, so
+  a wrong skip earlier still turns `main` red ([When main is red](#when-main-is-red)). The builder
+  starts CI on its `agent/…` branches with Run workflow (its pushes start nothing), so agent PRs
+  always run the backend too.
+- **Pull request and merge group: only when a changed path is one the Rust build or its tests
+  read.** `scripts/ci-changes.mjs` holds the list: all of `src-tauri/`; any `Cargo.toml`,
+  `Cargo.lock`, `rust-toolchain*`, `clippy.toml` or `.cargo/` anywhere; `ci.yml` and the classifier
+  itself; and the files outside `src-tauri/` that Rust includes or reads (`src/styles.css`, a few
+  `src/lib/` JSON and TS files, `scripts/record-claude-fixtures.sh`). `scripts/ci-changes.test.mjs`
+  scans the crate for `include_str!`, `include_bytes!` and `CARGO_MANIFEST_DIR` joins, so a new one
+  fails CI until it is listed. Paths are compared without case, as the macOS runner's file system
+  compares them. A pull request is diffed from its merge base (`base...head`), a merge group from
+  its own base (`base_sha..head_sha`: the queue already tested what sits below it).
+- **Any doubt runs it.** The base commit's copy of the classifier runs, never the PR's, so a change
+  can't decide its own skip. The backend is skipped only when `changes` succeeded and answered
+  exactly `false`; a git error, a missing sha or a failed `changes` job runs it. A skipped job counts
+  as passed for a required check, which is why every doubt goes that way.
+
+A run that skipped the backend says nothing about Rust: the run shows `backend` as skipped, and its
+summary says why.
+
 ### Fix rounds
 
 The cycle parks a PR (`needs-owner`) only for what it can't fix itself. These send a builder PR
