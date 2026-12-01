@@ -191,6 +191,19 @@ describe("the slim rail", () => {
     expect(fly.querySelector(".font-serif")).toBeNull();
   });
 
+  it("sets the active cell's brass edge inside the cell, clear of the monogram box", () => {
+    render(<Rail isCollapsed />);
+    const active = screen.getByLabelText("Alpha");
+    const edge = active.querySelector<HTMLElement>(".bg-octo-brass")!;
+    // The 24px monogram box starts 4px into the 32px cell: the 2px bar sits
+    // 2px in, so it ends where the box begins.
+    expect(edge.style.left).toBe("2px");
+    expect(edge).toHaveClass("w-[2px]", "rounded-full");
+    expect(edge.style.top).toBe("8px");
+    const box = Array.from(active.querySelectorAll("span")).find((el) => el.textContent === "A")!;
+    expect(box).toHaveClass("h-6", "w-6");
+  });
+
   it("keeps Add a project at the head", () => {
     const onAdd = vi.fn();
     render(<Rail isCollapsed onAddProject={onAdd} />);

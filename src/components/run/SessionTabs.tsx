@@ -68,11 +68,13 @@ export const LINE_PAD_PX = 4;
 const NAME_MAX_CH = 16;
 /** One character of a name in mono 11.5px: JetBrains Mono's advance is 0.6em. */
 const NAME_CH_PX = 6.9;
-/** A named tab around its name: the tab itself (8px in, the 13px icon, a 6px
- *  gap, the name, a 6px gap, the 6px status dot, 4px out), then the
- *  chevron's 16px slot and 4px after it. The slot is kept while the chevron
- *  is hidden, so revealing it on hover never moves a tab. */
-export const NAMED_FRAME_PX = 8 + 13 + 6 + 6 + 6 + 4 + 16 + 4;
+/** A named tab around its name, its chevron hidden: 8px in, the 13px icon, a
+ *  6px gap, the name, a 6px gap, the 6px status dot, 8px out. */
+export const NAMED_FRAME_PX = 8 + 13 + 6 + 6 + 6 + 8;
+/** What a shown chevron adds to its tab: its 16px, pulled 4px into the tab's
+ *  padding, and 4px after it. Hidden, it takes no room (owner review: the
+ *  slot it kept read as an uneven gap after every other tab). */
+export const CHEVRON_PX = 16 - 4 + 4;
 
 /**
  * The sessions that get a tab, in session order. Up to `capacity` all do;
@@ -123,10 +125,15 @@ export function lineWidth(cells: number, hasMore: boolean): number {
 }
 
 /** The strip's width with a named tab for each of `labels`, or, given
- *  `onlyIndex`, a named tab for that one and icon tabs for the rest. */
+ *  `onlyIndex`, a named tab for that one and icon tabs for the rest. It keeps
+ *  room for the chevrons that can show at once: the focused tab's, always,
+ *  and, among named tabs, one more opened by the pointer or the keyboard (an
+ *  icon tab has none), so revealing one never pushes the controls out of the
+ *  head's clip. */
 export function namedLineWidth(labels: readonly string[], hasMore = false, onlyIndex = -1): number {
   const tabs = labels.map((l, i) => (onlyIndex === -1 || i === onlyIndex ? namedCellWidth(l) : CELL_PX));
-  return row(...tabs, ...(hasMore ? [MORE_PX] : []), CONTROL_PX, ...TAIL_PX);
+  const chevrons = onlyIndex === -1 && labels.length > 1 ? 2 : 1;
+  return row(...tabs, ...(hasMore ? [MORE_PX] : []), CONTROL_PX, ...TAIL_PX) + chevrons * CHEVRON_PX;
 }
 
 /**
@@ -264,7 +271,8 @@ interface SortableTabProps {
   onMouseEnter: (el: HTMLElement) => void;
   onMouseLeave: () => void;
   onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => void;
-  onAuxClick: (e: React.MouseEvent<HTMLDivElement>) => void;
+  /** A middle-click on the tab: pressed and released on it. */
+  onMiddleClick: () => void;
   children: ReactNode;
 }
 
@@ -283,9 +291,11 @@ function SortableTab({
   onMouseEnter,
   onMouseLeave,
   onContextMenu,
-  onAuxClick,
+  onMiddleClick,
   children,
 }: SortableTabProps) {
+  // The middle button was pressed on this tab and not dragged off it.
+  const middlePressed = useRef(false);
   const { setNodeRef, listeners, transform, transition, isDragging } = useSortable({
     id,
     disabled,
@@ -303,15 +313,33 @@ function SortableTab({
         isDragging ? "z-[1] cursor-grabbing bg-octo-panel-2" : ""
       }`}
       {...listeners}
-      // The middle button never starts a drag (dnd-kit's sensor takes the
-      // primary one only); its press must not start the browser's autoscroll.
+      // A middle-click acts on the button's release, not on `auxclick`:
+      // WebKit before Safari 18.2 (the app's webview on older macOS) never
+      // fires `auxclick`. Where it does fire, it only has its default
+      // swallowed, so one press acts once. The press must start on this tab;
+      // one dragged off it (`mouseleave`) does nothing. The middle button
+      // never starts a drag (dnd-kit's sensor takes the primary one only),
+      // and its press must not start the browser's autoscroll.
       onMouseDown={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        middlePressed.current = true;
+      }}
+      onMouseUp={(e) => {
+        if (e.button !== 1 || !middlePressed.current) return;
+        middlePressed.current = false;
+        e.preventDefault();
+        onMiddleClick();
+      }}
+      onAuxClick={(e) => {
         if (e.button === 1) e.preventDefault();
       }}
-      onAuxClick={onAuxClick}
       onContextMenu={onContextMenu}
       onMouseEnter={(e) => onMouseEnter(e.currentTarget)}
-      onMouseLeave={onMouseLeave}
+      onMouseLeave={() => {
+        middlePressed.current = false;
+        onMouseLeave();
+      }}
     >
       {children}
     </div>
@@ -759,10 +787,8 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                 label.dismiss();
                 setMenu({ id: t.id, x: e.clientX, y: e.clientY });
               }}
-              onAuxClick={(e) => {
-                if (e.button !== 1 || renaming) return;
-                e.preventDefault();
-                requestClose(t);
+              onMiddleClick={() => {
+                if (!renaming) requestClose(t);
               }}
             >
               {renaming ? (
@@ -818,6 +844,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                   // The menu opens from ⇧F10 or the context-menu key (and the
                   // chevron, a pointer's way to the same menu).
                   aria-haspopup="menu"
+                  aria-keyshortcuts="Shift+F10"
                   tabIndex={t.id === stopId ? 0 : -1}
                   data-testid={`session-tab-${t.id}`}
                   data-shown={shown ? "true" : "false"}
@@ -863,7 +890,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                     label.hide(t.id);
                   }}
                   className={`flex h-full min-w-0 items-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] focus-visible:outline-none ${
-                    named ? "gap-1.5 pl-2 pr-1" : "w-[26px] justify-center"
+                    named ? "gap-1.5 px-2" : "w-[26px] justify-center"
                   } ${ink}`}
                 >
                   {glyph}
@@ -879,10 +906,14 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                 </button>
               )}
 
-              {/* The chevron: the pointer's way into the session's menu. Its
-                  slot is kept while it is hidden, so it never moves a tab.
-                  Not a tab stop (a tablist holds tabs): the keyboard opens the
-                  same menu from the tab with ⇧F10 or the context-menu key. */}
+              {/* The chevron: the pointer's way into the session's menu, shown
+                  on the focused session's tab, and on any named tab under the
+                  pointer or with the keyboard in it. Hidden, it takes no room:
+                  its width glides open (none of it under reduced motion) and
+                  it tucks 4px into the tab's padding. Not a tab stop (a
+                  tablist holds tabs): the keyboard opens the same menu from
+                  the tab with ⇧F10 or the context-menu key, and focusing the
+                  tab reveals the chevron as the pointer does. */}
               {named && !renaming && (
                 <span
                   aria-hidden
@@ -905,10 +936,11 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                     else openMenuAtTab(t.id);
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
-                  className={`mr-1 flex h-[18px] w-4 shrink-0 cursor-pointer items-center justify-center rounded-control text-octo-mute transition-[opacity,color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory ${
+                  data-shown={focused || menuOpen ? "always" : undefined}
+                  className={`flex h-[18px] w-4 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-control text-octo-mute transition-[max-width,margin,opacity,color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory motion-reduce:transition-none ${
                     focused || menuOpen
-                      ? "opacity-100"
-                      : "opacity-0 group-focus-within/tab:opacity-100 group-hover/tab:opacity-100"
+                      ? "-ml-1 mr-1 max-w-4 opacity-100"
+                      : "ml-0 mr-0 max-w-0 opacity-0 group-focus-within/tab:-ml-1 group-focus-within/tab:mr-1 group-focus-within/tab:max-w-4 group-focus-within/tab:opacity-100 group-hover/tab:-ml-1 group-hover/tab:mr-1 group-hover/tab:max-w-4 group-hover/tab:opacity-100"
                   }`}
                 >
                   <ChevronDown size={12} strokeWidth={1.75} />

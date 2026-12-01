@@ -15,6 +15,7 @@ import {
   type RunLayout,
 } from "../../stores/terminalLayoutStore";
 import { iconForSessionRole } from "../../lib/roleIcons";
+import { ROLE_WORD } from "../../lib/sessionRole";
 import { sessionDoing } from "../../lib/sessionDoing";
 import { terminalCellWidth } from "../../lib/xtermTheme";
 import { tourId } from "../../lib/tour/ids";
@@ -341,14 +342,16 @@ function PaneLabel({ workspaceId, slot, terminalId, focused, onFocus, onLeave }:
     >
       {session ? (
         <>
-          <Icon
-            size={13}
-            strokeWidth={1.75}
-            aria-hidden
-            className={`shrink-0 transition-colors duration-[var(--dur-standard)] ${
-              focused ? "text-octo-ivory" : "text-octo-mute"
-            }`}
-          />
+          <span title={ROLE_WORD[session.role]} data-testid={`run-pane-role-${slot}`} className="flex shrink-0">
+            <Icon
+              size={13}
+              strokeWidth={1.75}
+              aria-hidden
+              className={`transition-colors duration-[var(--dur-standard)] ${
+                focused ? "text-octo-ivory" : "text-octo-mute"
+              }`}
+            />
+          </span>
           <FadeSwap swapKey={session.id} className="flex min-w-0 shrink items-center">
             <span
               data-testid={`run-pane-name-${slot}`}

@@ -98,8 +98,12 @@ describe("RunPanes", () => {
     expect(screen.getByTestId("run-pane-name-1").className).toContain("text-octo-ivory");
     expect(label(0).className).not.toContain("border-strong");
     expect(screen.getByTestId("run-pane-name-0").className).toContain("text-octo-sage");
-    // What it is doing rides the name's title; the words are the tab's.
+    // What it is doing rides the name's title; the words are the tab's. The
+    // icon names the role.
     expect(screen.getByTestId("run-pane-name-0")).toHaveAttribute("title", "Label a · shell at the prompt");
+    expect(screen.getByTestId("run-pane-role-0")).toHaveAttribute("title", "shell at the prompt");
+    patch("b", { role: "dev" });
+    expect(screen.getByTestId("run-pane-role-1")).toHaveAttribute("title", "dev server");
 
     // A press on a label focuses its pane without moving sessions.
     fireEvent.click(label(0));
@@ -123,7 +127,7 @@ describe("RunPanes", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByRole("menu")).toBeNull();
     // Work never borrows brass.
-    const icon = label.querySelector("svg")!.getAttribute("class");
+    const icon = screen.getByTestId("run-pane-role-0").querySelector("svg")!.getAttribute("class");
     expect(`${icon} ${screen.getByTestId("run-pane-name-0").className}`).not.toContain("brass");
   });
 

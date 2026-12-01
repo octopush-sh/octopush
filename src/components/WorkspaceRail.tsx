@@ -1413,6 +1413,9 @@ function IdentityEdge({
  *  left edge, 8px from its top and bottom (a 16px bar). */
 export const RAIL_EDGE_LEFT = 4;
 export const RAIL_EDGE_INSET = 8;
+/** In the slim rail's 32px cell the 24px monogram box starts 4px in, so the
+ *  2px bar sits 2px in: up to the box, never over it. */
+export const SLIM_EDGE_LEFT = 2;
 
 // ───────────────────────────── expanded: project group ─────────────────────────────
 
@@ -2617,8 +2620,9 @@ function CollapsedCell({
           active ? RAIL_ACTIVE : RAIL_HOVER
         }`}
       >
-        {/* 3px in: the 24px monogram box starts 4px into the 32px cell. */}
-        <IdentityEdge active={active} running={running} left={3} />
+        {/* 2px in: the 24px monogram box starts 4px into the 32px cell, so
+            the 2px bar ends where the box begins and never overlaps it. */}
+        <IdentityEdge active={active} running={running} left={SLIM_EDGE_LEFT} />
         <span
           className={`flex h-6 w-6 items-center justify-center rounded-control font-mono text-[12px] leading-none ${
             attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""

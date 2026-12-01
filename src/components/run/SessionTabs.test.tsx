@@ -30,6 +30,7 @@ const {
   SessionTabs,
   MAX_CELLS,
   NAMED_FRAME_PX,
+  CHEVRON_PX,
   LINE_FLOOR_PX,
   LINE_LAST_PX,
   LINE_PAD_PX,
@@ -102,9 +103,20 @@ const menuRows = () => screen.getAllByRole("menuitem").map((m) => m.textContent)
 const track = (px: number) => vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(px);
 /** A track where `n` sessions are icon tabs, every one of them. */
 const iconTrack = (n: number) => track(lineWidth(n, false) + 2 * LINE_PAD_PX);
-/** A middle (or other auxiliary) click on an element. */
-const auxClick = (el: Element, button: number) =>
-  act(() => void el.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button })));
+/** One mouse event with the given button, returned so its default can be read. */
+const mouse = (el: Element, type: string, button: number) => {
+  const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button });
+  act(() => void el.dispatchEvent(ev));
+  return ev;
+};
+/** A full middle (or other button's) click on an element, as WebKit before
+ *  Safari 18.2 sends it (no `auxclick`), or, with `aux`, as newer engines
+ *  do (`auxclick` after the release). */
+const buttonClick = (el: Element, button: number, aux = false) => {
+  mouse(el, "mousedown", button);
+  mouse(el, "mouseup", button);
+  if (aux) mouse(el, "auxclick", button);
+};
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -257,7 +269,7 @@ describe("SessionTabs — the status dot", () => {
       { id: "c", label: "logs" },
       { id: "d", label: "api" },
     ]);
-    patch("c", { running: false, endedAt: 1 });
+    patch("c", { running: false, exited: true });
     patch("d", { failed: true, running: false });
     renderTabs();
     expect(dot("a").dataset.tone).toBe("rest");
@@ -275,6 +287,39 @@ describe("SessionTabs — the status dot", () => {
     expect(dot("a")).toHaveAttribute("aria-hidden", "true");
     expect(tab("c")).toHaveAttribute("title", "logs · exited · ⌘⌥3");
     expect(tab("d")).toHaveAttribute("title", "api · didn't start · ⌘⌥4");
+  });
+
+  it("keeps the ring of a session that exited across a switch to another workspace and back", async () => {
+    const record = (id: string, label: string, position: number) => ({ id, workspaceId: WS, label, position, createdAt: 1 });
+    mockIpc.listTerminals.mockImplementation(async (ws: string) =>
+      ws === WS ? [record("a", "zsh", 0), record("b", "logs", 1)] : [],
+    );
+    mockIpc.listPtySessions.mockResolvedValue([]);
+    const store = () => useTerminalsStore.getState();
+    await act(() => store().loadTerminals(WS));
+    // Both shells spawn and draw their prompt; then the second one exits.
+    act(() => {
+      for (const id of ["a", "b"]) {
+        store().markRunning(WS, id, true);
+        store().markStarted(WS, id);
+      }
+      store().markRunning(WS, "b", false);
+    });
+    renderTabs();
+    expect(dot("b").dataset.tone).toBe("off");
+
+    // Away to another workspace and back: Run reloads this one's sessions.
+    await act(() => store().loadTerminals("ws-elsewhere"));
+    await act(() => store().loadTerminals(WS));
+    expect(dot("b").dataset.tone).toBe("off");
+    expect(tab("b")).toHaveAttribute("title", "logs · exited · ⌘⌥2");
+    expect(dot("a").dataset.tone).toBe("rest");
+
+    // A new shell in it is not exited any more.
+    act(() => store().markRunning(WS, "b", true));
+    expect(dot("b").dataset.tone).toBe("rest");
+    mockIpc.listTerminals.mockReset();
+    mockIpc.listPtySessions.mockReset();
   });
 
   it("is a ring while the shell is starting", () => {
@@ -437,9 +482,23 @@ describe("SessionTabs — the session menu", () => {
     seed([{ id: "a", label: "a" }, { id: "b", label: "b" }]);
     renderTabs();
     expect(chevron("a").className).toContain("opacity-100");
+    expect(chevron("a").className).toContain("max-w-4");
+    expect(chevron("a")).toHaveAttribute("data-shown", "always");
+    // Hidden, it takes no room (no gap after the dot), and its width glides
+    // open under the pointer or with the keyboard in the tab.
     expect(chevron("b").className).toContain("opacity-0");
-    expect(chevron("b").className).toContain("group-hover/tab:opacity-100");
-    expect(chevron("b").className).toContain("group-focus-within/tab:opacity-100");
+    expect(chevron("b").className).toMatch(/(^| )max-w-0( |$)/);
+    expect(chevron("b").className).toMatch(/(^| )mr-0( |$)/);
+    expect(chevron("b").className).toContain("overflow-hidden");
+    for (const how of ["group-hover/tab", "group-focus-within/tab"]) {
+      expect(chevron("b").className).toContain(`${how}:opacity-100`);
+      expect(chevron("b").className).toContain(`${how}:max-w-4`);
+    }
+    expect(chevron("b").className).toContain("transition-[max-width,margin,opacity");
+    expect(chevron("b").className).toContain("motion-reduce:transition-none");
+    expect(chevron("b")).not.toHaveAttribute("data-shown");
+    // The tab's padding is even on both sides while it is hidden.
+    expect(tab("b").className).toContain("px-2");
     // Inside the tab's box, so the chevron is part of the tab and its ground.
     expect(box("b").contains(chevron("b"))).toBe(true);
     expect(box("b").className).toContain("group/tab");
@@ -449,6 +508,7 @@ describe("SessionTabs — the session menu", () => {
     expect(chevron("b")).toHaveAttribute("aria-hidden", "true");
     expect(chevron("b").tabIndex).toBe(-1);
     expect(tab("b")).toHaveAttribute("aria-haspopup", "menu");
+    expect(tab("b")).toHaveAttribute("aria-keyshortcuts", "Shift+F10");
     // Released tours that pointed at Open beside land on the focused tab's.
     expect(chevron("a")).toHaveAttribute("data-tour", "run-open-beside");
     expect(chevron("b")).not.toHaveAttribute("data-tour");
@@ -463,6 +523,7 @@ describe("SessionTabs — the session menu", () => {
     expect(screen.getByTestId("session-menu")).toHaveTextContent("claude");
     // Open, its chevron stays in sight.
     expect(chevron("b").className).toContain("opacity-100");
+    expect(chevron("b")).toHaveAttribute("data-shown", "always");
     // Opening is not choosing: the pane keeps its session.
     expect(run().slots).toEqual(["a"]);
     // One real press on the open menu's chevron: closed on mousedown, and the
@@ -663,29 +724,42 @@ describe("SessionTabs — closing", () => {
     expect(mockIpc.deleteTerminal).not.toHaveBeenCalled();
   });
 
-  it("closes with a middle-click, asking first where Close does", async () => {
+  it("closes with a middle-click on the button's release, with or without auxclick, asking first where Close does", async () => {
     seed([
       { id: "a", label: "a" },
       { id: "b", label: "b" },
       { id: "c", label: "c", busy: true, command: "npm run dev", role: "dev" },
+      { id: "d", label: "d" },
     ]);
     renderTabs();
     // The middle button's press doesn't start the browser's autoscroll.
-    const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 1 });
-    box("b").dispatchEvent(press);
-    expect(press.defaultPrevented).toBe(true);
-    await act(async () => auxClick(box("b"), 1));
+    expect(mouse(box("b"), "mousedown", 1).defaultPrevented).toBe(true);
+    // WebKit before Safari 18.2 sends no auxclick: the release closes it.
+    await act(async () => {
+      mouse(box("b"), "mouseup", 1);
+    });
     expect(mockIpc.deleteTerminal).toHaveBeenCalledWith("b");
     expect(screen.queryByTestId("session-tab-b")).toBeNull();
 
-    auxClick(box("c"), 1);
+    // A newer engine also sends auxclick: still one close, no second one.
+    await act(async () => buttonClick(box("d"), 1, true));
+    expect(mockIpc.deleteTerminal).toHaveBeenCalledTimes(2);
+    expect(mockIpc.deleteTerminal).toHaveBeenLastCalledWith("d");
+
+    buttonClick(box("c"), 1, true);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(screen.getByRole("dialog")).toHaveTextContent("Close this session while it works?");
-    expect(mockIpc.deleteTerminal).toHaveBeenCalledTimes(1);
+    expect(mockIpc.deleteTerminal).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole("button", { name: "Keep the session" }));
 
-    // Another auxiliary button closes nothing.
-    auxClick(box("a"), 2);
-    expect(mockIpc.deleteTerminal).toHaveBeenCalledTimes(1);
+    // Another button closes nothing; nor does a release that didn't start as
+    // a press on the tab, or a press dragged off it first.
+    buttonClick(box("a"), 2, true);
+    mouse(box("a"), "mouseup", 1);
+    mouse(box("a"), "mousedown", 1);
+    fireEvent.mouseLeave(box("a"));
+    mouse(box("a"), "mouseup", 1);
+    expect(mockIpc.deleteTerminal).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
@@ -1208,12 +1282,20 @@ describe("SessionTabs — a narrow card", () => {
     expect(LINE_LAST_PX).toBe(28 + 2 * 4);
   });
 
-  it("measures a named tab: its frame, the chevron's kept slot, and a name capped at sixteen characters", () => {
-    // 8px in, the 13px icon, a 6px gap, the name, a 6px gap, the 6px dot,
-    // 4px out; then the chevron's 16px slot and 4px after it.
-    expect(NAMED_FRAME_PX).toBe(8 + 13 + 6 + 6 + 6 + 4 + 16 + 4);
+  it("measures a named tab without its hidden chevron, and keeps room for the chevrons that can show", () => {
+    // 8px in, the 13px icon, a 6px gap, the name, a 6px gap, the 6px dot, 8px out.
+    expect(NAMED_FRAME_PX).toBe(8 + 13 + 6 + 6 + 6 + 8);
+    // A shown chevron: 16px, tucked 4px into the padding, 4px after it.
+    expect(CHEVRON_PX).toBe(16);
     expect(namedCellWidth("dev")).toBe(Math.ceil(NAMED_FRAME_PX + 3 * 6.9));
     expect(namedCellWidth("x".repeat(40))).toBe(namedCellWidth("x".repeat(16)));
+    // Every tab named: the focused tab's chevron and one more the pointer or
+    // the keyboard opens. Only the focused one named: its chevron alone.
+    const tabs = (labels: string[]) => labels.reduce((sum, l) => sum + namedCellWidth(l), 0);
+    const fixed = lineWidth(0, false); // +, the ground toggle, the layout button
+    expect(namedLineWidth(["ab", "cd"])).toBe(tabs(["ab", "cd"]) + 2 * 2 + fixed + 2 * CHEVRON_PX);
+    expect(namedLineWidth(["ab", "cd"], false, 0)).toBe(namedCellWidth("ab") + 26 + 2 * 2 + fixed + CHEVRON_PX);
+    expect(namedLineWidth(["ab"])).toBe(namedCellWidth("ab") + 2 + fixed + CHEVRON_PX);
     // The named strip is never narrower than the icon strip it sheds to.
     expect(namedLineWidth(["a"])).toBeGreaterThan(lineWidth(1, false));
     expect(namedLineWidth(["a", "b"], false, 0)).toBeLessThan(namedLineWidth(["a", "b"]));

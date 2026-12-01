@@ -882,7 +882,7 @@ below, add their own):
 7. **Collapsed, it is the slim rail.** 44px (the geometry of Review's
    collapsed navigator), 32px cells inset 6px, each a 6px card like an
    expanded row (the active one raised), the same reserved edge inside the
-   cell's left side (3px in), one cluster per project headed by its mark (a project group's
+   cell's left side (2px in, up to the 24px monogram box and never over it), one cluster per project headed by its mark (a project group's
    clusters stand together between two `hairline-soft` lines that span the
    32px list), and a `fixed` hover/focus flyout in the MenuSurface chrome (where it
    sits in the label voice, outermost first: `project group · project ·
@@ -1252,7 +1252,9 @@ The rules, reusable wherever a set of live things needs a compact switcher:
     Code waits there, the focused session too, or it rang while it wasn't in
     focus), **rouge** when it didn't start or its setup failed, **verdigris**
     while something runs, a **hollow ring** while nothing lives in it
-    (starting, or exited), **mute** at rest. Static, not a second pulse,
+    (starting, or exited: a live flag of the store, kept across a workspace
+    reload), **mute** at rest. A shell that didn't start beats a wait; a wait
+    beats a failed setup script, which leaves a working shell. Static, not a second pulse,
     because the mode switcher's pulse owns that signal at the scope above
     (Law 2). The ring is a shape, so "nothing lives here" never depends on
     colour alone; and the words are always in the tab's `title`. An icon tab
@@ -1260,11 +1262,15 @@ The rules, reusable wherever a set of live things needs a compact switcher:
     "at rest".
 - **The chevron is the pointer's way in; the keyboard has its own.** It
   shows under the pointer, on focus within the tab and always on the focused
-  session's tab, in a 16px slot kept while it is hidden, so revealing it
-  never moves a tab. It is not a tab stop (a `tablist` holds tabs): the tab
-  carries `aria-haspopup="menu"` and opens the same menu with `⇧F10` or the
-  context-menu key. The one focus ring is drawn around the whole tab, chevron
-  included (`.octo-session-tab`).
+  session's tab. Hidden, it takes no room: a slot kept for it read as an
+  uneven gap after every other tab's dot (owner review), so its width glides
+  open instead (`max-width`, margin and opacity on the house curve, none of
+  it under reduced motion), tucked 4px into the tab's even 8px padding. The
+  ladder keeps room for the two that can show at once. It is not a tab stop
+  (a `tablist` holds tabs): the tab carries `aria-haspopup="menu"` and
+  `aria-keyshortcuts="Shift+F10"`, focusing it reveals the chevron, and
+  `⇧F10` or the context-menu key opens the same menu. The one focus ring is
+  drawn around the whole tab, chevron included (`.octo-session-tab`).
 - **The label is instant and has no actions — for icon tabs.** An icon tab
   has no room for its name: hovering it, or focusing it from the keyboard,
   opens a label under it with no delay (the name in sans, then what the
@@ -1280,7 +1286,9 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   pane label, or *Leave the view* in the session's menu; Talk's terminal seat
   closes with the same minus. Closing is by name, at the foot of the
   session's menu, sage until pointed at (`MENU_ITEM_ROUGE`), or a
-  middle-click on the tab, which asks exactly when the menu row would.
+  middle-click on the tab, which asks exactly when the menu row would. The
+  middle-click acts on the button's release, not on `auxclick`, which WebKit
+  before Safari 18.2 never sends.
 - **The layout button shows the layout.** Its glyph is the panes on screen
   (`PaneLayoutIcon`: one frame and its dividers, a single family for one to
   four panes). Pane count and orientation are chosen there, not in a

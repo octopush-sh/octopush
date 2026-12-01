@@ -75,6 +75,12 @@ export interface TerminalState {
    *  ran, or an agent CLI in it left the foreground. Run's result card shows
    *  from then. Absent: it hasn't. */
   endedAt?: number;
+  /** true once this session's PTY exited while it ran, until a spawn brings
+   *  it back (`markRunning`): its tab's dot is the hollow ring and it reads
+   *  "exited". Live state like `failed`, so a reload of the workspace keeps
+   *  it rather than reading the session as a shell at the prompt. Absent is
+   *  the same as false. */
+  exited?: boolean;
 }
 
 /** When a workspace's Run sessions last ended a build, while none of them is
@@ -308,6 +314,7 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
             command: t.command,
             failed: t.failed ?? false,
             starting: t.starting ?? false,
+            exited: t.exited ?? false,
           },
         ]),
       );
@@ -338,6 +345,9 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
           // A spawn failure is live state too; a session that is running
           // after all is no longer failed.
           failed: !running && (live?.failed ?? false),
+          // So is an exit: a session whose shell ended stays ended across a
+          // workspace switch, unless the daemon says it is alive again.
+          exited: !running && (live?.exited ?? false),
           // A session new to the store gets its pane now, which shows
           // "Starting shell in …" until the first output.
           starting: live ? live.starting : true,
@@ -580,8 +590,10 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
               ? {
                   ...t,
                   running,
-                  // A live PTY clears a previous spawn failure.
+                  // A live PTY clears a previous spawn failure, and a
+                  // previous exit; a PTY that stops after it ran exited.
                   failed: running ? false : t.failed,
+                  exited: running ? false : t.running ? true : t.exited,
                   busy: running ? t.busy : false,
                   command: running ? t.command : null,
                   // A session that ran and exited ended a build (#1321).

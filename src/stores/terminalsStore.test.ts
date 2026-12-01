@@ -643,6 +643,41 @@ describe("terminalsStore — restored badge expiry", () => {
 describe("terminalsStore — markRunning", () => {
   beforeEach(() => resetStore());
 
+  it("marks a PTY that stops after it ran as exited, keeps it across a reload, and a spawn clears it", async () => {
+    const ws = "ws-exit";
+    const other = "ws-exit-other";
+    const records = [makeRecord(ws, "Main", 0), makeRecord(ws, "logs", 1)];
+    mockIpc.listTerminals.mockImplementation(async (w: string) => (w === ws ? records : []));
+    mockIpc.listPtySessions.mockResolvedValue([]);
+    const s = () => useTerminalsStore.getState();
+    const logs = () => s().getTerminals(ws).find((t) => t.id === records[1].id)!;
+    await s().loadTerminals(ws);
+    // Never spawned yet: not running, and not exited either.
+    expect(logs().exited).toBe(false);
+
+    s().markRunning(ws, records[1].id, true);
+    s().markRunning(ws, records[1].id, false);
+    expect(logs().exited).toBe(true);
+
+    // A switch to another workspace and back reloads this one.
+    await s().loadTerminals(other);
+    await s().loadTerminals(ws);
+    expect(logs().running).toBe(false);
+    expect(logs().exited).toBe(true);
+
+    // The daemon reporting it alive on a reload means it is not exited.
+    mockIpc.listPtySessions.mockResolvedValueOnce([{ id: records[1].id, running: true, startedAt: Date.now() }]);
+    await s().loadTerminals(ws);
+    expect(logs().exited).toBe(false);
+
+    // And a respawn after an exit clears it.
+    s().markRunning(ws, records[1].id, false);
+    expect(logs().exited).toBe(true);
+    s().markRunning(ws, records[1].id, true);
+    expect(logs().exited).toBe(false);
+    mockIpc.listTerminals.mockReset();
+  });
+
   it("sets running true/false on the targeted terminal", () => {
     const ws = "ws-running";
     const t = { id: "t-run", label: "Main", position: 0, running: false, busy: false, restored: false, role: "shell" as const, command: null };
