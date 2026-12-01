@@ -23,6 +23,8 @@ import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
 import { RoleEditor } from "./RoleEditor";
 import { tokens } from "../lib/tokens";
+import { Button, FOCUS_RING } from "./controls/Button";
+import { iconButtonClass, toneButtonClass } from "../lib/directStyles";
 import { StageNode } from "./builder/StageNode";
 import { FlowEdge, LoopEdge } from "./builder/edges";
 import { NodePalette, ARCHETYPE_DND_MIME } from "./builder/NodePalette";
@@ -58,6 +60,12 @@ import {
 } from "./builder/history";
 
 const nodeTypes = { stage: StageNode };
+
+/** Why Save waits on an unnamed crew: its title, and the line beside it. */
+const NAME_TO_SAVE = "Name the pipeline to save it";
+
+/** A quiet action whose ink turns rouge under the pointer (Delete). */
+const QUIET_DANGER = `inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-control border border-transparent px-2.5 font-sans text-[12.5px] font-medium text-octo-sage transition-[color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-rouge ${FOCUS_RING}`;
 const edgeTypes = { flow: FlowEdge, loop: LoopEdge };
 const defaultEdgeOptions = {
   markerEnd: { type: MarkerType.ArrowClosed, color: tokens.brass, width: 14, height: 14 },
@@ -432,7 +440,13 @@ function BuilderInner({ pipeline, onClose }: Props) {
   const hasFlowEdges = edges.some((e) => (e.data?.kind ?? "flow") === "flow");
   const hintVisible = !hintDismissed && nodes.length >= 2 && !hasFlowEdges;
 
+  const unnamed = name.trim().length === 0;
+  const canSave = !saving && !unnamed && validation.ok;
+
   const onSave = async () => {
+    // The button's own guard isn't the only one: a save can't start while
+    // one runs, without a name, or while a blocker stands.
+    if (!canSave) return;
     setSaving(true);
     setError(null);
     try {
@@ -460,25 +474,26 @@ function BuilderInner({ pipeline, onClose }: Props) {
     }
   };
 
-  const canSave = !saving && name.trim().length > 0 && validation.ok;
-
   return (
     <div className="flex min-h-0 flex-1 flex-col octo-fade-in">
-      <div className="px-8 pt-6 pb-3">
-        <p className="mb-1 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">direct · builder</p>
+      {/* The builder's head (Atelier, refined, #1352 PR 8): a label, the
+          crew's name as the surface's one serif headline, its description
+          as a sans sentence. */}
+      <div className="px-6 pb-3 pt-5">
+        <p className="octo-label m-0 mb-1.5">Crew builder</p>
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="Name this pipeline"
           aria-label="Pipeline name"
-          className="mb-1 w-full border-b border-transparent bg-transparent pb-1 font-serif text-[22px] tracking-[-0.005em] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:font-serif placeholder:text-octo-mute hover:border-octo-hairline focus:border-[var(--brass-dim)]"
+          className="mb-1 w-full border-b border-transparent bg-transparent pb-1 font-serif text-[24px] leading-tight tracking-[-0.01em] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute hover:border-octo-hairline-soft focus:border-octo-brass"
         />
         <input
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           placeholder="When should the team reach for it?"
           aria-label="Pipeline description"
-          className="w-full border-b border-transparent bg-transparent pb-1 font-mono text-xs text-octo-sage outline-none transition-colors duration-[180ms] placeholder:text-octo-mute hover:border-octo-hairline focus:border-[var(--brass-dim)]"
+          className="w-full border-b border-transparent bg-transparent pb-1 text-[13px] text-octo-sage outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute hover:border-octo-hairline-soft focus:border-octo-brass"
         />
       </div>
 
@@ -548,16 +563,16 @@ function BuilderInner({ pipeline, onClose }: Props) {
                 />
               </Panel>
               <Panel position="top-right" className="!m-3">
-                <div className="octo-fade-in flex items-center gap-1 rounded-lg border border-octo-hairline bg-octo-panel/95 p-1 backdrop-blur-sm">
+                <div className="octo-fade-in flex items-center rounded-tray border border-octo-hairline-soft bg-octo-panel p-0.5 shadow-[var(--lift-soft)]">
                   <button
                     type="button"
                     aria-label="Undo (⌘Z)"
                     title="Undo (⌘Z)"
                     disabled={!canUndo(historyRef.current)}
                     onClick={applyUndo}
-                    className="flex h-6 w-6 items-center justify-center rounded-sm text-octo-sage transition-colors duration-[150ms] hover:text-octo-brass disabled:opacity-30"
+                    className={iconButtonClass(!canUndo(historyRef.current))}
                   >
-                    <Undo2 size={13} strokeWidth={1.75} />
+                    <Undo2 size={15} strokeWidth={1.75} aria-hidden />
                   </button>
                   <button
                     type="button"
@@ -565,40 +580,40 @@ function BuilderInner({ pipeline, onClose }: Props) {
                     title="Redo (⇧⌘Z)"
                     disabled={!canRedo(historyRef.current)}
                     onClick={applyRedo}
-                    className="flex h-6 w-6 items-center justify-center rounded-sm text-octo-sage transition-colors duration-[150ms] hover:text-octo-brass disabled:opacity-30"
+                    className={iconButtonClass(!canRedo(historyRef.current))}
                   >
-                    <Redo2 size={13} strokeWidth={1.75} />
+                    <Redo2 size={15} strokeWidth={1.75} aria-hidden />
                   </button>
                   <button
                     type="button"
                     aria-label="Tidy layout"
                     title="Tidy layout — arrange stages on a clean grid"
                     onClick={runTidy}
-                    className="flex h-6 w-6 items-center justify-center rounded-sm text-octo-sage transition-colors duration-[150ms] hover:text-octo-brass"
+                    className={iconButtonClass(false)}
                   >
-                    <Network size={13} strokeWidth={1.75} />
+                    <Network size={15} strokeWidth={1.75} aria-hidden />
                   </button>
                   {pipeline && (
                     <>
-                      <span aria-hidden className="mx-0.5 h-4 w-px bg-octo-hairline" />
+                      <span aria-hidden className="mx-0.5 h-4 w-px bg-octo-hairline-soft" />
                       <button
                         type="button"
                         data-tour="builder-export-crew"
                         aria-label="Export crew…"
                         title="Export crew… — save the saved pipeline and its custom roles as a .octocrew.json file"
                         onClick={() => void exportCrewFile(pipeline.pipeline.id)}
-                        className="flex h-6 w-6 items-center justify-center rounded-sm text-octo-sage transition-colors duration-[150ms] hover:text-octo-brass"
+                        className={iconButtonClass(false)}
                       >
-                        <Download size={13} strokeWidth={1.75} />
+                        <Download size={15} strokeWidth={1.75} aria-hidden />
                       </button>
                       <button
                         type="button"
                         aria-label="Copy crew as JSON"
                         title="Copy crew as JSON — the saved pipeline and its custom roles"
                         onClick={() => void copyCrewJson(pipeline.pipeline.id)}
-                        className="flex h-6 w-6 items-center justify-center rounded-sm text-octo-sage transition-colors duration-[150ms] hover:text-octo-brass"
+                        className={iconButtonClass(false)}
                       >
-                        <Copy size={13} strokeWidth={1.75} />
+                        <Copy size={15} strokeWidth={1.75} aria-hidden />
                       </button>
                     </>
                   )}
@@ -609,7 +624,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
                   data-testid="connect-hint"
                   aria-hidden={!hintVisible}
                   inert={!hintVisible}
-                  className={`flex items-center gap-2 rounded-full border border-octo-hairline bg-octo-panel/95 px-3 py-1.5 font-mono text-[10px] text-octo-sage backdrop-blur-sm transition-opacity duration-[220ms] ${
+                  className={`flex items-center gap-2 rounded-tray border border-octo-hairline-soft bg-octo-panel py-1 pl-3 pr-1 text-[12px] text-octo-sage shadow-[var(--lift-soft)] transition-opacity duration-[var(--dur-quick)] ${
                     hintVisible ? "" : "pointer-events-none opacity-0"
                   }`}
                 >
@@ -622,9 +637,9 @@ function BuilderInner({ pipeline, onClose }: Props) {
                       localStorage.setItem(HINT_KEY, "1");
                       setHintDismissed(true);
                     }}
-                    className="flex h-4 w-4 items-center justify-center rounded-sm text-octo-mute transition-colors duration-[150ms] hover:text-octo-ivory"
+                    className="flex h-6 w-6 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
                   >
-                    <X size={10} />
+                    <X size={12} aria-hidden />
                   </button>
                 </div>
               </Panel>
@@ -646,8 +661,8 @@ function BuilderInner({ pipeline, onClose }: Props) {
               setDockNode(null);
             }
           }}
-          className={`shrink-0 overflow-hidden border-l bg-octo-panel transition-[width,border-color] duration-[280ms] ease-[var(--ease-octo)] ${
-            dockOpen ? "w-[320px] border-octo-hairline" : "w-0 border-transparent"
+          className={`shrink-0 overflow-hidden border-l bg-octo-bg transition-[width,border-color] duration-[280ms] ease-[var(--ease-octo)] ${
+            dockOpen ? "w-[320px] border-octo-hairline-soft" : "w-0 border-transparent"
           }`}
         >
           {dockNode && (
@@ -668,26 +683,14 @@ function BuilderInner({ pipeline, onClose }: Props) {
         </div>
       </div>
 
-      <div className="flex items-center gap-3 border-t border-octo-hairline bg-octo-panel px-8 py-3">
-        <button
-          type="button"
-          disabled={!canSave}
-          onClick={() => void onSave()}
-          className="rounded-lg bg-octo-brass px-5 py-2.5 font-serif text-base text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi disabled:opacity-40"
-        >
-          {isBuiltin ? "Save as my copy" : "Save pipeline"}
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-md border border-octo-hairline px-3 py-2 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-sage"
-        >
-          Cancel
-        </button>
-
+      {/* The builder's action bar: the validation read-out at the left,
+          then Delete, Cancel and the one primary at the right edge. */}
+      <div className="flex items-center gap-1.5 border-t border-octo-hairline-soft px-6 py-2.5">
         {/* Live validation read-out: the first blocker, else the first caution
-            (stated, not just counted), else a ready note. */}
-        <div className="min-w-0 flex-1 truncate font-mono text-[11px]">
+            (stated, not just counted), else the stage count and either "ready"
+            or, for an unnamed crew, why Save waits (the reason beside the
+            disabled button, spec §3.8; never "ready" while Save can't run). */}
+        <div className="min-w-0 flex-1 truncate text-[12.5px]">
           {error ? (
             <span className="text-octo-rouge">{error}</span>
           ) : firstBlocking ? (
@@ -700,7 +703,16 @@ function BuilderInner({ pipeline, onClose }: Props) {
               {warnCount > 1 ? ` (+${warnCount - 1} more)` : ""}
             </span>
           ) : (
-            <span className="text-octo-mute">{nodes.length === 1 ? "1 stage" : `${nodes.length} stages`} · ready</span>
+            <span>
+              <span className="font-mono text-[11px] text-octo-mute">
+                {nodes.length === 1 ? "1 stage" : `${nodes.length} stages`} ·{unnamed ? " " : " ready"}
+              </span>
+              {unnamed && (
+                <span className="text-octo-sage" data-testid="builder-save-reason">
+                  {NAME_TO_SAVE}
+                </span>
+              )}
+            </span>
           )}
         </div>
 
@@ -719,22 +731,32 @@ function BuilderInner({ pipeline, onClose }: Props) {
 
         {pipeline && !isBuiltin &&
           (confirmingDelete ? (
-            <button
-              type="button"
-              onClick={() => void onDelete()}
-              className="rounded-md border border-octo-rouge px-3 py-2 font-mono text-xs text-octo-rouge"
-            >
+            <button type="button" onClick={() => void onDelete()} className={toneButtonClass("rouge")}>
               Confirm delete?
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmingDelete(true)}
-              className="rounded-md border border-octo-hairline px-3 py-2 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge"
-            >
+            <button type="button" onClick={() => setConfirmingDelete(true)} className={QUIET_DANGER}>
               Delete
             </button>
           ))}
+        <Button variant="quiet" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          variant="ink"
+          disabledReason={
+            canSave
+              ? null
+              : saving
+                ? "Saving the pipeline"
+                : unnamed
+                  ? NAME_TO_SAVE
+                  : (firstBlocking ?? "Fix the flagged stage to save")
+          }
+          onClick={() => void onSave()}
+        >
+          {isBuiltin ? "Save as my copy" : "Save pipeline"}
+        </Button>
       </div>
     </div>
   );

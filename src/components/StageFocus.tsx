@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { ChevronLeft, ChevronRight, SlidersHorizontal, RotateCcw, Shield } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, SlidersHorizontal, RotateCcw, Shield } from "lucide-react";
 import type { LiveEntry, Run, RunStage, RunStagePatch, StageIteration } from "../lib/ipc";
 import { ipc } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
 import { isTransientHalt, runStatusMeta } from "../lib/runStatus";
 import { iconForRole } from "../lib/roleIcons";
-import { stageTitle, fmtTokens, stageContextReading, contextToneClass, currentContext } from "../lib/stageMeta";
+import { stageTitle, labelForRole, fmtTokens, stageContextReading, contextToneClass, currentContext } from "../lib/stageMeta";
 import { formatUsd } from "../lib/cost";
 import { refusedCallsNote, REFUSED_CALLS_TITLE } from "../lib/refusedCalls";
 import { DiffViewer } from "./DiffViewer";
@@ -13,8 +13,8 @@ import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { StageOctoStatus } from "./direct/StageOctoStatus";
 import { buildJournalItems } from "./direct/JournalItems";
-import { IconButton } from "./controls/IconButton";
-import { TogglePill } from "./controls/TogglePill";
+import { Button, IconAction } from "./controls/Button";
+import { Switch } from "./settings/shared";
 import { Stepper } from "./controls/Stepper";
 import { SegmentedControl } from "./controls/SegmentedControl";
 import { ModelPicker } from "./ModelPicker";
@@ -23,6 +23,7 @@ import { CommentableDocument } from "./comments/CommentableDocument";
 import { useGateComments, useGateCommentsStore } from "../stores/gateCommentsStore";
 import { tourId } from "../lib/tour/ids";
 import { gateKey } from "../lib/gateComments";
+import { DIRECT_FIELD, DIRECT_SHEET, gateMarkClass, iconButtonClass } from "../lib/directStyles";
 
 const EMPTY_ENTRIES: LiveEntry[] = [];
 
@@ -61,13 +62,15 @@ function splitLogSegments(raw: unknown[]): LiveEntry[][] {
 function SnapshotDiff({ diff }: { diff: string }) {
   return (
     <>
-      <div className="mt-2 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-        worktree when this stage finished
-      </div>
+      <div className="octo-label mt-2">worktree when this stage finished</div>
       <DiffViewer diff={diff} />
     </>
   );
 }
+
+/** A halt's banner in the journal: a 2px status edge on its own ghost tint,
+ *  like Talk's error card (Atelier, refined, #1352). */
+const HALT_CARD = "rounded-control border-l-2 px-3 py-2";
 
 const TERMINAL_RUN_STATUSES = new Set(["completed", "aborted"]);
 /** Rerun affordance only shows when the run isn't actively driving — the
@@ -187,7 +190,8 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
 
   async function saveEdit() {
     const action = editRerunsStage ? onRerunFromStage : onUpdateStage;
-    if (!stage || !action) return;
+    // Not only the button's guard: never a second save while one runs.
+    if (saving || !stage || !action) return;
     setSaving(true);
     setEditError(null);
     const patch: RunStagePatch = {
@@ -324,7 +328,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
 
   if (!stage) {
     return (
-      <div className="flex flex-1 items-center justify-center font-serif text-sm text-octo-mute">
+      <div className="flex flex-1 items-center justify-center text-[13px] text-octo-mute">
         Pick a stage above to see its work.
       </div>
     );
@@ -344,136 +348,155 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
   // window is unknown.
   const ctx = viewedRow || stage.status === "pending" ? null : stageContextReading(currentContext(stage, liveContext));
   const swapKey = viewedRow ? `${stage.id}:attempt-${attemptN}` : `${stage.id}:${mode}`;
+  // The role, said beside the name only when the name is the author's own.
+  const roleWords = stage.role.replace(/_/g, " ");
+  const roleLabel = labelForRole(stage.role);
+  const custom = stage.customName?.trim() ?? "";
+  const showsRole = custom.length > 0 && custom.toLowerCase() !== roleLabel.toLowerCase();
 
   return (
     <>
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex flex-col gap-1 border-b border-octo-hairline px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          {(() => {
-            const RoleIcon = iconForRole(stage.role);
-            return (
-              <span className="shrink-0 text-octo-brass" title={stage.role.replace(/_/g, " ")}>
-                <RoleIcon size={12} strokeWidth={1.75} />
-              </span>
-            );
-          })()}
-          <span
-            className="min-w-0 truncate font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass"
-            title={stage.role.replace(/_/g, " ")}
-          >
-            {stage.role.replace(/_/g, " ").toUpperCase()}
+      {/* The card's header (Atelier, refined, #1352 PR 8): role icon, the
+          stage's name in sans, its role in the label voice when the name is
+          the author's own, the model and the attempt navigator; at the right
+          the figures (cost in ivory: a cost is data, #1017) and the director's
+          controls. It wraps as a whole on a narrow canvas. */}
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-octo-hairline-soft px-3.5 py-2">
+        {(() => {
+          const RoleIcon = iconForRole(stage.role);
+          return (
+            <span className="shrink-0 text-octo-mute" title={roleWords}>
+              <RoleIcon size={14} strokeWidth={1.75} />
+            </span>
+          );
+        })()}
+        <span className="min-w-0 max-w-full truncate text-[13px] font-semibold text-octo-ivory" title={stageTitle(stage)}>
+          {stageTitle(stage)}
+        </span>
+        {showsRole && (
+          <span className="octo-label shrink-0" title={roleWords}>
+            {roleLabel}
           </span>
-          <span className="truncate font-mono text-[10px] text-octo-mute">{stage.agentModel}</span>
-          {iterations.length > 0 && (
-            <span className="flex shrink-0 items-center gap-1.5">
-              <IconButton
-                label="Previous attempt"
-                onClick={() => setViewedAttempt(attemptN - 1)}
-                disabled={attemptN <= 1}
-              >
-                <ChevronLeft size={12} />
-              </IconButton>
-              <span className="octo-tabular whitespace-nowrap font-mono text-[10px] text-octo-mute">
-                attempt {attemptN} of {totalAttempts}
-              </span>
-              <IconButton
-                label="Next attempt"
-                onClick={() => setViewedAttempt(attemptN + 1 >= totalAttempts ? null : attemptN + 1)}
-                disabled={attemptN >= totalAttempts}
-              >
-                <ChevronRight size={12} />
-              </IconButton>
+        )}
+        <span className="min-w-0 truncate font-mono text-[11px] text-octo-mute" title={stage.agentModel}>
+          {stage.agentModel}
+        </span>
+        {iterations.length > 0 && (
+          <span className="flex shrink-0 items-center">
+            <button
+              type="button"
+              aria-label="Previous attempt"
+              title="Previous attempt"
+              onClick={() => setViewedAttempt(attemptN - 1)}
+              disabled={attemptN <= 1}
+              className={iconButtonClass(attemptN <= 1)}
+            >
+              <ChevronLeft size={15} aria-hidden />
+            </button>
+            <span className="octo-tabular whitespace-nowrap font-mono text-[10.5px] text-octo-mute">
+              attempt {attemptN} of {totalAttempts}
+            </span>
+            <button
+              type="button"
+              aria-label="Next attempt"
+              title="Next attempt"
+              onClick={() => setViewedAttempt(attemptN + 1 >= totalAttempts ? null : attemptN + 1)}
+              disabled={attemptN >= totalAttempts}
+              className={iconButtonClass(attemptN >= totalAttempts)}
+            >
+              <ChevronRight size={15} aria-hidden />
+            </button>
+          </span>
+        )}
+        <span className="ml-auto flex shrink-0 items-center gap-2.5 font-mono">
+          {refused > 0 && (
+            <span
+              className="octo-pop-in whitespace-nowrap text-[10.5px] text-octo-warning"
+              title={REFUSED_CALLS_TITLE}
+              data-tour="direct-focus-refused"
+            >
+              {refusedCallsNote(refused)}
             </span>
           )}
-          {(fieldsEditable || rerunnable) && (
-            <span className="flex shrink-0 items-center gap-1.5">
-              {gateTogglable && (
-                <TogglePill
-                  on={stage.checkpoint}
-                  label="⟜ gate"
+          {ctx && (
+            <span
+              className={`octo-pop-in octo-tabular whitespace-nowrap text-[10.5px] ${contextToneClass(ctx.tone)}`}
+              title={ctx.title}
+              data-tour="direct-focus-context"
+              data-tone={ctx.tone}
+            >
+              {ctx.label}
+            </span>
+          )}
+          {(stage.inputTokens > 0 || stage.outputTokens > 0) && (
+            <span className="octo-tabular text-[10.5px] text-octo-mute" title="input / output tokens">
+              ↑{fmtTokens(stage.inputTokens)} ↓{fmtTokens(stage.outputTokens)}
+            </span>
+          )}
+          {/* A cost is data, never brass (#1017). */}
+          <span className="octo-tabular text-[11.5px] text-octo-ivory">{formatUsd(stage.costUsd)}</span>
+        </span>
+        {(fieldsEditable || rerunnable) && (
+          <span className="flex shrink-0 items-center gap-0.5">
+            {gateTogglable && (
+              <label className="mr-1 flex cursor-pointer items-center gap-1.5 text-[12px] text-octo-sage" data-tour="direct-focus-gate">
+                <span className={gateMarkClass(stage.checkpoint)} aria-hidden>
+                  ⟜
+                </span>
+                Gate
+                <Switch
+                  checked={stage.checkpoint}
                   ariaLabel="Approval gate — pause before hand-off"
                   onChange={(v) => {
                     setDirectorError(null);
                     onUpdateStage?.({ checkpoint: v }).catch(reportDirectorError);
                   }}
                 />
-              )}
-              <IconButton
-                label={editRerunsStage ? "Edit & re-run stage" : "Edit stage"}
-                onClick={openEdit}
-              >
-                <SlidersHorizontal size={12} />
-              </IconButton>
-              {rerunnable && (
-                <IconButton label="Re-run from here" onClick={() => setConfirmRerun((v) => !v)}>
-                  <RotateCcw size={12} />
-                </IconButton>
-              )}
-            </span>
-          )}
-          <span className="ml-auto flex shrink-0 items-center gap-2.5 font-mono">
-            {refused > 0 && (
-              <span
-                className="octo-pop-in whitespace-nowrap text-[10px] text-octo-warning"
-                title={REFUSED_CALLS_TITLE}
-                data-tour="direct-focus-refused"
-              >
-                {refusedCallsNote(refused)}
-              </span>
+              </label>
             )}
-            {ctx && (
-              <span
-                className={`octo-pop-in octo-tabular whitespace-nowrap text-[10px] ${contextToneClass(ctx.tone)}`}
-                title={ctx.title}
-                data-tour="direct-focus-context"
-                data-tone={ctx.tone}
-              >
-                {ctx.label}
-              </span>
+            <IconAction
+              icon={SlidersHorizontal}
+              label={editRerunsStage ? "Edit & re-run stage" : "Edit stage"}
+              onClick={openEdit}
+            />
+            {rerunnable && (
+              <IconAction
+                icon={RotateCcw}
+                label="Re-run from here"
+                aria-expanded={confirmRerun}
+                onClick={() => setConfirmRerun((v) => !v)}
+              />
             )}
-            {(stage.inputTokens > 0 || stage.outputTokens > 0) && (
-              <span className="octo-tabular text-[10px] text-octo-mute" title="input / output tokens">
-                ↑{fmtTokens(stage.inputTokens)} ↓{fmtTokens(stage.outputTokens)}
-              </span>
-            )}
-            {/* A cost is data, never brass: the role eyebrow keeps the accent (#1017). */}
-            <span className="octo-tabular text-xs text-octo-ivory">{formatUsd(stage.costUsd)}</span>
           </span>
-        </div>
-        <div className="truncate font-serif text-[15px] text-octo-ivory" title={stageTitle(stage)}>
-          {stageTitle(stage)}
-        </div>
+        )}
       </div>
       {rerunnable && (
         <Reveal open={confirmRerun}>
-          <div className="flex items-center gap-3 border-b border-octo-hairline bg-octo-panel-2 px-4 py-2">
-            <span className="min-w-0 flex-1 font-serif text-[13px] text-octo-sage">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-octo-hairline-soft bg-octo-panel-2 px-3.5 py-2">
+            <span className="min-w-0 flex-1 text-[12.5px] text-octo-sage">
               Re-run from here? This discards results from this stage onward.
             </span>
-            <button
-              type="button"
-              onClick={() => {
-                setConfirmRerun(false);
-                setDirectorError(null);
-                onRerunFromStage?.().catch(reportDirectorError);
-              }}
-              className="shrink-0 rounded-md border border-octo-brass px-3 py-1.5 font-serif text-xs text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]"
-            >
-              Re-run · discards downstream
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirmRerun(false)}
-              className="shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory"
-            >
-              Cancel
-            </button>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5">
+              <Button variant="quiet" onClick={() => setConfirmRerun(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="ink"
+                onClick={() => {
+                  setConfirmRerun(false);
+                  setDirectorError(null);
+                  onRerunFromStage?.().catch(reportDirectorError);
+                }}
+              >
+                Re-run · discards downstream
+              </Button>
+            </span>
           </div>
         </Reveal>
       )}
       {directorError && (
-        <div className="octo-rise-in border-b border-octo-hairline bg-[var(--rouge-ghost)] px-4 py-2 text-xs text-octo-rouge">
+        <div className="octo-rise-in border-b border-octo-hairline-soft bg-[var(--rouge-ghost)] px-3.5 py-2 text-[12px] text-octo-rouge">
           {directorError}
         </div>
       )}
@@ -483,34 +506,35 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
       {viewedRow == null && stageCutByAbort && (
         <div
           data-testid="stage-aborted"
-          className="octo-fade-in flex items-center gap-2 px-4 pt-2.5 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute"
+          className="octo-label octo-fade-in flex items-center gap-2 px-3.5 pt-2.5"
         >
           <span aria-hidden>{runStatusMeta("aborted").glyph}</span>
           <span>aborted · the run ended at this stage</span>
         </div>
       )}
       {viewedRow == null && !playerAtTail && (
-        <div className="px-4 pt-2.5 empty:hidden">
+        <div className="px-3.5 pt-2.5 empty:hidden">
           <StageOctoStatus stage={stage} entries={liveEntries} runAborted={runAborted} />
         </div>
       )}
       <div
         ref={scrollRef}
-        className="octo-selectable flex min-h-0 flex-1 flex-col gap-2 overflow-auto px-4 py-3 font-mono text-[12px] leading-relaxed text-octo-sage"
+        className="octo-selectable flex min-h-0 flex-1 flex-col gap-2 overflow-auto px-3.5 py-3 text-[13px] leading-relaxed text-octo-sage"
       >
         <FadeSwap swapKey={swapKey} className="flex flex-col gap-2">
           {viewedRow ? (
             <>
-              <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-                archived attempt
-              </div>
+              <div className="octo-label">archived attempt</div>
               {viewedRow.status === "failed" && viewedRow.error ? (
-                <div className="octo-rise-in rounded-md border-l-2 border-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2">
-                  <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">✕ stage halted</div>
-                  <div className="whitespace-pre-wrap text-octo-rouge">{viewedRow.error}</div>
+                <div className={`octo-rise-in ${HALT_CARD} border-l-octo-rouge bg-[var(--rouge-ghost)]`}>
+                  <div className="mb-1 flex items-center gap-1.5 text-octo-rouge">
+                    <AlertTriangle size={13} strokeWidth={1.75} aria-hidden />
+                    <span className="octo-label text-octo-rouge">stage halted</span>
+                  </div>
+                  <div className="whitespace-pre-wrap font-mono text-[11.5px] text-octo-ivory">{viewedRow.error}</div>
                 </div>
               ) : (
-                <div className="whitespace-pre-wrap">
+                <div className="whitespace-pre-wrap font-mono text-[12px]">
                   {parseArtifactText(viewedRow.artifact) || "(no output text)"}
                 </div>
               )}
@@ -520,9 +544,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
               </div>
               {viewedRow.closingFeedback && (
                 <div className="flex flex-col gap-1">
-                  <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-                    sent back with
-                  </div>
+                  <div className="octo-label">sent back with</div>
                   <div className="whitespace-pre-wrap text-octo-sage">{viewedRow.closingFeedback}</div>
                 </div>
               )}
@@ -536,19 +558,22 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
                   The onyx layer keeps the ghost tint opaque over scrolled lines.
                   A transient fault (rate limit, overload, dropped connection) reads
                   in amber as a recoverable caution, not a rouge hard failure. */}
-              <div className="sticky top-0 z-10 rounded-md bg-octo-onyx">
+              <div className="sticky top-0 z-10 rounded-control bg-octo-panel">
                 {isTransientHalt(stage.error) ? (
-                  <div className="octo-rise-in rounded-md border-l-2 border-octo-warning bg-[var(--warning-ghost)] px-3 py-2">
-                    <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-warning">⟳ awaiting retry</div>
-                    <div className="mb-2 font-serif text-[13px] leading-snug text-octo-sage">
+                  <div className={`octo-rise-in ${HALT_CARD} border-l-octo-warning bg-[var(--warning-ghost)]`}>
+                    <div className="octo-label mb-1 text-octo-warning">⟳ awaiting retry</div>
+                    <div className="mb-2 text-[12.5px] leading-snug text-octo-sage">
                       The model substrate was briefly unavailable and automatic retries were exhausted. Your changes are preserved — resume the stage to pick up where it stalled.
                     </div>
-                    <div className="whitespace-pre-wrap text-octo-warning">{stage.error}</div>
+                    <div className="whitespace-pre-wrap font-mono text-[11.5px] text-octo-ivory">{stage.error}</div>
                   </div>
                 ) : (
-                  <div className="octo-rise-in rounded-md border-l-2 border-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2">
-                    <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">✕ stage halted</div>
-                    <div className="whitespace-pre-wrap text-octo-rouge">{stage.error}</div>
+                  <div className={`octo-rise-in ${HALT_CARD} border-l-octo-rouge bg-[var(--rouge-ghost)]`}>
+                    <div className="mb-1 flex items-center gap-1.5 text-octo-rouge">
+                    <AlertTriangle size={13} strokeWidth={1.75} aria-hidden />
+                    <span className="octo-label text-octo-rouge">stage halted</span>
+                  </div>
+                    <div className="whitespace-pre-wrap font-mono text-[11.5px] text-octo-ivory">{stage.error}</div>
                   </div>
                 )}
               </div>
@@ -557,7 +582,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
             </>
           ) : mode === "artifact" ? (
             <>
-              <div className={commentable ? undefined : "whitespace-pre-wrap"}>
+              <div className={commentable ? undefined : "whitespace-pre-wrap font-mono text-[12px]"}>
                 {commentable ? (
                   <CommentableDocument
                     text={artifact!.text}
@@ -579,7 +604,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
                   ) : (
                     <FadeSwap swapKey={diffLoading ? "loading" : "diff"}>
                       {diffLoading ? (
-                        <div className="py-4 font-mono text-xs text-octo-mute">fetching the diff…</div>
+                        <div className="py-4 text-[12.5px] text-octo-mute">Reading the diff…</div>
                       ) : (
                         <DiffViewer diff={diff} />
                       )}
@@ -599,14 +624,14 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
             <div className="flex flex-col gap-2">{journal}</div>
           ) : boundaryPending ? (
             <div data-tour="first-build-boundary" className="octo-fade-in flex flex-col gap-1.5 py-1" role="status">
-              <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
-                <Shield size={11} strokeWidth={1.75} aria-hidden />
+              <span className="octo-label flex items-center gap-1.5">
+                <Shield size={12} strokeWidth={1.75} aria-hidden className="text-octo-sage" />
                 Boundary
               </span>
-              <span className="text-octo-mute">testing the sandbox before the crew starts…</span>
+              <span className="text-[12.5px] text-octo-mute">testing the sandbox before the crew starts…</span>
             </div>
           ) : (
-            <span className="text-octo-mute">Nothing produced yet.</span>
+            <span className="text-[12.5px] text-octo-mute">Nothing produced yet.</span>
           )}
         </FadeSwap>
         {/* The Player while the live journal runs: docked inline at its tail
@@ -621,39 +646,40 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
         onClose={() => !saving && setEditOpen(false)}
         closeOnBackdrop={!saving}
         ariaLabel="Edit stage"
-        panelClassName="w-[480px] rounded-lg border border-octo-hairline bg-octo-panel p-6"
+        panelClassName={`${DIRECT_SHEET} w-[480px]`}
       >
-        <p className="font-sans text-[15px] font-semibold text-octo-ivory">
+        <p className="m-0 font-serif text-[20px] leading-tight text-octo-ivory">
           Edit {stageTitle(stage)}
         </p>
-        <p className="mt-1 text-xs text-octo-mute">
+        <p className="mt-1.5 text-[12.5px] text-octo-sage">
           {editRerunsStage
             ? "Saving re-runs from this stage and discards results from here onward — the pipeline template is untouched."
             : "Changes apply when this stage starts — the pipeline template is untouched."}
         </p>
         <div className="mt-4 flex flex-col gap-4">
           <label className="flex flex-col gap-1.5">
-            <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">instructions</span>
+            <span className="octo-label">Instructions</span>
             <textarea
               value={draftInstructions}
               onChange={(e) => setDraftInstructions(e.target.value)}
               placeholder="Additional guidance for this stage…"
-              className="h-28 resize-none rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-xs text-octo-ivory placeholder:font-serif placeholder:text-octo-mute"
+              className={`${DIRECT_FIELD} h-28 resize-none px-3 py-2 text-[13px]`}
             />
           </label>
-          <div className="flex flex-wrap items-center gap-4">
-            <span className="flex items-center gap-2 font-mono text-[11px] text-octo-mute">
-              model
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+            <span className="flex items-center gap-2 text-[12.5px] text-octo-sage">
+              Model
               <ModelPicker activeModel={draftModel} onSelectModel={setDraftModel} />
             </span>
-            <span className="flex items-center gap-2 font-mono text-[11px] text-octo-mute">
-              turn budget
+            <span className="flex items-center gap-2 text-[12.5px] text-octo-sage">
+              Turn budget
               <Stepper value={draftMaxIterations} min={1} max={100} step={5} ariaLabel="Turn budget" onChange={setDraftMaxIterations} />
             </span>
             {showsLoopMode && (
-              <span className="flex items-center gap-2 font-mono text-[11px] text-octo-mute">
-                loop mode
+              <span className="flex items-center gap-2 text-[12.5px] text-octo-sage">
+                Loop mode
                 <SegmentedControl
+                  size="sm"
                   options={[{ value: "gated", label: "Gated" }, { value: "auto", label: "Auto" }]}
                   value={draftLoopMode}
                   onChange={setDraftLoopMode}
@@ -662,37 +688,32 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
               </span>
             )}
             {editRerunsStage && (
-              <TogglePill
-                on={draftCheckpoint}
-                label="⟜ gate"
-                ariaLabel="Approval gate — pause before hand-off on the re-run"
-                onChange={setDraftCheckpoint}
-              />
+              <label className="flex cursor-pointer items-center gap-1.5 text-[12.5px] text-octo-sage">
+                <span className={gateMarkClass(draftCheckpoint)} aria-hidden>
+                  ⟜
+                </span>
+                Gate
+                <Switch
+                  checked={draftCheckpoint}
+                  ariaLabel="Approval gate — pause before hand-off on the re-run"
+                  onChange={setDraftCheckpoint}
+                />
+              </label>
             )}
           </div>
           {editError && (
-            <div className="rounded-md border-l-2 border-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2 text-xs text-octo-rouge">
+            <div className={`${HALT_CARD} border-l-octo-rouge bg-[var(--rouge-ghost)] text-[12px] text-octo-rouge`}>
               {editError}
             </div>
           )}
         </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => setEditOpen(false)}
-            disabled={saving}
-            className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory disabled:opacity-40"
-          >
+        <div className="mt-5 flex justify-end gap-1.5">
+          <Button variant="quiet" onClick={() => setEditOpen(false)} disabled={saving}>
             Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => void saveEdit()}
-            disabled={saving}
-            className="rounded-md bg-octo-brass px-3 py-1.5 font-serif text-sm text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi disabled:opacity-40"
-          >
+          </Button>
+          <Button variant="ink" onClick={() => void saveEdit()} disabled={saving}>
             {editRerunsStage ? "Save & re-run from here" : "Save these changes"}
-          </button>
+          </Button>
         </div>
       </ModalShell>
     )}
@@ -705,15 +726,20 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
 function JournalDrawer({ items }: { items: ReactElement[] }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="mt-4 border-t border-octo-hairline pt-2">
+    <div className="mt-4 border-t border-octo-hairline-soft pt-2">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute transition-colors duration-[180ms] hover:text-octo-brass"
+        className="group flex items-center gap-1.5 rounded-control py-0.5 text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
       >
-        <span>work journal · <span className="octo-tabular tracking-normal">{items.length}</span></span>
-        <span>{open ? "▾" : "▸"}</span>
+        <ChevronRight
+          size={12}
+          aria-hidden
+          className={`transition-transform duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${open ? "rotate-90" : ""}`}
+        />
+        <span className="octo-label text-current">work journal</span>
+        <span className="octo-tabular font-mono text-[10.5px]">{items.length}</span>
       </button>
       <Reveal open={open}>
         <div className="flex flex-col gap-2 pt-2">{items}</div>

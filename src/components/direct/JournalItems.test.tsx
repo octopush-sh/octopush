@@ -54,8 +54,12 @@ describe("JournalItems", () => {
     expect(continued?.textContent).toBe("continued on its own · the review gave no verdict");
     expect(continued?.querySelector('[title="A decision the build made on its own"]')).not.toBeNull();
     expect(c.querySelector('[data-first-build="refused"]')?.className).toContain("text-octo-sage");
-    // Any other notice keeps the brass eyebrow.
-    expect(c.firstElementChild?.lastElementChild?.className).toContain("text-octo-brass");
+    // Any other notice is a mono meta line (#1352): brass is for what is live
+    // or begins, not for a journal event.
+    const plain = c.firstElementChild?.lastElementChild;
+    expect(plain?.className).toContain("font-mono");
+    expect(plain?.className).toContain("text-octo-mute");
+    expect(plain?.className).not.toContain("brass");
   });
 
   it("draws a First build's boundary proof, each check with how it came out (#1318, moment 5a)", () => {

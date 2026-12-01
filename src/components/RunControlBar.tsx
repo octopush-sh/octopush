@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Ban, RotateCcw, ChevronRight, Hourglass } from "lucide-react";
+import { AlertTriangle, Ban, RotateCcw, ChevronRight, Hourglass } from "lucide-react";
 import type { Run, RunStage } from "../lib/ipc";
 import { isTerminalRun, isTransientHalt } from "../lib/runStatus";
-import { labelForRole, stageTitle } from "../lib/stageMeta";
+import { stageTitle } from "../lib/stageMeta";
 import {
   budgetLeft,
   budgetSpentLine,
@@ -27,6 +27,9 @@ import { useRunsStore } from "../stores/runsStore";
 import { findingLocation, holdSummary } from "../lib/secretGuard";
 import { commentCount, composeGateFeedback, gateKey, type GateComment } from "../lib/gateComments";
 import { useGateComments } from "../stores/gateCommentsStore";
+import { Button } from "./controls/Button";
+import { tourId } from "../lib/tour/ids";
+import { DIRECT_CARD, DIRECT_FIELD, DIRECT_SHEET, iconButtonClass, toneButtonClass } from "../lib/directStyles";
 
 interface LoopState {
   iteration: number;
@@ -122,30 +125,39 @@ function firstLine(error: string | null): string {
   return line || "stage halted";
 }
 
-/** A small icon control button with a tooltip — the run's quiet verbs. */
-function IconCtl({
-  label,
-  onClick,
-  children,
-  danger = false,
-}: {
-  label: string;
-  onClick: () => void;
-  children: React.ReactNode;
-  danger?: boolean;
-}) {
+/** The decision card (Atelier, refined, #1352 PR 8, spec §4.4): a `panel`
+ *  card under the ledger line, shown only while the run waits on you or has
+ *  ended. Its actions are cast ink (the one primary, at the right edge),
+ *  ghost (the secondary beside it) and quiet (the rest); only a ceremonial
+ *  CTA (Begin this run, Begin it step by step) spends brass. */
+const DECISION_CARD = `${DIRECT_CARD} octo-fade-in mt-2 px-3 py-2.5`;
+
+/** The card's one row: what holds the run, then its actions. On a narrow
+ *  canvas the actions wrap below the sentence as a group, the primary keeping
+ *  the right edge. */
+const DECISION_ROW = "flex flex-wrap items-center gap-x-3 gap-y-2";
+const DECISION_ACTIONS = "ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5";
+
+/** What holds the run, in a sentence: sans, sage, the stage's name in ivory. */
+const DECISION_TEXT = "min-w-0 flex-1 truncate text-[13px] text-octo-sage";
+
+/** A state label in the label voice, in its status ink. */
+function StateLabel({ tone, icon: Icon, children }: { tone: "brass" | "rouge" | "warning" | "mute" | "verdigris"; icon?: typeof AlertTriangle; children: React.ReactNode }) {
+  const ink =
+    tone === "brass"
+      ? "text-octo-brass"
+      : tone === "rouge"
+        ? "text-octo-rouge"
+        : tone === "warning"
+          ? "text-octo-warning"
+          : tone === "verdigris"
+            ? "text-octo-verdigris"
+            : "text-octo-mute";
   return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      onClick={onClick}
-      className={`flex h-8 w-8 items-center justify-center rounded-md border border-octo-hairline text-octo-sage transition-colors duration-[180ms] hover:border-[var(--brass-dim)] ${
-        danger ? "hover:text-octo-rouge" : "hover:text-octo-ivory"
-      }`}
-    >
-      {children}
-    </button>
+    <span className={`flex shrink-0 items-center gap-1.5 ${ink}`}>
+      {Icon && <Icon size={14} strokeWidth={1.75} aria-hidden />}
+      <span className={`octo-label ${ink}`}>{children}</span>
+    </span>
   );
 }
 
@@ -157,14 +169,12 @@ function useAbortConfirm(onAbort: () => void): [() => void, React.ReactNode] {
   const [open, setOpen] = useState(false);
   const dialog = open ? (
     <ModalShell onClose={() => setOpen(false)} closeOnBackdrop={false} ariaLabel="Confirm abort"
-      panelClassName="w-[420px] rounded-lg border border-octo-hairline bg-octo-panel p-6">
-      <p className="font-serif text-[17px] text-octo-ivory">End this run here?</p>
-      <p className="mt-2 text-sm text-octo-sage">Aborting stops the run for good: it can&apos;t be resumed, only started again. The worktree keeps what the stages already wrote.</p>
-      <div className="mt-4 flex justify-end gap-2">
-        <button type="button" autoFocus onClick={() => setOpen(false)}
-          className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory">Keep the run</button>
-        <button type="button" onClick={() => { setOpen(false); onAbort(); }}
-          className="rounded-md border border-[color:var(--rouge-border)] px-3 py-1.5 font-serif text-sm text-octo-rouge transition-colors duration-[180ms] hover:bg-[var(--rouge-ghost)]">Abort the run</button>
+      panelClassName={`${DIRECT_SHEET} w-[420px]`}>
+      <p className="m-0 font-serif text-[20px] leading-tight text-octo-ivory">End this run here?</p>
+      <p className="mt-2 text-[13px] text-octo-sage">Aborting stops the run for good: it can&apos;t be resumed, only started again. The worktree keeps what the stages already wrote.</p>
+      <div className="mt-4 flex justify-end gap-1.5">
+        <Button variant="quiet" autoFocus onClick={() => setOpen(false)}>Keep the run</Button>
+        <button type="button" onClick={() => { setOpen(false); onAbort(); }} className={toneButtonClass("rouge")}>Abort the run</button>
       </div>
     </ModalShell>
   ) : null;
@@ -255,11 +265,12 @@ export function RunControlBar(props: Props) {
     }
     return <DecisionBar {...props} blockedStage={blockedStage} />;
   }
-  // A First build says that its silence is intended (#1318).
+  // A First build says that its silence is intended (#1318): one calm line,
+  // no card, since nothing waits on you.
   if (props.firstBuild && run.status === "running") {
     return (
-      <div data-tour="first-build-idle" className="octo-fade-in flex h-11 items-center border-t border-octo-hairline bg-octo-panel px-4">
-        <span className="min-w-0 truncate text-sm text-octo-sage">{FIRST_BUILD_IDLE_LINE}</span>
+      <div data-tour="first-build-idle" className="octo-fade-in flex min-h-8 items-center px-1 pt-1">
+        <span className="min-w-0 truncate text-[12.5px] text-octo-sage">{FIRST_BUILD_IDLE_LINE}</span>
       </div>
     );
   }
@@ -268,17 +279,10 @@ export function RunControlBar(props: Props) {
   return null;
 }
 
-const CEREMONIAL =
-  "shrink-0 rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-1.5 font-serif text-[14px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi disabled:cursor-default disabled:text-octo-brass/50";
-const SERIF_LINK =
-  "shrink-0 px-1 font-serif text-sm text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[180ms] hover:text-octo-ivory disabled:cursor-default disabled:no-underline";
-const GHOST =
-  "shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge";
-
 /** A dollar amount the user types, beside the action that spends it. */
 function AmountField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
   return (
-    <span className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-octo-hairline bg-octo-onyx px-1.5 transition-colors duration-[180ms] focus-within:border-[var(--brass-dim)]">
+    <span className="flex h-7 shrink-0 items-center gap-1 rounded-control border border-octo-border-strong bg-octo-bg px-1.5 transition-colors duration-[var(--dur-quick)] focus-within:border-octo-brass">
       <span className="font-mono text-[11px] text-octo-mute" aria-hidden>
         $
       </span>
@@ -324,24 +328,25 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
   const toggle = (note: string) =>
     setChosen((c) => (c.includes(note) ? c.filter((n) => n !== note) : [...c, note]));
   return (
-    <div data-tour="first-build-decision" className="octo-fade-in border-t border-[var(--brass-dim)] bg-[var(--brass-faint)] px-4 py-3">
-      <div className="flex items-center gap-3">
+    <div data-tour="first-build-decision" className={DECISION_CARD}>
+      <div className={DECISION_ROW}>
         <span className="octo-tabular min-w-0 flex-1 truncate font-mono text-[11px] text-octo-sage">
           {finalLine(run, stages, end.onItsOwn, end.autoDecisions, end.earlierLoops)}
         </span>
-        <button
-          type="button"
-          data-tour="first-build-changes"
-          aria-expanded={open}
-          aria-controls="first-build-changes-editor"
-          onClick={() => setOpen((v) => !v)}
-          className={SERIF_LINK}
-        >
-          Ask for changes
-        </button>
-        <button type="button" data-tour="first-build-keep" onClick={end.onKeep} className={`${beacon ? "octo-stage-pulse " : ""}${CEREMONIAL}`}>
-          Keep it
-        </button>
+        <span className={DECISION_ACTIONS}>
+          <Button
+            variant="ghost"
+            tour={tourId("first-build-changes")}
+            aria-expanded={open}
+            aria-controls="first-build-changes-editor"
+            onClick={() => setOpen((v) => !v)}
+          >
+            Ask for changes
+          </Button>
+          <Button variant="ink" tour={tourId("first-build-keep")} onClick={end.onKeep} className={beacon ? "octo-stage-pulse" : ""}>
+            Keep it
+          </Button>
+        </span>
       </div>
       <Reveal open={open}>
         <div id="first-build-changes-editor" className="mt-3 flex flex-col gap-2">
@@ -352,11 +357,11 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
             rows={2}
             aria-label="What should change"
             placeholder="What should change…"
-            className="resize-none rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 text-[13px] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:font-serif placeholder:text-octo-mute focus:border-[var(--brass-dim)]"
+            className={`${DIRECT_FIELD} resize-none px-3 py-2 text-[13px]`}
           />
           {end.reviewerNotes.length > 0 && (
             <div className="flex flex-col gap-1">
-              <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Start from what the reviewer noticed</span>
+              <span className="octo-label">Start from what the reviewer noticed</span>
               {end.reviewerNotes.map((note) => {
                 const on = chosen.includes(note);
                 return (
@@ -365,11 +370,11 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
                     type="button"
                     aria-pressed={on}
                     onClick={() => toggle(note)}
-                    className="octo-rise-in flex items-start gap-2 rounded-md px-1 py-0.5 text-left text-[12px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory"
+                    className="octo-rise-in flex items-start gap-2 rounded-control px-1 py-0.5 text-left text-[12.5px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
                   >
                     <span
                       aria-hidden
-                      className={`mt-[3px] h-2.5 w-2.5 shrink-0 rounded-sm border transition-colors duration-[180ms] ${on ? "border-octo-brass bg-octo-brass" : "border-octo-border-strong"}`}
+                      className={`mt-[3px] h-2.5 w-2.5 shrink-0 rounded-sm border transition-colors duration-[var(--dur-quick)] ${on ? "border-octo-brass bg-octo-brass" : "border-octo-border-strong"}`}
                     />
                     <span className="min-w-0">{note}</span>
                   </button>
@@ -378,51 +383,46 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
             </div>
           )}
           {under && end.roundEstimate && (
-            <p className="m-0 text-[11px] text-octo-warning" role="status">
+            <p className="m-0 text-[12px] text-octo-warning" role="status">
               A round usually costs {formatUsd(end.roundEstimate.low)}–{formatUsd(end.roundEstimate.high)}. The crew will stop and ask if it runs out.
             </p>
           )}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {left != null && (
               <span className="octo-tabular font-mono text-[11px] text-octo-sage">
                 {spent ? budgetSpentLine(run) : `${formatUsd(left)} left in this build's budget`}
               </span>
             )}
             <span className="flex-1" />
-            <button
-              type="button"
+            <Button
+              variant="quiet"
               onClick={() => {
                 setOpen(false);
                 setText("");
                 setChosen([]);
               }}
-              className="shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory"
             >
               Cancel
-            </button>
+            </Button>
             {spent ? (
               <>
                 <AmountField value={raise} onChange={setRaise} label="New budget, in dollars" />
-                <button
-                  type="button"
-                  disabled={raiseTo == null}
+                <Button
+                  variant="ink"
+                  disabledReason={raiseTo == null ? "The new budget has to be more than the current one" : null}
                   onClick={() => raiseTo != null && void end.onRaiseBudget(raiseTo)}
-                  title={raiseTo == null ? "The new budget has to be more than the current one" : undefined}
-                  className={CEREMONIAL}
                 >
                   Raise it to {formatUsd(raiseTo ?? raisedBudget(run))}
-                </button>
+                </Button>
               </>
             ) : (
-              <button
-                type="button"
-                disabled={!feedback}
-                title={feedback ? undefined : "Say what should change"}
+              <Button
+                variant="ink"
+                disabledReason={feedback ? null : "Say what should change"}
                 onClick={() => feedback && end.onSendBack(feedback)}
-                className={CEREMONIAL}
               >
                 Send it back to the crew
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -444,52 +444,49 @@ function FirstBuildBudgetBar({ run, end, beacon, onAbort }: { run: Run; end: Fir
   const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
   const raiseTo = amountAbove(raise, run.budgetUsd ?? 0);
   return (
-    <div data-tour="first-build-budget" className="octo-fade-in border-t border-[var(--brass-dim)] bg-[var(--brass-faint)] px-4 py-3">
-      <p className="m-0 font-serif text-[15px] text-octo-ivory">
-        <span className="octo-tabular">{budgetSpentLine(run)}</span> Everything built so far is kept.
+    <div data-tour="first-build-budget" className={DECISION_CARD}>
+      <p className="m-0 text-[13px] text-octo-sage">
+        <span className="octo-tabular text-octo-ivory">{budgetSpentLine(run)}</span> Everything built so far is kept.
       </p>
-      <div className="mt-2.5 flex flex-wrap items-center gap-2">
-        <button type="button" onClick={requestAbort} className={GHOST}>
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+        <Button variant="quiet" onClick={requestAbort}>
           Abort
-        </button>
+        </Button>
         <span className="flex-1" />
         {end.looking ? (
-          <button type="button" data-tour="first-build-keep-what-exists" onClick={() => setConfirmKeep(true)} className={SERIF_LINK}>
+          <Button variant="ghost" tour={tourId("first-build-keep-what-exists")} onClick={() => setConfirmKeep(true)}>
             Keep what exists
-          </button>
+          </Button>
         ) : (
-          <button type="button" data-tour="first-build-stop-and-look" onClick={end.onStopAndLook} className={SERIF_LINK}>
+          <Button variant="ghost" tour={tourId("first-build-stop-and-look")} onClick={end.onStopAndLook}>
             Stop and look at what exists
-          </button>
+          </Button>
         )}
         <AmountField value={raise} onChange={setRaise} label="New budget, in dollars" />
-        <button
-          type="button"
-          data-tour="first-build-raise"
-          disabled={raiseTo == null}
+        <Button
+          variant="ink"
+          tour={tourId("first-build-raise")}
+          disabledReason={raiseTo == null ? "The new budget has to be more than the current one" : null}
           onClick={() => raiseTo != null && end.onRaiseAndContinue(raiseTo)}
-          title={raiseTo == null ? "The new budget has to be more than the current one" : undefined}
-          className={`${beacon && raiseTo != null ? "octo-stage-pulse " : ""}${CEREMONIAL}`}
+          className={beacon && raiseTo != null ? "octo-stage-pulse" : ""}
         >
           {end.looking
             ? `Raise the budget to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`
             : `Raise it to ${formatUsd(raiseTo ?? raisedBudget(run))} and continue`}
-        </button>
+        </Button>
       </div>
       {confirmKeep && (
         <ModalShell
           onClose={() => setConfirmKeep(false)}
           closeOnBackdrop={false}
           ariaLabel="Keep what exists"
-          panelClassName="w-[420px] rounded-lg border border-octo-hairline bg-octo-panel p-6"
+          panelClassName={`${DIRECT_SHEET} w-[420px]`}
         >
-          <p className="font-serif text-[17px] text-octo-ivory">Keep what exists and end the build here?</p>
-          <p className="mt-2 text-sm text-octo-sage">The crew stops. The project keeps every file it wrote, and the stages left don&apos;t run.</p>
-          <div className="mt-4 flex justify-end gap-2">
-            <button type="button" autoFocus onClick={() => setConfirmKeep(false)}
-              className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory">Not yet</button>
-            <button type="button" onClick={() => { setConfirmKeep(false); end.onKeepWhatExists(); }}
-              className="rounded-md border border-[var(--brass-dim)] px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]">Keep what exists</button>
+          <p className="m-0 font-serif text-[20px] leading-tight text-octo-ivory">Keep what exists and end the build here?</p>
+          <p className="mt-2 text-[13px] text-octo-sage">The crew stops. The project keeps every file it wrote, and the stages left don&apos;t run.</p>
+          <div className="mt-4 flex justify-end gap-1.5">
+            <Button variant="quiet" autoFocus onClick={() => setConfirmKeep(false)}>Not yet</Button>
+            <Button variant="ink" onClick={() => { setConfirmKeep(false); end.onKeepWhatExists(); }}>Keep what exists</Button>
           </div>
         </ModalShell>
       )}
@@ -504,18 +501,21 @@ function FirstBuildBudgetBar({ run, end, beacon, onAbort }: { run: Run; end: Fir
 function FirstBuildOfflineBar({ provider, beacon, onResume, onAbort }: { provider: string; beacon: boolean; onResume: () => void; onAbort: () => void }) {
   const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
   return (
-    <div data-tour="first-build-offline" className="octo-fade-in flex items-center gap-3 border-t border-[var(--warning-border)] bg-[var(--warning-ghost)] px-4 py-2.5">
-      <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-warning">⟳ awaiting retry</span>
-      <span className="min-w-0 flex-1 truncate text-sm text-octo-sage">
-        <span className="text-octo-ivory">Can&apos;t reach {provider}.</span> The crew is paused and nothing is lost.
-      </span>
-      <button type="button" onClick={requestAbort} className={GHOST}>
-        Abort
-      </button>
-      <button type="button" onClick={onResume}
-        className={`${beacon ? `${AMBER_BEACON} ` : ""}shrink-0 rounded-md border border-octo-warning px-3 py-1.5 font-serif text-sm text-octo-warning transition-colors duration-[180ms] hover:bg-[var(--warning-ghost)]`}>
-        Resume the stage
-      </button>
+    <div data-tour="first-build-offline" className={DECISION_CARD}>
+      <div className={DECISION_ROW}>
+        <StateLabel tone="warning">⟳ awaiting retry</StateLabel>
+        <span className={DECISION_TEXT}>
+          <span className="text-octo-ivory">Can&apos;t reach {provider}.</span> The crew is paused and nothing is lost.
+        </span>
+        <span className={DECISION_ACTIONS}>
+          <Button variant="quiet" onClick={requestAbort}>
+            Abort
+          </Button>
+          <button type="button" onClick={onResume} className={`${beacon ? `${AMBER_BEACON} ` : ""}${toneButtonClass("warning")}`}>
+            Resume the stage
+          </button>
+        </span>
+      </div>
       {abortDialog}
     </div>
   );
@@ -528,20 +528,27 @@ function FirstBuildOfflineBar({ provider, beacon, onResume, onAbort }: { provide
 function FirstBuildUnprovenBar({ beacon, onBegin, onAbort }: { beacon: boolean; onBegin: () => void; onAbort: () => void }) {
   const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
   return (
-    <div data-tour="first-build-unproven" className="octo-fade-in flex items-center gap-3 border-t border-octo-rouge bg-[var(--rouge-ghost)] px-4 py-2.5">
-      <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">boundary</span>
-      <span className="min-w-0 flex-1 truncate text-sm text-octo-sage">
-        The sandbox couldn&apos;t be proven, so this build won&apos;t run on its own.
-      </span>
-      <button type="button" onClick={onBegin}
-        title="Nothing has run yet. The first stage begins, and every stage waits for you"
-        className={`${beacon ? "octo-stage-pulse " : ""}shrink-0 rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]`}>
-        Begin it step by step
-      </button>
-      <button type="button" onClick={requestAbort}
-        className="shrink-0 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
-        Abort
-      </button>
+    <div data-tour="first-build-unproven" className={DECISION_CARD}>
+      <div className={DECISION_ROW}>
+        <StateLabel tone="rouge" icon={AlertTriangle}>boundary</StateLabel>
+        <span className={DECISION_TEXT}>
+          The sandbox couldn&apos;t be proven, so this build won&apos;t run on its own.
+        </span>
+        <span className={DECISION_ACTIONS}>
+          <Button variant="quiet" onClick={requestAbort}>
+            Abort
+          </Button>
+          {/* A ceremonial CTA: it begins the build (spec §2.3). */}
+          <Button
+            variant="ceremonial"
+            onClick={onBegin}
+            title="Nothing has run yet. The first stage begins, and every stage waits for you"
+            className={beacon ? "octo-stage-pulse" : ""}
+          >
+            Begin it step by step
+          </Button>
+        </span>
+      </div>
       {abortDialog}
     </div>
   );
@@ -572,35 +579,38 @@ function FirstBuildHaltBar({
     ? `${formatUsd(run.costUsd)} of ${formatUsd(run.budgetUsd)} spent`
     : `${formatUsd(run.costUsd)} spent`;
   return (
-    <div data-tour="first-build-halt" className="octo-fade-in border-t border-octo-rouge bg-[var(--rouge-ghost)] px-4 py-3">
-      <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">✕ stage halted</span>
-      <p className="mt-1 font-serif text-[15px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
-      <p className="mt-1 truncate font-mono text-[11px] text-octo-sage" title={blockedStage.error ?? undefined}>
-        {firstLine(blockedStage.error)}
-      </p>
-      <p className="mt-0.5 font-mono text-[11px] text-octo-mute">
+    <div data-tour="first-build-halt" className={DECISION_CARD}>
+      {/* The live region is what happened, never the controls under it: an
+          alert is assertive and atomic, so it re-reads whole on any change. */}
+      <div role="alert">
+        <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+        <p className="m-0 mt-1.5 text-[13px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
+        <p className="m-0 mt-1 truncate font-mono text-[11px] text-octo-sage" title={blockedStage.error ?? undefined}>
+          {firstLine(blockedStage.error)}
+        </p>
+      </div>
+      <p className="m-0 mt-0.5 font-mono text-[11px] text-octo-mute">
         <span className="octo-tabular">{spent}</span>
         {files && <> · {files}</>}
       </p>
-      <div className="mt-2.5 flex items-center gap-2">
-        <button type="button" onClick={() => onResume()}
-          className={`${beacon ? "octo-stage-pulse " : ""}rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]`}>
-          Try the stage again
-        </button>
-        <button type="button" onClick={firstBuild.onStepByStep}
-          title="This build stops running on its own: every next stage waits for you"
-          className="rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-sm text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-          Take it step by step
-        </button>
-        <button type="button" onClick={firstBuild.onOpenFolder} title="Show the project folder in Finder"
-          className="px-1 font-serif text-sm text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[180ms] hover:text-octo-ivory">
-          Open the folder
-        </button>
-        <span className="flex-1" />
-        <button type="button" onClick={requestAbort}
-          className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+        <Button variant="quiet" onClick={requestAbort}>
           Abort
-        </button>
+        </Button>
+        <span className="flex-1" />
+        <Button variant="quiet" onClick={firstBuild.onOpenFolder} title="Show the project folder in Finder">
+          Open the folder
+        </Button>
+        <Button
+          variant="ghost"
+          onClick={firstBuild.onStepByStep}
+          title="This build stops running on its own: every next stage waits for you"
+        >
+          Take it step by step
+        </Button>
+        <Button variant="ink" onClick={() => onResume()} className={beacon ? "octo-stage-pulse" : ""}>
+          Try the stage again
+        </Button>
       </div>
       {abortDialog}
     </div>
@@ -612,22 +622,20 @@ function FirstBuildHaltBar({
  *  its all-pending track with no way to start (or clear) it. */
 function DraftBar({ onStart, onDiscard, beacon }: { onStart: () => void; onDiscard: () => void; beacon: boolean }) {
   return (
-    <div className="octo-fade-in flex items-center gap-3 border-t border-octo-hairline bg-octo-panel px-4 py-2.5">
-      <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">draft</span>
-      <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-octo-mute">
-        Staged and ready — nothing has run yet.
-      </span>
-      <IconCtl label="Discard this draft" onClick={onDiscard} danger>
-        <Ban size={14} strokeWidth={1.75} />
-      </IconCtl>
-      <button
-        type="button"
-        onClick={onStart}
-        className={`${beacon ? "octo-stage-pulse " : ""}flex items-center gap-1.5 rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi`}
-      >
-        <ChevronRight size={13} strokeWidth={1.75} />
-        Begin this run
-      </button>
+    <div className={DECISION_CARD}>
+      <div className={DECISION_ROW}>
+        <StateLabel tone="mute">draft</StateLabel>
+        <span className={DECISION_TEXT}>Staged and ready — nothing has run yet.</span>
+        <span className={DECISION_ACTIONS}>
+          <button type="button" aria-label="Discard this draft" title="Discard this draft" onClick={onDiscard} className={iconButtonClass(false, true)}>
+            <Ban size={15} strokeWidth={1.75} aria-hidden />
+          </button>
+          {/* A ceremonial CTA: it begins the run (spec §2.3). */}
+          <Button variant="ceremonial" onClick={onStart} className={beacon ? "octo-stage-pulse" : ""}>
+            Begin this run
+          </Button>
+        </span>
+      </div>
     </div>
   );
 }
@@ -637,19 +645,18 @@ function TerminalBar({ run, onRunAgain, endedEarly = false }: { run: Run; onRunA
   // run was ended early and its files are kept (#1318, B4).
   const word =
     run.status === "completed" ? "completed" : run.status === "aborted" ? (endedEarly ? "ended early · files kept" : "aborted") : "failed";
-  const cls = run.status === "completed" ? "text-octo-verdigris" : run.status === "failed" ? "text-octo-rouge" : "text-octo-mute";
+  const tone = run.status === "completed" ? "verdigris" : run.status === "failed" ? "rouge" : "mute";
   return (
-    <div className="octo-fade-in flex items-center gap-3 border-t border-octo-hairline bg-octo-panel px-4 py-2.5">
-      <span className={`font-mono text-[10px] uppercase tracking-[0.25em] ${cls}`}>{word}</span>
-      <span className="min-w-0 flex-1" />
-      <button
-        type="button"
-        onClick={onRunAgain}
-        className="flex items-center gap-1.5 rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:border-[var(--brass-dim)] hover:text-octo-brass-hi"
-      >
-        <RotateCcw size={13} strokeWidth={1.75} />
-        Run it again
-      </button>
+    <div className={DECISION_CARD}>
+      <div className={DECISION_ROW}>
+        <StateLabel tone={tone}>{word}</StateLabel>
+        <span className="min-w-0 flex-1" />
+        <span className={DECISION_ACTIONS}>
+          <Button variant="ghost" icon={RotateCcw} onClick={onRunAgain}>
+            Run it again
+          </Button>
+        </span>
+      </div>
     </div>
   );
 }
@@ -687,12 +694,10 @@ function BlockedAskBar({
     setAnswers((prev) => prev.map((a, idx) => (idx === i ? v : a)));
 
   return (
-    <div className="octo-fade-in border-t border-[var(--brass-dim)] bg-[var(--brass-faint)] px-4 py-3">
-      <div className="mb-2.5 flex items-center gap-2">
-        <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
-          ⟜ the crew asked you
-        </span>
-        <span className="min-w-0 flex-1 truncate text-sm text-octo-sage" title={ask.summary}>
+    <div className={DECISION_CARD}>
+      <div className="mb-2.5 flex items-center gap-2.5">
+        <StateLabel tone="brass">⟜ the crew asked you</StateLabel>
+        <span className={DECISION_TEXT} title={ask.summary}>
           {ask.summary}
         </span>
       </div>
@@ -700,11 +705,11 @@ function BlockedAskBar({
       <div className="flex flex-col gap-3">
         {questions.map((q, i) => (
           <div key={i} className="flex flex-col gap-1">
-            <label htmlFor={`blocker-q-${i}`} className="font-sans text-[13px] text-octo-ivory">
+            <label htmlFor={`blocker-q-${i}`} className="text-[13px] font-medium text-octo-ivory">
               {q.question}
             </label>
             {q.whyBlocked.trim() !== "" && (
-              <p className="font-mono text-[11px] leading-relaxed text-octo-mute">{q.whyBlocked}</p>
+              <p className="m-0 text-[12px] leading-relaxed text-octo-sage">{q.whyBlocked}</p>
             )}
             <input
               id={`blocker-q-${i}`}
@@ -712,27 +717,19 @@ function BlockedAskBar({
               value={answers[i] ?? ""}
               onChange={(e) => setAnswer(i, e.target.value)}
               placeholder={q.recommendedDefault || "Your decision…"}
-              className="rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-xs text-octo-ivory placeholder:font-serif placeholder:text-octo-mute"
+              className={`${DIRECT_FIELD} h-8 px-2.5 font-mono text-[12px]`}
             />
           </div>
         ))}
       </div>
 
-      <div className="mt-3 flex gap-2">
-        <button
-          type="button"
-          onClick={() => onAnswer(answers)}
-          className={`${beacon ? "octo-stage-pulse " : ""}rounded-md bg-octo-brass px-3 py-1.5 font-serif text-sm text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi`}
-        >
-          Send answers
-        </button>
-        <button
-          type="button"
-          onClick={() => onAnswer(questions.map((q) => q.recommendedDefault))}
-          className="rounded-md border border-[var(--brass-dim)] px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]"
-        >
+      <div className="mt-3 flex justify-end gap-1.5">
+        <Button variant="ghost" onClick={() => onAnswer(questions.map((q) => q.recommendedDefault))}>
           Accept all defaults
-        </button>
+        </Button>
+        <Button variant="ink" onClick={() => onAnswer(answers)} className={beacon ? "octo-stage-pulse" : ""}>
+          Send answers
+        </Button>
       </div>
     </div>
   );
@@ -765,38 +762,35 @@ function PlanWaitBar({
   const scheduled = run.planWait?.resumeAt != null;
   const why = planWaitWhy(run);
   return (
-    <div className="octo-fade-in border-t border-[var(--warning-border)] bg-[var(--warning-ghost)] px-4 py-3" data-tour="direct-plan-wait">
-      <div className="flex items-center gap-3">
-        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-warning">
-          <Hourglass size={11} aria-hidden />
-          plan limit
+    <div className={DECISION_CARD} data-tour="direct-plan-wait">
+      <div className={DECISION_ROW}>
+        <StateLabel tone="warning" icon={Hourglass}>plan limit</StateLabel>
+        <span className={DECISION_TEXT} title={why}>
+          <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> {planWaitSentence(run, Date.now())}
         </span>
-        <span className="min-w-0 flex-1 truncate text-sm text-octo-sage" title={why}>
-          <b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b> {planWaitSentence(run, Date.now())}
-        </span>
-        <button
-          type="button"
-          onClick={() => onResume()}
-          title={scheduled ? "Continue the same session now, before the plan's window resets" : "Continue the same session"}
-          className={`${!scheduled && beacon ? `${AMBER_BEACON} ` : ""}rounded-md border border-octo-warning px-3 py-1.5 font-serif text-sm text-octo-warning transition-colors duration-[180ms] hover:bg-[var(--warning-ghost)]`}
-        >
-          {scheduled ? "Resume now" : "Resume the stage"}
-        </button>
-        {scheduled && (
+        <span className={DECISION_ACTIONS}>
+          <Button variant="quiet" onClick={requestAbort}>
+            Abort
+          </Button>
+          {scheduled && (
+            <Button
+              variant="quiet"
+              onClick={() => void cancelPlanResume(run.id).catch(console.error)}
+              title="Keep it parked until you resume it yourself"
+              tour={tourId("direct-plan-wait-cancel")}
+            >
+              Don&apos;t resume automatically
+            </Button>
+          )}
           <button
             type="button"
-            onClick={() => void cancelPlanResume(run.id).catch(console.error)}
-            title="Keep it parked until you resume it yourself"
-            data-tour="direct-plan-wait-cancel"
-            className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory"
+            onClick={() => onResume()}
+            title={scheduled ? "Continue the same session now, before the plan's window resets" : "Continue the same session"}
+            className={`${!scheduled && beacon ? `${AMBER_BEACON} ` : ""}${toneButtonClass("warning")}`}
           >
-            Don&apos;t resume automatically
+            {scheduled ? "Resume now" : "Resume the stage"}
           </button>
-        )}
-        <button type="button" onClick={requestAbort}
-          className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
-          Abort
-        </button>
+        </span>
       </div>
       {abortDialog}
     </div>
@@ -882,24 +876,22 @@ function DecisionBar({
   // decision): the button waits, so a second click can't race the first.
   const approving = useRunsStore((s) => !!s.approvingGates?.[`${blockedStage.runId}:${blockedStage.id}`]);
   const them = comments.length === 1 ? "it" : "them";
-
-  const tone = transient
-    ? "border-[var(--warning-border)] bg-[var(--warning-ghost)]"
-    : failed
-      ? "border-octo-rouge bg-[var(--rouge-ghost)]"
-      : "border-[var(--brass-dim)] bg-[var(--brass-faint)]";
+  const pulse = beacon ? "octo-stage-pulse" : "";
+  // The stage's own title (its custom name, else its role): two stages of
+  // one role must read apart ("Implement holds the gate" twice says nothing).
+  const name = <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>;
 
   return (
-    <div className={`border-t px-4 py-3 ${tone}`}>
+    <div className={DECISION_CARD}>
       {loopState !== null && (
-        <div className="mb-2 h-4 font-mono text-[10px] uppercase tracking-[0.25em]">
+        <div className="mb-2 flex h-4 items-center gap-1.5">
           {atCap ? (
-            <span className="text-octo-brass">
-              loop exhausted · <span className="octo-tabular">{loopState.iteration}/{loopState.max}</span> — approve or abort
+            <span className="octo-label text-octo-brass">
+              loop exhausted · <span className="octo-tabular font-mono tracking-normal">{loopState.iteration}/{loopState.max}</span> — approve or abort
             </span>
           ) : (
-            <span className="text-octo-mute">
-              review loop · <span className="octo-tabular">{loopState.iteration} of {loopState.max}</span> used
+            <span className="octo-label">
+              review loop · <span className="octo-tabular font-mono tracking-normal">{loopState.iteration} of {loopState.max}</span> used
             </span>
           )}
         </div>
@@ -908,175 +900,182 @@ function DecisionBar({
       <FadeSwap swapKey={mode}>
         {mode === "decide" ? (
           failed && !transient ? (
-            /* ── Option A: failed-stage halt banner ── */
+            /* ── Option A: failed-stage halt ── */
             <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-3">
-                <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">✕ stage halted</span>
-                <span className="min-w-0 flex-1 truncate text-sm text-octo-sage" title={blockedStage.error ?? undefined} data-tour="direct-halt-cause">
-                  <b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b> {cause.title}
+              <div className={DECISION_ROW}>
+                {/* The live region is the label and the sentence only: the
+                    turn stepper relabels Re-run · N turns on every step, and
+                    an alert would re-read the whole card each time. */}
+                <span role="alert" className="flex min-w-0 flex-1 items-center gap-3">
+                  <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+                  <span className={DECISION_TEXT} title={blockedStage.error ?? undefined} data-tour="direct-halt-cause">
+                    {name} {cause.title}
+                  </span>
                 </span>
-                <button type="button" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))}
-                  className={`${beacon ? "octo-stage-pulse " : ""}rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]`}>
-                  {resumeFirst ? `Resume · ${turns} turns` : `Re-run · ${turns} turns`}
-                </button>
-                {resumeFirst && (
-                  <button type="button" onClick={() => setMode("reject")}
-                    className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-                    Re-run
-                  </button>
-                )}
-                {!resumeFirst && (
-                  <button type="button" onClick={() => setMode("reject")} data-tour="direct-halt-rerun-feedback"
-                    className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-                    Re-run with feedback
-                  </button>
-                )}
-                {canResume && !resumeFirst && (
-                  <button type="button" onClick={() => onResume(turns)}
-                    title={toolGone ? "Once the tool is back, resume the session and run the paused call" : undefined}
-                    className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-                    {toolGone ? "Reconnect and resume" : "Resume"}
-                  </button>
-                )}
-                {toolGone && onDropCall && (
-                  <button type="button" onClick={() => onDropCall(turns)} data-tour="direct-halt-drop-call"
-                    title="Resume without the paused call: Claude gets an error as its result and carries on"
-                    className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-                    Drop the call and continue
-                  </button>
-                )}
-                <button type="button" onClick={requestAbort}
-                  className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
-                  Abort
-                </button>
+                <span className={DECISION_ACTIONS}>
+                  <Button variant="quiet" onClick={requestAbort}>
+                    Abort
+                  </Button>
+                  {toolGone && onDropCall && (
+                    <Button
+                      variant="quiet"
+                      onClick={() => onDropCall(turns)}
+                      tour={tourId("direct-halt-drop-call")}
+                      title="Resume without the paused call: Claude gets an error as its result and carries on"
+                    >
+                      Drop the call and continue
+                    </Button>
+                  )}
+                  {canResume && !resumeFirst && (
+                    <Button
+                      variant="quiet"
+                      onClick={() => onResume(turns)}
+                      title={toolGone ? "Once the tool is back, resume the session and run the paused call" : undefined}
+                    >
+                      {toolGone ? "Reconnect and resume" : "Resume"}
+                    </Button>
+                  )}
+                  {resumeFirst ? (
+                    <Button variant="ghost" onClick={() => setMode("reject")}>
+                      Re-run
+                    </Button>
+                  ) : (
+                    <Button variant="ghost" onClick={() => setMode("reject")} tour={tourId("direct-halt-rerun-feedback")}>
+                      Re-run with feedback
+                    </Button>
+                  )}
+                  <Button variant="ink" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))} className={pulse}>
+                    {resumeFirst ? `Resume · ${turns} turns` : `Re-run · ${turns} turns`}
+                  </Button>
+                </span>
               </div>
 
               <button type="button" onClick={() => setShowWhy((v) => !v)}
                 aria-expanded={showWhy} aria-controls="halt-why-panel"
-                className="flex w-fit items-center gap-1.5 font-mono text-[11px] text-octo-mute transition-colors duration-[180ms] hover:text-octo-sage">
-                <ChevronRight size={12} className="transition-transform duration-[180ms]" style={{ transform: showWhy ? "rotate(90deg)" : "none" }} />
+                className="flex w-fit items-center gap-1.5 rounded-control text-[12px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass">
+                <ChevronRight size={12} aria-hidden className={`transition-transform duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${showWhy ? "rotate-90" : ""}`} />
                 why this halted
               </button>
 
               <Reveal open={showWhy}>
-                <div id="halt-why-panel" className="mt-1 rounded-md border border-octo-hairline bg-octo-panel-2 px-3 py-3">
-                  {cause.remedy && <p className="mb-2 text-xs text-octo-sage">{cause.remedy}</p>}
-                  <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-octo-mute">
+                <div id="halt-why-panel" className="mt-1 rounded-tray bg-octo-panel-2 px-3 py-3">
+                  {cause.remedy && <p className="m-0 mb-2 text-[12.5px] text-octo-sage">{cause.remedy}</p>}
+                  <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10.5px] text-octo-mute">
                     {blockedStage.sessionId && <span>session {blockedStage.sessionId.slice(0, 8)}</span>}
                     <span className="octo-tabular">{(blockedStage.inputTokens + blockedStage.outputTokens).toLocaleString()} tokens</span>
                     <span className="octo-tabular">{formatUsd(blockedStage.costUsd)}</span>
                   </div>
-                  <pre className="mb-3 max-h-32 overflow-auto rounded-md border border-octo-hairline bg-octo-onyx px-2.5 py-2 font-mono text-[11px] text-octo-mute whitespace-pre-wrap">{blockedStage.error ?? "no detail"}</pre>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="flex items-center gap-2 font-mono text-[11px] text-octo-mute">
-                      turn budget
+                  <pre className="mb-3 max-h-32 overflow-auto whitespace-pre-wrap rounded-control border border-octo-hairline-soft bg-octo-bg px-2.5 py-2 font-mono text-[11px] text-octo-sage">{blockedStage.error ?? "no detail"}</pre>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 flex items-center gap-2 text-[12.5px] text-octo-sage">
+                      Turn budget
                       <Stepper value={turns} min={5} max={100} step={5} ariaLabel="Turn budget" onChange={setTurns} />
                     </span>
-                    <button type="button" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))}
-                      className="rounded-md border border-octo-brass px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]">
+                    <Button variant="ghost" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))}>
                       {resumeFirst ? `Resume with ${turns} turns` : `Re-run with ${turns} turns`}
-                    </button>
-                    <button type="button" onClick={() => onApprove()}
-                      className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-                      Accept partial work
-                    </button>
+                    </Button>
                     <span className="flex-1" />
                     {canDiscard && (
-                      <button type="button" onClick={() => setConfirmDiscard(true)}
-                        className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-rouge transition-colors duration-[180ms] hover:bg-[var(--rouge-ghost)]">
+                      <Button variant="quiet" onClick={() => setConfirmDiscard(true)}>
                         Discard changes
-                      </button>
+                      </Button>
                     )}
+                    <Button variant="quiet" onClick={() => onApprove()}>
+                      Accept partial work
+                    </Button>
                   </div>
                 </div>
               </Reveal>
 
               {confirmDiscard && (
                 <ModalShell onClose={() => setConfirmDiscard(false)} closeOnBackdrop={false} ariaLabel="Confirm discard"
-                  panelClassName="w-[420px] rounded-lg border border-octo-hairline bg-octo-panel p-6">
-                  <p className="font-sans text-[15px] font-semibold text-octo-ivory">Discard this stage's changes?</p>
-                  <p className="mt-2 text-sm text-octo-sage">This discards the changes from <b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b>'s latest attempt and reverts the worktree to the last good state. Earlier stages' work is preserved. This cannot be undone.</p>
-                  <div className="mt-4 flex justify-end gap-2">
-                    <button type="button" onClick={() => setConfirmDiscard(false)}
-                      className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory">Cancel</button>
-                    <button type="button" onClick={() => { setConfirmDiscard(false); onDiscard(); }}
-                      className="rounded-md border border-octo-rouge px-3 py-1.5 font-mono text-xs text-octo-rouge transition-colors duration-[180ms] hover:bg-[var(--rouge-ghost)]">Discard changes</button>
+                  panelClassName={`${DIRECT_SHEET} w-[420px]`}>
+                  <p className="m-0 font-serif text-[20px] leading-tight text-octo-ivory">Discard this stage&apos;s changes?</p>
+                  <p className="mt-2 text-[13px] text-octo-sage">This discards the changes from <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>&apos;s latest attempt and reverts the worktree to the last good state. Earlier stages&apos; work is preserved. This cannot be undone.</p>
+                  <div className="mt-4 flex justify-end gap-1.5">
+                    <Button variant="quiet" onClick={() => setConfirmDiscard(false)}>Cancel</Button>
+                    <button type="button" onClick={() => { setConfirmDiscard(false); onDiscard(); }} className={toneButtonClass("rouge")}>Discard changes</button>
                   </div>
                 </ModalShell>
               )}
             </div>
           ) : (
             /* ── Transient or checkpoint decide row ── */
-            <div className="flex items-center gap-3">
-              <span className={`font-mono text-[10px] uppercase tracking-[0.25em] ${transient ? "text-octo-warning" : failed || secret ? "text-octo-rouge" : "text-octo-brass"}`}>
-                {transient ? "⟳ awaiting retry" : failed ? "✕ stage halted" : secret ? "possible secret" : "⟜ checkpoint"}
-              </span>
-              <span
-                className="min-w-0 flex-1 truncate text-sm text-octo-sage"
-                title={failed ? blockedStage.error ?? undefined : undefined}
-              >
+            <div className={DECISION_ROW}>
+              {transient ? (
+                <StateLabel tone="warning">⟳ awaiting retry</StateLabel>
+              ) : failed ? (
+                <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+              ) : secret ? (
+                <StateLabel tone="rouge">possible secret</StateLabel>
+              ) : (
+                <StateLabel tone="brass">⟜ checkpoint</StateLabel>
+              )}
+              <span className={DECISION_TEXT} title={failed ? blockedStage.error ?? undefined : undefined}>
                 {transient ? (
-                  <><b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b> paused on a transient fault: {firstLine(blockedStage.error)}</>
+                  <>{name} paused on a transient fault: {firstLine(blockedStage.error)}</>
                 ) : failed ? (
-                  <><b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b> halted: {firstLine(blockedStage.error)}</>
+                  <>{name} halted: {firstLine(blockedStage.error)}</>
                 ) : secret ? (
                   <span data-tour="direct-secret-hold" title={secret.findings.map((f) => `${f.kind} · ${findingLocation(f)}`).join("\n") || undefined}>
-                    Held before <b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b>: {holdSummary(secret)}
+                    Held before {name}: {holdSummary(secret)}
                   </span>
                 ) : hasComments ? (
                   <span data-tour="direct-gate-comment-count">
-                    <b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b>: {nextStageLabel
+                    {name}: {nextStageLabel
                       ? `${commentCount(comments.length)} ${comments.length === 1 ? "goes" : "go"} with your decision.`
                       // Said here, before the click: no stage is left to take them.
                       : `${commentCount(comments.length)}. No stage follows to take ${them}: Approve leaves ${them} out, Reject${canSendBack ? " or Send back" : ""} carries ${them}.`}
                   </span>
                 ) : (
-                  <>Review <b className="text-octo-ivory">{labelForRole(blockedStage.role)}</b> and choose how to proceed.</>
+                  <>{name} holds the gate.</>
                 )}
               </span>
-              {transient ? (
-                <button type="button" onClick={() => onResume()}
-                  className={`${beacon ? `${AMBER_BEACON} ` : ""}rounded-md border border-octo-warning px-3 py-1.5 font-serif text-sm text-octo-warning transition-colors duration-[180ms] hover:bg-[var(--warning-ghost)]`}>
-                  Resume the stage
-                </button>
-              ) : failed ? (
-                <button type="button" onClick={() => onApprove()}
-                  className="rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]">
-                  Accept &amp; continue
-                </button>
-              ) : secret ? (
-                <button type="button" onClick={() => onApprove()}
-                  title={secretCount > 0
-                    ? "Start this stage anyway, with exactly these findings. Remove them from the worktree first to continue without overriding."
-                    : "Start this stage anyway, without a complete check."}
-                  className={`${beacon ? "octo-stage-pulse " : ""}rounded-md border border-[color:var(--rouge-border)] px-3 py-1.5 font-serif text-sm text-octo-rouge transition-colors duration-[180ms] hover:bg-[var(--rouge-ghost)]`}>
-                  {secretCount > 1 ? "Proceed past them" : "Proceed regardless"}
-                </button>
-              ) : (
-                <button type="button" onClick={approveGate} disabled={approving}
-                  title={hasComments
-                    ? nextStageLabel
-                      ? `Your comments go to ${nextStageLabel} as guidance`
-                      : "No stage that hasn't begun follows, so approving sets your comments aside"
-                    : undefined}
-                  className={`${beacon ? "octo-stage-pulse " : ""}rounded-md bg-octo-brass px-3 py-1.5 font-serif text-sm text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi disabled:opacity-50`}>
-                  {hasComments ? (nextStageLabel ? "Approve with comments" : "Approve without comments") : <>Approve &amp; continue</>}
-                </button>
-              )}
-              {canSendBack && (
-                <button type="button" onClick={() => setMode("sendback")}
-                  className="rounded-md border border-octo-brass px-3 py-1.5 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)]">
-                  Send back to {loopTargetRole}
-                </button>
-              )}
-              <button type="button" onClick={() => setMode("reject")}
-                className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory">
-                {failed ? "Re-run" : "Reject"}
-              </button>
-              <button type="button" onClick={requestAbort}
-                className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge">
-                Abort
-              </button>
+              <span className={DECISION_ACTIONS}>
+                <Button variant="quiet" onClick={requestAbort}>
+                  Abort
+                </Button>
+                <Button variant="quiet" onClick={() => setMode("reject")}>
+                  {failed ? "Re-run" : "Reject"}
+                </Button>
+                {canSendBack && (
+                  <Button variant="ghost" onClick={() => setMode("sendback")}>
+                    Send back to {loopTargetRole}
+                  </Button>
+                )}
+                {transient ? (
+                  <button type="button" onClick={() => onResume()}
+                    className={`${beacon ? `${AMBER_BEACON} ` : ""}${toneButtonClass("warning")}`}>
+                    Resume the stage
+                  </button>
+                ) : failed ? (
+                  <Button variant="ink" onClick={() => onApprove()}>
+                    Accept &amp; continue
+                  </Button>
+                ) : secret ? (
+                  <button type="button" onClick={() => onApprove()}
+                    title={secretCount > 0
+                      ? "Start this stage anyway, with exactly these findings. Remove them from the worktree first to continue without overriding."
+                      : "Start this stage anyway, without a complete check."}
+                    className={`${pulse} ${toneButtonClass("rouge")}`}>
+                    {secretCount > 1 ? "Proceed past them" : "Proceed regardless"}
+                  </button>
+                ) : (
+                  <Button
+                    variant="ink"
+                    onClick={approveGate}
+                    disabledReason={approving ? "Approving: the decision is on its way" : null}
+                    title={hasComments
+                      ? nextStageLabel
+                        ? `Your comments go to ${nextStageLabel} as guidance`
+                        : "No stage that hasn't begun follows, so approving sets your comments aside"
+                      : undefined}
+                    className={pulse}
+                  >
+                    {hasComments ? (nextStageLabel ? "Approve with comments" : "Approve without comments") : "Approve"}
+                  </Button>
+                )}
+              </span>
             </div>
           )
         ) : (
@@ -1093,18 +1092,15 @@ function DecisionBar({
               placeholder={hasComments
                 ? "Optional overall note…"
                 : mode === "reject" ? "Optional feedback for the re-run…" : "Optional feedback for the send-back…"}
-              className="h-20 resize-none rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-xs text-octo-ivory placeholder:font-serif placeholder:text-octo-mute"
+              className={`${DIRECT_FIELD} h-20 resize-none px-3 py-2 text-[13px]`}
             />
-            <div className="flex gap-2">
-              <button type="button" onClick={submitFeedback}
-                className="rounded-md bg-octo-brass px-3 py-1.5 font-serif text-sm text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi">
-                {mode === "reject" ? "Re-run the stage" : "Send back"}
-              </button>
-              <button type="button"
-                onClick={() => { setMode("decide"); setFeedback(""); }}
-                className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute">
+            <div className="flex justify-end gap-1.5">
+              <Button variant="quiet" onClick={() => { setMode("decide"); setFeedback(""); }}>
                 Cancel
-              </button>
+              </Button>
+              <Button variant="ink" onClick={submitFeedback}>
+                {mode === "reject" ? "Re-run the stage" : "Send back"}
+              </Button>
             </div>
           </div>
         )}

@@ -1,7 +1,7 @@
 import { useEffect, useState, type RefObject } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { IconButton } from "./controls/IconButton";
 import { prefersReducedMotion } from "../lib/motion";
+import { iconButtonClass } from "../lib/directStyles";
 
 export interface RailEdges {
   overflowing: boolean;
@@ -80,11 +80,14 @@ export function RunFlowNav({ containerRef, side, disabled }: Props) {
     });
   };
 
+  const label = side === "earlier" ? "Earlier stages" : "Later stages";
+  // The spec's icon button (#1352): 28px, mute, `panel-2` under the pointer;
+  // natively disabled at its scroll edge.
   return (
     <div className="octo-fade-in flex shrink-0 items-center">
-      <IconButton label={side === "earlier" ? "Earlier stages" : "Later stages"} onClick={scrollByGroup} disabled={disabled}>
-        {side === "earlier" ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
-      </IconButton>
+      <button type="button" aria-label={label} title={label} onClick={scrollByGroup} disabled={disabled} className={iconButtonClass(disabled)}>
+        {side === "earlier" ? <ChevronLeft size={15} aria-hidden /> : <ChevronRight size={15} aria-hidden />}
+      </button>
     </div>
   );
 }

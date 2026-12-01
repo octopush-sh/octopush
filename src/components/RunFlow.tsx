@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { AlertTriangle, ArrowUp } from "lucide-react";
 import type { LiveEntry, RunStage } from "../lib/ipc";
 import { stageStatusGlyph, stageStatusWord, isTransientHalt, runStatusMeta } from "../lib/runStatus";
 import {
@@ -43,7 +44,12 @@ const EMPTY_ENTRIES: LiveEntry[] = [];
  *  dimmed essence card. The single beacon: only `beaconStageId` may pulse.
  *  Connectors are drawn solid lines — brass once work has flowed through,
  *  hairline ahead (gradients and the ⟶ glyph are retired); the ⟜ gate mark
- *  lives on the gated card itself. */
+ *  lives on the gated card itself.
+ *
+ *  Atelier, refined (#1352 PR 8, spec §4.4): the track sits on the canvas's
+ *  ground, each stage a small `panel` card (10px). The subject is 220px with
+ *  the soft lift; an essence card is 150px at 55% ink, 85% under the pointer.
+ *  Titles and status words are sans; position, model and figures are mono. */
 export function RunFlow({ stages, selectedStageId, beaconStageId, runAborted = false, onSelectStage }: Props) {
   const railRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -71,7 +77,7 @@ export function RunFlow({ stages, selectedStageId, beaconStageId, runAborted = f
       <div
         ref={railRef}
         data-tour="direct-run-track"
-        className={`octo-no-scrollbar flex min-w-0 flex-1 snap-x snap-proximity flex-nowrap items-stretch overflow-x-auto py-1 scroll-smooth ${railEdgeFade(edges)}`}
+        className={`octo-no-scrollbar flex min-w-0 flex-1 snap-x snap-proximity flex-nowrap items-stretch overflow-x-auto px-0.5 py-1 scroll-smooth ${railEdgeFade(edges)}`}
       >
         {stages.map((s, i) => {
           const prev = stages[i - 1];
@@ -79,7 +85,7 @@ export function RunFlow({ stages, selectedStageId, beaconStageId, runAborted = f
           return (
             <div key={s.id} className="flex shrink-0 items-stretch">
               {i > 0 && (
-                <span className="flex w-7 shrink-0 items-center" aria-hidden="true">
+                <span className="flex w-[22px] shrink-0 items-center" aria-hidden="true">
                   <span
                     className={`h-px w-full transition-colors duration-[280ms] ${
                       solid ? "bg-[var(--brass-line)]" : "bg-octo-hairline"
@@ -150,9 +156,19 @@ function StageCard({
 
   const aborted = runStatusMeta("aborted");
   const base = stageStatusGlyph(s.status);
+  // A hard halt carries an alert icon and a rouge word (spec §4.4, Error);
+  // a transient one keeps the amber ⟳ and "stalled".
+  const hardHalt = failed && !transientHalt;
   const glyph = cut ? aborted.glyph : transientHalt ? "⟳" : base.label;
   const glyphCls = cut ? aborted.className : transientHalt ? "text-octo-warning" : base.className;
   const word = cut ? aborted.word : transientHalt ? "stalled" : stageStatusWord(s.status);
+  const wordCls = cut
+    ? "text-octo-mute"
+    : hardHalt
+      ? "text-octo-rouge"
+      : transientHalt
+        ? "text-octo-warning"
+        : "text-octo-sage";
   const Icon = iconForRole(s.role);
   const cliManaged = s.substrate === "cli";
 
@@ -177,10 +193,12 @@ function StageCard({
   // The meta line's shrink-0 notes, and the context reading (#895): only
   // while the stage runs (a finished stage's final reading is in the focus
   // pane), and only when it fits beside the short model name, position,
-  // notes and pill (`subjectShedsContext`: the reading sheds first).
+  // notes and substrate (`subjectShedsContext`: the reading sheds first).
   const shownModel = s.escalated && s.escalateModel ? s.escalateModel : s.agentModel;
   const effortShown = !!s.effort && effortApplies(s.substrate, shownModel);
-  const escalatedNote = s.escalated ? `↑ ${s.escalateModel ? shortModel(s.escalateModel) : "retry"}` : "";
+  const escalatedModel = s.escalateModel ? shortModel(s.escalateModel) : "retry";
+  // Measured as text: the arrow icon takes about the room of "↑ ".
+  const escalatedNote = s.escalated ? `↑ ${escalatedModel}` : "";
   // A running card names its model short (`opus-5-5`), full id in the tooltip.
   const modelLabel = running ? shortModel(s.agentModel) : s.agentModel;
   const ctx = running ? stageContextReading(currentContext(s, liveContext)) : null;
@@ -193,63 +211,81 @@ function StageCard({
   // Status keeps its own colour family (running verdigris, needs-you brass,
   // stall amber, hard fail rouge) — but the PULSE belongs to the beacon alone.
   // A cut card drops its live colour but keeps the selection highlight (#904).
+  // Every card stands on `panel`, the chosen one on brass-ghost.
   const selectedSkin = "border-[var(--brass-dim)] bg-[var(--brass-ghost)]";
+  const restSkin = "border-octo-hairline-soft bg-octo-panel";
   const skin = cut
     ? selected
       ? selectedSkin
-      : "border-octo-hairline bg-octo-panel-2"
+      : restSkin
     : transientHalt
-    ? "border-[var(--warning-border)] bg-octo-panel-2 hover:border-octo-warning"
+    ? "border-[var(--warning-border)] bg-octo-panel hover:border-octo-warning"
     : failed
-      ? "border-[var(--rouge-border)] bg-octo-panel-2 hover:border-octo-rouge"
+      ? "border-[var(--rouge-border)] bg-octo-panel hover:border-octo-rouge"
       : running
-        ? "border-octo-verdigris bg-octo-panel-2"
+        ? "border-octo-verdigris bg-octo-panel"
         : awaiting
-          ? "border-octo-brass bg-octo-panel-2"
+          ? "border-octo-brass bg-octo-panel"
           : selected
             ? selectedSkin
-            : "border-octo-hairline bg-octo-panel-2";
+            : restSkin;
 
   return (
     <button
       type="button"
       onClick={onSelect}
       style={{ animationDelay: `calc(${Math.min(index, 8)} * var(--stagger-step))` }}
-      className={`octo-rise-in flex shrink-0 flex-col gap-2 overflow-hidden rounded-lg border px-3.5 py-3 text-left transition-[width,opacity,border-color,background-color,color] duration-[280ms] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-        subject ? "w-[210px]" : "w-[150px] opacity-[0.38] hover:opacity-70 focus-visible:opacity-70"
+      className={`octo-rise-in flex shrink-0 flex-col gap-1.5 overflow-hidden rounded-pop border px-3 py-2.5 text-left transition-[width,opacity,border-color,background-color,color,box-shadow] duration-[280ms] ease-[var(--ease-octo)] focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass ${
+        subject ? "w-[220px] shadow-[var(--lift-soft)]" : "w-[150px] opacity-[0.55] hover:opacity-[0.85] focus-visible:opacity-[0.85]"
       } ${beacon && !cut ? (running ? "octo-stage-pulse octo-stage-pulse-running " : "octo-stage-pulse ") : ""}${skin}`}
     >
-      {/* Header — gate mark · role icon · title · status glyph. Rows are
+      {/* Header — gate mark · role icon · title · status. Rows are
           `w-full min-w-0` so they clip against the card in WebKit too (#312). */}
       <div className="flex w-full min-w-0 items-center gap-2">
         {s.checkpoint && (
           <span
-            className={`shrink-0 font-mono text-[12px] ${runAborted ? "text-octo-mute" : "text-octo-brass"}`}
+            className={`shrink-0 font-mono text-[12px] leading-none ${runAborted ? "text-octo-mute" : "text-octo-brass"}`}
             title={runAborted ? "Checkpoint — the run ended" : "Checkpoint — pauses for your approval"}
           >
             ⟜
           </span>
         )}
-        <span className={subject && !cut ? "text-octo-brass" : "text-octo-sage"}>
-          <Icon size={13} strokeWidth={1.75} />
+        <span className="shrink-0 text-octo-mute" title={s.role.replace(/_/g, " ")}>
+          <Icon size={14} strokeWidth={1.75} />
         </span>
         <span
-          className={`min-w-0 flex-1 truncate font-serif text-[13px] ${subject ? "text-octo-ivory" : "text-octo-sage"}`}
+          className={`min-w-0 flex-1 truncate text-[13px] font-semibold ${subject ? "text-octo-ivory" : "text-octo-sage"}`}
           title={stageTitle(s)}
         >
           {stageTitle(s)}
         </span>
-        <span key={`${s.status}-${transientHalt}-${cut}`} className={`octo-pop-in font-mono text-[10px] ${glyphCls}`} title={word}>
-          {glyph}
-        </span>
+        {hardHalt ? (
+          <span
+            key={`${s.status}-halt`}
+            role="img"
+            aria-label={word}
+            title={word}
+            className="octo-pop-in flex w-3 shrink-0 justify-center text-octo-rouge"
+          >
+            <AlertTriangle size={12} strokeWidth={1.75} />
+          </span>
+        ) : (
+          <span
+            key={`${s.status}-${transientHalt}-${cut}`}
+            className={`octo-pop-in flex w-3 shrink-0 justify-center font-mono text-[10px] leading-none ${glyphCls}`}
+            title={word}
+          >
+            {glyph}
+          </span>
+        )}
       </div>
 
       {subject ? (
-        <span key="subject" className="octo-fade-in flex w-full min-w-0 flex-col gap-2">
-          {/* Status word + fixed-width timer (S1/S2). */}
-          <span className="flex h-4 w-full min-w-0 items-center gap-1.5 font-mono text-[10px]">
-            <span className="truncate uppercase tracking-[0.25em] text-octo-mute">{word}</span>
-            <span className="octo-tabular ml-auto w-[5ch] shrink-0 text-right text-octo-verdigris">
+        <span key="subject" className="octo-fade-in flex w-full min-w-0 flex-col gap-1.5">
+          {/* Status word (sans, its own ink) + fixed-width timer (S1/S2). */}
+          <span className="flex h-4 w-full min-w-0 items-center gap-1.5 text-[12px]">
+            <span className={`truncate capitalize ${wordCls}`}>{word}</span>
+            <span className="octo-tabular ml-auto w-[5ch] shrink-0 text-right font-mono text-[10.5px] text-octo-mute">
               {running ? elapsed : ""}
             </span>
           </span>
@@ -258,7 +294,7 @@ function StageCard({
           <span
             key={`${s.status}-${cut}-live`}
             data-tour={live.tour}
-            className={`octo-fade-in block h-4 truncate font-mono text-[10px] leading-4 ${live.cls}`}
+            className={`octo-fade-in block h-4 truncate font-mono text-[10.5px] leading-4 ${live.cls}`}
           >
             {refused > 0 ? (
               <span className="flex w-full min-w-0 items-center gap-2">
@@ -276,8 +312,8 @@ function StageCard({
             )}
           </span>
 
-          {/* Meta — discreet position · model · effort · substrate pill. */}
-          <span className="flex h-4 w-full min-w-0 items-center gap-2 font-mono text-[10px] text-octo-mute">
+          {/* Meta — discreet position · model · context · notes · substrate. */}
+          <span className="flex h-4 w-full min-w-0 items-center gap-2 font-mono text-[10.5px] text-octo-mute">
             <span className="octo-tabular shrink-0">{index + 1}</span>
             <span className="min-w-0 flex-1 truncate" title={s.agentModel}>
               {modelLabel}
@@ -309,24 +345,23 @@ function StageCard({
               </span>
             )}
             {effortShown && (
-              <span className="shrink-0 text-octo-brass" title="Reasoning effort for this stage">
+              <span className="shrink-0 text-octo-sage" title="Reasoning effort for this stage">
                 {s.effort}
               </span>
             )}
             {s.escalated && (
               <span
-                className="shrink-0 text-octo-brass"
+                className="flex shrink-0 items-center gap-0.5 text-octo-sage"
                 title={`Escalated${s.escalateModel ? ` to ${s.escalateModel}` : ""} after a failed attempt`}
               >
-                {escalatedNote}
+                <ArrowUp size={10} strokeWidth={1.75} aria-hidden />
+                {escalatedModel}
               </span>
             )}
+            {/* The substrate is data, in its own state ink: no pill. */}
             <span
-              className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[8px] uppercase tracking-[0.18em] ${
-                cliManaged
-                  ? "bg-[var(--state-purple-ghost)] text-octo-state-purple"
-                  : "bg-[var(--state-blue-ghost)] text-octo-state-blue"
-              }`}
+              className={`shrink-0 ${cliManaged ? "text-octo-state-purple" : "text-octo-state-blue"}`}
+              title={cliManaged ? "Runs on a CLI agent in the worktree" : "Runs on the API"}
             >
               {s.substrate}
             </span>
@@ -335,18 +370,18 @@ function StageCard({
           {/* Loop badge — arabic target, no pulse (the beacon is singular). */}
           {looping && (
             <span
-              className="flex h-4 items-center font-mono text-[10px] text-octo-brass"
+              className="flex h-4 items-center gap-1.5 font-mono text-[10.5px]"
               title={
                 target
                   ? `Loops back to ${stageTitle(target)} (${s.loopIterations} of max ${s.loopMaxIterations})`
                   : `Loops back (${s.loopIterations} of max ${s.loopMaxIterations})`
               }
             >
-              <span className="octo-tabular">
+              <span className="octo-tabular text-octo-brass">
                 ⟲ {s.loopIterations}/{s.loopMaxIterations}
               </span>
               {s.loopTargetPosition !== null && (
-                <span className="ml-1">back to {s.loopTargetPosition + 1}</span>
+                <span className="text-octo-mute">back to {s.loopTargetPosition + 1}</span>
               )}
             </span>
           )}
@@ -375,7 +410,7 @@ function EssenceMeta({ stage: s, position }: { stage: RunStage; position: string
   const fullTokens = `↑${fmtTokensFull(s.inputTokens)} ↓${fmtTokensFull(s.outputTokens)} tokens`;
   return (
     <span
-      className="octo-fade-in flex h-4 w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap font-mono text-[10px] text-octo-mute"
+      className="octo-fade-in flex h-4 w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap font-mono text-[10.5px] text-octo-mute"
       title={shed ? `${unreported ? "usage not reported" : cost} · ${fullTokens}` : undefined}
     >
       <span className="octo-tabular shrink-0">{position}</span>
@@ -389,7 +424,8 @@ function EssenceMeta({ stage: s, position }: { stage: RunStage; position: string
             {cost}
           </span>
         ) : (
-          <span className="octo-tabular shrink-0 text-octo-brass">{cost}</span>
+          // A cost is data, never brass (#1017).
+          <span className="octo-tabular shrink-0 text-octo-ivory">{cost}</span>
         ))}
       {hasTokens && (
         <span
@@ -414,7 +450,7 @@ function MetaTokens({ stage: s }: { stage: RunStage }) {
   const hasTokens = s.inputTokens > 0 || s.outputTokens > 0;
   return (
     <span className="flex items-center gap-2">
-      <span className="octo-tabular text-octo-brass">{formatUsd(s.costUsd)}</span>
+      <span className="octo-tabular text-octo-ivory">{formatUsd(s.costUsd)}</span>
       {hasTokens && (
         <span className="octo-tabular text-octo-mute" title="input / output tokens">
           ↑{fmtTokens(s.inputTokens)} ↓{fmtTokens(s.outputTokens)}
