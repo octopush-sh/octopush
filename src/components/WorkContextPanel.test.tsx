@@ -168,3 +168,41 @@ describe("WorkContextPanel collapse", () => {
     expect(second.container.querySelector("[inert]")).not.toBeNull();
   });
 });
+
+describe("WorkContextPanel lists (Atelier, refined, #1352)", () => {
+  it("draws the lists as a small segmented control at its natural width, with no scroll or fade while it fits", async () => {
+    renderPanel();
+    const tablist = await screen.findByRole("tablist", { name: "Work context" });
+    // The tray keeps its natural width: it never stretches, so its border
+    // never runs under a fade.
+    expect(tablist).toHaveClass("inline-flex", "rounded-tray", "border-octo-border-strong");
+    expect(tablist.className).not.toMatch(/\bflex-1\b|mask-image|overflow-x-auto/);
+    expect(within(tablist).getByRole("tab", { name: /Mine/ })).toHaveAttribute("aria-selected", "true");
+    const wrap = screen.getByTestId("work-context-lists");
+    expect(wrap).not.toHaveAttribute("data-overflow");
+    expect(wrap.className).not.toMatch(/overflow-x-auto|mask-image/);
+    // Room for the segments' focus ring inside the wrapper.
+    expect(wrap).toHaveClass("py-1", "pl-1");
+  });
+
+  it("scrolls and fades the lists only when they overflow the room they have", async () => {
+    const scroll = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset.testid === "work-context-lists" ? 400 : 0;
+    });
+    const client = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset.testid === "work-context-lists" ? 240 : 0;
+    });
+    try {
+      renderPanel();
+      const wrap = await screen.findByTestId("work-context-lists");
+      expect(wrap).toHaveAttribute("data-overflow", "true");
+      expect(wrap.className).toMatch(/overflow-x-auto/);
+      expect(wrap.className).toMatch(/mask-image/);
+      // The fade is the wrapper's; the tray itself is never masked.
+      expect(screen.getByRole("tablist", { name: "Work context" }).className).not.toMatch(/mask-image/);
+    } finally {
+      scroll.mockRestore();
+      client.mockRestore();
+    }
+  });
+});

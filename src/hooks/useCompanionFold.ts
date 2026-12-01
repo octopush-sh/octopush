@@ -3,8 +3,9 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 /**
  * The Companion's fold while Run shows more than one pane
  * (docs/superpowers/specs/2026-11-03-run-session-pair-design.md, "Companion").
- * `panesFold` folds it to its strip (`folded`); a toggle then brings it back
- * `over` the panes until the next fold. Every toggle is also the user's
+ * `panesFold` folds it away (`folded`; since #1352 a folded Companion takes
+ * no width at all); a toggle then brings it back `over` the panes until the
+ * next fold. Every toggle is also the user's
  * explicit choice (`collapsed`), which is what returning to one pane restores.
  */
 export function useCompanionFold(

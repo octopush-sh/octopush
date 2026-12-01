@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { normalizeGlyph, resolveMonogram, TINTS, TINT_NAMES } from "./monogram";
+import { normalizeGlyph, resolveMonogram, storedTint, TINTS, TINT_NAMES } from "./monogram";
 import { paletteWorkspaces } from "./paletteWorkspaces";
 import type { Workspace } from "./types";
 
@@ -45,6 +45,15 @@ describe("monogram resolution", () => {
     const m = resolveMonogram(makeWorkspace({ tint: null }));
     expect(m.tint).toBeNull();
     expect(m.isCustom).toBe(false);
+  });
+
+  it("reads a stored tint for the Customize menu: the backend's first, else the legacy one, else none", () => {
+    expect(storedTint(null, undefined)).toBeNull();
+    expect(storedTint(null, "verdigris")).toBe("verdigris");
+    expect(storedTint("rouge", "verdigris")).toBe("rouge");
+    expect(storedTint("", undefined)).toBeNull();
+    // A name this build doesn't know is no tint, never brass.
+    expect(storedTint("magenta", "verdigris")).toBeNull();
   });
 
   it("keeps brass when the user chose it", () => {
