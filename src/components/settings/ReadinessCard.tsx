@@ -149,7 +149,9 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
             disabled={loading}
             className={`ml-auto ${buttonClass("ghost", loading)}`}
           >
-            <RotateCw size={13} aria-hidden className={loading ? "animate-spin" : undefined} />
+            {/* One spinner at a time: the first run's "Checking this Mac…" row
+                has its own, so the button's icon turns only on a re-check. */}
+            <RotateCw size={13} aria-hidden className={loading && checks ? "animate-spin" : undefined} />
             {loading ? "Checking…" : neverChecked ? "Run the check" : "Check again"}
           </button>
         </div>

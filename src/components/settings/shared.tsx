@@ -83,9 +83,11 @@ export const ROW_TITLE = "text-[13px] font-medium leading-[1.35] text-octo-ivory
 /** A row's help: one sans line in sage (more where the setting needs it). */
 export const ROW_HELP = "mt-0.5 text-[12px] leading-[1.5] text-octo-sage";
 /** A field inside a row: the control's boundary in `border-strong` (3:1),
- *  on the room's ground, brass while focused. */
+ *  on the room's ground, brass while focused. It sets no height, vertical
+ *  padding or type size: the caller gives those (`h-7 font-mono text-[12px]`),
+ *  so nothing has to be overridden. */
 export const ROW_INPUT =
-  "rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-1.5 text-[12.5px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
+  "rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
 
 /** One setting: its title and help at the left, its control at the right,
  *  and anything that belongs under it (a revealed stepper, a field). */
@@ -271,7 +273,10 @@ export function SegmentedRow<T extends string>({
 }
 
 /** The small segmented control (`SegmentedControl`, `sm`) with a test id and
- *  a class for its place — for a row's control or a pane's filter. */
+ *  a class for its place — for a row's control or a pane's filter. Every
+ *  Settings segment is move-only, like the theme grid: the arrows move focus,
+ *  and Space, Enter or a click chooses, since choosing saves a setting (and
+ *  the update channel also starts a check). */
 export function Segments<T extends string>({
   value,
   options,
@@ -291,6 +296,7 @@ export function Segments<T extends string>({
     <span data-testid={testId} className={`inline-flex ${className}`}>
       <SegmentedControl
         size="sm"
+        moveOnly
         ariaLabel={ariaLabel}
         value={value}
         onChange={onChange}

@@ -200,7 +200,7 @@ export function NotifyElsewhereRow() {
               commitUrl();
             }
           }}
-          className={`h-7 min-w-0 flex-1 ${ROW_INPUT} py-0 font-mono text-[12px]`}
+          className={`h-7 min-w-0 flex-1 ${ROW_INPUT} font-mono text-[12px]`}
         />
         <button
           type="button"

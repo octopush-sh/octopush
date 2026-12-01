@@ -73,6 +73,7 @@ function TabWidthRow() {
       control={
         <SegmentedControl
           size="sm"
+          moveOnly
           ariaLabel="Tab width"
           value={String(tabWidth)}
           onChange={(v) => setTabWidth(Number(v))}
@@ -119,7 +120,7 @@ function EditorCommandRow() {
           onBlur={persist}
           placeholder={detected[0]?.command ?? "code"}
           spellCheck={false}
-          className={`h-7 w-[180px] ${ROW_INPUT} py-0 font-mono text-[12px]`}
+          className={`h-7 w-[180px] ${ROW_INPUT} font-mono text-[12px]`}
         />
       }
     />
