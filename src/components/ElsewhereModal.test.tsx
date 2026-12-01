@@ -59,6 +59,15 @@ describe("ElsewhereModal", () => {
     expect(openFileInSystemMock).toHaveBeenCalledWith("https://x/A-1");
   });
 
+  it("rings a focused row inside its own box, where the scroller and the next row can't hide it (#1352 review)", () => {
+    render(<ElsewhereModal issues={issues} activeProjectKey="HERE" onClose={vi.fn()} />);
+    const cls = screen.getByText("A-1").closest("button")!.className.split(/\s+/);
+    // The offset is the ring's width, inward: the whole ring is in the row.
+    expect(cls).toContain("focus-visible:outline-[1.5px]");
+    expect(cls).toContain("focus-visible:outline-offset-[-1.5px]");
+    expect(cls).toContain("focus-visible:outline-octo-brass");
+  });
+
   it("close button calls onClose", () => {
     const onClose = vi.fn();
     render(<ElsewhereModal issues={issues} activeProjectKey="HERE" onClose={onClose} />);

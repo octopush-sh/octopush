@@ -62,6 +62,26 @@ describe("InlineTicketPicker", () => {
     expect(screen.getByText("OTHER-7")).toBeInTheDocument();
   });
 
+  it("names the project scope in mono (a key is data) and squares the rows' edge side (#1352 review)", () => {
+    render(
+      <InlineTicketPicker
+        candidates={SAMPLE}
+        projectKey="CLPNSNS"
+        onPick={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    const scope = screen.getByRole("button", { name: "CLPNSNS" }).className.split(/\s+/);
+    expect(scope).toContain("font-mono");
+    expect(scope).not.toContain("font-sans");
+    const all = screen.getByRole("button", { name: /^all$/i }).className.split(/\s+/);
+    expect(all).toContain("font-sans");
+    const first = screen.getByText("CLPNSNS-92").closest("button")!.className.split(/\s+/);
+    expect(first).toContain("shadow-[inset_2px_0_0_var(--color-octo-brass)]");
+    expect(first).toContain("rounded-r-control");
+    expect(first).not.toContain("rounded-control");
+  });
+
   it("Enter picks the highlighted (first) row", () => {
     const onPick = vi.fn();
     render(

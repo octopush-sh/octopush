@@ -12,7 +12,7 @@
  * its own "Undo the rewind".
  */
 import { tourId } from "../../lib/tour/ids";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { History } from "lucide-react";
 import { ModalShell } from "../ModalShell";
 import { Button } from "../controls/Button";
@@ -60,6 +60,16 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
     };
   }, [threadId, messageId]);
 
+  const changes = preview?.changes ?? [];
+  const untouched = stopped?.untouched ?? preview?.untouched ?? [];
+  const note = outsideNote(changes);
+  const leftNote = untouchedNote(untouched);
+  const disabled = busy || !preview || changes.length === 0 || stopped !== null;
+
+  // A second press lands before React re-renders the buttons as disabled; the
+  // ref holds the gate shut from the first one.
+  const inFlight = useRef(false);
+
   async function undo() {
     try {
       const back = await ipc.undoTalkRewind(threadId);
@@ -81,20 +91,27 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
   }
 
   async function undoStopped() {
+    if (busy || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     const done = await undo();
+    inFlight.current = false;
     setBusy(false);
     if (done) onClose();
   }
 
   async function confirm(fork: boolean) {
-    if (!preview) return;
+    // The buttons say why they can't be used; the handler holds the same
+    // line, so no path (a key, a stale render) rewinds what it shouldn't.
+    if (disabled || inFlight.current || !preview) return;
+    inFlight.current = true;
     setBusy(true);
     let outcome: RewindOutcome;
     try {
       outcome = await ipc.rewindTalkFiles(threadId, messageId, preview.current);
     } catch (e) {
       setError(rewindError(e));
+      inFlight.current = false;
       setBusy(false);
       return;
     }
@@ -103,6 +120,7 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
       // offer the way back to how the files were before.
       setStopped(outcome);
       setError(null);
+      inFlight.current = false;
       setBusy(false);
       await refreshThread(workspaceId).catch(() => {});
       return;
@@ -125,12 +143,6 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
       pushToast({ level: "error", title: "The files are rewound, but the fork failed.", body: rewindError(e) });
     }
   }
-
-  const changes = preview?.changes ?? [];
-  const untouched = stopped?.untouched ?? preview?.untouched ?? [];
-  const note = outsideNote(changes);
-  const leftNote = untouchedNote(untouched);
-  const disabled = busy || !preview || changes.length === 0 || stopped !== null;
 
   return (
     <ModalShell onClose={onClose} closeOnBackdrop={false} ariaLabel="Rewind files" panelClassName="w-full max-w-[520px]">

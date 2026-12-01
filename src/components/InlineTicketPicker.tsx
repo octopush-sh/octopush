@@ -91,7 +91,7 @@ export function InlineTicketPicker({ candidates, projectKey, projectId = null, t
             type="button"
             onClick={() => setScope("project")}
             aria-pressed={scope === "project"}
-            className={`${segmentClass({ chosen: scope === "project", size: "sm" })} font-mono`}
+            className={segmentClass({ chosen: scope === "project", size: "sm", mono: true })}
             disabled={!projectKey}
             title={projectKey ?? ""}
           >
@@ -146,7 +146,8 @@ export function InlineTicketPicker({ candidates, projectKey, projectId = null, t
             type="button"
             onClick={() => onPick(r.key)}
             onMouseEnter={() => setHighlight(idx)}
-            className={`flex h-8 w-full items-center gap-2 rounded-control px-2 text-left transition-colors duration-[var(--dur-quick)] ${
+            // Square on the left, where the inset brass edge runs straight.
+            className={`flex h-8 w-full items-center gap-2 rounded-r-control px-2 text-left transition-colors duration-[var(--dur-quick)] ${
               idx === highlight ? ACTIVE_ROW : ""
             }`}
           >
@@ -167,7 +168,7 @@ export function InlineTicketPicker({ candidates, projectKey, projectId = null, t
               type="button"
               onClick={() => void pickFallback()}
               aria-label={`Use ${query}`}
-              className={`flex h-8 w-full items-center gap-2 rounded-control px-2 text-left ${ACTIVE_ROW}`}
+              className={`flex h-8 w-full items-center gap-2 rounded-r-control px-2 text-left ${ACTIVE_ROW}`}
             >
               <span
                 aria-hidden

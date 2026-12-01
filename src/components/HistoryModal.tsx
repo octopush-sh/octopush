@@ -370,12 +370,14 @@ function ResetDialog({
                 role="radio"
                 aria-checked={selected}
                 onClick={() => setMode(m.mode)}
-                className={`flex w-full items-baseline gap-2.5 rounded-pop border bg-octo-onyx px-3 py-2 text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
+                // One ground each way: a rest `bg-octo-onyx` beside the chosen
+                // ghost would win on Tailwind's order, not the list's.
+                className={`flex w-full items-baseline gap-2.5 rounded-pop border px-3 py-2 text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
                   selected
                     ? m.danger
                       ? "border-[color:var(--rouge-border)] bg-[var(--rouge-ghost)]"
                       : "border-[color:var(--brass-dim)] bg-[var(--brass-ghost)]"
-                    : "border-octo-hairline-soft hover:border-octo-border-strong"
+                    : "border-octo-hairline-soft bg-octo-onyx hover:border-octo-border-strong"
                 }`}
               >
                 <span

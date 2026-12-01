@@ -249,7 +249,8 @@ export function Listbox({
                     }}
                     // The keyboard's row wears the composer popovers' marker
                     // (an inset brass edge, ivory ink); the pointer's, panel-2.
-                    className={`flex w-full flex-col gap-0.5 rounded-control px-2.5 py-1.5 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 ${
+                    // Square on the left, so the edge runs straight.
+                    className={`flex w-full flex-col gap-0.5 rounded-r-control px-2.5 py-1.5 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 ${
                       isHi ? ACTIVE_ROW : ""
                     }`}
                   >

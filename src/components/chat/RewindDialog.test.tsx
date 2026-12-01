@@ -142,6 +142,32 @@ describe("Talk rewind & fork (#958)", () => {
     expect(toasts).toHaveLength(0);
   });
 
+  it("rewinds once for a double press, before the buttons re-render as busy (#1352 review)", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
+    await flush();
+    const confirm = screen.getByRole("button", { name: "Rewind the files" });
+    // Both presses land in one act, so the second sees the first render.
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+    });
+    await flush();
+    expect(ipc.rewindTalkFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("can try again after a refused rewind: the guard opens with the dialog", async () => {
+    vi.mocked(ipc.rewindTalkFiles).mockRejectedValueOnce("other: The files changed since the preview. Look at the rewind again.");
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind the files" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind the files" }));
+    await flush();
+    expect(ipc.rewindTalkFiles).toHaveBeenCalledTimes(2);
+  });
+
   it("does both: rewinds, then forks from the same turn", async () => {
     await mount();
     fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));

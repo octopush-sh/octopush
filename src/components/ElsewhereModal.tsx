@@ -52,6 +52,9 @@ export function ElsewhereModal({ issues, activeProjectKey, onClose }: Props) {
                   key={it.key}
                   type="button"
                   onClick={() => ipc.openFileInSystem(it.url).catch(() => {})}
+                  // The ring sits inside the row, as on the Companion's rows:
+                  // the rows touch, and the list scrolls, so a ring 2px out
+                  // would run under its neighbours and the scroller's edge.
                   className="flex h-8 w-full items-center gap-2 rounded-control px-2 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
                 >
                   <span

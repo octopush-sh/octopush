@@ -35,6 +35,16 @@ describe("Listbox", () => {
     expect(screen.getByRole("option", { name: /Plan/ })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("marks the keyboard's option with the inset brass edge on a square left side (#1352 review)", () => {
+    render(<Listbox value="plan" options={OPTIONS} onChange={() => {}} ariaLabel="Stage role" />);
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Stage role" }), { key: "ArrowDown" });
+    const cls = screen.getByRole("option", { name: /Plan/ }).className.split(/\s+/);
+    expect(cls).toContain("shadow-[inset_2px_0_0_var(--color-octo-brass)]");
+    // A corner on the edge's side would bend it.
+    expect(cls).toContain("rounded-r-control");
+    expect(cls).not.toContain("rounded-control");
+  });
+
   it("is a combobox that controls the portaled listbox panel", () => {
     render(<Listbox value="plan" options={OPTIONS} onChange={() => {}} ariaLabel="Stage role" />);
     const anchor = screen.getByRole("combobox", { name: "Stage role" });
