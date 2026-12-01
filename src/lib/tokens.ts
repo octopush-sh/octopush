@@ -111,6 +111,13 @@ export const radius = {
 export const bars = {
   bar: "44px",
   status: "24px",
+  /** The window bar's left track's fallback floor (`--bar-left-floor`); the
+   *  bar measures the real one (`lib/barFloor.ts`). */
+  leftFloor: "420px",
+  /** The branch fact's icon box, its least width (`--bar-fact-min`). */
+  factMin: "32px",
+  /** The most the project takes in the bar (`--bar-project-max`). */
+  projectMax: "168px",
 } as const;
 
 /** The Settings content column (mirrors `--settings-content` in styles.css):

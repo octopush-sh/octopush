@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ContextHeader } from "./ContextHeader";
+import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader } from "./ContextHeader";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { useIssuesStore } from "../stores/issuesStore";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
@@ -81,6 +81,22 @@ function renderHeader(props: {
     />,
   );
 }
+
+describe("branchFloorChars — the branch value's readable minimum", () => {
+  it("is 8ch, or the whole branch when shorter, for a branch shown whole", () => {
+    expect(BRANCH_FLOOR_CH).toBe(8);
+    expect(branchFloorChars("main")).toBe(4);
+    expect(branchFloorChars("fix-nav-a")).toBe(8);
+    // 16 characters: still whole (MidTruncate splits past tail + 4).
+    expect(branchFloorChars("feat/abcdefghijk")).toBe(8);
+  });
+
+  it("is the pinned tail, a head character and the ellipsis for a split branch", () => {
+    // 17 characters: MidTruncate pins the last 12, so 8ch would cut the tail.
+    expect(branchFloorChars("feat/abcdefghijkl")).toBe(14);
+    expect(branchFloorChars("feat/checkout-webhooks-retry-with-exponential-backoff")).toBe(14);
+  });
+});
 
 describe("ContextHeader", () => {
   it("renders the workspace name", () => {
@@ -175,31 +191,41 @@ describe("ContextHeader", () => {
       expect(chip).toHaveAttribute("title", LONG);
     });
 
-    it("grows the chip's wrappers so the MidTruncate box gets a definite width", () => {
-      // Regression (#400): sized from its own text, WebKit hard-cut the branch
-      // with no ellipsis and ~130px of the band still empty. The rail's shape:
-      // `flex-1 min-w-0` all the way down to the box that elides.
+    it("gives the MidTruncate box a definite width to elide into: a px cap on the bar's rung", () => {
+      // Regression (#400): sized from its own text alone, WebKit hard-cut the
+      // branch with no ellipsis. In the window bar (#1352) the value sits in
+      // `.octo-bar-branch`, whose max-width is a px cap (and a rung of the
+      // bar's ladder), so a long branch elides inside a definite box.
       render(<ContextHeader {...baseProps} workspaceName="X" branch={LONG} gitStatus={null} />);
       const chip = screen.getByRole("button", { name: `Branch ${LONG}` });
       const prov = chip.closest(".octo-prov")!;
-      for (const el of [prov, chip]) {
-        expect(el).toHaveClass("flex-1", "min-w-0", "pointer-events-none");
-      }
+      // The wrappers shrink, but never under the fact's icon box (#1354 review:
+      // the tree chip covered the branch icon): `.octo-prov` holds 32px in
+      // styles.css, the button `min-w-8`.
+      expect(prov).toHaveClass("pointer-events-none", "shrink");
+      expect(chip).toHaveClass("pointer-events-none", "min-w-8");
       // The grown boxes draw nothing of their own…
-      expect(chip.className).not.toMatch(/hover:|ring/);
-      expect(prov.className).not.toMatch(/hover:|ring/);
-      // …the wash, hover colour and focus ring sit on the text-sized box.
+      expect(chip.className).not.toMatch(/hover:|ring|outline-(\[|octo)/);
+      expect(prov.className).not.toMatch(/hover:|ring|outline-(\[|octo)/);
+      // …the fact's wash, edge and focus ring sit on the fact itself.
       const box = chip.querySelector(".octo-midtrunc")!;
-      expect(box.parentElement).toBe(chip);
-      expect(box).toHaveClass(
+      const rung = box.parentElement!;
+      expect(rung).toHaveClass("octo-bar-branch");
+      const fact = rung.parentElement!;
+      expect(fact.parentElement).toBe(chip);
+      expect(fact).toHaveClass(
         "pointer-events-auto",
-        "hover:bg-[var(--brass-ghost)]",
-        "hover:text-octo-sage",
-        "group-focus-visible:ring-1",
+        "min-w-8",
+        "h-7",
+        "rounded-control",
+        "hover:bg-octo-panel-2",
+        "hover:border-octo-hairline-soft",
+        "group-focus-visible:outline-octo-brass",
       );
       expect(chip).toHaveClass("group");
-      // The branch glyph lives inside that box, so the wash covers it too.
-      expect(box.querySelector(".octo-midtrunc-lead svg")).toBeTruthy();
+      // The branch glyph sits beside the value, outside the rung, so it stays
+      // when the ladder sheds the value (≤ 1340px).
+      expect(fact.querySelector(":scope > svg")).toBeTruthy();
       // The popover opts back into the pointer, so its copy button works.
       expect(prov.querySelector(".octo-prov-pop")).toHaveClass("pointer-events-auto");
     });
@@ -362,9 +388,9 @@ describe("ContextHeader", () => {
           }}
         />,
       );
-      // One number, stated once. The popover carries only what the header
-      // folds away, never a second copy of what it still shows.
-      expect(screen.getAllByText(/1 unstaged/)).toHaveLength(1);
+      // One number, stated once. The popover carries only what the bar folds
+      // away, never a second copy of what it still shows.
+      expect(screen.getAllByTitle("1 files changed in the working tree")).toHaveLength(1);
       expect(document.querySelector(".octo-prov-pop")).not.toHaveTextContent(/unstaged|changed/);
     });
 
@@ -396,7 +422,11 @@ describe("ContextHeader", () => {
         }}
       />,
     );
-    expect(screen.getByText(/2 unstaged/)).toBeInTheDocument();
+    // `● 2 unstaged`: the count is the floor, the word a rung of the bar's
+    // ladder (≤ 1439px it goes).
+    const tree = screen.getByTitle("2 files changed in the working tree");
+    expect(tree).toHaveTextContent("2 unstaged");
+    expect(screen.getByText(/unstaged/)).toHaveClass("octo-bar-rung", "octo-bar-rung-1439");
   });
 
   it("does not render the unstaged count when changedFiles is empty", () => {
@@ -413,22 +443,19 @@ describe("ContextHeader", () => {
 
 
   describe("base branch provenance", () => {
-    it("puts a mute 'from {base}' segment at the eyebrow's right end when present", () => {
+    it("puts the base in the mission popover, not on the bar (#1352)", () => {
       renderHeader({
         workspace: makeWorkspace({ branch: "feat-x", fromBranch: "develop" }),
       });
-      const seg = screen.getByText(/from develop/);
-      expect(seg).toBeInTheDocument();
+      const seg = screen.getByText("develop");
       expect(seg).toHaveAttribute(
         "title",
         "Base branch this workspace was created from",
       );
-      // Outside the grown branch box, as the eyebrow's last atom — so the
-      // chip keeps all the width it was given.
-      const prov = document.querySelector(".octo-prov")!;
-      expect(prov.contains(seg)).toBe(false);
-      expect(seg.parentElement?.lastElementChild).toBe(seg);
-      expect(prov.nextElementSibling).toBe(seg);
+      // In the card under the branch fact, beside its key — so the bar keeps
+      // its width for the name and the branch.
+      expect(document.getElementById("octo-branch-provenance")!.contains(seg)).toBe(true);
+      expect(seg.closest("dd")?.previousElementSibling).toHaveTextContent("Base");
     });
 
     it("keeps the branch chip a named, described button with a hidden glyph", () => {
@@ -441,7 +468,7 @@ describe("ContextHeader", () => {
         "id",
         "octo-branch-provenance",
       );
-      expect(chip.querySelector(".octo-midtrunc-lead")).toHaveAttribute("aria-hidden");
+      expect(chip.querySelector("svg")).toHaveAttribute("aria-hidden");
     });
 
     it("omits the segment when fromBranch is null", () => {
@@ -469,14 +496,16 @@ describe("ContextHeader", () => {
       hierarchyLevel: 0,
     };
 
-    it("makes the header its own query container, so the ladder reads the canvas width", () => {
+    it("is the containing block of the mission popover; the bar is the ladder's container", () => {
       const { container } = render(
         <ContextHeader {...baseProps} workspaceName="X" branch="main" gitStatus={null} />,
       );
-      expect(container.querySelector(".octo-header")).toBeTruthy();
+      const header = container.querySelector(".octo-header")!;
+      expect(header).toBeTruthy();
+      expect(header.contains(document.querySelector(".octo-prov-pop"))).toBe(true);
     });
 
-    it("carries the status as BOTH a dot and a name, so the rung can swap them", async () => {
+    it("states the ticket's status in the mission popover, in its category's ink", async () => {
       useIssuesStore.setState({ issues: [issue], loading: false, error: null });
       useParentIssuesStore.setState({
         parents: {
@@ -494,15 +523,14 @@ describe("ContextHeader", () => {
         jiraProjectKey: "PROJ",
       });
 
-      const status = (await screen.findByText("In Progress")).closest(".octo-status");
-      expect(status).toBeTruthy();
-      // Only one is ever visible at a time — CSS swaps their widths at ≤640px.
-      expect(status?.querySelector(".octo-status-dot")).toBeTruthy();
-      expect(status?.querySelector(".octo-status-text")).toHaveTextContent("In Progress");
+      const status = await screen.findByText("In Progress");
+      expect(status).toHaveClass("text-state-blue");
       expect(status).toHaveAttribute("title", "In Progress");
+      expect(document.getElementById("octo-branch-provenance")!.contains(status)).toBe(true);
+      expect(status.closest("dd")?.previousElementSibling).toHaveTextContent("Status");
     });
 
-    it("wraps the parent chain and the base branch in their demotion rungs", async () => {
+    it("keeps the active key on the bar and moves the chain and the base into the popover", async () => {
       useIssuesStore.setState({ issues: [issue], loading: false, error: null });
       useParentIssuesStore.setState({
         parents: {
@@ -520,10 +548,16 @@ describe("ContextHeader", () => {
         jiraProjectKey: "PROJ",
       });
 
-      expect((await screen.findByText("EPIC-1")).closest(".octo-demote-chain")).toBeTruthy();
-      expect(screen.getByText(/from develop/)).toHaveClass("octo-demote-base");
-      // The active key never demotes — it is the floor.
-      expect(screen.getByText("PROJ-7").closest(".octo-demote")).toBeNull();
+      const pop = document.getElementById("octo-branch-provenance")!;
+      expect(pop.contains(await screen.findByText("EPIC-1"))).toBe(true);
+      expect(pop.contains(screen.getByText("develop"))).toBe(true);
+      // The active key is the floor: a chip before the name, on the bar, once.
+      // The chip is the button; its key is a rung inside it (≤ 1599px the
+      // chip is its ticket icon).
+      const key = screen.getByText("PROJ-7").closest("button")!;
+      expect(pop.contains(key)).toBe(false);
+      expect(key).toHaveClass("bg-octo-panel-2", "rounded-control");
+      expect(key.nextElementSibling).toHaveTextContent("Fix login");
     });
   });
 
@@ -550,6 +584,25 @@ describe("ContextHeader", () => {
       });
       expect(screen.getByText("PROJ-123")).toBeInTheDocument();
       expect(screen.getByText(/In Progress/i)).toBeInTheDocument();
+    });
+
+    it("drops to its icon below 1599px: the key is a rung, and stays in the chip's name and title (#1354 re-review)", () => {
+      useIssuesStore.setState({ issues: [issue], loading: false, error: null });
+      renderHeader({
+        workspace: makeWorkspace({ branch: "feat/PROJ-123-login" }),
+        issueTrackerConfigured: true,
+        jiraProjectKey: "PROJ",
+      });
+      const key = screen.getByText("PROJ-123");
+      const chip = key.closest("button")!;
+      // An icon, then the key as a rung the bar can shed (CSS at 1599px, or
+      // earlier by the measured room).
+      expect(chip.firstElementChild?.tagName.toLowerCase()).toBe("svg");
+      expect(key).toHaveClass("octo-bar-rung", "octo-bar-ticket-key");
+      expect(key).toHaveAttribute("data-bar-optional", "ticket");
+      // Shed, the chip still names its key.
+      expect(chip).toHaveAccessibleName("Open PROJ-123 in Jira");
+      expect(chip.getAttribute("title")).toMatch(/^PROJ-123 · STORY · HIGH — Fix login$/);
     });
 
     it("does not render the chip when no issue key is detected", () => {
@@ -778,7 +831,7 @@ describe("ContextHeader", () => {
 
     const epicKey = await screen.findByText("EPIC-50");
     expect(epicKey).toHaveClass("text-state-purple");
-    const storyKey = screen.getByText("CLPNSNS-92");
+    const storyKey = screen.getByText("CLPNSNS-92").closest("button");
     expect(storyKey).toHaveClass("text-octo-verdigris");
   });
 
@@ -817,8 +870,8 @@ describe("ContextHeader", () => {
     renderHeader({ workspace: workspaceWithLink, issueTrackerConfigured: true });
 
     expect(await screen.findByText("EPIC-50")).toHaveClass("text-state-purple");
-    expect(screen.getByText("CLPNSNS-92")).toHaveClass("text-octo-verdigris");
-    expect(screen.getByText("CLPNSNS-92.1")).toHaveClass("text-state-blue");
+    expect(screen.getByText("CLPNSNS-92").closest("button")).toHaveClass("text-octo-verdigris");
+    expect(screen.getByText("CLPNSNS-92.1").closest("button")).toHaveClass("text-state-blue");
   });
 
   it("Bug with Epic parent: ticket key uses rouge", async () => {
@@ -849,7 +902,7 @@ describe("ContextHeader", () => {
 
     renderHeader({ workspace, issueTrackerConfigured: true, jiraProjectKey: "CLPNSNS" });
 
-    expect(await screen.findByText("CLPNSNS-101")).toHaveClass("text-octo-rouge");
+    expect((await screen.findByText("CLPNSNS-101")).closest("button")).toHaveClass("text-octo-rouge");
     expect(screen.getByText("EPIC-50")).toHaveClass("text-state-purple");
   });
 
@@ -870,7 +923,7 @@ describe("ContextHeader", () => {
 
     renderHeader({ workspace, issueTrackerConfigured: true, jiraProjectKey: "SPIKE" });
 
-    expect(await screen.findByText("SPIKE-1")).toHaveClass("text-octo-brass");
+    expect((await screen.findByText("SPIKE-1")).closest("button")).toHaveClass("text-octo-brass");
   });
 
   it("PR chip in open state uses brass", () => {
@@ -879,7 +932,7 @@ describe("ContextHeader", () => {
       workspace,
       pr: { number: 1, url: "u", title: "t", isDraft: false, state: "open" },
     });
-    expect(screen.getByText("PR · #1")).toHaveClass("text-octo-brass");
+    expect(screen.getByText("#1")).toHaveClass("text-octo-brass");
   });
 
   it("PR chip in draft state uses mute", () => {
@@ -888,7 +941,7 @@ describe("ContextHeader", () => {
       workspace,
       pr: { number: 2, url: "u", title: "t", isDraft: true, state: "draft" },
     });
-    expect(screen.getByText("PR · #2")).toHaveClass("text-octo-mute");
+    expect(screen.getByText("#2")).toHaveClass("text-octo-mute");
   });
 
   it("PR chip in merged state uses state-purple", () => {
@@ -897,7 +950,7 @@ describe("ContextHeader", () => {
       workspace,
       pr: { number: 3, url: "u", title: "t", isDraft: false, state: "merged" },
     });
-    expect(screen.getByText("PR · #3")).toHaveClass("text-state-purple");
+    expect(screen.getByText("#3")).toHaveClass("text-state-purple");
   });
 
   it("PR chip in closed state uses rouge", () => {
@@ -906,7 +959,7 @@ describe("ContextHeader", () => {
       workspace,
       pr: { number: 4, url: "u", title: "t", isDraft: false, state: "closed" },
     });
-    expect(screen.getByText("PR · #4")).toHaveClass("text-octo-rouge");
+    expect(screen.getByText("#4")).toHaveClass("text-octo-rouge");
   });
 
   it("copy button copies the PR URL without opening it", async () => {
@@ -930,7 +983,7 @@ describe("ContextHeader", () => {
       pr: { number: 6, url: "https://github.com/acme/repo/pull/6", title: "t", isDraft: false, state: "open" },
       onOpenPr,
     });
-    await userEvent.click(screen.getByText("PR · #6"));
+    await userEvent.click(screen.getByText("#6"));
     expect(onOpenPr).toHaveBeenCalledWith("https://github.com/acme/repo/pull/6");
     expect(copyMock).not.toHaveBeenCalled();
   });
@@ -1081,5 +1134,132 @@ describe("ContextHeader — a branch-detected Epiku story (#1283)", () => {
     await waitFor(() => expect(ipc.getIssue).toHaveBeenCalledWith("UTF-8.1", "p1"));
     expect(screen.queryByText("UTF-8.1")).not.toBeInTheDocument();
     expect(screen.getByText("sample-ws")).toBeInTheDocument();
+  });
+});
+
+describe("ContextHeader — the window bar's identity cluster (#1352)", () => {
+  it("reads `project / name` on one line: the project sage, the name ivory and titled", () => {
+    render(
+      <ContextHeader workspaceName="checkout-webhooks" branch="feat/x" gitStatus={null} projectName="sample-shop" />,
+    );
+    const project = screen.getByTitle("Project · sample-shop");
+    expect(project).toHaveTextContent("sample-shop");
+    expect(project).toHaveClass("text-octo-sage");
+    const name = screen.getByText("checkout-webhooks");
+    expect(name).toHaveAttribute("title", "checkout-webhooks");
+    expect(name).toHaveClass("text-octo-ivory", "font-semibold", "truncate");
+    // Sans, never the serif of the old name line.
+    expect(name.className).not.toMatch(/font-serif/);
+    expect(name.parentElement).toHaveTextContent("sample-shop / checkout-webhooks");
+  });
+
+  it("lets the project give way before the name, which keeps 12ch (#1354 review)", () => {
+    const long = "checkout-webhooks-retry-with-exponential-backoff";
+    const { rerender } = render(
+      <ContextHeader workspaceName={long} branch="feat/x" gitStatus={null} projectName="octopush-enterprise-monorepo-platform" />,
+    );
+    // The project is a rung of the bar's ladder: whole or gone (at 1599px,
+    // or first when the bar's measured room is short); its slash goes with it.
+    const project = screen.getByTitle("Project · octopush-enterprise-monorepo-platform");
+    const rung = project.parentElement!;
+    expect(rung).toHaveClass("octo-bar-rung", "octo-bar-project");
+    expect(rung).toHaveAttribute("data-bar-optional", "project");
+    expect(project).toHaveClass("min-w-0", "truncate");
+    expect(project).toHaveTextContent("octopush-enterprise-monorepo-platform /");
+    // Project and name are siblings in the cluster, each with its own floor:
+    // a shared wrapper with no floor let both collapse to nothing.
+    const name = screen.getByTestId("bar-name");
+    expect(name.parentElement).toBe(rung.parentElement);
+    expect(name).toHaveClass("min-w-[12ch]", "truncate");
+    // A name shorter than the floor keeps its own width, unpadded.
+    rerender(<ContextHeader workspaceName="main" branch="main" gitStatus={null} projectName="sample-shop" />);
+    expect(screen.getByTestId("bar-name")).toHaveClass("flex-none");
+    expect(screen.getByTestId("bar-name")).not.toHaveClass("min-w-[12ch]");
+  });
+
+  it("marks what the bar's measured room may shed, and measures the branch value's minimum", () => {
+    render(
+      <ContextHeader
+        workspaceName="X"
+        branch="feat/checkout-webhooks-retry-with-exponential-backoff"
+        gitStatus={{ branch: "b", changedFiles: [{ path: "a", status: "modified", staged: false, unstaged: true, conflicted: false }], ahead: 0, behind: 0, hasUpstream: false, conflicted: 0, aheadBehindKnown: true, operation: null } as never}
+        pr={{ number: 7, url: "u", title: "T", isDraft: false, state: "open" } as never}
+      />,
+    );
+    // "unstaged" and the PR number are one rung (meta); each eats its gap.
+    expect(screen.getByText("unstaged", { exact: false })).toHaveAttribute("data-bar-optional", "meta");
+    expect(screen.getByText("unstaged", { exact: false })).toHaveClass("octo-bar-unstaged");
+    expect(screen.getByText("#7")).toHaveAttribute("data-bar-optional", "meta");
+    expect(screen.getByText("#7")).toHaveClass("octo-bar-pr-number");
+    expect(document.querySelector(".octo-bar-branch")).toHaveAttribute("data-bar-optional", "branch");
+    // The probe: the value's readable minimum in its own face, out of sight.
+    const probe = document.querySelector(".octo-bar-branch-probe")!;
+    expect(probe).toHaveAttribute("aria-hidden", "true");
+    expect(probe).toHaveClass("font-mono", "text-[11.5px]");
+    expect(probe.textContent).toBe("0".repeat(14));
+    // The Copy button's hover width is reserved in the measured floor.
+    expect(screen.getByRole("button", { name: "Copy PR URL" })).toHaveAttribute("data-bar-reserve", "20");
+  });
+
+  it("never drags the window from the mission popover, whose text is selectable", () => {
+    render(<ContextHeader workspaceName="X" branch="feat/x" gitStatus={null} />);
+    expect(document.getElementById("octo-branch-provenance")).toHaveAttribute("data-tauri-drag-region", "false");
+  });
+
+  it("names the intent glyph and the PR button", () => {
+    render(
+      <ContextHeader
+        workspaceName="X"
+        branch="feat/x"
+        gitStatus={null}
+        missionIntent="test"
+        missionId="m1"
+        pr={{ number: 128, url: "u", title: "t", isDraft: false, state: "open" }}
+      />,
+    );
+    expect(screen.getByRole("img", { name: "Mission intent: test" })).toHaveAttribute("title", "Mission intent: test");
+    expect(screen.getByRole("button", { name: "Open pull request #128 (open) in the browser" })).toBeInTheDocument();
+  });
+
+  it("opens with the intent's glyph, titled, and names the intent in the mission card", () => {
+    render(<ContextHeader workspaceName="X" branch="feat/x" gitStatus={null} missionIntent="fix" missionId="m1" />);
+    expect(screen.getByTitle("Mission intent: fix").querySelector("svg")).toHaveAttribute("aria-hidden");
+    const card = document.getElementById("octo-branch-provenance")!;
+    expect(card).toHaveTextContent("Mission");
+    expect(card.querySelector("dt")).toHaveTextContent("Intent");
+    expect(card.querySelector("dd")).toHaveTextContent("fix");
+  });
+
+  it("puts the worktree in the mission card, selectable", () => {
+    renderHeader({ workspace: makeWorkspace({ worktreePath: "~/Octopush/sample-shop-wt" }) });
+    const path = screen.getByTitle("~/Octopush/sample-shop-wt");
+    expect(document.getElementById("octo-branch-provenance")!.contains(path)).toBe(true);
+    expect(path).toHaveClass("octo-selectable", "font-mono");
+  });
+
+  it("heads the card with what it describes: a mission, a ticket, or the workspace", () => {
+    const { rerender } = render(<ContextHeader workspaceName="X" branch="main" gitStatus={null} />);
+    const heading = () => document.querySelector("#octo-branch-provenance > .octo-label")!;
+    expect(heading()).toHaveTextContent("Workspace");
+    rerender(<ContextHeader workspaceName="X" branch="main" gitStatus={null} missionId="m1" />);
+    expect(heading()).toHaveTextContent("Mission");
+  });
+
+  it("keeps the PR number and the word `unstaged` as rungs, the PR and CI glyphs as the floor", () => {
+    render(
+      <ContextHeader
+        workspaceName="X"
+        branch="feat/x"
+        gitStatus={{ branch: "feat/x", changedFiles: [{ path: "a.ts", status: "modified", staged: false, unstaged: true, conflicted: false }], ahead: 0, behind: 0, hasUpstream: false, conflicted: 0, aheadBehindKnown: true, operation: null }}
+        pr={{ number: 128, url: "u", title: "t", isDraft: false, state: "open", checks: { state: "passing", failing: [] } }}
+      />,
+    );
+    expect(screen.getByText("#128")).toHaveClass("octo-bar-rung-1439");
+    expect(screen.getByText(/unstaged/)).toHaveClass("octo-bar-rung-1439");
+    expect(screen.getByRole("img", { name: "Checks passing" }).closest(".octo-bar-rung")).toBeNull();
+    // The value of the branch is the 1340px rung; its icon stays.
+    const chip = screen.getByRole("button", { name: "Branch feat/x" });
+    expect(chip.querySelector(".octo-bar-branch")).not.toBeNull();
+    expect(chip.querySelector(".octo-bar-branch svg")).toBeNull();
   });
 });

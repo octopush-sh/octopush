@@ -2,11 +2,16 @@ import { useShallow } from "zustand/react/shallow";
 import { Activity, Check, Square } from "lucide-react";
 import { useRunsStore } from "../stores/runsStore";
 import { fleetCounts, settledCounts } from "../lib/runStatus";
+import { FOCUS_RING } from "./controls/Button";
 
-/** The fleet chip — the top-bar entry to Mission Control. Attention split,
+/** The fleet chip's frame (Atelier, refined, #1352): 26px, 6px, sans 12px. */
+const CHIP = `octo-pop-in flex h-[26px] flex-none items-center gap-1.5 whitespace-nowrap rounded-control border px-[9px] font-sans text-[12px] font-medium transition-colors duration-[var(--dur-quick)] ${FOCUS_RING}`;
+
+/** The fleet chip — the window bar's entry to Mission Control (sans, 26px,
+ *  Atelier, refined, #1352). Attention split,
  *  per Law 2's fleet scope (the chip is the ONE thing outside Mission Control
- *  that may pulse): a run waiting on the director → brass `{n} needs you`,
- *  the chip's only pulse trigger; else a run running with nobody waiting →
+ *  that may pulse): a run waiting on the director → `{n} needs you` on a
+ *  brass-dim edge with a pulsing brass dot, the chip's only pulse trigger; else a run running with nobody waiting →
  *  quiet hairline `{n} in flight`, no pulse (sage — nothing needs you *yet*);
  *  else runs settled this session or while the app was closed (undismissed) →
  *  verdigris `✓ {n} done` (completed runs only — an aborted or failed run is
@@ -38,9 +43,11 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
         aria-label={label}
         title={label}
         data-tour="fleet-chip"
-        className="octo-pop-in octo-stage-pulse flex items-center gap-1.5 rounded px-2 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass transition hover:bg-[var(--brass-ghost)]"
+        className={`${CHIP} border-[var(--brass-dim)] text-octo-ivory hover:bg-octo-panel-2`}
       >
-        <Activity size={12} className="shrink-0" />
+        {/* The fleet's one beacon outside Mission Control (Law 2): a brass
+            dot that pulses, a static ring under reduced motion. */}
+        <span aria-hidden className="octo-stage-pulse h-1.5 w-1.5 flex-none rounded-full bg-octo-brass" />
         {needsYouCount} needs you
       </button>
     );
@@ -55,9 +62,9 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
         aria-label={label}
         title={label}
         data-tour="fleet-chip"
-        className="octo-pop-in flex items-center gap-1.5 rounded border border-octo-hairline px-2 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-sage transition hover:bg-octo-panel-2"
+        className={`${CHIP} border-octo-hairline-soft text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory`}
       >
-        <Activity size={12} className="shrink-0" />
+        <Activity size={13} aria-hidden className="shrink-0" />
         {inFlightCount} in flight
       </button>
     );
@@ -73,9 +80,9 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
         aria-label={label}
         title={label}
         data-tour="fleet-chip"
-        className="octo-pop-in flex items-center gap-1.5 rounded px-2 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-verdigris transition hover:bg-[var(--brass-ghost)]"
+        className={`${CHIP} border-transparent text-octo-verdigris hover:bg-octo-panel-2`}
       >
-        <Check size={12} className="shrink-0" />
+        <Check size={13} aria-hidden className="shrink-0" />
         {doneCount} done
       </button>
     );
@@ -89,7 +96,7 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
       aria-label={label}
       title={label}
       data-tour="fleet-chip"
-      className="octo-pop-in flex items-center gap-1.5 rounded px-2 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute transition hover:bg-octo-panel-2"
+      className={`${CHIP} border-transparent text-octo-mute hover:bg-octo-panel-2`}
     >
       <Square size={10} fill="currentColor" strokeWidth={0} className="shrink-0" aria-hidden />
       {endedCount} ended

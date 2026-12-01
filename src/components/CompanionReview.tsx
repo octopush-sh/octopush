@@ -48,7 +48,7 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
   const held = secret ? Math.max(secret.total, secret.findings.length) > 0 || secret.partial : false;
 
   // ── Verdict — deliberately AI-free; the AI review lives in the diff. ──
-  // The file count and +/− stat live once, in the mode band's tail; the
+  // The file count and +/− stat live once, in the window bar's tail; the
   // verdict names its unit ("files") so it reads against the diff's hunks.
   const verdict =
     fileCount === 0

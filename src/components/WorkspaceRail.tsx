@@ -9,7 +9,10 @@ import {
   GripVertical,
   Plus,
   Search,
+  Settings,
 } from "lucide-react";
+import { IconAction } from "./controls/Button";
+import { tourId } from "../lib/tour/ids";
 import {
   DndContext,
   DragOverlay,
@@ -190,8 +193,11 @@ interface Props {
    *  / DIRECT run). When true the row's identity edge marches; mutually
    *  exclusive with the attention signal. */
   runningByWs?: Record<string, boolean>;
-  /** Collapsed state is owned by the parent — the toggle lives in the footer. */
+  /** Collapsed state is owned by the parent — the toggle lives in the window
+   *  bar (#1352). */
   isCollapsed: boolean;
+  /** Opens Settings: the rail foot's gear (#1352; `⌘,` everywhere). */
+  onOpenSettings?: () => void;
   /** Persist a new project order (ids top→bottom). */
   onReorderProjects?: (ids: string[]) => void;
   /** Keyboard jump per workspace id (`⌘1`…`⌘9`), for tooltips and the
@@ -367,6 +373,7 @@ export function WorkspaceRail({
   prByWs,
   runningByWs,
   isCollapsed,
+  onOpenSettings,
   onReorderProjects,
   shortcutByWs,
   onArchiveMerged,
@@ -1110,6 +1117,17 @@ export function WorkspaceRail({
             <RecentlyClosedDrawer projects={closedProjects ?? []} onReopen={onReopenProject} />
           )}
         </>
+      )}
+      {/* The foot (Atelier, refined, #1352): Settings, which left the top
+          bar. Pinned under the list in both widths; `⌘,` opens it too. */}
+      {onOpenSettings && (
+        <div
+          className={`flex h-10 shrink-0 items-center border-t border-octo-hairline-soft ${
+            isCollapsed ? "justify-center" : "justify-end px-2"
+          }`}
+        >
+          <IconAction icon={Settings} label="Settings ⌘," tour={tourId("rail-settings")} onClick={onOpenSettings} />
+        </div>
       )}
       {groupMenu && menuGroup?.scope === "project" && (
         <GroupContextMenu

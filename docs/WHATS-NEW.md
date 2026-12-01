@@ -68,13 +68,18 @@ Current anchors:
 | `rail-add-project` | Rail "Add project" button | `WorkspaceRail.tsx` |
 | `rail-state-filter` | Rail search line: the state filter (Every mission · Needs you · Working · Idle) | `RailStateFilter.tsx` via `WorkspaceRail.tsx` |
 | `rail-merged-archive` | Rail row meta: "merged · archive?" (only on an idle mission whose PR is merged and worktree clean) | `WorkspaceRail.tsx` |
-| `mode-switcher` | The mode switcher (whole control) | `ModeSwitcher.tsx` |
+| `window-bar` | The window bar (the 44px bar at the top: identity, modes, the mode's action) | `WindowBar.tsx` |
+| `bar-rail-toggle` · `bar-tail` · `bar-scratchpad` · `bar-history` · `bar-companion-toggle` | Window bar: the rail toggle · the mode's status tail (only with something to report, shed at ≤ 1439px) · Scratchpad · History · the Companion toggle | `WindowBar.tsx` |
+| `bar-new-session` · `bar-new-chat` · `bar-import-crew` | Window bar: the mode's one action — Run's **New session** · Talk's **New chat** · Direct's **Import crew** (each only in its mode; Review has none) | `App.tsx` via `WindowBar.tsx` |
+| `rail-settings` | Rail foot: the Settings gear (`⌘,`) | `WorkspaceRail.tsx` |
+| `status-identity` | Status bar, left: the live Octo and `Octopush · project` | `PerfMonitorBar.tsx` |
+| `mode-switcher` | The mode switcher (whole control; the window bar's centre) | `ModeSwitcher.tsx` |
 | `mode-talk` · `mode-run` · `mode-review` · `mode-direct` | One mode segment | `ModeSwitcher.tsx` |
-| `header-branch` | Workspace header: the branch chip (hover/focus opens its provenance popover) | `ContextHeader.tsx` |
-| `header-ports` | Workspace header, at the eyebrow's right end: the workspace's port range (`40020–40029`; only once the workspace has a block) | `ContextHeader.tsx` |
-| `header-sandbox` · `header-sandbox-confirm` | Workspace header, with a mission: the sandbox toggle (`Shield` while the sandbox is in effect, `ShieldOff` otherwise; disabled for a read-only mission) · the dialog that confirms turning it off | `HeaderSandbox.tsx` via `ContextHeader.tsx` |
-| `context-ships-nothing` | Workspace header eyebrow: the mute `PackageX` glyph (only while the active mission ships nothing, such as Test a ticket) | `ContextHeader.tsx` |
-| `pr-chip-checks` | Workspace header, PR chip: the CI checks glyph (only on an open/draft PR whose checks could be read; failing adds "Fix failing checks…" beside it) | `ContextHeader.tsx` |
+| `header-branch` | Window bar, identity cluster: the branch fact (hover, click or focus opens its mission popover) | `ContextHeader.tsx` |
+| `header-ports` | Window bar, the branch fact's mission popover: the **Ports** row (`40020–40029`; only once the workspace has a block) | `ContextHeader.tsx` |
+| `header-sandbox` · `header-sandbox-confirm` | Window bar, identity cluster, with a mission: the sandbox toggle (`Shield` while the sandbox is in effect, `ShieldOff` otherwise; disabled for a read-only mission) · the dialog that confirms turning it off | `HeaderSandbox.tsx` via `ContextHeader.tsx` |
+| `context-ships-nothing` | Window bar, identity cluster: the mute `PackageX` glyph beside the Shield (only while the active mission ships nothing, such as Test a ticket) | `ContextHeader.tsx` |
+| `pr-chip-checks` | Window bar, identity cluster, PR chip: the CI checks glyph (only on an open/draft PR whose checks could be read; failing adds "Fix failing checks…" beside it) | `ContextHeader.tsx` |
 | `genesis-key-save` · `genesis-begin` · `genesis-sketch` | Genesis block (Welcome / New-project "From a prompt"): the Anthropic key field in the connect panel (only while it shows a field) · the one primary CTA ("Set a crew on it", "Begin step by step" or "Think it through" by the way to begin; "Wake the crew" with a key and no brief) · the "Think it through" way to begin (only when the host has a Sketchbook) | `connect/ConnectRows.tsx` · `GenesisPrompt.tsx` |
 | `welcome-new-study` · `welcome-open-folder` | Welcome, on the prompt card's bar: the "Begin a new study" icon · the "Open a folder from disk" icon (⌘O) | `WelcomeScreen.tsx` |
 | `genesis-modes` · `genesis-mode-own` · `genesis-desk` · `genesis-prompt` | Genesis block (Welcome / New-project "From a prompt"): the ways to begin (the radiogroup) · "A crew, on its own" · the prompt card · the prompt itself | `genesis/ModeChoice.tsx` · `GenesisPrompt.tsx` |
@@ -126,7 +131,7 @@ Current anchors:
 | `builder-stage-mcp` | Pipeline builder, Stage inspector: the "MCP servers" field (one toggle chip per server, all off by default; disabled on a CLI stage) | `builder/StageMcpServers.tsx` via `StageInspector.tsx` |
 | `builder-stage-track-record` | Pipeline builder, Stage inspector of a saved stage: the Track record section (its toggle, the record, the micro-history and suggestions) | `builder/TrackRecord.tsx` via `StageInspector.tsx` |
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
-| `run-session-line` · `run-session-cell` | Run mode band, right track: the session line (session cells, `+`, the layout button) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
+| `run-session-line` · `run-session-cell` | The head of the Run canvas: the session line (session cells, `+`, the layout button) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
 | `run-layout` · `run-layout-two` | Session line: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionLine.tsx` |
 | `run-setup-session` | Session line: the cell of a workspace's setup terminal (only while the workspace has one) | `run/SessionLine.tsx` |
 | `run-pane-caption` · `run-open-beside` | Run canvas: the first pane's caption (a lone pane has one too) · its `⋯` "Session actions" button, whose menu holds "Open beside…" (tours from before the session line, which pointed at the rail flyout's Open beside, land here) | `run/RunPanes.tsx` |
@@ -175,7 +180,7 @@ Current anchors:
 | `routines-model-retirement` | Settings › Routines: the first row's "Sonnet 4.5 retires Nov 30, so this routine will fail from then on." (only while a Routine's crew uses a model within 30 days of its retirement, or past it) | `settings/RoutinesPane.tsx` |
 | `routines-upsell-cta` | Settings › Routines, Free only: the upgrade banner's "Put your crews on a schedule with Pro" | `settings/RoutinesPane.tsx` |
 | `logbook-upsell-cta` | Logbook room, Free only: "Open the full logbook with Pro" | `LogbookRoom.tsx` |
-| `review-mode-tail` | Review: the mode band's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
+| `review-mode-tail` | Review: the window bar's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
 | `review-companion-verdict` | Review Companion: the serif readiness verdict ("2 files to review.") | `CompanionReview.tsx` |
 | `review-companion-collision` | Review Companion, under the verdict: "Will conflict with refund-webhooks in 1 file." + "Open refund-webhooks" (only while the workspace overlaps another) | `CompanionReview.tsx` |
 | `review-companion-secret` | Review Companion, under the verdict: "possible secret · GitHub token in src/a.ts:3" + "Show it" (only while the staged diff holds what Commit's secret guard would stop for) | `CompanionReview.tsx` |
@@ -255,7 +260,7 @@ Current anchors:
 | `usage-headline` | Settings › Usage: the headline stats row (Cost · Per active day · Last 24 hours · Cache hit), also while the ledger is read | `settings/UsagePane.tsx` |
 | `usage-claude-plan` | Settings › Usage: the Claude plan card (only once a Claude-plan stage reported) | `settings/ClaudePlanCard.tsx` |
 | `usage-managed-pricing` | Settings › Usage, under the headline: "Your organization set Claude Code's rates on this Mac (…)" (only while managed Claude Code settings carry a `modelPricing` table) | `settings/ManagedPricingNote.tsx` via `settings/UsagePane.tsx` |
-| `fleet-chip` | Top bar: the fleet chip (`2 needs you` · `1 in flight` · `✓ 3 done`; only while the board has something) | `RunsTray.tsx` |
+| `fleet-chip` | Window bar, right track: the fleet chip (`2 needs you` · `1 in flight` · `✓ 3 done`; only while the board has something) | `RunsTray.tsx` |
 | `mission-control-away` | Mission Control header: "While you were away" line | `MissionControl.tsx` |
 | `rail-menu-start-after` | Mission menu (rail, not on the project's main workspace): "Start after…" (while the menu is open) | `WorkspaceContextMenu.tsx` |
 | `starts-after-dialog` · `starts-after-auto-start` | The Start after dialog, while open · its "Start the run on its own" switch (only when the project has another mission) | `StartsAfterDialog.tsx` |

@@ -87,16 +87,16 @@ export function lineWidth(cells: number, hasMore: boolean): number {
 /**
  * The line's floor: the fold button as an icon, the focused session's cell,
  * `+`, the hairline and the layout button, plus the root's 1px padding each
- * side. The mode band keeps its right track at least this wide in Run
- * (`ModeBand`'s `tailMin`) for as long as that fits beside the switcher.
+ * side. The line heads the Run canvas (#1352), whose row is far wider, so
+ * this is the line's own floor rather than a track reserved beside the
+ * mode switcher.
  */
 export const LINE_FLOOR_PX = row(CELL_PX, CELL_PX, CELL_PX, RULE_PX, CELL_PX) + 2;
 
 /**
  * The line's last rung: the list button alone, plus the root's padding. On a
- * band too narrow for the floor (`ModeBand`'s `tailLastMin`), the track keeps
- * this much, so switching is never lost to a narrow window: ⌘⌥K lists every
- * session and opens a new one.
+ * row too narrow for the floor the line keeps this much, so switching is
+ * never lost to a narrow canvas: ⌘⌥K lists every session and opens a new one.
  */
 export const LINE_LAST_PX = CELL_PX + 2;
 
@@ -252,9 +252,9 @@ const COUNTER =
   "octo-fade-in relative flex h-6 min-w-6 shrink-0 items-center justify-center whitespace-nowrap rounded px-1.5 font-mono text-[10px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
 /**
- * Run's session line — the mode band's right track, turned into the
- * navigation for open terminals (it replaced the 44px rail on the canvas's
- * left and the band's one-session anchor).
+ * Run's session line — the head of the Run canvas (#1352; it was the mode
+ * band's right track), the navigation for open terminals (it replaced the
+ * 44px rail on the canvas's left and the band's one-session anchor).
  *
  * One 24px cell per session, in session order. Each fact has one channel:
  *
@@ -303,7 +303,7 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
   // Past 5px a press is a drag; dnd-kit then swallows the click that ends it.
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
-  // The track's width is set by the band's grid, never by this content, so
+  // The row's width is set by the Run canvas, never by this content, so
   // folding the cells can't feed back into the measurement. The root's 1px
   // padding (room for a focus ring inside its clip) is not room for cells.
   useLayoutEffect(() => {
@@ -447,9 +447,8 @@ export function SessionLine({ workspaceId, onOpenSwitcher }: Props) {
       data-testid="session-line"
       data-folded={folded ? "true" : "false"}
       onKeyDown={onKeyDown}
-      // Clipped to its track, so it can never draw over the mode switcher;
-      // the 1px padding (and the margin that takes it back) keeps focus rings
-      // inside the clip. The band keeps the track at least LINE_FLOOR_PX wide.
+      // Clipped to its row; the 1px padding (and the margin that takes it
+      // back) keeps focus rings inside the clip.
       className="-m-px flex min-w-0 flex-1 items-center justify-end gap-[2px] overflow-hidden p-px"
     >
       {(plan.counter === "sessions" || plan.counter === "list") &&

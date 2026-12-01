@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { shell } from "./tokens";
 import appSrc from "../App.tsx?raw";
 import headerSrc from "../components/ContextHeader.tsx?raw";
-import bandSrc from "../components/ModeBand.tsx?raw";
+import barSrc from "../components/WindowBar.tsx?raw";
 
 // Vitest stubs `.css` imports, so the stylesheet is read from disk.
 async function readStylesCss(): Promise<string> {
@@ -51,10 +51,16 @@ describe("shell spacing tokens", () => {
     expect(column.filter((c) => /^p[by]?-/.test(c))).toEqual(["pb-[var(--shell-foot)]"]);
   });
 
-  it("the ContextHeader and the mode band are spaced by the stack", () => {
+  it("the stack applies once: the air between the window bar and the canvas (#1352)", () => {
+    // The ContextHeader and the mode band are in the bar now, which spans the
+    // window, so they set no vertical margin of their own.
     const header = classesWith(headerSrc, "octo-header");
-    expect(header.filter((c) => /^-?m[xytb]?-/.test(c))).toEqual(["my-[var(--shell-stack)]"]);
-    const band = classesWith(bandSrc, "grid");
-    expect(band.filter((c) => /^-?m[xytb]?-/.test(c))).toEqual(["mb-[var(--shell-stack)]"]);
+    expect(header.filter((c) => /^-?m[xytb]?-/.test(c))).toEqual([]);
+    const bar = classesWith(barSrc, "octo-bar");
+    expect(bar.filter((c) => /^-?m[xytb]?-|^p[ytb]-/.test(c))).toEqual([]);
+    expect(bar).toContain("h-[var(--bar-h)]");
+    // The canvas column takes the stack at its top, and the foot at its bottom.
+    const column = classesWith(appSrc, "pb-[var(--shell-foot)]");
+    expect(column.filter((c) => /^p[tb]-/.test(c))).toEqual(["pt-[var(--shell-stack)]", "pb-[var(--shell-foot)]"]);
   });
 });
