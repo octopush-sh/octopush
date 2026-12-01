@@ -374,7 +374,7 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
                   >
                     <span
                       aria-hidden
-                      className={`mt-[3px] h-2.5 w-2.5 shrink-0 rounded-[2px] border transition-colors duration-[var(--dur-quick)] ${on ? "border-octo-brass bg-octo-brass" : "border-octo-border-strong"}`}
+                      className={`mt-[3px] h-2.5 w-2.5 shrink-0 rounded-sm border transition-colors duration-[var(--dur-quick)] ${on ? "border-octo-brass bg-octo-brass" : "border-octo-border-strong"}`}
                     />
                     <span className="min-w-0">{note}</span>
                   </button>
