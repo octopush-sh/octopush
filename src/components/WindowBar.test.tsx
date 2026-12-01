@@ -249,6 +249,29 @@ describe("WindowBar (#1352)", () => {
     expect(css).toMatch(/\.octo-prov\s*\{[^}]*min-width:\s*calc\(var\(--bar-fact-min\)\s*\+\s*var\(--bar-branch-need,\s*0px\)\)/);
   });
 
+  it("measures its left track once ResizeObserver exists, and sets the floor and the shed flags on the grid", () => {
+    const observed: Element[] = [];
+    class FakeObserver {
+      constructor(_cb: ResizeObserverCallback) {}
+      observe(el: Element) { observed.push(el); }
+      unobserve() {}
+      disconnect() { observed.length = 0; }
+    }
+    vi.stubGlobal("ResizeObserver", FakeObserver);
+    try {
+      renderBar({ identity: <div className="octo-header"><span data-bar-optional="project">p</span></div> });
+      const grid = screen.getByRole("banner").firstElementChild as HTMLElement;
+      expect(grid).toHaveClass("octo-bar-grid");
+      // jsdom lays nothing out: a 0px floor, and nothing kept that needs room.
+      expect(grid.style.getPropertyValue("--bar-left-floor")).toBe("0px");
+      for (const atom of ["branch", "meta", "ticket", "project"]) expect(grid.hasAttribute(`data-shed-${atom}`)).toBe(false);
+      // It watches the track and each atom of the cluster.
+      expect(observed.length).toBeGreaterThan(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("sheds each optional atom when the measured room says so, its gap with it", async () => {
     const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
     for (const [flag, sel] of [
