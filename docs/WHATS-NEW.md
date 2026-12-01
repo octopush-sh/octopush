@@ -133,7 +133,9 @@ Current anchors:
 | `builder-stage-mcp` | Pipeline builder, Stage inspector: the "MCP servers" field (one toggle chip per server, all off by default; disabled on a CLI stage) | `builder/StageMcpServers.tsx` via `StageInspector.tsx` |
 | `builder-stage-track-record` | Pipeline builder, Stage inspector of a saved stage: the Track record section (its toggle, the record, the micro-history and suggestions) | `builder/TrackRecord.tsx` via `StageInspector.tsx` |
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
-| `run-session-line` · `run-session-cell` | The head of the Run canvas: the session line (session cells, `+`, the layout button) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
+| `run-card` | Run, with a session: the terminal card (the session line in its head, the panes under their captions in its body) | `run/RunCard.tsx` |
+| `run-empty-open` | Run, with no session: the empty state's ink **Open terminal** | `run/RunEmptyState.tsx` |
+| `run-session-line` · `run-session-cell` | The Run card's head: the session line (session cells, `+`, the layout button at the right end) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
 | `run-layout` · `run-layout-two` | Session line: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionLine.tsx` |
 | `run-setup-session` | Session line: the cell of a workspace's setup terminal (only while the workspace has one) | `run/SessionLine.tsx` |
 | `run-pane-caption` · `run-open-beside` | Run canvas: the first pane's caption (a lone pane has one too) · its `⋯` "Session actions" button, whose menu holds "Open beside…" (tours from before the session line, which pointed at the rail flyout's Open beside, land here) | `run/RunPanes.tsx` |
@@ -172,7 +174,7 @@ Current anchors:
 | `run-session-waiting` | Session line: the brass dot of the first session Claude Code's hooks say waits on you while it isn't in focus: on its cell, or on the `+N` / `N sessions` button when it has no cell (only while one does) | `run/SessionLine.tsx` |
 | `run-switcher-waiting` | ⌘⌥K switcher (or Open beside), while open: the first row's "· waiting on permission" / "· waiting on your input" (only while a listed session waits) | `run/SessionSwitcher.tsx` |
 | `run-pair-input` · `run-pair-pick` | Pairing switcher (Open beside), while open: its query input · its first session row (only when a session is off screen) | `run/SessionSwitcher.tsx` |
-| `run-spawn-failed` · `run-spawn-retry` | Run canvas, only when a session didn't start: the rouge eyebrow · "Try the shell again" | `TerminalPane.tsx` |
+| `run-spawn-failed` · `run-spawn-retry` | Run canvas, only when a session didn't start: the rouge label · "Try the shell again" | `TerminalPane.tsx` |
 | `mission-setup-script` · `mission-setup-template` | New-mission wizard step 3: the setup-script field · the line saying it becomes the project's setup script | `MissionCreator.tsx` |
 | `mission-setup-conductor` | New-mission wizard step 3: "From .conductor/settings.toml · edit before it runs" (only while the field holds a Conductor repo's setup script exactly as read) | `MissionCreator.tsx` |
 | `mission-intent-test` · `mission-ships-nothing` · `backlog-test-ticket` | New-mission wizard step 1: the "Test a ticket" card · step 2, Isolation open: its "Runs locally, ships nothing" note (only for that intent) · Backlog ticket menu: "Test this ticket" | `MissionCreator.tsx` · `BacklogRowContextMenu.tsx` |

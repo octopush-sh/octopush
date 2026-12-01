@@ -6,7 +6,7 @@
 import {
   BadgeCheck, BookOpen, Bot, ChevronRight, CircleDashed, ClipboardList, Compass, Eye, FlaskConical,
   GitBranch, GitMerge, GitPullRequest, Globe, Hammer, Package, PenLine, Pencil,
-  Rocket, Search, Shield, Sparkles, SquareTerminal, Terminal, Wrench, type LucideIcon,
+  Rocket, Search, Shield, SquareTerminal, Terminal, Wrench, type LucideIcon,
 } from "lucide-react";
 import type { SessionRole } from "./sessionRole";
 
@@ -55,7 +55,8 @@ export function iconForTool(tool: string): LucideIcon {
 // One glyph per session role. A terminal icon on every session would say
 // "this is a terminal" once per session — information the user already has —
 // so the icon names what is *running* instead. `unknown` keeps the neutral
-// terminal glyph: an honest "something is running that we can't place".
+// terminal glyph: an honest "something is running that we can't place". An
+// agent CLI is a `Bot` (Atelier, refined, #1352: `Sparkles` retired with `✦`).
 const SESSION_ROLE_ICON: Record<SessionRole, LucideIcon> = {
   shell: ChevronRight,
   dev: Globe,
@@ -63,7 +64,7 @@ const SESSION_ROLE_ICON: Record<SessionRole, LucideIcon> = {
   test: FlaskConical,
   deps: Package,
   git: GitBranch,
-  agent: Sparkles,
+  agent: Bot,
   edit: PenLine,
   unknown: Terminal,
 };
