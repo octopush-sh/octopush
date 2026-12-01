@@ -209,6 +209,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
   function handleTypeSelect(type: ProjectType) {
     setProjectType(type);
     setChosen(type);
+    setDropError(null);
     setStep(2);
     if (type !== "open") {
       // Reset open-folder state when switching away
@@ -344,30 +345,79 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
         return;
       }
       e.preventDefault();
+      // Handled here: the Escape listeners behind the room (on `window`, such
+      // as Review's drawers or the empty project's workspace switch) must not
+      // act on it too.
+      e.stopPropagation();
       onBack();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [onBack]);
 
+  // ── Focus: into the room when it opens, back to its opener when it closes ─
+  const roomRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    roomRef.current
+      ?.querySelector<HTMLElement>('[role="radiogroup"] [tabindex="0"]')
+      ?.focus({ preventScroll: true });
+    return () => {
+      // "Add a project" in the rail; with no project the Welcome screen's
+      // button is gone, and focus stays where the next screen puts it.
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+
   // ── A folder dropped anywhere on the room opens the Open step with it ─
+  // Tauri's drag-drop handler takes every OS drag before the webview sees it,
+  // so this listens through `ipc.onFileDrop`, never DOM `drop` events. The
+  // listener lives only while the room is mounted, and the room is then the
+  // visible surface (the Welcome screen is never mounted beside it), so one
+  // drop is handled once.
   const [dragOver, setDragOver] = useState(false);
-  function handleDrop(e: React.DragEvent) {
-    e.preventDefault();
-    setDragOver(false);
-    for (const item of Array.from(e.dataTransfer.items)) {
-      if (item.kind !== "file") continue;
-      const path = (item.getAsFile() as (File & { path?: string }) | null)?.path;
-      if (path) {
-        setProjectType("open");
-        setChosen("open");
-        setOpenFolderPath(path);
-        setOpenFolderError(null);
-        setStep(2);
+  const [dropError, setDropError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    let unlisten: (() => void) | null = null;
+    const accept = async (paths: string[]) => {
+      const path = paths[0];
+      if (!path) return;
+      const isDir = await ipc.pathIsDir(path).catch(() => false);
+      if (!live) return;
+      if (!isDir) {
+        setDropError(`${baseName(path)} isn't a folder. Drop a folder to open it as a project.`);
         return;
       }
-    }
-  }
+      setDropError(null);
+      setProjectType("open");
+      setChosen("open");
+      setOpenFolderPath(path);
+      setOpenFolderError(null);
+      setStep(2);
+    };
+    ipc
+      .onFileDrop((event) => {
+        if (event.type === "enter" || event.type === "over") {
+          setDragOver(true);
+          return;
+        }
+        setDragOver(false);
+        if (event.type === "drop") void accept(event.paths);
+      })
+      .then((stop) => {
+        if (live) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {
+        // Outside Tauri (tests, the clips harness) there is no drag-drop
+        // channel; the room works without it.
+      });
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, []);
 
   function goToTypes() {
     setStep(1);
@@ -376,15 +426,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
   // ── Render ──────────────────────────────────────────────────────────
   return (
     <OverlayRoom onClose={onBack} ariaLabel="A new project" closeOnEscape={false}>
-      <div
-        className="relative flex min-h-0 flex-1 flex-col"
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
-      >
+      <div ref={roomRef} className="relative flex min-h-0 flex-1 flex-col">
         {/* Header (spec §4.7): Back · the step index · Close. */}
         <header className="flex h-[52px] shrink-0 items-center gap-2.5 px-4" data-tauri-drag-region>
           <Button variant="quiet" icon={ArrowLeft} onClick={step === 2 ? goToTypes : onBack}>
@@ -729,6 +771,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
                 </div>
               </>
             )}
+            {dropError && <ErrorLine message={dropError} testId="new-project-drop-error" />}
           </div>
         </div>
 
@@ -748,6 +791,11 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
 // Sub-components
 // ──────────────────────────────────────────────────────────────────────────────
 
+/** The last part of a path, for a sentence about it. */
+function baseName(path: string): string {
+  return path.split("/").filter(Boolean).pop() ?? path;
+}
+
 /** A card on the room: `panel`, the soft hairline, 12px, the soft lift. */
 const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
 
@@ -765,9 +813,9 @@ function Headline({ title, children }: { title: string; children: React.ReactNod
   );
 }
 
-function ErrorLine({ message }: { message: string }) {
+function ErrorLine({ message, testId }: { message: string; testId?: string }) {
   return (
-    <div role="alert" className="octo-fade-in mt-4 flex items-start gap-2 text-octo-rouge">
+    <div role="alert" data-testid={testId} className="octo-fade-in mt-4 flex items-start gap-2 text-octo-rouge">
       <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0" />
       <span className="min-w-0 break-words font-mono text-[12px] leading-[1.55]">{message}</span>
     </div>

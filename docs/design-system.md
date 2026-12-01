@@ -1314,7 +1314,9 @@ frames a destination, not an interruption. Rules:
   holds the genesis desk, whose facts take Escape on `document` in the
   capture phase, after the room's window-level listener would already have
   closed it. Such a room listens itself, in the bubble phase, and still
-  ignores Escape from a field or under a dialog.
+  ignores Escape from a field or under a dialog; once it handles one it stops
+  its propagation, so nothing behind the room acts on it. A room moves focus
+  into itself when it opens and back to its opener when it closes.
 - A room is **entered from existing chrome** (the window bar, the rail foot, a shortcut) and never
   persistent — it adds zero standing pixels. One room per concept (§9).
 - Current residents: **Settings** (`⌘,`) and **Mission Control** (`⌘⇧M`) — the

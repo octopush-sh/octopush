@@ -9,6 +9,7 @@
  *  - Progress bar updates with new { phase, percent, current, total } payload shape
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useState } from "react";
 import { render, screen, fireEvent, waitFor, act, cleanup } from "@testing-library/react";
 
 // ─── Mocks — must be declared before the component is imported ───────────────
@@ -36,8 +37,27 @@ const getSettingsMock = vi.fn().mockResolvedValue({
   gitCredentials: {},
 });
 
+// The ipc wrapper's OS drag-drop channel (Tauri's onDragDropEvent): tests
+// fire its events by hand, as Tauri would.
+type FileDrop = { type: "enter" | "over" | "leave" } | { type: "drop"; paths: string[] };
+const fileDropHandlers = new Set<(e: FileDrop) => void>();
+const fileDropUnlisten = vi.fn();
+const onFileDropMock = vi.fn((handler: (e: FileDrop) => void) => {
+  fileDropHandlers.add(handler);
+  return Promise.resolve(() => {
+    fileDropHandlers.delete(handler);
+    fileDropUnlisten();
+  });
+});
+const pathIsDirMock = vi.fn(async (path: string) => !path.endsWith(".txt"));
+function fireFileDrop(event: FileDrop) {
+  for (const h of [...fileDropHandlers]) h(event);
+}
+
 vi.mock("../lib/ipc", () => ({
   ipc: {
+    onFileDrop: onFileDropMock,
+    pathIsDir: pathIsDirMock,
     cloneProject: cloneProjectMock,
     openProject: openProjectMock,
     saveGitCredentials: saveGitCredentialsMock,
@@ -75,6 +95,8 @@ vi.mock("../stores/projectStore", async () => {
 
 // Dynamic import AFTER mocks
 const { NewProjectFlow } = await import("./NewProjectFlow");
+const { Fact } = await import("./genesis/Fact");
+const { CircleDollarSign } = await import("lucide-react");
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -887,16 +909,112 @@ describe("NewProjectFlow — the room", () => {
     expect(container.querySelector(".lucide-pen-line")).not.toBeNull();
   });
 
-  it("a dropped folder opens the Open details with that folder chosen", async () => {
+  it("a folder dropped through Tauri's drag-drop channel opens the Open details with it", async () => {
     render_flow();
-    const file = Object.assign(new File([""], "sketchbook"), { path: "/Users/sample-person/Projects/sketchbook" });
-    const room = screen.getByRole("region", { name: "A new project" }).firstElementChild as HTMLElement;
-    fireEvent.drop(room, {
-      dataTransfer: { items: [{ kind: "file", getAsFile: () => file }] },
+    await waitFor(() => expect(onFileDropMock).toHaveBeenCalledTimes(1));
+    act(() => fireFileDrop({ type: "enter" }));
+    // While a drag is over the window the room is outlined.
+    expect(document.querySelector(".border-dashed")).not.toBeNull();
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: ["/Users/sample-person/Projects/sketchbook"] });
     });
+    expect(pathIsDirMock).toHaveBeenCalledWith("/Users/sample-person/Projects/sketchbook");
     expect(await screen.findByText("Open a folder")).toBeInTheDocument();
     expect(screen.getByText("/Users/sample-person/Projects/sketchbook")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^open the folder$/i })).not.toBeDisabled();
+    expect(document.querySelector(".border-dashed")).toBeNull();
+    expect(screen.queryByTestId("new-project-drop-error")).toBeNull();
+  });
+
+  it("a dropped file that isn't a folder stays on the step with a rouge line", async () => {
+    render_flow();
+    await waitFor(() => expect(onFileDropMock).toHaveBeenCalled());
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: ["/Users/sample-person/notes.txt"] });
+    });
+    const line = await screen.findByTestId("new-project-drop-error");
+    expect(line).toHaveTextContent("notes.txt isn't a folder. Drop a folder to open it as a project.");
+    expect(line).toHaveClass("text-octo-rouge");
+    expect(screen.getByText("Where does it begin?")).toBeInTheDocument();
+    // Choosing a type clears it.
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
+    await screen.findByText("Clone a repository");
+    expect(screen.queryByTestId("new-project-drop-error")).toBeNull();
+  });
+
+  it("stops listening for drops when the room closes", async () => {
+    const { unmount } = render_flow();
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    unmount();
+    expect(fileDropUnlisten).toHaveBeenCalledTimes(1);
+    expect(fileDropHandlers.size).toBe(0);
+  });
+
+  it("an Escape the room handles never reaches the listeners behind it", () => {
+    const behind = vi.fn();
+    window.addEventListener("keydown", behind);
+    try {
+      const { onBack } = render_flow();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(onBack).toHaveBeenCalledTimes(1);
+      expect(behind).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", behind);
+    }
+  });
+
+  it("a fact's open popover takes Escape before the room", () => {
+    const onBack = vi.fn();
+    function FactHost() {
+      const [open, setOpen] = useState(true);
+      return (
+        <Fact
+          icon={CircleDollarSign}
+          label="At most"
+          value="$1.50"
+          title="The most this build may cost"
+          open={open}
+          onToggle={() => setOpen((v) => !v)}
+          onClose={() => setOpen(false)}
+          popLabel="At most"
+        >
+          <p>The crew stops and asks when it reaches this.</p>
+        </Fact>
+      );
+    }
+    render(
+      <>
+        <NewProjectFlow onBack={onBack} onGenesis={vi.fn()} onSketch={vi.fn()} />
+        <FactHost />
+      </>,
+    );
+    expect(screen.getByRole("dialog", { name: "At most" })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("button", { name: /at most/i }), { key: "Escape" });
+    // The popover closed, and the room stayed.
+    expect(screen.queryByRole("dialog", { name: "At most" })).toBeNull();
+    expect(onBack).not.toHaveBeenCalled();
+    // With the popover closed, the next Escape is the room's.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves focus into the room when it opens and back to Add a project when it closes", () => {
+    const onBack = vi.fn();
+    function Host({ open }: { open: boolean }) {
+      return (
+        <>
+          <button type="button">Add a project</button>
+          {open && <NewProjectFlow onBack={onBack} onGenesis={vi.fn()} onSketch={vi.fn()} />}
+        </>
+      );
+    }
+    const { rerender } = render(<Host open={false} />);
+    const opener = screen.getByRole("button", { name: "Add a project" });
+    opener.focus();
+    rerender(<Host open />);
+    expect(screen.getByRole("radio", { name: /empty/i })).toHaveFocus();
+    rerender(<Host open={false} />);
+    expect(opener).toHaveFocus();
   });
 
   it("Begin a new study is the ceremonial CTA, and says why it waits for a name", async () => {
