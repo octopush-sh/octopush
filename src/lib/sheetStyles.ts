@@ -75,7 +75,7 @@ export const FIELD =
   "w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
 
 /** A palette: the frame, wrapped in `.octo-palette` (styles.css) so cmdk's
- *  group headings take the label voice and its selected row the brass edge. */
+ *  group headings, which no class reaches, take the label voice. */
 export const PALETTE_FRAME = `octo-palette ${SHEET_FRAME}`;
 
 /** A palette's query line: 48px, a `hairline-soft` line under it. */
@@ -95,19 +95,29 @@ export const PALETTE_FOOT = `flex shrink-0 items-center gap-4 border-t border-oc
 /** A palette's line when nothing is listed (no match, no files): sans 13. */
 export const PALETTE_EMPTY = "px-6 py-8 text-center text-[13px] text-octo-mute";
 
-/** A palette row's frame, square so the active row's inset edge is a
- *  straight line. cmdk rows are marked through `.octo-palette` (styles.css);
- *  a hand-rolled list passes its own `active`. */
-export const PALETTE_ROW =
-  "flex w-full cursor-pointer items-center gap-3 px-4 text-left text-[13px] text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)]";
+/** A palette row's frame, without its ink: square, so the active row's inset
+ *  edge is a straight line. */
+const PALETTE_ROW_FRAME =
+  "flex w-full cursor-pointer items-center gap-3 px-4 text-left text-[13px] transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)]";
 
-/** A hand-rolled palette row (the ⌘⌥K switchers), active or not. */
+/** A palette row whose own `aria-selected` says it is the keyboard's (cmdk's
+ *  rows, the file finder's): sage at rest; selected, ivory with the inset
+ *  brass edge (`ACTIVE_ROW`), and its icon (`PALETTE_ICON`) brass. Variants on
+ *  the row, not a rule in styles.css: the components layer sits under the
+ *  utilities, so the row's own `text-octo-sage` would beat any rule there. */
+export const PALETTE_ROW = `group/palette-row ${PALETTE_ROW_FRAME} text-octo-sage aria-selected:text-octo-ivory aria-selected:shadow-[inset_2px_0_0_var(--color-octo-brass)]`;
+
+/** A hand-rolled palette row (the ⌘⌥K switchers), active or not. One ink
+ *  each way, so no two colour utilities meet on one row. */
 export function paletteRowClass(active: boolean, extra = ""): string {
-  return `${PALETTE_ROW} ${extra} ${active ? `${ACTIVE_ROW} text-octo-ivory` : "hover:text-octo-ivory"}`;
+  return `${PALETTE_ROW_FRAME} ${extra} ${active ? `${ACTIVE_ROW} text-octo-ivory` : "text-octo-sage hover:text-octo-ivory"}`;
 }
 
-/** A palette row's leading icon: 15px, mute, brass on the active row. */
-export const PALETTE_ICON = "shrink-0 text-octo-mute";
+/** A `PALETTE_ROW` child that turns brass on the keyboard's row. */
+export const PALETTE_ICON_ON_SELECTED = "group-aria-selected/palette-row:text-octo-brass";
+
+/** A palette row's leading icon: 15px, mute, brass on the keyboard's row. */
+export const PALETTE_ICON = `shrink-0 text-octo-mute ${PALETTE_ICON_ON_SELECTED}`;
 
 /** A key binding at the end of a row: mono 10.5 on `panel-2`, the chip's
  *  look (a key binding is data). */

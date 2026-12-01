@@ -61,6 +61,7 @@ import {
   PALETTE_EMPTY,
   PALETTE_FRAME,
   PALETTE_ICON,
+  PALETTE_ICON_ON_SELECTED,
   PALETTE_INPUT,
   PALETTE_KBD,
   PALETTE_KEY,
@@ -693,7 +694,7 @@ function WorkspaceItem({
       <span
         aria-hidden
         data-palette-icon
-        className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-control bg-octo-panel-2 font-mono text-[11px] text-octo-mute"
+        className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-control bg-octo-panel-2 font-mono text-[11px] text-octo-mute ${PALETTE_ICON_ON_SELECTED}`}
       >
         {row.glyph}
       </span>

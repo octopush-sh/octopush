@@ -56,10 +56,6 @@ const RANK_SLICE_MS = 8;
 
 const INPUT_CLASS = PALETTE_INPUT;
 
-/** The keyboard-active file row: the palette's marker (an inset brass edge,
- *  ivory ink, no fill), as `.octo-palette` gives cmdk's rows. */
-const FILE_ROW_ACTIVE = "aria-selected:text-octo-ivory aria-selected:shadow-[inset_2px_0_0_var(--color-octo-brass)]";
-
 const LISTBOX_ID = "file-finder-results";
 const rowId = (i: number) => `file-finder-row-${i}`;
 
@@ -436,8 +432,8 @@ function FilesResults({
         aria-selected={i === selected}
         onMouseMove={() => i !== selected && onHover(i)}
         onClick={() => onSelect(path)}
-        // Same marker as cmdk rows (`.octo-palette` in styles.css).
-        className={`${PALETTE_ROW} absolute inset-x-0 gap-2 text-[12.5px] ${FILE_ROW_ACTIVE}`}
+        // `aria-selected` marks it as it marks cmdk's rows (`PALETTE_ROW`).
+        className={`${PALETTE_ROW} absolute inset-x-0 gap-2 text-[12.5px]`}
         style={{ top: LIST_PAD + i * ROW_HEIGHT, height: ROW_HEIGHT }}
       >
         <span className="truncate font-mono text-octo-ivory">{name}</span>

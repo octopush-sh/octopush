@@ -23,6 +23,8 @@ vi.mock("../lib/ipc", async (importOriginal) => ({
 import {
   DIALOG_SHEET,
   PALETTE_FRAME,
+  PALETTE_ICON,
+  PALETTE_ROW,
   SHEET_FRAME,
   SHEET_HEADLINE,
   paletteRowClass,
@@ -75,6 +77,26 @@ describe("the one frame (lib/sheetStyles.ts)", () => {
       expect(cls).not.toContain("font-serif");
     }
     expect(switcherRowClass(true)).toContain(ACTIVE_ROW);
+  });
+
+  // Ink utilities without a variant: two on one row and Tailwind's order, not
+  // the class list's, picks the winner.
+  const bareInks = (cls: string) => cls.split(/\s+/).filter((c) => /^text-octo-/.test(c));
+
+  it("gives a hand-rolled row one ink each way, so the keyboard's ivory can't lose to the rest's sage", () => {
+    expect(bareInks(paletteRowClass(true))).toEqual(["text-octo-ivory"]);
+    expect(bareInks(paletteRowClass(false))).toEqual(["text-octo-sage"]);
+    expect(bareInks(switcherRowClass(true))).toEqual(["text-octo-ivory"]);
+  });
+
+  it("marks an aria-selected row with variants on the row, which outrank its rest ink, and turns its icon brass", () => {
+    const row = PALETTE_ROW.split(/\s+/);
+    expect(row).toContain("text-octo-sage");
+    expect(row).toContain("aria-selected:text-octo-ivory");
+    expect(row).toContain(`aria-selected:${ACTIVE_ROW}`);
+    expect(row).toContain("group/palette-row");
+    expect(bareInks(PALETTE_ROW)).toEqual(["text-octo-sage"]);
+    expect(PALETTE_ICON.split(/\s+/)).toContain("group-aria-selected/palette-row:text-octo-brass");
   });
 
   it("SheetHead names the sheet and closes it; SheetTitle is the serif headline; SheetFoot holds the keys", () => {
@@ -232,5 +254,25 @@ describe("the command palette", () => {
     }
     // The query line closes it with a named icon button.
     expect(screen.getByRole("button", { name: /^Close\s+Esc$/ })).toBeInTheDocument();
+  });
+
+  it("the keyboard's row carries the selected ink and edge on itself, and its icon the brass (#1352 review)", async () => {
+    await act(async () => {
+      render(<CommandPalette open onClose={vi.fn()} onNewSession={vi.fn()} onToggleTokens={vi.fn()} />);
+    });
+    const selected = document.querySelector<HTMLElement>('[cmdk-item][aria-selected="true"]');
+    expect(selected).not.toBeNull();
+    const cls = selected!.className.split(/\s+/);
+    expect(cls).toContain("aria-selected:text-octo-ivory");
+    expect(cls).toContain(`aria-selected:${ACTIVE_ROW}`);
+    expect(cls).toContain("group/palette-row");
+    const icon = selected!.querySelector<Element>("[data-palette-icon]")!;
+    expect(icon.getAttribute("class")).toContain("group-aria-selected/palette-row:text-octo-brass");
+    // No rule in styles.css's components layer marks the row any more: it
+    // lost to the row's own utilities.
+    // @ts-expect-error node:fs is untyped in this project
+    const fs = await import("node:fs");
+    const css = fs.readFileSync("src/styles.css", "utf8") as string;
+    expect(css).not.toMatch(/\[cmdk-item\]\[aria-selected/);
   });
 });
