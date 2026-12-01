@@ -4,7 +4,8 @@ kind: improvement
 area: app
 scenario: default
 steps:
-  - target: companion-chats-list
+  - open: mode/talk
+    target: companion-chats-list
     caption: Sections are split by space now, and the open chat is the one raised line.
     action: none
   - target: bar-companion-toggle

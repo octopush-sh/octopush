@@ -141,8 +141,16 @@
   /* The shell's two bars: the window bar and the status bar (spec §4.1). */
   --bar-h:    44px;
   --status-h: 24px;
-  /* The window bar's left track never goes under this (`.octo-bar-grid`). */
-  --bar-left-floor: 464px;
+  /* The window bar's left track never goes under this (`.octo-bar-grid`).
+     The bar measures the real floor and sets it on the grid
+     (`lib/barFloor.ts`); this is the fallback before that, the worst case
+     after the ladder: a ticket, a test mission, a long name at 12ch and a
+     PR whose checks fail, at ≤ 1599px. */
+  --bar-left-floor: 420px;
+  /* The branch fact's icon box: the least the fact takes, value shed. */
+  --bar-fact-min: 32px;
+  /* The most the project takes in the bar before it truncates. */
+  --bar-project-max: 168px;
 
   /* Solid traversed-connector ink (no gradients — lines are solid or hairline). */
   --brass-line:     rgba(212, 165, 116, 0.55);
@@ -682,8 +690,8 @@
    its ladder reads the window's width — the bar spans it. As it narrows it
    sheds, every step animating its width instead of unmounting (§6/§9):
 
-     always    the project shrinks with the name, which keeps 12ch
-     ≤ 1599px  the project (the status bar names it)
+     ≤ 1599px  the project (the status bar names it) and the ticket key
+               (the chip is its icon; the key is in its name and title)
      ≤ 1439px  the mode's status tail, the word "unstaged" and the PR number
      ≤ 1340px  the branch value, down to its icon (the branch stays in the
                fact's title and its popover)
@@ -691,12 +699,21 @@
                action → its icon (its name and title keep the label)
      floor     the name (12ch), the sandbox, the branch icon, the tree count,
                the PR and CI glyphs, the four mode icons, the fleet chip and
-               the mode's action. The left track never goes under
-               `--bar-left-floor`; when the centred share is smaller, the
-               switcher moves off centre instead (below about 1220px with the
-               mode labels, 1110px without). Measured from 960px to 1728px
-               with a long project, a long name, a test mission and a PR
-               whose checks fail.
+               the mode's action.
+
+   Those widths are caps. The bar also measures its left track
+   (`lib/barFloor.ts`, from WindowBar): it sets the track's real floor
+   (`--bar-left-floor`, everything optional left out), so the switcher stays
+   at the centre whenever the centred share holds that floor and moves off
+   centre only as far as the floor needs; and the room left above the floor
+   sheds the optional atoms (`data-bar-optional`) earlier, in the same order:
+   the project, the ticket key, the word "unstaged" and the PR number, then
+   the branch value, which is kept only while it stays readable: 8ch, or
+   its pinned 12-character tail, a head character and the ellipsis once it
+   is split
+   (`data-shed-<atom>` on the grid). Checked from 960px to 1728px over a
+   ticket or none, a mission or none, a PR passing, failing or none, and
+   short or long names.
 
    Nothing is deleted at any rung: the tail keeps its reading in its title,
    the branch is one hover or Tab away, a shed mode label is the segment's
@@ -745,28 +762,58 @@
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
 /* The branch value: the cluster's second elastic atom, after the name. A px
-   cap, never a percentage (E1, trap 2), so a long branch elides inside it. */
+   cap, never a percentage (E1, trap 2), so a long branch elides inside it.
+   Shed, its negative margin eats the gap beside the icon, so the fact is
+   its 32px icon box. */
 .octo-bar-branch {
   display: inline-flex; min-width: 0; flex: 0 1 auto; max-width: 240px;
   opacity: 1; visibility: visible;
   transition: max-width var(--dur-standard) var(--ease-octo),
               opacity var(--dur-quick) var(--ease-octo),
+              margin-left var(--dur-standard) var(--ease-octo),
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
-/* The project, before the name: it shrinks with the name but has no floor,
-   while the name keeps 12ch, so the name never loses to it. It goes at
-   1599px — below that, beside a full cluster, it would be cut to a letter
-   or two — and the status bar names it at every width. */
-.octo-bar-rung.octo-bar-project { flex: 0 1 auto; max-width: 168px; }
+.octo-bar-grid[data-shed-branch] .octo-bar-branch {
+  max-width: 0; opacity: 0; margin-left: -6px; visibility: hidden; --demote-vis-delay: var(--dur-standard);
+}
+/* The branch value's readable minimum, measured by the bar: never seen,
+   out of flow. */
+.octo-bar-branch-probe {
+  position: absolute; top: 0; left: 0; visibility: hidden; pointer-events: none; white-space: pre;
+}
+/* The project, before the name: whole (up to its cap, then truncated) or
+   gone, never cut to a letter or two. It goes at 1599px, or earlier when the
+   measured room can't hold it, and the status bar names it at every width.
+   The ticket key goes at 1599px too: the chip is its icon then. */
+.octo-bar-rung.octo-bar-project { max-width: var(--bar-project-max); }
+.octo-bar-grid[data-shed-project] .octo-bar-rung.octo-bar-project {
+  max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard);
+}
+/* A rung inside a chip or a button eats the gap before it when it goes, so
+   the chip closes up around what is left and the measured floor is exact. */
+.octo-bar-ticket-key, .octo-bar-pr-number { --rung-gap: 4px; }
+.octo-bar-unstaged { --rung-gap: 6px; }
+.octo-bar-rung.octo-bar-ticket-key,
+.octo-bar-rung.octo-bar-rung-1439 {
+  transition: max-width var(--dur-standard) var(--ease-octo),
+              opacity var(--dur-quick) var(--ease-octo),
+              margin-left var(--dur-standard) var(--ease-octo),
+              visibility 0s linear var(--demote-vis-delay, 0s);
+}
+.octo-bar-grid[data-shed-ticket] .octo-bar-rung.octo-bar-ticket-key,
+.octo-bar-grid[data-shed-meta] .octo-bar-rung.octo-bar-rung-1439 {
+  max-width: 0; opacity: 0; margin-left: calc(-1 * var(--rung-gap, 0px)); visibility: hidden; --demote-vis-delay: var(--dur-standard);
+}
 @container octo-bar (max-width: 1599px) {
-  .octo-bar-rung.octo-bar-project { max-width: 0; opacity: 0; margin-left: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+  .octo-bar-rung.octo-bar-project { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+  .octo-bar-rung.octo-bar-ticket-key { max-width: 0; opacity: 0; margin-left: calc(-1 * var(--rung-gap, 0px)); visibility: hidden; --demote-vis-delay: var(--dur-standard); }
 }
 @container octo-bar (max-width: 1439px) {
   .octo-bar-tail { flex: 0 0 0; max-width: 0; opacity: 0; overflow: hidden; visibility: hidden; --demote-vis-delay: var(--dur-quick); }
-  .octo-bar-rung.octo-bar-rung-1439 { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+  .octo-bar-rung.octo-bar-rung-1439 { max-width: 0; opacity: 0; margin-left: calc(-1 * var(--rung-gap, 0px)); visibility: hidden; --demote-vis-delay: var(--dur-standard); }
 }
 @container octo-bar (max-width: 1340px) {
-  .octo-bar-branch { max-width: 0; opacity: 0; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
+  .octo-bar-branch { max-width: 0; opacity: 0; margin-left: -6px; visibility: hidden; --demote-vis-delay: var(--dur-standard); }
 }
 /* The mode's action's label: a rung inside a button, whose negative margin
    eats the button's icon gap when it goes (≤ 1180px). */
@@ -950,8 +997,14 @@
    nothing and the wash stays the size of the text. No percentage `max-width`
    anywhere in this chain (E1, trap 2). */
 /* Never under the fact's icon box (32px): the value gives way, never the
-   icon, so the chips after it can't cover it (#1354 review). */
-.octo-prov { display: inline-flex; min-width: 32px; }
+   icon, so the chips after it can't cover it (#1354 review). While the bar
+   keeps the value, the fact's floor adds the value's readable minimum
+   (`--bar-branch-need`, measured), so flex takes the rest from the name and
+   never squeezes the value into a stub. */
+.octo-prov { display: inline-flex; min-width: calc(var(--bar-fact-min) + var(--bar-branch-need, 0px)); }
+@container octo-bar (max-width: 1340px) {
+  .octo-prov { min-width: var(--bar-fact-min); }
+}
 .octo-prov-pop {
   position: absolute; top: calc(100% + 6px); left: 0; z-index: 30;
   width: max-content; min-width: 260px; max-width: min(420px, 100%);

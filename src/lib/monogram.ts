@@ -40,6 +40,17 @@ export const TINTS: Record<TintName, { accent: string; bg: string }> = {
  *  `--tint-mark-<name>`, solved per theme (`themeStore`, `solveMarkInk`). */
 export const PALE_TINTS: readonly TintName[] = ["smoke", "bone"];
 
+/** A stored tint as a `TintName`, or null for none or one this build doesn't
+ *  know. The project Customize menu starts from it: the backend's tint first,
+ *  else the legacy localStorage one (#1352). */
+export function storedTint(...candidates: Array<string | null | undefined>): TintName | null {
+  for (const c of candidates) {
+    if (c && (TINT_NAMES as string[]).includes(c)) return c as TintName;
+    if (c) return null;
+  }
+  return null;
+}
+
 export function resolveMonogram(ws: Workspace): MonogramConfig {
   // One resolution for every surface (rail, collapsed rail, ⌘K, customize):
   // a stored glyph is honoured only if it normalizes to a real capital-form

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 // Companion reads the crew focus from the chat store, whose module-level
 // listeners need the Tauri event bridge stubbed under jsdom.
 vi.mock("@tauri-apps/api/event", () => ({
@@ -17,6 +17,16 @@ vi.mock("./CompanionFileTree",  () => ({ CompanionFileTree:  () => <div data-tes
 vi.mock("./review/AiReviewPanel", () => ({ AiReviewPanel: () => <div data-testid="ai-review" /> }));
 vi.mock("./WorkContextPanel",   () => ({ WorkContextPanel:   () => <div data-testid="backlog" /> }));
 vi.mock("./ElsewhereFooter",    () => ({ ElsewhereFooter:    () => <div data-testid="else" />  }));
+vi.mock("./CompanionRuns",      () => ({ CompanionRuns:      () => <div data-testid="runs" />  }));
+vi.mock("./CompanionReview",    () => ({ CompanionReview:    () => <div data-testid="review" /> }));
+// The mission foot reads the mission's Logbook slice: a mission with work.
+vi.mock("../hooks/useMissionLogbook", () => ({
+  useMissionLogbook: () => ({
+    missionId: "m1",
+    loaded: true,
+    row: { missionId: "m1", hoursSecs: 7800, costUsd: 3.93, savingsUsd: 1.1, runsCount: 1, messagesCount: 2 },
+  }),
+}));
 
 // Base props with a workspace whose branch encodes a Jira key so
 // resolveJiraProjectKey returns a non-null value → the Jira block renders.
@@ -117,5 +127,30 @@ describe("Companion chrome (Atelier, refined, #1352)", () => {
   it("casts 'Make it a project' as the ceremonial CTA", () => {
     render(<Companion mode="talk" {...baseProps} onMakeProject={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Make it a project" })).toHaveAttribute("data-variant", "ceremonial");
+  });
+});
+
+describe("Companion · the mission foot (#1352)", () => {
+  for (const mode of ["talk", "run", "review", "direct"] as const) {
+    it(`pins the foot in ${mode}, outside the scrolling sections, and opens the Logbook from it`, () => {
+      const onOpenLogbook = vi.fn();
+      render(<Companion mode={mode} {...baseProps} onOpenLogbook={onOpenLogbook} />);
+      const foot = screen.getByTestId("companion-foot");
+      expect(foot).toHaveTextContent("Worked 2h 10m");
+      expect(foot).toHaveTextContent("$3.93");
+      // A sibling of the scrolling body, after it: it stays put while the
+      // sections scroll.
+      const body = screen.getByTestId("companion-body");
+      expect(body).not.toContainElement(foot);
+      expect(foot.parentElement).toBe(screen.getByRole("complementary", { name: "Companion" }));
+      expect(body.compareDocumentPosition(foot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      fireEvent.click(foot);
+      expect(onOpenLogbook).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it("draws no foot without a workspace", () => {
+    render(<Companion mode="talk" {...baseProps} workspaceId={null} />);
+    expect(screen.queryByTestId("companion-foot")).toBeNull();
   });
 });

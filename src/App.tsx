@@ -60,6 +60,7 @@ import { ToastContainer, pushToast } from "./components/Toasts";
 import { UpgradeSheet } from "./components/UpgradeSheet";
 import { HistorySheet } from "./components/HistorySheet";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { CompanionDock } from "./components/CompanionDock";
 import { useHistoryStore } from "./stores/historyStore";
 import { useUpgradeStore } from "./stores/upgradeStore";
 import { useWhatsNewStore } from "./stores/whatsNewStore";
@@ -121,7 +122,8 @@ import { deriveChatTitle, deriveChatMeta, formatRelTime, isPlaceholderTitle } fr
 import { titleFailureToast } from "./lib/chatTitleGen";
 import type { ModelWithProvider } from "./lib/types";
 import type { SettingsTab } from "./lib/settingsTabs";
-import { resolveMonogram } from "./lib/monogram";
+import { resolveMonogram, storedTint } from "./lib/monogram";
+import { saveProjectCustomization } from "./lib/projectCustomization";
 import { type WorkspaceMode } from "./lib/modes";
 import { useGlobalShortcuts, type ShortcutContext } from "./hooks/useGlobalShortcuts";
 import { useCompanionFold } from "./hooks/useCompanionFold";
@@ -937,8 +939,9 @@ function App() {
   const panesFold = (activeMode === "run" && runPaneCount > 1) || (activeMode === "talk" && talkSeatOpen);
   const companionFold = useCompanionFold(panesFold, isCompanionCollapsed, setIsCompanionCollapsed);
   const companionCollapsed = companionFold.collapsed;
-  // A mode switch that glides the Companion to or from its strip holds every
-  // PTY's size until the glide ends: one resize per visible session.
+  // A mode switch that glides the Companion away or back (it folds to no width
+  // since #1352) holds every PTY's size until the glide ends: one resize per
+  // visible session.
   const companionStrip = isCompanionCollapsed || panesFold;
   const companionRef = useRef<HTMLDivElement>(null);
   const onCompanionGlideEnd = useFoldSettle(activeMode, companionStrip, {
@@ -2366,7 +2369,10 @@ function App() {
   );
 
   // ── Project customized handler ──
-  const handleProjectCustomized = async (name: string, tint: string) => {
+  // `tint` is null for No tint: `saveProjectCustomization` then clears the
+  // stored tint with its own command, so the hexagon goes back to mute ink
+  // (#1352).
+  const handleProjectCustomized = async (name: string, tint: TintName | null) => {
     if (!customizingProjectId) return;
     try {
       // Update localStorage
@@ -2378,7 +2384,7 @@ function App() {
       setProjectCustomizationsVersion((v) => v + 1);
 
       // Durably persist to the backend too (survives a localStorage clear).
-      await ipc.updateProjectCustomization(customizingProjectId, name, tint);
+      await saveProjectCustomization(customizingProjectId, name, tint);
       // Refresh recentProjects so name-derived surfaces (archive modal title,
       // context menus) reflect the new name immediately.
       await loadRecentProjects();
@@ -3007,45 +3013,25 @@ function App() {
 
       {/* RIGHT RAIL — the Companion, always mounted. When there's no active
           workspace the panel just shows empty/default data; the structure is
-          preserved. It is a SIBLING of the WorkspaceRail, not a child of
-          <main>: full height between the window bar and the status bar, flush
-          to the window's right edge, carrying a single `border-l` hairline —
-          the mirror of the rail's `border-r`. The mode switcher and the
-          Companion's toggle live in the window bar. Resizable via the 4px handle on the left
-          edge: drag to widen/narrow, double-click to reset to default. */}
-      <div
+          preserved. The mode switcher and the Companion's toggle live in the
+          window bar. The dock (`CompanionDock`) holds its place, its resize
+          handle, its fold to no width and its float over split panes. */}
+      <CompanionDock
         ref={companionRef}
-        className="relative flex shrink-0 flex-col transition-all duration-[220ms]"
-        style={{
-          width: companionStrip ? COMPANION_COLLAPSED_WIDTH : companionWidth,
-        }}
-        onTransitionEnd={onCompanionGlideEnd}
+        folded={companionFold.collapsed}
+        width={companionStrip ? COMPANION_COLLAPSED_WIDTH : companionWidth}
+        over={companionFold.over}
+        floatWidth={companionWidth}
+        resizable={!isCompanionCollapsed && !panesFold}
+        resizing={companionResizing}
+        onResizeStart={startCompanionResize}
+        onResetWidth={resetCompanionWidth}
+        onGlideEnd={onCompanionGlideEnd}
       >
-          {/* The resize handle only makes sense when expanded in place. */}
-          {!isCompanionCollapsed && !panesFold && (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize Companion"
-              title="Drag to resize · Double-click to reset"
-              onMouseDown={startCompanionResize}
-              onDoubleClick={resetCompanionWidth}
-              className={`absolute left-0 top-0 bottom-0 z-10 w-[4px] cursor-col-resize transition-colors hover:bg-octo-brass ${
-                companionResizing ? "bg-octo-brass" : "bg-transparent"
-              }`}
-            />
-          )}
-          {/* Brought back while the panes are split, it floats over them
-              from the window's right edge instead of taking their width. */}
-          <div
-            className={
-              companionFold.over
-                ? "octo-fade-in absolute inset-y-0 right-0 z-30 flex flex-col shadow-[var(--lift-float)]"
-                : "flex min-h-0 flex-1 flex-col"
-            }
-            style={companionFold.over ? { width: companionWidth } : undefined}
-          >
-          <ErrorBoundary surface="Companion" resetKey={activeWorkspaceId} compact={companionFold.collapsed}>
+          {/* No compact form: folded, the Companion takes no width and its
+              dock clips and goes inert, so an error card from before the fold
+              can neither spill into the canvas nor take focus (#1352). */}
+          <ErrorBoundary surface="Companion" resetKey={activeWorkspaceId}>
           <Companion
             mode={activeMode}
             workspaceId={activeWorkspaceId}
@@ -3073,8 +3059,7 @@ function App() {
             }
         />
           </ErrorBoundary>
-          </div>
-      </div>
+      </CompanionDock>
       </div>
       <PerfMonitorBar
         workspacePath={activeWorkspace?.worktreePath ?? project?.path}
@@ -3440,7 +3425,10 @@ function App() {
             <div onClick={(e) => e.stopPropagation()} className="ml-14 mt-12 octo-modal-enter">
               <ProjectCustomizeMenu
                 currentName={customized.name || proj.name}
-                currentTint={customized.tint || "brass"}
+                // The project's stored tint (the backend's, else the legacy
+                // localStorage one), or null: no default hue, so saving only a
+                // rename never tints an untinted project (#1352).
+                currentTint={storedTint(proj.tint, customized.tint)}
                 onCustomized={(name, tint) => handleProjectCustomized(name, tint)}
                 onCancel={() => setShowProjectCustomizer(false)}
               />

@@ -11,7 +11,7 @@ steps:
     caption: The branch opens the mission card, with its base, ports, worktree and ticket.
     action: none
   - target: mode-switcher
-    caption: The modes sit at the window's centre. The arrow keys move between them.
+    caption: The modes sit at the window's centre whenever there's room. The arrow keys move between them.
     action: none
   - target: bar-new-chat
     caption: Each mode puts its action here, such as New chat in Talk.
