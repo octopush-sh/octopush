@@ -1312,7 +1312,7 @@ follow rules 1 and 2; new Companion work follows all three.
   (`SECTION_META`). A foldable section folds from its title; the chevron is at
   the line's right end, shown under the pointer, on focus and while folded.
 - **Rows** are 26px label/value pairs: a sans label in sage, a mono value in
-  ivory at the right (`ROW`, `ROW_VALUE`). A row that is a link is a quiet
+  ivory at the right (`ROW`). A row that is a link is a quiet
   full-width button, `panel-2` under the pointer (`ROW_BUTTON`); the current
   one of a list (the open chat, the viewed run) is the raised `panel` card
   with `--lift-soft` (`ROW_CURRENT`).

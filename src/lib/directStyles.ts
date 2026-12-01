@@ -16,9 +16,6 @@ import { FOCUS_RING } from "../components/controls/Button";
 export const DIRECT_CARD =
   "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
 
-/** A small card (the stage cards, the builder's nodes and palette): 10px. */
-export const DIRECT_SMALL_CARD = "rounded-pop border bg-octo-panel";
-
 /** The spec's icon button (§3.8: 28px, mute, `panel-2` under the pointer)
  *  for a native `<button>` that can be natively disabled (a hidden run
  *  control, a chevron at its scroll edge): no hover while off. `danger`

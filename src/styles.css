@@ -375,11 +375,6 @@
   to   { opacity: 1; }
 }
 
-@keyframes keyfade-tool {
-  from { opacity: 0; transform: translateX(-8px); }
-  to   { opacity: 1; transform: translateX(0); }
-}
-
 @keyframes namefade-in {
   from { opacity: 0; transform: translateY(2px); }
   to   { opacity: 1; transform: translateY(0); }
@@ -485,11 +480,6 @@
 
 .animate-keyfade-body {
   animation: keyfade-body var(--dur-standard) ease-out 220ms forwards;
-  opacity: 0;
-}
-
-.animate-keyfade-tool {
-  animation: keyfade-tool var(--dur-standard) ease-out 320ms forwards;
   opacity: 0;
 }
 
