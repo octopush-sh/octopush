@@ -130,7 +130,7 @@ import { useCompanionFold } from "./hooks/useCompanionFold";
 import { useFoldSettle } from "./hooks/useFoldSettle";
 import { NAVIGATE_EVENT, type NavigateDetail } from "./lib/tour/surfaces";
 import { diffStat, modeMetaLabel, reviewTailParts, runTailState } from "./lib/modeMeta";
-import { diffFileCount, isDiffTruncated, resolveReviewSource } from "./lib/reviewSource";
+import { diffFileCount, isDiffTruncated, resolveReviewSource, reviewErrorAfterThrow } from "./lib/reviewSource";
 import {
   gitStatusSig,
   NO_CHANGE_STATS,
@@ -1079,7 +1079,10 @@ function App() {
       } catch (e) {
         // Non-fatal; Review says it couldn't read the worktree (a path that
         // isn't a git repository, git timing out) rather than "nothing to review".
-        if (activeMode === "review") setReviewDiffError(String(e));
+        // A read the switch cancelled failed for the previous workspace: its
+        // error never reaches the new one.
+        const shown = reviewErrorAfterThrow(e, { cancelled, review: activeMode === "review" });
+        if (shown !== undefined) setReviewDiffError(shown);
       } finally {
         inFlight = false;
       }
