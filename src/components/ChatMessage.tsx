@@ -1,8 +1,6 @@
 import type { ReactNode } from "react";
 import { AUTO_MODEL } from "../lib/policy";
-import ReactMarkdown from "react-markdown";
-import { parseKeyPhrase } from "../lib/parseKeyPhrase";
-import { ChatMarkdown, REMARK_PLUGINS } from "./chat/ChatMarkdown";
+import { ChatMarkdown } from "./chat/ChatMarkdown";
 import { splitBySkillTokens } from "../lib/skillMentions";
 import { formatUsd } from "../lib/cost";
 import { tourId } from "../lib/tour/ids";
@@ -58,9 +56,9 @@ interface Props {
   /** The worktree's skill names: a user message's standalone `/name` tokens
    *  that match read as brass skill chips — the skills that rode with it. */
   skillNames?: string[];
-  /** The turn's actions. A user turn sets them in its header, between the
-   *  eyebrow and the time; an answer sets them last in its article (they
-   *  position themselves over its eyebrow line). */
+  /** The turn's actions. A user turn sets them in its header, before the
+   *  time; an answer sets them last in its article (they position
+   *  themselves over its model line). */
   actions?: ReactNode;
 }
 
@@ -101,7 +99,7 @@ export function ChatMessage({ message, onOpenInEditor, skillNames, actions }: Pr
       <div
         data-role="stopped"
         data-note={mode ? "mode" : undefined}
-        className="flex items-center justify-center gap-2 py-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute"
+        className="flex items-center justify-center gap-2 py-1 text-[12px] text-octo-mute"
       >
         <span aria-hidden>{mode ? "◐" : "◼"}</span>
         {content}
@@ -116,10 +114,11 @@ export function ChatMessage({ message, onOpenInEditor, skillNames, actions }: Pr
     // of overflowing. Deliberately NOT Markdown — a pasted log, stack trace or
     // snippet must not lose its `#`, `*`, `<tags>` or indented lines.
     //
-    // The turn sits on the panel surface, the one filled surface in the thread
-    // that isn't code, so the director's words read apart from the model's at
-    // a glance however long the conversation gets. Brass goes to "— You": the
-    // model's eyebrow and its tool rows stay mute.
+    // The ask (Atelier, refined, spec §4.3) is a `panel-2` block with a
+    // 12px corner, set to the right of the column, so the director's words
+    // read apart from the model's at a glance however long the conversation
+    // gets. Its header holds the turn's actions (on hover and focus) and the
+    // time it was sent; no eyebrow, the side says whose turn it is.
     const time = turnTime(message.createdAt);
     // An ask sent with `@` context reads as typed, its blocks as chips under
     // it; a row without a record of them renders exactly as it was sent.
@@ -130,21 +129,22 @@ export function ChatMessage({ message, onOpenInEditor, skillNames, actions }: Pr
         data-role="user"
         data-tour={tourId("talk-turn-ask")}
         aria-label={time ? `You, ${time}` : "You"}
-        className="octo-selectable rounded-md border border-octo-hairline bg-octo-panel px-4 pb-3 pt-2"
+        className="octo-selectable ml-auto w-fit max-w-[84%] rounded-card bg-octo-panel-2 px-[13px] pb-2.5 pt-1.5"
       >
-        <div className="mb-1 flex h-6 items-center gap-2">
-          <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">— You</span>
-          {actions && <div className="ml-auto flex items-center">{actions}</div>}
-          {time && (
-            <time
-              dateTime={message.createdAt ?? undefined}
-              title={turnTimeFull(message.createdAt)}
-              className={`${actions ? "" : "ml-auto "}octo-tabular font-mono text-[9px] tracking-[0.15em] text-octo-mute`}
-            >
-              {time}
-            </time>
-          )}
-        </div>
+        {(actions || time) && (
+          <div data-turn-header className="-mr-1.5 mb-0.5 flex h-6 items-center justify-end gap-2">
+            {actions && <div className="flex items-center">{actions}</div>}
+            {time && (
+              <time
+                dateTime={message.createdAt ?? undefined}
+                title={turnTimeFull(message.createdAt)}
+                className="octo-tabular mr-1.5 font-mono text-[10px] text-octo-mute"
+              >
+                {time}
+              </time>
+            )}
+          </div>
+        )}
         <div className="whitespace-pre-wrap break-words text-[14px] leading-[1.55] text-octo-ivory">
           {skillNames && skillNames.length > 0
             ? splitBySkillTokens(typed, skillNames).map((part, i) =>
@@ -169,61 +169,28 @@ export function ChatMessage({ message, onOpenInEditor, skillNames, actions }: Pr
     );
   }
 
-  // Assistant: parse key phrase + body, render eyebrow + lead + markdown body.
-  const { keyPhrase, body } = parseKeyPhrase(content);
-
-  // The model's eyebrow is meta, so it is mute: brass marks the director's
-  // turns, and the serif key phrase is the answer's moment.
+  // The answer (Atelier, refined, spec §4.3): flush on the canvas, sans
+  // 14/1.6 in ivory. The model that answered is a quiet mono line above it
+  // (data, so mono, and mute: brass is not spent on meta). The serif key
+  // phrase that used to lead it is retired: everything below the headline
+  // of a surface is sans.
   return (
     <article
       data-role="assistant"
       aria-label={modelDisplayName(model)}
-      className="octo-selectable relative flex flex-col gap-2"
+      className="octo-selectable relative flex flex-col gap-1.5"
     >
-      <div className="animate-keyfade-eyebrow font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-        — {modelDisplayName(model)}
+      <div data-answer-model className="animate-keyfade-eyebrow flex h-6 items-center font-mono text-[10.5px] text-octo-mute">
+        {modelDisplayName(model)}
       </div>
 
-      {keyPhrase && (
-        <div className="animate-keyfade-key">
-          {/* parseKeyPhrase only elevates plain prose and inline code; the
-              allow-list keeps any other element (a link, emphasis) out of the
-              serif line as its plain text, never as raw syntax. */}
-          <ReactMarkdown
-            remarkPlugins={REMARK_PLUGINS}
-            allowedElements={["p", "code"]}
-            unwrapDisallowed
-            components={{
-              code({ children }) {
-                return (
-                  <code className="font-mono not-italic text-octo-brass">
-                    {children}
-                  </code>
-                );
-              },
-              p({ children }) {
-                return (
-                  <p className="font-serif text-[20px] leading-[1.15] tracking-[-0.005em] text-octo-ivory">
-                    {children}
-                  </p>
-                );
-              },
-            }}
-          >
-            {keyPhrase}
-          </ReactMarkdown>
-        </div>
-      )}
-
-      {body && (
-        <div className="animate-keyfade-body text-[13px] leading-[1.6] text-octo-sage">
-          <ChatMarkdown text={body} onOpenInEditor={onOpenInEditor} />
-        </div>
-      )}
+      <div data-answer-body className="animate-keyfade-body text-[14px] leading-[1.6] text-octo-ivory">
+        <ChatMarkdown text={content} onOpenInEditor={onOpenInEditor} />
+      </div>
 
       {(inputTokens != null || outputTokens != null) && (
         <div
-          className="animate-keyfade-body font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute"
+          className="animate-keyfade-body font-mono text-[10.5px] text-octo-mute"
           title="Last prompt size · share of it served from the prompt cache · answer tokens · this turn's cost"
         >
           {usageFooter(message)}

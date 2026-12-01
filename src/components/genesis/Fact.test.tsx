@@ -76,3 +76,75 @@ describe("Fact (Atelier, refined, #1352)", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 });
+
+describe("Fact popover placement", () => {
+  /** jsdom lays nothing out: give the fact, the canvas and the popover boxes. */
+  function layout(popWidth: number) {
+    const rect = (left: number, width: number) =>
+      ({ left, right: left + width, top: 0, bottom: 0, width, height: 0, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const boxes = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      // The canvas that clips the popover spans 300–600px; the fact sits at 400px.
+      if (this.dataset.clip === "1") return rect(300, 300);
+      if (this.querySelector(':scope > [role="dialog"]')) return rect(400, 120);
+      return rect(0, 0);
+    });
+    // Layout widths ignore the entrance's scale; the popover measures by them.
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("role") === "dialog" ? popWidth : 0;
+    });
+    return () => {
+      boxes.mockRestore();
+      width.mockRestore();
+    };
+  }
+  const mountClipped = () =>
+    render(
+      <div data-clip="1" style={{ overflowX: "auto" }}>
+        <Fact {...base} open icon={Cpu} label="Model" keyless value="Claude Sonnet 5.5">
+          <p>models</p>
+        </Fact>
+      </div>,
+    );
+
+  it("slides its popover left, just enough, where the left-aligned one would be clipped", () => {
+    const restore = layout(292);
+    try {
+      mountClipped();
+      // 400 + 292 − (600 − 8) = 100 over; 400 − (300 + 8) = 92 of room: it slides 92.
+      expect(screen.getByRole("dialog", { name: "Model" }).style.left).toBe("-92px");
+    } finally {
+      restore();
+    }
+  });
+
+  it("caps a popover wider than the room to it", () => {
+    const restore = layout(352);
+    try {
+      mountClipped();
+      const pop = screen.getByRole("dialog", { name: "Model" });
+      // 300px of canvas less 8px a side.
+      expect(pop.style.maxWidth).toBe("284px");
+      expect(pop.style.left).toBe("-92px");
+    } finally {
+      restore();
+    }
+  });
+
+  it("closes when the focus leaves it, so only one popover is ever open", () => {
+    const onClose = vi.fn();
+    render(
+      <>
+        <Fact {...base} open onClose={onClose} icon={Cpu} label="Model" keyless value="Claude Sonnet 5.5">
+          <button type="button">inside</button>
+        </Fact>
+        <button type="button">elsewhere</button>
+      </>,
+    );
+    const inside = screen.getByRole("button", { name: "inside" });
+    inside.focus();
+    fireEvent.focusOut(inside, { relatedTarget: screen.getByRole("button", { name: "Model: Claude Sonnet 5.5" }) });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.focusOut(inside, { relatedTarget: screen.getByRole("button", { name: "elsewhere" }) });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

@@ -57,3 +57,11 @@ export const MENU_SEP = "h-px bg-octo-hairline";
 /** Muted eyebrow header naming the menu's subject (first row of the menu). */
 export const MENU_HEADER =
   "truncate px-3 pb-1 pt-1 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute";
+
+/** The keyboard-active row of a composer popover (`@`, `/`, `$`): an inset
+ *  2px brass edge on the panel ground, its text ivory where the other rows
+ *  are sage. The edge is the marker: brass on `panel` clears 3:1 in every
+ *  built-in theme (solarized-dark, the lowest, at 3.5), where a `panel-2`
+ *  fill on `panel` does not (about 1.05:1). No fill, so the edge always sits
+ *  on `panel`. */
+export const ACTIVE_ROW = "shadow-[inset_2px_0_0_var(--color-octo-brass)]";

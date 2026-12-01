@@ -456,7 +456,12 @@ describe("ChatView — renders tool cards in the DOM", () => {
     useChatStore.setState({ draftInsertByWs: {} });
     vi.mocked(ipcMock.sendChatMessage).mockClear();
     const { container } = render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
-    const starters = container.querySelector('[data-tour="talk-empty-starters"]') as HTMLElement;
+    // The empty state shows once the conversation has been read (#1352).
+    const starters = (await waitFor(() => {
+      const el = container.querySelector('[data-tour="talk-empty-starters"]');
+      expect(el).not.toBeNull();
+      return el;
+    })) as HTMLElement;
     expect(within(starters).getAllByRole("button").map((b) => b.textContent)).toEqual([
       "Review what changed",
       "Ask about a file",
@@ -479,11 +484,26 @@ describe("ChatView — renders tool cards in the DOM", () => {
     expect(ipcMock.sendChatMessage).not.toHaveBeenCalled();
   });
 
+  it("opens a conversation with a label and skeleton lines, the composer usable, then its content (#1352)", async () => {
+    let answer: (rows: unknown[]) => void = () => {};
+    listChatMessagesMock.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    const { container } = render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
+    const loading = await screen.findByTestId("talk-loading");
+    expect(loading).toHaveAttribute("aria-busy", "true");
+    expect(within(loading).getByText("Opening the conversation…")).toHaveClass("octo-label");
+    // Never the empty state's invitation while it reads.
+    expect(container.querySelector('[data-tour="talk-empty-starters"]')).toBeNull();
+    expect((container.querySelector('[data-tour="talk-composer-input"]') as HTMLTextAreaElement).disabled).toBe(false);
+    await act(async () => answer([]));
+    await waitFor(() => expect(screen.queryByTestId("talk-loading")).toBeNull());
+    expect(screen.getByRole("heading", { name: "Begin a conversation." })).toHaveClass("font-serif");
+  });
+
   it("the file starter opens the draft on an @", async () => {
     useChatStore.setState({ draftInsertByWs: {} });
     vi.mocked(ipcMock.sendChatMessage).mockClear();
     const { container } = render(<ChatView workspaceId="ws-1" workspacePath="/tmp" />);
-    fireEvent.click(screen.getByRole("button", { name: "Ask about a file" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ask about a file" }));
     const draft = container.querySelector('[data-tour="talk-composer-input"]') as HTMLTextAreaElement;
     await waitFor(() => expect(draft.value).toBe("@"));
     expect(ipcMock.sendChatMessage).not.toHaveBeenCalled();
@@ -966,6 +986,9 @@ describe("ChatView — budget error and override", () => {
   });
 
   const textarea = () => screen.getByPlaceholderText(/Ask anything/i) as HTMLTextAreaElement;
+  // Send is the ink Button (#1352): it can't be used while aria-disabled,
+  // and ignores clicks then.
+  const sendOff = () => screen.getByTitle("Send (Enter)").getAttribute("aria-disabled") === "true";
   const daily = (scopeType: "global" | "project" | "workspace", scopeId: string, limitUsd = 0.1) => ({
     scopeType, scopeId, period: "daily" as const, limitUsd, updatedAt: "",
   });
@@ -987,7 +1010,7 @@ describe("ChatView — budget error and override", () => {
     expect(screen.getByRole("button", { name: "Send this turn anyway" })).toBeTruthy();
     expect(screen.queryByText(/Budget cap reached/i)).toBeNull();
     expect(screen.queryByText(/The turn ended on an error/i)).toBeNull();
-    expect(screen.getByText(/Ask anything — Octopush will read files/i)).toBeTruthy();
+    expect(await screen.findByText("Octopush reads files, runs commands and writes changes inside this worktree.")).toBeTruthy();
   });
 
   it("a cap that isn't reached never blocks", async () => {
@@ -999,7 +1022,7 @@ describe("ChatView — budget error and override", () => {
     await act(async () => { await Promise.resolve(); });
     fireEvent.change(textarea(), { target: { value: "hello" } });
     expect(screen.queryByRole("status")).toBeNull();
-    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(false);
+    expect(sendOff()).toBe(false);
   });
 
   it("a refusal no longer blocks once its cap is raised, or the day rolls over", async () => {
@@ -1017,7 +1040,7 @@ describe("ChatView — budget error and override", () => {
     await act(async () => { await Promise.resolve(); });
     fireEvent.change(textarea(), { target: { value: "hello" } });
     expect(screen.queryByRole("status")).toBeNull();
-    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(false);
+    expect(sendOff()).toBe(false);
     unmount();
 
     // Refused yesterday at the same $0.10 cap; nothing spent today yet.
@@ -1027,7 +1050,7 @@ describe("ChatView — budget error and override", () => {
     await act(async () => { await Promise.resolve(); });
     fireEvent.change(textarea(), { target: { value: "hello" } });
     expect(screen.queryByRole("status")).toBeNull();
-    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(false);
+    expect(sendOff()).toBe(false);
   });
 
   it("Send this turn anyway sends the draft past the cap; Raise the cap opens Settings › Budgets", async () => {
@@ -1040,7 +1063,7 @@ describe("ChatView — budget error and override", () => {
     render(<ChatView workspaceId="ws-1" workspacePath="/tmp" onOpenBudgets={onOpenBudgets} />);
     await act(async () => { await Promise.resolve(); });
     fireEvent.change(textarea(), { target: { value: "one more" } });
-    expect((screen.getByTitle("Send (Enter)") as HTMLButtonElement).disabled).toBe(true);
+    expect(sendOff()).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "Raise the cap" }));
     expect(onOpenBudgets).toHaveBeenCalledTimes(1);
@@ -1132,9 +1155,11 @@ describe("ChatView — the error card names the failure and offers the next step
     expect(buttons.map((b) => b.textContent)).toEqual([action]);
     expect(buttons[0].getAttribute("data-tour")).toBe("talk-error-action");
     expect(buttons[0].getAttribute("title")).toBe(action);
+    // One ghost action (Atelier, refined, #1352): never brass.
+    expect(buttons[0]).toHaveAttribute("data-variant", "ghost");
     expect(buttons[0].className).toContain("border-octo-border-strong");
-    expect(buttons[0].className).toContain("hover:text-octo-ivory");
-    expect(buttons[0].className).not.toContain("hover:text-octo-brass");
+    expect(buttons[0].className).not.toContain("text-octo-brass");
+    expect(buttons[0].className).not.toContain("brass-ghost");
   });
 
   it("says how much of the turn is kept", async () => {
