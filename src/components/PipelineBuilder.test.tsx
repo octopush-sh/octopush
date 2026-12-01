@@ -233,6 +233,35 @@ describe("stage dock", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.getByTestId("stage-dock").getAttribute("data-open")).toBe("false");
   });
+
+  it("docks the inspector under the flow on a narrow builder, beside it on a wide one (#1352 sweep)", () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const at = (width: number) =>
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => width });
+    try {
+      // 960px with the rail and the Companion open leaves the builder ~350px.
+      at(350);
+      const { unmount } = render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+      fireEvent.click(screen.getByTestId("flow-node-select"));
+      const dock = screen.getByTestId("stage-dock");
+      expect(dock.parentElement).toHaveAttribute("data-stacked");
+      expect(dock.parentElement!.className).toContain("flex-col");
+      expect(dock.className).toContain("h-[48%]");
+      expect(dock.className).toContain("border-t");
+      expect(dock.className).not.toContain("w-[320px]");
+      expect(within(dock).getByLabelText("Stage name")).toBeTruthy();
+      unmount();
+
+      at(1100);
+      render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+      fireEvent.click(screen.getByTestId("flow-node-select"));
+      const wide = screen.getByTestId("stage-dock");
+      expect(wide.parentElement).not.toHaveAttribute("data-stacked");
+      expect(wide.className).toContain("w-[320px]");
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
+    }
+  });
 });
 
 describe("undo/redo", () => {
@@ -367,6 +396,22 @@ describe("Atelier, refined (#1352 PR 8)", () => {
     expect(save).toHaveAttribute("title", "Name the pipeline to save it");
     expect(save.parentElement!.lastElementChild).toBe(save);
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute("data-variant", "quiet");
+  });
+
+  it("an unnamed crew with a caution says both: why Save waits, then the caution (#1352 sweep)", () => {
+    render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+    // A second, unconnected stage is an orphan: a caution, not a blocker.
+    fireEvent.click(screen.getByText("Plan"));
+    const reason = screen.getByTestId("builder-save-reason");
+    expect(reason).toHaveTextContent("Name the pipeline to save it");
+    const readout = reason.parentElement!;
+    const caution = readout.querySelector(".text-octo-warning")!;
+    expect(caution.textContent).not.toBe("");
+    // The reason comes first, so truncation never hides it.
+    expect(reason.compareDocumentPosition(caution) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(readout.getAttribute("title")).toMatch(/^Name the pipeline to save it\n/);
+    fireEvent.change(screen.getByLabelText("Pipeline name"), { target: { value: "Mine" } });
+    expect(screen.queryByTestId("builder-save-reason")).toBeNull();
   });
 
   it("never reads ready while Save waits: an unnamed crew says why beside it", () => {

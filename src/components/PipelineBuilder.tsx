@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -76,6 +76,10 @@ interface Props {
   pipeline: PipelineWithStages | null;
   onClose: () => void;
 }
+
+/** Below this builder width the stage inspector docks under the flow, not
+ *  beside it: 320px of dock plus a usable graph. */
+export const STACK_DOCK_BELOW = 720;
 
 export function PipelineBuilder(props: Props) {
   // screenToFlowPosition / deleteElements need the provider context.
@@ -336,6 +340,27 @@ function BuilderInner({ pipeline, onClose }: Props) {
     if (selectedNode) setDockNode(selectedNode);
   }, [selectedNode]);
   const dockOpen = selectedNode !== null;
+  // A narrow builder (a 960px window with the rail and the Companion open
+  // leaves it about 350px) can't spare the dock's 320px beside the flow: the
+  // inspector would leave the graph a sliver. There it docks under the flow,
+  // full width, so the graph keeps its width and half the height (#1352
+  // sweep). Measured on the builder's row; 0 (not laid out, jsdom) keeps it
+  // beside.
+  const rowRef = useRef<HTMLDivElement>(null);
+  const [stacked, setStacked] = useState(false);
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row) return;
+    const measure = () => {
+      const w = row.clientWidth;
+      if (w > 0) setStacked(w < STACK_DOCK_BELOW);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(row);
+    return () => ro.disconnect();
+  }, []);
 
   // The crew report card (#983) of the saved pipeline, read once per open.
   const savedId = pipeline?.pipeline.id ?? null;
@@ -497,7 +522,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
         />
       </div>
 
-      <div className="flex min-h-0 flex-1">
+      <div ref={rowRef} data-stacked={stacked || undefined} className={`flex min-h-0 flex-1 ${stacked ? "flex-col" : ""}`}>
         <div ref={wrapperRef} className={`octo-flow relative min-h-0 flex-1 ${tidying ? "octo-flow--tidying" : ""}`} onDrop={onDrop} onDragOver={(e) => e.preventDefault()}>
           {/* The provider must wrap ReactFlow so the custom node components it
               renders can read validation / selection / the remove handler. */}
@@ -657,16 +682,18 @@ function BuilderInner({ pipeline, onClose }: Props) {
             // hover-color transition on the inspector's close button), which
             // can unmount the dock's content mid-close. Only react to the
             // dock's own width transition.
-            if (e.target === e.currentTarget && e.propertyName === "width" && !dockOpen) {
+            if (e.target === e.currentTarget && e.propertyName === (stacked ? "height" : "width") && !dockOpen) {
               setDockNode(null);
             }
           }}
-          className={`shrink-0 overflow-hidden border-l bg-octo-bg transition-[width,border-color] duration-[280ms] ease-[var(--ease-octo)] ${
-            dockOpen ? "w-[320px] border-octo-hairline-soft" : "w-0 border-transparent"
+          className={`shrink-0 overflow-hidden bg-octo-bg duration-[280ms] ease-[var(--ease-octo)] ${
+            stacked
+              ? `border-t transition-[height,border-color] ${dockOpen ? "h-[48%] border-octo-hairline-soft" : "h-0 border-transparent"}`
+              : `border-l transition-[width,border-color] ${dockOpen ? "w-[320px] border-octo-hairline-soft" : "w-0 border-transparent"}`
           }`}
         >
           {dockNode && (
-            <div className="h-full w-[320px]" inert={!dockOpen}>
+            <div className={stacked ? "h-full w-full" : "h-full w-[320px]"} inert={!dockOpen}>
               <StageInspector
                 key={dockNode.id}
                 node={dockNode}
@@ -687,9 +714,10 @@ function BuilderInner({ pipeline, onClose }: Props) {
           then Delete, Cancel and the one primary at the right edge. */}
       <div className="flex items-center gap-1.5 border-t border-octo-hairline-soft px-6 py-2.5">
         {/* Live validation read-out: the first blocker, else the first caution
-            (stated, not just counted), else the stage count and either "ready"
-            or, for an unnamed crew, why Save waits (the reason beside the
-            disabled button, spec §3.8; never "ready" while Save can't run). */}
+            (stated, not just counted; an unnamed crew's reason before it),
+            else the stage count and either "ready" or, for an unnamed crew,
+            why Save waits (the reason beside the disabled button, spec §3.8;
+            never "ready" while Save can't run). */}
         <div className="min-w-0 flex-1 truncate text-[12.5px]">
           {error ? (
             <span className="text-octo-rouge">{error}</span>
@@ -698,9 +726,23 @@ function BuilderInner({ pipeline, onClose }: Props) {
               {firstBlocking}
             </span>
           ) : warnCount > 0 ? (
-            <span className="text-octo-warning" title={validation.warnings.map((w) => w.message).join("\n")}>
-              {validation.warnings[0].message}
-              {warnCount > 1 ? ` (+${warnCount - 1} more)` : ""}
+            // An unnamed crew says why Save waits first, then the caution,
+            // so the reason beside the disabled button is never hidden by it.
+            <span
+              title={[...(unnamed ? [NAME_TO_SAVE] : []), ...validation.warnings.map((w) => w.message)].join("\n")}
+            >
+              {unnamed && (
+                <>
+                  <span className="text-octo-sage" data-testid="builder-save-reason">
+                    {NAME_TO_SAVE}
+                  </span>
+                  <span className="text-octo-mute"> · </span>
+                </>
+              )}
+              <span className="text-octo-warning">
+                {validation.warnings[0].message}
+                {warnCount > 1 ? ` (+${warnCount - 1} more)` : ""}
+              </span>
             </span>
           ) : (
             <span>
