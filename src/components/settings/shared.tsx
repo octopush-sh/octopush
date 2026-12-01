@@ -87,6 +87,15 @@ export const ROW_HELP = "mt-0.5 text-[12px] leading-[1.5] text-octo-sage";
 export const ROW_INPUT =
   "rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-1.5 text-[12.5px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
 
+/** A Settings dialog (add a provider, a model, a budget): the sheet's frame
+ *  (`panel`, `border`, 14px, `--lift-float`) at a small width. */
+export const DIALOG_FRAME =
+  "w-[400px] rounded-sheet border border-octo-border bg-octo-panel p-5 shadow-[var(--lift-float)]";
+/** A field's name over it: sans 12.5/500 (a label is not data). */
+export const DIALOG_LABEL = "mb-1.5 text-[12.5px] font-medium text-octo-ivory";
+/** A dialog's field: full width, `border-strong`, brass while focused. */
+export const DIALOG_FIELD = `h-8 w-full ${ROW_INPUT} font-mono text-[12px]`;
+
 /** One setting: its title and help at the left, its control at the right,
  *  and anything that belongs under it (a revealed stepper, a field). */
 export function SettingRow({
@@ -318,18 +327,10 @@ export function Stat({
   testId?: string;
 }) {
   return (
-    <div
-      className="rounded-md border border-octo-hairline bg-octo-panel px-3 py-3"
-      title={title}
-      data-testid={testId}
-    >
-      <div className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
-        {label}
-      </div>
-      <div className="octo-tabular mt-1.5 font-serif text-[18px] tracking-[-0.005em] text-octo-ivory">
-        {value}
-      </div>
-      {note && <div className="mt-1 font-mono text-[10px] text-octo-mute">{note}</div>}
+    <div className={`${SETTINGS_CARD} px-3.5 py-3`} title={title} data-testid={testId}>
+      <div className="octo-label">{label}</div>
+      <div className="octo-tabular mt-1.5 font-mono text-[18px] text-octo-ivory">{value}</div>
+      {note && <div className="octo-tabular mt-1 font-mono text-[11px] text-octo-mute">{note}</div>}
     </div>
   );
 }

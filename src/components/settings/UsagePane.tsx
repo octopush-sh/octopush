@@ -8,7 +8,7 @@
 // from live theme tokens (useChartColors) so they follow the active theme.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
-import { Plus, RefreshCw, X } from "lucide-react";
+import { Download, Plus, RefreshCw, X } from "lucide-react";
 import { ipc } from "../../lib/ipc";
 import type { ManagedModelPricing } from "../../lib/ipc";
 import { useBudgetsStore } from "../../stores/budgetsStore";
@@ -21,12 +21,13 @@ import { ManagedPricingNote } from "./ManagedPricingNote";
 import { US_ONLY_INFERENCE_NOTE } from "../../lib/cost";
 import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
-import { IconButton } from "../controls/IconButton";
+import { Button, FOCUS_RING, IconAction, buttonClass } from "../controls/Button";
 import { pushToast } from "../Toasts";
 import { formatUsd, modelCostCell } from "../../lib/cost";
 import { prefersReducedMotion } from "../../lib/motion";
 import {
-  PaneHeader, SectionTitle, Segments, Stat, Row, formatTokens, formatRelative, usd, useChartColors,
+  DIALOG_FIELD, DIALOG_FRAME, DIALOG_LABEL, PaneHeader, ROW_INPUT, ROW_PAD, ROW_TITLE, SectionTitle, Segments, SettingRow,
+  SettingsCard, Stat, Row, formatTokens, formatRelative, usd, useChartColors,
   type ChartColors,
 } from "./shared";
 
@@ -72,27 +73,35 @@ function surfaceColor(surface: string, chart: ChartColors): string {
 // The boxes and line classes the figures render into. UsageSkeleton draws
 // its placeholders with the same strings, so each slot is the same height
 // as what replaces it and the two cannot drift apart.
-const HEADLINE = "mt-6 grid grid-cols-2 gap-3 md:grid-cols-4";
-const SECTION = "mt-8";
-const MODE_GRID = "grid grid-cols-2 gap-3 md:grid-cols-4";
-const CARD_SHELL = "rounded-md border px-3 py-3 text-left";
-const CARD_LABEL = "flex items-center gap-2 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute";
-const CARD_VALUE = "octo-tabular mt-1.5 font-serif text-[18px] tracking-[-0.005em] text-octo-ivory";
+// The page's shells (Atelier, refined, #1352, spec §4.8): stats are cards,
+// lists are cards of rows split by the soft hairline, labels are sans and
+// figures mono. The skeleton is built from these same strings.
+const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
+const HEADLINE = "mt-5 grid grid-cols-2 gap-2.5 md:grid-cols-4";
+const SECTION = "mt-[22px]";
+const MODE_GRID = "grid grid-cols-2 gap-2.5 md:grid-cols-4";
+const CARD_SHELL = "rounded-card border px-3.5 py-3 text-left shadow-[var(--lift-soft)]";
+const CARD_LABEL = "octo-label flex items-center gap-2";
+const CARD_VALUE = "octo-tabular mt-1.5 font-mono text-[18px] text-octo-ivory";
 const CARD_SHARE = "mt-2 h-[2px] rounded-sm";
-const CARD_META = "octo-tabular mt-2 font-mono text-[10px] text-octo-mute";
-const TREND_PANEL = "h-40 rounded-md border border-octo-hairline bg-octo-panel p-3";
-const SOURCES_HEAD = "mb-3 flex items-center justify-between gap-4";
-const LIST = "space-y-1.5";
-const ROW_SHELL = "rounded-md border border-octo-hairline bg-octo-panel px-3 py-2";
+const CARD_META = "octo-tabular mt-2 font-mono text-[11px] text-octo-mute";
+const TREND_PANEL = `h-40 p-3 ${CARD}`;
+const SOURCES_HEAD = "flex items-start justify-between gap-4";
+const LIST = `divide-y divide-octo-hairline-soft ${CARD}`;
+const ROW_SHELL = "px-3.5 py-2.5";
 const ROW_LINE = "flex items-baseline gap-3";
-const ROW_NAME = "min-w-0 flex-1 truncate font-serif text-[13px] text-octo-ivory";
-const ROW_META = "octo-tabular shrink-0 font-mono text-[10px] text-octo-mute";
-const ROW_COST = "octo-tabular w-16 shrink-0 text-right font-mono text-[11px]";
-const SOURCE_KIND = "mt-0.5 flex items-baseline gap-2 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute";
+const ROW_NAME = "min-w-0 flex-1 truncate text-[13px] font-medium text-octo-ivory";
+const ROW_META = "octo-tabular shrink-0 font-mono text-[11px] text-octo-mute";
+const ROW_COST = "octo-tabular w-16 shrink-0 text-right font-mono text-[12px]";
+const SOURCE_KIND = "mt-0.5 flex items-baseline gap-2 text-[12px] text-octo-mute";
 const SOURCE_BAR = "mt-1.5 flex h-[3px] overflow-hidden rounded-sm";
 const MODEL_SHARE = "mt-1.5 h-[2px] rounded-sm";
-const TOKENS_PANEL = "space-y-1.5 rounded-md border border-octo-hairline bg-octo-panel px-4 py-3 text-[12px]";
-const TOKENS_NOTE_CLASS = "mt-2 text-[11px] leading-[1.55] text-octo-mute";
+const TOKENS_PANEL = `space-y-1.5 px-3.5 py-3 text-[12.5px] ${CARD}`;
+const TOKENS_NOTE_CLASS = "mt-2 text-[12px] leading-[1.5] text-octo-mute";
+/** A quiet sans text link inside a sentence (Price them now). */
+const INLINE_LINK = `rounded-control text-[12.5px] font-medium text-octo-ivory underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:underline disabled:opacity-50 ${FOCUS_RING}`;
+/** A date field in the period bar. */
+const DATE_FIELD = `h-7 ${ROW_INPUT} py-0 font-mono text-[11.5px]`;
 const TOKENS_NOTE =
   "Cache hit is cache read over all prompt tokens (input + cache read + cache write). A write is a miss: it is billed at a premium and only pays off when a later call reads it.";
 const TOKEN_ROWS = ["Input, uncached", "Cache read", "Cache write", "Output"];
@@ -360,7 +369,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
     <>
       <PaneHeader
         title="Usage"
-        lead="Every billed call, by mode, model and workspace. Refreshes every 10 seconds."
+        lead="What was spent, what was saved, and the caps. Every billed call, by mode, model and workspace; it refreshes every 10 seconds."
       />
 
       {/* ── Period · mode ── */}
@@ -368,23 +377,23 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
         <Segments ariaLabel="Period" testId="usage-period" value={period} options={PERIODS} onChange={setPeriod} />
         {period === "custom" && (
           <div className="octo-fade-in flex items-center gap-2">
-            <label htmlFor="usage-from" className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">From</label>
+            <label htmlFor="usage-from" className="text-[12px] text-octo-sage">From</label>
             <input
               id="usage-from"
               type="date"
               value={custom.from}
               max={custom.to}
               onChange={(e) => setCustom((c) => ({ ...c, from: e.target.value }))}
-              className="rounded border border-octo-border-strong bg-octo-onyx px-2 py-1 font-mono text-[11px] text-octo-ivory outline-none focus:border-octo-brass"
+              className={DATE_FIELD}
             />
-            <label htmlFor="usage-to" className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">To</label>
+            <label htmlFor="usage-to" className="text-[12px] text-octo-sage">To</label>
             <input
               id="usage-to"
               type="date"
               value={custom.to}
               min={custom.from}
               onChange={(e) => setCustom((c) => ({ ...c, to: e.target.value }))}
-              className="rounded border border-octo-border-strong bg-octo-onyx px-2 py-1 font-mono text-[11px] text-octo-ivory outline-none focus:border-octo-brass"
+              className={DATE_FIELD}
             />
           </div>
         )}
@@ -393,7 +402,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           role="status"
           data-testid="usage-reading"
           aria-hidden={!reading}
-          className="font-mono text-[10px] text-octo-mute transition-opacity duration-[220ms]"
+          className="font-mono text-[11px] text-octo-mute transition-opacity duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
           style={{ opacity: reading ? 1 : 0 }}
         >
           reading the ledger…
@@ -402,7 +411,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       </div>
 
       {currentError && (
-        <div data-testid="usage-error" className="mt-4 rounded-md border border-octo-hairline bg-octo-panel px-4 py-3 text-[12px] text-octo-rouge">
+        <div data-testid="usage-error" className={`mt-4 px-3.5 py-3 text-[12.5px] text-octo-rouge ${CARD}`}>
           {currentError}
         </div>
       )}
@@ -423,10 +432,10 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           {pricingStale && (
             <div
               data-testid="usage-pricing-stale"
-              className="mt-4 flex items-center gap-3 rounded-md border border-octo-hairline bg-octo-panel px-4 py-2.5"
+              className={`mt-4 flex items-center gap-3 px-3.5 py-2.5 ${CARD}`}
             >
               <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: "var(--color-octo-warning)" }} />
-              <span className="min-w-0 flex-1 text-[12px] text-octo-sage">
+              <span className="min-w-0 flex-1 text-[12.5px] text-octo-sage">
                 {pricingAge == null
                   ? "The pricing catalog has never been refreshed — costs use the built-in table."
                   : `The pricing catalog was refreshed ${pricingAge} days ago — costs may be off.`}
@@ -435,10 +444,9 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
                 type="button"
                 onClick={() => void handleRefreshPricing()}
                 disabled={refreshingPricing}
-                className="flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 font-serif text-[12px] text-octo-brass transition disabled:opacity-50"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+                className={buttonClass("ghost", refreshingPricing)}
               >
-                <RefreshCw size={11} className={refreshingPricing ? "animate-spin" : ""} />
+                <RefreshCw size={13} aria-hidden className={refreshingPricing ? "animate-spin" : ""} />
                 {refreshingPricing ? "Refreshing…" : "Refresh pricing"}
               </button>
             </div>
@@ -470,7 +478,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           </div>
 
           {report.unpricedCalls > 0 && (
-            <p className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[11px] text-octo-mute">
+            <p className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[12px] leading-[1.5] text-octo-mute">
               <span>
                 {report.unpricedCalls === 1 ? "1 call" : `${report.unpricedCalls} calls`} carried tokens but no price — a model the catalog did not know, or had no price for, when it ran, or an inference geography Octopush can't price yet. They are left out of the totals and of any savings, not counted as free.
               </span>
@@ -479,7 +487,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
                 onClick={handleReprice}
                 disabled={repricing}
                 title="Price those calls with the catalog as it stands now"
-                className="font-serif text-[12px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi disabled:opacity-50"
+                className={INLINE_LINK}
               >
                 {repricing ? "Re-pricing…" : "Price them now"}
               </button>
@@ -488,7 +496,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
 
           <ManagedPricingNote pricing={managedPricing} />
 
-          <p data-testid="usage-geo-note" className="mt-2 text-[11px] leading-[1.55] text-octo-mute">
+          <p data-testid="usage-geo-note" className="mt-2 text-[12px] leading-[1.5] text-octo-mute">
             {US_ONLY_INFERENCE_NOTE}
           </p>
 
@@ -496,7 +504,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           <div className={SECTION}>
             <SectionTitle>By mode</SectionTitle>
             {surfaces.length === 0 ? (
-              <div className="font-serif text-[12px] text-octo-mute">Nothing billed in this period.</div>
+              <div className="text-[12.5px] text-octo-mute">Nothing billed in this period.</div>
             ) : (
               <div className={MODE_GRID} data-testid="usage-by-mode">
                 {surfaces.map((s) => {
@@ -510,9 +518,9 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
                       title={active ? "Show every mode" : `Only ${SURFACE_LABEL[s.surface] ?? s.surface}`}
                       onClick={() => setMode(active ? "all" : (s.surface as UsageMode))}
                       data-shape="usage-mode-card"
-                      className={`octo-rise-in ${CARD_SHELL} transition-colors duration-[220ms]`}
+                      className={`octo-rise-in ${CARD_SHELL} transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:border-octo-border-strong ${FOCUS_RING}`}
                       style={{
-                        borderColor: active ? "var(--brass-dim)" : "var(--color-octo-hairline)",
+                        borderColor: active ? "var(--brass-dim)" : "var(--color-octo-hairline-soft)",
                         background: active ? "var(--brass-ghost)" : "var(--color-octo-panel)",
                       }}
                     >
@@ -521,7 +529,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
                         {SURFACE_LABEL[s.surface] ?? s.surface}
                       </div>
                       <div className={CARD_VALUE}>{usd(s.costUsd)}</div>
-                      <div className={CARD_SHARE} style={{ background: "var(--color-octo-hairline)" }} title={`${share.toFixed(0)}% of the period's cost`}>
+                      <div className={CARD_SHARE} style={{ background: "var(--color-octo-panel-2)" }} title={`${share.toFixed(0)}% of the period's cost`}>
                         <div className="h-full rounded-sm transition-[width] duration-[320ms]" style={{ width: `${share}%`, background: surfaceColor(s.surface, chart) }} />
                       </div>
                       <div className={CARD_META}>
@@ -577,7 +585,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
               <div className={SOURCES_HEAD}>
                 <SectionTitle>Where it went</SectionTitle>
                 {surfacesPresent.length > 1 && (
-                  <div className="mb-3 flex items-center gap-3 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
+                  <div className="mb-2 flex items-center gap-3 text-[12px] text-octo-sage">
                     {surfacesPresent.map((s) => (
                       <span key={s} className="flex items-center gap-1.5">
                         <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: surfaceColor(s, chart) }} />
@@ -618,7 +626,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
                           {cell.text}
                         </span>
                       </div>
-                      <div className={MODEL_SHARE} style={{ background: "var(--color-octo-hairline)" }} title={`${share.toFixed(0)}% of the period's cost`}>
+                      <div className={MODEL_SHARE} style={{ background: "var(--color-octo-panel-2)" }} title={`${share.toFixed(0)}% of the period's cost`}>
                         <div className="h-full rounded-sm transition-[width] duration-[320ms]" style={{ width: `${share}%`, background: "var(--color-octo-brass)" }} />
                       </div>
                     </li>
@@ -643,9 +651,9 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
           {gateway && <GatewaySection report={gateway} filtered={mode !== "all"} />}
 
           {breakdown && breakdown.localTokens > 0 && (
-            <div className="mt-8">
+            <div className={SECTION}>
               <SectionTitle>Cloud vs local</SectionTitle>
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-3 gap-2.5">
                 <Stat label="Cloud spend" value={usd(breakdown.cloudCostUsd)} />
                 <Stat label="Local volume" value={formatTokens(breakdown.localTokens)} />
                 <Stat label="Est. savings" value={`≈ ${usd(breakdown.estimatedLocalSavingsUsd)}`} title="Local tokens priced at the cheapest enabled cloud model." />
@@ -660,27 +668,29 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       <ClaudePlanCard />
 
       {/* ── Budgets ── (Talk's "Raise the cap" opens Settings here) */}
-      <div ref={budgetsRef} className="mt-8 scroll-mt-4">
+      <div ref={budgetsRef} className={`${SECTION} scroll-mt-4`}>
         <BudgetsSection budgets={budgets} spend={spend} onRefresh={refreshAllSpend} />
       </div>
 
       {/* ── Export ── */}
-      <div className="mt-8">
+      <div className={SECTION}>
         <SectionTitle>Export ledger</SectionTitle>
-        <div className="flex items-center gap-3 rounded-md border border-octo-hairline bg-octo-panel px-4 py-3">
-          <span className="min-w-0 flex-1 text-[12px] text-octo-sage">
-            Every billed call in the selected period, as CSV.
-          </span>
-          <button
-            type="button"
-            onClick={handleExport}
-            disabled={exporting}
-            className="rounded-md px-4 py-1.5 font-serif text-[13px] text-octo-brass transition disabled:opacity-50"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-          >
-            {exporting ? "Exporting…" : "Export CSV"}
-          </button>
-        </div>
+        <SettingsCard>
+          <SettingRow
+            title="Every billed call in the selected period, as CSV."
+            control={
+              <button
+                type="button"
+                onClick={handleExport}
+                disabled={exporting}
+                className={buttonClass("ghost", exporting)}
+              >
+                <Download size={13} aria-hidden />
+                {exporting ? "Exporting…" : "Export CSV"}
+              </button>
+            }
+          />
+        </SettingsCard>
       </div>
     </>
   );
@@ -694,8 +704,8 @@ function Ghost({ children }: { children: string }) {
   return <span className="select-none rounded-sm bg-octo-panel-2 text-transparent">{children}</span>;
 }
 
-const HAIRLINE_CARD = { borderColor: "var(--color-octo-hairline)", background: "var(--color-octo-panel)" };
-const HAIRLINE = { background: "var(--color-octo-hairline)" };
+const HAIRLINE_CARD = { borderColor: "var(--color-octo-hairline-soft)", background: "var(--color-octo-panel)" };
+const HAIRLINE = { background: "var(--color-octo-panel-2)" };
 
 /** The page's frame before the first answer, in the order and with the
  *  shells of a ledger with spend: the headline stats (real labels, figures
@@ -799,9 +809,9 @@ function SourceRow({ source, max, chart }: { source: SourceUsage; max: number; c
       </div>
       <div className={SOURCE_KIND}>
         <span>{kind}</span>
-        {!Number.isNaN(lastMs) && <span className="tracking-normal normal-case">· last {formatRelative(lastMs)}</span>}
+        {!Number.isNaN(lastMs) && <span>· last {formatRelative(lastMs)}</span>}
       </div>
-      <div className={SOURCE_BAR} style={{ width: `${width}%`, minWidth: source.costUsd > 0 ? 2 : 0, background: "var(--color-octo-hairline)" }}>
+      <div className={SOURCE_BAR} style={{ width: `${width}%`, minWidth: source.costUsd > 0 ? 2 : 0, background: "var(--color-octo-panel-2)" }}>
         {source.surfaces.map((s) => (
           <span
             key={s.surface}
@@ -876,24 +886,13 @@ function BudgetsSection({
   }
 
   return (
-    <div>
-      <div className="mb-3 flex items-center justify-between">
-        <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">Budgets</div>
-        <button
-          type="button"
-          onClick={() => setShowAdd(true)}
-          className="flex items-center gap-1.5 rounded-md px-2.5 py-1 font-serif text-[12px] text-octo-brass transition"
-          style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-        >
-          <Plus size={12} /> Add a budget
-        </button>
-      </div>
-
-      {budgets.length === 0 ? (
-        <div className="font-serif text-[12px] text-octo-mute">No budgets configured.</div>
-      ) : (
-        <div className="space-y-4">
-          {Object.entries(grouped).map(([groupKey, groupBudgets]) => {
+    <section>
+      <SectionTitle>Budgets</SectionTitle>
+      <SettingsCard>
+        {budgets.length === 0 ? (
+          <p className={`${ROW_PAD} text-[12.5px] text-octo-mute`}>No budgets configured.</p>
+        ) : (
+          Object.entries(grouped).map(([groupKey, groupBudgets]) => {
             const [scopeType, scopeId] = groupKey.split(":");
             const scopeLabel = scopeType === "global"
               ? "Global"
@@ -902,9 +901,9 @@ function BudgetsSection({
               : `Workspace · ${scopeId.slice(0, 8)}`;
 
             return (
-              <div key={groupKey}>
-                <div className="mb-1.5 font-serif text-[13px] text-octo-sage">{scopeLabel}</div>
-                <div className="space-y-1.5 rounded-md border border-octo-hairline bg-octo-panel px-3 py-2">
+              <div key={groupKey} className={ROW_PAD}>
+                <div className={`mb-2 ${ROW_TITLE}`}>{scopeLabel}</div>
+                <div className="space-y-2">
                   {groupBudgets.map((b) => {
                     const key = `${b.scopeType}:${b.scopeId}:${b.period}`;
                     const snap = spend[key] ?? { costUsd: 0, tokens: 0 };
@@ -938,18 +937,23 @@ function BudgetsSection({
                 </div>
               </div>
             );
-          })}
+          })
+        )}
+        <div className={`flex items-center ${ROW_PAD}`}>
+          <Button variant="ghost" icon={Plus} onClick={() => setShowAdd(true)} className="ml-auto">
+            Add a budget
+          </Button>
         </div>
-      )}
+      </SettingsCard>
 
       {/* Add budget modal */}
       {showAdd && (
         <ModalShell onClose={() => setShowAdd(false)} ariaLabel="Add budget">
-          <div className="w-[360px] rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-            <div className="mb-4 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">Add Budget</div>
+          <div className={`${DIALOG_FRAME} w-[360px]`}>
+            <h2 className="mb-4 text-[15px] font-semibold text-octo-ivory">Add a budget</h2>
             <div className="space-y-3">
               <div>
-                <label className="mb-1 block font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Scope</label>
+                <label className={`block ${DIALOG_LABEL}`}>Scope</label>
                 <Listbox
                   ariaLabel="Budget scope"
                   className="w-full"
@@ -964,7 +968,7 @@ function BudgetsSection({
               </div>
               {addState.scope !== "global" && (
                 <div>
-                  <label className="mb-1 block font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
+                  <label className={`block ${DIALOG_LABEL}`}>
                     {addState.scope === "workspace" ? "Workspace ID" : "Project ID"}
                   </label>
                   <input
@@ -972,12 +976,12 @@ function BudgetsSection({
                     value={addState.scopeId}
                     onChange={(e) => setAddState((s) => ({ ...s, scopeId: e.target.value }))}
                     placeholder={`Enter ${addState.scope} id`}
-                    className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                    className={DIALOG_FIELD}
                   />
                 </div>
               )}
               <div>
-                <label className="mb-1 block font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Period</label>
+                <label className={`block ${DIALOG_LABEL}`}>Period</label>
                 <Listbox
                   ariaLabel="Budget period"
                   className="w-full"
@@ -990,7 +994,7 @@ function BudgetsSection({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Limit (USD)</label>
+                <label className={`block ${DIALOG_LABEL}`}>Limit (USD)</label>
                 <input
                   type="number"
                   min="0"
@@ -998,32 +1002,27 @@ function BudgetsSection({
                   value={addState.limit}
                   onChange={(e) => setAddState((s) => ({ ...s, limit: e.target.value }))}
                   placeholder="5.00"
-                  className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                  className={DIALOG_FIELD}
                 />
               </div>
             </div>
-            <div className="mt-5 flex items-center gap-3">
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <Button variant="quiet" onClick={() => setShowAdd(false)}>
+                Cancel
+              </Button>
               <button
                 type="button"
                 onClick={handleSaveBudget}
                 disabled={saving || !addState.limit}
-                className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition disabled:opacity-50"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+                className={buttonClass("ink", saving || !addState.limit)}
               >
                 {saving ? "Saving…" : "Save budget"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowAdd(false)}
-                className="text-[12px] text-octo-mute transition hover:text-octo-sage"
-              >
-                Cancel
               </button>
             </div>
           </div>
         </ModalShell>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -1054,9 +1053,9 @@ function BudgetRow({
   }
 
   return (
-    <div className="flex flex-col gap-0.5">
-      <div className="flex items-center gap-2 text-[11px]">
-        <span className="w-14 shrink-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-2 text-[12px]">
+        <span className="w-16 shrink-0 text-octo-sage">
           {budget.period === "daily" ? "Daily" : "Monthly"}
         </span>
         {editing ? (
@@ -1072,26 +1071,26 @@ function BudgetRow({
               if (e.key === "Escape") setEditing(false);
             }}
             autoFocus
-            className="octo-tabular w-20 rounded border border-octo-brass bg-octo-onyx px-2 py-0.5 font-mono text-[11px] text-octo-ivory outline-none"
+            aria-label={`${budget.period === "daily" ? "Daily" : "Monthly"} limit in USD`}
+            className="octo-tabular h-6 w-20 rounded-control border border-octo-brass bg-octo-onyx px-2 font-mono text-[12px] text-octo-ivory outline-none"
           />
         ) : (
           <button
             type="button"
             onClick={() => { setDraft(budget.limitUsd.toFixed(2)); setEditing(true); }}
-            className="octo-tabular w-20 rounded border border-octo-hairline px-2 py-0.5 text-left font-mono text-[11px] text-octo-ivory transition hover:border-octo-brass"
+            title="Change the limit"
+            className={`octo-tabular h-6 w-20 rounded-control border border-octo-border-strong px-2 text-left font-mono text-[12px] text-octo-ivory transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:border-octo-brass ${FOCUS_RING}`}
           >
             {formatUsd(budget.limitUsd)}
           </button>
         )}
         <span className="flex-1 text-octo-mute">
-          Spent: <span className="octo-tabular text-octo-ivory">{formatUsd(spentUsd)}</span>
-          <span className="octo-tabular ml-1 text-octo-mute">{pct.toFixed(0)}%</span>
+          Spent: <span className="octo-tabular font-mono text-octo-ivory">{formatUsd(spentUsd)}</span>
+          <span className="octo-tabular ml-1 font-mono text-octo-mute">{pct.toFixed(0)}%</span>
         </span>
-        <IconButton label="Remove budget" danger onClick={onClear}>
-          <X size={12} />
-        </IconButton>
+        <IconAction icon={X} label="Remove budget" onClick={onClear} className="h-6 w-6 hover:text-octo-rouge" />
       </div>
-      <div className="ml-16 h-[2px] rounded-sm" style={{ background: "var(--color-octo-hairline)" }}>
+      <div className="ml-[72px] h-[2px] rounded-sm bg-octo-panel-2">
         <div className="h-full rounded-sm transition-[width]" style={{ width: `${pct}%`, background: barColor }} />
       </div>
     </div>

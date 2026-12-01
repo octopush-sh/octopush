@@ -6,7 +6,7 @@
 // transcripts, so RUN can only account for the turns — and a gateway-side key
 // budget is the one a 429 "budget exceeded" refers to.
 import type { GatewayReconciliation } from "../../lib/types";
-import { SectionTitle, Stat, formatTokens, usd } from "./shared";
+import { SETTINGS_CARD, SectionTitle, Stat, formatTokens, usd } from "./shared";
 
 /** A budget reset instant as a short calendar date; the raw value when
  *  it does not parse. */
@@ -53,13 +53,13 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
   const over = g.keyMaxBudgetUsd != null && (g.keySpendUsd ?? 0) >= g.keyMaxBudgetUsd;
   const keyBasis = report.basis === "key";
   return (
-    <div className="octo-fade-in mt-8" data-testid="usage-gateway">
+    <div className="octo-fade-in mt-[22px]" data-testid="usage-gateway">
       <div className="flex items-baseline justify-between gap-3">
         <SectionTitle>
-          Gateway · {g.label} · <span className="normal-case tracking-normal">{g.host}</span>
+          Gateway · {g.label} · <span className="font-mono font-normal text-octo-sage">{g.host}</span>
         </SectionTitle>
         <span
-          className="octo-tabular mb-3 font-mono text-[9px] uppercase tracking-[0.2em]"
+          className="octo-tabular mb-2 font-mono text-[11px]"
           style={{ color: report.basis !== "key" && Math.abs(report.gatewayCostUsd - report.ledgerCostUsd) >= 0.005 ? "var(--color-octo-brass)" : "var(--color-octo-mute)" }}
           data-testid="usage-gateway-gap"
         >
@@ -68,14 +68,14 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
       </div>
 
       {keyBasis ? (
-        <div className="rounded-md border border-octo-hairline bg-octo-panel px-4 py-3">
-          <div className="flex items-baseline justify-between text-[12px]">
+        <div className={`${SETTINGS_CARD} px-3.5 py-3`}>
+          <div className="flex items-baseline justify-between text-[12.5px]">
             <span className="font-sans text-octo-sage">Key spend since its last reset</span>
             <span className="octo-tabular font-mono text-octo-ivory">{usd(report.gatewayCostUsd)}</span>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-3 gap-2.5">
           <Stat
             label="Gateway billed"
             value={usd(report.gatewayCostUsd)}
@@ -102,9 +102,9 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
 
       {budget && (
         <div
-          className="mt-3 rounded-md border px-3 py-2 font-mono text-[10px] tracking-[0.02em]"
+          className="mt-2.5 rounded-card border px-3.5 py-2 font-mono text-[11px]"
           style={{
-            borderColor: over ? "var(--color-octo-rouge)" : "var(--color-octo-hairline)",
+            borderColor: over ? "var(--color-octo-rouge)" : "var(--color-octo-hairline-soft)",
             background: "var(--color-octo-panel)",
             color: over ? "var(--color-octo-rouge)" : "var(--color-octo-sage)",
           }}
@@ -117,14 +117,14 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
       )}
 
       {!keyBasis && report.byModel.length > 0 && (
-        <ul className="mt-3 space-y-1.5" data-testid="usage-gateway-models">
+        <ul className={`mt-2.5 divide-y divide-octo-hairline-soft ${SETTINGS_CARD}`} data-testid="usage-gateway-models">
           {report.byModel.map((m) => {
             const gap = Math.max(0, m.gatewayCostUsd - m.ledgerCostUsd);
             return (
-              <li key={m.model} className="octo-rise-in rounded-md border border-octo-hairline bg-octo-panel px-3 py-2">
+              <li key={m.model} className="octo-rise-in px-3.5 py-2.5">
                 <div className="flex items-baseline gap-3">
-                  <span className="min-w-0 flex-1 truncate font-serif text-[13px] text-octo-ivory" title={m.model}>{m.model}</span>
-                  <span className="octo-tabular shrink-0 font-mono text-[10px] text-octo-mute">
+                  <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-octo-ivory" title={m.model}>{m.model}</span>
+                  <span className="octo-tabular shrink-0 font-mono text-[11px] text-octo-mute">
                     gateway {m.gatewayRequests.toLocaleString()} · ledger {m.ledgerCalls.toLocaleString()}
                   </span>
                   <span className="octo-tabular w-16 shrink-0 text-right font-mono text-[11px] text-octo-ivory">{usd(m.gatewayCostUsd)}</span>
@@ -143,7 +143,7 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
       )}
 
       {report.unmatchedRequests != null && report.unmatchedByModel.length > 0 && (
-        <p className="mt-2 text-[11px] leading-[1.55] text-octo-mute" data-testid="usage-gateway-unmatched">
+        <p className="mt-2 text-[12px] leading-[1.5] text-octo-mute" data-testid="usage-gateway-unmatched">
           {report.unmatchedRequests.toLocaleString()} gateway requests match no ledger row
           {report.unmatchedCostUsd != null ? ` (${usd(report.unmatchedCostUsd)})` : ""}:{" "}
           {report.unmatchedByModel
@@ -153,7 +153,7 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
         </p>
       )}
 
-      <p className="mt-2 text-[11px] leading-[1.55] text-octo-mute">
+      <p className="mt-2 text-[12px] leading-[1.5] text-octo-mute">
         RUN counts the turns Claude Code writes to its transcripts. The gateway also bills its service calls and prompt-cache upkeep, which leave no transcript.
         {filtered && " Compared against every mode, not only the one selected above."}
         {report.ledgerOnlyModels.length > 0 && ` Not compared: ${report.ledgerOnlyModels.join(", ")}.`}
