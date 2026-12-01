@@ -476,7 +476,7 @@ function ProviderDetail({
       {/* Head: the provider, where it runs, and its one card-level action. */}
       <div className={ROW_PAD}>
         <div className="flex items-center gap-2.5">
-          <h3 className="text-[13.5px] font-semibold text-octo-ivory">{displayProviderName(provider.name)}</h3>
+          <h4 className="text-[13.5px] font-semibold text-octo-ivory">{displayProviderName(provider.name)}</h4>
           <Chip>{provider.local ? "local" : "cloud"}</Chip>
           {isBuiltin ? (
             <Button variant="quiet" onClick={onResetToDefaults} title="Reset to defaults" className="ml-auto">

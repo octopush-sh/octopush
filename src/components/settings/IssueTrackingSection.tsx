@@ -204,7 +204,7 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
     <SettingsCard className="octo-fade-in">
      <div className={ROW_PAD}>
       <div className="flex items-center gap-2.5">
-        <h3 className="text-[13.5px] font-semibold text-octo-ivory">Jira</h3>
+        <h4 className="text-[13.5px] font-semibold text-octo-ivory">Jira</h4>
         <Chip>Cloud</Chip>
       </div>
       <p className={ROW_HELP}>
@@ -401,7 +401,7 @@ function EpikuDetail({ connection, onConfigSaved }: {
     <SettingsCard className="octo-fade-in">
      <div className={ROW_PAD}>
       <div className="flex items-center gap-2.5">
-        <h3 className="text-[13.5px] font-semibold text-octo-ivory">Epiku</h3>
+        <h4 className="text-[13.5px] font-semibold text-octo-ivory">Epiku</h4>
         <Chip>Read-only</Chip>
       </div>
       <p className={ROW_HELP}>

@@ -24,7 +24,7 @@ import { DIALOG_LABEL, ROW_INPUT } from "./shared";
 // icon button and button castings, a sans disclosure.
 export const inputClass = `w-full ${ROW_INPUT} py-1.5 font-mono text-[12px]`;
 const labelClass = DIALOG_LABEL;
-export const iconButtonClass = `inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`;
+export const iconButtonClass = `inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`;
 const ghostButtonClass = `${buttonClass("ghost")} disabled:cursor-not-allowed disabled:opacity-45`;
 const disclosureClass = `inline-flex items-center gap-1 rounded-control text-[12px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING}`;
 
@@ -359,7 +359,7 @@ function SecretRows({
                   aria-label={`Keep ${what.toLowerCase()} ${n} in Keychain`}
                   title="Keep in Keychain"
                   onClick={() => update(i, { ...row, secret: !row.secret, touched: true })}
-                  className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
                     row.secret ? "text-octo-brass" : "text-octo-mute hover:text-octo-ivory"
                   }`}
                 >

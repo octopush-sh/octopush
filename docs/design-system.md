@@ -194,14 +194,14 @@ Sans 10.5px, 600, uppercase, 0.07em, mute (`src/styles.css`, in the components l
 <Chip icon={GitBranch} title="feat/checkout-webhooks">feat/checkout…</Chip>
 <Chip title="Opens the pull request in the browser" onClick={openPr}>#128</Chip>
 ```
-Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on `panel-2`, 6px, no border, 2px 7px (`src/components/controls/Chip.tsx`). Not clickable unless it is a `<button>` with a `title` (the component requires one with `onClick`). Never a rounded pill.
+Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on `panel-2`, 6px, no border, 2px 7px (`src/components/controls/Chip.tsx`). Its ink is sage; `strong` makes it ivory, for the one value that should read first among its peers (Account's Pro plan beside Free). Never recolour it with a class: its own ink class would compete. Not clickable unless it is a `<button>` with a `title` (the component requires one with `onClick`). Never a rounded pill.
 
 ### Segmented control (Atelier, refined, #1352)
 ```tsx
 <SegmentedControl ariaLabel="Tab width" size="sm" value={w} onChange={setW}
                   options={[{ value: "2", label: "2" }, { value: "4", label: "4" }]} />
 ```
-Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. With `moveOnly` they only move focus, and Space, Enter or a click chooses: for a choice with a side effect beyond the screen. Every Settings segment is move-only (`Segments`, the Editor's tab width), like the theme grid. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
+Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. With `moveOnly` they only move focus, and Space, Enter or a click chooses: for a choice with a side effect beyond the screen. In Settings, `Segments` (every row's segments and Usage's Period and Mode) and the Editor's tab width are move-only, like the theme grid; the MCP server form's type, sign-in and transport controls choose on the arrows, since they only change the form on screen until it is saved. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
 
 ### Eyebrow label (retiring)
 ```tsx

@@ -1092,7 +1092,7 @@ function BudgetRow({
           Spent: <span className="octo-tabular font-mono text-octo-ivory">{formatUsd(spentUsd)}</span>
           <span className="octo-tabular ml-1 font-mono text-octo-mute">{pct.toFixed(0)}%</span>
         </span>
-        <IconAction icon={X} label="Remove budget" onClick={onClear} className="h-6 w-6 hover:text-octo-rouge" />
+        <IconAction icon={X} label="Remove budget" onClick={onClear} className="hover:text-octo-rouge" />
       </div>
       <div className="ml-[72px] h-[2px] rounded-sm bg-octo-panel-2">
         <div className="h-full rounded-sm transition-[width]" style={{ width: `${pct}%`, background: barColor }} />

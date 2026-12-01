@@ -204,7 +204,7 @@ export function AccountPane() {
                     <span className="block truncate font-mono text-[11.5px] text-octo-mute">{status.email}</span>
                   ) : undefined
                 }
-                control={<Chip className={isPro ? "text-octo-ivory" : ""}>{isPro ? "Pro" : "Free"}</Chip>}
+                control={<Chip strong={isPro} testId="account-plan">{isPro ? "Pro" : "Free"}</Chip>}
               />
               <div className={`flex flex-wrap items-center gap-2 ${ROW_PAD}`}>
                 <Button variant="quiet" onClick={() => void signOut()} className="-ml-2.5 hover:text-octo-rouge">
@@ -233,27 +233,24 @@ export function AccountPane() {
           <section>
             <SectionTitle>Sign in</SectionTitle>
             <SettingsCard>
-              <SettingRow
-                title="Not signed in"
-                help="Sign-in opens your browser — create an account or sign in there, then return to Octopush."
-                control={
-                  <>
-                    {signingIn && (
-                      <Button variant="quiet" onClick={() => void cancelSignIn()} className="hover:text-octo-rouge">
-                        Cancel
-                      </Button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={signingIn}
-                      onClick={() => void signIn()}
-                      className={buttonClass("ink", signingIn)}
-                    >
-                      {signingIn ? "Waiting for your browser…" : "Sign in"}
-                    </button>
-                  </>
-                }
-              />
+              <div className={`flex items-center gap-3 ${ROW_PAD}`}>
+                <p className="min-w-0 flex-1 text-[12.5px] leading-[1.55] text-octo-sage">
+                  Sign-in opens your browser — create an account or sign in there, then return to Octopush.
+                </p>
+                {signingIn && (
+                  <Button variant="quiet" onClick={() => void cancelSignIn()} className="hover:text-octo-rouge">
+                    Cancel
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={() => void signIn()}
+                  className={buttonClass("ink", signingIn)}
+                >
+                  {signingIn ? "Waiting for your browser…" : "Sign in"}
+                </button>
+              </div>
             </SettingsCard>
             {error && <p className="mt-2 font-mono text-[11.5px] text-octo-rouge">{error}</p>}
           </section>

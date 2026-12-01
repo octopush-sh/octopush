@@ -309,7 +309,6 @@ function IconButton({
       aria-label={title}
       onClick={onClick}
       disabled={disabled}
-      aria-pressed={active}
       className={`inline-flex h-7 w-7 items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent ${FOCUS_RING} ${tone}`}
     >
       {children}

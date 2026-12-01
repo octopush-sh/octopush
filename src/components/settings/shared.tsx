@@ -282,10 +282,12 @@ export function SegmentedRow<T extends string>({
 }
 
 /** The small segmented control (`SegmentedControl`, `sm`) with a test id and
- *  a class for its place — for a row's control or a pane's filter. Every
- *  Settings segment is move-only, like the theme grid: the arrows move focus,
- *  and Space, Enter or a click chooses, since choosing saves a setting (and
- *  the update channel also starts a check). */
+ *  a class for its place, move-only like the theme grid: the arrows move
+ *  focus, and Space, Enter or a click chooses. Used for every Settings row's
+ *  segments (choosing saves a setting; the update channel also starts a
+ *  check) and for Usage's Period and Mode filters. The MCP server form's
+ *  type, sign-in and transport controls are plain `SegmentedControl`s, whose
+ *  arrows choose: they only change the form on screen until it is saved. */
 export function Segments<T extends string>({
   value,
   options,
