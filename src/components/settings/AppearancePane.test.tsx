@@ -63,19 +63,19 @@ describe("AppearancePane — theme cards", () => {
   it("selecting a legacy card applies it", () => {
     useThemeStore.setState({ themes: [ATELIER, MIDNIGHT] });
     render(<AppearancePane />);
-    fireEvent.click(screen.getByRole("button", { name: /Midnight/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /Midnight/ }));
     expect(applyMock).toHaveBeenCalledWith(MIDNIGHT);
   });
 
   it("marks the active theme and not the others", () => {
     render(<AppearancePane />);
-    expect(screen.getByRole("button", { name: /Atelier/ })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: /Vellum/ })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("radio", { name: /Atelier/ })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("radio", { name: /Vellum/ })).toHaveAttribute("aria-checked", "false");
   });
 
   it("selecting a card applies that theme", () => {
     render(<AppearancePane />);
-    fireEvent.click(screen.getByRole("button", { name: /Vellum/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /Vellum/ }));
     expect(applyMock).toHaveBeenCalledWith(VELLUM);
   });
 
@@ -83,5 +83,57 @@ describe("AppearancePane — theme cards", () => {
     render(<AppearancePane />);
     expect(screen.queryByText(/accent #/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/#d4a574/i)).not.toBeInTheDocument();
+  });
+
+  it("is a radiogroup with one tab stop whose arrows move without applying", () => {
+    useThemeStore.setState({ themes: [ATELIER, VELLUM, PORCELAIN] });
+    render(<AppearancePane />);
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    const [atelier, vellum, porcelain] = within(group).getAllByRole("radio");
+    expect(atelier).toHaveAttribute("tabindex", "0");
+    expect(vellum).toHaveAttribute("tabindex", "-1");
+    atelier.focus();
+    fireEvent.keyDown(atelier, { key: "ArrowRight" });
+    expect(vellum).toHaveFocus();
+    fireEvent.keyDown(vellum, { key: "ArrowDown" });
+    expect(porcelain).toHaveFocus();
+    fireEvent.keyDown(porcelain, { key: "Home" });
+    expect(atelier).toHaveFocus();
+    // Choosing repaints the window: it waits for Enter, Space or a click.
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("moves with Left, Up and End, and wraps at both ends, still without applying", () => {
+    useThemeStore.setState({ themes: [ATELIER, VELLUM, PORCELAIN, MIDNIGHT], theme: ATELIER });
+    render(<AppearancePane />);
+    // Midnight is legacy: the family grid holds Atelier, Vellum, Porcelain.
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    const [atelier, vellum, porcelain] = within(group).getAllByRole("radio");
+    atelier.focus();
+    // Wraps backwards from the first card to the last.
+    fireEvent.keyDown(atelier, { key: "ArrowLeft" });
+    expect(porcelain).toHaveFocus();
+    // Wraps forwards from the last card to the first.
+    fireEvent.keyDown(porcelain, { key: "ArrowRight" });
+    expect(atelier).toHaveFocus();
+    fireEvent.keyDown(atelier, { key: "End" });
+    expect(porcelain).toHaveFocus();
+    // Up goes back a row (two columns) and stops at the top.
+    fireEvent.keyDown(porcelain, { key: "ArrowUp" });
+    expect(atelier).toHaveFocus();
+    fireEvent.keyDown(atelier, { key: "ArrowUp" });
+    expect(atelier).toHaveFocus();
+    fireEvent.keyDown(atelier, { key: "ArrowRight" });
+    fireEvent.keyDown(vellum, { key: "ArrowLeft" });
+    expect(atelier).toHaveFocus();
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("marks the chosen card with a brass-dim edge, never a brass fill", () => {
+    render(<AppearancePane />);
+    const chosen = screen.getByRole("radio", { name: /Atelier/ });
+    expect(chosen.className).toContain("border-[var(--brass-dim)]");
+    expect(chosen.className).not.toContain("brass-ghost");
+    expect(screen.getByLabelText("Active theme")).toHaveAttribute("title", "The current theme");
   });
 });
