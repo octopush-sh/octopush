@@ -6,7 +6,7 @@
 // transcripts, so RUN can only account for the turns — and a gateway-side key
 // budget is the one a 429 "budget exceeded" refers to.
 import type { GatewayReconciliation } from "../../lib/types";
-import { SectionLabel, Stat, formatTokens, usd } from "./shared";
+import { SectionTitle, Stat, formatTokens, usd } from "./shared";
 
 /** A budget reset instant as a short calendar date; the raw value when
  *  it does not parse. */
@@ -55,9 +55,9 @@ export function GatewaySection({ report, filtered = false }: { report: GatewayRe
   return (
     <div className="octo-fade-in mt-8" data-testid="usage-gateway">
       <div className="flex items-baseline justify-between gap-3">
-        <SectionLabel>
+        <SectionTitle>
           Gateway · {g.label} · <span className="normal-case tracking-normal">{g.host}</span>
-        </SectionLabel>
+        </SectionTitle>
         <span
           className="octo-tabular mb-3 font-mono text-[9px] uppercase tracking-[0.2em]"
           style={{ color: report.basis !== "key" && Math.abs(report.gatewayCostUsd - report.ledgerCostUsd) >= 0.005 ? "var(--color-octo-brass)" : "var(--color-octo-mute)" }}

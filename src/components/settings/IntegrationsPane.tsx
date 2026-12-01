@@ -7,7 +7,7 @@ import type { ClaudeCliVersion, McpStatus } from "../../lib/ipc";
 import { CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, loadClaudeCliVersion } from "../../lib/claudeCli";
 import { pushToast } from "../Toasts";
 import { copyToClipboard } from "../../lib/clipboard";
-import { PaneHeader, SectionLabel } from "./shared";
+import { PaneHeader, SectionTitle } from "./shared";
 import { IssueTrackingSection } from "./IssueTrackingSection";
 import { McpServersSection } from "./McpServersSection";
 import { ProjectMcpApprovals } from "./ProjectMcpApprovals";
@@ -16,9 +16,8 @@ export function IntegrationsPane({ onConfigSaved }: { onConfigSaved?: () => void
   return (
     <>
       <PaneHeader
-        eyebrow="Integrations"
-        title="Connect your tools."
-        subtitle="Wire up external services so Octopush can surface context right where you work."
+        title="Integrations"
+        lead="Wire up external services so Octopush can surface context right where you work."
       />
 
       {/* ── Issue tracking — master-detail over trackers ── */}
@@ -95,7 +94,7 @@ function ClaudeCodeCard() {
 
   return (
     <div className="mt-8">
-      <SectionLabel>Coding Agents</SectionLabel>
+      <SectionTitle>Coding Agents</SectionTitle>
       <p className="mb-4 text-[12px] leading-[1.55] text-octo-mute">
         The Octopush MCP server lets agents in your terminal author DIRECT-mode pipelines and
         read your projects, workspaces, and runs — over the same store this app uses.

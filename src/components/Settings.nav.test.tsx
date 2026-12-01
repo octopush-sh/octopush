@@ -39,15 +39,17 @@ describe("Settings — grouped navigation", () => {
 
   it("defaults to the General pane", async () => {
     await renderSettings();
-    expect(screen.getByText("The basics.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "General" })).toBeInTheDocument();
+    expect(screen.getByText("How Octopush behaves on this Mac.")).toBeInTheDocument();
   });
 
   it("clicking a nav item switches the active pane", async () => {
     await renderSettings();
     // Switch to Editor — the General → Editor split lives under Setup.
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Editor" })); });
-    expect(screen.getByText("How code reads.")).toBeInTheDocument();
-    expect(screen.queryByText("The basics.")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Editor" })).toBeInTheDocument();
+    expect(screen.getByText("The editor in Review.")).toBeInTheDocument();
+    expect(screen.queryByText("How Octopush behaves on this Mac.")).not.toBeInTheDocument();
   });
 
   it("the active row keeps the same font, size and height as the rest", async () => {
@@ -55,10 +57,10 @@ describe("Settings — grouped navigation", () => {
     const rowShape = (name: string) => {
       const button = screen.getByRole("button", { name });
       const label = button.querySelector("span")!;
-      return {
-        button: button.className,
-        font: label.className.split(" ").filter((c) => !c.startsWith("text-octo-") && !c.startsWith("hover:")),
-      };
+      // Ground, lift and ink mark the current row; nothing else may differ.
+      const shape = (cls: string) =>
+        cls.split(" ").filter((c) => !/^(hover:)?(text|bg)-octo-|^shadow-/.test(c)).join(" ");
+      return { button: shape(button.className), font: label.className.split(" ") };
     };
     const atRest = rowShape("Editor");
     const active = rowShape("General");
@@ -74,13 +76,31 @@ describe("Settings — grouped navigation", () => {
     expect(rowShape("General")).toEqual(atRest);
   });
 
-  it("reserves the border slot on rows at rest", async () => {
+  it("marks the current row with panel, the soft lift and ivory, never brass", async () => {
     await renderSettings();
     const rest = screen.getByRole("button", { name: "Editor" });
     const active = screen.getByRole("button", { name: "General" });
-    expect(rest.className).toContain("border");
-    expect(rest.style.borderColor).toBe("transparent");
-    expect(active.style.borderColor).toBe("var(--brass-dim)");
-    expect(active.style.background).toBe("var(--brass-ghost)");
+    expect(active).toHaveClass("bg-octo-panel", "shadow-[var(--lift-soft)]", "text-octo-ivory");
+    expect(active.className).not.toMatch(/brass-(ghost|dim)|text-octo-brass/);
+    expect(rest).toHaveClass("text-octo-sage");
+    expect(rest).not.toHaveClass("bg-octo-panel");
+  });
+
+  it("heads the room with the Octo, the Settings label and an Esc Close button", async () => {
+    const onClose = vi.fn();
+    await act(async () => {
+      render(<Settings open initialTab="general" onClose={onClose} />);
+    });
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toHaveClass("octo-label");
+    const close = screen.getByRole("button", { name: "Close settings" });
+    expect(close).toHaveTextContent("EscClose");
+    expect(close.className).not.toMatch(/uppercase|tracking-/);
+    fireEvent.click(close);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("labels the nav as the settings sections", async () => {
+    await renderSettings();
+    expect(screen.getByRole("navigation", { name: "Settings sections" })).toBeInTheDocument();
   });
 });

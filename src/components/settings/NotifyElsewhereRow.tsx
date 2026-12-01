@@ -10,7 +10,8 @@ import { ipc } from "../../lib/ipc";
 import type { NotifyElsewhere, NotifyElsewherePreview } from "../../lib/types";
 import { FadeSwap } from "../primitives/FadeSwap";
 import { Reveal } from "../primitives/Reveal";
-import { Switch } from "./shared";
+import { FOCUS_RING, buttonClass } from "../controls/Button";
+import { ROW_INPUT, SettingRow, Switch } from "./shared";
 
 export const NOTIFY_LABEL = "Notify me elsewhere";
 export const NOTIFY_HELP =
@@ -159,17 +160,12 @@ export function NotifyElsewhereRow() {
   const shown = status ?? lastStatus.current;
 
   return (
-    <div
-      data-tour="settings-notify-elsewhere"
-      data-testid="notify-elsewhere-row"
-      className="rounded-lg px-4 py-3"
-      style={{ border: "1px solid var(--color-octo-hairline)", background: "var(--color-octo-panel)" }}
-    >
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <div className="font-serif text-[14px] leading-tight text-octo-ivory">{NOTIFY_LABEL}</div>
-          <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">{NOTIFY_HELP}</div>
-        </div>
+    <SettingRow
+      tour="settings-notify-elsewhere"
+      testId="notify-elsewhere-row"
+      title={NOTIFY_LABEL}
+      help={NOTIFY_HELP}
+      control={
         <Switch
           checked={enabled}
           onChange={toggle}
@@ -178,9 +174,9 @@ export function NotifyElsewhereRow() {
           disabled={!enabled && !hasUrl}
           testId="notify-elsewhere-switch"
         />
-      </div>
-
-      <div className="mt-3 flex items-center gap-2">
+      }
+    >
+      <div className="mt-2.5 flex items-center gap-2">
         <input
           type="url"
           inputMode="url"
@@ -203,7 +199,7 @@ export function NotifyElsewhereRow() {
               commitUrl();
             }
           }}
-          className="min-w-0 flex-1 rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-1.5 font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute focus:border-octo-brass"
+          className={`h-7 min-w-0 flex-1 ${ROW_INPUT} py-0 font-mono text-[12px]`}
         />
         <button
           type="button"
@@ -212,7 +208,7 @@ export function NotifyElsewhereRow() {
           disabled={!hasUrl || test.kind === "sending"}
           onClick={() => void sendTest()}
           title="Post the test message to this URL now, whether or not the setting is on"
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-octo-border-strong px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory disabled:opacity-50 disabled:hover:text-octo-sage"
+          className={buttonClass("ghost", !hasUrl || test.kind === "sending")}
         >
           {test.kind === "sending" && <Loader2 size={12} className="animate-spin" aria-hidden />}
           {test.kind === "sending" ? "Sending…" : "Send a test"}
@@ -233,14 +229,14 @@ export function NotifyElsewhereRow() {
       </Reveal>
 
       {preview && (
-        <div className="mt-3">
+        <div className="mt-2">
           <button
             type="button"
             data-tour="settings-notify-elsewhere-payload"
             data-testid="notify-elsewhere-payload-toggle"
             aria-expanded={showPayload}
             onClick={() => setShowPayload((v) => !v)}
-            className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory"
+            className={`inline-flex items-center gap-1 rounded-control text-[12px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING}`}
           >
             <ChevronRight
               size={12}
@@ -253,7 +249,7 @@ export function NotifyElsewhereRow() {
             <div className="pt-2">
               <pre
                 data-testid="notify-elsewhere-payload"
-                className="overflow-x-auto rounded-md bg-octo-onyx px-3 py-2 font-mono text-[11px] leading-[1.55] text-octo-ivory"
+                className="overflow-x-auto rounded-control bg-octo-panel-2 px-3 py-2 font-mono text-[11px] leading-[1.55] text-octo-ivory"
               >
                 {JSON.stringify(preview.payload, null, 2)}
               </pre>
@@ -268,6 +264,6 @@ export function NotifyElsewhereRow() {
           </Reveal>
         </div>
       )}
-    </div>
+    </SettingRow>
   );
 }

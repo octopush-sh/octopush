@@ -1,15 +1,14 @@
 // Settings → Shortcuts — a read-only reference of every keybinding.
 import { MODES, MODE_LABELS, MODE_SHORTCUTS } from "../../lib/modes";
 import { tourId } from "../../lib/tour/ids";
-import { PaneHeader, SectionLabel } from "./shared";
+import { PaneHeader, SectionTitle } from "./shared";
 
 export function ShortcutsPane() {
   return (
     <>
       <PaneHeader
-        eyebrow="Shortcuts"
-        title="The grammar of the keyboard."
-        subtitle="A reference of every keybinding Octopush respects."
+        title="Shortcuts"
+        lead="A reference of every keybinding Octopush respects."
       />
 
       <div>
@@ -66,7 +65,7 @@ export function ShortcutsPane() {
 function ShortcutGroup({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="mb-6">
-      <SectionLabel>{title}</SectionLabel>
+      <SectionTitle>{title}</SectionTitle>
       <ul className="divide-y divide-octo-hairline rounded-md border border-octo-hairline bg-octo-panel">
         {children}
       </ul>

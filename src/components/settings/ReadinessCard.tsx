@@ -2,7 +2,7 @@
 // check, run when the pane opens and on "Check again". The result slot always
 // answers: not checked yet, checking, the rows, or that no checks came back.
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle, Circle, Clock, Copy, Loader2, XCircle } from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle, Circle, Clock, Copy, Loader2, RotateCw, XCircle } from "lucide-react";
 import type { ReadinessCheck } from "../../lib/ipc";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useReadinessStore } from "../../stores/readinessStore";
@@ -13,7 +13,8 @@ import { useModelRetirements } from "../../hooks/useModelRetirements";
 import { libraryModels, readinessRetirementCheck } from "../../lib/modelRetirement";
 import { claudeRecommendedNote } from "../../lib/claudeCli";
 import { tourId } from "../../lib/tour/ids";
-import { SectionLabel, formatRelative } from "./shared";
+import { FOCUS_RING, ICON_BUTTON_CLASS, buttonClass } from "../controls/Button";
+import { ROW_PAD, ROW_TITLE, SectionTitle, SettingsCard, formatRelative } from "./shared";
 
 type StatusStyle = { word: string; tone: string; Icon: typeof CheckCircle };
 
@@ -82,55 +83,39 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
   const neverChecked = !checks && !loading && !error;
 
   return (
-    <div className="space-y-4">
-      <SectionLabel>Readiness</SectionLabel>
-      <div
-        data-tour="settings-readiness-card"
-        data-testid="readiness-card"
-        className="rounded-lg px-4 py-3"
-        style={{ border: "1px solid var(--color-octo-hairline)", background: "var(--color-octo-panel)" }}
-      >
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0 flex-1">
-            <div className="font-serif text-[14px] leading-tight text-octo-ivory">Is this Mac ready for a crew?</div>
-            <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">
-              The things a crew needs in its first minute, checked with local commands, each given 3 seconds.
-            </div>
-          </div>
-          <button
-            type="button"
-            data-tour="settings-readiness-again"
-            onClick={() => void check({ explicit: true })}
-            disabled={loading}
-            className="shrink-0 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi disabled:opacity-50"
-          >
-            {loading ? "Checking…" : neverChecked ? "Run the check" : "Check again"}
-          </button>
-        </div>
-
-        {error && <p className="octo-pop-in mt-3 text-[12px] text-octo-rouge">Couldn't run the checks: {error}</p>}
+    <section>
+      <SectionTitle help="The things a crew needs in its first minute, checked with local commands, each given 3 seconds.">
+        Is this Mac ready for a crew?
+      </SectionTitle>
+      <SettingsCard tour="settings-readiness-card" testId="readiness-card">
+        {error && (
+          <p className={`octo-pop-in ${ROW_PAD} text-[12px] text-octo-rouge`}>Couldn't run the checks: {error}</p>
+        )}
 
         {neverChecked && (
-          <p data-testid="readiness-unchecked" className="octo-fade-in mt-3 text-[12px] text-octo-mute">
+          <p data-testid="readiness-unchecked" className={`octo-fade-in ${ROW_PAD} text-[12px] text-octo-mute`}>
             Not checked yet.
           </p>
         )}
 
         {!checks && loading && (
-          <div data-testid="readiness-loading" className="octo-fade-in mt-3 flex items-center gap-2 text-[12px] text-octo-mute">
+          <div
+            data-testid="readiness-loading"
+            className={`octo-fade-in flex items-center gap-2 ${ROW_PAD} text-[12px] text-octo-mute`}
+          >
             <Loader2 size={12} className="animate-spin" aria-hidden />
             Checking this Mac…
           </div>
         )}
 
         {checks && checks.length === 0 && (
-          <p data-testid="readiness-empty" className="octo-fade-in mt-3 text-[12px] text-octo-mute">
+          <p data-testid="readiness-empty" className={`octo-fade-in ${ROW_PAD} text-[12px] text-octo-mute`}>
             No checks came back from this Mac. Check again, or update Octopush if it keeps happening.
           </p>
         )}
 
         {rows && rows.length > 0 && (
-          <ul className="mt-3 divide-y divide-octo-hairline">
+          <ul className="divide-y divide-octo-hairline-soft">
             {rows.map((c, i) => (
               <ReadinessRow
                 key={c.id ?? i}
@@ -145,18 +130,31 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
           </ul>
         )}
 
-        {checks && checkedAt !== null && (
-          <div
-            data-tour="settings-readiness-checked"
-            data-testid="readiness-checked"
-            className="octo-fade-in mt-2 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute"
-            title={new Date(checkedAt).toLocaleString()}
+        {/* The foot: when it last answered, and the one action. */}
+        <div className={`flex items-center gap-3 ${ROW_PAD}`}>
+          {checks && checkedAt !== null && (
+            <span
+              data-tour="settings-readiness-checked"
+              data-testid="readiness-checked"
+              className="octo-fade-in font-mono text-[11px] text-octo-mute"
+              title={new Date(checkedAt).toLocaleString()}
+            >
+              Checked {formatRelative(checkedAt)}
+            </span>
+          )}
+          <button
+            type="button"
+            data-tour="settings-readiness-again"
+            onClick={() => void check({ explicit: true })}
+            disabled={loading}
+            className={`ml-auto ${buttonClass("ghost", loading)}`}
           >
-            Checked {formatRelative(checkedAt)}
-          </div>
-        )}
-      </div>
-    </div>
+            <RotateCw size={13} aria-hidden className={loading ? "animate-spin" : undefined} />
+            {loading ? "Checking…" : neverChecked ? "Run the check" : "Check again"}
+          </button>
+        </div>
+      </SettingsCard>
+    </section>
   );
 }
 
@@ -189,25 +187,25 @@ function ReadinessRow({
       data-tour={ROW_TOUR[check.id]}
       data-testid={`readiness-row-${check.id}`}
       data-status={check.status}
-      className="octo-rise-in py-2.5"
+      className={`octo-rise-in ${ROW_PAD}`}
       style={{ animationDelay: `${index * 40}ms` }}
     >
       <div className="flex items-center gap-3">
         <span className={`shrink-0 ${tone}`} title={`${check.label}: ${statusWord}`}>
-          <Icon size={13} strokeWidth={1.75} aria-hidden />
+          <Icon size={14} strokeWidth={1.75} aria-hidden />
         </span>
-        <span className="min-w-0 flex-1 truncate text-[13px] text-octo-ivory">{check.label}</span>
-        <span className="octo-tabular truncate font-mono text-[11px] text-octo-sage">{check.value}</span>
-        <span className={`w-[64px] shrink-0 text-right font-mono text-[10px] uppercase tracking-[0.15em] ${tone}`}>
-          {statusWord}
-        </span>
+        <div className="min-w-0 flex-1">
+          <div className={`truncate ${ROW_TITLE}`}>{check.label}</div>
+          <div className="octo-tabular mt-0.5 truncate font-mono text-[11px] text-octo-sage">{check.value}</div>
+        </div>
+        <span className={`shrink-0 text-right text-[12px] font-medium ${tone}`}>{statusWord}</span>
       </div>
       {check.status !== "ok" && check.fix && (
-        <div className="mt-1.5 pl-[25px]">
-          <p className="text-[12px] leading-[1.55] text-octo-sage">{check.fix}</p>
+        <div className="mt-2 pl-[26px]">
+          <p className="text-[12px] leading-[1.5] text-octo-sage">{check.fix}</p>
           {check.command && (
-            <div className="mt-1.5 flex items-center gap-2">
-              <code className="min-w-0 truncate rounded bg-octo-onyx px-2 py-1 font-mono text-[11px] text-octo-ivory">
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <code className="min-w-0 truncate rounded-control bg-octo-panel-2 px-[7px] py-[3px] font-mono text-[11px] text-octo-ivory">
                 {check.command}
               </code>
               <button
@@ -215,7 +213,7 @@ function ReadinessRow({
                 onClick={() => void copy(check.command!)}
                 title={copied ? "Copied" : "Copy command"}
                 aria-label={`Copy ${check.command}`}
-                className="shrink-0 rounded p-1 text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory"
+                className={`${ICON_BUTTON_CLASS} h-6 w-6`}
               >
                 <Copy size={12} aria-hidden />
               </button>
@@ -225,9 +223,14 @@ function ReadinessRow({
             <button
               type="button"
               onClick={onShowCaches}
-              className="mt-1 font-serif text-[12px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory"
+              className={`group mt-1.5 inline-flex items-center gap-1.5 rounded-control text-[12.5px] font-medium text-octo-ivory ${FOCUS_RING}`}
             >
               See what this workspace caches
+              <ArrowRight
+                size={13}
+                aria-hidden
+                className="text-octo-mute transition-[color,transform] duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover:translate-x-0.5 group-hover:text-octo-brass"
+              />
             </button>
           )}
         </div>
@@ -236,7 +239,7 @@ function ReadinessRow({
         <p
           data-tour="settings-readiness-claude-note"
           data-testid="readiness-note"
-          className="octo-fade-in mt-1.5 pl-[25px] text-[12px] leading-[1.55] text-octo-sage"
+          className="octo-fade-in mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
         >
           {note}
         </p>

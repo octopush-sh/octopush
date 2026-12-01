@@ -1,37 +1,132 @@
-// Shared primitives for the Settings panes — page/section headers, the toggle
-// row, stat/row helpers, token formatting, and the theme-reactive chart-color
-// hook. Kept in one small module so panes stay focused on their own concern.
+// Shared primitives for the Settings panes — the pane header, section titles,
+// cards of rows, the toggle and segmented rows, stat/row helpers, token
+// formatting, and the theme-reactive chart-color hook. Kept in one small
+// module so panes stay focused on their own concern.
 import { useEffect, useState } from "react";
 import { useThemeStore } from "../../stores/themeStore";
 import { formatUsd } from "../../lib/cost";
+import { FOCUS_RING } from "../controls/Button";
+import { SegmentedControl } from "../controls/SegmentedControl";
 
-// ─── Headers ──────────────────────────────────────────────────────────
+// ─── The pane grammar (Atelier, refined, #1352, spec §4.8) ───────────
+//
+// Each pane is one serif headline (the pane's name), one sans line, then
+// sans section titles over cards of rows. A row is a title, its help, and its
+// control at the right. Cards are `panel` on the room's ground with a 12px
+// corner and the soft hairline; rows inside a card are split by that same
+// hairline. Serif is for the headline only.
 
-export function PaneHeader({ eyebrow, title, subtitle }: {
-  eyebrow: string;
+/** The pane's headline and its one line. */
+export function PaneHeader({ title, lead }: {
   title: string;
-  subtitle?: string;
+  lead?: React.ReactNode;
 }) {
   return (
-    <div className="mb-8">
-      <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-        {eyebrow}
-      </div>
-      <h2 className="mt-2 font-serif text-[22px] leading-tight tracking-[-0.005em] text-octo-ivory">
+    <header className="mb-5">
+      <h2 className="font-serif text-[24px] font-medium leading-[1.2] tracking-[-0.01em] text-octo-ivory">
         {title}
       </h2>
-      {subtitle && (
-        <p className="mt-2 max-w-[60ch] text-[12px] leading-[1.55] text-octo-sage">
-          {subtitle}
-        </p>
-      )}
+      {lead && <p className="mt-0.5 max-w-[64ch] text-[13px] leading-[1.55] text-octo-sage">{lead}</p>}
+    </header>
+  );
+}
+
+/** A section's title: sans 12.5/600 in ivory, with an optional line of help
+ *  under it. A title is not data, so not mono; not brass, nothing here is live. */
+export function SectionTitle({ children, help, id }: {
+  children: React.ReactNode;
+  help?: React.ReactNode;
+  id?: string;
+}) {
+  return (
+    <div className="mb-2">
+      <h3 id={id} className="text-[12.5px] font-semibold leading-[1.4] text-octo-ivory">
+        {children}
+      </h3>
+      {help && <p className="mt-0.5 text-[12px] leading-[1.5] text-octo-sage">{help}</p>}
     </div>
   );
 }
 
-export function SectionLabel({ children }: { children: React.ReactNode }) {
+/** The space between a pane's sections: 22px, the only thing between two. */
+export const PANE_SECTIONS = "space-y-[22px]";
+
+/** A card's frame, for an element that isn't a `SettingsCard`. */
+export const SETTINGS_CARD =
+  "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
+
+/** A card of rows. Its rows are split by the soft hairline. */
+export function SettingsCard({ children, className = "", testId, tour, ariaLabel }: {
+  children: React.ReactNode;
+  className?: string;
+  testId?: string;
+  tour?: string;
+  ariaLabel?: string;
+}) {
   return (
-    <div className="mb-3 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
+    <div
+      data-testid={testId}
+      data-tour={tour}
+      aria-label={ariaLabel}
+      role={ariaLabel ? "group" : undefined}
+      className={`${SETTINGS_CARD} divide-y divide-octo-hairline-soft ${className}`}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** A row's padding: rows and a card's own blocks line up on it. */
+export const ROW_PAD = "px-3.5 py-[11px]";
+/** A row's title: sans 13/500 in ivory. */
+export const ROW_TITLE = "text-[13px] font-medium leading-[1.35] text-octo-ivory";
+/** A row's help: one sans line in sage (more where the setting needs it). */
+export const ROW_HELP = "mt-0.5 text-[12px] leading-[1.5] text-octo-sage";
+/** A field inside a row: the control's boundary in `border-strong` (3:1),
+ *  on the room's ground, brass while focused. */
+export const ROW_INPUT =
+  "rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-1.5 text-[12.5px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
+
+/** One setting: its title and help at the left, its control at the right,
+ *  and anything that belongs under it (a revealed stepper, a field). */
+export function SettingRow({
+  title,
+  help,
+  control,
+  children,
+  htmlFor,
+  testId,
+  tour,
+  busy = false,
+  className = "",
+}: {
+  title: React.ReactNode;
+  help?: React.ReactNode;
+  /** The setting's control, at the row's right. */
+  control?: React.ReactNode;
+  /** What sits under the row's line, inside the row. */
+  children?: React.ReactNode;
+  /** The id of the field the title names. */
+  htmlFor?: string;
+  testId?: string;
+  tour?: string;
+  /** A write is in flight. */
+  busy?: boolean;
+  className?: string;
+}) {
+  return (
+    <div data-testid={testId} data-tour={tour} aria-busy={busy || undefined} className={`${ROW_PAD} ${className}`}>
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          {htmlFor ? (
+            <label htmlFor={htmlFor} className={`block ${ROW_TITLE}`}>{title}</label>
+          ) : (
+            <div className={ROW_TITLE}>{title}</div>
+          )}
+          {help && <div className={ROW_HELP}>{help}</div>}
+        </div>
+        {control && <div className="flex shrink-0 items-center gap-2">{control}</div>}
+      </div>
       {children}
     </div>
   );
@@ -39,6 +134,7 @@ export function SectionLabel({ children }: { children: React.ReactNode }) {
 
 // ─── Toggle row ───────────────────────────────────────────────────────
 
+/** A setting that is on or off: the whole row is the switch's label. */
 export function ToggleRow({
   label,
   description,
@@ -68,23 +164,13 @@ export function ToggleRow({
       title={title}
       aria-disabled={disabled || undefined}
       aria-busy={busy || undefined}
-      className={`flex items-start justify-between gap-4 rounded-lg px-4 py-3 transition-opacity duration-[var(--dur-quick)] ease-[cubic-bezier(0.2,0.8,0.3,1)] ${
+      className={`flex items-center gap-3 ${ROW_PAD} transition-opacity duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${
         disabled ? "cursor-default opacity-55" : busy ? "cursor-progress" : "cursor-pointer"
       }`}
-      style={{
-        border: "1px solid var(--color-octo-hairline)",
-        background: "var(--color-octo-panel)",
-      }}
     >
       <div className="min-w-0 flex-1">
-        <div className="font-serif text-[14px] leading-tight text-octo-ivory">
-          {label}
-        </div>
-        {description && (
-          <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">
-            {description}
-          </div>
-        )}
+        <div className={ROW_TITLE}>{label}</div>
+        {description && <div className={ROW_HELP}>{description}</div>}
       </div>
       <Switch
         checked={checked}
@@ -101,7 +187,12 @@ export function ToggleRow({
 /** The settings switch on its own — for a row that needs more than a label
  *  beside it (a control that reveals under the switch). The switch has no
  *  text of its own, so `ariaLabel` (the setting's title) is required: it names
- *  the switch and is its tooltip unless `title` says something more specific. */
+ *  the switch and is its tooltip unless `title` says something more specific.
+ *
+ *  30 × 18 (spec §2.3: the switch replaces the toggle pill). Off: a
+ *  `border-strong` track (3:1) and a sage knob. On: brass-ghost under a
+ *  brass-dim edge and a brass knob, the one place a setting spends brass:
+ *  this is live. */
 export function Switch({
   checked,
   onChange,
@@ -127,18 +218,15 @@ export function Switch({
       data-testid={testId}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors disabled:cursor-default"
-      style={{
-        background: checked ? "var(--brass-ghost)" : "var(--color-octo-onyx)",
-        border: `1px solid ${checked ? "var(--brass-dim)" : "var(--color-octo-border-strong)"}`,
-      }}
+      className={`relative h-[18px] w-[30px] shrink-0 rounded-[9px] border transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] disabled:cursor-default ${FOCUS_RING} ${
+        checked ? "border-[var(--brass-dim)] bg-[var(--brass-ghost)]" : "border-octo-border-strong bg-transparent"
+      }`}
     >
       <span
-        className="absolute top-[2px] h-3.5 w-3.5 rounded-full transition-all"
-        style={{
-          left: checked ? "18px" : "3px",
-          background: checked ? "var(--color-octo-brass)" : "var(--color-octo-mute)",
-        }}
+        aria-hidden
+        className={`absolute left-[2px] top-[2px] h-3 w-3 rounded-full transition-[transform,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${
+          checked ? "translate-x-3 bg-octo-brass" : "translate-x-0 bg-octo-sage"
+        }`}
       />
     </button>
   );
@@ -146,10 +234,8 @@ export function Switch({
 
 // ─── Segmented row ────────────────────────────────────────────────────
 
-/** A labelled setting whose value is one of a small, fixed set of choices.
- *  The control mirrors the ModeSwitcher aesthetic (mono/uppercase segments,
- *  a brass-ghost pill marking the active one) so the two read as the same
- *  language. Stacked layout keeps wider option sets from cramping the label. */
+/** A setting whose value is one of a small, fixed set: the small segmented
+ *  control at the row's right (spec §3.3). */
 export function SegmentedRow<T extends string>({
   label,
   description,
@@ -168,31 +254,24 @@ export function SegmentedRow<T extends string>({
   testId?: string;
 }) {
   return (
-    <div
-      className="rounded-lg px-4 py-3"
-      style={{
-        border: "1px solid var(--color-octo-hairline)",
-        background: "var(--color-octo-panel)",
-      }}
-    >
-      <div className="font-serif text-[14px] leading-tight text-octo-ivory">{label}</div>
-      {description && (
-        <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">{description}</div>
-      )}
-      <Segments
-        className="mt-3"
-        value={value}
-        options={options}
-        onChange={onChange}
-        ariaLabel={ariaLabel ?? label}
-        testId={testId}
-      />
-    </div>
+    <SettingRow
+      title={label}
+      help={description}
+      control={
+        <Segments
+          value={value}
+          options={options}
+          onChange={onChange}
+          ariaLabel={ariaLabel ?? label}
+          testId={testId}
+        />
+      }
+    />
   );
 }
 
-/** The bare segmented control (mono/uppercase pills, brass-ghost active) —
- *  what `SegmentedRow` wraps; used on its own for page-level filters. */
+/** The small segmented control (`SegmentedControl`, `sm`) with a test id and
+ *  a class for its place — for a row's control or a pane's filter. */
 export function Segments<T extends string>({
   value,
   options,
@@ -209,38 +288,15 @@ export function Segments<T extends string>({
   className?: string;
 }) {
   return (
-    <div
-      role="radiogroup"
-      aria-label={ariaLabel}
-      data-testid={testId}
-      className={`inline-flex items-center gap-0.5 ${className}`}
-    >
-      {options.map((opt) => {
-        const active = opt.value === value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            onClick={() => onChange(opt.value)}
-            className={
-              "relative rounded-md border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.2em] transition-colors duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)] " +
-              (active
-                ? "text-octo-brass"
-                : "border-transparent text-octo-mute hover:text-octo-sage")
-            }
-            style={
-              active
-                ? { background: "var(--brass-ghost)", borderColor: "var(--brass-dim)" }
-                : undefined
-            }
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
+    <span data-testid={testId} className={`inline-flex ${className}`}>
+      <SegmentedControl
+        size="sm"
+        ariaLabel={ariaLabel}
+        value={value}
+        onChange={onChange}
+        options={options.map((o) => ({ value: o.value, label: o.label }))}
+      />
+    </span>
   );
 }
 
