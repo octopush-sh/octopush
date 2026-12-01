@@ -185,11 +185,13 @@ describe("turns read apart at a glance", () => {
   // whatever the machine's time zone or today's date.
   const SENT = new Date(2025, 11, 30, 14, 2).toISOString();
 
-  it("sets a user turn apart: a panel-2 block to the right, with the time it was sent (#1352)", () => {
+  it("sets a user turn apart: a card to the right, with the time it was sent (#1352)", () => {
     render(<ChatMessage message={{ role: "user", content: "Should it fail open?", createdAt: SENT }} />);
     const turn = screen.getByRole("article", { name: "You, Dec 30, 2025, 14:02" });
     expect(turn).toHaveAttribute("data-role", "user");
-    expect(turn.className).toContain("bg-octo-panel-2");
+    // A card of the surface ladder on the well, edged in its quiet hairline.
+    expect(turn.className).toContain("bg-octo-card");
+    expect(turn.className).toContain("border-octo-card-edge");
     expect(turn.className).toContain("rounded-card");
     expect(turn.className).toContain("ml-auto");
     expect(turn.className).toContain("max-w-[84%]");

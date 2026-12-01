@@ -1036,7 +1036,8 @@ describe("TerminalPane — the terminal ground (#1352, spec §3.11)", () => {
     const { container } = render(<TerminalPane terminalId="tg0" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
     await act(async () => { await Promise.resolve(); });
     const theme = xtermHoisted.last!.ctorOptions.theme as { background: string };
-    expect(theme.background).toBe("#0c0a08");
+    // Atelier's terminal ground is its card (the surface ladder).
+    expect(theme.background).toBe("#14110d");
     expect(container.querySelector(".xterm-container")!.getAttribute("data-ground")).toBe("theme");
   });
 
@@ -1062,7 +1063,7 @@ describe("TerminalPane — the terminal ground (#1352, spec §3.11)", () => {
     expect(term.dispose).not.toHaveBeenCalled();
 
     act(() => useTerminalPrefs.getState().toggleGround());
-    expect(term.options.theme?.background).toBe("#0c0a08");
+    expect(term.options.theme?.background).toBe("#14110d");
     expect(xc.getAttribute("data-ground")).toBe("theme");
     expect(getByTestId("terminal-starting").className).toContain("bg-octo-terminal-bg");
   });

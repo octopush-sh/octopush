@@ -25,7 +25,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 **Shipped so far:**
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
-- *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
+- *PR 4, the Companion:* on `bg` (its own `companion` step of the surface ladder since 2026-12-01, §1.3) with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
 - *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
 - *PR 6, Run:* the canvas is one terminal card (§8 "Run mode — the terminal card"): the session line in its 38px `panel` head (cells carry names while four or fewer fit), the panes and their captions on the theme's terminal ground in its body, the card's corners kept by the panes' slots; the empty state with an ink **Open terminal**; the spawn failure with a rouge label and a ghost **Try the shell again**; the offline line above the card.
 - *PR 6b, the terminal ground:* a Moon/Sun toggle in the Run card's head and a **Terminal ground** row in Settings › Appearance put every session's terminal on the theme's other ground, with an ANSI ink set solved for it in every theme (§1, `otherGroundPalette`).
@@ -36,7 +36,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 9, Review:* the navigator on the ground (head: the small segmented `Changes · N` / `Files` and the fold; the lists under label-voice headings; the commit card and the split ink Commit at its foot); the toolbar as one row of named icons with Accept all (raised) at its end; one card per file; the hunk header of spec §3.10 in sans; the loading card, the error state and the empty state (§8 "Review mode — the canvas").
 - *PR 10, New mission:* the wizard sheet (§8 "The New mission sheet"): `ModalShell` at 620px with the project chip, the step index and Close in its header, one serif headline per step, the footer on the ground (Continue ink, Begin the mission ceremonial); six choice cards in a radiogroup; the Isolation disclosure replaced by the From, Git and Runs in facts (Read-only and Ships nothing in their place); the share list as switch rows (the toggle pill retired there).
 - *PR 13a, the sweep's surfaces:* the sheet, the dialog and the palette on one frame (§4 "Sheets, dialogs and palettes", `lib/sheetStyles.ts`, `controls/Sheet.tsx`): the command palette, the file finder and text search, the two ⌘⌥K switchers and Go to definition as palettes (icons for the old glyphs, label-voice headings, the inset brass edge on the keyboard's row); every remaining `ModalShell` user as a sheet or a dialog with its buttons cast ink / ghost / quiet (the safe answer of a confirm is the focused ink primary); toasts and the update toast as lifted `panel` cards; Mission Control and the Logbook with the Settings room header (`RoomClose` is the quiet `Esc` Close); context menus in sans with label-voice headers; `Listbox` in sans; `Switch` moved to `controls/`.
-- *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
+- *PR 3, the rail:* on `bg` (the `chrome` step since 2026-12-01, §1.3) with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 - *PR 13b, the sweep's rules and cleanup:* `CLAUDE.md` / `AGENTS.md` take §2.3; the dead code earlier PRs left goes (`keyfade-tool`, `DIRECT_SMALL_CARD`, `COMPANION_X`, `SECTION_BODY`, `ROW_VALUE`, and three components nothing mounted: `ModelSwitcher`, `SessionSidebar`, `NewSessionDialog`); a shed bar tail takes no room (§8 "The window bar"); Review's navigator opens over the canvas where it can't sit beside it (§8 "Review mode — the canvas"); the builder's inspector docks under the flow on a narrow builder (§8 "Direct mode — canvas patterns"). **The epic is complete.**
 - *Follow-up R3, terminal polish (owner feedback, 2026-12-01):* the terminal itself, inside the card: the density's padding, the face and line height as Settings › Appearance › Terminal sets them, a soft bar cursor, a quiet scrollbar, contrast held for what programs bring, and the session header on an agent session's pane (§8 "Run mode — the terminal card").
 
@@ -66,6 +66,15 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 --color-octo-ink-on:          #0c0a08; /* the ink button's label = the theme's bg */
 --color-octo-terminal-alt-bg: #f4ecdb; /* the terminal's other ground: the theme's text */
 --color-octo-terminal-alt-fg: #0c0a08; /* its ink: the theme's bg */
+
+/* The surface ladder (owner, 2026-12-01) — derived per theme by themeStore.deriveSurfaceLadder (§1.3) */
+--color-octo-chrome:    #0c0a08;  /* window bar, rail, status bar = bg */
+--color-octo-companion: #080706;  /* the Companion: halfway from the chrome to the well */
+--color-octo-well:      #040303;  /* every mode's canvas, behind the cards */
+--color-octo-card-head: #0a0907;  /* the strip at the top of a card */
+--color-octo-card:      #14110d;  /* a card's body, the terminal = panel */
+--color-octo-card-edge: rgba(244, 236, 219, 0.065); /* a card's quiet edge: a 1.14 step on the card */
+--lift-card: 0 4px 20px rgba(0, 0, 0, 0.24), 0 1px 3px rgba(0, 0, 0, 0.18); /* a card's lift on the well */
 ```
 
 **Derived, never stored (Atelier, refined, #1352).** Every new value comes from the 15 `ThemeConfig` fields (`deriveRefinedTokens` in `stores/themeStore.ts`), so a hand-written `theme.json` keeps working; `styles.css` holds atelier's answers for first paint, held to the derivation by `styles_css_first_paint_matches_atelier` (theme.rs) and `themeStore.test.ts`, which also checks every built-in theme against the spec's table.
@@ -93,9 +102,9 @@ The `vellum` theme is not atelier inverted. Seven rules govern it, and they gene
 1. **Solve against the worst surface, not the canvas.** Every theme paints on three grounds — `bg`, `panel`, `panel_2`. `panel_2` is the hover/popover ground and is the strictest of the three in a light theme. The palette this replaced passed on `bg` and failed on hover.
 2. **Darken *and* saturate.** On onyx an ink earns contrast by lightening, which desaturates it. On cream the move reverses. Darkening alone leaves the palette muddy, so accents gain saturation as they lose lightness.
 3. **`accent_dim` inverts.** On onyx it is the *brighter* sibling used for emphasis; on cream emphasis runs the other way and it becomes the *deeper* chestnut.
-4. **The hairline gets stronger, not fainter.** Vellum's reads at 1.63:1 against its canvas where atelier's reads 1.28:1 against onyx. This is the same principle as the next point: structure that dark mode carries with brightness, light mode carries with line.
+4. **Structure comes from tone and shadow, not from line (owner, 2026-12-01).** This rule used to read "the hairline gets stronger, not fainter": Vellum's hairline sat at 1.63:1 on its canvas so its borders could carry the structure dark mode gets from brightness. The surface ladder (§1.3) carries it instead: chrome, well and card are separate tones, a card takes `--lift-card`, and Vellum's hairline is quiet (`#e4e1db`, the ink at about 7% over the chrome). A card's own edge is the quieter still `--color-octo-card-edge`.
 5. **Elevation inverts too.** Dark mode raises a surface by lightening it; a light theme has no headroom above `panel` before it hits paper-white. So `panel_2` **recesses**, and lift comes from border + shadow. Borders carry structure that brightness used to. **The soft lift is a token (2026-11-30, #1341):** `--lift-soft` is the one soft shadow a raised card may take. It is `0 0 0 0 transparent` on a dark ground and `0 6px 22px -12px` in the theme's own ink at 28% on a light one; `themeStore` sets it from the theme, `styles.css` holds the dark first-paint value. Use it as `shadow-[var(--lift-soft)]`. It is allowed on the Welcome desk (the prompt card) and on the chosen segment of a mode choice, nowhere else without a spec update. **Atelier, refined (#1352) extends it** to what the spec lifts at rest: a `panel` card, the chosen segment of any segmented control, the `raised` button, the rail's active row and a chosen choice card. It is never a glow, never coloured, and never the way to show emphasis. What floats (menus, popovers, sheets) takes `--lift-float` through `LIFTED_GROUND` (`lib/menuStyles.ts`) instead.
-6. **Never `#000` on `#fff`.** 21:1 halates for astigmatic readers and fatigues everyone across a full-screen IDE. Off-black on off-white, ~13:1.
+6. **Never `#000` on `#fff`.** 21:1 halates for astigmatic readers and fatigues everyone across a full-screen IDE. The ink stays off-black: Vellum's text is 13.9:1 on its chrome and 15.9:1 on its card, which is paper-white since the surface ladder (owner, 2026-12-01; the old "no pure white" input of #1352 is retired for the card). The guard is on the ink, at most 16:1 on the lightest surface (`vellum_avoids_the_halation_extremes`).
 7. **Amber is the token that fails.** A warning yellow essentially never clears AA on a light ground. Darken it to bronze, or put it in a chip with its own fill — and pair it with a glyph regardless, since WCAG 1.4.1 forbids carrying state in hue alone.
 
 **Every alpha is solved, never fixed.** A ratio is a function of two luminances, so the same alpha reads differently per palette. `themeStore` solves the search-match wash (`solveMatchWashAlpha`) and the diff-row tints (`solveTintAlpha` + `DIFF_TINT_TARGET`) against each theme's own background. Adding a new tint means adding a target, not a magic number.
@@ -128,6 +137,40 @@ Strings are verdigris rather than sage because sage (the theme's `textDim`) and 
 A changed word in the diff (`.wd-add` / `.wd-del`) is painted in the text ink, not its syntax ink: on the word fill the syntax inks fall under AA (verdigris, the string ink, falls below 4.5:1 on Vellum), the text ink doesn't. Search matches follow the same rule.
 
 ---
+
+### 1.3 The surface ladder (owner, 2026-12-01)
+
+The owner's feedback on v0.4.169: in Vellum everything shared one beige tone (bar, rail, status bar, Companion, the canvas and the terminal), the card's border was strong, and the terminal was the *darkest* surface when it should be the lightest. He asked for the depth of his reference prototype, in every theme. So every theme paints five grounds, from the frame inward:
+
+| Step | Token | Paints |
+|---|---|---|
+| **chrome** | `--color-octo-chrome` | the window bar, the rail, the status bar |
+| **companion** | `--color-octo-companion` | the Companion (and its sticky foot) |
+| **well** | `--color-octo-well` | every mode's canvas: the body row behind the rail and the Companion, the empty-project layer, Talk's exit wash |
+| **card-head** | `--color-octo-card-head` | the strip at the top of a card: Run's session line, Review's file header and hunk header, Direct's stage header |
+| **card** | `--color-octo-card` | a card's body: the terminal (`terminal_bg`), Talk's composer and asks, Review's diff, Direct's focus pane, decision card, brief card and stage line, Settings' cards |
+
+**One formula** (`themeStore.deriveSurfaceLadder`), from the theme's own fields, so a hand-written `theme.json` gets a ladder too: chrome = `bg`, card = `panel`, and the rest on the straight sRGB line between them (`mixHex`, which extrapolates):
+- well = chrome + w · (card − chrome), with w = **0.6** on a light ground (toward the card) and **−1** on a dark one (as far below the chrome as the card is above it);
+- companion = halfway from the chrome to the well;
+- card-head = 40% of the way from the well to the card (the well washed over the card).
+
+So on paper the card is the lightest thing on the screen (white in Vellum) and the well a lighter desk under it; in the dark the card is **raised** and the well a step deeper than the chrome. Near black a step has to be a whole one to read: at w = −0.5 (the first cut, reviewed on #1396) atelier's well sat 0.9 L* under its chrome and its Companion 0.3, one sRGB code, and the rail, the canvas and the Companion read as one black. In every theme `well < card-head < card` in lightness; the chrome sits under the well on a light ground and between the well and the card on a dark one. A card's edge is `--color-octo-card-edge`: the theme's text at the alpha that makes a **1.14** step on the card (`CARD_EDGE_STEP`, the reference's 7% ink over white), so it is equally quiet in every theme and never louder than the soft hairline. A card's lift is `--lift-card`: `0 4px 20px` + `0 1px 3px` in the theme's ink at 4% / 3% on a light ground, black at 24% / 18% on a dark one. Use the card recipe as `border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]`; dividers inside a card keep `hairline-soft`, and a control's resting edge keeps `border-strong`.
+
+| Theme | chrome | companion | well | card-head | card | edge α | ΔL* chrome→companion, companion→well | well→head | head→card |
+|---|---|---|---|---|---|---|---|---|---|
+| atelier | `#0c0a08` | `#080706` | `#040303` | `#0a0907` | `#14110d` | 0.065 | −0.9, −1.1 | +1.6 | +2.7 |
+| vellum | `#f2efe9` | `#f6f4f0` | `#faf9f6` | `#fcfbfa` | `#ffffff` | 0.07 | +1.7, +1.7 | +0.7 | +1.3 |
+| mossbank | `#0a120c` | `#060e08` | `#020904` | `#08100a` | `#121b14` | 0.06 | −1.4, −1.4 | +2.1 | +4.7 |
+| porcelain-indigo | `#0a0e1c` | `#060912` | `#020408` | `#080c18` | `#121830` | 0.06 | −1.7, −1.4 | +2.4 | +5.5 |
+| ember | `#100806` | `#0b0504` | `#060202` | `#0e0705` | `#1a0e0a` | 0.065 | −1.0, −0.9 | +1.5 | +2.7 |
+| dark | `#0a0a0b` | `#070707` | `#040403` | `#090909` | `#101013` | 0.065 | −0.8, −0.8 | +1.4 | +2.3 |
+| midnight | `#0d1117` | `#090c12` | `#04070c` | `#0b0f15` | `#161b22` | 0.065 | −1.7, −1.4 | +2.4 | +5.3 |
+| solarized-dark | `#002b36` | `#002630` | `#00202a` | `#032934` | `#073642` | 0.105 | −2.2, −2.7 | +4.1 | +5.7 |
+
+**Quiet but perceptible.** The reference's own quietest step (its well to its card head) is 0.74 L*, its largest (chrome to well) 3.2. Every neighbouring step here, the Companion's two included, is at least 0.7 and under 6 (0.7 to 5.7; `surfaceLadder.test.ts`), which also pins the table, the ordering and AA: every text ink (text, text_dim, text_muted, accent; all eight inks in Vellum) clears 4.5:1 on every step in the seven AA-capable themes. **The terminal sits on the card:** every built-in theme sets `terminal_bg` = `panel` (`every_theme_paints_its_terminal_on_the_card`), except Solarized Dark, whose body text clears AA only on its own base03 (4.75:1 there, 4.11:1 on base02), so its terminal stays on `bg`. The other ground (PR 6b) is unchanged: `text` on `bg` reversed.
+
+**Getting it to people who already chose a theme.** `theme.json` holds a whole copy of the palette picked, so a stored *built-in* takes this release's palette (`resolveStored`: a built-in is chosen by name, as the Appearance grid marks it); a theme under any other name is the user's own and paints as written. The pre-paint script restores the five grounds from the mirror (`octo:theme` carries `ladder`; atelier's and Vellum's own when there is no mirror), so a Vellum window never shows onyx chrome before the store runs.
 
 ## 2. Typography
 
@@ -750,12 +793,12 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 
 | Surface       | Width | Notes |
 |---------------|-------|-------|
-| Rail          | 280px / 44px | **The index** — one surface on `bg`, every line a 6px card (`panel-2` under the pointer, the active mission the one raised `panel` card), sans project lines, bare tinted mono glyphs, unboxed mono meta, a 2px state-only edge (brass active / marching), the single beacon; the find field at its head, Recently closed and Settings at its foot; collapsed it is the slim rail (44px, 32px cells). See "Workspace rail — the index" below. Groups (project sections and mission folders) are in the rail: see "Rail groups" below. |
+| Rail          | 280px / 44px | **The index** — one surface on the chrome (`bg`, §1.3), every line a 6px card (`panel-2` under the pointer, the active mission the one raised `panel` card), sans project lines, bare tinted mono glyphs, unboxed mono meta, a 2px state-only edge (brass active / marching), the single beacon; the find field at its head, Recently closed and Settings at its foot; collapsed it is the slim rail (44px, 32px cells). See "Workspace rail — the index" below. Groups (project sections and mission folders) are in the rail: see "Rail groups" below. |
 | Window bar    | 100%, 44px | `WindowBar.tsx` (#1352): the one bar. See "The window bar" below. It replaced the 28px top bar, the floating ContextHeader card and the mode band; the Atelier surfaces all remain, three of them now share a line. |
 | ContextHeader | the bar's left track | The identity cluster, one line: intent glyph · `project / [KEY] name` (sans 13) · the sandbox Shield · the branch fact (mono, middle-truncated) whose popover is the mission card · the working-tree chip · the PR chip. Identity only — never the modes. |
 | ModeSwitcher  | auto, the bar's centre | The segmented control (§4 "Segmented control"), as the app's one segmented **tablist**: sans title-case labels, the chosen segment on `panel` with `--lift-soft` and its icon in brass, the rest mute; one tab stop, ←/→ open the next mode. Four modes: Run (`SquareTerminal`) / Talk (`MessageSquare`) / Review (`GitCompare`) / Direct (`Waypoints`). Icons go on **all four** — iconising only one segment reads as a special case rather than a mode — and the labels stay, because mode navigation is where a wrong guess costs the most; only a narrow window sheds them (≤ 1180px), and only on the inactive modes, which keep icon, tooltip and name. A mode that needs you carries a pulsing 5px brass dot. |
-| Canvas        | flex  | Active mode content (chat / terminal panes, each under its caption / diff / pipeline track+focus pane). Ends `--shell-foot` above the status bar. |
-| Companion     | 312px (280–600), or 0 | On `bg`, folding to nothing (its toggle is in the window bar). Per-mode panels, under one grammar (see "Companion grammar" below): Chats + Conversation · Context + Changes · Ready to commit? + How it was built + Branch · Runs + Current run, the work context above them, the mission foot under them in every mode. |
+| Canvas        | flex  | On the well (§1.3; the body row paints it, so the gutters beside the canvas are well too). Active mode content (chat / terminal panes, each under its caption / diff / pipeline track+focus pane). Ends `--shell-foot` above the status bar. |
+| Companion     | 312px (280–600), or 0 | On the `companion` step (§1.3), folding to nothing (its toggle is in the window bar). Per-mode panels, under one grammar (see "Companion grammar" below): Chats + Conversation · Context + Changes · Ready to commit? + How it was built + Branch · Runs + Current run, the work context above them, the mission foot under them in every mode. |
 | Input bar     | flex  | Sans placeholder, ⌘K kbd hint. |
 
 **Mode canvases at a glance:**
@@ -768,7 +811,7 @@ Don't add chrome outside these surfaces. If a feature needs something new, propo
 
 ### The window bar (2026-11-30, #1352)
 
-One 44px bar (`--bar-h`) on `bg`, a `hairline-soft` bottom edge, spanning the window. Source: `src/components/WindowBar.tsx`; spec `superpowers/specs/2026-11-30-atelier-refined.md` §4.1.
+One 44px bar (`--bar-h`) on the chrome (`bg`, §1.3), a `hairline-soft` bottom edge, spanning the window. Source: `src/components/WindowBar.tsx`; spec `superpowers/specs/2026-11-30-atelier-refined.md` §4.1.
 
 - **Three tracks, `minmax(var(--bar-left-floor),1fr) auto minmax(0,1fr)`** (`.octo-bar-grid`, inside the bar: a container query styles only descendants), so the mode switcher sits at the window's centre whenever the centred share holds the left track's floor. **The floor is measured** (`lib/barFloor.ts`, run by `WindowBar` from a ResizeObserver on the track and each atom, a MutationObserver for atoms that mount or change text, and font loads; one pass a frame at most, before paint): the lights' room, the rail toggle and the cluster with every fixed atom whole, the name at 12ch, the branch fact at its icon box, a hover-revealed control at its full width (`data-bar-reserve`), and every optional atom left out. Layout widths, not bounding rects: an atom entering with `octo-pop-in` is scaled, and a transform never resizes the box. When the floor is wider than the centred share, the switcher moves off centre only as far as the floor needs, so nothing overlaps. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
 - **Left:** the traffic lights' room (80px; `trafficLightPosition` centres them in the bar), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
@@ -818,7 +861,7 @@ its restyle for Atelier, refined is spec `2026-11-30-atelier-refined.md` §3.4
 below, add their own):
 
 1. **One surface on the window's ground.** No project cards, no bordered
-   monograms, no chips. The rail sits on `bg` with a `hairline-soft` right
+   monograms, no chips. The rail sits on the chrome (`bg`) with a `hairline-soft` right
    edge; its list is inset 8px from both edges so that **every line is a 6px
    card** (`rounded-control`): no ground at rest, `panel-2` under the pointer,
    and the active mission's row the rail's one raised card (`panel` +
@@ -1133,10 +1176,12 @@ a secondary cue (WCAG 1.4.1).
 Spec §3.11 and §4.2. Run's canvas is **one card** and nothing else: the card
 is where you act, the Companion says what surrounds it (principle 1).
 
-- **The card.** `rounded-card` (12px), the `border` edge (the terminal card
-  keeps the stronger hairline, like popovers and sheets; other cards take
-  `hairline-soft`), `--lift-soft`, on `terminal-bg`. `RunCard.tsx`.
-- **The head** (38px, `panel`, a `hairline-soft` line under it) is the session
+- **The card.** `rounded-card` (12px), the card's quiet edge (`card-edge`)
+  and `--lift-card` on the well (the surface ladder, owner 2026-12-01, §1.3:
+  the terminal card no longer keeps the strong `border`; it stands off the
+  well by tone and shadow), on `terminal-bg`, which every built-in theme puts
+  on the card (Solarized Dark keeps its base03). `RunCard.tsx`.
+- **The head** (38px, `card-head`, a `card-edge` line under it) is the session
   line: cells and `+` from the left, the view's controls (the terminal ground
   toggle, then the layout button) at the right end. Controls are the 28px
   icon button; cells are 26px.
@@ -1380,7 +1425,7 @@ follow rules 1 and 2; new Companion work follows all three.
 `src/lib/companionStyles.ts`; components `CompanionSection`, `CompanionLink`,
 `CompanionFoot`.
 
-- **Ground.** On `bg`, a `hairline-soft` left edge. The header is the label
+- **Ground.** On the `companion` step of the surface ladder (§1.3: a hair from the chrome toward the well), a `hairline-soft` left edge. The header is the label
   "Companion" (`.octo-label`), 36px, nothing else: the toggle is the window
   bar's, and the Companion **folds to nothing** (no strip).
 - **Sections** are split by **22px of space** (`SECTION_SPACE`), never a rule,
@@ -1430,12 +1475,12 @@ What they share, for any Companion section built after them:
 
 ### Review mode — the canvas (Atelier, refined, 2026-11-30, #1352)
 
-Spec §4.5. The navigator and the canvas sit on the window's ground, 12px apart; what you act on is a card.
+Spec §4.5. The navigator and the canvas sit on the well (§1.3), 12px apart; what you act on is a card (`card`, `card-edge`, `--lift-card`), its file header on `card-head`.
 
 - **Navigator** (`ReviewSidebar`): 232px by default (200–640, the resize handle in the gap), folds to a 44px strip (folded by default on a narrow Review area). Where the area can't hold it beside the canvas at their least widths (below `OVERLAY_BELOW`, 572px: a 960px window with the rail and the Companion open), it opens **over** the canvas, a lifted panel (`LIFTED_GROUND`, `octo-menu-enter`) beside the strip and under the canvas's toolbar, at its own width, so neither its opener nor Accept all is covered. It is a drawer: it takes the focus as it opens, folds on Escape, a click outside or a picked file, and gives the focus back to its opener (which carries `aria-expanded`); what it opens out of its own DOM (a menu, a confirm) counts as inside. The strip stays in flow, so the canvas never moves. Head: the small segmented control filling the width (`Changes · N` / `Files`, each with its icon) and the fold icon (`PanelLeft`). The folded strip's open panel is raised on `panel` with `--lift-soft`, never brass. Changes: the conflict card when there is one, then "Staged" and "Unstaged" in the label voice (count in mono; the unstaged diff's `+N −M` at Unstaged's right; **Unstage all** as a quiet text action), 30px rows (stage box on the control edge, status letter in mono, never brass, the shortened mono path, Discard as an `X` icon on hover or focus). At the foot, the **commit card** (`panel`, `hairline-soft`, 12px, `--lift-soft`; `border-strong` while the focus is in it): the message in sans 13, then a bar on a `hairline-soft` top line with Draft (`PenLine` icon), Amend (checkbox) and the git menu (`⋯`). Under it the provenance switch row, then **Commit** as a split ink button (the chevron's menu: Commit and push, above the row, 224px but never wider than the row; an item that can't run stays focusable, mute, with its reason in a second mute line), then Push (ghost) · Fetch · Pull (quiet), then Open a pull request (quiet). Files: "Files" in the label voice with the filter and show-ignored icons at its right.
 - **Toolbar**: one row on the ground, 10px above the diff. Diff / Editor and the diff's source are small segmented controls; the Markdown layout is a small segmented control of icons. At the right, icon buttons (Side by side, Ignore whitespace, Tests, Commit history), the review pass (`ScanSearch`), then **Accept all** as the raised casting at the end, next to the diff. Nothing in the toolbar spends brass.
 - **File card**: one per file, 12px apart; `overflow: clip` (never `hidden`, which would make it a scroll container and unstick the hunk headers). Header 40px: the status letter in an 18px `panel-2` square, the mono path (middle-truncated), the hunk count, then the fold chevron and **Mark as viewed** (a check icon, verdigris once viewed).
-- **Hunk header** (spec §3.10): 34px on `panel-2` between `hairline-soft` lines, sticky. The range in mono (`Lines 12–20`, both sides in its title), `+N` verdigris, `−N` rouge; then Why? (quiet, `CircleHelp`), Ask for a change (icon), Reject (quiet), Accept (ghost), at the small button size. The focused hunk: the sanctioned `⟶` in brass before the range and a 2px brass edge inside its left side. Code rows are 24px, mono 12. The Why? drawer opens under the header that asked, on `panel`.
+- **Hunk header** (spec §3.10): 34px on `card-head` (the surface ladder; it was `panel-2`) between `hairline-soft` lines, sticky. The range in mono (`Lines 12–20`, both sides in its title), `+N` verdigris, `−N` rouge; then Why? (quiet, `CircleHelp`), Ask for a change (icon), Reject (quiet), Accept (ghost), at the small button size. The focused hunk: the sanctioned `⟶` in brass before the range and a 2px brass edge inside its left side. Code rows are 24px, mono 12. The Why? drawer opens under the header that asked, on `panel`.
 - **States**: *Empty*, a serif headline (26px), one sans line in sage, and a sans link with an arrow icon where one applies. *Loading*, a card with the label "Reading the diff…" and three static skeleton rows, fading in after 120ms; never a spinner. *Error*, the label "Couldn't read the diff" in rouge, one sentence, and a ghost **Read it again**.
 - The reject undo and the test output are cards under the diff; the review pass is a card over the diff's right side on `--lift-float`.
 
@@ -1470,7 +1515,7 @@ Atelier, refined (#1352 PR 8): on the run track and the builder's nodes the subs
 
 **Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `Switch` (§4; `TogglePill` is retired), `Stepper` (a `role="group"` named by its setting; the value an `<output>` that is a polite live region, so each step is announced; at a limit its button is `aria-disabled`, never `disabled`, so the keyboard focus stays on it), `Sheet` (`SheetHead`, `SheetTitle`, `SheetFoot`; §4 "Sheets, dialogs and palettes"), `Listbox` (sans 13 with a `ChevronDown`, the list on `LIFTED_GROUND` at 10px, a brass `Check` on the chosen option and the inset brass edge on the keyboard's row; portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
 
-**The run view's grammar (Atelier, refined, #1352 PR 8, spec §4.4; classes in `src/lib/directStyles.ts`).** The run view sits on the canvas's ground, padded 12px 14px: the run header and the stage track are chrome, the focus pane is **the one card** where you act (`DIRECT_CARD`: `panel`, `hairline-soft`, 12px, `--lift-soft`), the ledger is a mono line, and the decision card appears only when the run waits on you or has ended. Nothing else is standing chrome: the panel bands under the header and the track are gone.
+**The run view's grammar (Atelier, refined, #1352 PR 8, spec §4.4; classes in `src/lib/directStyles.ts`).** The run view sits on the canvas's ground (the well, §1.3), padded 12px 14px: the run header and the stage track are chrome, the focus pane is **the one card** where you act (`DIRECT_CARD`: `card`, `card-edge`, 12px, `--lift-card`; its stage header on `card-head`), the ledger is a mono line, and the decision card appears only when the run waits on you or has ended. Nothing else is standing chrome: the panel bands under the header and the track are gone.
 
 **Run header** — `Stage 2 of 3` in the label voice, the brief in sans 13 ivory (truncated; a button that opens the full brief, its `Maximize2` icon shown under the pointer and on focus), then Pause / Stop stage / Abort as 28px icon buttons (`iconButtonClass`; always mounted, faded and natively disabled while not applicable, Abort rouge under the pointer). The brief here is a line, not the headline: the brief's 17px serif is the launcher's.
 
@@ -1605,7 +1650,7 @@ A single full-width strip at the very bottom of the window (24px,
 `--status-h`), beneath both the rail and the main column. It is the one
 sanctioned piece of bottom chrome. Rules (Atelier, refined, #1352):
 
-- `bg-octo-bg`, top `border-octo-hairline-soft`, JetBrains Mono `text-[10.5px]`.
+- `bg-octo-chrome` (the surface ladder's chrome, §1.3), top `border-octo-hairline-soft`, JetBrains Mono `text-[10.5px]`.
 - Labels and readings in `text-octo-mute`/`text-octo-sage`. No brass: nothing
   here is live or begins.
 - Calm: no motion, no spring. It informs, it doesn't perform.

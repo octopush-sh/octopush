@@ -53,7 +53,7 @@ export function HunkRail({
     <div
       data-focused={focused}
       data-hunk-header
-      className="sticky top-0 z-10 flex h-[34px] items-center gap-2 border-y border-octo-hairline-soft bg-octo-panel-2 pl-3 pr-1.5 transition-[box-shadow,opacity] duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
+      className="sticky top-0 z-10 flex h-[34px] items-center gap-2 border-y border-octo-hairline-soft bg-octo-card-head pl-3 pr-1.5 transition-[box-shadow,opacity] duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
       style={{
         // The focus edge is drawn inside, so it never shifts the range.
         boxShadow: focused ? "inset 2px 0 0 var(--color-octo-brass)" : undefined,

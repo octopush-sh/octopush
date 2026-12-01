@@ -56,7 +56,10 @@ describe("Composer card", () => {
     render(<Composer workspaceId="w1" workspacePath="/ws" />);
     const card = document.querySelector('[data-tour="talk-composer"]') as HTMLElement;
     expect(card.className).toContain("rounded-card");
-    expect(card.className).toContain("bg-octo-panel");
+    // A card of the surface ladder: the card ground, its quiet edge, its lift.
+    expect(card.className).toContain("bg-octo-card");
+    expect(card.className).toContain("border-octo-card-edge");
+    expect(card.className).toContain("shadow-[var(--lift-card)]");
     // Keyless facts with a chevron: the value names itself.
     expect(screen.getByRole("button", { name: "Model: Claude Sonnet 5.5" })).toHaveAttribute("aria-haspopup", "listbox");
     expect(screen.getByRole("button", { name: "Effort: Standard" })).toHaveAttribute("aria-haspopup", "dialog");

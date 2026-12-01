@@ -107,7 +107,7 @@ describe("the pane grammar (Atelier, refined, #1352)", () => {
       </SettingsCard>,
     );
     const card = screen.getByTestId("card");
-    expect(card).toHaveClass("bg-octo-panel", "rounded-card", "border-octo-hairline-soft", "divide-octo-hairline-soft");
+    expect(card).toHaveClass("bg-octo-card", "rounded-card", "border-octo-card-edge", "divide-octo-hairline-soft");
     expect(within(card).getByText("Font size")).toHaveClass("font-medium");
     expect(within(card).getByText("Font size").className).not.toContain("font-serif");
     expect(within(card).getByRole("button", { name: "13" })).toBeInTheDocument();

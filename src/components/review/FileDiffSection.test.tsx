@@ -21,7 +21,9 @@ describe("FileDiffSection", () => {
     expect(getByRole("img", { name: "Modified" })).toHaveTextContent("M");
     expect(getByText("src/a.ts")).toBeTruthy();
     const card = container.querySelector("[data-file-card]")!;
-    expect(card).toHaveClass("rounded-card", "border-octo-hairline-soft", "bg-octo-panel", "shadow-[var(--lift-soft)]");
+    expect(card).toHaveClass("rounded-card", "border-octo-card-edge", "bg-octo-card", "shadow-[var(--lift-card)]");
+    // Its header is the card's head strip (the surface ladder).
+    expect(card.querySelector(".octo-filehead")).toHaveClass("bg-octo-card-head");
     // Clip, never hidden: a hidden card would be a scroll container, and the
     // hunk headers inside would stop sticking to the diff.
     expect(card).toHaveClass("overflow-clip");

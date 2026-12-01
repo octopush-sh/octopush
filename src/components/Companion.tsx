@@ -145,7 +145,7 @@ export function Companion({
       // Flush to the window's right edge, floor to ceiling, on the window's
       // ground — the mirror of the WorkspaceRail. One soft hairline toward
       // the canvas, no radius, no margin (Atelier, refined, #1352).
-      className="flex h-full min-h-0 flex-col border-l border-octo-hairline-soft bg-octo-bg"
+      className="flex h-full min-h-0 flex-col border-l border-octo-hairline-soft bg-octo-companion"
       aria-label="Companion"
     >
       {/* Header: the panel's name in the label voice. Its toggle is in the

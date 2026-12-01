@@ -29,7 +29,8 @@ describe("xtermTheme", () => {
   it("falls back to the Onyx & Brass palette when no CSS var is set", () => {
     // jsdom has no stylesheet, so getPropertyValue returns "" → fallbacks.
     const theme = getXtermTheme();
-    expect(theme.background).toBe("#0c0a08");
+    // Atelier's terminal ground is its card, `panel` (the surface ladder).
+    expect(theme.background).toBe("#14110d");
     expect(theme.foreground).toBe("#f4ecdb");
     expect(theme.cursor).toBe("#d4a574");
   });

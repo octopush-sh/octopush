@@ -44,7 +44,10 @@ pub struct ThemeConfig {
     pub text: String,
     pub text_dim: String,
     pub text_muted: String,
-    /// xterm.js terminal background (may differ from panel bg).
+    /// xterm.js terminal background. The terminal is content, so every
+    /// built-in theme puts it on the card, `panel` (the surface ladder, owner
+    /// 2026-12-01), except Solarized Dark, whose body text clears AA only on
+    /// its own base03 (`bg`). A hand-written theme may still set any ground.
     pub terminal_bg: String,
 }
 
@@ -76,14 +79,14 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#f4ecdb".into(),
             text_dim: "#95897a".into(),
             text_muted: "#8c7f6c".into(),
-            terminal_bg: "#0c0a08".into(),
+            terminal_bg: "#14110d".into(),
         },
 
         // ─── Premium family — 4 new moods ────────────────────────────
 
-        // Vellum: the brand in daylight. Cream parchment, chestnut ink,
-        // gilded edges. The only light theme — meant for users who want
-        // Octopush at a sunlit workbench.
+        // Vellum: the brand in daylight. Warm paper, chestnut ink, gilded
+        // edges. The only light theme — meant for users who want Octopush at a
+        // sunlit workbench.
         //
         // Every ink here is SOLVED, not eyeballed, and the arithmetic is
         // enforced by `vellum_clears_wcag_aa_on_every_surface` below. Three
@@ -98,24 +101,31 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
         //     the palette muddy.
         //  3. `accent_dim` inverts its meaning. On onyx it is the *brighter*
         //     sibling used for emphasis; on cream emphasis runs the other way,
-        //     so vellum's is a deeper chestnut (7.54:1) for hover/pressed.
+        //     so vellum's is a deeper chestnut for hover/pressed.
         //
-        // The ground is off-white and the ink off-black on purpose: pure
-        // #000-on-#fff is 21:1, which halates for astigmatic readers and
-        // fatigues everyone across a full-screen IDE. This pairing lands at
-        // 13.5:1 — well past AA, well short of glare.
+        // The surface ladder (owner, 2026-12-01): `bg` is the chrome, a
+        // greyed paper rather than the old yellow cream, and `panel` is the
+        // card, paper-white, so what you work on is the lightest thing on the
+        // screen. The well behind the cards, the Companion and the card's head
+        // are derived between the two (themeStore.deriveSurfaceLadder).
+        // `terminal_bg` is the card: the terminal is content, not chrome.
+        // Lift comes from tone and a soft shadow, so `border` is a quiet
+        // hairline (the ink at about 7% over the chrome), no longer the strong
+        // line this theme used to draw around every surface.
+        //
+        // The ink stays off-black on purpose: pure #000 on #fff is 21:1, which
+        // halates for astigmatic readers and fatigues everyone across a
+        // full-screen IDE. This ink lands at 13.9:1 on the chrome and 15.9:1
+        // on the white card — well past AA, well short of glare.
         ThemeConfig {
             name: "vellum".into(),
-            bg: "#f2ece0".into(),
-            panel: "#faf6ec".into(),
-            // Light-mode elevation inverts: there is no headroom above `panel`
-            // before it becomes paper-white, so the "raised" surface RECESSES
-            // instead, and lift is carried by border + shadow.
-            panel_2: "#ece4d4".into(),
-            // Stronger than atelier's hairline reads on onyx (1.63:1 vs 1.28:1)
-            // and on purpose: a light theme cannot lift a surface by brightening
-            // it, so its borders carry structure the dark theme gets for free.
-            border: "#c9ba95".into(),
+            bg: "#f2efe9".into(),
+            panel: "#ffffff".into(),
+            // Light-mode elevation inverts: there is no headroom above the
+            // white card, so the "raised" hover/popover step RECESSES instead
+            // (the ink at about 4% over the chrome).
+            panel_2: "#eae7e1".into(),
+            border: "#e4e1db".into(),
             border_strong: "#8a7a5f".into(),
             accent: "#91522c".into(),
             accent_dim: "#6d3710".into(),
@@ -128,7 +138,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#2a201a".into(),
             text_dim: "#6d5e4b".into(),
             text_muted: "#6f5f4a".into(),
-            terminal_bg: "#f2ece0".into(),
+            terminal_bg: "#ffffff".into(),
         },
 
         // Mossbank: deep evergreen and warm amber. Forest atelier.
@@ -147,7 +157,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#e8e5da".into(),
             text_dim: "#95a098".into(),
             text_muted: "#7f8f84".into(),
-            terminal_bg: "#0a120c".into(),
+            terminal_bg: "#121b14".into(),
         },
 
         // Porcelain & Indigo: deep indigo lacquer, porcelain inlay, soft
@@ -167,7 +177,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#e8e8ee".into(),
             text_dim: "#999fb5".into(),
             text_muted: "#858a9f".into(),
-            terminal_bg: "#0a0e1c".into(),
+            terminal_bg: "#121830".into(),
         },
 
         // Ember: forge after dark, ember orange against warm charred panel.
@@ -186,7 +196,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#f0e0d0".into(),
             text_dim: "#a09080".into(),
             text_muted: "#937f6c".into(),
-            terminal_bg: "#100806".into(),
+            terminal_bg: "#1a0e0a".into(),
         },
 
         // ─── Legacy themes ───────────────────────────────────────────
@@ -205,7 +215,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#e4e4e7".into(),
             text_dim: "#a1a1aa".into(),
             text_muted: "#7f7f8c".into(),
-            terminal_bg: "#0a0a0b".into(),
+            terminal_bg: "#101013".into(),
         },
         ThemeConfig {
             name: "midnight".into(),
@@ -222,7 +232,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#c9d1d9".into(),
             text_dim: "#8b949e".into(),
             text_muted: "#7e8996".into(),
-            terminal_bg: "#0d1117".into(),
+            terminal_bg: "#161b22".into(),
         },
         ThemeConfig {
             name: "solarized-dark".into(),
@@ -239,6 +249,8 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
             text: "#839496".into(),
             text_dim: "#657b83".into(),
             text_muted: "#586e75".into(),
+            // Its base03, not the card: Solarized's body text is 4.75:1 here
+            // and 4.11:1 on base02 (`panel`), so its terminal stays put.
             terminal_bg: "#002b36".into(),
         },
     ]
@@ -452,10 +464,37 @@ mod tests {
             (10.0..=16.0).contains(&ink),
             "vellum text-on-bg is {ink:.2}:1; expected 10–16 (AA without glare)"
         );
+        // The card is paper-white since the surface ladder (owner,
+        // 2026-12-01), so the glare guard moved to the ink: on the lightest
+        // surface it stays off-black, well short of #000 on #fff's 21:1.
+        let on_card = contrast_ratio(&vellum.text, &vellum.panel);
         assert!(
-            contrast_ratio(&vellum.panel, "#ffffff") > 1.02,
-            "vellum's lightest surface must be off-white, not paper-white"
+            on_card <= 16.0,
+            "vellum text-on-card is {on_card:.2}:1; the ink must stay off-black on the white card"
         );
+    }
+
+    /// The terminal is content, so it sits on the card (the surface ladder,
+    /// owner 2026-12-01): every built-in theme sets `terminal_bg` to `panel`.
+    /// Solarized Dark is the one exception, and for a reason theme.rs already
+    /// records: its body text clears AA on its own base03 and not on base02.
+    #[test]
+    fn every_theme_paints_its_terminal_on_the_card() {
+        for t in builtin_themes() {
+            if t.name == "solarized-dark" {
+                assert_eq!(
+                    t.terminal_bg, t.bg,
+                    "solarized-dark keeps its terminal on base03"
+                );
+                assert!(contrast_ratio(&t.text, &t.terminal_bg) >= 4.5);
+                continue;
+            }
+            assert_eq!(
+                t.terminal_bg, t.panel,
+                "{}: the terminal sits on the card",
+                t.name
+            );
+        }
     }
 
     /// The one theme excluded from the text-ink AA gate below.
@@ -557,6 +596,13 @@ mod tests {
             ("--color-octo-ink-on", &atelier.bg),
             ("--color-octo-terminal-alt-bg", &atelier.text),
             ("--color-octo-terminal-alt-fg", &atelier.bg),
+            // The surface ladder (owner, 2026-12-01; themeStore.
+            // deriveSurfaceLadder): the chrome is `bg`, the card is `panel`,
+            // and the terminal sits on the card. The steps between them are
+            // derived, and held to the derivation by themeStore.test.ts.
+            ("--color-octo-chrome", &atelier.bg),
+            ("--color-octo-card", &atelier.panel),
+            ("--color-octo-terminal-bg", &atelier.terminal_bg),
         ] {
             let needle = format!("{token}:");
             let line = css
