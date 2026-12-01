@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronDown, GitBranch, RotateCcw } from "lucide-react";
 import { useIssuesStore } from "../stores/issuesStore";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
@@ -184,6 +184,24 @@ export function WorkContextPanel({
         : false;
   const refreshable = activePill === "mine" || activePill === "epic";
 
+  // Whether the lists overflow the room they have: only then does their
+  // wrapper scroll and fade (measured, and re-measured as the Companion is
+  // resized or the lists change).
+  const listsRef = useRef<HTMLDivElement | null>(null);
+  const [listsOverflow, setListsOverflow] = useState(false);
+  const listsKey = visiblePills.map((p) => `${p.key}:${p.count}`).join("|");
+  useLayoutEffect(() => {
+    const el = listsRef.current;
+    if (!el) return;
+    const measure = () => setListsOverflow(el.scrollWidth > el.clientWidth + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, [listsKey]);
+
   function handleRefresh() {
     if (activePill === "mine") void load();
     else if (activePill === "epic" && epicKey) void loadEpic(epicKey);
@@ -195,29 +213,36 @@ export function WorkContextPanel({
     <div data-testid="work-context" className="px-3.5 pb-[22px]">
       {/* ── Lists (a small segmented control) + refresh + fold ───── */}
       <div className="flex items-center gap-1">
+        {/* The tray keeps its natural width; when it is wider than the room
+            this wrapper scrolls it sideways and fades its right edge, and only
+            then. Its 4px of padding keeps the segments' focus ring inside the
+            scroll box, so the ring is never clipped. */}
         <div
-          role="tablist"
-          aria-label="Work context"
-          // Scrolls sideways when the lists overflow a narrow Companion; the
-          // static right-edge fade hints that it does.
-          className={`${SEGMENT_TRAY} flex min-w-0 flex-1 overflow-x-auto [mask-image:linear-gradient(to_right,black_85%,transparent)]`}
+          ref={listsRef}
+          data-testid="work-context-lists"
+          data-overflow={listsOverflow || undefined}
+          className={`-my-1 min-w-0 flex-1 py-1 pl-1 -ml-1 ${
+            listsOverflow ? "overflow-x-auto pr-1 [mask-image:linear-gradient(to_right,black_85%,transparent)]" : ""
+          }`}
         >
-          {visiblePills.map((p) => {
-            const active = p.key === activePill;
-            return (
-              <button
-                key={p.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setActivePill(p.key)}
-                className={`shrink-0 ${segmentClass({ chosen: active, size: "sm" })}`}
-              >
-                {p.label}
-                <span className="octo-tabular font-mono text-[10.5px] font-normal text-octo-mute">{p.count}</span>
-              </button>
-            );
-          })}
+          <div role="tablist" aria-label="Work context" className={`${SEGMENT_TRAY} inline-flex`}>
+            {visiblePills.map((p) => {
+              const active = p.key === activePill;
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActivePill(p.key)}
+                  className={`shrink-0 ${segmentClass({ chosen: active, size: "sm" })}`}
+                >
+                  {p.label}
+                  <span className="octo-tabular font-mono text-[10.5px] font-normal text-octo-mute">{p.count}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
         {refreshable && configured && (
           <button

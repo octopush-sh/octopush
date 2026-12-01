@@ -1210,7 +1210,9 @@ follow rules 1 and 2; new Companion work follows all three.
 - **The work context's lists** are a small segmented control
   (`SEGMENT_TRAY`, `segmentClass` `sm`), not pills.
 - **Brass** is left for a meter's fill, a link's arrow under the pointer, a
-  paused run's status and the one ceremonial CTA ("Make it a project").
+  paused run's status and the one ceremonial CTA ("Make it a project"). A
+  cost is data: Talk's `spent`, like Run's Spent and the foot's spend, is
+  ivory, never brass.
 
 Run's sections (`CompanionRun`) follow the spec
 `docs/superpowers/specs/2026-11-18-run-mode-and-rail-groups-design.md`, Part 4.

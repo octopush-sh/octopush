@@ -937,8 +937,9 @@ function App() {
   const panesFold = (activeMode === "run" && runPaneCount > 1) || (activeMode === "talk" && talkSeatOpen);
   const companionFold = useCompanionFold(panesFold, isCompanionCollapsed, setIsCompanionCollapsed);
   const companionCollapsed = companionFold.collapsed;
-  // A mode switch that glides the Companion to or from its strip holds every
-  // PTY's size until the glide ends: one resize per visible session.
+  // A mode switch that glides the Companion away or back (it folds to no width
+  // since #1352) holds every PTY's size until the glide ends: one resize per
+  // visible session.
   const companionStrip = isCompanionCollapsed || panesFold;
   const companionRef = useRef<HTMLDivElement>(null);
   const onCompanionGlideEnd = useFoldSettle(activeMode, companionStrip, {
@@ -3017,7 +3018,11 @@ function App() {
           edge: drag to widen/narrow, double-click to reset to default. */}
       <div
         ref={companionRef}
-        className="relative flex shrink-0 flex-col transition-all duration-[220ms]"
+        // Folded (not floating over split panes), the container clips: nothing
+        // it held, an error card included, can show at zero width.
+        className={`relative flex shrink-0 flex-col transition-all duration-[220ms] ${
+          companionFold.collapsed ? "overflow-hidden" : ""
+        }`}
         style={{
           width: companionStrip ? COMPANION_COLLAPSED_WIDTH : companionWidth,
         }}
@@ -3047,7 +3052,10 @@ function App() {
             }
             style={companionFold.over ? { width: companionWidth } : undefined}
           >
-          <ErrorBoundary surface="Companion" resetKey={activeWorkspaceId} compact={companionFold.collapsed}>
+          {/* No compact form: folded, the Companion takes no width, and its
+              container clips, so an error card from before the fold can't
+              spill into the canvas (#1352). */}
+          <ErrorBoundary surface="Companion" resetKey={activeWorkspaceId}>
           <Companion
             mode={activeMode}
             workspaceId={activeWorkspaceId}
