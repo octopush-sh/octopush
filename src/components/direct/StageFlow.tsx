@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pencil } from "lucide-react";
+import { ArrowUp, Pencil } from "lucide-react";
 import type { PipelineStage } from "../../lib/ipc";
 import { TOOLS } from "../builder/graph";
 import { iconForRole } from "../../lib/roleIcons";
@@ -8,7 +8,7 @@ import { stageTitle } from "../../lib/stageMeta";
 import { effortApplies } from "../../lib/claudeCli";
 import { ModelPicker } from "../ModelPicker";
 import { Reveal } from "../primitives/Reveal";
-import { IconButton } from "../controls/IconButton";
+import { IconAction } from "../controls/Button";
 
 interface Props {
   stages: PipelineStage[];
@@ -26,7 +26,8 @@ function escalationLabel(s: PipelineStage, model: string): string | null {
   return null;
 }
 
-/** The selected ensemble's crew at two altitudes. At rest: ONE quiet line —
+/** The selected crew at two altitudes (Atelier, refined, #1352 PR 7: the
+ *  stage line is a card, spec §4.4). At rest: ONE quiet line —
  *  role icon + name (+ the overridden model in mute), hairline connectors, the
  *  ⟜ gate mark on the stage that pauses for approval, ⟲ ×N on a looping
  *  review. The pencil unfolds the crew editor (Reveal): wrapping stage cards
@@ -43,7 +44,10 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
 
   return (
     <div>
-      <div className="flex items-center gap-2 rounded-lg border border-octo-hairline bg-octo-panel-2 px-3.5 py-2.5">
+      <div
+        data-tour="direct-launcher-stage-line"
+        className="flex items-center gap-2 rounded-card border border-octo-hairline-soft bg-octo-panel py-2 pl-3.5 pr-2 shadow-[var(--lift-soft)]"
+      >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-y-2">
           {sorted.map((s, i) => {
             const Icon = iconForRole(s.role);
@@ -53,16 +57,16 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
             const looping = s.loopTargetPosition !== null;
             return (
               <span key={s.id} className="flex items-center">
-                {i > 0 && <span className="mx-2 h-px w-[22px] shrink-0 bg-octo-hairline" aria-hidden="true" />}
+                {i > 0 && <span className="mx-2.5 h-px w-[22px] shrink-0 bg-octo-hairline" aria-hidden="true" />}
                 {s.checkpoint && (
                   <span className="mr-1 font-mono text-[12px] text-octo-brass" title="Pauses for your approval">
                     ⟜
                   </span>
                 )}
-                <span className="text-octo-sage" title={s.role.replace(/_/g, " ")}>
-                  <Icon size={11} strokeWidth={1.75} />
+                <span className="text-octo-mute" title={s.role.replace(/_/g, " ")}>
+                  <Icon size={14} strokeWidth={1.75} aria-hidden />
                 </span>
-                <span className="ml-1.5 max-w-[32ch] truncate text-[12px] text-octo-sage" title={stageTitle(s)}>
+                <span className="ml-1.5 max-w-[32ch] truncate text-[12.5px] text-octo-ivory" title={stageTitle(s)}>
                   {stageTitle(s)}
                 </span>
                 {override && (
@@ -71,16 +75,16 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
                   </span>
                 )}
                 {s.effort && effortApplies(s.substrate, model) && (
-                  <span className="ml-1.5 font-mono text-[10px] text-octo-brass" title="Reasoning effort for this stage">
+                  <span className="ml-1.5 font-mono text-[10px] text-octo-mute" title="Reasoning effort for this stage">
                     · {s.effort}
                   </span>
                 )}
                 {escLabel && (
                   <span
-                    className="ml-1.5 font-mono text-[10px] text-octo-brass"
+                    className="ml-1.5 font-mono text-[10px] text-octo-mute"
                     title={`Escalates to ${s.escalateModel ?? "higher effort"} if this stage fails`}
                   >
-                    · ↑ {escLabel}
+                    · <ArrowUp size={10} aria-hidden className="inline align-[-1px]" /> {escLabel}
                   </span>
                 )}
                 {looping && (
@@ -95,17 +99,16 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
             );
           })}
         </div>
-        <IconButton
+        <IconAction
+          icon={Pencil}
           label={editing ? "Close the crew editor" : "Edit the crew"}
-          ariaExpanded={editing}
+          aria-expanded={editing}
           onClick={() => {
             const next = !editing;
             setEditing(next);
             if (next) setEverOpened(true);
           }}
-        >
-          <Pencil size={12} strokeWidth={1.75} />
-        </IconButton>
+        />
       </div>
 
       {everOpened && (
@@ -148,14 +151,14 @@ function CrewCard({
 
   return (
     <div
-      className="octo-rise-in flex w-[210px] shrink-0 flex-col gap-2.5 rounded-lg border border-octo-hairline bg-octo-panel-2 px-3.5 py-3"
+      className="octo-rise-in flex w-[210px] shrink-0 flex-col gap-2.5 rounded-pop border border-octo-hairline-soft bg-octo-panel px-3.5 py-3 shadow-[var(--lift-soft)]"
       style={{ animationDelay: `calc(${Math.min(index, 8)} * var(--stagger-step))` }}
     >
       <div className="flex items-center gap-2">
-        <span className="text-octo-sage" title={stage.role.replace(/_/g, " ")}>
-          <Icon size={14} strokeWidth={1.75} />
+        <span className="text-octo-mute" title={stage.role.replace(/_/g, " ")}>
+          <Icon size={14} strokeWidth={1.75} aria-hidden />
         </span>
-        <span className="min-w-0 flex-1 truncate font-serif text-[14px] text-octo-ivory" title={stageTitle(stage)}>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-octo-ivory" title={stageTitle(stage)}>
           {stageTitle(stage)}
         </span>
         <span className="font-mono text-[10px] text-octo-mute">{index + 1}</span>
@@ -172,7 +175,7 @@ function CrewCard({
 
       <div className="flex items-center gap-2">
         <span
-          className={`rounded-sm px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.18em] ${
+          className={`rounded-control px-1.5 py-0.5 font-mono text-[10.5px] ${
             cliManaged
               ? "bg-[var(--state-purple-ghost)] text-octo-state-purple"
               : "bg-[var(--state-blue-ghost)] text-octo-state-blue"
@@ -182,7 +185,7 @@ function CrewCard({
         </span>
         {stage.effort && effortApplies(stage.substrate, model) && (
           <span
-            className="rounded-sm bg-[var(--brass-ghost)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-brass"
+            className="rounded-control bg-octo-panel-2 px-1.5 py-0.5 font-mono text-[10.5px] text-octo-sage"
             title="Reasoning effort for this stage"
           >
             {stage.effort}
@@ -190,10 +193,10 @@ function CrewCard({
         )}
         {escLabel && (
           <span
-            className="rounded-sm bg-[var(--brass-ghost)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-brass"
+            className="rounded-control bg-octo-panel-2 px-1.5 py-0.5 font-mono text-[10.5px] text-octo-sage"
             title={`Escalates to ${stage.escalateModel ?? "higher effort"} if this stage fails`}
           >
-            ↑ {escLabel}
+            <ArrowUp size={10} aria-hidden className="inline align-[-1px]" /> {escLabel}
           </span>
         )}
         <span
@@ -207,7 +210,7 @@ function CrewCard({
             />
           ))}
         </span>
-        <span className="ml-auto flex items-center gap-2 font-mono text-[9px] uppercase tracking-[0.18em]">
+        <span className="ml-auto flex items-center gap-2 font-mono text-[10.5px]">
           {stage.checkpoint && (
             <span className="text-octo-brass" title="Pauses for your approval">⟜ gate</span>
           )}

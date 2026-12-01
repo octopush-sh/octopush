@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import { repoHooksItems, repoHooksLine, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
@@ -23,7 +23,14 @@ import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
-import { CircleDot, FileUp } from "lucide-react";
+import { AlertTriangle, CircleDollarSign, CircleDot, FileUp, Info, Plus, WifiOff } from "lucide-react";
+import { Button, FOCUS_RING } from "./controls/Button";
+import { Chip } from "./controls/Chip";
+import { Fact } from "./genesis/Fact";
+import { Reveal } from "./primitives/Reveal";
+import { useOnline } from "../hooks/useOnline";
+import { useProvidersStore } from "../stores/providersStore";
+import { tourId } from "../lib/tour/ids";
 import { UnattendedReadiness } from "./UnattendedReadiness";
 import { RichPromptTextarea } from "./direct/RichPromptTextarea";
 import { useMissionsStore } from "../stores/missionsStore";
@@ -32,6 +39,7 @@ import {
   estimateBreakdownTitle,
   estimateRangeText,
   estimateSavingsText,
+  formatUsd,
   unpricedTitle,
 } from "../lib/cost";
 
@@ -90,7 +98,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const loaded = usePipelineStore((s) => s.loaded);
   const load = usePipelineStore((s) => s.load);
   const error = usePipelineStore((s) => s.error);
-  const { usage } = useEntitlement();
+  const { usage, plan } = useEntitlement();
   // The footer's reading (polled every 2 s); warns, never blocks.
   const lowDisk = usePerfStore((s) => lowDiskLine(s.stats?.disk));
 
@@ -379,19 +387,98 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     else onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText));
   };
 
+
+  // Offline (spec §4.4): a crew whose stages call a cloud model over the API
+  // can't start; one on Claude Code or a local model can, so Begin is held
+  // back only for the first.
+  const online = useOnline();
+  const providers = useProvidersStore((s) => s.providers);
+  const refreshCatalog = useProvidersStore((s) => s.refresh);
+  useEffect(() => {
+    if (!online) void refreshCatalog();
+  }, [online, refreshCatalog]);
+  const needsNetwork = useMemo(() => {
+    if (!selected) return false;
+    const local = new Set(providers.filter((p) => p.local).flatMap((p) => p.models.map((m) => m.id)));
+    return effectiveStages.some((st) => st.substrate !== "cli" && !local.has(overrides[st.position] ?? st.agentModel));
+  }, [selected, effectiveStages, overrides, providers]);
+  const offlineBlocks = !online && needsNetwork;
+
+  // The crew rail is a radiogroup with one tab stop: the chosen ticket, or the
+  // last one the arrows reached. The arrows move; Space, Enter or a click
+  // chooses (choosing a crew drops its model picks, so a keypress that is only
+  // looking never does it).
+  const ticketRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [ticketStop, setTicketStop] = useState<number | null>(null);
+  const selectedIndex = Math.max(0, pipelines.findIndex((p) => p.pipeline.id === selectedId));
+  const stopAt = ticketStop !== null && ticketStop < pipelines.length ? ticketStop : selectedIndex;
+  const onTicketKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const n = pipelines.length;
+    if (n < 2) return;
+    const from = ticketRefs.current.findIndex((el) => el === document.activeElement);
+    const base = from < 0 ? stopAt : from;
+    let next = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (base + 1) % n;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (base - 1 + n) % n;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = n - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    setTicketStop(next);
+    ticketRefs.current[next]?.focus();
+  };
+
+  // The brief bar's budget fact: its value at rest, the input one click away.
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const closeBudget = useCallback(() => setBudgetOpen(false), []);
+  const budget = parseBudget(budgetText);
+
+  const beginReason = executingRun
+    ? "A run is in progress — finish or abort it before starting another."
+    : quotaExhausted
+      ? "Monthly Direct runs are used up."
+      : offlineBlocks
+        ? "Offline: pick a crew that runs on Claude Code or a local model"
+        : !loaded
+          ? "Reading the crews…"
+          : !selected
+            ? "Choose a crew first"
+            : !task.trim()
+              ? "Write the brief first"
+              : null;
+  const reasonLine = executingRun || quotaExhausted || offlineBlocks ? beginReason : null;
+  const runsLeft = usage
+    ? usage.limit != null
+      ? `${Math.max(0, usage.limit - usage.used)} ${usage.limit - usage.used === 1 ? "run" : "runs"} left this month${plan === "free" ? " · Free" : ""}`
+      : `${usage.used} run${usage.used === 1 ? "" : "s"} this month`
+    : null;
+
   return (
     <div
-      className="min-h-0 flex-1 overflow-auto px-8 py-7 octo-fade-in"
+      className="min-h-0 flex-1 overflow-auto px-6 py-8 octo-fade-in"
       onDragOver={(e) => { if (dragHasFiles(e)) e.preventDefault(); }}
       onDrop={(e) => { openDroppedCrew(e); }}
     >
-      <div className="mx-auto max-w-[940px]">
-        {/* Ceremony — serif title + one sans line. No eyebrow, no rule. */}
-        <h1 className="m-0 font-serif text-[22px] tracking-[-0.005em] text-octo-ivory">Direct the work</h1>
-        <p className="mb-7 mt-1 text-[12px] text-octo-sage">A crew of agents, your brief, one run.</p>
+      <div className="mx-auto max-w-[760px]">
+        {/* The headline and one sans line (spec §4.4). */}
+        <h1 className="m-0 font-serif text-[28px] font-medium leading-[1.2] tracking-[-0.01em] text-octo-ivory">Direct the work</h1>
+        <p className="mb-4 mt-1 text-[13.5px] text-octo-sage">A crew of agents, your brief, one run.</p>
 
-        {/* The brief — the noblest object: serif on panel. ⌘⏎ begins. */}
-        <div data-tour="direct-launcher-brief" className="mb-8 rounded-lg border border-octo-hairline bg-octo-panel px-4 py-3 transition-colors duration-[180ms] focus-within:border-[var(--brass-dim)]">
+        {/* Offline: what still works, under the headline. */}
+        <Reveal open={!online}>
+          <p role="status" data-tour="direct-launcher-offline" className="m-0 flex items-center gap-2 px-1 pb-3 text-[12.5px] text-octo-sage">
+            <WifiOff size={14} aria-hidden className="shrink-0 text-octo-warning" />
+            You're offline. A crew on cloud models can't start; one on Claude Code or a local model can.
+          </p>
+        </Reveal>
+
+        {/* The brief card (spec §3.1): the brief in serif 17px, then its bar —
+            Ship an issue, At most, Runs in, unattended, and the ceremonial
+            CTA at the right edge. ⌘⏎ begins. */}
+        <div
+          data-tour="direct-launcher-brief"
+          className="rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)] transition-colors duration-[var(--dur-quick)] focus-within:border-octo-border-strong"
+        >
           {/* `@file` points the crew at code; `/skill` is resolved when the
               stage runs, so the role that needs it gets its instructions. */}
           <RichPromptTextarea
@@ -399,32 +486,90 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
             onChange={setTask}
             workspacePath={workspacePath}
             onSubmit={beginNow}
-            placeholder="What should the ensemble take on?  @file · /skill"
+            placeholder={"What should the crew take on?  @ file · / skill"}
             aria-label="The brief"
-            className="h-20 w-full resize-none bg-transparent font-serif text-[15px] leading-[1.5] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute"
+            className="block min-h-[92px] w-full resize-none bg-transparent px-5 pb-2 pt-[18px] font-serif text-[17px] leading-[1.5] text-octo-ivory outline-none placeholder:text-octo-mute"
           />
-          <div className="mt-2 flex h-5 items-center gap-2">
+          <div className="flex flex-wrap items-center gap-x-0.5 gap-y-1.5 border-t border-octo-hairline-soft px-2.5 py-2">
             {linkedIssueKey && (
-              <span
-                className="rounded-[5px] border border-octo-hairline px-1.5 py-px font-mono text-[9px] text-octo-mute"
-                title="Linked issue — attached to this run"
-              >
+              <Chip title="Linked issue — attached to this run" className="mr-1">
                 {linkedIssueKey}
-              </span>
+              </Chip>
             )}
-            <button
-              type="button"
+            <Button
+              variant="quiet"
+              icon={CircleDot}
               onClick={() => setShowIssuePicker(true)}
               aria-label="Ship a GitHub issue"
               title="Ship a GitHub issue — the crew plans, builds, reviews, tests, and opens the PR"
-              className="ml-auto flex items-center gap-1 rounded p-1 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              tour={tourId("direct-launcher-ship-issue")}
             >
-              <CircleDot size={11} aria-hidden />
-              ship an issue
-            </button>
-            <span className="font-mono text-[9px] text-octo-mute">⌘⏎ to begin</span>
+              Ship an issue
+            </Button>
+            <Fact
+              icon={CircleDollarSign}
+              label="At most"
+              value={budget != null ? formatUsd(budget) : "no budget"}
+              mono={budget != null}
+              title={budget != null ? "The most this run may cost" : "No budget: set the most this run may cost"}
+              popLabel="At most"
+              tour={tourId("direct-launcher-budget")}
+              open={budgetOpen}
+              onToggle={() => setBudgetOpen((v) => !v)}
+              onClose={closeBudget}
+            >
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="run-budget"
+                  className="flex h-7 items-center gap-1 rounded-control border border-octo-border-strong bg-octo-panel-2 px-2 transition-colors duration-[var(--dur-quick)] focus-within:border-[var(--brass-dim)]"
+                >
+                  <span className="font-mono text-[12px] text-octo-mute">$</span>
+                  <input
+                    id="run-budget"
+                    type="text"
+                    inputMode="decimal"
+                    autoFocus
+                    aria-label="Budget in dollars"
+                    value={budgetText}
+                    onChange={(e) => setBudgetText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        setBudgetOpen(false);
+                      }
+                    }}
+                    placeholder="no budget"
+                    className="octo-tabular w-20 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-sans placeholder:text-octo-mute"
+                  />
+                </label>
+                {estimate && estimateRange && (
+                  <span className="octo-tabular truncate font-mono text-[11px] text-octo-mute">
+                    est. {estimateRange}
+                    {estimate.confidence === "rough" && estimateRange !== "unpriced" ? " · rough" : ""}
+                  </span>
+                )}
+              </div>
+              <p className="m-0 mt-2 text-[12.5px] leading-[1.5] text-octo-sage">The crew stops and asks when it reaches this.</p>
+            </Fact>
+            {workspaceId && <UnattendedReadiness workspaceId={workspaceId} />}
+            <span className="flex-1" />
+            <Button
+              variant="ceremonial"
+              kbd="⌘↵"
+              tour={tourId("direct-launcher-begin")}
+              disabledReason={beginReason}
+              onClick={beginNow}
+              title="Begin the run  ⌘↵"
+              aria-label="Begin the run"
+              className={`ml-auto ${beacon ? "octo-stage-pulse" : ""}`}
+            >
+              Begin the run
+            </Button>
           </div>
         </div>
+        <p className="m-0 mt-1.5 h-4 px-1 text-[12px] text-octo-mute" aria-live="polite">
+          {reasonLine ?? ""}
+        </p>
 
         {showIssuePicker && (
           <GithubIssuePicker
@@ -465,303 +610,37 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
           />
         )}
 
-        {/* The ensemble. */}
-        <div className="mb-3 flex items-center">
-          <p className="m-0 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">ensemble</p>
-          <button
-            type="button"
-            data-tour="direct-launcher-import-crew"
-            onClick={() => useCrewImportStore.getState().show()}
-            title="Import a crew — a .octocrew.json file or pasted JSON. You review it before anything is saved; you can also drop a file here."
-            className="ml-auto flex items-center gap-1 rounded p-1 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
-            <FileUp size={11} aria-hidden />
-            import a crew
-          </button>
-        </div>
-        {!loaded ? (
-          <div className="mb-10 flex gap-2">
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="octo-fade-in h-24 w-[184px] shrink-0 rounded-md border border-octo-hairline bg-octo-panel-2" />
-            ))}
-          </div>
-        ) : pipelines.length === 0 ? (
-          error ? (
-            <div className="mb-10 rounded-lg border border-octo-hairline bg-octo-panel-2 px-4 py-5 text-center">
-              <p className="mb-3 font-mono text-xs text-octo-rouge">Couldn't load pipelines: {error}</p>
-              <button type="button" onClick={() => void load()}
-                className="rounded-md border border-octo-brass px-3 py-1.5 font-mono text-xs text-octo-brass">
-                Retry
-              </button>
-            </div>
-          ) : (
-            <button type="button" onClick={() => onEditPipeline(null)}
-              className="mb-10 block w-full rounded-lg border border-octo-hairline bg-octo-panel-2 px-4 py-7 text-center font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:border-[var(--brass-dim)]">
-              No ensembles yet — compose your first
-            </button>
-          )
-        ) : (
-          <div className="mb-6">
-            {/* Selector rail — depth of field: the chosen ticket at full ink,
-                the rest receding (the tickets own their selected styling; the
-                rail dims the unselected ones). */}
-            <div className="flex gap-2 overflow-x-auto pb-2">
-              {pipelines.map((p) => (
-                <div
-                  key={p.pipeline.id}
-                  className={
-                    p.pipeline.id === selectedId
-                      ? undefined
-                      : "opacity-[0.38] transition-opacity duration-[180ms] focus-within:opacity-70 hover:opacity-70"
-                  }
-                >
-                  <PipelineTicket
-                    pipeline={p}
-                    selected={p.pipeline.id === selectedId}
-                    onSelect={() => { setSelectedId(p.pipeline.id); setOverrides({}); setSubstrates({}); }}
-                    onEdit={() => onEditPipeline(p.pipeline.id)}
-                  />
-                </div>
-              ))}
-              {/* Compose ticket — the way into the builder. */}
-              <button
-                type="button"
-                onClick={() => onEditPipeline(null)}
-                className="flex w-[184px] shrink-0 flex-col items-center justify-center gap-1 rounded-md border border-dashed border-octo-hairline px-3.5 py-3 font-serif text-[13px] text-octo-brass opacity-[0.38] transition-opacity duration-[180ms] hover:opacity-100 focus-visible:opacity-100"
-              >
-                <span className="font-mono text-base">＋</span>
-                Compose a new one
-              </button>
-            </div>
-
-            {selected && (
-              <div className="mt-5">
-                <SupersededModelLine
-                  key={`superseded-${selected.pipeline.id}`}
-                  pipeline={selected}
-                  onSwitched={(id, fromId) => {
-                    // A builtin forks into a new crew with the same stages;
-                    // a launcher pick of the old model would undo the switch.
-                    setSelectedId(id);
-                    setOverrides((prev) => Object.fromEntries(Object.entries(prev).filter(([, m]) => m !== fromId)));
-                  }}
-                />
-                {selected.pipeline.description && (
-                  <p className="mb-3 font-serif text-[13px] text-octo-sage">{selected.pipeline.description}</p>
-                )}
-                <StageFlow
-                  key={selected.pipeline.id}
-                  stages={effectiveStages}
-                  overrides={overrides}
-                  onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
-                />
-                {connectionLine && (
-                  <p className="octo-fade-in mt-2 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">
-                    {connectionLine}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Crews committed in the repo: read-only until forked. */}
-        {repoCrews.length > 0 && (
-          <div className="octo-fade-in mb-6" data-tour="direct-launcher-repo-crews">
-            <p className="mb-2 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">from this repo</p>
-            <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-              {repoCrews.map((c) => (
-                <li key={c.file} data-testid="repo-crew" className="flex min-w-0 items-baseline gap-2">
-                  <span className="min-w-0 truncate font-serif text-[13px] text-octo-ivory">{c.name}</span>
-                  <span className="shrink-0 font-mono text-[10px] text-octo-mute" title={`.octopush/crews/${c.file}`}>
-                    {c.problem ? c.file : `${c.stageCount} ${c.stageCount === 1 ? "stage" : "stages"}`}
-                  </span>
-                  {c.problem ? (
-                    <span className="min-w-0 truncate font-mono text-[10px] text-octo-rouge" title={c.problem}>{c.problem}</span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void forkRepoCrew(c.file)}
-                      className="ml-auto shrink-0 font-serif text-[12px] text-octo-brass transition-opacity duration-[180ms] hover:opacity-80"
-                    >
-                      Fork into my library
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {/* The foot — the same ledger grammar as the run's strip. */}
+        {/* The notes (spec §4.4): preflight lines between the brief card and
+            Crew. Each says what is wrong and that the run can still begin;
+            none blocks. */}
         {selected && (
-          <>
-            <div className="my-6 h-px bg-octo-hairline" />
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-              <div className="flex h-5 min-w-0 items-center gap-2 font-mono text-[11px]">
-                {estimate ? (
-                  <>
-                    {/* p25–p75 from this Mac's runs, re-priced at the chosen
-                        models; the per-stage breakdown is the tooltip. */}
-                    <span
-                      data-tour="direct-launcher-estimate"
-                      data-testid="estimate-range"
-                      className="octo-tabular cursor-default text-octo-mute"
-                      title={estimateBreakdown || undefined}
-                    >
-                      est.{" "}
-                      <span className={estimateRange === "unpriced" ? "text-octo-mute" : "text-octo-brass"}>
-                        {estimateRange}
-                      </span>
-                    </span>
-                    {estimate.confidence === "rough" && estimateRange !== "unpriced" && (
-                      <span
-                        className="octo-tabular text-octo-mute"
-                        title="Fewer than 3 past runs of a stage's role and effort on this Mac — its figure is a built-in guess."
-                        data-testid="estimate-rough"
-                      >
-                        · rough
-                      </span>
-                    )}
-                    {estimateSavings && (
-                      <span className="octo-tabular text-octo-verdigris" data-testid="estimate-savings">
-                        · {estimateSavings}
-                      </span>
-                    )}
-                    {(estimate.unpricedModels?.length ?? 0) > 0 && (
-                      <span
-                        className="octo-tabular truncate text-octo-mute"
-                        title={unpricedTitle(estimate.unpricedModels ?? [])}
-                        data-testid="estimate-unpriced"
-                      >
-                        · {(estimate.unpricedModels ?? []).join(", ")} unpriced
-                      </span>
-                    )}
-                    {parseBudget(budgetText) != null && (estimate.unpricedStages ?? 0) > 0 && (
-                      <span
-                        className="octo-tabular truncate text-octo-rouge"
-                        title="The budget pauses the run on billed cost; unpriced stages bill $0, so it cannot stop their spend."
-                        data-testid="estimate-budget-unenforceable"
-                      >
-                        · {budgetUnenforceableNote(estimate.unpricedStages ?? 0)}
-                      </span>
-                    )}
-                  </>
-                ) : estimateFailed ? (
-                  <span className="text-octo-mute" data-testid="estimate-unavailable">est. unavailable</span>
-                ) : (
-                  <span className="text-octo-mute">estimating…</span>
-                )}
-                {usage && (
-                  <span className={`octo-tabular ${runsTone(usage.used, usage.limit)}`} title="Direct runs this month">
-                    · {usage.limit != null
-                      ? `${Math.max(0, usage.limit - usage.used)} runs left`
-                      : `${usage.used} run${usage.used === 1 ? "" : "s"} this month`}
-                  </span>
-                )}
-              </div>
-
-              <CrewSuggestionLine
-                key={`suggest-${selected.pipeline.id}`}
-                pipeline={selected}
-                onApplied={(id, position) => {
-                  // A builtin's edit lands as its fork: follow it. A launcher
-                  // pick on the changed stage would hide the change: drop it.
-                  setSelectedId(id);
-                  setOverrides((prev) => Object.fromEntries(Object.entries(prev).filter(([pos]) => Number(pos) !== position)));
-                }}
-                onOpenBuilder={(id) => onEditPipeline(id)}
-              />
-
-              <div className="flex shrink-0 items-center gap-2">
-                <label htmlFor="run-budget" className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-                  budget
-                </label>
-                <div className="flex h-8 items-center gap-1 rounded-md border border-octo-hairline bg-octo-onyx px-2 transition-colors duration-[180ms] focus-within:border-[var(--brass-dim)]">
-                  <span className="font-mono text-xs text-octo-mute">$</span>
-                  <input
-                    id="run-budget"
-                    type="text"
-                    inputMode="decimal"
-                    value={budgetText}
-                    onChange={(e) => setBudgetText(e.target.value)}
-                    placeholder="no budget"
-                    className="octo-tabular w-20 bg-transparent font-mono text-xs text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute"
-                  />
-                </div>
-              </div>
-
-              {workspaceId && <UnattendedReadiness workspaceId={workspaceId} />}
-
-              <div className="ml-auto flex flex-col items-end gap-1.5">
-                {lowDisk && (
-                  <p
-                    data-tour="direct-launcher-low-disk"
-                    data-testid="launcher-low-disk"
-                    title="Each crew gets its own worktree, and its setup script may install dependencies into it. The run can still begin."
-                    className="octo-pop-in octo-tabular m-0 font-mono text-[10px] text-octo-warning"
-                  >
-                    {lowDisk}
-                  </p>
-                )}
-                <button
-                  type="button"
-                  data-tour="direct-launcher-begin"
-                  disabled={!ready}
-                  onClick={beginNow}
-                  className={`rounded-lg border px-6 py-2.5 font-serif text-base transition-[color,background-color,border-color,opacity] duration-[180ms] ${
-                    beacon
-                      ? "octo-stage-pulse border-octo-brass bg-octo-brass text-octo-onyx hover:bg-octo-brass-hi"
-                      : "border-octo-hairline bg-transparent text-octo-sage opacity-60"
-                  }`}
-                >
-                  Begin the run
-                </button>
-                <p className="m-0 h-4 font-mono text-[10px] text-octo-mute">
-                  {executingRun
-                    ? "A run is in progress — finish or abort it before starting another."
-                    : quotaExhausted
-                      ? "Monthly Direct runs are used up."
-                      : ""}
-                </p>
-              </div>
-            </div>
-            {repoHooks && (
-              <div data-tour="direct-launcher-repo-hooks" data-testid="launcher-repo-hooks" className="octo-rise-in mt-3">
-                <p className="m-0 text-[11px] leading-[1.55] text-octo-sage">{repoHooksLine(repoHooks, sandboxed)}</p>
-                <ul className="m-0 mt-0.5 list-none p-0">
-                  {repoHooksItems(repoHooks).map((item, i) => (
-                    <li key={i} title={item} className="truncate font-mono text-[10px] text-octo-mute">{item}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            {skillShellOpt && (
-              <div data-tour="direct-launcher-skill-shell-off" className="octo-rise-in mt-2 flex items-start gap-2.5">
-                <Switch
-                  checked={skillShellOff}
-                  onChange={changeSkillShellOff}
-                  testId="launcher-skill-shell-off"
-                  ariaLabel={SKILL_SHELL_OFF_LABEL}
-                />
-                <div className="min-w-0">
-                  <p className="m-0 text-[11px] leading-[1.55] text-octo-sage">{SKILL_SHELL_OFF_LABEL}</p>
-                  <p className="m-0 text-[10px] leading-[1.55] text-octo-mute">{SKILL_SHELL_OFF_NOTE}</p>
-                </div>
-              </div>
+          <div className="flex flex-col gap-2">
+            {lowDisk && (
+              <p
+                data-tour="direct-launcher-low-disk"
+                data-testid="launcher-low-disk"
+                title="Each crew gets its own worktree, and its setup script may install dependencies into it. The run can still begin."
+                className={`octo-pop-in octo-tabular ${NOTE} text-octo-warning`}
+              >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
+                {lowDisk}
+              </p>
             )}
             {cliNote && cli?.version && (
               <div
                 data-tour="direct-launcher-cli-version"
                 data-testid="launcher-claude-cli-update"
-                className="octo-rise-in mt-4 rounded-md border-l-2 border-octo-warning bg-[var(--warning-ghost)] px-3 py-2"
+                className="octo-rise-in flex items-start gap-2 px-1"
               >
-                <div className="font-mono text-[11px] text-octo-warning">
-                  {cliNote} · installed <span className="octo-tabular">{cli.version}</span>
+                <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-warning" />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] leading-[1.5] text-octo-warning">
+                    {cliNote} · installed <span className="octo-tabular font-mono text-[11.5px]">{cli.version}</span>
+                  </div>
+                  <p className="m-0 text-[12px] leading-[1.5] text-octo-sage">
+                    {cliUpdate ? `${CLAUDE_UPDATE_REASON} ` : ""}The run can still begin.
+                  </p>
                 </div>
-                <p className="m-0 mt-0.5 text-[11px] leading-[1.55] text-octo-sage">
-                  {cliUpdate ? `${CLAUDE_UPDATE_REASON} ` : ""}The run can still begin.
-                </p>
               </div>
             )}
             {modelFloorLine && (
@@ -769,8 +648,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 data-tour="direct-launcher-model-floor"
                 data-testid="launcher-claude-model-floor"
                 title="A stage on this model may not run until Claude Code is updated. The run can still begin."
-                className="octo-rise-in octo-tabular m-0 mt-3 font-mono text-[11px] text-octo-warning"
+                className={`octo-rise-in octo-tabular ${NOTE} text-octo-warning`}
               >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 {modelFloorLine}
               </p>
             )}
@@ -779,8 +659,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 data-tour="direct-launcher-known-bad"
                 data-testid="launcher-claude-known-bad"
                 title="Only this one release is affected. The run can still begin."
-                className="octo-rise-in octo-tabular m-0 mt-3 font-mono text-[11px] text-octo-warning"
+                className={`octo-rise-in octo-tabular ${NOTE} text-octo-warning`}
               >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 {knownBadLine}
               </p>
             )}
@@ -796,9 +677,12 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               }}
             />
             {codexTrust && (
-              <div data-tour="direct-launcher-codex-trust" data-testid="launcher-codex-trust" className="octo-rise-in mt-3">
-                <p className="m-0 font-mono text-[11px] text-octo-warning">{codexTrust.line}</p>
-                <p className="m-0 mt-0.5 text-[11px] leading-[1.55] text-octo-sage">{codexTrust.how} The run can still begin.</p>
+              <div data-tour="direct-launcher-codex-trust" data-testid="launcher-codex-trust" className="octo-rise-in flex items-start gap-2 px-1">
+                <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-warning" />
+                <div className="min-w-0">
+                  <p className="m-0 text-[12.5px] leading-[1.5] text-octo-warning">{codexTrust.line}</p>
+                  <p className="m-0 text-[12px] leading-[1.5] text-octo-sage">{codexTrust.how} The run can still begin.</p>
+                </div>
               </div>
             )}
             {codexCommitLine && (
@@ -806,8 +690,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 data-tour="direct-launcher-codex-commit"
                 data-testid="launcher-codex-commit"
                 title="Codex keeps the worktree's git data read-only in its own sandbox. The run can still begin."
-                className="octo-rise-in m-0 mt-3 font-mono text-[11px] text-octo-warning"
+                className={`octo-rise-in ${NOTE} text-octo-warning`}
               >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 {codexCommitLine}
               </p>
             )}
@@ -816,14 +701,253 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 data-tour="direct-launcher-codex-read-only"
                 data-testid="launcher-codex-read-only"
                 title="Codex's own read-only sandbox can't run inside Octopush's sandbox, so this stage would fail when it starts. The run can still begin."
-                className="octo-rise-in m-0 mt-3 font-mono text-[11px] text-octo-warning"
+                className={`octo-rise-in ${NOTE} text-octo-warning`}
               >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 {codexReadOnlyLine}
               </p>
             )}
-          </>
+            {repoHooks && (
+              <div data-tour="direct-launcher-repo-hooks" data-testid="launcher-repo-hooks" className="octo-rise-in flex items-start gap-2 px-1">
+                <Info size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-mute" />
+                <div className="min-w-0">
+                  <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{repoHooksLine(repoHooks, sandboxed)}</p>
+                  <ul className="m-0 mt-0.5 list-none p-0">
+                    {repoHooksItems(repoHooks).map((item, i) => (
+                      <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+            {skillShellOpt && (
+              <div data-tour="direct-launcher-skill-shell-off" className="octo-rise-in flex items-start gap-2.5 px-1">
+                <Switch
+                  checked={skillShellOff}
+                  onChange={changeSkillShellOff}
+                  testId="launcher-skill-shell-off"
+                  ariaLabel={SKILL_SHELL_OFF_LABEL}
+                />
+                <div className="min-w-0">
+                  <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{SKILL_SHELL_OFF_LABEL}</p>
+                  <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{SKILL_SHELL_OFF_NOTE}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Crew: the label, the estimate (from this Mac's runs, re-priced at
+            the chosen models; the per-stage breakdown is its tooltip), the
+            ticket rail, the chosen crew's stage line and the runs left. */}
+        <div className="mx-0.5 mb-2 mt-[22px] flex items-center gap-3">
+          <span className="octo-label">Crew</span>
+          <span className="flex-1" />
+          {selected && (
+            <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
+              {estimate ? (
+                <>
+                  <span
+                    data-tour="direct-launcher-estimate"
+                    data-testid="estimate-range"
+                    className="octo-tabular cursor-default text-octo-mute"
+                    title={estimateBreakdown || undefined}
+                  >
+                    est.{" "}
+                    <span className={estimateRange === "unpriced" ? "text-octo-mute" : "text-octo-sage"}>
+                      {estimateRange}
+                    </span>
+                  </span>
+                  {estimate.confidence === "rough" && estimateRange !== "unpriced" && (
+                    <span
+                      className="octo-tabular text-octo-mute"
+                      title="Fewer than 3 past runs of a stage's role and effort on this Mac — its figure is a built-in guess."
+                      data-testid="estimate-rough"
+                    >
+                      · rough
+                    </span>
+                  )}
+                  {estimateSavings && (
+                    <span className="octo-tabular text-octo-verdigris" data-testid="estimate-savings">
+                      · {estimateSavings}
+                    </span>
+                  )}
+                  {(estimate.unpricedModels?.length ?? 0) > 0 && (
+                    <span
+                      className="octo-tabular truncate text-octo-mute"
+                      title={unpricedTitle(estimate.unpricedModels ?? [])}
+                      data-testid="estimate-unpriced"
+                    >
+                      · {(estimate.unpricedModels ?? []).join(", ")} unpriced
+                    </span>
+                  )}
+                  {budget != null && (estimate.unpricedStages ?? 0) > 0 && (
+                    <span
+                      className="octo-tabular truncate text-octo-rouge"
+                      title="The budget pauses the run on billed cost; unpriced stages bill $0, so it cannot stop their spend."
+                      data-testid="estimate-budget-unenforceable"
+                    >
+                      · {budgetUnenforceableNote(estimate.unpricedStages ?? 0)}
+                    </span>
+                  )}
+                </>
+              ) : estimateFailed ? (
+                <span className="text-octo-mute" data-testid="estimate-unavailable">est. unavailable</span>
+              ) : (
+                <span className="text-octo-mute">estimating…</span>
+              )}
+            </div>
+          )}
+          <Button
+            variant="quiet"
+            icon={FileUp}
+            tour={tourId("direct-launcher-import-crew")}
+            onClick={() => useCrewImportStore.getState().show()}
+            title="Import a crew — a .octocrew.json file or pasted JSON. You review it before anything is saved; you can also drop a file here."
+            className="-mr-2"
+          >
+            Import a crew
+          </Button>
+        </div>
+        {!loaded ? (
+          <div className="mb-8 flex gap-2" aria-busy="true">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="octo-fade-in flex h-24 w-[150px] shrink-0 flex-col gap-3 rounded-pop border border-octo-hairline-soft bg-octo-panel p-3">
+                <div className="h-2.5 w-[70%] rounded-[5px] bg-octo-panel-2" />
+                <div className="h-2.5 w-[40%] rounded-[5px] bg-octo-panel-2" />
+              </div>
+            ))}
+          </div>
+        ) : pipelines.length === 0 ? (
+          error ? (
+            <div className="mb-8 rounded-card border border-octo-hairline-soft bg-octo-panel px-4 py-5 text-center">
+              <p className="mb-3 text-[12.5px] text-octo-rouge">Couldn't load pipelines: {error}</p>
+              <Button variant="ghost" onClick={() => void load()}>
+                Retry
+              </Button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onEditPipeline(null)}
+              className={`mb-8 block w-full rounded-card border border-dashed border-octo-border-strong bg-transparent px-4 py-7 text-center text-[13px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
+            >
+              No crews yet. Compose your first.
+            </button>
+          )
+        ) : (
+          <div className="mb-6">
+            {/* The ticket rail: a radiogroup, every crew at full ink, the
+                chosen one marked by its edge; the last card composes. */}
+            <div className="flex gap-2 overflow-x-auto px-0.5 pb-2 pt-0.5">
+              <div role="radiogroup" aria-label="Crew" className="flex gap-2" onKeyDown={onTicketKey}>
+                {pipelines.map((p, i) => (
+                  <PipelineTicket
+                    key={p.pipeline.id}
+                    pipeline={p}
+                    selected={p.pipeline.id === selectedId}
+                    tabIndex={i === stopAt ? 0 : -1}
+                    ticketRef={(el) => {
+                      ticketRefs.current[i] = el;
+                    }}
+                    onFocus={() => setTicketStop(i)}
+                    onSelect={() => { setSelectedId(p.pipeline.id); setOverrides({}); setSubstrates({}); }}
+                    onEdit={() => onEditPipeline(p.pipeline.id)}
+                  />
+                ))}
+              </div>
+              {/* Compose ticket — the way into the builder. */}
+              <button
+                type="button"
+                onClick={() => onEditPipeline(null)}
+                title="Compose a new crew in the builder"
+                className={`flex w-[150px] shrink-0 items-center justify-center gap-1.5 rounded-pop border border-dashed border-octo-hairline px-3 py-2.5 text-[12.5px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong hover:text-octo-ivory ${FOCUS_RING}`}
+              >
+                <Plus size={14} aria-hidden />
+                Compose a new one
+              </button>
+            </div>
+
+            {selected && (
+              <div className="mt-2.5">
+                <SupersededModelLine
+                  key={`superseded-${selected.pipeline.id}`}
+                  pipeline={selected}
+                  onSwitched={(id, fromId) => {
+                    // A builtin forks into a new crew with the same stages;
+                    // a launcher pick of the old model would undo the switch.
+                    setSelectedId(id);
+                    setOverrides((prev) => Object.fromEntries(Object.entries(prev).filter(([, m]) => m !== fromId)));
+                  }}
+                />
+                {selected.pipeline.description && (
+                  <p className="mb-2.5 text-[12.5px] leading-[1.5] text-octo-sage">{selected.pipeline.description}</p>
+                )}
+                <StageFlow
+                  key={selected.pipeline.id}
+                  stages={effectiveStages}
+                  overrides={overrides}
+                  onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
+                />
+                {connectionLine && (
+                  <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">
+                    {connectionLine}
+                  </p>
+                )}
+                {runsLeft && (
+                  <p
+                    data-tour="direct-launcher-runs-left"
+                    className={`octo-tabular m-0 mt-2.5 px-0.5 font-mono text-[11px] ${usage ? runsTone(usage.used, usage.limit) : "text-octo-mute"}`}
+                    title="Direct runs this month"
+                  >
+                    {runsLeft}
+                  </p>
+                )}
+                <div className="mt-2.5">
+                  <CrewSuggestionLine
+                    key={`suggest-${selected.pipeline.id}`}
+                    pipeline={selected}
+                    onApplied={(id, position) => {
+                      // A builtin's edit lands as its fork: follow it. A launcher
+                      // pick on the changed stage would hide the change: drop it.
+                      setSelectedId(id);
+                      setOverrides((prev) => Object.fromEntries(Object.entries(prev).filter(([pos]) => Number(pos) !== position)));
+                    }}
+                    onOpenBuilder={(id) => onEditPipeline(id)}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Crews committed in the repo: read-only until forked. */}
+        {repoCrews.length > 0 && (
+          <div className="octo-fade-in mb-6" data-tour="direct-launcher-repo-crews">
+            <p className="octo-label mx-0.5 mb-2">From this repo</p>
+            <ul className="m-0 flex list-none flex-col gap-1 p-0">
+              {repoCrews.map((c) => (
+                <li key={c.file} data-testid="repo-crew" className="flex min-w-0 items-center gap-2 px-0.5">
+                  <span className="min-w-0 truncate text-[13px] text-octo-ivory">{c.name}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-octo-mute" title={`.octopush/crews/${c.file}`}>
+                    {c.problem ? c.file : `${c.stageCount} ${c.stageCount === 1 ? "stage" : "stages"}`}
+                  </span>
+                  {c.problem ? (
+                    <span className="min-w-0 truncate font-mono text-[11px] text-octo-rouge" title={c.problem}>{c.problem}</span>
+                  ) : (
+                    <Button variant="quiet" onClick={() => void forkRepoCrew(c.file)} className="ml-auto">
+                      Fork into my library
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </div>
     </div>
   );
 }
+
+/** A note line between the brief card and Crew: an icon, then one sentence. */
+const NOTE = "m-0 flex items-start gap-2 px-1 text-[12.5px] leading-[1.5]";

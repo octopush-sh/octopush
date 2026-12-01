@@ -128,28 +128,39 @@ describe("PipelineSetup begin gate", () => {
   it("disables Begin + shows the helper when a run is executing", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun onEditPipeline={vi.fn()} />);
     const begin = screen.getByRole("button", { name: /Begin the run/i });
-    expect(begin).toBeDisabled();
+    // Disabled says why (#1352): focusable, aria-disabled, the reason as its
+    // title and in the line under the card.
+    expect(begin).toHaveAttribute("aria-disabled", "true");
+    expect(begin).toHaveAttribute("title", "A run is in progress — finish or abort it before starting another.");
     expect(screen.getByText(/A run is in progress/i)).toBeInTheDocument();
   });
 
   it("enables Begin when no run is executing and a task is set", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
-    expect(screen.getByRole("button", { name: /Begin the run/i })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /Begin the run/i })).not.toHaveAttribute("aria-disabled");
     expect(screen.queryByText(/A run is in progress/i)).not.toBeInTheDocument();
   });
 });
 
 describe("PipelineSetup budget field", () => {
-  it("renders the optional budget input with its quiet eyebrow", () => {
+  it("reads the budget at rest as the At most fact, and changes it one click away (#1352)", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="t" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    const fact = screen.getByRole("button", { name: "At most: no budget" });
+    expect(screen.queryByPlaceholderText("no budget")).not.toBeInTheDocument();
+    fireEvent.click(fact);
+    const pop = screen.getByRole("dialog", { name: "At most" });
     const input = screen.getByPlaceholderText("no budget");
-    expect(input).toBeInTheDocument();
-    expect(screen.getByText("budget")).toBeInTheDocument(); // eyebrow label
+    expect(pop).toContainElement(input);
+    expect(document.activeElement).toBe(input);
+    expect(screen.getByText("The crew stops and asks when it reaches this.")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "1.5" } });
+    expect(screen.getByRole("button", { name: "At most: $1.50" })).toBeInTheDocument();
   });
 
   it("passes the parsed budget to onBegin", () => {
     const onBegin = vi.fn();
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /^At most:/ }));
     fireEvent.change(screen.getByPlaceholderText("no budget"), { target: { value: "2.50" } });
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalledWith("p1", "build it", [], 2.5);
@@ -161,6 +172,7 @@ describe("PipelineSetup budget field", () => {
     const begin = screen.getByRole("button", { name: /Begin the run/i });
     fireEvent.click(begin); // empty
     expect(onBegin).toHaveBeenLastCalledWith("p1", "build it", [], null);
+    fireEvent.click(screen.getByRole("button", { name: /^At most:/ }));
     fireEvent.change(screen.getByPlaceholderText("no budget"), { target: { value: "free" } });
     fireEvent.click(begin); // unparseable
     expect(onBegin).toHaveBeenLastCalledWith("p1", "build it", [], null);
@@ -289,6 +301,7 @@ describe("PipelineSetup designed states", () => {
     expect(tag.textContent).toBe("· claude-mythos-1 unpriced");
     expect(tag.getAttribute("title")).toContain("claude-mythos-1");
     expect(screen.queryByTestId("estimate-budget-unenforceable")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^At most:/ }));
     fireEvent.change(screen.getByPlaceholderText("no budget"), { target: { value: "2" } });
     expect(screen.getByTestId("estimate-budget-unenforceable").textContent).toBe("· budget not enforceable: 2 stages unpriced");
   });
@@ -379,7 +392,7 @@ describe("PipelineSetup designed states", () => {
       <PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />,
     );
     expect(container.querySelectorAll(".octo-stage-pulse")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: /Begin the run/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Begin the run/i })).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByText("Monthly Direct runs are used up.")).toBeInTheDocument();
   });
 });
@@ -412,6 +425,7 @@ describe("PipelineSetup launcher prefill (R3)", () => {
     useRunsStore.getState().setLauncherPrefill({ task: "a page", pipelineId: "p2", overrides: [], budgetUsd: 2 });
     const onBegin = vi.fn();
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "At most: $2.00" }));
     expect(screen.getByPlaceholderText("no budget")).toHaveValue("2.00");
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalledWith("p2", "a page", [], 2);

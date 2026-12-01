@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, type LucideIcon } from "lucide-react";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { FOCUS_RING } from "../controls/Button";
@@ -32,6 +32,21 @@ interface Props {
   wide?: boolean;
   /** The popover's content; none: the fact is plain text, with no popover. */
   children?: ReactNode;
+  /** The trigger's accessible name, when `label: value` doesn't say enough
+   *  (the Composer's mode: `Permission mode: Edit freely`). */
+  ariaLabel?: string;
+  /** Keys on the closed trigger (a selector opens on ↑ / ↓). */
+  onTriggerKeyDown?: (e: ReactKeyboardEvent<HTMLButtonElement>) => void;
+  /** The trigger's `aria-keyshortcuts`. */
+  keyShortcuts?: string;
+}
+
+/** The keyless fact's trigger frame at rest and open (spec §3.2), for a
+ *  selector that draws its own popover (the model picker's portal list). */
+export function factTriggerClass(open: boolean): string {
+  return `flex h-7 items-center gap-1.5 px-2 rounded-control border text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
+    open ? "border-octo-hairline-soft bg-octo-panel-2" : "border-transparent hover:border-octo-hairline-soft hover:bg-octo-panel-2"
+  }`;
 }
 
 /**
@@ -43,7 +58,7 @@ interface Props {
  * closes it and focus returns to the fact (unless the click put it on another
  * control). The host opens one at a time.
  */
-export function Fact({ icon: Icon, label, keyless = false, caret = false, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children }: Props) {
+export function Fact({ icon: Icon, label, keyless = false, caret = false, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children, ariaLabel, onTriggerKeyDown, keyShortcuts }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const popId = useId();
@@ -110,7 +125,7 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
 
   if (!children) {
     return (
-      <div data-tour={tour} title={title} aria-label={`${label}: ${value}`} role="group" className={`flex items-center ${box}`}>
+      <div data-tour={tour} title={title} aria-label={ariaLabel ?? `${label}: ${value}`} role="group" className={`flex items-center ${box}`}>
         {body}
       </div>
     );
@@ -124,9 +139,11 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? popId : undefined}
-        aria-label={`${label}: ${value}`}
+        aria-label={ariaLabel ?? `${label}: ${value}`}
+        aria-keyshortcuts={keyShortcuts}
         title={title}
         onClick={onToggle}
+        onKeyDown={onTriggerKeyDown}
         className={`flex items-center ${box} rounded-control border text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
           open ? "border-octo-hairline-soft bg-octo-panel-2" : "border-transparent hover:border-octo-hairline-soft hover:bg-octo-panel-2"
         }`}
