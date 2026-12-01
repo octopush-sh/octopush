@@ -2,14 +2,14 @@ import { WifiOff } from "lucide-react";
 import { tourId } from "../../lib/tour/ids";
 import { useOnline } from "../../hooks/useOnline";
 import { Reveal } from "../primitives/Reveal";
-import { SessionLine } from "./SessionLine";
+import { SessionTabs } from "./SessionTabs";
 import { RunPanes } from "./RunPanes";
 
 interface Props {
   workspaceId: string;
-  /** Opens the ⌘⌥K switcher: the session line's `+N` / `N sessions` button. */
+  /** Opens the ⌘⌥K switcher: the tabs' `+N` / `N sessions` button. */
   onOpenSwitcher: () => void;
-  /** Open beside: the pairing switcher, for a caption's menu and an empty seat. */
+  /** Open beside: the pairing switcher, for a session's menu and an empty seat. */
   onOpenBeside: () => void;
 }
 
@@ -19,20 +19,23 @@ interface Props {
  * terminal card keeps the stronger hairline, like popovers and sheets) and
  * `--lift-soft`.
  *
- * - **Head** (38px, `panel`): the session line, with the layout button at its
- *   right end. It was a row of its own above the canvas (#1352, PR 2).
- * - **Body** (the theme's terminal ground): the panes, each under its 32px
- *   caption, up to four split by `hairline-soft`. The terminals themselves
- *   live in `TerminalHost` and are drawn over the panes' slots, rounding the
- *   card's bottom corners where they reach them (`paneCorners`).
+ * - **Head** (38px, `panel`): the session tabs, with the ground toggle and
+ *   the layout button at their right end. They are the one row that names a
+ *   session: a lone pane has no line of its own under them (owner feedback
+ *   on v0.4.169).
+ * - **Body** (the theme's terminal ground): the panes, up to four split by
+ *   `hairline-soft`; in a split view each under a 28px label that says which
+ *   session it shows. The terminals themselves live in `TerminalHost` and are
+ *   drawn over the panes' slots, rounding the card's bottom corners where
+ *   they reach them (`paneCorners`).
  *
  * The card itself has no entrance animation. A filled `.octo-fade-in` (or
  * any entrance that keeps its opacity or transform) would make the card a
  * stacking context, and the pane dividers' `z-10` would then rank inside it,
  * under the `TerminalHost` frames, which paint in a later layer: their ±3px
  * grip and its washes would be lost over the terminals, leaving a 1px target.
- * The head fades in; the panes enter on their own (the frames fade, the
- * captions rise).
+ * The head fades in; the panes enter on their own (the frames fade, a split
+ * view's labels rise).
  *
  * There is no prompt line under the terminal (owner, 2026-11-30): a PTY has
  * its own input. Offline, one line above the card says what still works
@@ -63,7 +66,7 @@ export function RunCard({ workspaceId, onOpenSwitcher, onOpenBeside }: Props) {
         data-testid="run-card-head"
         className="octo-fade-in flex h-[38px] shrink-0 items-center border-b border-octo-hairline-soft bg-octo-panel pl-2 pr-1.5"
       >
-        <SessionLine workspaceId={workspaceId} onOpenSwitcher={onOpenSwitcher} />
+        <SessionTabs workspaceId={workspaceId} onOpenSwitcher={onOpenSwitcher} onOpenBeside={onOpenBeside} />
       </div>
       <div className="relative min-h-0 min-w-0 flex-1">
         <RunPanes workspaceId={workspaceId} onOpenBeside={onOpenBeside} />

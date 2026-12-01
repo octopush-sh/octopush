@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { sessionDoing } from "./sessionDoing";
+import { sessionDoing, sessionDotTone } from "./sessionDoing";
 
 const session = {
   role: "shell" as const,
@@ -46,5 +46,37 @@ describe("sessionDoing", () => {
   it("says so when the shell is still starting, or never started", () => {
     expect(sessionDoing({ ...session, starting: true })).toEqual({ text: "starting", tone: "quiet" });
     expect(sessionDoing({ ...session, failed: true, running: false })).toEqual({ text: "didn't start", tone: "failed" });
+  });
+
+  it("says exited only when the PTY ended, not before a shell first spawns", () => {
+    expect(sessionDoing({ ...session, running: false, endedAt: 1 })).toEqual({ text: "exited", tone: "quiet" });
+    // Loaded from the database, not spawned yet: no end was ever stamped.
+    expect(sessionDoing({ ...session, running: false }).text).toBe("shell at the prompt");
+    // An agent CLI that left the foreground stamps `endedAt` too, but the shell lives.
+    expect(sessionDoing({ ...session, role: "agent", endedAt: 1 }).text).toBe("agent CLI");
+  });
+});
+
+describe("sessionDotTone", () => {
+  it("is mute at rest and verdigris while a command or the setup runs", () => {
+    expect(sessionDotTone(session)).toBe("rest");
+    expect(sessionDotTone({ ...session, busy: true, command: "npm test" })).toBe("live");
+    expect(sessionDotTone(session, { setup: { workspaceId: "ws", exitCode: null, status: "running" } })).toBe("live");
+  });
+
+  it("is brass when Claude Code waits there or it rang, even while it runs", () => {
+    const busy = { ...session, busy: true, command: "claude", role: "agent" as const };
+    expect(sessionDotTone(busy, { wait: "permission" })).toBe("attention");
+    expect(sessionDotTone(session, { rang: true })).toBe("attention");
+  });
+
+  it("is rouge when the shell didn't start or the setup failed, over any wait", () => {
+    expect(sessionDotTone({ ...session, failed: true, running: false }, { wait: "input" })).toBe("failed");
+    expect(sessionDotTone(session, { setup: { workspaceId: "ws", exitCode: 1, status: "failed" } })).toBe("failed");
+  });
+
+  it("is a hollow ring while nothing lives in it: starting, or exited", () => {
+    expect(sessionDotTone({ ...session, starting: true })).toBe("off");
+    expect(sessionDotTone({ ...session, running: false, endedAt: 1 }, { rang: true })).toBe("off");
   });
 });

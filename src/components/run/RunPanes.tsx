@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Minus, MoreHorizontal, Plus } from "lucide-react";
+import { Minus, Plus } from "lucide-react";
 import { useTerminalsStore } from "../../stores/terminalsStore";
 import {
   EMPTY_RUN_LAYOUT,
@@ -10,24 +10,18 @@ import {
   resolveOrientation,
   setRatios,
   splitOrientation,
-  swap,
   useTerminalLayoutStore,
   type GridArea,
   type RunLayout,
 } from "../../stores/terminalLayoutStore";
 import { iconForSessionRole } from "../../lib/roleIcons";
-import { ROLE_WORD } from "../../lib/sessionRole";
 import { sessionDoing } from "../../lib/sessionDoing";
 import { terminalCellWidth } from "../../lib/xtermTheme";
-import { MENU_HEADER, MENU_ITEM, MENU_ITEM_ROUGE, MENU_SEP } from "../../lib/menuStyles";
 import { tourId } from "../../lib/tour/ids";
-import { useAnchoredMenu } from "../../lib/useAnchoredMenu";
-import { MenuSurface } from "../MenuSurface";
 import { TerminalSlot } from "../TerminalSlot";
 import { FadeSwap } from "../primitives/FadeSwap";
-import { Button, FOCUS_RING, ICON_BUTTON_CLASS } from "../controls/Button";
+import { Button, ICON_BUTTON_CLASS } from "../controls/Button";
 import { PaneWaiting } from "./PaneWaiting";
-import { closeAsksFirst, useCloseSession, useSessionWait } from "./useCloseSession";
 
 interface Props {
   workspaceId: string;
@@ -41,14 +35,15 @@ const FINE_STEP = 0.01;
 /**
  * Run's panes (docs/superpowers/specs/2026-11-03-run-session-pair-design.md),
  * the body of the Run card (#1352, spec §3.11). One to four sit in fixed
- * positions in one 2×2 grid (`paneGrid`), each under a caption that is its
- * session's one home (name, what it is doing, its actions) — a lone pane
- * keeps its caption too. Two to four are split by 1px `hairline-soft`
- * dividers; two and three side by side or stacked (`resolveOrientation`),
- * four a 2×2 grid around one shared cross. Each pane is only a
- * `TerminalSlot`: `TerminalHost` draws the session's terminal over it, with
- * the card's corner where the pane sits in one. An empty seat (at most one)
- * invites a session instead.
+ * positions in one 2×2 grid (`paneGrid`). A lone pane is the terminal and
+ * nothing else: its session's name, state and actions are its tab's (owner
+ * feedback on v0.4.169, which retired the line that repeated them). Two to
+ * four are split by 1px `hairline-soft` dividers, each under a label that
+ * says which session it shows; two and three side by side or stacked
+ * (`resolveOrientation`), four a 2×2 grid around one shared cross. Each pane
+ * is only a `TerminalSlot`: `TerminalHost` draws the session's terminal over
+ * it, with the card's corner where the pane sits in one. An empty seat (at
+ * most one) invites a session instead.
  */
 export function RunPanes({ workspaceId, onOpenBeside }: Props) {
   const activeId = useTerminalsStore((s) => s.getActiveId(workspaceId));
@@ -202,21 +197,15 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
             ...paneInset(grid.areas[i]),
           }}
         >
-          {/* A lone pane with no session yet has nothing to name. */}
-          {(paired || id !== null) && (
-            <PaneCaption
+          {/* A lone pane needs no label: its tab names it. */}
+          {paired && (
+            <PaneLabel
               workspaceId={workspaceId}
               slot={i}
               terminalId={id}
               focused={i === layout.focused}
-              split={paired}
-              others={slots
-                .map((other, j) => ({ slot: j, id: other }))
-                .filter((o) => o.slot !== i && o.id !== null)}
               onFocus={() => updateLayout(workspaceId, (l) => focus(l, i))}
-              onSwap={(j) => updateLayout(workspaceId, (l) => swap(l, i, j))}
               onLeave={() => updateLayout(workspaceId, (l) => leaveView(l, i))}
-              onOpenBeside={onOpenBeside}
             />
           )}
           <div className="relative min-h-0 flex-1">
@@ -305,344 +294,95 @@ export function EmptySeat({
   );
 }
 
-interface CaptionProps {
+interface LabelProps {
   workspaceId: string;
   slot: number;
   terminalId: string | null;
   focused: boolean;
-  /** More than one pane is on screen: the caption can swap and leave. */
-  split: boolean;
-  others: { slot: number; id: string | null }[];
   onFocus: () => void;
-  onSwap: (slot: number) => void;
   onLeave: () => void;
-  /** Open beside: the pairing switcher, or an empty seat (App decides). */
-  onOpenBeside: () => void;
 }
 
-/** How long after a rename opens a lost focus is the pane taking it, not the
- *  user leaving: focusing a pane hands the keyboard to its terminal 50ms
- *  later (`TerminalPane`), which can land on a quick double-click's input. */
-const RENAME_SETTLE_MS = 250;
-
-/** The caption's icon buttons (`⋯`, the minus): the spec's 28px icon button. */
-const CAPTION_BUTTON = ICON_BUTTON_CLASS;
-
-/** A menu row's right-hand hint: a shortcut, or how else to get there. */
-const MENU_HINT = "ml-auto shrink-0 pl-3 text-[10.5px] text-octo-mute";
-
 /**
- * One pane's caption — its session's one home. A 32px line on the theme's
- * terminal ground, between the card's head and the terminal (spec §3.11; the
- * terminal ground toggle changes only xterm, never this line). Left to right:
- * the role icon, the name (double-click renames it in place), what the
- * session is doing and whether Claude Code waits on the user there, the
- * Restored badge, the ⌘⌥N jump key (on the focused pane, or under the
- * pointer), the session's menu, and, in a split view only, the minus that
- * takes the pane off screen.
+ * A pane's label in a split view: which session the pane shows, the one thing
+ * the tabs can't say (a tab is a session, not a place on screen). A 28px line
+ * on the theme's terminal ground, between the card's head and the terminal
+ * (the terminal ground toggle changes only xterm, never this line). Left to
+ * right: the role icon, the name (ivory on the focused pane, sage on the
+ * others), "· waiting on permission" while Claude Code's hooks say the
+ * session waits on the user there, and the minus that takes the pane off
+ * screen. A press anywhere on it focuses its pane. Everything else a session
+ * has (its state in words, its ⌘⌥N, rename, its menu, Close) lives on its
+ * tab, once.
  *
  * A pane has no `×`. Leaving the view keeps the session running, and `×`
- * reads as "close" everywhere else: closing lives in the menu, by name.
+ * reads as "close" everywhere else: closing lives in the tab's menu, by name.
  */
-function PaneCaption({
-  workspaceId,
-  slot,
-  terminalId,
-  focused,
-  split,
-  others,
-  onFocus,
-  onSwap,
-  onLeave,
-  onOpenBeside,
-}: CaptionProps) {
+function PaneLabel({ workspaceId, slot, terminalId, focused, onFocus, onLeave }: LabelProps) {
   const terminals = useTerminalsStore((s) => s.getTerminals(workspaceId));
-  const renameTerminal = useTerminalsStore((s) => s.renameTerminal);
-  // A question about the session this pane showed goes when it shows another.
-  const [requestClose, closeConfirm] = useCloseSession(workspaceId, undefined, terminalId);
-  const wait = useSessionWait(terminalId);
   const setup = useTerminalsStore((s) => (terminalId ? s.setupByTerminal[terminalId] : undefined));
-  const actions = useAnchoredMenu((r) => ({ x: r.right - 224, y: r.bottom + 4 }));
-  const [draft, setDraft] = useState<string | null>(null);
-  const nameRef = useRef<HTMLButtonElement>(null);
-  const refocusName = useRef(false);
-  const renameOpenedAt = useRef(0);
-
-  const index = terminals.findIndex((t) => t.id === terminalId);
-  const session = index === -1 ? null : terminals[index];
+  const session = terminals.find((t) => t.id === terminalId) ?? null;
   const Icon = iconForSessionRole(session?.role ?? "shell");
-  const jump = index >= 0 && index < 9 ? `⌘⌥${index + 1}` : null;
-  const doing = session ? sessionDoing(session, { setup }) : null;
-  // Read on every render: the layout and the session list, which decide both
-  // answers, re-render the panes whenever either changes.
-  const beside = useTerminalsStore.getState().besideAction(workspaceId);
-  const replaces = useTerminalsStore.getState().besideReplaces(workspaceId);
-
-  // The pane shows another session: a rename in progress was for the old one.
-  useEffect(() => setDraft(null), [terminalId]);
-
-  // A rename ended from the keyboard hands focus back to the name.
-  useEffect(() => {
-    if (draft !== null || !refocusName.current) return;
-    refocusName.current = false;
-    nameRef.current?.focus();
-  }, [draft]);
-
-  const startRename = () => {
-    if (!session) return;
-    renameOpenedAt.current = performance.now();
-    setDraft(session.label);
-  };
-
-  const commit = () => {
-    if (draft === null || !session) return;
-    const label = draft.trim();
-    if (label && label !== session.label) {
-      renameTerminal(workspaceId, session.id, label).catch(console.error);
-    }
-    setDraft(null);
-  };
-
-  const menuItem = actions.pick;
+  const doing = session ? sessionDoing(session, { setup }).text : null;
 
   return (
     <div
       data-testid={`run-pane-caption-${slot}`}
       data-tour={slot === 0 ? tourId("run-pane-caption") : undefined}
       data-focused={focused ? "true" : "false"}
-      // A press anywhere on the caption focuses its pane; the name is the
-      // keyboard's way to do the same. Not a press in its menu, which is a
-      // React child of the caption but lives in a portal.
-      onClick={(e) => {
-        if (e.currentTarget.contains(e.target as Node)) onFocus();
-      }}
-      className={`octo-rise-in group/caption flex h-8 shrink-0 items-center gap-2 border-b border-octo-hairline-soft bg-octo-terminal-bg pl-3 pr-1.5 transition-shadow duration-[var(--dur-standard)] ${
-        // The line says which pane has the focus, so it is drawn only where
-        // there is more than one to tell apart.
-        focused && split ? "shadow-[inset_0_-1px_0_var(--color-octo-border-strong)]" : ""
+      // A press anywhere on the label focuses its pane, as a press in the
+      // terminal does; the minus is the one control on it.
+      onClick={onFocus}
+      className={`octo-rise-in flex h-7 shrink-0 cursor-default items-center gap-2 border-b border-octo-hairline-soft bg-octo-terminal-bg pl-3 pr-1 transition-shadow duration-[var(--dur-standard)] ${
+        // The line under the focused pane's label says which pane has the
+        // focus: there is more than one to tell apart here.
+        focused ? "shadow-[inset_0_-1px_0_var(--color-octo-border-strong)]" : ""
       }`}
     >
       {session ? (
         <>
-          <span title={ROLE_WORD[session.role]} className="flex shrink-0">
-            <Icon
-              size={13}
-              strokeWidth={1.75}
-              aria-hidden
-              className={`transition-colors duration-[var(--dur-standard)] ${
-                focused ? "text-octo-ivory" : "text-octo-mute"
-              }`}
-            />
-          </span>
-          <FadeSwap swapKey={session.id} className="flex min-w-0 max-w-[20rem] shrink items-center">
-            {draft !== null ? (
-              <input
-                autoFocus
-                aria-label="Session name"
-                data-testid={`run-pane-rename-${slot}`}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onFocus={(e) => e.currentTarget.select()}
-                onClick={(e) => e.stopPropagation()}
-                onBlur={(e) => {
-                  if (performance.now() - renameOpenedAt.current < RENAME_SETTLE_MS) {
-                    const input = e.currentTarget;
-                    requestAnimationFrame(() => input.isConnected && input.focus());
-                    return;
-                  }
-                  commit();
-                }}
-                onKeyDown={(e) => {
-                  // The name is being typed: no Run shortcut should hear it.
-                  e.stopPropagation();
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    refocusName.current = true;
-                    commit();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    refocusName.current = true;
-                    setDraft(null);
-                  }
-                }}
-                className="w-[200px] min-w-0 max-w-full rounded-control border border-octo-border-strong bg-octo-bg px-1.5 py-px text-[12.5px] text-octo-ivory outline-none"
-              />
-            ) : (
-              <button
-                ref={nameRef}
-                type="button"
-                data-testid={`run-pane-name-${slot}`}
-                aria-pressed={focused}
-                title={`${session.label} · double-click to rename`}
-                onDoubleClick={startRename}
-                onKeyDown={(e) => {
-                  if (e.key !== "F2") return;
-                  e.preventDefault();
-                  startRename();
-                }}
-                className={`-ml-1 min-w-0 cursor-text truncate rounded-control px-1 py-px text-left text-[12.5px] font-medium transition-colors duration-[var(--dur-standard)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
-                  focused ? "text-octo-ivory" : "text-octo-sage"
-                }`}
-              >
-                {session.label}
-              </button>
-            )}
-          </FadeSwap>
-          {doing && (
+          <Icon
+            size={13}
+            strokeWidth={1.75}
+            aria-hidden
+            className={`shrink-0 transition-colors duration-[var(--dur-standard)] ${
+              focused ? "text-octo-ivory" : "text-octo-mute"
+            }`}
+          />
+          <FadeSwap swapKey={session.id} className="flex min-w-0 shrink items-center">
             <span
-              data-testid={`run-pane-doing-${slot}`}
-              title={doing.text}
-              className={`min-w-0 flex-[1_1_6rem] truncate font-mono text-[11px] ${
-                doing.tone === "failed"
-                  ? "text-octo-rouge"
-                  : doing.tone === "live"
-                    ? "text-octo-sage"
-                    : "text-octo-mute"
+              data-testid={`run-pane-name-${slot}`}
+              title={doing ? `${session.label} · ${doing}` : session.label}
+              className={`min-w-0 truncate text-[12.5px] font-medium transition-colors duration-[var(--dur-standard)] ${
+                focused ? "text-octo-ivory" : "text-octo-sage"
               }`}
             >
-              {doing.text}
+              {session.label}
             </span>
-          )}
+          </FadeSwap>
           <PaneWaiting
             compact
             terminalId={terminalId}
             tour={slot === 0 ? tourId("run-pane-waiting") : undefined}
           />
-          <FadeSwap swapKey={session.restored ? "restored" : ""} className="flex shrink-0 items-center">
-            {session.restored && (
-              <span
-                data-testid={`run-pane-restored-${slot}`}
-                title="Reattached from the previous Octopush run"
-                className="octo-label text-octo-verdigris"
-              >
-                Restored
-              </span>
-            )}
-          </FadeSwap>
-          {jump && (
-            <span
-              data-testid={`run-pane-jump-${slot}`}
-              title={`Jump to this session from anywhere in Run · ${jump}`}
-              className={`shrink-0 font-mono text-[10.5px] text-octo-mute transition-opacity duration-[var(--dur-quick)] ${
-                focused ? "opacity-100" : "opacity-0 group-hover/caption:opacity-100"
-              }`}
-            >
-              {jump}
-            </span>
-          )}
-          <button
-            type="button"
-            aria-label="Session actions"
-            title="Session actions"
-            data-testid={`run-pane-menu-${slot}`}
-            // Open beside lives in this menu now: released tours that point
-            // at `run-open-beside` land on the button that leads to it.
-            data-tour={slot === 0 ? tourId("run-open-beside") : undefined}
-            {...actions.buttonProps}
-            className={CAPTION_BUTTON}
-          >
-            <MoreHorizontal size={15} strokeWidth={1.75} aria-hidden />
-          </button>
+          <span className="flex-1" />
         </>
       ) : (
         <span className="min-w-0 flex-1 truncate text-[12.5px] text-octo-mute">Empty seat</span>
       )}
-      {split && (
-        <button
-          type="button"
-          aria-label="Leave the view"
-          title="Leave the view · the session keeps running"
-          data-testid={`run-pane-leave-${slot}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onLeave();
-          }}
-          className={CAPTION_BUTTON}
-        >
-          <Minus size={15} strokeWidth={1.75} aria-hidden />
-        </button>
-      )}
-
-      {actions.menu && session && (
-        <MenuSurface x={actions.menu.x} y={actions.menu.y} ariaLabel="Session actions" onDismiss={actions.close}>
-          <div className={MENU_HEADER}>{session.label}</div>
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM}
-            onClick={menuItem(startRename)}
-          >
-            Rename
-            <span className={MENU_HINT}>double-click</span>
-          </button>
-          {beside !== null && (
-            <button
-              type="button"
-              role="menuitem"
-              title={
-                replaces
-                  ? "Choose the session that takes this pane · ⌘D"
-                  : "Choose a session to sit beside this one · ⌘D"
-              }
-              className={MENU_ITEM}
-              onClick={menuItem(() => {
-                // With no room left the pick replaces the focused pane: this one.
-                if (replaces) onFocus();
-                onOpenBeside();
-              })}
-            >
-              {replaces ? "Replace in this pane…" : "Open beside…"}
-              <span className={MENU_HINT}>⌘D</span>
-            </button>
-          )}
-          {split && others.length > 0 && (
-            <>
-              <div className={MENU_SEP} />
-              <div className={MENU_HEADER}>Swap with…</div>
-              {others.map((o) => (
-                <button
-                  key={o.slot}
-                  type="button"
-                  role="menuitem"
-                  className={MENU_ITEM}
-                  onClick={menuItem(() => onSwap(o.slot))}
-                >
-                  <span className="min-w-0 truncate">{terminals.find((t) => t.id === o.id)?.label}</span>
-                </button>
-              ))}
-            </>
-          )}
-          {split && (
-            <>
-              <div className={MENU_SEP} />
-              <button type="button" role="menuitem" className={MENU_ITEM} onClick={menuItem(onLeave)}>
-                Leave the view
-                <span className={MENU_HINT}>keeps running</span>
-              </button>
-            </>
-          )}
-          <div className={MENU_SEP} />
-          <button
-            type="button"
-            role="menuitem"
-            data-testid={`run-pane-close-${slot}`}
-            title={
-              session.busy
-                ? "Something is running in it: you are asked before it ends"
-                : wait
-                  ? "Claude Code is waiting on you in it: you are asked before it ends"
-                  : "Ends the session; it can't be reopened"
-            }
-            className={MENU_ITEM_ROUGE}
-            onClick={menuItem(() => requestClose(session))}
-          >
-            {/* The ellipsis is a promise of a second step, so it shows only
-                when there is one. */}
-            {closeAsksFirst(session, wait) ? "Close session…" : "Close session"}
-          </button>
-        </MenuSurface>
-      )}
-      {closeConfirm}
+      <button
+        type="button"
+        aria-label="Leave the view"
+        title="Leave the view · the session keeps running"
+        data-testid={`run-pane-leave-${slot}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onLeave();
+        }}
+        className={ICON_BUTTON_CLASS}
+      >
+        <Minus size={15} strokeWidth={1.75} aria-hidden />
+      </button>
     </div>
   );
 }

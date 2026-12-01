@@ -9,7 +9,7 @@ import { persist } from "zustand/middleware";
  * dark under a light one — with an ink set solved for that ground
  * (`lib/xtermTheme.ts` · `otherGroundPalette`).
  *
- * It changes xterm alone: the Run card's head and the pane captions stay on
+ * It changes xterm alone: the Run card's head and a split's pane labels stay on
  * the theme. One choice for every session, kept on this Mac (`localStorage`,
  * like the editor and Review preferences); nothing is stored on the backend.
  */

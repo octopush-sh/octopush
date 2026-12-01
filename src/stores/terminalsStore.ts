@@ -185,8 +185,8 @@ interface TerminalsStore {
     targetSlot?: (layout: RunLayout) => number,
   ) => Promise<TerminalState>;
   renameTerminal: (workspaceId: string, id: string, label: string) => Promise<void>;
-  /** Put the workspace's sessions in `ids`' order (the session line's drag),
-   *  so cells, ⌘⌥N and the switcher follow it. Optimistic; a failed save
+  /** Put the workspace's sessions in `ids`' order (the session tabs' drag),
+   *  so tabs, ⌘⌥N and the switcher follow it. Optimistic; a failed save
    *  puts the old order back and says so. */
   reorderTerminals: (workspaceId: string, ids: string[]) => Promise<void>;
   deleteTerminal: (workspaceId: string, id: string) => Promise<void>;
@@ -695,7 +695,7 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
       },
     }));
     // Never replaces a session on screen: with more than one pane open it
-    // starts unseated, and its cell on the session line marks it as usual.
+    // starts unseated, and its tab marks it as usual.
     get().updateLayout(workspaceId, (layout) =>
       layout.slots.length > 1 ? layout : assign(layout, layout.focused, id),
     );

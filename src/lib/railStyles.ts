@@ -22,7 +22,8 @@ export const RAIL_PRIMARY = "octo-rail-primary focus-visible:outline-none";
 export const RAIL_HOVER = "hover:bg-octo-panel-2";
 
 /** The active mission's row (and the slim rail's active cell): the one raised
- *  card in the rail. */
+ *  card in the rail, with its short brass edge inside its left side
+ *  (`IdentityEdge`); nothing in the rail draws across it. */
 export const RAIL_ACTIVE = "bg-octo-panel shadow-[var(--lift-soft)]";
 
 /** The rail's quiet icon button, sized per use: mute, ivory under the pointer.

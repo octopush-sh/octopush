@@ -29,6 +29,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
 - *PR 6, Run:* the canvas is one terminal card (§8 "Run mode — the terminal card"): the session line in its 38px `panel` head (cells carry names while four or fewer fit), the panes and their captions on the theme's terminal ground in its body, the card's corners kept by the panes' slots; the empty state with an ink **Open terminal**; the spawn failure with a rouge label and a ghost **Try the shell again**; the offline line above the card.
 - *PR 6b, the terminal ground:* a Moon/Sun toggle in the Run card's head and a **Terminal ground** row in Settings › Appearance put every session's terminal on the theme's other ground, with an ANSI ink set solved for it in every theme (§1, `otherGroundPalette`).
+- *R2, session tabs and rail selection (owner feedback on v0.4.169):* the session line became **tabs** (icon, name, status dot, a chevron into the session's menu; rename in place; middle-click closes), the caption under them and the window bar's Run "New session" are gone, a split view labels its panes; in the rail the group guide lines are gone (nesting is the indent, card and all) and the selected row's brass edge is a short bar inside its raised card (§8 "Run mode — session navigation", "Workspace rail — the index").
 - *PR 7, the Direct launcher:* the brief card with its facts (At most, Runs in, unattended) and the ceremonial Begin, the notes between the card and Crew, the ticket rail as a radiogroup of 150px cards at full ink, the stage line as a card, the runs-left line, and the offline rule (§8 "Direct mode — canvas patterns").
 - *PR 8, the Direct run view and builder:* the run view on the canvas's ground (run header in the label voice, stage cards as small `panel` cards, the focus pane the one card, the ledger a mono line, the decision bar a card whose actions are cast ink / ghost / quiet), the journal as ledger rows, and the builder's nodes, palette, toolbar and inspector in the card, label and button patterns; `Switch` replaces the gate's `TogglePill` there (§8 "Direct mode — canvas patterns", `src/lib/directStyles.ts`).
 - *PR 11, New project:* a room (`OverlayRoom` with `closeOnEscape={false}`, its own Escape after the desk's popovers) with Back · the step index · Close; a 680px column with one serif 30px headline per step; the four large choice cards (§4 "Choice card, large"); fields with sans labels on `border-strong`; Begin a new study ceremonial, Clone it and Open the folder ink; the private-repo and SSH panels as cards; `PenLine` for From a prompt.
@@ -175,7 +176,7 @@ One component, five castings: `src/components/controls/Button.tsx`. Height 28px,
 <Button variant="ink" kbd="↵" onClick={send}>Send</Button>
 <Button variant="ghost">Accept</Button>
 <Button variant="quiet">Reject</Button>
-<Button variant="raised" icon={Plus}>New session</Button>
+<Button variant="raised" icon={MessageSquarePlus}>New chat</Button>
 <Button variant="ceremonial" kbd="⌘↵" disabledReason={why}>Begin the run</Button>
 <IconAction icon={PanelRight} label="Hide the Companion ⌘\" pressed={open} onClick={toggle} />
 ```
@@ -753,13 +754,13 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 | Window bar    | 100%, 44px | `WindowBar.tsx` (#1352): the one bar. See "The window bar" below. It replaced the 28px top bar, the floating ContextHeader card and the mode band; the Atelier surfaces all remain, three of them now share a line. |
 | ContextHeader | the bar's left track | The identity cluster, one line: intent glyph · `project / [KEY] name` (sans 13) · the sandbox Shield · the branch fact (mono, middle-truncated) whose popover is the mission card · the working-tree chip · the PR chip. Identity only — never the modes. |
 | ModeSwitcher  | auto, the bar's centre | The segmented control (§4 "Segmented control"), as the app's one segmented **tablist**: sans title-case labels, the chosen segment on `panel` with `--lift-soft` and its icon in brass, the rest mute; one tab stop, ←/→ open the next mode. Four modes: Run (`SquareTerminal`) / Talk (`MessageSquare`) / Review (`GitCompare`) / Direct (`Waypoints`). Icons go on **all four** — iconising only one segment reads as a special case rather than a mode — and the labels stay, because mode navigation is where a wrong guess costs the most; only a narrow window sheds them (≤ 1180px), and only on the inactive modes, which keep icon, tooltip and name. A mode that needs you carries a pulsing 5px brass dot. |
-| Canvas        | flex  | Active mode content (chat / terminal panes, each under its caption / diff / pipeline track+focus pane). Ends `--shell-foot` above the status bar. |
+| Canvas        | flex  | Active mode content (chat / terminal panes, labelled in a split view / diff / pipeline track+focus pane). Ends `--shell-foot` above the status bar. |
 | Companion     | 312px (280–600), or 0 | On `bg`, folding to nothing (its toggle is in the window bar). Per-mode panels, under one grammar (see "Companion grammar" below): Chats + Conversation · Context + Changes · Ready to commit? + How it was built + Branch · Runs + Current run, the work context above them, the mission foot under them in every mode. |
 | Input bar     | flex  | Sans placeholder, ⌘K kbd hint. |
 
 **Mode canvases at a glance:**
 - **Talk** — chat timeline. Companion: Context + History.
-- **Run** — one terminal card: the session line in its head, the panes under their captions in its body. Companion: context · changes · mission.
+- **Run** — one terminal card: the session tabs in its head (the one row that names a session), the panes in its body, labelled only in a split view. Companion: context · changes · mission.
 - **Review** — the navigator and one card per file (see "Review mode — the canvas" below). Companion: ready to commit + how the change was built + branch & publish.
 - **Direct** — horizontal assembly-line track + focus pane. Companion: runs + logbook. The 4th mode is per-workspace and optional; the trinity is always present.
 
@@ -772,7 +773,7 @@ One 44px bar (`--bar-h`) on `bg`, a `hairline-soft` bottom edge, spanning the wi
 - **Three tracks, `minmax(var(--bar-left-floor),1fr) auto minmax(0,1fr)`** (`.octo-bar-grid`, inside the bar: a container query styles only descendants), so the mode switcher sits at the window's centre whenever the centred share holds the left track's floor. **The floor is measured** (`lib/barFloor.ts`, run by `WindowBar` from a ResizeObserver on the track and each atom, a MutationObserver for atoms that mount or change text, and font loads; one pass a frame at most, before paint): the lights' room, the rail toggle and the cluster with every fixed atom whole, the name at 12ch, the branch fact at its icon box, a hover-revealed control at its full width (`data-bar-reserve`), and every optional atom left out. Layout widths, not bounding rects: an atom entering with `octo-pop-in` is scaled, and a transform never resizes the box. When the floor is wider than the centred share, the switcher moves off centre only as far as the floor needs, so nothing overlaps. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
 - **Left:** the traffic lights' room (80px; `trafficLightPosition` centres them in the bar), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
 - **Centre:** the `ModeSwitcher`, only with a workspace open.
-- **Right:** the mode's status tail (mono 10.5px, mute, whole in its `title`) · the fleet chip (26px sans; `{n} needs you` on a brass-dim edge with a pulsing dot) · the mode's **one action**, a `raised` sans `Button` (Run **New session**, Talk **New chat**, Direct **Import crew**; Review none — Accept all stays in its toolbar) · Scratchpad · History · the Companion toggle (`PanelRight`, `aria-pressed`, "Hide the Companion ⌘\\"). Icons are `IconAction`s, each with a `title` and an `aria-label`.
+- **Right:** the mode's status tail (mono 10.5px, mute, whole in its `title`) · the fleet chip (26px sans; `{n} needs you` on a brass-dim edge with a pulsing dot) · the mode's **one action**, a `raised` sans `Button` (Talk **New chat**, Direct **Import crew**; Review none — Accept all stays in its toolbar; Run none — its "New session" repeated the session tabs' `+`, owner feedback on v0.4.169) · Scratchpad · History · the Companion toggle (`PanelRight`, `aria-pressed`, "Hide the Companion ⌘\\"). Icons are `IconAction`s, each with a `title` and an `aria-label`.
 - **Drag region:** the bar carries `data-tauri-drag-region="deep"`, so the window drags from any empty point inside it, gaps and text included; Tauri leaves its clickable elements (buttons, links, inputs, tabs, anything with a `tabindex`) to their clicks. The mission popover is `"false"`: it paints over the canvas but is still inside the bar, and its rows are selectable text. No element inside the bar carries a bare or `"true"` value, which would stop the deep region for its subtree. Tested in `WindowBar.test.tsx`.
 - **Ticket chip:** a `Ticket` icon and the key (mono, type-tinted on `panel-2`); the key is a rung, so the chip is its icon at ≤ 1599px or when the room sheds it, and the key stays in its name ("Open KEY in Jira") and its `title` ("KEY · STORY · HIGH — summary").
 - **The branch fact's popover is the mission card:** Intent · Branch (full, Copy) · Base · Ports · Worktree · Within (the ticket chain) · Status. Hover, click or Tab opens it (`.octo-prov` / `.octo-prov-pop`, kept mounted and faded); `panel`, `border`, `rounded-pop`, `--lift-float`; anchored to the identity cluster. Its hover bridge (`::before`) is the 14px gap between the fact and the card and no more, so it can't take a click meant for the chips beside the fact. The fact never goes under its 32px icon box (`.octo-prov`): the value gives way, never the icon.
@@ -824,18 +825,24 @@ below, add their own):
    `--lift-soft`). No border anywhere. Hierarchy is carried by weight, indent
    and space: a 32px sans 13/500 project line over 32px sans 13 rows indented
    10px under it, 4px between projects. A mission group adds one more cue of
-   the same kind, an indent beside a 1px guide (see "Rail groups" below): a
-   line beside the rows, never a box around them. A project group adds a
+   the same kind, an indent of its own: its members' cards sit 14px further
+   in (see "Rail groups" below). No guide line beside them (owner feedback on
+   v0.4.169: it ran through the selected row's card and its brass edge), and
+   never a box around them. A project group adds a
    label with air above it, and a loose project right after a group takes a
    `hairline-soft` to close it: a line between blocks, never a card around
    them. The classes live in `src/lib/railStyles.ts` (`RAIL_LINE`,
    `RAIL_PRIMARY`, `RAIL_HOVER`, `RAIL_ACTIVE`, `RAIL_ICON_BTN`).
-2. **The edge speaks of state, never identity.** A reserved 2px slot at the
-   card's left, 18px tall (7px off its top and foot): brass on the active row,
+2. **The edge speaks of state, never identity.** A reserved 2px slot inside
+   the card's left side, 4px in from its edge, 16px tall (8px off its top and
+   foot), its ends rounded, so it reads as part of the raised card and nothing
+   in the rail runs through it (owner feedback on v0.4.169; it was flush with
+   the edge, 18px tall): brass on the active row,
    `.rail-bar-running` marching segments while the workspace works (brass on
    the active row, **sage** elsewhere — §7's "no status in brass"), a static
-   sage bar on a selected row, transparent at rest. The workspace tint never
-   colours the edge.
+   sage bar on a selected row, transparent at rest. The marching dashes are
+   3px on, 3px off, so a 16px bar holds more than two and reads as dashed,
+   never as a lone mark. The workspace tint never colours the edge.
 3. **The glyph is the one carrier of the tint.** A bare 20px **mono** glyph
    (11px; 12px in the slim rail) in the tint accent — no border, no fill. An
    untinted glyph is **mute** ink: brass is only ever a tint the user picks
@@ -844,9 +851,9 @@ below, add their own):
    (`TintSwatches`). In solarized-dark (`NOT_AA_CAPABLE`) the mute glyph is
    2.79:1; the name beside it carries the information.
    Customisation (glyph + tint) gains visibility because nothing else on the
-   row is coloured. A mission group's tint sits on the group's own two marks
-   (its chevron and its guide), beside the rows and never on one: a member's
-   glyph keeps its own tint.
+   row is coloured. A mission group's tint sits on the group's own mark (its
+   chevron), above the rows and never on one: a member's glyph keeps its own
+   tint.
 4. **Meta is unboxed mono.** Ticket in sage, `↑N`/`↓N` in mute, PR in
    verdigris, uncommitted changes as a glyph; `.octo-tabular`; every glyph with
    a `title`. Header aggregates (`N missions · dirty · PRs`) appear only while
@@ -874,8 +881,8 @@ below, add their own):
    exactly one beacon.
 7. **Collapsed, it is the slim rail.** 44px (the geometry of Review's
    collapsed navigator), 32px cells inset 6px, each a 6px card like an
-   expanded row (the active one raised), the same reserved edge at the
-   cell's left, one cluster per project headed by its mark (a project group's
+   expanded row (the active one raised), the same reserved edge inside the
+   cell's left side (3px in), one cluster per project headed by its mark (a project group's
    clusters stand together between two `hairline-soft` lines that span the
    32px list), and a `fixed` hover/focus flyout in the MenuSurface chrome (where it
    sits in the label voice, outermost first: `project group · project ·
@@ -889,9 +896,9 @@ project), both icon buttons (§4 "Buttons"). The foot, over a `hairline-soft`:
 **Recently closed** (a quiet button with the count in mono; it opens the
 drawer of closed projects, which rises above the foot) at its left, only while
 something is closed, and **Settings** at its right. Hits are washed with the
-found-match tokens (§4). Nothing in the rail carries a border around anything:
-a mission group's guide is a 1px line beside its rows, and the one hairline
-between blocks is where a project group ends.
+found-match tokens (§4). Nothing in the rail carries a border around anything,
+and no line runs beside or through the rows: the one hairline between blocks
+is where a project group ends.
 
 **Focus.** The one ring (1.5px brass, §5 of the spec) is drawn on the line,
 inset, when its own control has keyboard focus (`.octo-rail-line:has(
@@ -919,15 +926,15 @@ four levels with **one signature each**:
 |-------|-----------|
 | Project group (a section) · *shipped* | A label (`.octo-label`: sans 10.5px, 600, caps, 0.07em, mute) on a 26px line, with air above it and no line (#1352; it was a hairline and a mono 9px eyebrow). Its projects are not indented. Fold chevron on hover, focus or while folded. |
 | Project | Hexagon + sans 13/500 name on a 32px line (rule 5). |
-| Mission group (a folder) · *shipped* | A 28px header at the mission rows' inset: an always-visible chevron in the monogram column, the name in sans 12.5/500, sage (#1352; it was mono 11px). Its members are indented 14px beside a 1px guide that stops at the last member. |
+| Mission group (a folder) · *shipped* | A 28px header at the mission rows' inset: an always-visible chevron in the monogram column, the name in sans 12.5/500, sage (#1352; it was mono 11px). Its members are indented 14px, card and all; no guide line (owner feedback on v0.4.169). |
 | Mission | Mono glyph + sans name, indented 10px under its project (rule 3). |
 
 Each cue means one thing: a caps label is always a section of projects;
-indentation with a guide is always one group of missions. Neither is used for
+a chevron over an indented run is always one group of missions. Neither is used for
 anything else in the rail.
 
-**The tint rule.** A group's tint is drawn on its own two marks only: its
-chevron and its guide (the guide at 50% opacity). **Monograms are never
+**The tint rule.** A group's tint is drawn on its own mark only: its
+chevron. **Monograms are never
 recoloured**, so rule 3 stands. A project's hexagon may take its
 section's tint, and only when the project has no tint of its own. The palette
 is the seven `TINTS` of `lib/monogram.ts` plus None; no new hues, and brass
@@ -937,18 +944,18 @@ a secondary cue (WCAG 1.4.1).
 **The mission group, as built.** Keep these when touching it:
 
 - **Geometry.** The chevron is a 12px lucide `ChevronDown` centred in the
-  20px monogram column (so it stands exactly over the guide), in the group's
-  tint, mute when untinted; it rotates −90° when folded and is never hidden.
-  The header is a line at the mission rows' inset (`ml-2.5 pl-2.5`), so the
-  chevron stands in their monogram column. Members are the normal 32px rows
-  with `pl-6` instead of `pl-2.5` (14px in). The guide is 1px at 30px from the
-  list's edge (38px from the rail's: under the chevron's centre), from the
-  top of the first member to 5px above the foot of the last, in the tint at 50% opacity
-  (`--color-octo-border-strong` when untinted), drawn over the rows' hover and
-  active grounds. 2px above the group and 6px below it.
-- **The edge stays outside.** Member rows keep the loose rows' card (only
-  their padding indents), so the brass active bar and the marching edge
-  (rule 2) stay at the card's left, left of the guide.
+  20px monogram column, in the group's tint, mute when untinted; it rotates
+  −90° when folded and is never hidden. The header is a line at the mission
+  rows' inset (`ml-2.5 pl-2.5`), so the chevron stands in their monogram
+  column. Members are the normal 32px rows with their **card** indented 14px
+  more (`ml-6` instead of `ml-2.5`), the content keeping the loose rows'
+  `pl-2.5`, so a member's text has the width it had. Nesting is the indent
+  alone: no guide line (owner feedback on v0.4.169: a line beside the rows
+  ran through the selected member's card and its brass edge). 2px above the
+  group and 6px below it.
+- **The edge is the card's own.** A member's card carries its edge inside its
+  own left side (rule 2), so the selected member is an indented raised card
+  with a short brass bar in it, and nothing crosses it.
 - **Counts under rule 4.** The header shows its member count, a verdigris PR
   glyph and the attention dot **only while folded**. `empty` (mute) is the one
   exception: an empty group has no list to read it from. A folded header never
@@ -965,9 +972,10 @@ a secondary cue (WCAG 1.4.1).
   everything without touching the stored state.
 - **Placement.** A group stands where its first member stands; loose missions
   never move for it (`layoutMissions` in `lib/railGroups.ts`).
-- **Collapsed (44px).** The guide stays as a 1px tinted line beside the
-  group's monograms, under a 12px tinted chevron titled with the group's name
-  that folds it; 6px of air above and below the group.
+- **Collapsed (44px).** A 12px tinted chevron titled with the group's name
+  that folds it, over the group's cells; 6px of air above and below the
+  group. No guide line here either, and no room to indent: the chevron and
+  the air say where the group starts and ends.
 - **Drag.** A mission dropped on a group joins it; dropped on the project's
   loose area it leaves; a header dropped on a sibling takes its place. The
   accepting header takes a `--brass-ghost` wash, the one new use of brass here
@@ -980,7 +988,7 @@ a secondary cue (WCAG 1.4.1).
   (a 6px card, `panel-2` under the pointer) padded like a project line
   (`pl-1.5 pr-1`). The name is the label (`.octo-label`), mute, sage on
   hover. Its projects are the normal project lines at the outer alignment: no
-  indent, no guide. (The prototype draws group labels with air and no line;
+  indent. (The prototype draws group labels with air and no line;
   a hairline above every label would have been a second meaning for the
   rail's one line.)
 - **Where it ends.** A section has no closing mark of its own. The next
@@ -994,7 +1002,7 @@ a secondary cue (WCAG 1.4.1).
   decoration; the label button is the one tab stop (`aria-expanded`), with
   the mission group's keys: `←`/`→`, `F2`, `⇧F10` or the context-menu key.
 - **Tint.** On the chevron, and on the hexagon of each project that has no
-  tint of its own (`projectMarkColor`). No guide, so no tinted line. A
+  tint of its own (`projectMarkColor`). No tinted line. A
   mission's monogram is never recoloured.
 - **Counts under rule 4.** `N projects` and the attention dot only while
   folded; `empty` always. Folded over the active mission the label reads in
@@ -1092,7 +1100,7 @@ a secondary cue (WCAG 1.4.1).
 - **Mission Control, `group · workspace`.** The card's workspace atom gains
   the mission group's name before it, in the same mute mono with a `·`; the
   group truncates first (`shrink-[100]`). Nothing when ungrouped. No tint
-  (the tint lives on the rail's chevron and guide), no chip, no new band.
+  (the tint lives on the rail's chevron), no chip, no new band.
 - **The archived-workspaces modal** names a mission's group before its
   branch (mute mono, `Fixes ·`). Restoring returns the mission to that group
   if it still exists, else it comes back loose; a group that is gone shows
@@ -1136,23 +1144,26 @@ is where you act, the Companion says what surrounds it (principle 1).
   keeps the stronger hairline, like popovers and sheets; other cards take
   `hairline-soft`), `--lift-soft`, on `terminal-bg`. `RunCard.tsx`.
 - **The head** (38px, `panel`, a `hairline-soft` line under it) is the session
-  line: cells and `+` from the left, the view's controls (the terminal ground
+  tabs: tabs and `+` from the left, the view's controls (the terminal ground
   toggle, then the layout button) at the right end. Controls are the 28px
-  icon button; cells are 26px.
+  icon button; tabs are 26px high. The head is the one row that names a
+  session (owner feedback on v0.4.169).
 - **The terminal ground** (PR 6b). Off (the default), xterm sits on the
   theme's `terminal_bg`. On, every session's terminal takes the other ground:
   the theme's text as the ground, its background as the ink, and the
-  other-ground ink set (§1). It changes xterm alone: the head, the captions
-  and the card stay on the theme. The toggle is a `Moon` or `Sun` icon button
+  other-ground ink set (§1). It changes xterm alone: the head, a split view's
+  pane labels and the card stay on the theme. The toggle is a `Moon` or `Sun` icon button
   showing the ground the terminals are on now ("Terminal ground: switch to the
   other one", `aria-pressed` while on). The same choice is in Settings ›
   Appearance. A switch replays the pane's `.octo-fade-in` in place, so the new
   ground fades in rather than flips, and the terminal never remounts.
-- **The body** is the panes, each under its 32px caption. Captions sit on the
-  theme's terminal ground over a `hairline-soft` line, so a caption reads as
-  the top of its pane rather than as more chrome; panes split by
-  `hairline-soft`. A pane in a split keeps the `border-strong` focus line
-  under its caption.
+- **The body** is the panes, split by `hairline-soft`. A lone pane is the
+  terminal alone, right under the head: no line of its own repeats the name
+  its tab already shows. In a split view each pane sits under a 28px label
+  (icon, name, the waiting suffix, the minus) on the theme's terminal ground
+  over a `hairline-soft` line, so it reads as the top of its pane rather than
+  as more chrome, and the focused pane's label keeps the `border-strong`
+  focus line.
 - **Corners survive the host.** The terminals are drawn by `TerminalHost` in a
   layer of their own, outside the card, so the card's clip never reaches
   them. Each `TerminalSlot` publishes the corners its pane rounds
@@ -1165,53 +1176,61 @@ is where you act, the Companion says what surrounds it (principle 1).
   lifted surface"). On the card, it would rank the pane dividers' `z-10`
   inside the card, under the `TerminalHost` frames, so their ±3px grip and
   its washes would be lost over the terminals, leaving a 1px target. The
-  head fades in; the panes enter on their own (the frames fade, the
-  captions rise). `RunCard.test.tsx` holds the dividers' ancestors free of
+  head fades in; the panes enter on their own (the frames fade, a split
+  view's labels rise). `RunCard.test.tsx` holds the dividers' ancestors free of
   filled entrances.
 - **No prompt line under the terminal** (owner, 2026-11-30): a PTY has its
   own input.
 - **States.** *Empty:* the idle Octo, a serif headline, one sans line, an ink
   **Open terminal** (opening a terminal is everyday, not ceremonial).
   *Loading:* "Starting shell in ‹workspace›…" in the prompt's slot, the
-  caption reads `starting`. *Running:* the cell's underline marches, the
-  caption shows the live command. *Error:* a rouge label **Session didn't
+  tab's dot is a hollow ring and its title reads `starting`. *Running:* the
+  tab's dot is verdigris and its title shows the live command. *Error:* a rouge label **Session didn't
   start**, one sentence, a **Technical detail** disclosure, a ghost **Try
   the shell again**. *Offline:* one line above the card (`WifiOff` in amber,
   as in Talk): sessions on this Mac keep working; agent CLIs can't reach
   their models.
 
-### Run mode — session navigation (shipped 2026-11-18)
+### Run mode — session navigation (shipped 2026-11-18; tabs since 2026-12-01)
 
 Spec: `docs/superpowers/specs/2026-11-18-run-mode-and-rail-groups-design.md`,
-Parts 2 and 3. Terminal navigation lives in the session line in the head of
-the Run card (#1352; it was the mode band's right track, then a row above
+Parts 2 and 3. Terminal navigation lives in the session tabs in the head of
+the Run card (#1352; they were the mode band's right track, then a row above
 the canvas), never in the Companion: the Companion collapses, and a collapse
-must not remove the only way to change session. Two surfaces, each with one
-job:
+must not remove the only way to change session.
 
-- **The session line switches.** The card's head holds one 26px cell per
-  session, in session order, then `+`, and the layout button at the right
-  end. It costs no chrome of its own. (It replaced a 44px rail on the
-  canvas's left and a one-session anchor in the band.)
-- **The pane caption is the session's one home.** Name, rename, what it is
-  doing, the waiting state, the Restored badge, its `⌘⌥N` and its actions are
-  on the caption of the pane that shows it, and nowhere else. Every pane has
-  one, a lone pane too. A fact with two homes drifts.
+**One row of sessions** (owner feedback on v0.4.169). The head held the
+session cells and, under it, every pane carried a 32px caption: a lone pane
+read its name twice, the cells' `+` repeated the window bar's "New session",
+and the caption's `⋯` held the actions far from the name. Now:
+
+- **The tab is the session's one home.** Its role icon, its name, a status
+  dot and a chevron; its state in words and its `⌘⌥N` in the tab's `title`;
+  rename on double-click or `F2`; its menu (Rename, Open beside, Swap with…,
+  Leave the view, Close session) from the chevron, a right-click, `⇧F10` or
+  the context-menu key; a middle-click closes it. A fact with two homes
+  drifts.
+- **One `+`.** The strip's `+` (*New session*) is the only one; Run has no
+  action on the window bar.
+- **A split view labels its panes,** because which pane shows which session
+  is the one thing a tab can't say (a tab is a session, not a place on
+  screen). The label is the icon, the name, the waiting suffix and the minus;
+  nothing else, so it never repeats the tab. A lone pane has no label.
 
 The rules, reusable wherever a set of live things needs a compact switcher:
 
-- **The icon is the identity; the number is the address.** An icon cell holds
-  one glyph well and two badly, so it carries the session's **role icon** at
-  rest and flips to its `⌘⌥N` number while **⌥** is held (`useModifierPeek` —
-  ⌥ only, or every plain ⌘ shortcut would flash the line on its way past).
-  The hint arrives when the hand is already on the modifier — and nothing lives
-  only behind the gesture: the number is also in the instant label, on the pane
-  caption and in the `⌘⌥K` switcher.
-- **Names while there is room** (#1352). With four sessions or fewer, while
-  every named cell fits, a cell carries its session's name in mono 11.5px
-  beside the icon (truncated past 16 characters); the ⌥ number takes the
-  icon's 13px slot, so the name never shifts. More sessions, or less room, and
-  the cells shed their names to icons: the first rung of the ladder below.
+- **The icon is the identity; the number is the address.** A tab carries the
+  session's **role icon** at rest, and it flips to its `⌘⌥N` number while
+  **⌥** is held (`useModifierPeek` — ⌥ only, or every plain ⌘ shortcut would
+  flash the strip on its way past), in the icon's 13px slot so the name never
+  shifts. The hint arrives when the hand is already on the modifier — and
+  nothing lives only behind the gesture: the number is also in the tab's
+  title, the instant label and the `⌘⌥K` switcher.
+- **Names while there is room.** Every tab carries its name in mono 11.5px
+  (truncated past 16 characters) while every named tab fits, whatever the
+  count: the strip is where a name shows now. Narrower, the focused tab keeps
+  its name (and its chevron) while the others shed to 26px icon tabs; then it
+  sheds too. The ladder below goes on from there.
 - **An icon must encode difference.** A terminal glyph on every session says
   "this is a terminal" once per session — information the user already has. The
   session icon names what is *running* instead (`lib/sessionRole.ts` →
@@ -1222,60 +1241,75 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   rebuilds (S1: slots hold their meaning while things run).
 - **One channel per fact.** Two facts on one channel fight: a focused session
   that was busy could only show one of them. So:
-  - the cell's **ink is presence** — ivory on `bg` in a pane, mute off screen.
-    Never brass: five busy sessions must not put five brass icons on screen
-    (§7, "no status in brass");
-  - the underline's **colour is focus** — a reserved 2px slot under the icon,
-    brass on the focused pane's session and nowhere else;
-  - the underline's **motion is work** — it marches while a command runs
-    (`.rail-bar-running-x`, the workspace rail's idiom laid horizontally): sage,
-    or brass on the focused session, which is focus and work at once. Reduced
-    motion shows a solid bar.
-  - a **static 5px brass dot** is attention, which the app already spends brass
-    on: the session rang, or Claude Code waits on the user there, while it is
-    not the one in focus. Static, not a second pulse, because the mode
-    switcher's pulse owns that signal at the scope above (Law 2).
-- **The label is instant and has no actions.** Hovering a cell, or focusing it
-  from the keyboard, opens a label under it with no delay: the name in sans,
-  then what the session is doing and its `⌘⌥N` in mono. It is the name the
-  icon alone can't give — a native `title` takes about a second, and six of
-  eight sessions can share one glyph. It carries nothing to click (actions
-  have one home, the caption), it is `aria-hidden` (the cell's accessible name
-  is the same text), and it enters and leaves with `.octo-fade-in` /
-  `.octo-fade-out`.
+  - the tab's **ink and ground are presence** — ivory on `bg` in a pane, mute
+    off screen. Never brass: five busy sessions must not put five brass icons
+    on screen (§7, "no status in brass");
+  - the underline's **colour is focus** — a reserved 2px slot under the tab,
+    brass under the focused pane's session and nowhere else. It no longer
+    marches: work is the dot's;
+  - the **dot is state**, one colour each (`sessionDotTone`, the law
+    `StageDots` follows): **brass** when the session needs the user (Claude
+    Code waits there, the focused session too, or it rang while it wasn't in
+    focus), **rouge** when it didn't start or its setup failed, **verdigris**
+    while something runs, a **hollow ring** while nothing lives in it
+    (starting, or exited), **mute** at rest. Static, not a second pulse,
+    because the mode switcher's pulse owns that signal at the scope above
+    (Law 2). The ring is a shape, so "nothing lives here" never depends on
+    colour alone; and the words are always in the tab's `title`. An icon tab
+    carries its dot in its corner, and only when it says something other than
+    "at rest".
+- **The chevron is the pointer's way in; the keyboard has its own.** It
+  shows under the pointer, on focus within the tab and always on the focused
+  session's tab, in a 16px slot kept while it is hidden, so revealing it
+  never moves a tab. It is not a tab stop (a `tablist` holds tabs): the tab
+  carries `aria-haspopup="menu"` and opens the same menu with `⇧F10` or the
+  context-menu key. The one focus ring is drawn around the whole tab, chevron
+  included (`.octo-session-tab`).
+- **The label is instant and has no actions — for icon tabs.** An icon tab
+  has no room for its name: hovering it, or focusing it from the keyboard,
+  opens a label under it with no delay (the name in sans, then what the
+  session is doing and its `⌘⌥N` in mono), because a native `title` takes
+  about a second and six of eight sessions can share one glyph. A named tab
+  has its name on screen and says the rest in its `title`. The label carries
+  nothing to click, it is `aria-hidden` (the tab's accessible name is the
+  same text), and it enters and leaves with `.octo-fade-in` / `.octo-fade-out`.
 - **A pane has no `×`.** Taking a pane off screen keeps its session running,
   and `×` reads as "close" everywhere else: a session that looks closed while
   its agent keeps spending is the worst outcome here. Leaving the view is a
-  **minus** (*Leave the view · the session keeps running*), in a split view
-  only; Talk's terminal seat closes with the same minus. Closing is by name, in the caption's `⋯` menu, sage until hovered
-  (`MENU_ITEM_ROUGE`).
+  **minus** (*Leave the view · the session keeps running*), on a split view's
+  pane label, or *Leave the view* in the session's menu; Talk's terminal seat
+  closes with the same minus. Closing is by name, at the foot of the
+  session's menu, sage until pointed at (`MENU_ITEM_ROUGE`), or a
+  middle-click on the tab, which asks exactly when the menu row would.
 - **The layout button shows the layout.** Its glyph is the panes on screen
   (`PaneLayoutIcon`: one frame and its dividers, a single family for one to
-  four panes). Pane count and orientation are chosen there, not in a pane's
-  menu: they belong to the view, not to a session.
-- **Narrow, it sheds whole atoms, down to a floor** (E2). Named cells shed
-  their names first; then the cells fold from the left into one `N sessions`
-  button that opens `⌘⌥K`; narrower still that button is a list icon. The
-  fold button, the focused session's cell, `+` and the layout button are the
-  floor and never go: the line measures its own row, the Run card's head, so
-  it never competes with the mode switcher for a track (#1352). Past eight
-  sessions the last cell reads `+N`.
-- **A menu's button toggles it, and gets the focus back.** A press on `⋯` or
-  on the layout button while its menu is open closes it and does not open it
-  again; when the menu closes (Escape, a press elsewhere, a pick), keyboard
-  focus returns to the button (`useAnchoredMenu`). A destructive row is rouge
-  on keyboard focus as well as on hover.
+  four panes). Pane count and orientation are chosen there, not in a
+  session's menu: they belong to the view, not to a session.
+- **Narrow, it sheds whole atoms, down to a floor** (E2). The names shed
+  first (the focused one last); then the tabs fold from the left into one
+  `N sessions` button that opens `⌘⌥K`; narrower still that button is a list
+  icon. The fold button, the focused session's tab, `+` and the view's
+  controls are the floor and never go: the strip measures its own row, the
+  Run card's head, so it never competes with the mode switcher for a track
+  (#1352). Past eight sessions the last tab reads `+N`.
+- **A menu's opener toggles it, and the keyboard goes back.** A press on the
+  chevron or on the layout button while its menu is open closes it and does
+  not open it again; when the menu closes (Escape, a press elsewhere, a
+  pick), keyboard focus returns to the tab or the button that opened it
+  (`useAnchoredMenu`, and its rule in `SessionTabs`). A destructive row is
+  rouge on keyboard focus as well as on hover.
 - **Closing asks only when something would be lost mid-flight.** An idle
-  session closes at once. A busy one (an agent or a command running in it)
-  opens a confirm on `ModalShell`, like the Abort confirm: a short question,
-  *Keep the session* focused, an upright-serif rouge *Close the session*,
-  Escape keeps it. The menu row carries its ellipsis only in that case, and
-  `⌘⌥K`'s `⌫` follows the same rule (`useCloseSession`).
+  session closes at once. A busy one (an agent or a command running in it),
+  or one Claude Code waits in, opens a confirm on `ModalShell`, like the
+  Abort confirm: a short question, *Keep the session* focused, *Close the
+  session* beside it, Escape keeps it. The menu row carries its ellipsis only
+  in that case, and a middle-click and `⌘⌥K`'s `⌫` follow the same rule
+  (`useCloseSession`).
 - **The focus line needs something to tell apart.** The `border-strong` line
-  under the focused pane's caption is drawn only in a split view; alone, a
-  caption keeps its hairline.
+  under the focused pane's label is drawn in a split view, the only place a
+  label is.
 
-Run's switcher is a visible line, not a keyboard-only one: it is the head of
+Run's switcher is a visible row, not a keyboard-only one: it is the head of
 the card it switches (#1352; it was the mode band's tail). A keyboard-only
 switcher is a switcher nobody finds.
 
@@ -1286,13 +1320,14 @@ code can do today:
   (`delete_terminal` removes the row and kills the PTY), so there is nothing
   to restore and no toast to offer it. Instead a busy session asks before it
   closes, and an idle one closes at once, as it always did.
-- **Cells can't be dragged to reorder.** `terminals.position` is stored, but
-  no command changes it. Reordering needs that command first.
 - **`+` names no shortcut.** No key is bound to "new session". (`⌘T` was only
-  a hint in the command palette, never a binding; the hint is gone.)
-- **The attention dot keeps the rule it had:** a session that rang, or waits,
-  and is *not the one in focus* (the spec says "off screen"). A session put on
-  screen in an unfocused pane keeps its dot until it is answered.
+  a hint in the command palette, never a binding; the hint is gone.) Its
+  title is *New session*, and ⌘⌥K and the palette open one too.
+- **The attention dot:** a session that **rang** is marked while it is *not
+  the one in focus* (the spec says "off screen"); a session put on screen in
+  an unfocused pane keeps its dot until it is answered. A session Claude Code
+  **waits** in is marked focused or not, since the line under the tabs that
+  said so for the focused one is gone (owner feedback on v0.4.169).
 - **The layout menu has one more row.** With two or three panes it adds
   *Automatic orientation*: the way back to the 72-column rule once a two-pane
   row has set an override. A layout that needs more panes than the workspace

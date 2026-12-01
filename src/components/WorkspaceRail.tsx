@@ -127,10 +127,10 @@ import { collisionSegment, worstSeverity } from "../lib/collisions";
  *    navigator (44px, 32px cells, reserved edge) with a hover flyout for
  *    project · name · status.
  *  - A mission group is a folder inside a project (`RailMissionGroup`): an
- *    always-visible chevron and a 1px guide beside its indented members. Its
- *    tint colours those two marks only; monograms are never recoloured. When
- *    the beacon's workspace is folded away, the fold that hides it carries
- *    the pulse (`resolveAttentionCarriers`).
+ *    always-visible chevron over its members, indented card and all; no
+ *    guide line. Its tint colours the chevron only; monograms are never
+ *    recoloured. When the beacon's workspace is folded away, the fold that
+ *    hides it carries the pulse (`resolveAttentionCarriers`).
  *  - A project group is a section of the top level (`RailProjectSection`): a
  *    label above its projects, which are not indented; a loose project that
  *    comes right after a group closes it with a hairline.
@@ -1360,28 +1360,35 @@ function RailDragGhost({
  * marks work (brass on the active row, sage everywhere else — never a status
  * in brass, never the workspace tint); a static sage bar marks a row of the
  * multi-selection that is neither active nor working; transparent at rest.
+ *
+ * It is a short bar inside the card's own left edge (owner feedback on
+ * v0.4.169): `left` px in from the edge and `inset` px from its top and
+ * bottom, its ends rounded, so it reads as part of the raised card and
+ * nothing in the rail runs through it.
  */
 function IdentityEdge({
   active,
   running,
   selected = false,
-  inset = 0,
+  inset = RAIL_EDGE_INSET,
+  left = RAIL_EDGE_LEFT,
 }: {
   active: boolean;
   running: boolean;
   selected?: boolean;
   inset?: number;
+  left?: number;
 }) {
   if (running) {
     return (
       <span
         aria-hidden
         data-running-bar
-        className="rail-bar-running"
+        className="rail-bar-running rounded-full"
         style={
           {
             ["--rail-bar" as string]: active ? "var(--color-octo-brass)" : "var(--color-octo-sage)",
-            left: 0,
+            left,
             width: 2,
             top: inset,
             bottom: inset,
@@ -1394,13 +1401,18 @@ function IdentityEdge({
     <span
       aria-hidden
       data-selected-edge={!active && selected ? "" : undefined}
-      className={`absolute left-0 w-[2px] transition-colors duration-[var(--dur-quick)] ${
+      className={`absolute w-[2px] rounded-full transition-colors duration-[var(--dur-quick)] ${
         active ? "bg-octo-brass" : selected ? "bg-octo-sage" : "bg-transparent"
       }`}
-      style={{ top: inset, bottom: inset }}
+      style={{ left, top: inset, bottom: inset }}
     />
   );
 }
+
+/** The identity edge's place in a 32px row or cell: 4px in from the card's
+ *  left edge, 8px from its top and bottom (a 16px bar). */
+export const RAIL_EDGE_LEFT = 4;
+export const RAIL_EDGE_INSET = 8;
 
 // ───────────────────────────── expanded: project group ─────────────────────────────
 
@@ -1843,7 +1855,7 @@ export const RAIL_NAME_TAIL = 14;
  *  list's inset (8 + 8), the row's indent under its project (10) and padding
  *  (10 + 8), the 20px monogram and the two 8px gaps. */
 const ROW_TEXT_PX = 200;
-/** How far a mission group's members are indented (the guide stands in it). */
+/** How far a mission group's members are indented, card and all. */
 export const GROUP_INDENT_PX = 14;
 /** 13px system sans, rounded up on purpose: an over-estimate only sheds the
  *  ahead/behind rung a little early (it survives in the name's tooltip); an
@@ -1901,7 +1913,7 @@ interface WorkspaceRowProps {
   workspace: Workspace;
   active: boolean;
   q: string;
-  /** The row is a member of a mission group: indented beside the guide. */
+  /** The row is a member of a mission group: indented 14px more, card and all. */
   grouped?: boolean;
   /** What dragging this row carries, or null when rows do not drag (a
    *  project with no group, a live filter). */
@@ -2069,20 +2081,21 @@ function WorkspaceRow({
       data-rail-ws={workspace.id}
       data-selected={selected || undefined}
       // A 6px card, indented 10px under its project line. A member of a
-      // mission group is indented 14px more, beside its group's guide, by
-      // its padding only: the card keeps the loose rows' width, so the state
-      // edge below stays left of the guide. Active, it is the rail's one
-      // raised card; selected (not active), it keeps the hover ground: the
-      // selection is a set of rows to act on, never a second active row.
-      className={`group/row octo-fade-in relative ml-2.5 flex h-8 items-center gap-2 pr-2 ${RAIL_LINE} ${
-        grouped ? "pl-6" : "pl-2.5"
+      // mission group is indented 14px more, card and all: the indent is the
+      // one thing that says it is nested (there is no guide line, owner
+      // feedback on v0.4.169), and its text keeps the loose rows' width.
+      // Active, it is the rail's one raised card, its brass edge inside it;
+      // selected (not active), it keeps the hover ground: the selection is a
+      // set of rows to act on, never a second active row.
+      className={`group/row octo-fade-in relative flex h-8 items-center gap-2 pl-2.5 pr-2 ${RAIL_LINE} ${
+        grouped ? "ml-6" : "ml-2.5"
       } ${active ? RAIL_ACTIVE : selected ? "bg-octo-panel-2" : RAIL_HOVER} ${
         draggable.isDragging ? "opacity-40" : ""
       }`}
       onContextMenu={handleContextMenu}
       onKeyDown={handleKeyDown}
     >
-      <IdentityEdge active={active} running={!!running} selected={selected} inset={7} />
+      <IdentityEdge active={active} running={!!running} selected={selected} />
 
       {/* Monogram — the one carrier of the workspace tint: a bare mono glyph,
           no border, no fill. The single beacon pulses here. */}
@@ -2256,11 +2269,12 @@ interface FlyoutAnchor {
  * the jump key. Positioned `fixed` against the measured cell, since the
  * scrolling list would clip an absolutely positioned popover.
  *
- * A mission group keeps its two marks at this width: a 12px chevron in the
+ * A mission group keeps its mark at this width: a 12px chevron in the
  * group's tint (its tooltip is the group's name, it folds the group, and ⇧F10
- * or the context-menu key opens the group's menu beside it) and
- * the 1px guide beside the members' monograms, with 6px of air above and
- * below the group.
+ * or the context-menu key opens the group's menu beside it) over its
+ * members, with 6px of air above and below the group. There is no room to
+ * indent here, and no guide line either (owner feedback on v0.4.169): the
+ * chevron and the air say where the group starts and ends.
  *
  * A project group is a sub-cluster: its projects' clusters stand together
  * between two hairlines that span the rail's width (the short hairline still
@@ -2445,14 +2459,6 @@ function CollapsedRail({
                 <div className="min-h-0 overflow-hidden">
                   <div className="relative flex flex-col">
                     {members.map((ws) => renderCell(project, section, ws, group))}
-                    {members.length > 0 && (
-                      <span
-                        aria-hidden
-                        data-testid="rail-group-guide"
-                        className="pointer-events-none absolute bottom-1 left-[6px] top-1 w-px opacity-50"
-                        style={{ backgroundColor: groupMarkColor(group, "var(--color-octo-border-strong)") }}
-                      />
-                    )}
                   </div>
                 </div>
               </div>
@@ -2611,7 +2617,8 @@ function CollapsedCell({
           active ? RAIL_ACTIVE : RAIL_HOVER
         }`}
       >
-        <IdentityEdge active={active} running={running} inset={7} />
+        {/* 3px in: the 24px monogram box starts 4px into the 32px cell. */}
+        <IdentityEdge active={active} running={running} left={3} />
         <span
           className={`flex h-6 w-6 items-center justify-center rounded-control font-mono text-[12px] leading-none ${
             attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""
