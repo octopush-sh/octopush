@@ -567,7 +567,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
             </Button>
           </div>
         </div>
-        <p className="m-0 mt-1.5 h-4 px-1 text-[12px] text-octo-mute" aria-live="polite">
+        <p className="m-0 mt-1.5 min-h-4 px-1 text-[12px] leading-4 text-octo-mute" aria-live="polite">
           {reasonLine ?? ""}
         </p>
 
@@ -740,11 +740,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
         {/* Crew: the label, the estimate (from this Mac's runs, re-priced at
             the chosen models; the per-stage breakdown is its tooltip), the
             ticket rail, the chosen crew's stage line and the runs left. */}
-        <div className="mx-0.5 mb-2 mt-[22px] flex items-center gap-3">
+        <div className="mx-0.5 mb-2 mt-[22px] flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="octo-label">Crew</span>
           <span className="flex-1" />
           {selected && (
-            <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-1.5 whitespace-nowrap font-mono text-[11px]">
               {estimate ? (
                 <>
                   <span
@@ -861,7 +861,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 type="button"
                 onClick={() => onEditPipeline(null)}
                 title="Compose a new crew in the builder"
-                className={`flex w-[150px] shrink-0 items-center justify-center gap-1.5 rounded-pop border border-dashed border-octo-hairline px-3 py-2.5 text-[12.5px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong hover:text-octo-ivory ${FOCUS_RING}`}
+                className={`flex w-[150px] shrink-0 items-center justify-center gap-1 rounded-pop border border-dashed border-octo-hairline px-2 py-2.5 text-[12px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong hover:text-octo-ivory ${FOCUS_RING}`}
               >
                 <Plus size={14} aria-hidden />
                 Compose a new one

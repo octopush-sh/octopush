@@ -76,3 +76,30 @@ describe("Fact (Atelier, refined, #1352)", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 });
+
+describe("Fact popover placement", () => {
+  it("slides its popover left, just enough, where the left-aligned one would be clipped", () => {
+    const rect = (left: number, width: number) =>
+      ({ left, right: left + width, top: 0, bottom: 0, width, height: 0, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      // The popover spans 400–692px; the canvas that clips it spans 300–600px.
+      if (this.getAttribute("role") === "dialog") return rect(400, 292);
+      if (this.dataset.clip === "1") return rect(300, 300);
+      return rect(0, 0);
+    });
+    try {
+      render(
+        <div data-clip="1" style={{ overflowX: "auto" }}>
+          <Fact {...base} open icon={Cpu} label="Model" keyless value="Claude Sonnet 5.5">
+            <p>models</p>
+          </Fact>
+        </div>,
+      );
+      const pop = screen.getByRole("dialog", { name: "Model" });
+      // 692 − (600 − 8) = 100 over; 400 − (300 + 8) = 92 of room: it slides 92.
+      expect(pop.style.left).toBe("-92px");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

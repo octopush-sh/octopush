@@ -92,7 +92,7 @@ export function PipelineTicket({ pipeline, selected, onSelect, onEdit, tabIndex,
               &amp;
             </span>
           )}
-          <span className="min-w-0 flex-1 truncate pr-6 text-[13px] font-medium">{name}</span>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{name}</span>
         </div>
         {/* Shape line — the universal micro-track in its neutral tone; the dot
             run clips while the stage count always stays legible. */}
@@ -110,7 +110,7 @@ export function PipelineTicket({ pipeline, selected, onSelect, onEdit, tabIndex,
         onClick={onEdit}
         aria-label={`Edit ${name}`}
         title="Edit pipeline"
-        className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-control text-octo-mute opacity-0 transition-[opacity,color,background-color] duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory focus:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass group-hover:opacity-100"
+        className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-control bg-octo-panel text-octo-mute opacity-0 transition-[opacity,color,background-color] duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory focus:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass group-hover:opacity-100"
       >
         <Pencil size={13} strokeWidth={1.75} aria-hidden />
       </button>
