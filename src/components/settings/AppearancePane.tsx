@@ -1,16 +1,25 @@
 // Settings → Appearance — the theme picker. Each card renders a live preview
 // built from the theme's real palette; the card is the swatch, so no hex caption.
 // The pre-redesign palettes sit in their own Legacy group below the current family.
+// Under them, the terminal ground (Atelier, refined, #1352, spec §3.11).
 import { useRef, type KeyboardEvent } from "react";
 import { Check } from "lucide-react";
 import { useThemeStore } from "../../stores/themeStore";
+import { useTerminalPrefs, type TerminalGround } from "../../stores/terminalPrefsStore";
 import { isLegacyTheme, themeLabel } from "../../lib/themeNames";
 import type { ThemeConfig } from "../../lib/types";
 import { FOCUS_RING } from "../controls/Button";
-import { PANE_SECTIONS, PaneHeader, SectionTitle } from "./shared";
+import { PANE_SECTIONS, PaneHeader, SectionTitle, Segments, SettingRow, SettingsCard } from "./shared";
+
+const GROUND_OPTIONS: ReadonlyArray<{ value: TerminalGround; label: string }> = [
+  { value: "theme", label: "Theme" },
+  { value: "other", label: "Other" },
+];
 
 export function AppearancePane() {
   const { themes, theme: current, apply } = useThemeStore();
+  const ground = useTerminalPrefs((s) => s.ground);
+  const setGround = useTerminalPrefs((s) => s.setGround);
   const family = themes.filter((t) => !isLegacyTheme(t.name));
   const legacy = themes.filter((t) => isLegacyTheme(t.name));
 
@@ -45,6 +54,26 @@ export function AppearancePane() {
             />
           </section>
         )}
+
+        {/* The same choice as the Run card's ground toggle. */}
+        <section data-tour="settings-appearance-terminal-ground">
+          <SectionTitle>Terminal</SectionTitle>
+          <SettingsCard>
+            <SettingRow
+              title="Terminal ground"
+              help="Follow the theme, or always use the other ground: light under a dark theme, dark under a light one. It changes the terminal alone."
+              control={
+                <Segments
+                  value={ground}
+                  options={GROUND_OPTIONS}
+                  onChange={setGround}
+                  ariaLabel="Terminal ground"
+                  testId="settings-terminal-ground"
+                />
+              }
+            />
+          </SettingsCard>
+        </section>
       </div>
     </>
   );

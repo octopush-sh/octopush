@@ -178,11 +178,13 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 // ─── Import component after mocks ─────────────────────────────────
 
 const { TerminalPane, RESTARTED_NOTE } = await import("./TerminalPane");
+const { useTerminalPrefs } = await import("../stores/terminalPrefsStore");
 
 // ─── Tests ────────────────────────────────────────────────────────
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useTerminalPrefs.setState({ ground: "theme" });
   // Reset event listeners between tests.
   Object.keys(eventListeners).forEach((k) => delete eventListeners[k]);
   mockIpc.spawnOrAttachTerminal.mockResolvedValue({ mode: "Spawned", pid: 12345 });
@@ -1008,3 +1010,66 @@ describe("TerminalPane — shown and focused", () => {
 // NOTE: xterm DOM rendering (canvas output, font metrics, scroll position) is
 // not tested here — JSDOM lacks the CanvasRenderingContext2D needed by xterm.
 // Cover those interactions in Playwright end-to-end tests.
+
+describe("TerminalPane — the terminal ground (#1352, spec §3.11)", () => {
+  // jsdom has no stylesheet: the theme ground reads atelier's fallbacks, and
+  // the other ground atelier's ivory as the ground and onyx as the ink.
+  type Themed = { options: { theme?: { background?: string; foreground?: string } }; dispose: ReturnType<typeof vi.fn> };
+
+  it("opens on the theme's own ground by default", async () => {
+    const { container } = render(<TerminalPane terminalId="tg0" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const theme = xtermHoisted.last!.ctorOptions.theme as { background: string };
+    expect(theme.background).toBe("#0c0a08");
+    expect(container.querySelector(".xterm-container")!.getAttribute("data-ground")).toBe("theme");
+  });
+
+  it("repaints the live terminal on the other ground, in place, and back", async () => {
+    const { container, getByTestId } = render(
+      <TerminalPane terminalId="tg1" workspaceId="ws" workspacePath="/p" label="L" shown focused />,
+    );
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last! as unknown as Themed;
+    const xc = container.querySelector(".xterm-container") as HTMLElement;
+
+    act(() => useTerminalPrefs.getState().toggleGround());
+    expect(term.options.theme?.background).toBe("#f4ecdb");
+    expect(term.options.theme?.foreground).toBe("#0c0a08");
+    expect(xc.getAttribute("data-ground")).toBe("other");
+    // The new ground fades in (the entrance replayed), and the starting line
+    // takes the other ground's ink.
+    expect(xc.classList.contains("octo-fade-in")).toBe(true);
+    expect(getByTestId("terminal-starting").className).toContain("bg-octo-terminal-alt-bg");
+    expect(getByTestId("terminal-starting").className).toContain("text-octo-terminal-alt-fg");
+    // The same xterm: no remount, no lost scrollback.
+    expect(xtermHoisted.last).toBe(term);
+    expect(term.dispose).not.toHaveBeenCalled();
+
+    act(() => useTerminalPrefs.getState().toggleGround());
+    expect(term.options.theme?.background).toBe("#0c0a08");
+    expect(xc.getAttribute("data-ground")).toBe("theme");
+    expect(getByTestId("terminal-starting").className).toContain("bg-octo-terminal-bg");
+  });
+
+  it("opens on the other ground when that is the choice, and keeps it across a theme switch", async () => {
+    useTerminalPrefs.setState({ ground: "other" });
+    render(<TerminalPane terminalId="tg2" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last! as unknown as Themed;
+    expect((term as unknown as { ctorOptions: { theme: { background: string } } }).ctorOptions.theme.background).toBe("#f4ecdb");
+    act(() => {
+      window.dispatchEvent(new CustomEvent("octo:theme"));
+    });
+    expect(term.options.theme?.background).toBe("#f4ecdb");
+  });
+
+  it("stops listening once the pane unmounts", async () => {
+    const { unmount } = render(<TerminalPane terminalId="tg3" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last! as unknown as Themed;
+    unmount();
+    const before = term.options.theme;
+    act(() => useTerminalPrefs.getState().toggleGround());
+    expect(term.options.theme).toBe(before);
+  });
+});

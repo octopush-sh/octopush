@@ -17,8 +17,10 @@ import {
   mixHex,
   rgbToHex,
 } from "./contrast";
-import { tokens, vellumInks } from "./tokens";
+import { stateInks, terminalGroundInks, tokens, vellumInks } from "./tokens";
 import { SYNTAX_KINDS } from "./syntaxPalette";
+import { OTHER_GROUND_INK_TARGET, otherGroundPalette } from "./xtermTheme";
+import themeRs from "../../src-tauri/src/theme.rs?raw";
 
 /** Every built-in theme, mirroring src-tauri/src/theme.rs · builtin_themes().
  *  Kept here so the search-match guarantee is asserted against the real
@@ -477,6 +479,143 @@ describe("vellum, the light theme", () => {
     expect(luminance(hexToRgb(VELLUM.inks.accentDim)!)).toBeLessThan(
       luminance(hexToRgb(VELLUM.inks.accent)!),
     );
+  });
+});
+
+describe("the terminal's ANSI inks on both grounds (Atelier, refined, #1352, spec §3.11)", () => {
+  // Every built-in theme, read from theme.rs itself, all fifteen fields.
+  const camel = (k: string) => k.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
+  const themes = [...themeRs.matchAll(/^\s*name: "([a-z-]+)"\.into\(\),/gm)].map((m) => {
+    const start = themeRs.indexOf(`name: "${m[1]}".into(),`);
+    const block = themeRs.slice(start, themeRs.indexOf("},", start));
+    const t: Record<string, string> = { name: m[1] };
+    for (const f of block.matchAll(/^\s*([a-z_0-9]+): "(#[0-9a-fA-F]{6})"\.into\(\),/gm)) t[camel(f[1])] = f[2];
+    return t;
+  });
+  // theme.rs's own exemption: Solarized's palette can't clear AA by design.
+  // Read from theme.rs, so the exemption here is never wider than there.
+  const NOT_AA_CAPABLE = JSON.parse(
+    themeRs.match(/const NOT_AA_CAPABLE: \[&str; \d+\] = (\[[^\]]*\]);/)![1],
+  ) as string[];
+  const ratio = (a: string, b: string) => contrastRatio(hexToRgb(a)!, hexToRgb(b)!);
+  const ANSI = ["red", "green", "yellow", "blue", "magenta", "dim", "faint"] as const;
+
+  it("reads all eight built-in themes", () => {
+    expect(themes.map((t) => t.name)).toEqual([
+      "atelier", "vellum", "mossbank", "porcelain-indigo", "ember", "dark", "midnight", "solarized-dark",
+    ]);
+  });
+
+  /** What getXtermTheme("theme") paints: the theme's own inks on
+   *  terminal_bg, the state hues for its side (themeStore.stateInks), the
+   *  accent as the cursor and panel_2 under a selection. */
+  const themeGround = (t: Record<string, string>) => {
+    const st = stateInks(isDarkBackground(t.terminalBg));
+    return {
+      ansi: {
+        foreground: t.text, red: t.danger, green: t.success, yellow: t.warning,
+        blue: st.stateBlue, magenta: st.statePurple, white: t.textDim, brightBlack: t.textMuted,
+      },
+      cursor: t.accent,
+      selection: t.panel2,
+    };
+  };
+
+  it("exempts exactly the themes theme.rs exempts: Solarized Dark", () => {
+    expect(NOT_AA_CAPABLE).toEqual(["solarized-dark"]);
+  });
+
+  it("on the theme's own ground: every ANSI ink and the text on a selection clear 4.5:1, the cursor 3:1", () => {
+    for (const t of themes) {
+      if (NOT_AA_CAPABLE.includes(t.name)) continue;
+      const g = themeGround(t);
+      for (const [k, ink] of Object.entries(g.ansi)) {
+        expect(ratio(ink, t.terminalBg), `${t.name} ${k} on its own ground`).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(ratio(g.cursor, t.terminalBg), `${t.name} cursor on its own ground`).toBeGreaterThanOrEqual(3);
+      expect(ratio(t.text, g.selection), `${t.name} text on a selection`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("on its own ground Solarized keeps its own inks, under AA as theme.rs allows: its text_muted is 2.79:1", () => {
+    // The theme ground paints the theme as it is; nothing is solved there.
+    // What Solarized does hold: its text pair, and 3:1 for the cursor and
+    // the text on a selection.
+    const sol = themes.find((t) => t.name === "solarized-dark")!;
+    const g = themeGround(sol);
+    expect(ratio(sol.text, sol.terminalBg)).toBeGreaterThanOrEqual(4.5);
+    expect(ratio(g.cursor, sol.terminalBg)).toBeGreaterThanOrEqual(3);
+    expect(ratio(sol.text, g.selection)).toBeGreaterThanOrEqual(3);
+    const lowest = Math.min(...Object.values(g.ansi).map((ink) => ratio(ink, sol.terminalBg)));
+    expect(lowest).toBe(ratio(sol.textMuted, sol.terminalBg));
+    expect(lowest).toBeCloseTo(2.79, 2);
+  });
+
+  it("on the other ground: every ANSI ink and the text on a selection clear the target (4.5:1, Solarized 3:1), the cursor 3:1", () => {
+    for (const t of themes) {
+      const p = otherGroundPalette(t.text, t.bg);
+      expect(p.background, t.name).toBe(t.text);
+      expect(p.foreground, t.name).toBe(t.bg);
+      // The text pair is the theme's strongest, Solarized's included (4.75:1).
+      expect(ratio(p.foreground, p.background), `${t.name} foreground`).toBeGreaterThanOrEqual(4.5);
+      expect(p.target, t.name).toBe(NOT_AA_CAPABLE.includes(t.name) ? 3 : OTHER_GROUND_INK_TARGET);
+      for (const k of ANSI) {
+        expect(ratio(p[k], p.background), `${t.name} ${k} on the other ground`).toBeGreaterThanOrEqual(p.target);
+      }
+      expect(ratio(p.cursor, p.background), `${t.name} cursor`).toBeGreaterThanOrEqual(3);
+      // The selection is a wash of the ink over the ground; the text on it
+      // clears the same target as the ANSI inks.
+      expect(ratio(p.foreground, p.selection), `${t.name} text on a selection`).toBeGreaterThanOrEqual(p.target);
+    }
+  });
+
+  it("starts from the opposite ground's solved set, and moves an ink only as far as it must", () => {
+    const byName = (n: string) => themes.find((t) => t.name === n)!;
+    // Atelier's ivory is close to Vellum's own ground: Vellum's inks already
+    // clear AA there, so they are used as they are.
+    const atelier = byName("atelier");
+    const onIvory = otherGroundPalette(atelier.text, atelier.bg);
+    for (const k of ANSI) expect(onIvory[k], k).toBe(terminalGroundInks.light[k]);
+    // Vellum's other ground is dark: the Onyx set, lifted where it must be.
+    const vellum = byName("vellum");
+    const onUmber = otherGroundPalette(vellum.text, vellum.bg);
+    expect(onUmber.red).toBe(terminalGroundInks.dark.red);
+    expect(ratio(terminalGroundInks.dark.faint, vellum.text)).toBeLessThan(4.5);
+    expect(onUmber.faint).not.toBe(terminalGroundInks.dark.faint);
+    // Midnight's grey text is darker: an ink that fails there is darkened,
+    // but no further than the step that clears AA; one that clears it stays.
+    const midnight = byName("midnight");
+    const onGrey = otherGroundPalette(midnight.text, midnight.bg);
+    let moved = 0;
+    for (const k of ANSI) {
+      const base = terminalGroundInks.light[k];
+      if (ratio(base, midnight.text) >= 4.5) {
+        expect(onGrey[k], k).toBe(base);
+      } else {
+        moved++;
+        expect(onGrey[k], k).not.toBe(base);
+        expect(ratio(onGrey[k], midnight.text), k).toBeLessThan(5.2);
+      }
+    }
+    expect(moved).toBeGreaterThanOrEqual(4);
+  });
+
+  it("keeps the five hues apart on the other ground in every theme", () => {
+    for (const t of themes) {
+      const p = otherGroundPalette(t.text, t.bg);
+      const hues = [p.red, p.green, p.yellow, p.blue, p.magenta];
+      expect(new Set(hues).size, t.name).toBe(5);
+      // None collapses into the ink itself.
+      for (const h of hues) expect(h, t.name).not.toBe(p.foreground);
+    }
+  });
+
+  it("solves Solarized, the one theme exempt from AA, to 3:1 so its hues survive", () => {
+    const sol = themes.find((t) => t.name === "solarized-dark")!;
+    const p = otherGroundPalette(sol.text, sol.bg);
+    expect(p.target).toBe(3);
+    // At 4.5:1 every hue would have to sit within a step of the ink.
+    for (const k of ANSI) expect(ratio(p[k], p.background), k).toBeLessThan(ratio(p.foreground, p.background));
   });
 });
 

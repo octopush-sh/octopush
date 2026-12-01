@@ -1240,16 +1240,22 @@ button:not(:disabled):not([aria-disabled="true"]),
    from expanding beyond its flex/grid parent. The FitAddon measures
    this element to determine how many cols/rows fit. */
 .xterm-container {
+  /* The theme's terminal ground, as xterm's own theme has it
+     (lib/xtermTheme.ts) and as the Run card's body is painted; the other
+     ground (Settings › Appearance › Terminal ground, #1352) swaps it below. */
+  --xterm-ground: var(--color-octo-terminal-bg);
   width: 100%;
   height: 100%;
   padding: 8px;
   overflow: hidden;
-  /* The theme's terminal ground, as xterm's own theme has it
-     (lib/xtermTheme.ts) and as the Run card's body is painted. */
-  background: var(--color-octo-terminal-bg);
+  background: var(--xterm-ground);
   /* Ensure the FitAddon can measure a constrained box. */
   box-sizing: border-box;
   position: relative;
+}
+
+.xterm-container[data-ground="other"] {
+  --xterm-ground: var(--color-octo-terminal-alt-bg);
 }
 
 .xterm-container .xterm {
@@ -1259,7 +1265,7 @@ button:not(:disabled):not([aria-disabled="true"]),
 .xterm-container .xterm,
 .xterm-container .xterm .xterm-viewport,
 .xterm-container .xterm .xterm-screen {
-  background: var(--color-octo-terminal-bg) !important;
+  background: var(--xterm-ground) !important;
 }
 
 /* xterm.js 6 scrolls through its own scrollable element; .xterm-viewport is
