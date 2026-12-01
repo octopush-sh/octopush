@@ -555,6 +555,22 @@ pub struct GenesisRenameCandidate {
     pub prompt: String,
 }
 
+/// Whether `path` is a folder on this Mac: what a drop on the New project
+/// room needs before it offers to open it. Reads metadata only (a symlink to
+/// a folder counts, as `open_project` would follow it); a missing path, a
+/// file or an empty string is not a folder.
+#[tauri::command]
+pub async fn path_is_dir(path: String) -> bool {
+    path_is_dir_inner(&path)
+}
+
+pub(crate) fn path_is_dir_inner(path: &str) -> bool {
+    if path.trim().is_empty() {
+        return false;
+    }
+    Path::new(&expand_tilde(path)).is_dir()
+}
+
 #[tauri::command]
 pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult<ProjectInfo> {
     let path = expand_tilde(&path);

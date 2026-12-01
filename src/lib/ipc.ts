@@ -708,6 +708,7 @@ export interface StashInfo {
 
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { emit, listen } from "@tauri-apps/api/event";
 import type {
   AdapterInfo,
@@ -860,6 +861,12 @@ export interface SyncedRun {
   stages: SyncedRunStage[];
 }
 
+/** An OS file drag over the window (`ipc.onFileDrop`): it enters, moves,
+ *  leaves, or drops these paths. */
+export type FileDropEvent =
+  | { type: "enter" | "over" | "leave" }
+  | { type: "drop"; paths: string[] };
+
 export const ipc = {
   // ─── Sessions ─────────────────────────────────────────────────
   createSession: (args: CreateSessionArgs) =>
@@ -948,6 +955,24 @@ export const ipc = {
 
   // ─── Projects ───────────────────────────────────────────────────
   openProject: (path: string) => invoke<ProjectInfo>("open_project", { path }),
+  /** Whether a path is a folder on this Mac (a dropped folder, before it is
+   *  offered to open). */
+  pathIsDir: (path: string) => invoke<boolean>("path_is_dir", { path }),
+  /** OS file drags over this webview. Tauri's drag-drop handler takes every
+   *  drag before WKWebView sees it, so DOM `drop` events never fire for
+   *  files: this is the only way to see one. Resolves to the unlisten. */
+  onFileDrop: (handler: (event: FileDropEvent) => void): Promise<() => void> => {
+    try {
+      return getCurrentWebview().onDragDropEvent((e) => {
+        const p = e.payload;
+        handler(p.type === "drop" ? { type: "drop", paths: p.paths } : { type: p.type });
+      });
+    } catch (e) {
+      // No webview metadata (outside Tauri: tests, the clips harness): a
+      // rejection the caller can ignore, never a throw inside its effect.
+      return Promise.reject(e);
+    }
+  },
   listRecentProjects: () => invoke<ProjectInfo[]>("list_recent_projects"),
   /** Create a project. With a template (#1320) only its id and the user's
    *  words go: the backend writes the brief, which becomes the main

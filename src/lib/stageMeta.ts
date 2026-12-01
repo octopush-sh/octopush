@@ -32,7 +32,8 @@ export function fmtTokensFull(n: number): string {
 }
 
 /** Characters of meta that fit on the essence card's one line: 150px less
- *  padding and border is 120px, 20ch of 10px mono, minus the row's two 8px gaps. */
+ *  padding and border is 124px, 19.7ch of 10.5px mono (Atelier, refined,
+ *  #1352), minus the row's two 8px gaps: 17ch. */
 export const ESSENCE_META_CH = 17;
 
 /** The essence card's ladder (S1, E2): position and cost are the floor; the
@@ -94,10 +95,12 @@ export function contextToneClass(tone: ContextTone): string {
   return tone === "rouge" ? "text-octo-rouge" : tone === "warning" ? "text-octo-warning" : "text-octo-mute";
 }
 
-/** Characters of meta that fit on a SUBJECT card's meta line: 210px less
- *  padding and border is 180px, 30ch of 10px mono. */
+/** Characters of meta that fit on a SUBJECT card's meta line: 220px less
+ *  padding and border is 194px, 30.8ch of 10.5px mono (Atelier, refined,
+ *  #1352). */
 export const SUBJECT_META_CH = 30;
-/** The substrate pill (8px caps, tracked, padded) in 10px-mono characters. */
+/** The substrate (`cli` / `api`, plain mono since #1352 retired its pill)
+ *  in mono characters, with room to spare. */
 const SUBJECT_PILL_CH = 5;
 /** One 8px gap between atoms, in 10px-mono characters. */
 const META_GAP_CH = 8 / 6;

@@ -37,7 +37,7 @@ describe("RunLedger", () => {
     const strip = screen.getByRole("button", { name: /saved/i });
     expect(within(strip).getByText("$85,393.45")).toBeInTheDocument();
     expect(within(strip).getByText("$12,843.27")).toBeInTheDocument();
-    expect(within(strip).getByText(/budget \$20,000\.00/)).toBeInTheDocument();
+    expect(within(strip).getByText(/at most \$20,000\.00/)).toBeInTheDocument();
   });
 
   it("shows 'baseline unavailable' instead of hiding the slot", () => {
@@ -57,7 +57,7 @@ describe("RunLedger", () => {
 
   it("renders the budget fragment in mute tabular numerals when under budget", () => {
     render(<RunLedger run={{ ...baseRun, budgetUsd: 0.05, detached: false } as Run} stages={stages} />);
-    const frag = screen.getByText(/budget \$0\.05/);
+    const frag = screen.getByText(/at most \$0\.05/);
     expect(frag.className).toContain("octo-tabular");
     expect(frag.className).toContain("text-octo-mute");
   });
@@ -66,7 +66,7 @@ describe("RunLedger", () => {
     render(
       <RunLedger run={{ ...baseRun, costUsd: 0.05, budgetUsd: 0.05, detached: false } as Run} stages={stages} />,
     );
-    expect(screen.getByText(/budget \$0\.05/).className).toContain("text-octo-rouge");
+    expect(screen.getByText(/at most \$0\.05/).className).toContain("text-octo-rouge");
   });
 
   it("notes a stage that ran on another model in its breakdown row (#791)", () => {
@@ -200,5 +200,16 @@ describe("RunLedger", () => {
     expect(moment).toHaveTextContent("Kept. $0.62 spent; $1.38 of your budget untouched.");
     expect(moment).toHaveTextContent("baseline unavailable");
     expect(container.querySelector(".octo-sweep")).not.toBeNull();
+  });
+
+  it("is a mono line on the canvas's ground, its chevron an icon (#1352)", () => {
+    const { container } = render(<RunLedger run={{ ...baseRun, budgetUsd: 1.5, detached: false } as Run} stages={stages} />);
+    const strip = container.querySelector('[data-tour="direct-ledger-strip"]')!;
+    expect(strip).toHaveClass("font-mono");
+    expect(strip.parentElement!.className).not.toMatch(/bg-octo-panel|border-t/);
+    expect(strip.textContent).not.toMatch(/[▸▾]/);
+    expect(strip.querySelector("svg")).not.toBeNull();
+    expect(strip).toHaveAttribute("title", "Unfold the per-stage costs");
+    expect(screen.getByText(/at most \$1\.50/)).toBeInTheDocument();
   });
 });

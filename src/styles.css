@@ -1231,9 +1231,12 @@ i {
    does NOT give native <button> a pointer cursor by default — this was
    previously addressed piecemeal with `cursor-pointer` Tailwind classes on
    specific components. This global rule covers native buttons, ARIA
-   buttons, and menu items, and skips anything actually disabled. Native
+   buttons, and menu items, and skips anything actually disabled, natively
+   or by `aria-disabled` (the Button family's "disabled says why" keeps a
+   button focusable and `aria-disabled`, and its `cursor-not-allowed` must
+   win: this rule is unlayered, so it would beat the utility). Native
    <a href> already gets the pointer cursor by default and is not listed. */
-button:not(:disabled),
+button:not(:disabled):not([aria-disabled="true"]),
 [role="button"]:not([aria-disabled="true"]),
 [role="menuitem"]:not([aria-disabled="true"]) {
   cursor: pointer;
@@ -1371,10 +1374,10 @@ button:not(:disabled),
   --xy-selection-background-color: var(--brass-ghost);
   --xy-selection-border: 1px dotted var(--brass-dim);
   --xy-controls-button-background-color: var(--color-octo-panel);
-  --xy-controls-button-background-color-hover: var(--brass-ghost);
-  --xy-controls-button-color: var(--color-octo-sage);
-  --xy-controls-button-color-hover: var(--color-octo-brass);
-  --xy-controls-button-border-color: var(--color-octo-hairline);
+  --xy-controls-button-background-color-hover: var(--color-octo-panel-2);
+  --xy-controls-button-color: var(--color-octo-mute);
+  --xy-controls-button-color-hover: var(--color-octo-ivory);
+  --xy-controls-button-border-color: var(--color-octo-hairline-soft);
   --xy-controls-box-shadow: none;
   --xy-edge-label-background-color: var(--color-octo-panel);
   --xy-edge-label-color: var(--color-octo-ivory);
@@ -1425,27 +1428,33 @@ button:not(:disabled),
   border-radius: 9999px;
 }
 
+/* Atelier, refined (#1352 PR 8): the zoom controls and the minimap are
+   small `panel` cards on the canvas (the soft hairline, the soft lift, 8px),
+   and a control turns `panel-2` with ivory ink under the pointer, as every
+   icon button does. Brass stays for the edges and the chosen node. */
 .octo-flow .react-flow__controls {
-  box-shadow: none;
-  border: 1px solid var(--color-octo-hairline, #2a2419);
-  border-radius: 8px;
+  box-shadow: var(--lift-soft);
+  border: 1px solid var(--color-octo-hairline-soft);
+  border-radius: var(--radius-tray);
   overflow: hidden;
-  background: var(--color-octo-panel, #14110d);
+  background: var(--color-octo-panel);
 }
 .octo-flow .react-flow__controls-button {
-  background: var(--color-octo-panel, #14110d);
-  border-bottom: 1px solid var(--color-octo-hairline, #2a2419);
-  width: 26px;
-  height: 26px;
+  background: var(--color-octo-panel);
+  border-bottom: 1px solid var(--color-octo-hairline-soft);
+  width: 28px;
+  height: 28px;
+  transition: background var(--dur-quick) var(--ease-octo);
 }
-.octo-flow .react-flow__controls-button:hover { background: var(--brass-ghost); }
-.octo-flow .react-flow__controls-button svg { fill: var(--color-octo-sage, #95897a); }
-.octo-flow .react-flow__controls-button:hover svg { fill: var(--color-octo-brass, #d4a574); }
+.octo-flow .react-flow__controls-button:hover { background: var(--color-octo-panel-2); }
+.octo-flow .react-flow__controls-button svg { fill: var(--color-octo-mute); transition: fill var(--dur-quick) var(--ease-octo); }
+.octo-flow .react-flow__controls-button:hover svg { fill: var(--color-octo-ivory); }
 
 .octo-flow .react-flow__minimap {
-  background: var(--color-octo-panel, #14110d);
-  border: 1px solid var(--color-octo-hairline, #2a2419);
-  border-radius: 8px;
+  background: var(--color-octo-panel);
+  border: 1px solid var(--color-octo-hairline-soft);
+  border-radius: var(--radius-tray);
+  box-shadow: var(--lift-soft);
 }
 
 /* Tidy: node moves glide instead of jumping. The class lives only for the

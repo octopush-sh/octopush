@@ -33536,3 +33536,34 @@ mod inference_geo_tests {
         assert_eq!(db.reprice_candidates(false).unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod path_is_dir_tests {
+    use crate::commands::path_is_dir_inner;
+
+    #[test]
+    fn a_folder_is_a_folder_and_nothing_else_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("sample-project");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "sample").unwrap();
+
+        assert!(path_is_dir_inner(&folder.to_string_lossy()));
+        assert!(!path_is_dir_inner(&file.to_string_lossy()));
+        assert!(!path_is_dir_inner(&dir.path().join("missing").to_string_lossy()));
+        assert!(!path_is_dir_inner(""));
+        assert!(!path_is_dir_inner("   "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_folder_counts_as_a_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("real");
+        std::fs::create_dir(&folder).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert!(path_is_dir_inner(&link.to_string_lossy()));
+    }
+}
