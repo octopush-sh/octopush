@@ -15,6 +15,36 @@
   font-display: swap;
 }
 
+/* ── JetBrains Mono — the mono voice, local WOFF2 bundles (v2.304, OFL-1.1,
+   license beside them: assets/fonts/OFL-JetBrainsMono.txt). Bundled so the
+   mono token resolves to the same face on every Mac, not to whatever mono
+   face happens to be installed. Upright only: 400 for data and the terminal,
+   500 for the few medium keys, 700 for bold (the terminal's SGR 1, the
+   editor's 600 headings). ─────────────────────────────────────────── */
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url('./assets/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url('./assets/fonts/JetBrainsMono-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url('./assets/fonts/JetBrainsMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* Fraunces — brand-only face for the wordmark (never a UI font).
    Soft terminals + generous bowls: shares DNA with The Octo mark. */
 @font-face {

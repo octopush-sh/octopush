@@ -20,9 +20,10 @@ import type { TerminalDensity, TerminalPrefs } from "../stores/terminalPrefsStor
 import { TERMINAL_FACE_KEYS, terminalFaces, type TerminalFaceKey } from "./tokens";
 import { XTERM_FONT_FAMILY } from "./xtermTheme";
 
-/** Offered whatever a probe finds. JetBrains Mono is the default face (and,
- *  where the app bundles it as an `@font-face`, always there); SF Mono and
- *  Menlo ship with macOS. A face missing here says what it falls back to. */
+/** Offered whatever a probe finds. JetBrains Mono is the default face and
+ *  comes with the app (an `@font-face` in styles.css), so it is always there;
+ *  SF Mono and Menlo ship with macOS. A face missing here says what it falls
+ *  back to. */
 const ALWAYS_OFFERED: readonly TerminalFaceKey[] = ["jetbrains-mono", "sf-mono", "menlo"];
 
 /** The generic families at the end of a stack: never a fallback to name. */
@@ -60,7 +61,10 @@ export function terminalFontStack(key: TerminalFaceKey): string {
 
 /** A face's height (ascent + descent) at `fontSize`, as xterm measures it
  *  (`TextMetrics.fontBoundingBox*` of "W"), or null where there is no canvas
- *  to measure on (tests). */
+ *  to measure on (tests). A measurement is kept only once the face has
+ *  loaded (`document.fonts.check`, as `terminalCellWidth` does): before that
+ *  the canvas measures a fallback face, and a bundled face may still be on
+ *  its way. */
 export type FaceHeight = (fontSize: number, fontFamily: string) => number | null;
 
 const heights = new Map<string, number>();
@@ -76,7 +80,7 @@ export const measureFaceHeight: FaceHeight = (fontSize, fontFamily) => {
     const m = ctx.measureText("W");
     const h = (m.fontBoundingBoxAscent ?? 0) + (m.fontBoundingBoxDescent ?? 0);
     if (!(h > 0)) return null;
-    heights.set(key, h);
+    if (document.fonts?.check(ctx.font) ?? true) heights.set(key, h);
     return h;
   } catch {
     return null;
