@@ -842,14 +842,10 @@ export function EditorPane({ workspaceId, workspacePath, diffText }: Props) {
           />
         )}
         {definitionSearching && (
-          <div
-            className="octo-fade-in pointer-events-none absolute bottom-3 right-3 rounded-md px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-brass"
-            style={{
-              background: "var(--color-octo-panel)",
-              border: "1px solid var(--brass-dim)",
-            }}
-          >
-            Looking for {definitionSearching}…
+          // A sentence in sans with the symbol in mono (it is data), on a
+          // small lifted card: no brass, no mono caps.
+          <div className="octo-fade-in pointer-events-none absolute bottom-3 right-3 rounded-control border border-octo-hairline-soft bg-octo-panel px-2.5 py-1 text-[12px] text-octo-sage shadow-[var(--lift-soft)]">
+            Looking for <span className="font-mono text-octo-ivory">{definitionSearching}</span>…
           </div>
         )}
       </div>

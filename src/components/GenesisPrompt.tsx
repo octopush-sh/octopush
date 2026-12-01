@@ -751,7 +751,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
                             aria-label="Budget for this build, in dollars"
                             aria-invalid={budgetField.invalid || undefined}
                             placeholder={budgetField.required ? undefined : "no budget"}
-                            className="octo-tabular w-14 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute"
+                            className="octo-tabular w-14 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-sans placeholder:text-octo-mute"
                           />
                         </span>
                         <input

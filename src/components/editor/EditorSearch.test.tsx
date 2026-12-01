@@ -102,6 +102,10 @@ describe("EditorSearch", () => {
     render(<EditorSearch view={view} focusSignal={1} onClose={() => {}} />);
     await userEvent.click(screen.getByRole("button", { name: /toggle replace/i }));
     expect(screen.getByLabelText("Replace with")).toBeInTheDocument();
+    // Replace and All are sans castings, not brass mono caps (#1352).
+    expect(screen.getByRole("button", { name: "Replace" })).toHaveAttribute("data-variant", "quiet");
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("data-variant", "ghost");
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("title", "Replace all matches");
   });
 
   it("clears the editor's query when the field is emptied", async () => {

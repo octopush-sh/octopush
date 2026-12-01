@@ -71,7 +71,7 @@ export function CommentComposer({
             onMovePlace(e.key === "ArrowUp" ? -1 : 1, e.shiftKey);
           }
         }}
-        className="h-16 resize-none rounded-md border border-octo-border-strong bg-octo-onyx px-2 py-1.5 text-[12px] text-octo-ivory placeholder:font-serif placeholder:text-octo-mute focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className="h-16 resize-none rounded-md border border-octo-border-strong bg-octo-onyx px-2 py-1.5 text-[12px] text-octo-ivory placeholder:text-octo-mute focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
       />
       <div className="flex gap-2">
         <button

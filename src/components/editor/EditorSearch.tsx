@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import type { EditorView } from "@codemirror/view";
+import { Button } from "../controls/Button";
 import {
   SearchQuery,
   setSearchQuery,
@@ -181,7 +182,7 @@ export function EditorSearch({ view, focusSignal, scope = "file", onClose }: Pro
           autoCorrect="off"
           autoCapitalize="off"
           placeholder={`Find in ${scope}`}
-          className={`min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute ${
+          className={`min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:not-italic placeholder:font-sans placeholder:text-octo-mute ${
             invalidRegex ? "text-octo-rouge" : ""
           }`}
         />
@@ -245,25 +246,16 @@ export function EditorSearch({ view, focusSignal, scope = "file", onClose }: Pro
               autoCorrect="off"
               autoCapitalize="off"
               placeholder="Replace with"
-              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute"
+              className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:not-italic placeholder:font-sans placeholder:text-octo-mute"
             />
-            <button
-              type="button"
-              onClick={doReplace}
-              title="Replace this match"
-              className="shrink-0 rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
+            {/* Everyday actions in a small bar: sans castings (§3.8), the
+                wider one the ghost. */}
+            <Button variant="quiet" size="sm" onClick={doReplace} title="Replace this match">
               Replace
-            </button>
-            <button
-              type="button"
-              onClick={doReplaceAll}
-              title="Replace all matches"
-              className="shrink-0 rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-              style={{ border: "1px solid var(--brass-dim)" }}
-            >
+            </Button>
+            <Button variant="ghost" size="sm" onClick={doReplaceAll} title="Replace all matches">
               All
-            </button>
+            </Button>
           </div>
         </div>
       </div>

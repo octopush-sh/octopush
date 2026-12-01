@@ -37,7 +37,8 @@ const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring
 const LINK = `rounded font-serif text-[13px] text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${RING}`;
 const CTA = `rounded-md border border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors duration-[var(--dur-quick)] hover:text-octo-brass-hi disabled:cursor-default disabled:opacity-50 ${RING}`;
 const STOP = `rounded-md border border-[color:var(--rouge-border)] px-2.5 py-1 font-mono text-[10px] text-octo-rouge transition-colors duration-[var(--dur-quick)] hover:bg-[var(--rouge-active-bg)] ${RING}`;
-const EYEBROW = "m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute";
+/** A block's name in the receipt: the label voice (#1352; it was mono caps). */
+const EYEBROW = "octo-label m-0";
 
 /** The page the window frames is laid out at this size, then scaled to the
  *  window's width (16:10), so it reads as the page and not as its phone layout. */
@@ -375,7 +376,7 @@ export function ResultCard({ workspaceId, workspacePath, variant, title, eyebrow
           {links}
         </div>
         <div className="octo-fade-in min-w-0">
-          {eyebrow && <p className="m-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">{eyebrow}</p>}
+          {eyebrow && <p className="octo-label m-0">{eyebrow}</p>}
           <h3 ref={titleRef} tabIndex={-1} className="m-0 mb-3.5 mt-1.5 font-serif text-[22px] leading-tight text-octo-ivory outline-none">
             {shownTitle}
           </h3>

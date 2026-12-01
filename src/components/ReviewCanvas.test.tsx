@@ -218,6 +218,22 @@ describe("ReviewCanvas toolbar", () => {
     expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
   });
 
+  it("leaves an Escape another surface already took: the review pass stays open (#1352 review)", () => {
+    renderCanvas();
+    fireEvent.click(screen.getByRole("button", { name: /review this change with a model/i }));
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
+    // The narrow navigator's drawer folds on this Escape and prevents it.
+    const taken = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    taken.preventDefault();
+    act(() => {
+      window.dispatchEvent(taken);
+    });
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
+    // An Escape nothing took still closes it.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("complementary", { name: "Review pass" })).toBeNull();
+  });
+
   it("More holds the shed controls: layout, whitespace, tests and history", () => {
     renderCanvas();
     const more = screen.getByRole("button", { name: /more view options/i });
@@ -447,6 +463,22 @@ describe("ReviewCanvas Why? drawer", () => {
 
     fireEvent.click(whyBtn);
     await screen.findByTestId("review-why-drawer");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("the Why? drawer leaves an Escape another surface already took (#1352 review)", async () => {
+    renderCanvas();
+    const whyBtn = await waitFor(() => screen.getByRole("button", { name: /why this change/i }));
+    fireEvent.click(whyBtn);
+    await screen.findByTestId("review-why-drawer");
+    // The narrow navigator's drawer folds on this Escape and prevents it.
+    const taken = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    taken.preventDefault();
+    act(() => {
+      window.dispatchEvent(taken);
+    });
+    expect(screen.getByTestId("review-why-drawer")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("review-why-drawer")).toBeNull();
   });

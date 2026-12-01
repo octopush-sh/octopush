@@ -755,7 +755,7 @@ const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow
 
 /** A field: full width, `border-strong` at rest (3:1), brass while focused. */
 const FIELD =
-  "h-9 w-full rounded-control border border-octo-border-strong bg-octo-onyx px-3 text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60";
+  "h-9 w-full rounded-control border border-octo-border-strong bg-octo-onyx px-3 text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass disabled:opacity-60";
 
 /** The step's one serif headline and its one sans line. */
 function Headline({ title, children }: { title: string; children: React.ReactNode }) {

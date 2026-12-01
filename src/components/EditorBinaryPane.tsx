@@ -1,5 +1,6 @@
 import { FileWarning } from "lucide-react";
 import { ipc } from "../lib/ipc";
+import { Button } from "./controls/Button";
 import { formatBytes } from "../lib/formatBytes";
 import type { BinaryReason } from "../stores/editorStore";
 
@@ -8,9 +9,6 @@ interface Props {
   size: number;
   reason: BinaryReason;
 }
-
-const BTN =
-  "rounded px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.12em] text-octo-brass transition-colors hover:bg-octo-panel focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
 export function EditorBinaryPane({ path, size, reason }: Props) {
   const name = path.split("/").pop() ?? path;
@@ -21,7 +19,7 @@ export function EditorBinaryPane({ path, size, reason }: Props) {
 
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
-      <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
+      <span className="octo-label flex items-center gap-1.5">
         <span title="Binary file" className="flex items-center">
           <FileWarning size={12} strokeWidth={1.75} />
         </span>
@@ -31,22 +29,13 @@ export function EditorBinaryPane({ path, size, reason }: Props) {
       <span className="font-mono text-[11px] text-octo-mute">{formatBytes(size)}</span>
       <p className="max-w-sm text-[12px] text-octo-sage">{message}</p>
       <div className="mt-1 flex items-center gap-2">
-        <button
-          type="button"
-          className={BTN}
-          style={{ border: "1px solid var(--brass-dim)" }}
-          onClick={() => ipc.revealInFinder(path)}
-        >
+        {/* Two everyday actions side by side: ghost castings (§3.8). */}
+        <Button variant="ghost" onClick={() => ipc.revealInFinder(path)}>
           Reveal in Finder
-        </button>
-        <button
-          type="button"
-          className={BTN}
-          style={{ border: "1px solid var(--brass-dim)" }}
-          onClick={() => ipc.openFileInSystem(path)}
-        >
+        </Button>
+        <Button variant="ghost" onClick={() => ipc.openFileInSystem(path)}>
           Open in system
-        </button>
+        </Button>
       </div>
     </div>
   );

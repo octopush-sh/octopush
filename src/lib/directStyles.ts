@@ -16,9 +16,6 @@ import { FOCUS_RING } from "../components/controls/Button";
 export const DIRECT_CARD =
   "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";
 
-/** A small card (the stage cards, the builder's nodes and palette): 10px. */
-export const DIRECT_SMALL_CARD = "rounded-pop border bg-octo-panel";
-
 /** The spec's icon button (§3.8: 28px, mute, `panel-2` under the pointer)
  *  for a native `<button>` that can be natively disabled (a hidden run
  *  control, a chevron at its scroll edge): no hover while off. `danger`
@@ -33,7 +30,7 @@ export function iconButtonClass(disabled: boolean, danger = false): string {
  *  inspector's inputs): the control's `border-strong` edge (3:1) on the
  *  window's ground, a 6px corner, brass while focused. */
 export const DIRECT_FIELD =
-  "rounded-control border border-octo-border-strong bg-octo-bg text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
+  "rounded-control border border-octo-border-strong bg-octo-bg text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
 
 /** A sheet's panel for a dialog of the run view (abort, discard, keep what
  *  exists, edit a stage): `panel`, the strong hairline, a 14px corner, the

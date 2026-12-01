@@ -299,4 +299,18 @@ describe("WindowBar (#1352)", () => {
     // A shed rung leaves the tab order: visibility flips after the tween.
     for (const px of [1439, 1340, 1180]) expect(rung(px)).toMatch(/visibility:\s*hidden/);
   });
+
+  it("leaves no room behind a shed tail: its margin eats its own 6px and the track's gap (#1352 sweep)", async () => {
+    renderBar({ tail: "3k / 200k context", mode: "talk" });
+    const slot = document.querySelector('[data-tour="bar-tail"]')!;
+    expect(slot).toHaveClass("mr-1.5");
+    const track = slot.parentElement!;
+    expect(track).toHaveClass("gap-1");
+    const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
+    const rung = css.match(/@container octo-bar \(max-width: 1439px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+    // 6px (mr-1.5) + 4px (gap-1) - 10px = 0: the fleet chip never starts
+    // inside the grid's gap at 960px.
+    expect(rung).toMatch(/\.octo-bar-tail\s*\{[^}]*margin-right:\s*-4px/);
+    expect(css).toMatch(/\.octo-bar-tail\s*\{[^}]*transition:[^}]*margin-right/);
+  });
 });

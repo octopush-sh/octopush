@@ -171,7 +171,7 @@ function BranchMenu({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter branches"
             aria-label="Filter branches"
-            className="w-full bg-transparent font-mono text-[11px] text-octo-ivory outline-none placeholder:font-mono placeholder:not-italic placeholder:text-octo-mute"
+            className="w-full bg-transparent font-mono text-[11px] text-octo-ivory outline-none placeholder:font-sans placeholder:not-italic placeholder:text-octo-mute"
           />
         </div>
       )}

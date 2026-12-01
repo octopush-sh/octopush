@@ -277,7 +277,9 @@ export function ReviewCanvas({
       // drawer owns Escape while open, so leave it alone here. `active` gates
       // it for the same reason as ⌥⌘M — this canvas stays mounted under
       // ModeOverlay, and Escape from TALK must not reach invisible drawers.
-      if (!active || e.key !== "Escape" || liveWhy) return;
+      // A surface over the canvas that took the key first (the narrow
+      // navigator's drawer, a dialog) has had it: one Escape, one surface.
+      if (!active || e.key !== "Escape" || e.defaultPrevented || liveWhy) return;
       if (moreOpen) { closeMore(); return; }
       if (testsOpen) { setTestsOpen(false); return; }
       if (aiOpen) { setAiOpen(false); return; }
@@ -671,7 +673,7 @@ export function ReviewCanvas({
                     if (e.key === "Escape") { e.stopPropagation(); setTestsOpen(false); }
                   }}
                   aria-label="Test command"
-                  className="h-7 min-w-0 flex-1 rounded-control border border-octo-border-strong bg-octo-onyx px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors focus:border-octo-brass placeholder:text-octo-mute"
+                  className="h-7 min-w-0 flex-1 rounded-control border border-octo-border-strong bg-octo-onyx px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors focus:border-octo-brass placeholder:font-sans placeholder:text-octo-mute"
                   placeholder="npm test"
                   autoFocus
                 />
@@ -936,7 +938,7 @@ function WhyDrawer({ filePath, fileEdits, onClose }: WhyDrawerProps) {
   // Esc to close
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

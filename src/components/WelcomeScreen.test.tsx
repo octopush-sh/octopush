@@ -126,6 +126,14 @@ describe("WelcomeScreen — prompt genesis", () => {
     const { unmount } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Open a folder from disk" }));
     expect(screen.getByPlaceholderText("/path/to/project")).toBeInTheDocument();
+    // Its one primary is the ink casting, not brass mono caps; with no path
+    // it says why it waits (#1352).
+    const open = screen.getByRole("button", { name: "Open" });
+    expect(open).toHaveAttribute("data-variant", "ink");
+    expect(open).toHaveAttribute("aria-disabled", "true");
+    expect(open).toHaveAttribute("title", "Type a path to open");
+    fireEvent.change(screen.getByPlaceholderText("/path/to/project"), { target: { value: "/tmp/sample-project" } });
+    expect(open).not.toHaveAttribute("aria-disabled");
     unmount();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
     expect(screen.queryByPlaceholderText("/path/to/project")).toBeNull();

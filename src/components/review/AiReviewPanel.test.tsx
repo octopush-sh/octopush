@@ -39,6 +39,10 @@ describe("AiReviewPanel", () => {
   it("header toggles collapse with a dynamic title and survives a remount (store-backed)", () => {
     const first = render(<AiReviewPanel workspaceId="w1" gitDiff="DIFF" onJump={() => {}} />);
     const header = first.getByRole("button", { name: /AI Review/i });
+    // The section's name in the label voice, never a brass mono eyebrow (#1352).
+    expect(header).toHaveClass("octo-label");
+    const atRest = header.className.split(/\s+/).filter((c) => !c.startsWith("focus-visible:")).join(" ");
+    expect(atRest).not.toMatch(/brass|font-mono|tracking-\[/);
     expect(header).toHaveAttribute("aria-expanded", "false");
     expect(header).toHaveAttribute("title", "Expand AI review");
     fireEvent.click(header);

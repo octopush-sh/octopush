@@ -2,22 +2,68 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, act, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-const { changesFocusSpy } = vi.hoisted(() => ({ changesFocusSpy: vi.fn() }));
+const { changesFocusSpy, stashSpy, discardSpy } = vi.hoisted(() => ({
+  changesFocusSpy: vi.fn(),
+  stashSpy: vi.fn(),
+  discardSpy: vi.fn(),
+}));
 
 // Stub the heavy panels — we only test the sidebar's tab + collapse logic.
 // The head (the Changes|Files switch and the fold) is the sidebar's own; the
 // ChangesPanel stub registers a focuser so we can exercise the `c` shortcut.
 const treeLocateSpy = vi.fn();
-vi.mock("./ChangesPanel", () => ({
-  ChangesPanel: ({
-    registerFocusCommit,
-  }: {
-    registerFocusCommit?: (fn: () => void) => void;
-  }) => {
-    registerFocusCommit?.(changesFocusSpy);
-    return <div data-testid="changes-panel" />;
-  },
-}));
+// It also opens what the real panel opens out of its own DOM: a menu
+// portaled to the body (as GitOpsMenu and the tree's menu are) and the real
+// ConfirmDialog (a ModalShell, portaled too).
+vi.mock("./ChangesPanel", async () => {
+  const { useState } = await import("react");
+  const { createPortal } = await import("react-dom");
+  const { ConfirmDialog } = await vi.importActual<typeof import("./ConfirmDialog")>("./ConfirmDialog");
+  return {
+    ChangesPanel: ({
+      registerFocusCommit,
+      onFileClick,
+    }: {
+      registerFocusCommit?: (fn: () => void) => void;
+      onFileClick?: (path: string) => void;
+    }) => {
+      registerFocusCommit?.(changesFocusSpy);
+      const [menu, setMenu] = useState(false);
+      const [confirm, setConfirm] = useState(false);
+      return (
+        <div data-testid="changes-panel">
+          <button type="button" onClick={() => onFileClick?.("src/a.ts")}>
+            src/a.ts
+          </button>
+          <button type="button" onClick={() => setMenu(true)}>
+            Git actions
+          </button>
+          <button type="button" onClick={() => setConfirm(true)}>
+            Discard all
+          </button>
+          {menu &&
+            createPortal(
+              <div role="menu">
+                <button type="button" role="menuitem" onClick={() => { stashSpy(); setMenu(false); }}>
+                  Stash changes
+                </button>
+              </div>,
+              document.body,
+            )}
+          {confirm && (
+            <ConfirmDialog
+              title="Discard every change?"
+              body="The files go back to the last commit."
+              destructiveLabel="Discard them"
+              onConfirm={() => { discardSpy(); setConfirm(false); }}
+              onCancel={() => setConfirm(false)}
+            />
+          )}
+        </div>
+      );
+    },
+  };
+});
 vi.mock("./CompanionFileTree", () => ({
   CompanionFileTree: ({
     registerLocate,
@@ -29,7 +75,7 @@ vi.mock("./CompanionFileTree", () => ({
   },
 }));
 
-import { ReviewSidebar } from "./ReviewSidebar";
+import { CANVAS_TOOLBAR_CLEARANCE, ReviewSidebar } from "./ReviewSidebar";
 
 const baseProps = {
   projectPath: "/repo",
@@ -42,6 +88,8 @@ beforeEach(() => {
   localStorage.clear();
   changesFocusSpy.mockClear();
   treeLocateSpy.mockClear();
+  stashSpy.mockClear();
+  discardSpy.mockClear();
 });
 
 describe("ReviewSidebar", () => {
@@ -258,6 +306,143 @@ describe("ReviewSidebar", () => {
       await userEvent.click(screen.getByRole("button", { name: "Fold the navigator" }));
       expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
       expect(localStorage.getItem("reviewSidebarCollapsed")).toBe("1");
+    });
+
+    it("opens over the canvas where it can't sit beside it (a 368px area), and folds like a drawer (#1352 sweep)", async () => {
+      const onPick = vi.fn();
+      renderInArea(368, { onChangesFileClick: onPick });
+      expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      const panel = screen.getByTestId("review-sidebar");
+      // Over the canvas at its own width, never squeezed to a few px: the
+      // strip stays in flow beside it, so the canvas doesn't move.
+      expect(panel).toHaveAttribute("data-overlay");
+      expect(panel.className).toContain("absolute");
+      expect(panel.className).toContain("left-full");
+      expect(panel.style.width).toBe("232px");
+      expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
+      expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
+
+      // A picked file folds it, so the diff shows.
+      await userEvent.click(screen.getByRole("button", { name: "src/a.ts" }));
+      expect(onPick).toHaveBeenCalledWith("src/a.ts");
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      // Escape from inside it folds it too.
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      screen.getByRole("button", { name: "src/a.ts" }).focus();
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      // And so does a click outside it.
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      await userEvent.click(document.body);
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+      expect(localStorage.getItem("reviewSidebarCollapsed")).toBeNull();
+    });
+
+    it("runs a menu action and a confirm the overlay opens out of its own DOM (#1352 review)", async () => {
+      renderInArea(368);
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      // A portaled menu: the press on its item is the panel's, so the panel
+      // stays and the item's action runs.
+      await userEvent.click(screen.getByRole("button", { name: "Git actions" }));
+      await userEvent.click(screen.getByRole("menuitem", { name: "Stash changes" }));
+      expect(stashSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("review-sidebar")).toHaveAttribute("data-overlay");
+
+      // The real ConfirmDialog (a ModalShell, portaled): its buttons work and
+      // its Escape is its own.
+      await userEvent.click(screen.getByRole("button", { name: "Discard all" }));
+      const dialog = await screen.findByRole("dialog", { name: /Discard every change/ });
+      await userEvent.keyboard("{Escape}");
+      expect(dialog).not.toBeInTheDocument();
+      expect(screen.getByTestId("review-sidebar")).toHaveAttribute("data-overlay");
+      await userEvent.click(screen.getByRole("button", { name: "Discard all" }));
+      await userEvent.click(await screen.findByRole("button", { name: "Discard them" }));
+      expect(discardSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("review-sidebar")).toHaveAttribute("data-overlay");
+
+      // A press that is really outside still folds it.
+      await userEvent.click(document.body);
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+    });
+
+    it("takes the focus as it opens and gives it back to its opener as it folds (#1352 review)", async () => {
+      renderInArea(368, { onChangesFileClick: vi.fn() });
+      const show = screen.getByRole("button", { name: "Show the navigator" });
+      expect(show).toHaveAttribute("aria-expanded", "false");
+      await userEvent.click(show);
+      const panel = screen.getByTestId("review-sidebar");
+      expect(show).toHaveAttribute("aria-expanded", "true");
+      expect(show).toHaveAttribute("aria-controls", panel.id);
+      // The focus is inside: the head's chosen segment, the first stop.
+      expect(panel.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Changes · 2" }));
+
+      // Escape: folded, and the focus is back on the opener, not the body.
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(show);
+      expect(show).toHaveAttribute("aria-expanded", "false");
+
+      // Opened from the strip's Files button, it goes back there.
+      const files = screen.getByRole("button", { name: "Files" });
+      await userEvent.click(files);
+      expect(screen.getByTestId("review-sidebar").contains(document.activeElement)).toBe(true);
+      await userEvent.click(screen.getByRole("button", { name: "Fold the navigator" }));
+      expect(document.activeElement).toBe(files);
+
+      // A picked file folds it and returns the focus too.
+      await userEvent.click(screen.getByRole("button", { name: "Changes · 2" }));
+      await userEvent.click(screen.getByRole("button", { name: "src/a.ts" }));
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Changes · 2" }));
+
+      // Escape with the focus left on the opener folds it as well.
+      await userEvent.click(show);
+      show.focus();
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      // A click outside that lands nowhere focusable gives the opener the
+      // focus once the click is done.
+      await userEvent.click(show);
+      await userEvent.click(document.body);
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+      await waitFor(() => expect(document.activeElement).toBe(show));
+    });
+
+    it("starts under the canvas's toolbar and beside the strip, so neither Accept all nor its opener is covered (#1352 review)", async () => {
+      // A saved width wider than the room: it is capped to what's left of
+      // the area beside the strip.
+      localStorage.setItem("reviewSidebarWidth", "480");
+      renderInArea(368);
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      const panel = screen.getByTestId("review-sidebar");
+      expect(panel.style.top).toBe(`${CANVAS_TOOLBAR_CLEARANCE}px`);
+      expect(panel.className).toContain("left-full");
+      expect(panel.className).not.toMatch(/(^|\s)(inset-y-0|top-0|left-0)(\s|$)/);
+      expect(panel.style.width).toBe(`${368 - 44 - 12}px`);
+    });
+
+    it("clears exactly the canvas's toolbar row: ReviewCanvas's header is h-8 with mb-2.5", async () => {
+      // @ts-expect-error node:fs is untyped in this project
+      const fs = await import("node:fs");
+      const src = fs.readFileSync("src/components/ReviewCanvas.tsx", "utf8") as string;
+      const header = src.match(/<header ref=\{toolbarRef\} className="([^"]+)"/)?.[1] ?? "";
+      expect(header.split(" ")).toEqual(expect.arrayContaining(["h-8", "mb-2.5"]));
+      expect(CANVAS_TOOLBAR_CLEARANCE).toBe(32 + 10);
+    });
+
+    it("sits beside the canvas again once the area holds both", async () => {
+      renderInArea(368);
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      expect(screen.getByTestId("review-sidebar")).toHaveAttribute("data-overlay");
+      resizeArea(1000);
+      expect(screen.getByTestId("review-sidebar")).not.toHaveAttribute("data-overlay");
     });
 
     it("the focus-commit shortcut still reveals Changes on a narrow area", async () => {

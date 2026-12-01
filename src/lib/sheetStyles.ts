@@ -72,7 +72,7 @@ export const FIELD_LABEL = "mb-1.5 block text-[12.5px] font-medium text-octo-ivo
 /** A field: `border-strong` (a control's boundary, 3:1) on the room's ground,
  *  brass while focused. Height and type are the caller's. */
 export const FIELD =
-  "w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
+  "w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
 
 /** A palette: the frame, wrapped in `.octo-palette` (styles.css) so cmdk's
  *  group headings, which no class reaches, take the label voice. */

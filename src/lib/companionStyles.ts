@@ -8,9 +8,6 @@
  * pairs (a sans label in sage, a mono value in ivory).
  */
 
-/** The Companion's side padding: its header, sections and foot line up. */
-export const COMPANION_X = "px-3.5";
-
 /** The air under every section: 22px, the only thing between two sections. */
 export const SECTION_SPACE = "pb-[22px]";
 
@@ -24,14 +21,8 @@ export const SECTION_TITLE = "min-w-0 truncate text-[12.5px] font-semibold text-
  *  part that truncates when the line is short. */
 export const SECTION_META = "octo-tabular ml-auto min-w-0 truncate pl-2 font-mono text-[10.5px] text-octo-mute";
 
-/** A section's body, padded like its title. */
-export const SECTION_BODY = "px-3.5";
-
 /** A 26px label/value row: the label in sans sage. */
 export const ROW = "flex min-h-[26px] items-center gap-2 text-[12.5px] text-octo-sage";
-
-/** A row's value: mono ivory at the right, truncating. */
-export const ROW_VALUE = "octo-tabular ml-auto min-w-0 truncate font-mono text-[11.5px] text-octo-ivory";
 
 /** A row that is a link: a quiet full-width button, `panel-2` under the
  *  pointer, its focus ring drawn inside it. */
