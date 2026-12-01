@@ -17,16 +17,16 @@ import {
   type SecretRow,
   type ServerType,
 } from "./mcpDraft";
+import { FOCUS_RING, buttonClass } from "../controls/Button";
+import { DIALOG_LABEL, ROW_INPUT } from "./shared";
 
-export const inputClass =
-  "w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass";
-const labelClass = "mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute";
-export const iconButtonClass =
-  "flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:opacity-40";
-const ghostButtonClass =
-  "rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-sage transition-colors hover:text-octo-ivory disabled:opacity-40";
-const disclosureClass =
-  "inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory";
+// Atelier, refined (#1352): fields on `border-strong`, sans labels, the spec's
+// icon button and button castings, a sans disclosure.
+export const inputClass = `w-full ${ROW_INPUT} font-mono text-[12px]`;
+const labelClass = DIALOG_LABEL;
+export const iconButtonClass = `inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`;
+const ghostButtonClass = `${buttonClass("ghost")} disabled:cursor-not-allowed disabled:opacity-45`;
+const disclosureClass = `inline-flex items-center gap-1 rounded-control text-[12px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING}`;
 
 const TYPES: { value: ServerType; label: string; title: string }[] = [
   { value: "local", label: "Local command", title: "A command Octopush runs on this Mac" },
@@ -72,7 +72,7 @@ export function McpServerForm({
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
   return (
     <div
-      className="octo-fade-in space-y-3 rounded-md border border-octo-hairline bg-octo-panel p-3"
+      className="octo-fade-in space-y-3 rounded-pop bg-octo-panel-2 p-3"
       aria-label={original ? `Edit ${original}` : "Add an MCP server"}
       role="group"
     >
@@ -100,11 +100,11 @@ export function McpServerForm({
           onClick={onSave}
           disabled={!draftComplete(draft) || !!problem}
           title={duplicate ? "A server with this name already exists" : undefined}
-          className="rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-brass transition-colors disabled:opacity-40"
+          className={buttonClass("ink", !draftComplete(draft) || !!problem)}
         >
           {original ? "Save changes" : "Add server"}
         </button>
-        {problem && <span className="font-mono text-[10px] text-octo-rouge">{problem}</span>}
+        {problem && <span className="text-[12px] text-octo-rouge">{problem}</span>}
         <button type="button" onClick={onCancel} className={ghostButtonClass}>
           Cancel
         </button>
@@ -185,7 +185,7 @@ function RemoteFields({ draft, set }: { draft: Draft; set: Patch }) {
       </div>
       <FadeSwap swapKey={draft.auth}>
         {draft.auth === "oauth" && (
-          <p className="text-[11px] leading-[1.5] text-octo-mute">
+          <p className="text-[12px] leading-[1.5] text-octo-mute">
             The first connection opens your browser to sign in; mcp-remote keeps the sign-in in ~/.mcp-auth.
           </p>
         )}
@@ -201,7 +201,7 @@ function RemoteFields({ draft, set }: { draft: Draft; set: Patch }) {
               placeholder={draft.tokenSaved ? SAVED_PLACEHOLDER : "Paste the token"}
               aria-label="Token"
             />
-            <p className="mt-1 text-[11px] text-octo-mute">
+            <p className="mt-1 text-[12px] text-octo-mute">
               Sent as Authorization: Bearer &lt;token&gt;. Kept in your login Keychain.
             </p>
           </div>
@@ -289,7 +289,7 @@ function RemoteFields({ draft, set }: { draft: Draft; set: Patch }) {
                 aria-label="Extra arguments"
                 spellCheck={false}
               />
-              <p className="mt-1 text-[11px] text-octo-mute">
+              <p className="mt-1 text-[12px] text-octo-mute">
                 Added to the mcp-remote command line as written. Anything here shows in the process list, so keep
                 secrets in Token or Custom headers.
               </p>
@@ -359,8 +359,8 @@ function SecretRows({
                   aria-label={`Keep ${what.toLowerCase()} ${n} in Keychain`}
                   title="Keep in Keychain"
                   onClick={() => update(i, { ...row, secret: !row.secret, touched: true })}
-                  className={`flex items-center justify-center rounded p-1 transition hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-                    row.secret ? "text-octo-brass" : "text-octo-mute hover:text-octo-brass"
+                  className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 ${FOCUS_RING} ${
+                    row.secret ? "text-octo-brass" : "text-octo-mute hover:text-octo-ivory"
                   }`}
                 >
                   <KeyRound size={12} />

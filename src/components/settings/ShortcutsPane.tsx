@@ -1,17 +1,17 @@
 // Settings → Shortcuts — a read-only reference of every keybinding.
 import { MODES, MODE_LABELS, MODE_SHORTCUTS } from "../../lib/modes";
 import { tourId } from "../../lib/tour/ids";
-import { PaneHeader, SectionTitle } from "./shared";
+import { PANE_SECTIONS, PaneHeader, SETTINGS_CARD, SectionTitle } from "./shared";
 
 export function ShortcutsPane() {
   return (
     <>
       <PaneHeader
         title="Shortcuts"
-        lead="A reference of every keybinding Octopush respects."
+        lead="The keys, for reference. Every keybinding Octopush respects."
       />
 
-      <div>
+      <div className={PANE_SECTIONS}>
         <ShortcutGroup title="Navigation">
           <Shortcut keys="⌘1 … ⌘9" desc="Switch to workspace N" />
           {/* In switcher order, from the same table as its tooltips. */}
@@ -64,20 +64,21 @@ export function ShortcutsPane() {
 
 function ShortcutGroup({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <div className="mb-6">
+    <section>
       <SectionTitle>{title}</SectionTitle>
-      <ul className="divide-y divide-octo-hairline rounded-md border border-octo-hairline bg-octo-panel">
+      <ul className={`divide-y divide-octo-hairline-soft ${SETTINGS_CARD}`}>
         {children}
       </ul>
-    </div>
+    </section>
   );
 }
 
 function Shortcut({ keys, desc, tour }: { keys: string; desc: string; tour?: string }) {
   return (
-    <li data-tour={tour} className="flex items-baseline justify-between px-4 py-2.5">
-      <span className="text-[13px] text-octo-sage">{desc}</span>
-      <kbd className="rounded border border-octo-hairline bg-octo-onyx px-2 py-0.5 font-mono text-[10px] text-octo-mute">
+    <li data-tour={tour} className="flex min-h-8 items-center justify-between gap-4 px-3.5 py-2">
+      <span className="text-[13px] text-octo-ivory">{desc}</span>
+      {/* A key binding is data: the chip (mono 11 on panel-2, no border). */}
+      <kbd className="shrink-0 whitespace-nowrap rounded-control bg-octo-panel-2 px-[7px] py-[2px] font-mono text-[11px] text-octo-sage">
         {keys}
       </kbd>
     </li>

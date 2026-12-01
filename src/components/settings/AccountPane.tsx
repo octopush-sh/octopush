@@ -12,7 +12,10 @@ import { useSyncPrefsStore } from "../../stores/syncPrefsStore";
 import { syncStatusLine, syncUnsentLine, rejectionReason } from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
 import type { LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
-import { PaneHeader, SectionTitle, SettingsCard, ToggleRow } from "./shared";
+import { ExternalLink } from "lucide-react";
+import { Button, buttonClass } from "../controls/Button";
+import { Chip } from "../controls/Chip";
+import { PANE_SECTIONS, PaneHeader, ROW_PAD, SectionTitle, SettingRow, SettingsCard, ToggleRow } from "./shared";
 
 /** Toggle + helper copy for the two cloud syncs. Exported so the website and
  *  tests quote the exact same words. */
@@ -182,99 +185,81 @@ export function AccountPane() {
     <>
       <PaneHeader
         title="Account"
-        lead="Octopush is free and local-first. An account unlocks Pro — the multi-agent orchestration harness and optional sync across your Macs. Your provider keys never leave this device; your runs and library stay local unless you turn on sync."
+        lead="Sign-in, plan and sync."
       />
 
-      <div className="space-y-8">
+      <div className={PANE_SECTIONS}>
+        <p className="-mt-2 text-[12.5px] leading-[1.55] text-octo-sage">
+          Octopush is free and local-first. An account unlocks Pro — the multi-agent orchestration harness and optional sync across your Macs. Your provider keys never leave this device; your runs and library stay local unless you turn on sync.
+        </p>
+
         {status.signedIn ? (
-          <div className="space-y-4">
+          <section>
             <SectionTitle>Signed in</SectionTitle>
-            <div className="rounded-lg border border-octo-hairline bg-octo-panel-2 px-4 py-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="truncate font-serif text-[16px] text-octo-ivory">
-                    {status.name || status.email || "Signed in"}
-                  </div>
-                  {status.email && status.name && (
-                    <div className="mt-0.5 truncate font-mono text-xs text-octo-mute">
-                      {status.email}
-                    </div>
-                  )}
-                </div>
-                <span
-                  className={`shrink-0 rounded-md border px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide ${
-                    isPro
-                      ? "border-[var(--brass-dim)] text-octo-brass"
-                      : "border-octo-hairline text-octo-mute"
-                  }`}
-                >
-                  {isPro ? "Pro" : "Free"}
-                </span>
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                {!isPro && (
-                  <button
-                    type="button"
-                    onClick={() => void upgrade()}
-                    className="rounded-md bg-octo-brass px-3 py-1.5 font-serif text-sm text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi"
-                  >
-                    Upgrade to Pro
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void openPortal()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-octo-border-strong px-3 py-2 font-serif text-[12px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory"
-                >
-                  Manage your account ↗
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void signOut()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-octo-border-strong px-3 py-2 font-serif text-[12px] text-octo-mute transition-colors duration-[180ms] hover:border-octo-rouge hover:text-octo-rouge"
-                >
+            <SettingsCard>
+              <SettingRow
+                title={<span className="block truncate">{status.name || status.email || "Signed in"}</span>}
+                help={
+                  status.email && status.name ? (
+                    <span className="block truncate font-mono text-[11.5px] text-octo-mute">{status.email}</span>
+                  ) : undefined
+                }
+                control={<Chip className={isPro ? "text-octo-ivory" : ""}>{isPro ? "Pro" : "Free"}</Chip>}
+              />
+              <div className={`flex flex-wrap items-center gap-2 ${ROW_PAD}`}>
+                <Button variant="quiet" onClick={() => void signOut()} className="hover:text-octo-rouge">
                   Sign out of Octopush
-                </button>
+                </Button>
+                <Button variant="ghost" onClick={() => void openPortal()} className="ml-auto">
+                  Manage your account
+                  <ExternalLink size={13} aria-hidden />
+                </Button>
+                {!isPro && (
+                  <Button variant="ink" onClick={() => void upgrade()}>
+                    Upgrade to Pro
+                  </Button>
+                )}
               </div>
-            </div>
+            </SettingsCard>
             {!isPro && (
-              <p className="text-[13px] leading-relaxed text-octo-mute">
+              <p className="mt-2 text-[12.5px] leading-[1.55] text-octo-mute">
                 Pro unlocks the full multi-agent orchestration harness — unlimited Direct
                 runs, parallel and background runs, and full run history. Checkout opens in
                 your browser.
               </p>
             )}
-          </div>
+          </section>
         ) : (
-          <div className="space-y-4">
+          <section>
             <SectionTitle>Sign in</SectionTitle>
-            <p className="text-[13px] leading-relaxed text-octo-mute">
-              Sign-in opens your browser — create an account or sign in there, then return to Octopush.
-            </p>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={signingIn}
-                onClick={() => void signIn()}
-                className="rounded-lg bg-octo-brass px-5 py-2.5 font-serif text-base text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi disabled:opacity-40"
-              >
-                {signingIn ? "Waiting for your browser…" : "Sign in"}
-              </button>
-              {signingIn && (
-                <button
-                  type="button"
-                  onClick={() => void cancelSignIn()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-octo-border-strong px-3 py-2 font-serif text-[12px] text-octo-mute transition-colors duration-[180ms] hover:border-octo-rouge hover:text-octo-rouge"
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-            {error && <p className="font-mono text-xs text-octo-rouge">{error}</p>}
-          </div>
+            <SettingsCard>
+              <SettingRow
+                title="Not signed in"
+                help="Sign-in opens your browser — create an account or sign in there, then return to Octopush."
+                control={
+                  <>
+                    {signingIn && (
+                      <Button variant="quiet" onClick={() => void cancelSignIn()} className="hover:text-octo-rouge">
+                        Cancel
+                      </Button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={signingIn}
+                      onClick={() => void signIn()}
+                      className={buttonClass("ink", signingIn)}
+                    >
+                      {signingIn ? "Waiting for your browser…" : "Sign in"}
+                    </button>
+                  </>
+                }
+              />
+            </SettingsCard>
+            {error && <p className="mt-2 font-mono text-[11.5px] text-octo-rouge">{error}</p>}
+          </section>
         )}
 
-        <div className="space-y-2" data-testid="sync-section">
+        <section data-testid="sync-section">
           <SectionTitle>Sync</SectionTitle>
           <SettingsCard>
           <div>
@@ -305,15 +290,15 @@ export function AccountPane() {
             <SyncUnsentNote enabled={librarySync} rejected={syncStatus.libraryRejected} />
           </div>
           </SettingsCard>
-          <p className="pt-1 text-[12px] leading-[1.55] text-octo-mute" data-testid="sync-note">
+          <p className="mt-2 text-[12px] leading-[1.5] text-octo-mute" data-testid="sync-note">
             {SYNC_COPY.note}
           </p>
           {syncError && (
-            <p className="octo-fade-in font-mono text-xs text-octo-rouge">
+            <p className="octo-fade-in mt-1.5 font-mono text-[11.5px] text-octo-rouge">
               Couldn't change sync: {syncError}
             </p>
           )}
-        </div>
+        </section>
       </div>
     </>
   );

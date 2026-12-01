@@ -21,6 +21,8 @@ import { copyToClipboard } from "../../lib/clipboard";
 import { pushToast } from "../Toasts";
 import { Reveal } from "../primitives/Reveal";
 import { McpServerForm, iconButtonClass } from "./McpServerForm";
+import { FOCUS_RING, buttonClass } from "../controls/Button";
+import { ROW_PAD, SectionTitle, SettingsCard } from "./shared";
 import { configFromDraft, draftFrom, emptyDraft, type Draft } from "./mcpDraft";
 
 export { draftFrom } from "./mcpDraft";
@@ -259,32 +261,37 @@ export function McpServersSection() {
   };
 
   return (
-    <div className="mt-10" data-tour="settings-mcp-servers">
-      <SectionLabel>MCP Servers</SectionLabel>
-      <p className="mb-4 text-[12px] leading-[1.55] text-octo-mute">
-        Model Context Protocol servers whose tools become available to Talk: a
-        local command Octopush runs, or a remote URL it reaches through{" "}
-        <span className="font-mono text-octo-sage">mcp-remote</span>, which npx
-        fetches the first time (Node required). A Token sign-in, an OAuth client
-        secret and the values you mark Keep in Keychain stay on this Mac, in your
-        login Keychain; a browser sign-in stays in{" "}
-        <span className="font-mono text-octo-sage">~/.mcp-auth</span>.
-      </p>
+    <section data-tour="settings-mcp-servers">
+      <SectionTitle
+        help={
+          <>
+            Model Context Protocol servers whose tools become available to Talk: a
+            local command Octopush runs, or a remote URL it reaches through{" "}
+            <span className="font-mono text-octo-ivory">mcp-remote</span>, which npx
+            fetches the first time (Node required). A Token sign-in, an OAuth client
+            secret and the values you mark Keep in Keychain stay on this Mac, in your
+            login Keychain; a browser sign-in stays in{" "}
+            <span className="font-mono text-octo-ivory">~/.mcp-auth</span>.
+          </>
+        }
+      >
+        MCP servers
+      </SectionTitle>
 
-      <div className="space-y-2">
+      <SettingsCard>
         {entries.length === 0 && (
-          <p className="text-[12px] text-octo-mute">No MCP servers configured.</p>
+          <p className={`${ROW_PAD} text-[12.5px] text-octo-mute`}>No MCP servers configured.</p>
         )}
         {entries.map(([key, cfg], i) => {
           if (form?.mode === "edit" && form.original === key) {
-            return <div key={key}>{formFor(form)}</div>;
+            return <div key={key} className={ROW_PAD}>{formFor(form)}</div>;
           }
           const test = tests[key] ?? { kind: "idle" };
           const busy = test.kind === "testing" || test.kind === "reconnecting";
           return (
-            <div key={key} className="rounded-md border border-octo-hairline bg-octo-panel px-3 py-2.5">
+            <div key={key} className={ROW_PAD}>
               <div className="flex items-center gap-3">
-                <span className="font-mono text-[12px] text-octo-brass">{key}</span>
+                <span className="font-mono text-[12px] font-medium text-octo-ivory">{key}</span>
                 {cfg.remote ? (
                   <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-[11px] text-octo-mute">
                     <span title="Remote server" className="flex shrink-0 items-center">
@@ -301,10 +308,10 @@ export function McpServersSection() {
                   type="button"
                   onClick={() => testServer(key)}
                   disabled={busy}
-                  className="flex items-center gap-1.5 rounded border border-octo-hairline px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-sage transition-colors hover:border-[var(--brass-dim)] hover:text-octo-brass disabled:opacity-40"
+                  className={buttonClass("ghost", busy)}
                 >
                   {test.kind === "testing" ? (
-                    <Loader2 size={11} className="animate-spin" />
+                    <Loader2 size={12} className="animate-spin" aria-hidden />
                   ) : null}
                   Test
                 </button>
@@ -335,16 +342,16 @@ export function McpServersSection() {
                   onClick={() => removeServer(key)}
                   aria-label={`Remove ${key}`}
                   title="Remove server"
-                  className="flex items-center justify-center rounded p-1 text-octo-mute transition-colors hover:text-octo-rouge"
+                  className={`${iconButtonClass} hover:text-octo-rouge`}
                 >
                   <Trash2 size={13} />
                 </button>
               </div>
               {test.kind === "reconnecting" && (
-                <div className="octo-fade-in mt-1.5 text-[11px] text-octo-mute">Reconnecting…</div>
+                <div className="octo-fade-in mt-1.5 text-[12px] text-octo-mute">Reconnecting…</div>
               )}
               {test.kind === "ok" && (
-                <div className="octo-fade-in mt-1.5 flex items-center gap-1.5 text-[11px] text-octo-verdigris">
+                <div className="octo-fade-in mt-1.5 flex items-center gap-1.5 text-[12px] text-octo-verdigris">
                   <Check size={12} />{" "}
                   {`${test.reconnected ? "Reconnected" : "Connected"} · ${test.tools} tool${test.tools === 1 ? "" : "s"}`}
                 </div>
@@ -354,22 +361,24 @@ export function McpServersSection() {
             </div>
           );
         })}
-      </div>
 
-      {form?.mode === "add" ? (
-        <div className="mt-3">{formFor(form)}</div>
-      ) : (
-        <button
-          type="button"
-          onClick={openAdd}
-          disabled={form !== null}
-          data-tour="settings-mcp-add"
-          className="mt-3 flex items-center gap-1.5 rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-sage transition-colors hover:border-[var(--brass-dim)] hover:text-octo-brass disabled:opacity-40"
-        >
-          <Plus size={12} /> Add MCP server
-        </button>
-      )}
-    </div>
+        {form?.mode === "add" ? (
+          <div className={ROW_PAD}>{formFor(form)}</div>
+        ) : (
+          <div className={`flex items-center ${ROW_PAD}`}>
+            <button
+              type="button"
+              onClick={openAdd}
+              disabled={form !== null}
+              data-tour="settings-mcp-add"
+              className={`ml-auto ${buttonClass("ghost", form !== null)}`}
+            >
+              <Plus size={13} aria-hidden /> Add MCP server
+            </button>
+          </div>
+        )}
+      </SettingsCard>
+    </section>
   );
 }
 
@@ -383,7 +392,7 @@ export function TrustLines({ trust, onRevoke }: { trust: McpTrust | undefined; o
     ...trust.tools.map((t): [string, string] => [t, t]),
   ];
   return (
-    <div className="octo-fade-in mt-1.5 text-[11px] leading-[1.5]" data-tour="settings-mcp-trust">
+    <div className="octo-fade-in mt-1.5 text-[12px] leading-[1.5]" data-tour="settings-mcp-trust">
       <div className="text-octo-mute">Runs without asking in Talk&apos;s Edit freely, in every conversation:</div>
       {lines.map(([tool, label]) => (
         <div key={tool ?? "*"} className="flex items-center gap-1.5">
@@ -410,7 +419,7 @@ export function TrustLines({ trust, onRevoke }: { trust: McpTrust | undefined; o
 function FailureLine({ failure }: { failure: McpFailure }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="octo-fade-in mt-1.5 text-[11px] leading-[1.5]">
+    <div className="octo-fade-in mt-1.5 text-[12px] leading-[1.5]">
       <div className="flex items-start gap-1.5 text-octo-rouge">
         <AlertTriangle size={12} className="mt-0.5 shrink-0" aria-hidden />
         <div className="octo-selectable min-w-0">
@@ -424,7 +433,7 @@ function FailureLine({ failure }: { failure: McpFailure }) {
             type="button"
             aria-expanded={open}
             onClick={() => setOpen((v) => !v)}
-            className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory"
+            className={`inline-flex items-center gap-1 rounded-control text-[12px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING}`}
           >
             <ChevronRight
               size={12}
@@ -437,7 +446,7 @@ function FailureLine({ failure }: { failure: McpFailure }) {
             <div className="relative pt-1.5">
               <pre
                 data-testid="mcp-failure-detail"
-                className="octo-selectable max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-octo-onyx py-2 pl-3 pr-8 font-mono text-[11px] leading-[1.55] text-octo-sage"
+                className="octo-selectable max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-control bg-octo-panel-2 py-2 pl-3 pr-8 font-mono text-[11px] leading-[1.55] text-octo-sage"
               >
                 {failure.detail}
               </pre>
@@ -455,13 +464,5 @@ function FailureLine({ failure }: { failure: McpFailure }) {
         </div>
       )}
     </div>
-  );
-}
-
-function SectionLabel({ children }: { children: React.ReactNode }) {
-  return (
-    <h2 className="mb-1 font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-      {children}
-    </h2>
   );
 }
