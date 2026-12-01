@@ -9,17 +9,20 @@ import type { Group } from "../lib/types";
 import { useRailGroupUi } from "../stores/railGroupUiStore";
 import { HighlightedLabel, matchRange } from "./primitives/HighlightedLabel";
 import { GroupNameInput, groupHeaderKeyDown, groupMarkColor, type GroupAttention } from "./RailMissionGroup";
+import { RAIL_HOVER, RAIL_LINE, RAIL_PRIMARY } from "../lib/railStyles";
 
 /**
  * A project group in the workspace rail: a section of the top level
  * (design-system §8, "Rail groups").
  *
- * Its signature is a hairline above and a caps eyebrow, and nothing else: its
- * projects are not indented and it draws no guide, so it can never be read as
- * a mission group (an always-visible chevron, a mono label and an indented
- * run beside a guide). The section's end is drawn by whatever follows it: the
- * next section's hairline, or the closing hairline a loose project takes when
- * it comes right after a section (`WorkspaceRail`).
+ * Its signature is a label (`.octo-label`: sans caps, the label voice of
+ * Atelier, refined, #1352) with air above it, and nothing else: its projects
+ * are not indented and it draws no guide, so it can never be read as a
+ * mission group (an always-visible chevron, a sans name and an indented run
+ * beside a guide). The section's end is drawn by whatever follows it: the
+ * next section's label, or the closing hairline a loose project takes when it
+ * comes right after a section (`WorkspaceRail`), the one line the rail draws
+ * between blocks.
  *
  * The group's tint colours the fold chevron, which shows on hover, on focus
  * and while folded. A project's hexagon takes it too, only when the project
@@ -28,24 +31,25 @@ import { GroupNameInput, groupHeaderKeyDown, groupMarkColor, type GroupAttention
 
 const EASE = "ease-[cubic-bezier(0.2,0.8,0.3,1)]";
 
-/** The air above the section, and its hairline. A group above already ends
- *  with its own foot; a project's last row needs the room a project gets. */
+/** The air above the section's label: the label opens a new block, so it
+ *  needs room, not a line. A group above already ends with its own foot; a
+ *  project's last row needs a little more. */
 const LEAD = {
-  first: "mt-1",
-  "after-project": "mt-2.5 border-t border-octo-hairline pt-1.5",
-  "after-section": "mt-0.5 border-t border-octo-hairline pt-1.5",
+  first: "mt-0",
+  "after-project": "mt-3",
+  "after-section": "mt-2",
 } as const;
 
-/** The eyebrow's type: the rail's "Recently closed" idiom. Also the type of
- *  the cue a dragged project shows ("Into …" / "Out of …"). */
-export const EYEBROW = "font-mono text-[9px] uppercase leading-none tracking-[0.25em]";
+/** The label's type: the label voice (`.octo-label`). Also the type of the
+ *  cue a dragged project shows ("Into …" / "Out of …"). */
+export const EYEBROW = "octo-label leading-none";
 
 interface Props {
   group: Group;
   /** Every project of the group (not only the ones a filter shows). */
   projectCount: number;
-  /** What stands above it in the rail: nothing (`first`, so it needs no
-   *  hairline), a loose project (`after-project`) or another group. */
+  /** What stands above it in the rail, which sets the air above its label:
+   *  nothing (`first`), a loose project (`after-project`) or another group. */
   lead: "first" | "after-project" | "after-section";
   /** Folded right now (always false while a filter is typed). */
   folded: boolean;
@@ -155,8 +159,8 @@ export function RailProjectSection({
         ref={head.setNodeRef}
         onPointerDown={unit.listeners?.onPointerDown as React.PointerEventHandler<HTMLDivElement> | undefined}
         data-tour="rail-section-header"
-        className={`group/shead relative flex h-[26px] items-center gap-2 pl-3.5 pr-2 transition-colors duration-[180ms] ${
-          accepting ? "bg-[var(--brass-ghost)]" : ""
+        className={`group/shead relative flex h-[26px] items-center gap-2 pl-1.5 pr-1 ${RAIL_LINE} ${
+          accepting ? "bg-[var(--brass-ghost)]" : RAIL_HOVER
         }`}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -180,14 +184,14 @@ export function RailProjectSection({
             onKeyDown={(e) =>
               groupHeaderKeyDown(e, { canFold, folded, onToggle, onRename: startRename, onMenu: openMenuAtHeader })
             }
-            className="flex h-full min-w-0 flex-1 items-center rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
+            className={`flex h-full min-w-0 flex-1 items-center text-left ${RAIL_PRIMARY}`}
           >
             <span
               data-testid="rail-section-name"
-              // Mute at rest, like every eyebrow. Folded over the active
+              // Mute at rest, like every label. Folded over the active
               // mission it is ivory: with the row and its project out of
               // sight, the header says where you are.
-              className={`min-w-0 flex-1 truncate ${EYEBROW} transition-colors duration-[180ms] ${
+              className={`min-w-0 flex-1 truncate ${EYEBROW} transition-colors duration-[var(--dur-quick)] ${
                 folded && holdsActive ? "text-octo-ivory" : "text-octo-mute group-hover/shead:text-octo-sage"
               }`}
             >
@@ -243,7 +247,7 @@ export function RailProjectSection({
             onClick={() => {
               if (canFold) onToggle();
             }}
-            className={`flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded transition-opacity duration-[180ms] ${
+            className={`flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-control transition-opacity duration-[var(--dur-quick)] ${
               attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""
             } ${folded ? "opacity-100" : "opacity-0 group-focus-within/shead:opacity-100 group-hover/shead:opacity-100"}`}
             style={{ color: groupMarkColor(group, "var(--color-octo-mute)") }}

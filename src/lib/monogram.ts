@@ -5,10 +5,12 @@
 import type { Workspace, TintName } from "./types";
 
 export interface MonogramConfig {
-  /** Single character to render (Spectral upright serif). */
+  /** Single character to render (mono in the rail, #1352). */
   glyph: string;
-  /** Tint preset name — controls the icon's accent + background only. */
-  tint: TintName;
+  /** The tint the user chose, or null for none: an untinted monogram renders
+   *  in mute ink (Atelier, refined, #1352), and brass is only ever a tint the
+   *  user picked. Controls the icon's accent + background only. */
+  tint: TintName | null;
   /** True iff the user has overridden glyph or tint (vs. defaults). */
   isCustom: boolean;
 }
@@ -38,12 +40,24 @@ export const TINTS: Record<TintName, { accent: string; bg: string }> = {
  *  `--tint-mark-<name>`, solved per theme (`themeStore`, `solveMarkInk`). */
 export const PALE_TINTS: readonly TintName[] = ["smoke", "bone"];
 
+/** A stored tint as a `TintName`, or null for none or one this build doesn't
+ *  know. The project Customize menu starts from it: the backend's tint first,
+ *  else the legacy localStorage one (#1352). */
+export function storedTint(...candidates: Array<string | null | undefined>): TintName | null {
+  for (const c of candidates) {
+    if (c && (TINT_NAMES as string[]).includes(c)) return c as TintName;
+    if (c) return null;
+  }
+  return null;
+}
+
 export function resolveMonogram(ws: Workspace): MonogramConfig {
   // One resolution for every surface (rail, collapsed rail, ⌘K, customize):
   // a stored glyph is honoured only if it normalizes to a real capital-form
   // glyph; otherwise the name's initial stands in (#848).
   const glyph = normalizeGlyph(ws.glyph) ?? deriveFirstLetter(ws.name);
-  const tint: TintName = ws.tint ?? "brass";
+  // Untinted stays untinted: no default hue (an untinted glyph is mute ink).
+  const tint: TintName | null = ws.tint ?? null;
   const isCustom = ws.glyph != null || ws.tint != null;
   return { glyph, tint, isCustom };
 }

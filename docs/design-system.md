@@ -25,6 +25,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 **Shipped so far:**
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
+- *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
 
@@ -33,7 +34,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 ```css
 /* in src/styles.css → @theme block */
 --color-octo-onyx:      #0c0a08;  /* app bg, warm black */
---color-octo-panel:     #14110d;  /* rail, header, companion */
+--color-octo-panel:     #14110d;  /* cards, the active rail row, companion */
 --color-octo-panel-2:   #1a160f;  /* active input, hover */
 --color-octo-hairline:  #2a2419;  /* 1px borders — decorative panel dividers */
 --color-octo-border-strong: #786747; /* interactive boundaries: inputs, control edges, focus ring */
@@ -663,7 +664,7 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 
 | Surface       | Width | Notes |
 |---------------|-------|-------|
-| Rail          | 280px / 44px | **The index** — one surface, serif project lines, bare tinted glyphs, unboxed mono meta, a 2px state-only edge (brass active / marching), the single beacon; collapsed it is the slim rail (44px, 32px cells). See "Workspace rail — the index" below. Groups (project sections and mission folders) are in the rail: see "Rail groups" below. |
+| Rail          | 280px / 44px | **The index** — one surface on `bg`, every line a 6px card (`panel-2` under the pointer, the active mission the one raised `panel` card), sans project lines, bare tinted mono glyphs, unboxed mono meta, a 2px state-only edge (brass active / marching), the single beacon; the find field at its head, Recently closed and Settings at its foot; collapsed it is the slim rail (44px, 32px cells). See "Workspace rail — the index" below. Groups (project sections and mission folders) are in the rail: see "Rail groups" below. |
 | Window bar    | 100%, 44px | `WindowBar.tsx` (#1352): the one bar. See "The window bar" below. It replaced the 28px top bar, the floating ContextHeader card and the mode band; the Atelier surfaces all remain, three of them now share a line. |
 | ContextHeader | the bar's left track | The identity cluster, one line: intent glyph · `project / [KEY] name` (sans 13) · the sandbox Shield · the branch fact (mono, middle-truncated) whose popover is the mission card · the working-tree chip · the PR chip. Identity only — never the modes. |
 | ModeSwitcher  | auto, the bar's centre | The segmented control (§4 "Segmented control"), as the app's one segmented **tablist**: sans title-case labels, the chosen segment on `panel` with `--lift-soft` and its icon in brass, the rest mute; one tab stop, ←/→ open the next mode. Four modes: Run (`SquareTerminal`) / Talk (`MessageSquare`) / Review (`GitCompare`) / Direct (`Waypoints`). Icons go on **all four** — iconising only one segment reads as a special case rather than a mode — and the labels stay, because mode navigation is where a wrong guess costs the most; only a narrow window sheds them (≤ 1180px), and only on the inactive modes, which keep icon, tooltip and name. A mode that needs you carries a pulsing 5px brass dot. |
@@ -722,30 +723,45 @@ Three rules:
 2. **Change the token, not the class.** A surface that sits in the shell reads these tokens; it doesn't restate `8px` or reach for `mx-4`. `shellSpacing.test.ts` checks that the CSS and TypeScript values agree and that these four elements read the tokens.
 3. **Inner spacing is the surface's own.** The tokens govern the gaps *between* surfaces. The rail's rows, the window bar's tracks and the Companion's sections keep their own scale values.
 
-### Workspace rail — the index (2026-09-20)
+### Workspace rail — the index (2026-09-20; refined 2026-11-30, #1352)
 
 The left rail lists projects and their missions as a **typeset index**, not a
-file explorer. Spec: `docs/superpowers/specs/2026-09-20-workspace-rail-index-redesign-design.md`.
-Seven rules, each a direct consequence of §1, §6 and §9 (rail groups, below, add their own):
+file explorer. Spec: `docs/superpowers/specs/2026-09-20-workspace-rail-index-redesign-design.md`;
+its restyle for Atelier, refined is spec `2026-11-30-atelier-refined.md` §3.4
+(PR 3). Seven rules, each a direct consequence of §1, §6 and §9 (rail groups,
+below, add their own):
 
-1. **One surface.** No project cards, no bordered monograms, no chips. The rail
-   is `panel` with one right hairline; hierarchy is carried by type (a 28px
-   Spectral project line over 32px sans rows) and space (12px between projects).
-   A mission group adds one more cue of the same kind, an indent beside a 1px
-   guide (see "Rail groups" below): a line beside the rows, never a box
-   around them. A project group adds a hairline across the rail above its
-   eyebrow, and a loose project right after a group takes one to close it: a
-   line between blocks, never a card around them.
+1. **One surface on the window's ground.** No project cards, no bordered
+   monograms, no chips. The rail sits on `bg` with a `hairline-soft` right
+   edge; its list is inset 8px from both edges so that **every line is a 6px
+   card** (`rounded-control`): no ground at rest, `panel-2` under the pointer,
+   and the active mission's row the rail's one raised card (`panel` +
+   `--lift-soft`). No border anywhere. Hierarchy is carried by weight, indent
+   and space: a 32px sans 13/500 project line over 32px sans 13 rows indented
+   10px under it, 4px between projects. A mission group adds one more cue of
+   the same kind, an indent beside a 1px guide (see "Rail groups" below): a
+   line beside the rows, never a box around them. A project group adds a
+   label with air above it, and a loose project right after a group takes a
+   `hairline-soft` to close it: a line between blocks, never a card around
+   them. The classes live in `src/lib/railStyles.ts` (`RAIL_LINE`,
+   `RAIL_PRIMARY`, `RAIL_HOVER`, `RAIL_ACTIVE`, `RAIL_ICON_BTN`).
 2. **The edge speaks of state, never identity.** A reserved 2px slot at the
-   row's left: brass on the active row, `.rail-bar-running` marching segments
-   while the workspace works (brass on the active row, **sage** elsewhere —
-   §7's "no status in brass"), transparent at rest. The workspace tint never
+   card's left, 18px tall (7px off its top and foot): brass on the active row,
+   `.rail-bar-running` marching segments while the workspace works (brass on
+   the active row, **sage** elsewhere — §7's "no status in brass"), a static
+   sage bar on a selected row, transparent at rest. The workspace tint never
    colours the edge.
-3. **The glyph is the one carrier of the tint.** A bare 20px Spectral glyph in
-   the tint accent — no border, no fill. Customisation (glyph + tint) gains
-   visibility because nothing else on the row is coloured. A mission group's
-   tint sits on the group's own two marks (its chevron and its guide), beside
-   the rows and never on one: a member's glyph keeps its own tint.
+3. **The glyph is the one carrier of the tint.** A bare 20px **mono** glyph
+   (11px; 12px in the slim rail) in the tint accent — no border, no fill. An
+   untinted glyph is **mute** ink: brass is only ever a tint the user picks
+   (PM decision, #1352; `resolveMonogram` returns `tint: null`). The
+   Customize menus offer **No tint** first, the way back to it
+   (`TintSwatches`). In solarized-dark (`NOT_AA_CAPABLE`) the mute glyph is
+   2.79:1; the name beside it carries the information.
+   Customisation (glyph + tint) gains visibility because nothing else on the
+   row is coloured. A mission group's tint sits on the group's own two marks
+   (its chevron and its guide), beside the rows and never on one: a member's
+   glyph keeps its own tint.
 4. **Meta is unboxed mono.** Ticket in sage, `↑N`/`↓N` in mute, PR in
    verdigris, uncommitted changes as a glyph; `.octo-tabular`; every glyph with
    a `title`. Header aggregates (`N missions · dirty · PRs`) appear only while
@@ -754,8 +770,10 @@ Seven rules, each a direct consequence of §1, §6 and §9 (rail groups, below, 
 5. **The project line is quiet.** Hexagon mark in mute (the project's tint only
    when the user chose one, so N projects never mean N brass hexagons; in a
    tinted project group an untinted project's hexagon takes the group's tint), name in
-   Spectral 13 (ivory for the project holding the active workspace), actions
-   revealed on hover/focus (new mission · grip · chevron).
+   sans 13/500 (ivory for the project holding the active workspace), actions
+   revealed on hover/focus (new mission · grip · chevron, 22px each). The
+   `+` opens New mission for that project; its title names `⌘N` on the project
+   that holds the active mission, the one the key opens it for.
 6. **One beacon.** `resolveAttention()` gives the pulse to the flagged workspace
    waiting longest (`flag.since`, the first ping of the current wait — never the
    latest `at`) and a static 5px brass dot to every other; the active
@@ -770,20 +788,32 @@ Seven rules, each a direct consequence of §1, §6 and §9 (rail groups, below, 
    signals shows the strongest: the pulse, otherwise one static dot. Still
    exactly one beacon.
 7. **Collapsed, it is the slim rail.** 44px (the geometry of Review's
-   collapsed navigator), 32px cells, the same reserved edge, one cluster per
-   project headed by its mark (a project group's clusters stand together
-   between two hairlines that span the rail), and a `fixed`
-   hover/focus flyout in the MenuSurface chrome (project · name · status ·
-   `⌘N`; the eyebrow names the groups too, outermost first:
-   `project group · project · mission group`) instead of a native
-   title.
+   collapsed navigator), 32px cells inset 6px, each a 6px card like an
+   expanded row (the active one raised), the same reserved edge at the
+   cell's left, one cluster per project headed by its mark (a project group's
+   clusters stand together between two `hairline-soft` lines that span the
+   32px list), and a `fixed` hover/focus flyout in the MenuSurface chrome (where it
+   sits in the label voice, outermost first: `project group · project ·
+   mission group`; the name in sans; the status and `⌘N` in mono) instead of
+   a native title. **Add a project** stays at its head.
 
-The search line is the rail's only chrome: a borderless `Search` icon with an
-upright-serif placeholder whose bottom hairline turns brass on focus, and the
-one `+` icon button (Add project) beside it. Hits are washed with the
-found-match tokens (§4). Nothing else in the rail carries a border around
-anything: a mission group's guide is a 1px line beside its rows, and a
-project group's hairline is a 1px line between blocks.
+**The head and the foot are the rail's only chrome.** The head: the **find
+field** (a 28px well on `panel-2`, 6px, a sans placeholder in mute, the one
+focus ring while it has the focus), the state filter and the one `+` (Add a
+project), both icon buttons (§4 "Buttons"). The foot, over a `hairline-soft`:
+**Recently closed** (a quiet button with the count in mono; it opens the
+drawer of closed projects, which rises above the foot) at its left, only while
+something is closed, and **Settings** at its right. Hits are washed with the
+found-match tokens (§4). Nothing in the rail carries a border around anything:
+a mission group's guide is a 1px line beside its rows, and the one hairline
+between blocks is where a project group ends.
+
+**Focus.** The one ring (1.5px brass, §5 of the spec) is drawn on the line,
+inset, when its own control has keyboard focus (`.octo-rail-line:has(
+.octo-rail-primary:focus-visible)` in `styles.css`): a project's or group's
+fold button, a mission's monogram or name. Inset, because the folds clip
+anything drawn outside a line. The line's icon buttons draw their own, inset
+too.
 
 #### Rail groups (2026-11-18 · mission groups, project groups and groups everywhere else shipped)
 
@@ -802,14 +832,14 @@ four levels with **one signature each**:
 
 | Level | Signature |
 |-------|-----------|
-| Project group (a section) · *shipped* | A hairline above, then a caps eyebrow: 26px, mono 9px, tracking 0.25em, mute. Its projects are not indented. Fold chevron on hover, focus or while folded. |
-| Project | Hexagon + serif name (rule 5, unchanged). |
-| Mission group (a folder) · *shipped* | A 28px header: an always-visible chevron in the monogram column, the name in mono 11px, normal case, sage. Its members are indented 14px beside a 1px guide that stops at the last member. |
-| Mission | Glyph + sans name (rule 3, unchanged). |
+| Project group (a section) · *shipped* | A label (`.octo-label`: sans 10.5px, 600, caps, 0.07em, mute) on a 26px line, with air above it and no line (#1352; it was a hairline and a mono 9px eyebrow). Its projects are not indented. Fold chevron on hover, focus or while folded. |
+| Project | Hexagon + sans 13/500 name on a 32px line (rule 5). |
+| Mission group (a folder) · *shipped* | A 28px header at the mission rows' inset: an always-visible chevron in the monogram column, the name in sans 12.5/500, sage (#1352; it was mono 11px). Its members are indented 14px beside a 1px guide that stops at the last member. |
+| Mission | Mono glyph + sans name, indented 10px under its project (rule 3). |
 
-Each cue means one thing: a hairline with an eyebrow is always a section of
-projects; indentation with a guide is always one group of missions. Neither
-is used for anything else in the rail.
+Each cue means one thing: a caps label is always a section of projects;
+indentation with a guide is always one group of missions. Neither is used for
+anything else in the rail.
 
 **The tint rule.** A group's tint is drawn on its own two marks only: its
 chevron and its guide (the guide at 50% opacity). **Monograms are never
@@ -824,14 +854,16 @@ a secondary cue (WCAG 1.4.1).
 - **Geometry.** The chevron is a 12px lucide `ChevronDown` centred in the
   20px monogram column (so it stands exactly over the guide), in the group's
   tint, mute when untinted; it rotates −90° when folded and is never hidden.
-  Members are the normal 32px rows with `pl-7` instead of `pl-3.5` (14px in).
-  The guide is 1px at 24px from the rail's edge, from the top of the first
-  member to 5px above the foot of the last, in the tint at 50% opacity
+  The header is a line at the mission rows' inset (`ml-2.5 pl-2.5`), so the
+  chevron stands in their monogram column. Members are the normal 32px rows
+  with `pl-6` instead of `pl-2.5` (14px in). The guide is 1px at 30px from the
+  list's edge (38px from the rail's: under the chevron's centre), from the
+  top of the first member to 5px above the foot of the last, in the tint at 50% opacity
   (`--color-octo-border-strong` when untinted), drawn over the rows' hover and
   active grounds. 2px above the group and 6px below it.
-- **The edge stays outside.** Member rows keep their full width, so the brass
-  active bar and the marching edge (rule 2) remain at the rail's left edge,
-  left of the guide.
+- **The edge stays outside.** Member rows keep the loose rows' card (only
+  their padding indents), so the brass active bar and the marching edge
+  (rule 2) stay at the card's left, left of the guide.
 - **Counts under rule 4.** The header shows its member count, a verdigris PR
   glyph and the attention dot **only while folded**. `empty` (mute) is the one
   exception: an empty group has no list to read it from. A folded header never
@@ -858,27 +890,29 @@ a secondary cue (WCAG 1.4.1).
 
 **The project group, as built.** Keep these when touching it:
 
-- **Geometry.** A 1px `--color-octo-hairline` across the rail, 6px of air,
-  then a 26px header padded like a project line (`pl-3.5 pr-2`). The name is
-  the eyebrow: mono 9px caps, tracking 0.25em, mute, sage on hover. Its
-  projects are the normal project lines at the outer alignment: no indent, no
-  guide. A group that opens the rail has no hairline above it. 10px separate
-  a loose project's last row from the hairline of a group below it.
+- **Geometry (refined, #1352).** Air above, no line: 12px after a loose
+  project, 8px after a group, none at the rail's top; then a 26px header line
+  (a 6px card, `panel-2` under the pointer) padded like a project line
+  (`pl-1.5 pr-1`). The name is the label (`.octo-label`), mute, sage on
+  hover. Its projects are the normal project lines at the outer alignment: no
+  indent, no guide. (The prototype draws group labels with air and no line;
+  a hairline above every label would have been a second meaning for the
+  rail's one line.)
 - **Where it ends.** A section has no closing mark of its own. The next
-  group's hairline ends it, or the hairline a **loose project takes when it
-  comes right after a group** (2px, the hairline, 10px, then its line). A
+  group's label ends it, or the `hairline-soft` a **loose project takes when
+  it comes right after a group** (8px, the hairline, 8px, then its line). A
   bare hairline therefore always reads "a group ended here"; nothing else in
   the rail draws one.
 - **The chevron** is a 12px `ChevronDown` at the right end of the header, in
   the group's tint (mute when untinted). It shows on hover, on focus and
   while folded, where it rotates −90°. It is `aria-hidden` pointer
-  decoration; the eyebrow button is the one tab stop (`aria-expanded`), with
+  decoration; the label button is the one tab stop (`aria-expanded`), with
   the mission group's keys: `←`/`→`, `F2`, `⇧F10` or the context-menu key.
 - **Tint.** On the chevron, and on the hexagon of each project that has no
   tint of its own (`projectMarkColor`). No guide, so no tinted line. A
   mission's monogram is never recoloured.
 - **Counts under rule 4.** `N projects` and the attention dot only while
-  folded; `empty` always. Folded over the active mission the eyebrow reads in
+  folded; `empty` always. Folded over the active mission the label reads in
   ivory, the project line's cue; never brass.
 - **Placement, and pinned projects.** `layoutProjects` never reorders
   projects (pinned first, then the manual order). A group stands where its
@@ -900,21 +934,21 @@ a secondary cue (WCAG 1.4.1).
   list's own transform: **no `<DragOverlay>`** for a project or a group (it
   would stop the dragged block following the pointer).
 - **The drop cue is on the dragged block,** where the eye is: the opaque
-  block covers the target's eyebrow, so its wash alone can go unseen. While
+  block covers the target's label, so its wash alone can go unseen. While
   a project drag would change membership, the block's top line shows,
-  right-aligned in the eyebrow type, `Into {group}` in brass (the drop would
+  right-aligned in the label type (`.octo-label`), `Into {group}` in brass (the drop would
   join that group: an active state) or `Out of {group}` in mute (it would
   leave its group). Nothing for a reorder, nothing for a group dragged as a
   whole. It sits over the line's end on the block's own ground, so the block
   never resizes; a long name ends in an ellipsis; it crossfades with
   `octo-fade-in` when the target changes. The cue, the target's wash and the
   drop are one resolution (`resolveTopDropWithCue`), so the label cannot
-  disagree with the result. The target eyebrow keeps its wash.
+  disagree with the result. The target label keeps its wash. The dragged line drops its own hover ground, so the cue sits on the block's ground with no seam.
 - **A dragged block is a lifted surface.** The block itself moves (there
-  is no overlay), across other blocks and other groups' eyebrows, so while
+  is no overlay), across other blocks and other groups' labels, so while
   it is dragged it wears `DRAGGED_BLOCK` (`lib/railDnd.ts`): the menus' own
   ground and lift (`LIFTED_GROUND` in `lib/menuStyles.ts`: `bg-octo-panel`
-  and their shadow), a hairline ring (so it keeps its size), `rounded-md`,
+  and their shadow), a hairline ring (so it keeps its size), `rounded-pop`,
   and `z-10`. It is opaque and its content keeps full opacity: the thing
   under the pointer is never dimmed. The ground is `panel`, never `panel_2`,
   because `panel_2` recesses in Vellum (§1.1, rule 5) and would read as a
@@ -951,10 +985,11 @@ a secondary cue (WCAG 1.4.1).
   returns each member to where it was, so the gesture leaves no trace. Once
   that first name is in, Escape on a rename only keeps the old name.
 - **Collapsed (44px).** A sub-cluster: the group's project clusters between
-  two hairlines that span the rail (`w-full`), where the hairline between two
-  projects is 20px. No name, no fold and no header control at this width; a
-  project's mark is titled `group · project` and the flyout's eyebrow starts
-  with the group. Hexagons keep the inherited tint.
+  two `hairline-soft` lines that span the 32px list (`w-full` inside its 6px
+  inset), where the line
+  between two projects is 20px. No name, no fold and no header control at
+  this width; a project's mark is titled `group · project` and the flyout's
+  label starts with the group. Hexagons keep the inherited tint.
 
 **Groups beyond the rail, as built.** Keep these when touching them:
 
@@ -994,11 +1029,11 @@ a secondary cue (WCAG 1.4.1).
   sage bar in the identity edge's reserved slot** (`IdentityEdge`'s
   `selected`), and holds the hover ground (`bg-octo-panel-2`) and an ivory
   name. The edge is what tells it apart from a hovered row, which changes
-  only its ground and name: in Onyx `panel_2` on the rail is about 1.06:1,
-  too close to read alone. Sage, because the edge already speaks sage for
+  only its ground and name: in Onyx `panel_2` on the rail's `bg` is about
+  1.1:1, too close to read alone. Sage, because the edge already speaks sage for
   "working" elsewhere in the rail and never brass for a status (§7); static,
   because marching is the working edge's. The active row keeps its brass
-  edge and brass-ghost ground even when selected, and a working row keeps
+  edge and its raised `panel` card even when selected, and a working row keeps
   its marching edge, so brass still marks the one place you are. The
   selection holds only rows the rail draws: a row archived or deleted away,
   or folded out of sight (its group, project or project group), leaves it,

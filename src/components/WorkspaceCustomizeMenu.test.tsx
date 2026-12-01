@@ -67,6 +67,53 @@ describe("WorkspaceCustomizeMenu", () => {
     expect(onSubmit).toHaveBeenCalledWith("§", null);
   });
 
+  it("presses no tint swatch for an untinted item (only No tint), and the item's own tint for a tinted one", () => {
+    const { rerender } = render(<WorkspaceCustomizeMenu {...defaults()} initialTint={null} />);
+    expect(screen.getAllByRole("button", { pressed: true }).map((b) => b.getAttribute("aria-label"))).toEqual(["No tint"]);
+    expect(screen.getByRole("button", { name: "brass" })).toHaveAttribute("aria-pressed", "false");
+    rerender(<WorkspaceCustomizeMenu {...defaults()} initialTint="rouge" />);
+    expect(screen.getByRole("button", { name: "rouge" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "brass" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("saves brass when brass is chosen on an untinted item (it is a real choice, #1352)", () => {
+    const onSubmit = vi.fn();
+    render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "brass" }));
+    expect(screen.getByRole("button", { name: "brass" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenCalledWith(null, "brass");
+  });
+
+  it("leaves an untinted item untinted when no tint is picked, and keeps a chosen tint as it is", () => {
+    const onSubmit = vi.fn();
+    const { unmount } = render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint={null} />);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenLastCalledWith(null, null);
+    unmount();
+    render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint="lavender" />);
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenLastCalledWith(null, "lavender");
+  });
+
+  it("offers No tint first, pressed for an untinted mission, with a clear name", () => {
+    render(<WorkspaceCustomizeMenu {...defaults()} initialTint={null} />);
+    const none = screen.getByRole("button", { name: "No tint" });
+    expect(none).toHaveAttribute("title", "No tint: the mark reads in quiet ink");
+    expect(none).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("tint-swatches").firstElementChild).toBe(none);
+  });
+
+  it("goes back to no tint from a tint: No tint stores null", () => {
+    const onSubmit = vi.fn();
+    render(<WorkspaceCustomizeMenu {...defaults()} onSubmit={onSubmit} initialTint="verdigris" />);
+    expect(screen.getByRole("button", { name: "No tint" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: "No tint" }));
+    expect(screen.getByRole("button", { name: "verdigris" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSubmit).toHaveBeenCalledWith(null, null);
+  });
+
   it("calls onCancel when the cancel button is clicked", () => {
     const onCancel = vi.fn();
     render(<WorkspaceCustomizeMenu {...defaults()} onCancel={onCancel} />);

@@ -48,7 +48,8 @@ import {
   ungroupProjects,
 } from "../lib/groupActions";
 import { prefersReducedMotion } from "../lib/motion";
-import { isMac } from "../lib/platform";
+import { isMac, modKeyLabel } from "../lib/platform";
+import { RAIL_ACTIVE, RAIL_HOVER, RAIL_ICON_BTN, RAIL_LINE, RAIL_PRIMARY } from "../lib/railStyles";
 import { holdMissionRowFocus, holdProjectLineFocus, restoreProjectLineFocus } from "../lib/railFocus";
 import {
   projectKeyboardCoordinates,
@@ -99,7 +100,7 @@ import { EYEBROW, RailProjectSection } from "./RailProjectSection";
 import { ProjectMark } from "./icons/ProjectMark";
 import { HighlightedLabel, matchRange } from "./primitives/HighlightedLabel";
 import { MidTruncate } from "./primitives/MidTruncate";
-import { RecentlyClosedDrawer } from "./RecentlyClosedDrawer";
+import { RecentlyClosedButton, RecentlyClosedDrawer } from "./RecentlyClosedDrawer";
 import { CollisionMark, useWorkspaceCollisions } from "./CollisionMark";
 import { PrerequisiteMark } from "./PrerequisiteMark";
 import { collisionSegment, worstSeverity } from "../lib/collisions";
@@ -108,8 +109,11 @@ import { collisionSegment, worstSeverity } from "../lib/collisions";
  * The workspace rail — "the index".
  *
  * Projects and their missions read as a typeset index, not a file explorer:
- * one surface (no cards, no bordered monograms, no chips), hierarchy carried
- * by type and space. The rules, from the 2026-09-20 rail redesign spec:
+ * one surface on the window's ground (no frames, no bordered monograms, no
+ * chips), hierarchy carried by weight, indent and space. Every line is a 6px
+ * card that takes `panel-2` under the pointer; the active mission's row is
+ * the one raised `panel` card (Atelier, refined, #1352, spec §3.4;
+ * `lib/railStyles.ts`). The rules, from the 2026-09-20 rail redesign spec:
  *
  *  - The 2px identity edge speaks of STATE only — brass on the active row,
  *    marching segments while the workspace works, transparent otherwise. The
@@ -128,7 +132,8 @@ import { collisionSegment, worstSeverity } from "../lib/collisions";
  *    the beacon's workspace is folded away, the fold that hides it carries
  *    the pulse (`resolveAttentionCarriers`).
  *  - A project group is a section of the top level (`RailProjectSection`): a
- *    hairline and a caps eyebrow above its projects, which are not indented.
+ *    label above its projects, which are not indented; a loose project that
+ *    comes right after a group closes it with a hairline.
  *    A project's hexagon takes the section's tint only when it has none of
  *    its own (`projectMarkColor`). A section stands where its first project
  *    stands (`layoutProjects`), so a pinned project brings its section up
@@ -215,10 +220,6 @@ const RAIL_WIDTH_EXPANDED = "w-[280px]";
 const RAIL_WIDTH_COLLAPSED = "w-[44px]";
 
 const EASE = "ease-[cubic-bezier(0.2,0.8,0.3,1)]";
-
-/** The canonical quiet icon button (design-system §9), sized per use. */
-const ICON_BTN =
-  "flex shrink-0 items-center justify-center rounded text-octo-mute transition-[color,background-color,opacity] duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
 
 /** The found-match wash (design-system §4) on the filter hit inside a name. */
 const HIT_WASH =
@@ -388,6 +389,16 @@ export function WorkspaceRail({
   const stateFilter = isCollapsed ? null : statePick;
   /** A filter of either kind holds: folds are ignored, nothing drags. */
   const filtering = q !== "" || stateFilter !== null;
+  // Recently closed: its drawer and the foot's button that opens it, in the
+  // expanded rail and only while something is closed.
+  const [closedOpen, setClosedOpen] = useState(false);
+  const closedCount = closedProjects?.length ?? 0;
+  const showClosed = !isCollapsed && !!onReopenProject && closedCount > 0;
+  // Once nothing is closed the drawer lets go, so the next close shows the
+  // button folded instead of the drawer reopening by itself.
+  useEffect(() => {
+    if (closedCount === 0) setClosedOpen(false);
+  }, [closedCount]);
   const runStateByWs = useRunsStore(useShallow((s) => runStatesByWs(s.runsByWs)));
   const mergedPrByWs = useWorkspaceStore((s) => s.mergedPrByWs);
   // Every mission's state, on the fleet chip's terms (`missionState`), and
@@ -955,7 +966,9 @@ export function WorkspaceRail({
     <aside
       ref={asideRef}
       data-tour="rail"
-      className={`flex h-full shrink-0 flex-col border-r border-octo-hairline bg-octo-panel pt-2 transition-[width] duration-[220ms] ${EASE} ${
+      // On the window's ground with a soft hairline toward the canvas
+      // (Atelier, refined, #1352): the rail is chrome, not a card.
+      className={`flex h-full shrink-0 flex-col border-r border-octo-hairline-soft bg-octo-bg transition-[width] duration-[220ms] ${EASE} ${
         isCollapsed ? RAIL_WIDTH_COLLAPSED : RAIL_WIDTH_EXPANDED
       }`}
       aria-label="Missions"
@@ -984,15 +997,16 @@ export function WorkspaceRail({
         />
       ) : (
         <>
-          {/* The head — one quiet line: a borderless search whose bottom hairline
-              turns brass on focus, and the one "Add project" icon button. */}
-          <div className="flex h-9 shrink-0 items-center gap-1.5 pl-3.5 pr-2">
+          {/* The head (spec §3.4): the find field, a 28px well on `panel-2`
+              that takes the one focus ring, the state filter and the one
+              "Add a project" icon button. */}
+          <div className="flex shrink-0 items-center gap-1 pb-1.5 pl-2.5 pr-2 pt-2">
             <label
               data-tour="rail-search"
-              className="flex h-[26px] min-w-0 flex-1 items-center gap-2 border-b border-transparent text-octo-mute transition-colors duration-[220ms] focus-within:border-octo-brass focus-within:text-octo-brass"
+              className="flex h-7 min-w-0 flex-1 items-center gap-[7px] rounded-control bg-octo-panel-2 px-2 text-octo-mute focus-within:outline-[1.5px] focus-within:outline-offset-1 focus-within:outline-octo-brass"
               title="Find a project, group or mission"
             >
-              <Search size={12} aria-hidden className="shrink-0" />
+              <Search size={14} aria-hidden className="shrink-0" />
               <input
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
@@ -1004,28 +1018,21 @@ export function WorkspaceRail({
                 placeholder="Find a project or mission"
                 spellCheck={false}
                 aria-label="Find a project, group or mission"
-                className="min-w-0 flex-1 text-ellipsis bg-transparent text-[13px] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute"
+                className="min-w-0 flex-1 text-ellipsis bg-transparent text-[12.5px] text-octo-ivory outline-none placeholder:text-octo-mute"
               />
             </label>
             <RailStateFilter value={statePick} counts={stateCounts} onChange={setStatePick} />
             {onAddProject && (
-              <button
-                type="button"
-                onClick={onAddProject}
-                data-tour="rail-add-project"
-                title="Add project"
-                aria-label="Add project"
-                className={`${ICON_BTN} h-6 w-6`}
-              >
-                <Plus size={14} aria-hidden />
-              </button>
+              <IconAction icon={Plus} label="Add a project" tour={tourId("rail-add-project")} onClick={onAddProject} />
             )}
           </div>
 
+          {/* The lines are inset 8px from both edges, so each can be a 6px
+              card of its own. */}
           <div
             ref={listRef}
             data-testid="rail-list"
-            className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-2"
+            className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2 pt-1"
             onScroll={(e) => holdScroll(e.currentTarget)}
           >
             <DndContext
@@ -1106,27 +1113,41 @@ export function WorkspaceRail({
               )}
             </DndContext>
             {filtering && visibleTop.length === 0 && (
-              <div className="octo-fade-in px-3.5 py-4 font-serif text-[13px] text-octo-mute">
+              <div className="octo-fade-in px-1.5 py-4 text-[12.5px] text-octo-mute">
                 {q === "" && stateFilter ? STATE_EMPTY[stateFilter] : "Nothing matches"}
               </div>
             )}
           </div>
 
-          {/* Recently closed (expanded rail only) */}
-          {onReopenProject && (
-            <RecentlyClosedDrawer projects={closedProjects ?? []} onReopen={onReopenProject} />
+          {/* Recently closed (expanded rail only): the drawer rises above
+              the foot, whose button opens it. */}
+          {showClosed && onReopenProject && (
+            <RecentlyClosedDrawer projects={closedProjects ?? []} open={closedOpen} onReopen={onReopenProject} />
           )}
         </>
       )}
-      {/* The foot (Atelier, refined, #1352): Settings, which left the top
-          bar. Pinned under the list in both widths; `⌘,` opens it too. */}
-      {onOpenSettings && (
+      {/* The foot (Atelier, refined, #1352, spec §3.4): Recently closed
+          (expanded rail, only with something closed) and Settings, which left
+          the top bar. Pinned under the list in both widths; `⌘,` opens
+          Settings too. */}
+      {(onOpenSettings || showClosed) && (
         <div
-          className={`flex h-10 shrink-0 items-center border-t border-octo-hairline-soft ${
-            isCollapsed ? "justify-center" : "justify-end px-2"
+          data-testid="rail-foot"
+          className={`flex h-10 shrink-0 items-center gap-1 border-t border-octo-hairline-soft ${
+            isCollapsed ? "justify-center" : "px-2"
           }`}
         >
-          <IconAction icon={Settings} label="Settings ⌘," tour={tourId("rail-settings")} onClick={onOpenSettings} />
+          {showClosed && (
+            <RecentlyClosedButton
+              count={closedProjects?.length ?? 0}
+              open={closedOpen}
+              onToggle={() => setClosedOpen((v) => !v)}
+            />
+          )}
+          {!isCollapsed && <span className="flex-1" aria-hidden />}
+          {onOpenSettings && (
+            <IconAction icon={Settings} label="Settings ⌘," tour={tourId("rail-settings")} onClick={onOpenSettings} />
+          )}
         </div>
       )}
       {groupMenu && menuGroup?.scope === "project" && (
@@ -1302,15 +1323,16 @@ function RailDragGhost({
   projects: ProjectGroup[];
   groups: Group[];
 }) {
+  // A lifted line: the menus' ground and float (`LIFTED_GROUND`), a soft edge.
   const box =
-    "flex h-7 w-[220px] items-center gap-2 rounded border border-octo-hairline bg-octo-panel-2 px-2 shadow-xl";
+    "flex h-8 w-[220px] items-center gap-2 rounded-control border border-octo-hairline-soft bg-octo-panel px-2.5 shadow-[var(--lift-float)]";
   if (subject.type === "group") {
     const group = groups.find((g) => g.id === subject.groupId);
     if (!group) return null;
     return (
       <div className={box}>
         <ChevronDown size={12} aria-hidden style={{ color: groupMarkColor(group, "var(--color-octo-mute)") }} />
-        <span className="truncate font-mono text-[11px] text-octo-ivory">{group.name}</span>
+        <span className="truncate text-[12.5px] font-medium text-octo-ivory">{group.name}</span>
       </div>
     );
   }
@@ -1319,7 +1341,10 @@ function RailDragGhost({
   const mono = resolveMonogram(ws);
   return (
     <div className={box}>
-      <span className="font-serif text-[12px] leading-none" style={{ color: TINTS[mono.tint]?.accent }}>
+      <span
+        className="font-mono text-[11px] leading-none"
+        style={{ color: mono.tint ? TINTS[mono.tint].accent : "var(--color-octo-mute)" }}
+      >
         {mono.glyph}
       </span>
       <span className="truncate text-[13px] text-octo-ivory">{ws.name || "Mission"}</span>
@@ -1369,7 +1394,7 @@ function IdentityEdge({
     <span
       aria-hidden
       data-selected-edge={!active && selected ? "" : undefined}
-      className={`absolute left-0 w-[2px] transition-colors duration-[180ms] ${
+      className={`absolute left-0 w-[2px] transition-colors duration-[var(--dur-quick)] ${
         active ? "bg-octo-brass" : selected ? "bg-octo-sage" : "bg-transparent"
       }`}
       style={{ top: inset, bottom: inset }}
@@ -1381,15 +1406,16 @@ function IdentityEdge({
 
 /** What stands above a project in the expanded rail, which sets the air (and
  *  the hairline) above its line: nothing (`first`), a project (`next`), its
- *  own group's eyebrow (`section-first`), or the end of a project group, which
- *  a loose project closes with a hairline (`after-section`). */
+ *  own group's label (`section-first`), or the end of a project group, which
+ *  a loose project closes with a hairline (`after-section`): the one line the
+ *  rail draws between blocks. */
 type ProjectLead = "first" | "next" | "section-first" | "after-section";
 
 const PROJECT_LEAD: Record<ProjectLead, string> = {
-  first: "mt-1",
-  next: "mt-3",
-  "section-first": "mt-0.5",
-  "after-section": "mt-0.5 border-t border-octo-hairline pt-2.5",
+  first: "mt-0",
+  next: "mt-1",
+  "section-first": "mt-0",
+  "after-section": "mt-2 border-t border-octo-hairline-soft pt-2",
 };
 
 interface SortableProjectGroupProps {
@@ -1550,10 +1576,15 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
         transition,
       }}
     >
-      {/* Header — a line of the index: mark, name, then (folded only) the
-          aggregates, and the quiet actions revealed on hover/focus. */}
+      {/* Header — a line of the index (32px): mark, name, then (folded only)
+          the aggregates, and the quiet actions revealed on hover/focus. */}
       <div
-        className="group/head relative flex h-7 items-center gap-1.5 pl-3.5 pr-2"
+        data-testid="project-line"
+        // Dragged, the line keeps the lifted block's ground, on which its
+        // drop cue is drawn.
+        className={`group/head relative flex h-8 items-center gap-1.5 pl-1.5 pr-1 ${RAIL_LINE} ${
+          isDragging ? "" : RAIL_HOVER
+        }`}
         onContextMenu={(e) => {
           e.preventDefault();
           onProjectContextMenu?.(project.id, e.clientX, e.clientY);
@@ -1577,7 +1608,7 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
           }}
           aria-expanded={canFold ? !folded : undefined}
           title={canFold ? `${verb} ${project.name}` : undefined}
-          className="flex h-full min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none"
+          className={`flex h-full min-w-0 flex-1 items-center gap-2 text-left ${RAIL_PRIMARY}`}
         >
           {/* Folded over the beacon's workspace, the mark carries the pulse
               (nearest visible ancestor); the wrapper changes no geometry. */}
@@ -1596,7 +1627,8 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
           <span
             data-testid="project-header"
             title={canFold ? undefined : project.name}
-            className={`flex min-w-0 flex-1 font-serif text-[13px] leading-none transition-colors duration-[180ms] group-hover/head:text-octo-ivory ${
+            // Sans 13/500 (Atelier, refined: serif is for headlines only).
+            className={`flex min-w-0 flex-1 text-[13px] font-medium leading-none transition-colors duration-[var(--dur-quick)] group-hover/head:text-octo-ivory ${
               hasActive ? "text-octo-ivory" : "text-octo-sage"
             }`}
           >
@@ -1653,15 +1685,18 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
           data-testid="project-header-actions"
           className={`flex max-w-0 shrink-0 items-center overflow-hidden opacity-0 transition-[max-width,opacity] duration-[220ms] ${EASE} group-focus-within/head:max-w-[60px] group-focus-within/head:opacity-100 group-hover/head:max-w-[60px] group-hover/head:opacity-100`}
         >
+          {/* New mission in this project. ⌘N opens the same sheet for the
+              project you are in, so its title names the key only there. */}
           {onNewWorkspaceForProject && (
             <button
               type="button"
+              data-tour="rail-project-new-mission"
               onClick={() => onNewWorkspaceForProject(project.id)}
-              title={`New mission in ${project.name}`}
+              title={`New mission in ${project.name}${hasActive ? ` ${modKeyLabel()}N` : ""}`}
               aria-label={`New mission in ${project.name}`}
-              className={`${ICON_BTN} h-5 w-5 focus-visible:ring-inset`}
+              className={`${RAIL_ICON_BTN} h-[22px] w-[22px]`}
             >
-              <Plus size={12} aria-hidden />
+              <Plus size={13} aria-hidden />
             </button>
           )}
           {dragEnabled && (
@@ -1672,9 +1707,9 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
               {...listeners}
               aria-label={`Reorder ${project.name}`}
               title="Drag to reorder"
-              className={`${ICON_BTN} h-5 w-5 cursor-grab focus-visible:ring-inset active:cursor-grabbing`}
+              className={`${RAIL_ICON_BTN} h-[22px] w-[22px] cursor-grab active:cursor-grabbing`}
             >
-              <GripVertical size={12} aria-hidden />
+              <GripVertical size={13} aria-hidden />
             </button>
           )}
         </span>
@@ -1694,7 +1729,7 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
             <span
               onClick={() => toggleProjectCollapsed(project.id)}
               title={`${verb} ${project.name}`}
-              className={`${ICON_BTN} h-5 w-5 cursor-pointer ${
+              className={`${RAIL_ICON_BTN} h-5 w-5 cursor-pointer ${
                 folded ? "opacity-100" : "opacity-0 group-focus-within/head:opacity-100 group-hover/head:opacity-100"
               }`}
             >
@@ -1752,8 +1787,10 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
                 </RailMissionGroup>
               );
             })}
+            {/* Aligned with the missions' names (row inset, padding,
+                monogram and gap). */}
             {items.length === 0 && (
-              <div className="flex h-8 items-center pl-[42px] pr-3 text-[12px] text-octo-mute">
+              <div className="flex h-8 items-center pl-12 pr-2 text-[12px] text-octo-mute">
                 No missions yet
               </div>
             )}
@@ -1783,7 +1820,7 @@ function DropCue({ cue }: { cue: TopDropCue }) {
     <span
       data-testid="rail-drop-cue"
       data-cue={cue.kind}
-      className={`pointer-events-none absolute inset-y-0 right-2 flex max-w-[60%] items-center bg-octo-panel pl-2 ${EYEBROW}`}
+      className={`pointer-events-none absolute inset-y-0 right-1 flex max-w-[60%] items-center bg-octo-panel pl-2 ${EYEBROW}`}
     >
       <span
         key={text}
@@ -1802,9 +1839,10 @@ function DropCue({ cue }: { cue: TopDropCue }) {
  *  `…-flow-8` / `…-flow-9` — stay distinguishable (design-system E1). */
 export const RAIL_NAME_TAIL = 14;
 
-/** The width a row's name and meta share at the 280px rail: the row minus its
- *  padding (14 + 12), the 20px monogram and the two 8px gaps. */
-const ROW_TEXT_PX = 218;
+/** The width a row's name and meta share at the 280px rail: the rail minus the
+ *  list's inset (8 + 8), the row's indent under its project (10) and padding
+ *  (10 + 8), the 20px monogram and the two 8px gaps. */
+const ROW_TEXT_PX = 200;
 /** How far a mission group's members are indented (the guide stands in it). */
 export const GROUP_INDENT_PX = 14;
 /** 13px system sans, rounded up on purpose: an over-estimate only sheds the
@@ -1950,7 +1988,7 @@ function WorkspaceRow({
   let tint: { accent: string; bg: string } | undefined;
   try {
     mono = resolveMonogram(workspace);
-    tint = TINTS[mono.tint];
+    tint = mono.tint ? TINTS[mono.tint] : undefined;
   } catch (e) {
     console.error("Error resolving monogram for workspace:", workspace.id, e);
     return null;
@@ -2030,21 +2068,23 @@ function WorkspaceRow({
       data-rail-row={grouped ? "member" : "loose"}
       data-rail-ws={workspace.id}
       data-selected={selected || undefined}
-      // A member is indented 14px beside its group's guide. The row itself
-      // stays full width, so the state edge below remains at the rail's edge.
-      // Selected (not active), it keeps the hover ground: the selection is
-      // a set of rows to act on, never a second active row.
-      className={`group/row octo-fade-in relative flex h-8 items-center gap-2 pr-3 transition-colors duration-[180ms] ${
-        grouped ? "pl-7" : "pl-3.5"
-      } ${active ? "bg-[var(--brass-ghost)]" : selected ? "bg-octo-panel-2" : "hover:bg-octo-panel-2"} ${
+      // A 6px card, indented 10px under its project line. A member of a
+      // mission group is indented 14px more, beside its group's guide, by
+      // its padding only: the card keeps the loose rows' width, so the state
+      // edge below stays left of the guide. Active, it is the rail's one
+      // raised card; selected (not active), it keeps the hover ground: the
+      // selection is a set of rows to act on, never a second active row.
+      className={`group/row octo-fade-in relative ml-2.5 flex h-8 items-center gap-2 pr-2 ${RAIL_LINE} ${
+        grouped ? "pl-6" : "pl-2.5"
+      } ${active ? RAIL_ACTIVE : selected ? "bg-octo-panel-2" : RAIL_HOVER} ${
         draggable.isDragging ? "opacity-40" : ""
       }`}
       onContextMenu={handleContextMenu}
       onKeyDown={handleKeyDown}
     >
-      <IdentityEdge active={active} running={!!running} selected={selected} />
+      <IdentityEdge active={active} running={!!running} selected={selected} inset={7} />
 
-      {/* Monogram — the one carrier of the workspace tint: a bare serif glyph,
+      {/* Monogram — the one carrier of the workspace tint: a bare mono glyph,
           no border, no fill. The single beacon pulses here. */}
       <button
         type="button"
@@ -2052,10 +2092,10 @@ function WorkspaceRow({
         title={posture ?? undefined}
         aria-label={`${name}${attention ? " — needs attention" : ""}${selected ? " — selected" : ""}`}
         aria-current={active ? "location" : undefined}
-        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded font-serif text-[12px] leading-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
+        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-control font-mono text-[11px] leading-none ${RAIL_PRIMARY} ${
           attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""
         }`}
-        style={{ color: tint?.accent || "var(--color-octo-sage)" }}
+        style={{ color: tint?.accent ?? "var(--color-octo-mute)" }}
       >
         {mono?.glyph || "?"}
       </button>
@@ -2070,7 +2110,7 @@ function WorkspaceRow({
         data-rail-mission={workspace.id}
         onClick={activate}
         title={`${name}${shedSuffix}${stateSuffix}${hint}`}
-        className={`flex min-w-0 flex-1 text-left text-[13px] transition-colors duration-[180ms] focus-visible:outline-none ${
+        className={`flex min-w-0 flex-1 text-left text-[13px] transition-colors duration-[var(--dur-quick)] ${RAIL_PRIMARY} ${
           active || selected ? "text-octo-ivory" : "text-octo-sage group-hover/row:text-octo-ivory"
         }`}
       >
@@ -2165,7 +2205,7 @@ function WorkspaceRow({
                 : " Undo brings it back whole: it holds no local files and no saved Claude Code choices."
             }`}
             aria-label={`Merged — archive ${name}`}
-            className="octo-pop-in rounded px-0.5 text-octo-mute transition-colors duration-[180ms] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:pointer-events-none disabled:opacity-50"
+            className="octo-pop-in rounded-control px-0.5 text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-brass focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass disabled:pointer-events-none disabled:opacity-50"
           >
             merged · archive?
           </button>
@@ -2325,7 +2365,7 @@ function CollapsedRail({
     const label = [section?.name, project?.name || "Project"].filter(Boolean).join(" · ");
     return (
       <div key={project.id} className="flex w-full flex-col items-center">
-        {parted && <div aria-hidden className="my-1 h-px w-5 bg-octo-hairline" />}
+        {parted && <div aria-hidden className="my-1 h-px w-5 bg-octo-hairline-soft" />}
         <span
           role="img"
           aria-label={label}
@@ -2371,7 +2411,7 @@ function CollapsedRail({
                 aria-expanded={!groupFolded}
                 aria-label={carried ? `${group.name} — needs attention` : group.name}
                 title={group.name}
-                className="relative flex h-4 w-full items-center justify-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
+                className="relative flex h-4 w-full items-center justify-center rounded-control focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
               >
                 <span
                   className={`flex h-4 w-4 items-center justify-center rounded ${
@@ -2425,22 +2465,15 @@ function CollapsedRail({
 
   return (
     <>
-      <div className="flex h-9 shrink-0 items-center justify-center">
-        {onAddProject && (
-          <button
-            type="button"
-            onClick={onAddProject}
-            title="Add project"
-            aria-label="Add project"
-            className={`${ICON_BTN} h-6 w-6`}
-          >
-            <Plus size={14} aria-hidden />
-          </button>
-        )}
+      {/* The head's height, so the first cell lines up with the expanded
+          rail's first line. */}
+      <div className="flex h-[42px] shrink-0 items-center justify-center pt-0.5">
+        {onAddProject && <IconAction icon={Plus} label="Add a project" onClick={onAddProject} />}
       </div>
+      {/* Cells are inset 6px from both edges, each a 6px card. */}
       <div
         ref={listRef}
-        className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto pb-2"
+        className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto px-1.5 pb-2 pt-1"
         // Scrolling moves the cells out from under a measured flyout, so the
         // flyout goes rather than drifting off its anchor.
         onScroll={() => setFlyout(null)}
@@ -2455,7 +2488,9 @@ function CollapsedRail({
               data-testid={block.section ? `rail-section-${block.section.id}` : undefined}
               className="flex w-full flex-col items-center"
             >
-              {wide && <div aria-hidden data-testid="rail-section-edge" className="my-1 h-px w-full bg-octo-hairline" />}
+              {wide && (
+                <div aria-hidden data-testid="rail-section-edge" className="my-1 h-px w-full bg-octo-hairline-soft" />
+              )}
               {block.projects.map((project, index) =>
                 renderCluster(project, block.section, index > 0 || (blockIndex > 0 && !wide)),
               )}
@@ -2515,7 +2550,7 @@ function CollapsedCell({
   let tint: { accent: string; bg: string } | undefined;
   try {
     mono = resolveMonogram(workspace);
-    tint = TINTS[mono.tint];
+    tint = mono.tint ? TINTS[mono.tint] : undefined;
   } catch (e) {
     console.error("Error resolving monogram for workspace:", workspace.id, e);
     return null;
@@ -2570,16 +2605,18 @@ function CollapsedCell({
         // and already carries the name, status and jump key.
         aria-label={attention ? `${name} — needs attention` : name}
         aria-current={active ? "location" : undefined}
-        className={`relative flex h-8 w-full items-center justify-center transition-colors duration-[180ms] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass ${
-          active ? "bg-[var(--brass-ghost)]" : "hover:bg-octo-panel-2"
+        // A 6px card like the expanded rail's rows: `panel-2` under the
+        // pointer, the raised `panel` card when active, the one ring inset.
+        className={`relative flex h-8 w-full items-center justify-center rounded-control transition-[background-color,box-shadow] duration-[var(--dur-quick)] focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass ${
+          active ? RAIL_ACTIVE : RAIL_HOVER
         }`}
       >
-        <IdentityEdge active={active} running={running} inset={4} />
+        <IdentityEdge active={active} running={running} inset={7} />
         <span
-          className={`flex h-6 w-6 items-center justify-center rounded font-serif text-[13px] leading-none ${
+          className={`flex h-6 w-6 items-center justify-center rounded-control font-mono text-[12px] leading-none ${
             attention === "beacon" ? "rail-beacon animate-attention-pulse" : ""
           }`}
-          style={{ color: tint?.accent || "var(--color-octo-sage)" }}
+          style={{ color: tint?.accent ?? "var(--color-octo-mute)" }}
         >
           {mono?.glyph || "?"}
         </span>
@@ -2599,15 +2636,17 @@ function CollapsedCell({
           onMouseEnter={onCancelClose}
           onMouseLeave={() => onScheduleClose(workspace.id)}
         >
+          {/* Where it sits, in the label voice; the name in sans; the jump
+              key and the status are data, in mono. */}
           <div className="flex items-baseline justify-between gap-2">
-            <span className="truncate font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute">
+            <span data-testid="rail-flyout-where" className="octo-label truncate">
               {eyebrow}
             </span>
             {shortcut && (
-              <span className="shrink-0 font-mono text-[9px] text-octo-mute">{shortcut}</span>
+              <span className="shrink-0 font-mono text-[10px] text-octo-mute">{shortcut}</span>
             )}
           </div>
-          <div className="mt-1 truncate font-serif text-[13px] text-octo-ivory">{name}</div>
+          <div className="mt-1 truncate text-[13px] font-medium text-octo-ivory">{name}</div>
           {status && (
             <div className="octo-tabular mt-1 truncate font-mono text-[10px] text-octo-mute" title={status}>
               {status}

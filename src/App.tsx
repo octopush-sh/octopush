@@ -121,7 +121,8 @@ import { deriveChatTitle, deriveChatMeta, formatRelTime, isPlaceholderTitle } fr
 import { titleFailureToast } from "./lib/chatTitleGen";
 import type { ModelWithProvider } from "./lib/types";
 import type { SettingsTab } from "./lib/settingsTabs";
-import { resolveMonogram } from "./lib/monogram";
+import { resolveMonogram, storedTint } from "./lib/monogram";
+import { saveProjectCustomization } from "./lib/projectCustomization";
 import { type WorkspaceMode } from "./lib/modes";
 import { useGlobalShortcuts, type ShortcutContext } from "./hooks/useGlobalShortcuts";
 import { useCompanionFold } from "./hooks/useCompanionFold";
@@ -2367,7 +2368,10 @@ function App() {
   );
 
   // ── Project customized handler ──
-  const handleProjectCustomized = async (name: string, tint: string) => {
+  // `tint` is null for No tint: `saveProjectCustomization` then clears the
+  // stored tint with its own command, so the hexagon goes back to mute ink
+  // (#1352).
+  const handleProjectCustomized = async (name: string, tint: TintName | null) => {
     if (!customizingProjectId) return;
     try {
       // Update localStorage
@@ -2379,7 +2383,7 @@ function App() {
       setProjectCustomizationsVersion((v) => v + 1);
 
       // Durably persist to the backend too (survives a localStorage clear).
-      await ipc.updateProjectCustomization(customizingProjectId, name, tint);
+      await saveProjectCustomization(customizingProjectId, name, tint);
       // Refresh recentProjects so name-derived surfaces (archive modal title,
       // context menus) reflect the new name immediately.
       await loadRecentProjects();
@@ -3442,7 +3446,10 @@ function App() {
             <div onClick={(e) => e.stopPropagation()} className="ml-14 mt-12 octo-modal-enter">
               <ProjectCustomizeMenu
                 currentName={customized.name || proj.name}
-                currentTint={customized.tint || "brass"}
+                // The project's stored tint (the backend's, else the legacy
+                // localStorage one), or null: no default hue, so saving only a
+                // rename never tints an untinted project (#1352).
+                currentTint={storedTint(proj.tint, customized.tint)}
                 onCustomized={(name, tint) => handleProjectCustomized(name, tint)}
                 onCancel={() => setShowProjectCustomizer(false)}
               />

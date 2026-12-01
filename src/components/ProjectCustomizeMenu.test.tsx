@@ -113,6 +113,34 @@ describe('ProjectCustomizeMenu', () => {
     });
   });
 
+  it('offers No tint first, pressed for an untinted project, named for everyone (#1352)', () => {
+    render(<ProjectCustomizeMenu {...defaultProps} currentTint={null} />);
+    const none = screen.getByRole('button', { name: 'No tint' });
+    expect(none).toHaveAttribute('title', 'No tint: the mark reads in quiet ink');
+    expect(none).toHaveAttribute('aria-pressed', 'true');
+    // First in the row, before brass.
+    const row = screen.getByTestId('tint-swatches');
+    expect(row.firstElementChild).toBe(none);
+    expect(screen.getByRole('button', { name: 'brass' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('keeps an untinted project untinted when only its name is saved (no brass sneaks in)', () => {
+    render(<ProjectCustomizeMenu {...defaultProps} currentTint={null} />);
+    fireEvent.change(screen.getByDisplayValue('My Project'), { target: { value: 'Renamed' } });
+    fireEvent.click(screen.getByText('Save'));
+    expect(mockOnCustomized).toHaveBeenCalledWith('Renamed', null);
+  });
+
+  it('goes back to no tint from a tint: No tint stores null', () => {
+    render(<ProjectCustomizeMenu {...defaultProps} currentTint={'rouge' as TintName} />);
+    expect(screen.getByRole('button', { name: 'rouge' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'No tint' }));
+    expect(screen.getByRole('button', { name: 'No tint' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'rouge' })).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(screen.getByText('Save'));
+    expect(mockOnCustomized).toHaveBeenCalledWith('My Project', null);
+  });
+
   it('can change tint selection', async () => {
     render(<ProjectCustomizeMenu {...defaultProps} />);
 
