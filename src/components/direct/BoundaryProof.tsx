@@ -58,7 +58,9 @@ export function BoundaryProof({ proof }: { proof: BoundaryProofEntry }) {
   const failing = proof.probes.filter((p) => p.outcome !== "refused");
   return (
     <div data-tour="first-build-boundary" data-proven={proof.proven} className="octo-rise-in flex flex-col gap-1.5 py-1">
-      <span className={`flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.25em] ${proof.proven ? "text-octo-brass" : "text-octo-rouge"}`}>
+      {/* The label voice; rouge only when the boundary didn't hold (a
+          status, never brass: nothing here is live or beginning). */}
+      <span className={`octo-label flex items-center gap-1.5 ${proof.proven ? "" : "text-octo-rouge"}`}>
         <Shield size={11} strokeWidth={1.75} aria-hidden />
         Boundary
       </span>

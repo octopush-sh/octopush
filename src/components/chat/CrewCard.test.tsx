@@ -98,6 +98,9 @@ describe("CrewCard — escalation", () => {
       />,
     );
     const tag = screen.getByText("escalated");
+    // A tag in the label voice, not brass (#1352).
+    expect(tag).toHaveClass("octo-label");
+    expect(tag.className).not.toMatch(/brass|font-mono/);
     expect(tag).toHaveAttribute("title", expect.stringContaining("fast-1"));
     expect(tag).toHaveAttribute("title", expect.stringContaining("strong-1"));
   });
@@ -121,6 +124,10 @@ describe("CrewCard — rendering", () => {
     expect(beacons[0].closest('[data-testid="crew-row"]')).toHaveTextContent("task c2");
     expect(screen.getByText(/Crew ·/)).toBeInTheDocument();
     expect(screen.getByText("2 running · 1 done")).toBeInTheDocument();
+    // The card's name is the label voice, never a brass mono eyebrow (#1352).
+    const name = screen.getByText(/Crew ·/);
+    expect(name).toHaveClass("octo-label");
+    expect(name.className).not.toMatch(/brass|font-mono|tracking-\[/);
   });
 
   it("a row focuses the sub-agent's journal in the store and loads its log", async () => {
@@ -188,6 +195,9 @@ describe("CrewCard — what the run is on, from the first second", () => {
     const asked = screen.getByTestId("crew-asked");
     expect(asked).toHaveTextContent("asked strong");
     expect(asked).toHaveAttribute("title", expect.stringContaining("keeps its tier"));
+    // An ask the run couldn't honor is a caution in the label voice (#1352).
+    expect(asked).toHaveClass("octo-label", "text-octo-warning");
+    expect(asked.className).not.toMatch(/brass/);
   });
 
   it("an honored ask reads as such, and a row without a plan shows nothing extra", () => {

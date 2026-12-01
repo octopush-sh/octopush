@@ -221,8 +221,8 @@ export function CrewCard({ workspaceId, agents }: Props) {
         <span title="Sub-agents" className="shrink-0 text-octo-brass">
           <Bot size={12} strokeWidth={1.75} />
         </span>
-        <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-brass">
-          Crew · <span className="octo-tabular tracking-normal">{agents.length}</span>
+        <span className="octo-label shrink-0">
+          Crew · <span className="octo-tabular font-mono tracking-normal">{agents.length}</span>
         </span>
         <StageDots stages={dots} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute">
@@ -348,7 +348,9 @@ function CrewRow({
           {agent.askedModel && (
             <span
               data-testid="crew-asked"
-              className={`min-w-0 truncate font-mono text-[9px] uppercase tracking-[0.15em] ${agent.askedHonored ? "text-octo-sage" : "text-octo-brass"}`}
+              // The label voice; a request the run couldn't honor is a
+              // caution, not brass.
+              className={`octo-label min-w-0 truncate ${agent.askedHonored ? "text-octo-sage" : "text-octo-warning"}`}
               title={
                 agent.askedHonored
                   ? `The director asked for ${agent.askedModel}; the run honors it`
@@ -366,14 +368,14 @@ function CrewRow({
           {ending && (
             <span
               data-tour="talk-crew-ending"
-              className="shrink-0 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-warning"
+              className="octo-label shrink-0 text-octo-warning"
             >
               {ending}
             </span>
           )}
           {escalatedFrom && (
             <span
-              className="shrink-0 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-brass"
+              className="octo-label shrink-0"
               title={`First attempt on ${escalatedFrom} did not finish; retried on ${agent.meta?.model ?? agent.model ?? "a stronger model"}`}
             >
               escalated
@@ -381,7 +383,7 @@ function CrewRow({
           )}
           {agent.meta?.continued && !continuing && (
             <span
-              className="shrink-0 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-brass"
+              className="octo-label shrink-0"
               title="Given more turns from its journal; the report covers every run"
             >
               continued

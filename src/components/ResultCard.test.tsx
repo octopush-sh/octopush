@@ -255,6 +255,9 @@ describe("ResultCard", () => {
       />,
     );
     expect(screen.getByRole("heading", { name: "A landing page for a sample shop" })).toBeInTheDocument();
+    // The eyebrow is the label voice, never brass mono caps (#1352).
+    expect(screen.getByText("The build")).toHaveClass("octo-label");
+    expect(screen.getByText("The build").className).not.toMatch(/brass|font-mono/);
     expect(await screen.findByText("✓ serving now")).toBeInTheDocument();
     expect(screen.getByText("a page you can open")).toBeInTheDocument();
     expect(screen.getByText("$0.62 of $2.00")).toBeInTheDocument();

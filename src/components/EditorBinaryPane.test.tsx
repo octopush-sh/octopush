@@ -28,6 +28,20 @@ describe("EditorBinaryPane", () => {
     expect(screen.getByText(/unsupported text encoding/i)).toBeInTheDocument();
   });
 
+  it("names the pane in the label voice and casts its two actions as ghost buttons (#1352)", () => {
+    render(<EditorBinaryPane path="/repo/app.war" size={10} reason="binary" />);
+    const label = screen.getByText("Binary");
+    expect(label).toHaveClass("octo-label");
+    expect(label.className).not.toMatch(/brass|font-mono/);
+    for (const name of [/reveal in finder/i, /open in system/i]) {
+      const b = screen.getByRole("button", { name });
+      expect(b).toHaveAttribute("data-variant", "ghost");
+      // At rest: the focus ring's brass is the one ring every control has.
+      const atRest = b.className.split(/\s+/).filter((c) => !c.startsWith("focus-visible:")).join(" ");
+      expect(atRest).not.toMatch(/brass|uppercase|font-mono/);
+    }
+  });
+
   it("reveals in Finder and opens in system with the path", async () => {
     render(<EditorBinaryPane path="/repo/app.war" size={10} reason="binary" />);
     await userEvent.click(screen.getByRole("button", { name: /reveal in finder/i }));

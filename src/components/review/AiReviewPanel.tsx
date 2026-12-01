@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { ChevronDown, Loader2, X, ScanSearch } from "lucide-react";
-import { Button, IconAction } from "../controls/Button";
+import { Button, FOCUS_RING, IconAction } from "../controls/Button";
 import { useAiReview, diffHash } from "../../stores/aiReviewStore";
 import { AiFindingCard } from "./AiFindingCard";
 import { FadeSwap } from "../primitives/FadeSwap";
@@ -177,7 +177,8 @@ export function AiReviewPanel({
           onClick={() => setCollapsed(workspaceId, !collapsed)}
           aria-expanded={!collapsed}
           title={collapsed ? "Expand AI review" : "Collapse AI review"}
-          className="flex items-center gap-1.5 rounded font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass transition hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          // The section's name in the label voice (#1352): no brass, no mono.
+          className={`octo-label flex items-center gap-1.5 rounded-control transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
         >
           <span>AI Review</span>
           <ChevronDown

@@ -1002,6 +1002,11 @@ describe("EditorPane · go to definition", () => {
     const onRequest = definitionHandler();
     onRequest(at("parse(input)"), navView());
     await waitFor(() => expect(screen.getByText(/Looking for/)).toBeTruthy());
+    // A sans sentence on a small card, the symbol in mono: no brass mono
+    // caps (#1352).
+    const chip = screen.getByText(/Looking for/);
+    expect(chip.className).not.toMatch(/brass|uppercase|tracking-\[/);
+    expect(chip.querySelector(".font-mono")).not.toBeNull();
 
     const view = navView();
     onRequest({ name: "run", from: NAV_DOC.lastIndexOf("run"), to: NAV_DOC.lastIndexOf("run") + 3 }, view);

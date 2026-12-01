@@ -9,6 +9,7 @@ import { FOLDER_DROP_OUTLINE, useFolderDrop } from "../hooks/useFolderDrop";
 import type { ProjectInfo } from "../lib/types";
 import { keptWhen, opensAs } from "../lib/resultCard";
 import { OctoMark } from "./icons/OctoMark";
+import { Button } from "./controls/Button";
 import { GENESIS_ACTION_CLASS, GENESIS_CHIP_CLASS, GENESIS_ICON_BUTTON_CLASS, GenesisPrompt } from "./GenesisPrompt";
 
 interface Props {
@@ -161,15 +162,14 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
             placeholder="/path/to/project"
             className="min-w-0 flex-1 rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
           />
-          <button
-            type="button"
+          {/* The form's one primary is ink, never brass mono caps (#1352). */}
+          <Button
+            variant="ink"
             onClick={handleConfirmPath}
-            disabled={!pathValue.trim() || loading}
-            className="rounded-md px-3 py-2 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-brass disabled:opacity-40"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+            disabledReason={!pathValue.trim() ? "Type a path to open" : loading ? "Opening…" : null}
           >
             Open
-          </button>
+          </Button>
           <button
             type="button"
             onClick={() => { setShowPathInput(false); setPathValue(""); }}
