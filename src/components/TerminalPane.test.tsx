@@ -1075,41 +1075,94 @@ describe("TerminalPane — the terminal ground (#1352, spec §3.11)", () => {
 });
 
 describe("TerminalPane — the bundled face (JetBrains Mono)", () => {
-  it("loads the terminal's face, then has xterm measure its cell again and refits", async () => {
-    const load = vi.fn((_font: string) => Promise.resolve([]));
+  /** document.fonts whose load the test settles by hand. */
+  function deferredFonts() {
+    const d = { resolve: () => {}, reject: (_e: unknown) => {} };
+    const load = vi.fn(
+      (_font: string) =>
+        new Promise<void>((res, rej) => {
+          d.resolve = res;
+          d.reject = rej;
+        }),
+    );
     Object.defineProperty(document, "fonts", { configurable: true, value: { load } });
-    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
-    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
-    try {
-      // Record every size xterm is given: a re-measure is a step and a step back.
-      const sizes: number[] = [];
-      render(<TerminalPane terminalId="tf-face" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
-      const term = xtermHoisted.last! as unknown as { options: Record<string, unknown> };
-      let size = term.options.fontSize as number;
-      Object.defineProperty(term.options, "fontSize", {
-        configurable: true,
-        get: () => size,
-        set: (v: number) => {
-          sizes.push(v);
-          size = v;
-        },
-      });
-      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-      // The face at the terminal's size (the mock keeps only its size).
-      expect(load).toHaveBeenCalledTimes(1);
-      expect(load.mock.calls[0][0]).toMatch(/^13px /);
-      expect(sizes).toEqual([14, 13]);
-      expect(term.options.fontSize).toBe(13);
-    } finally {
-      width.mockRestore();
-      height.mockRestore();
-      delete (document as unknown as { fonts?: unknown }).fonts;
-    }
+    return { load, d };
+  }
+
+  let spies: { mockRestore: () => void }[] = [];
+  beforeEach(() => {
+    // A pane on screen, so a refit really fits.
+    spies = [
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800),
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600),
+    ];
+  });
+  afterEach(() => {
+    spies.forEach((s) => s.mockRestore());
+    delete (document as unknown as { fonts?: unknown }).fonts;
+  });
+
+  /** Mount a pane, let its first fits run, and log what follows. */
+  async function mount(id: string) {
+    const log: string[] = [];
+    const r = render(<TerminalPane terminalId={id} workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    const term = xtermHoisted.last! as unknown as { options: Record<string, unknown>; loadAddon: ReturnType<typeof vi.fn> };
+    await act(async () => { await new Promise((res) => setTimeout(res, 250)); });
+    let size = term.options.fontSize as number;
+    Object.defineProperty(term.options, "fontSize", {
+      configurable: true,
+      get: () => size,
+      set: (v: number) => {
+        log.push(`size ${v}`);
+        size = v;
+      },
+    });
+    const fit = (term.loadAddon.mock.calls.map((c) => c[0]).find((a) => a && typeof a.fit === "function") as { fit: ReturnType<typeof vi.fn> }).fit;
+    fit.mockImplementation(() => log.push("fit"));
+    return { ...r, term, log };
+  }
+
+  it("loads the terminal's face, then has xterm measure its cell again, then refits", async () => {
+    const { load, d } = deferredFonts();
+    const { log } = await mount("tf-face");
+    expect(load).toHaveBeenCalledTimes(1);
+    // The face at the terminal's size (the mock keeps only its size).
+    expect(load.mock.calls[0][0]).toMatch(/^13px /);
+    expect(log).toEqual([]);
+    await act(async () => {
+      d.resolve();
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    // The re-measure alone would leave the old rows and columns: the refit
+    // after it is what makes them follow the new cell.
+    expect(log).toEqual(["size 14", "size 13", "fit"]);
+  });
+
+  it("changes nothing and throws nothing when the face fails to load", async () => {
+    const { d } = deferredFonts();
+    const { log } = await mount("tf-reject");
+    await act(async () => {
+      d.reject(new Error("network"));
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(log).toEqual([]);
+  });
+
+  it("does nothing when the pane is gone before the face arrives", async () => {
+    const { d } = deferredFonts();
+    const { log, unmount } = await mount("tf-gone");
+    unmount();
+    await act(async () => {
+      d.resolve();
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(log).toEqual([]);
   });
 
   it("does nothing where the page has no font loading API", async () => {
-    render(<TerminalPane terminalId="tf-none" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
-    await act(async () => { await Promise.resolve(); });
+    const { log } = await mount("tf-none");
+    await act(async () => { await new Promise((res) => setTimeout(res, 0)); });
+    expect(log).toEqual([]);
     expect(xtermHoisted.last!.options.fontSize).toBe(13);
   });
 });

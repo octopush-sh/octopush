@@ -30,6 +30,7 @@ import { isTypedInput } from "../lib/xtermReports";
 import { isMac } from "../lib/platform";
 import { describeSpawnFailure, spawnErrorDetail } from "../lib/spawnFailure";
 import { SETUP_EXIT_OSC, parseSetupExit } from "../lib/setupRun";
+import { remeasureOnFontLoad } from "../lib/xtermFontLoad";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
 import { Button, FOCUS_RING } from "./controls/Button";
@@ -734,29 +735,16 @@ export function TerminalPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId]);
 
-  // The terminal's face is a bundled web font (JetBrains Mono, styles.css).
-  // xterm measures its cell once, when the pane opens, possibly while that
-  // face is still loading, and never again on its own; a cell measured on a
-  // fallback face drifts from the glyphs drawn once the face arrives. So
-  // load the face, then have xterm measure again (a size change is the
-  // public way to make it) and refit. Declared after the effect that creates
-  // the terminal, so the terminal exists when this runs.
+  // The terminal's face is a bundled web font (JetBrains Mono, styles.css):
+  // once it has loaded, xterm measures its cell again and the pane refits
+  // (lib/xtermFontLoad.ts). Declared after the effect that creates the
+  // terminal, so the terminal exists when this runs.
   useEffect(() => {
     const term = termRef.current;
-    const fonts = typeof document === "undefined" ? undefined : document.fonts;
-    if (!term || typeof fonts?.load !== "function") return;
-    let live = true;
-    fonts
-      .load(`${term.options.fontSize}px ${term.options.fontFamily}`)
-      .then(() => {
-        if (!live || termRef.current !== term) return;
-        remeasureCells(term);
-        syncSize();
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
+    if (!term) return;
+    return remeasureOnFontLoad(term, () => {
+      if (termRef.current === term) syncSize();
+    });
   }, [terminalId, syncSize]);
 
   // Refit when shown; take keyboard focus only as the focused pane.
@@ -933,15 +921,6 @@ function SpawnFailed({
       </Button>
     </div>
   );
-}
-
-/** Make xterm measure its cell again, at the size it has. It measures only
- *  when the font size or family changes, so step the size and step it back;
- *  each step re-measures synchronously and the second lands on the real one. */
-export function remeasureCells(term: Pick<Terminal, "options">) {
-  const size = term.options.fontSize ?? 13;
-  term.options.fontSize = size + 1;
-  term.options.fontSize = size;
 }
 
 /** Replay an element's `.octo-fade-in` entrance in place: the class comes
