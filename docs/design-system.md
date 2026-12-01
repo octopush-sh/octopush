@@ -27,6 +27,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
 - *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
+- *PR 10, New mission:* the wizard sheet (§8 "The New mission sheet"): `ModalShell` at 620px with the project chip, the step index and Close in its header, one serif headline per step, the footer on the ground (Continue ink, Begin the mission ceremonial); six choice cards in a radiogroup; the Isolation disclosure replaced by the From, Git and Runs in facts (Read-only and Ships nothing in their place); the share list as switch rows (the toggle pill retired there).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -1277,6 +1278,18 @@ What they share, for any Companion section built after them:
 - **Brass in Run** is the context meter's fill and a link's arrow under the
   pointer. A file path keeps its file name whole (`MidTruncate`, the tail
   pinned to the name).
+
+### The New mission sheet (Atelier, refined, 2026-11-30, #1352)
+
+Spec §3.6, §3.7, §4.6. The wizard sheet pattern, as `MissionCreator` draws it:
+
+- **Frame:** `ModalShell` (`closeOnBackdrop={false}`: like a macOS sheet it never closes on an outside click; `yieldEscape`: an inner menu or popover keeps its Escape), 620px, `panel`, `border`, `rounded-sheet` (14px), `--lift-float`, over `--scrim`. It scrolls inside its body, never past the window (`max-h: 100vh − 48px`).
+- **Header (52px, a `hairline-soft` rule):** the project as a `Chip` with a small verdigris dot, the step index (mono number, sans name; current ivory and `aria-current="step"`, done sage, ahead mute), then Close (`X`, "Close · Esc").
+- **Body:** one serif headline (24px, upright) and one sans line in sage, then the step. Fields are 34px on the ground with the control edge (`border-strong`), brass while focused; labels sans 12.5/500.
+- **Footer (on the ground, a `hairline-soft` rule):** key hints in mono at the left, Back as a quiet button, the one primary at the right: **Continue ↵** (ink) on intermediate steps, the ceremonial CTA (**Begin the mission ⌘↵**) on the last.
+- **Choice cards (§3.7):** one radiogroup with one tab stop; each card on the sheet's ground (`bg`), 10px, `hairline-soft`, `border-strong` on hover; chosen: `brass-dim` edge, `brass-ghost` ground, brass icon. Title sans 13.5/600 with a 15px icon, one line of sage help, the key in a mono corner on `panel-2`.
+- **Facts row:** keyed facts with a chevron (`Fact` + `OptionList`), one popover at a time, rising above. A fact that can't change is a chip (`Read-only`) or a fact whose popover only explains (`Ships nothing`, `wide`).
+- **Switch rows:** inside a `hairline-soft` card with no lift: the mono name over one sans line of help, the `Switch` at the right.
 
 ### Direct mode — canvas patterns
 
