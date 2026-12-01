@@ -62,7 +62,10 @@ describe("PipelineTicket", () => {
     const name = screen.getByText(long);
     expect(name).toHaveClass("min-w-0", "flex-1", "truncate");
     const card = name.closest("button")!;
-    expect(card).toHaveClass("w-[184px]", "overflow-hidden");
+    // A radio in the launcher's crew radiogroup (#1352).
+    expect(card).toHaveAttribute("role", "radio");
+    expect(card).toHaveAttribute("aria-checked", "false");
+    expect(card).toHaveClass("w-[150px]", "overflow-hidden");
     const rows = Array.from(card.children);
     expect(rows.length).toBeGreaterThan(1);
     for (const row of rows) expect(row).toHaveClass("w-full", "min-w-0");
