@@ -24,6 +24,10 @@ export function EmptyProjectState({
   useEffect(() => {
     if (!onDismiss) return;
     const onKey = (e: KeyboardEvent) => {
+      // Another layer took this Escape first (a sheet over this screen,
+      // which calls preventDefault): it is not for us, even when that layer
+      // is already gone by the time this listener runs.
+      if (e.defaultPrevented) return;
       if (e.key === "Escape" && !isModalOpen()) {
         e.preventDefault();
         onDismiss();

@@ -19,6 +19,10 @@ interface Props {
   /** The element that takes keyboard focus on open (a dialog's query input).
    *  Without it, the dialog itself does, unless a child already claimed it. */
   initialFocus?: React.RefObject<HTMLElement | null>;
+  /** Let an inner layer keep an Escape it already handled (it called
+   *  `preventDefault`: a menu or a picker opened from the sheet), so Escape
+   *  closes the innermost thing first and the sheet stays open (spec §5). */
+  yieldEscape?: boolean;
 }
 
 /**
@@ -53,9 +57,12 @@ export function ModalShell({
   topOffset = "pt-[18vh]",
   ariaLabel,
   initialFocus,
+  yieldEscape = false,
 }: Props) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const yieldRef = useRef(yieldEscape);
+  yieldRef.current = yieldEscape;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   // The element to hand focus back to on close. Captured at first render —
   // before React applies any child's `autoFocus` — so it records the real
@@ -67,6 +74,7 @@ export function ModalShell({
     escStack.push(id);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && escStack[escStack.length - 1] === id) {
+        if (yieldRef.current && e.defaultPrevented) return;
         e.preventDefault();
         onCloseRef.current();
       }

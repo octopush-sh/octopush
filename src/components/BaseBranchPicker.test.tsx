@@ -248,3 +248,29 @@ describe("BaseBranchPicker", () => {
     });
   });
 });
+
+describe("BaseBranchPicker · the fact variant (#1352)", () => {
+  it("reads From over the mono branch, with a chevron, and opens the same menu", () => {
+    const onSelect = vi.fn();
+    render(<BaseBranchPicker variant="fact" branches={BRANCHES} value="main" onSelect={onSelect} />);
+    const trigger = screen.getByRole("button", { name: "From: main" });
+    expect(trigger).toHaveAttribute("title", TRIGGER_TITLE);
+    expect(trigger.querySelector(".octo-label")).toHaveTextContent("From");
+    expect(screen.getByText("main")).toHaveClass("font-mono");
+    expect(trigger.querySelectorAll("svg")).toHaveLength(2);
+    expect(trigger.querySelector("svg")).toHaveClass("text-octo-mute");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu", { name: "Choose base branch" })).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(trigger.querySelector("svg")).toHaveClass("text-octo-brass");
+    fireEvent.click(screen.getByRole("menuitem", { name: "feat-x" }));
+    expect(onSelect).toHaveBeenCalledWith("feat-x");
+  });
+
+  it("is a plain fact with no chevron when there are no branches to offer", () => {
+    render(<BaseBranchPicker variant="fact" branches={[]} value={null} onSelect={vi.fn()} />);
+    expect(screen.queryByRole("button")).toBeNull();
+    const group = screen.getByRole("group", { name: "From: default" });
+    expect(group.querySelectorAll("svg")).toHaveLength(1);
+  });
+});

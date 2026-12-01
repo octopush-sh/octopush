@@ -259,3 +259,47 @@ describe("ModalShell — the scrim's blur is motion, so it obeys reduced motion"
     );
   });
 });
+
+describe("ModalShell yieldEscape (#1352)", () => {
+  function Inner({ handled }: { handled: boolean }) {
+    // An inner layer (a menu) that takes Escape in the capture phase.
+    useLayoutEffect(() => {
+      if (!handled) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") e.preventDefault();
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
+    }, [handled]);
+    return <button type="button">inside</button>;
+  }
+
+  it("keeps the sheet open when an inner layer already handled Escape, and closes it otherwise", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <ModalShell onClose={onClose} yieldEscape ariaLabel="Sheet">
+        <Inner handled />
+      </ModalShell>,
+    );
+    fireEvent.keyDown(window, { key: "Escape", cancelable: true });
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(
+      <ModalShell onClose={onClose} yieldEscape ariaLabel="Sheet">
+        <Inner handled={false} />
+      </ModalShell>,
+    );
+    fireEvent.keyDown(window, { key: "Escape", cancelable: true });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("without it, Escape closes even when something else handled it (the default stays)", () => {
+    const onClose = vi.fn();
+    render(
+      <ModalShell onClose={onClose} ariaLabel="Dialog">
+        <Inner handled />
+      </ModalShell>,
+    );
+    fireEvent.keyDown(window, { key: "Escape", cancelable: true });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

@@ -2977,24 +2977,23 @@ function App() {
                     setCreatorGroupId(null);
                   }}
                 >
-                <div className="absolute inset-0 z-50 bg-octo-bg octo-fade-in">
-                  <MissionCreator
-                    projectId={targetProject.id}
-                    projectPath={targetProject.path}
-                    projectJiraKey={targetProject.jiraProjectKey}
-                    groupId={creatorGroupId}
-                    onCreated={() => {
-                      setShowCreator(false);
-                      setCreatorProjectId(null);
-                      setCreatorGroupId(null);
-                    }}
-                    onCancel={() => {
-                      setShowCreator(false);
-                      setCreatorProjectId(null);
-                      setCreatorGroupId(null);
-                    }}
-                  />
-                </div>
+                {/* A sheet over the window (#1352): it brings its own scrim. */}
+                <MissionCreator
+                  projectId={targetProject.id}
+                  projectPath={targetProject.path}
+                  projectJiraKey={targetProject.jiraProjectKey}
+                  groupId={creatorGroupId}
+                  onCreated={() => {
+                    setShowCreator(false);
+                    setCreatorProjectId(null);
+                    setCreatorGroupId(null);
+                  }}
+                  onCancel={() => {
+                    setShowCreator(false);
+                    setCreatorProjectId(null);
+                    setCreatorGroupId(null);
+                  }}
+                />
                 </ErrorBoundary>
               ) : null;
             })()}
@@ -3016,19 +3015,19 @@ function App() {
             {!activeWorkspace && !hasStaleActiveState && (
               <div className="absolute inset-0 z-40 bg-octo-bg octo-fade-in">
                 <ErrorBoundary surface="New mission">
-                {showInlineCreator ? (
+                <EmptyProjectState
+                  projectName={project.name}
+                  onCreateWorkspace={() => setShowInlineCreator(true)}
+                  onDismiss={dismissTarget ? handleDismissEmptyState : undefined}
+                  dismissWorkspaceName={dismissTarget?.workspace.name}
+                />
+                {/* The New mission sheet opens over the empty state (#1352). */}
+                {showInlineCreator && (
                   <MissionCreator
                     projectId={project.id}
                     projectPath={project.path}
                     onCreated={() => setShowInlineCreator(false)}
                     onCancel={() => setShowInlineCreator(false)}
-                  />
-                ) : (
-                  <EmptyProjectState
-                    projectName={project.name}
-                    onCreateWorkspace={() => setShowInlineCreator(true)}
-                    onDismiss={dismissTarget ? handleDismissEmptyState : undefined}
-                    dismissWorkspaceName={dismissTarget?.workspace.name}
                   />
                 )}
                 </ErrorBoundary>
@@ -3784,23 +3783,22 @@ function App() {
         const targetProject = getProjectById(creatorForTicket.projectId);
         return targetProject ? (
           <ErrorBoundary surface="New mission" variant="overlay" onDismiss={() => setCreatorForTicket(null)}>
-          <div className="absolute inset-0 z-50 bg-octo-bg octo-fade-in">
-            {/* The `key` forces a remount when the ticket-driven creator
-             *  opens for a different ticket — `useState(initialTask)` only
-             *  reads at mount, so without this prop a back-to-back flow on
-             *  two tickets would keep the first ticket's pre-fill. */}
-            <MissionCreator
-              key={creatorForTicket.linkIssueKeyOnCreate}
-              projectId={targetProject.id}
-              projectPath={targetProject.path}
-              projectJiraKey={targetProject.jiraProjectKey}
-              initialTask={creatorForTicket.initialTask}
-              linkIssueKeyOnCreate={creatorForTicket.linkIssueKeyOnCreate}
-              initialIntent={creatorForTicket.initialIntent}
-              onCreated={() => setCreatorForTicket(null)}
-              onCancel={() => setCreatorForTicket(null)}
-            />
-          </div>
+          {/* The `key` forces a remount when the ticket-driven creator
+           *  opens for a different ticket — `useState(initialTask)` only
+           *  reads at mount, so without this prop a back-to-back flow on
+           *  two tickets would keep the first ticket's pre-fill. A sheet
+           *  over the window (#1352): it brings its own scrim. */}
+          <MissionCreator
+            key={creatorForTicket.linkIssueKeyOnCreate}
+            projectId={targetProject.id}
+            projectPath={targetProject.path}
+            projectJiraKey={targetProject.jiraProjectKey}
+            initialTask={creatorForTicket.initialTask}
+            linkIssueKeyOnCreate={creatorForTicket.linkIssueKeyOnCreate}
+            initialIntent={creatorForTicket.initialIntent}
+            onCreated={() => setCreatorForTicket(null)}
+            onCancel={() => setCreatorForTicket(null)}
+          />
           </ErrorBoundary>
         ) : null;
       })()}
