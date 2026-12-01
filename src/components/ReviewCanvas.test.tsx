@@ -467,6 +467,22 @@ describe("ReviewCanvas Why? drawer", () => {
     expect(screen.queryByTestId("review-why-drawer")).toBeNull();
   });
 
+  it("the Why? drawer leaves an Escape another surface already took (#1352 review)", async () => {
+    renderCanvas();
+    const whyBtn = await waitFor(() => screen.getByRole("button", { name: /why this change/i }));
+    fireEvent.click(whyBtn);
+    await screen.findByTestId("review-why-drawer");
+    // The narrow navigator's drawer folds on this Escape and prevents it.
+    const taken = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    taken.preventDefault();
+    act(() => {
+      window.dispatchEvent(taken);
+    });
+    expect(screen.getByTestId("review-why-drawer")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
   // Review of #1381: the drawer outlived its hunk. Its state stayed set after
   // the file left the diff or the view changed, so Escape stopped reaching
   // More and the review pass, and the drawer came back unasked.
