@@ -35,6 +35,7 @@ import { isTypedInput } from "../lib/xtermReports";
 import { isMac } from "../lib/platform";
 import { describeSpawnFailure, spawnErrorDetail } from "../lib/spawnFailure";
 import { SETUP_EXIT_OSC, parseSetupExit } from "../lib/setupRun";
+import { remeasureOnFontLoad } from "../lib/xtermFontLoad";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
 import { Button, FOCUS_RING } from "./controls/Button";
@@ -838,6 +839,25 @@ export function TerminalPane({
     // workspacePath + label intentionally not in deps: only used at spawn time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId]);
+
+  // The terminal's face is a bundled web font (JetBrains Mono, styles.css):
+  // once it has loaded, the options taken from the face are applied again
+  // (the line height is converted with the face's own height, which a pane
+  // opened before the face arrived measured on a fallback), xterm measures
+  // its cell again and the pane refits (lib/xtermFontLoad.ts). Declared after
+  // the effect that creates the terminal, so the terminal exists when this
+  // runs.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    return remeasureOnFontLoad(
+      term,
+      () => {
+        if (termRef.current === term) syncSize();
+      },
+      { apply: () => Object.assign(term.options, prefOptions(useTerminalPrefs.getState(), fontSizeRef.current)) },
+    );
+  }, [terminalId, syncSize]);
 
   // Refit when shown; take keyboard focus only as the focused pane.
   const takesFocus = shown && focused;
