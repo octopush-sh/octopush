@@ -225,14 +225,35 @@ describe("WindowBar (#1352)", () => {
   it("centres the switcher while the left track keeps its floor, then moves it off centre (#1354 review)", async () => {
     const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
     expect(css).toMatch(/\.octo-bar-grid\s*\{[^}]*grid-template-columns:\s*minmax\(var\(--bar-left-floor\),\s*1fr\)\s+auto\s+minmax\(0,\s*1fr\)/);
-    expect(css).toMatch(/--bar-left-floor:\s*464px;/);
-    // The project goes first (the status bar names it), below 1600px.
+    // A fallback floor until the bar measures the real one (lib/barFloor.ts).
+    expect(css).toMatch(/--bar-left-floor:\s*\d+px;/);
+    // The project and the ticket key go first (the status bar names the
+    // project; the chip keeps its icon, the key its name and title), at 1599px.
     const rung = css.match(/@container octo-bar \(max-width: 1599px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
     expect(rung).toMatch(/\.octo-bar-project\s*\{[^}]*max-width:\s*0/);
+    expect(rung).toMatch(/\.octo-bar-ticket-key\s*\{[^}]*max-width:\s*0/);
     // The popover's bridge is the real 14px gap, never the row above it.
     expect(css).toMatch(/\.octo-prov-pop::before\s*\{[^}]*top:\s*-14px;\s*height:\s*14px/);
-    // The branch fact never goes under its icon's box.
-    expect(css).toMatch(/\.octo-prov\s*\{[^}]*min-width:\s*32px/);
+    // The branch fact never goes under its icon's box, and a kept value adds
+    // its readable minimum, so it is never a stub.
+    expect(css).toMatch(/--bar-fact-min:\s*32px;/);
+    expect(css).toMatch(/\.octo-prov\s*\{[^}]*min-width:\s*calc\(var\(--bar-fact-min\)\s*\+\s*var\(--bar-branch-need,\s*0px\)\)/);
+  });
+
+  it("sheds each optional atom when the measured room says so, its gap with it", async () => {
+    const css = (await readStylesCss()).replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const [flag, sel] of [
+      ["project", "\\.octo-bar-rung\\.octo-bar-project"],
+      ["ticket", "\\.octo-bar-rung\\.octo-bar-ticket-key"],
+      ["meta", "\\.octo-bar-rung\\.octo-bar-rung-1439"],
+      ["branch", "\\.octo-bar-branch"],
+    ]) {
+      expect(css).toMatch(new RegExp(`\\.octo-bar-grid\\[data-shed-${flag}\\] ${sel}[^{]*\\{[^}]*max-width:\\s*0[^}]*visibility:\\s*hidden`));
+    }
+    // A rung inside a chip eats the gap before it, so the measured floor is
+    // exact and the chip closes up.
+    expect(css).toMatch(/\.octo-bar-ticket-key, \.octo-bar-pr-number\s*\{\s*--rung-gap:\s*4px;/);
+    expect(css).toMatch(/\.octo-bar-unstaged\s*\{\s*--rung-gap:\s*6px;/);
   });
 
   it("sheds on the spec's ladder: the tail and the PR number, the branch value, then the mode labels", async () => {
