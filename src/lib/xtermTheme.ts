@@ -132,9 +132,10 @@ export interface OtherGroundPalette {
  * to clear AA (4.5:1) on this theme's ground — which a theme's own inks never
  * do there. A theme whose own text pair is under 7:1 (Solarized Dark, the one
  * theme already exempt from AA) can't hold distinct hues at 4.5:1, so its
- * inks are solved to 3:1 instead and keep their hue. The cursor, a control
- * rather than text, is solved to 3:1 (WCAG 1.4.11). Pure, so it is tested
- * across all eight themes.
+ * inks are solved to 3:1 instead and keep their hue. The text on the
+ * selection wash clears the same target (contrast.test.ts). The cursor, a
+ * control rather than text, is solved to 3:1 (WCAG 1.4.11). Pure, so it is
+ * tested across all eight themes.
  */
 export function otherGroundPalette(ground: string, ink: string): OtherGroundPalette {
   const light = !isDarkBackground(ground);

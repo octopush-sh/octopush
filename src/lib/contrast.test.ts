@@ -493,7 +493,10 @@ describe("the terminal's ANSI inks on both grounds (Atelier, refined, #1352, spe
     return t;
   });
   // theme.rs's own exemption: Solarized's palette can't clear AA by design.
-  const NOT_AA_CAPABLE = ["solarized-dark"];
+  // Read from theme.rs, so the exemption here is never wider than there.
+  const NOT_AA_CAPABLE = JSON.parse(
+    themeRs.match(/const NOT_AA_CAPABLE: \[&str; \d+\] = (\[[^\]]*\]);/)![1],
+  ) as string[];
   const ratio = (a: string, b: string) => contrastRatio(hexToRgb(a)!, hexToRgb(b)!);
   const ANSI = ["red", "green", "yellow", "blue", "magenta", "dim", "faint"] as const;
 
@@ -503,36 +506,66 @@ describe("the terminal's ANSI inks on both grounds (Atelier, refined, #1352, spe
     ]);
   });
 
-  it("clears AA for every ANSI ink on the theme's own ground", () => {
-    // What getXtermTheme("theme") paints: the theme's inks on terminal_bg,
-    // with the state hues for its side (themeStore.stateInks).
-    for (const t of themes) {
-      if (NOT_AA_CAPABLE.includes(t.name)) continue;
-      const st = stateInks(isDarkBackground(t.terminalBg));
-      const inks = {
+  /** What getXtermTheme("theme") paints: the theme's own inks on
+   *  terminal_bg, the state hues for its side (themeStore.stateInks), the
+   *  accent as the cursor and panel_2 under a selection. */
+  const themeGround = (t: Record<string, string>) => {
+    const st = stateInks(isDarkBackground(t.terminalBg));
+    return {
+      ansi: {
         foreground: t.text, red: t.danger, green: t.success, yellow: t.warning,
         blue: st.stateBlue, magenta: st.statePurple, white: t.textDim, brightBlack: t.textMuted,
-      };
-      for (const [k, ink] of Object.entries(inks)) {
+      },
+      cursor: t.accent,
+      selection: t.panel2,
+    };
+  };
+
+  it("exempts exactly the themes theme.rs exempts: Solarized Dark", () => {
+    expect(NOT_AA_CAPABLE).toEqual(["solarized-dark"]);
+  });
+
+  it("on the theme's own ground: every ANSI ink and the text on a selection clear 4.5:1, the cursor 3:1", () => {
+    for (const t of themes) {
+      if (NOT_AA_CAPABLE.includes(t.name)) continue;
+      const g = themeGround(t);
+      for (const [k, ink] of Object.entries(g.ansi)) {
         expect(ratio(ink, t.terminalBg), `${t.name} ${k} on its own ground`).toBeGreaterThanOrEqual(4.5);
       }
+      expect(ratio(g.cursor, t.terminalBg), `${t.name} cursor on its own ground`).toBeGreaterThanOrEqual(3);
+      expect(ratio(t.text, g.selection), `${t.name} text on a selection`).toBeGreaterThanOrEqual(4.5);
     }
   });
 
-  it("clears AA for every ANSI ink on the other ground, and the cursor 3:1", () => {
+  it("on its own ground Solarized keeps its own inks, under AA as theme.rs allows: its text_muted is 2.79:1", () => {
+    // The theme ground paints the theme as it is; nothing is solved there.
+    // What Solarized does hold: its text pair, and 3:1 for the cursor and
+    // the text on a selection.
+    const sol = themes.find((t) => t.name === "solarized-dark")!;
+    const g = themeGround(sol);
+    expect(ratio(sol.text, sol.terminalBg)).toBeGreaterThanOrEqual(4.5);
+    expect(ratio(g.cursor, sol.terminalBg)).toBeGreaterThanOrEqual(3);
+    expect(ratio(sol.text, g.selection)).toBeGreaterThanOrEqual(3);
+    const lowest = Math.min(...Object.values(g.ansi).map((ink) => ratio(ink, sol.terminalBg)));
+    expect(lowest).toBe(ratio(sol.textMuted, sol.terminalBg));
+    expect(lowest).toBeCloseTo(2.79, 2);
+  });
+
+  it("on the other ground: every ANSI ink and the text on a selection clear the target (4.5:1, Solarized 3:1), the cursor 3:1", () => {
     for (const t of themes) {
       const p = otherGroundPalette(t.text, t.bg);
       expect(p.background, t.name).toBe(t.text);
       expect(p.foreground, t.name).toBe(t.bg);
       // The text pair is the theme's strongest, Solarized's included (4.75:1).
       expect(ratio(p.foreground, p.background), `${t.name} foreground`).toBeGreaterThanOrEqual(4.5);
-      if (!NOT_AA_CAPABLE.includes(t.name)) expect(p.target, t.name).toBe(OTHER_GROUND_INK_TARGET);
+      expect(p.target, t.name).toBe(NOT_AA_CAPABLE.includes(t.name) ? 3 : OTHER_GROUND_INK_TARGET);
       for (const k of ANSI) {
         expect(ratio(p[k], p.background), `${t.name} ${k} on the other ground`).toBeGreaterThanOrEqual(p.target);
       }
       expect(ratio(p.cursor, p.background), `${t.name} cursor`).toBeGreaterThanOrEqual(3);
-      // Selection and the scrollbar are washes that still read as the ground.
-      expect(ratio(p.foreground, p.selection), `${t.name} text on a selection`).toBeGreaterThan(ratio(p.foreground, p.background) / 2);
+      // The selection is a wash of the ink over the ground; the text on it
+      // clears the same target as the ANSI inks.
+      expect(ratio(p.foreground, p.selection), `${t.name} text on a selection`).toBeGreaterThanOrEqual(p.target);
     }
   });
 
