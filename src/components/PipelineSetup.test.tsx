@@ -102,7 +102,8 @@ describe("PipelineSetup crews from the repo", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
     expect(await screen.findByText("Repo relay")).toBeInTheDocument();
     expect(repoCrewsMock).toHaveBeenCalledWith("/tmp/w1");
-    expect(screen.getByText("from this repo")).toBeInTheDocument();
+    // A label in the label voice (#1352): sans, uppercase by CSS.
+    expect(screen.getByText("From this repo")).toHaveClass("octo-label");
     expect(screen.getByText("This isn't JSON")).toBeInTheDocument();
     // Only the valid file can be forked, and forking only opens the review.
     const forks = screen.getAllByRole("button", { name: "Fork into my library" });
@@ -120,7 +121,7 @@ describe("PipelineSetup crews from the repo", () => {
   it("hides the group when the repo has no crews", async () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
     await waitFor(() => expect(repoCrewsMock).toHaveBeenCalled());
-    expect(screen.queryByText("from this repo")).not.toBeInTheDocument();
+    expect(screen.queryByText("From this repo")).not.toBeInTheDocument();
   });
 });
 
@@ -829,5 +830,82 @@ describe("PipelineSetup on a connection's lineup (#1319)", () => {
     await waitFor(() => expect(screen.queryByText(/as your connection does/)).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalledWith("p1", "t", [], null);
+  });
+});
+
+describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
+  function setOnline(on: boolean) {
+    Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => on });
+  }
+  const render0 = (task = "build it", onBegin = vi.fn()) =>
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask={task} onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+
+  it("puts the brief's bar in one card: Ship an issue, At most, then the ceremonial Begin", () => {
+    render0();
+    const card = document.querySelector('[data-tour="direct-launcher-brief"]') as HTMLElement;
+    expect(card.className).toContain("rounded-card");
+    const ship = screen.getByRole("button", { name: "Ship a GitHub issue" });
+    const atMost = screen.getByRole("button", { name: "At most: no budget" });
+    const begin = screen.getByRole("button", { name: "Begin the run" });
+    for (const el of [ship, atMost, begin]) expect(card).toContainElement(el);
+    expect(begin).toHaveAttribute("data-variant", "ceremonial");
+    expect(begin).toHaveTextContent("⌘↵");
+    expect(screen.getByLabelText("The brief")).toHaveAttribute("placeholder", "What should the crew take on?  @ file · / skill");
+  });
+
+  it("says why Begin can't be used yet, in its title", () => {
+    render0("");
+    const begin = screen.getByRole("button", { name: "Begin the run" });
+    expect(begin).toHaveAttribute("aria-disabled", "true");
+    expect(begin).toHaveAttribute("title", "Write the brief first");
+  });
+
+  it("sets the notes between the brief card and Crew", async () => {
+    codexTrustMock.mockResolvedValue(null);
+    entitlementState.usage = { used: 4, limit: 25 };
+    render0();
+    const crew = screen.getByText("Crew");
+    expect(crew).toHaveClass("octo-label");
+    const card = document.querySelector('[data-tour="direct-launcher-brief"]') as HTMLElement;
+    expect(card.compareDocumentPosition(crew) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText("21 runs left this month")).toHaveAttribute("data-tour", "direct-launcher-runs-left");
+  });
+
+  it("is a radiogroup of tickets: the arrows move without choosing, Enter chooses", () => {
+    storeState.pipelines = [PIPE, PERF];
+    render0();
+    const group = screen.getByRole("radiogroup", { name: "Crew" });
+    const [ff, perf] = Array.from(group.querySelectorAll<HTMLElement>('[role="radio"]'));
+    expect(ff).toHaveAttribute("aria-checked", "true");
+    expect(ff).toHaveAttribute("tabindex", "0");
+    expect(perf).toHaveAttribute("tabindex", "-1");
+    ff.focus();
+    fireEvent.keyDown(ff, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(perf);
+    expect(perf).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(perf);
+    expect(perf).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("offline, says what still works and holds Begin back only for a crew that needs the network", () => {
+    setOnline(false);
+    try {
+      const { unmount } = render0();
+      expect(screen.getByText("You're offline. A crew on cloud models can't start; one on Claude Code or a local model can.")).toBeVisible();
+      const begin = screen.getByRole("button", { name: "Begin the run" });
+      expect(begin).toHaveAttribute("aria-disabled", "true");
+      expect(begin).toHaveAttribute("title", "Offline: pick a crew that runs on Claude Code or a local model");
+      unmount();
+      // A crew of Claude Code stages can still begin.
+      storeState.pipelines = [{ ...PIPE, stages: PIPE.stages.map((s) => ({ ...s, substrate: "cli" })) }];
+      const onBegin = vi.fn();
+      render0("build it", onBegin);
+      const begin2 = screen.getByRole("button", { name: "Begin the run" });
+      expect(begin2).not.toHaveAttribute("aria-disabled");
+      fireEvent.click(begin2);
+      expect(onBegin).toHaveBeenCalled();
+    } finally {
+      setOnline(true);
+    }
   });
 });
