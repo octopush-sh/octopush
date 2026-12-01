@@ -362,11 +362,6 @@
   to   { opacity: 1; }
 }
 
-@keyframes keyfade-key {
-  from { opacity: 0; transform: translateY(6px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
 @keyframes keyfade-body {
   from { opacity: 0; }
   to   { opacity: 1; }
@@ -477,11 +472,6 @@
 /* Utility classes that wire keyframes to Phase 1 ease/dur variables. */
 .animate-keyfade-eyebrow {
   animation: keyfade-eyebrow 180ms ease-out forwards;
-  opacity: 0;
-}
-
-.animate-keyfade-key {
-  animation: keyfade-key var(--dur-standard) ease-out 80ms forwards;
   opacity: 0;
 }
 
