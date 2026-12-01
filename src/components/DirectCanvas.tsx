@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Ban, CircleStop, Maximize2, Pause } from "lucide-react";
 import { useRunsStore } from "../stores/runsStore";
 import { usePipelineStore } from "../stores/pipelineStore";
-import { labelForRole } from "../lib/stageMeta";
 import { beaconAnchor } from "../lib/beacon";
 import { DIRECT_CARD, iconButtonClass } from "../lib/directStyles";
 import { PipelineSetup } from "./PipelineSetup";
@@ -182,14 +181,15 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
     // A budget-parked stage (never started) offers no send-back — it has produced
     // nothing to send. Approve overrides the budget once; Reject re-parks.
     const gate = sendBackGate(blockedStage, stages);
-    const loopTargetRole: string | null = gate ? labelForRole(gate.target.role) : null;
+    // Stages are named by their own titles, so two of one role read apart.
+    const loopTargetRole: string | null = gate ? stageTitle(gate.target) : null;
     const loopState: { iteration: number; max: number } | null = gate ? { iteration: gate.iteration, max: gate.max } : null;
 
     // Where an approve with comments hands them (#957).
     const followers = blockedStage ? nextStages(stages, blockedStage) : [];
     const nextLabel =
       followers.length === 0 ? null
-      : followers.length === 1 ? labelForRole(followers[0].role)
+      : followers.length === 1 ? stageTitle(followers[0])
       : `${followers.length} stages`;
 
     // A First build before any stage started (#1318, spec moment 5a): while

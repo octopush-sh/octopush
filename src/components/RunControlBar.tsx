@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Ban, RotateCcw, ChevronRight, Hourglass } from "lucide-react";
 import type { Run, RunStage } from "../lib/ipc";
 import { isTerminalRun, isTransientHalt } from "../lib/runStatus";
-import { labelForRole, stageTitle } from "../lib/stageMeta";
+import { stageTitle } from "../lib/stageMeta";
 import {
   budgetLeft,
   budgetSpentLine,
@@ -579,12 +579,16 @@ function FirstBuildHaltBar({
     ? `${formatUsd(run.costUsd)} of ${formatUsd(run.budgetUsd)} spent`
     : `${formatUsd(run.costUsd)} spent`;
   return (
-    <div data-tour="first-build-halt" className={DECISION_CARD} role="alert">
-      <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
-      <p className="m-0 mt-1.5 text-[13px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
-      <p className="m-0 mt-1 truncate font-mono text-[11px] text-octo-sage" title={blockedStage.error ?? undefined}>
-        {firstLine(blockedStage.error)}
-      </p>
+    <div data-tour="first-build-halt" className={DECISION_CARD}>
+      {/* The live region is what happened, never the controls under it: an
+          alert is assertive and atomic, so it re-reads whole on any change. */}
+      <div role="alert">
+        <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+        <p className="m-0 mt-1.5 text-[13px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
+        <p className="m-0 mt-1 truncate font-mono text-[11px] text-octo-sage" title={blockedStage.error ?? undefined}>
+          {firstLine(blockedStage.error)}
+        </p>
+      </div>
       <p className="m-0 mt-0.5 font-mono text-[11px] text-octo-mute">
         <span className="octo-tabular">{spent}</span>
         {files && <> · {files}</>}
@@ -762,7 +766,7 @@ function PlanWaitBar({
       <div className={DECISION_ROW}>
         <StateLabel tone="warning" icon={Hourglass}>plan limit</StateLabel>
         <span className={DECISION_TEXT} title={why}>
-          <b className="font-semibold text-octo-ivory">{labelForRole(blockedStage.role)}</b> {planWaitSentence(run, Date.now())}
+          <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> {planWaitSentence(run, Date.now())}
         </span>
         <span className={DECISION_ACTIONS}>
           <Button variant="quiet" onClick={requestAbort}>
@@ -873,10 +877,12 @@ function DecisionBar({
   const approving = useRunsStore((s) => !!s.approvingGates?.[`${blockedStage.runId}:${blockedStage.id}`]);
   const them = comments.length === 1 ? "it" : "them";
   const pulse = beacon ? "octo-stage-pulse" : "";
-  const name = <b className="font-semibold text-octo-ivory">{labelForRole(blockedStage.role)}</b>;
+  // The stage's own title (its custom name, else its role): two stages of
+  // one role must read apart ("Implement holds the gate" twice says nothing).
+  const name = <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>;
 
   return (
-    <div className={DECISION_CARD} role={failed && !transient ? "alert" : undefined}>
+    <div className={DECISION_CARD}>
       {loopState !== null && (
         <div className="mb-2 flex h-4 items-center gap-1.5">
           {atCap ? (
@@ -897,9 +903,14 @@ function DecisionBar({
             /* ── Option A: failed-stage halt ── */
             <div className="flex flex-col gap-2">
               <div className={DECISION_ROW}>
-                <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
-                <span className={DECISION_TEXT} title={blockedStage.error ?? undefined} data-tour="direct-halt-cause">
-                  {name} {cause.title}
+                {/* The live region is the label and the sentence only: the
+                    turn stepper relabels Re-run · N turns on every step, and
+                    an alert would re-read the whole card each time. */}
+                <span role="alert" className="flex min-w-0 flex-1 items-center gap-3">
+                  <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+                  <span className={DECISION_TEXT} title={blockedStage.error ?? undefined} data-tour="direct-halt-cause">
+                    {name} {cause.title}
+                  </span>
                 </span>
                 <span className={DECISION_ACTIONS}>
                   <Button variant="quiet" onClick={requestAbort}>
@@ -980,7 +991,7 @@ function DecisionBar({
                 <ModalShell onClose={() => setConfirmDiscard(false)} closeOnBackdrop={false} ariaLabel="Confirm discard"
                   panelClassName={`${DIRECT_SHEET} w-[420px]`}>
                   <p className="m-0 font-serif text-[20px] leading-tight text-octo-ivory">Discard this stage&apos;s changes?</p>
-                  <p className="mt-2 text-[13px] text-octo-sage">This discards the changes from <b className="font-semibold text-octo-ivory">{labelForRole(blockedStage.role)}</b>&apos;s latest attempt and reverts the worktree to the last good state. Earlier stages&apos; work is preserved. This cannot be undone.</p>
+                  <p className="mt-2 text-[13px] text-octo-sage">This discards the changes from <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>&apos;s latest attempt and reverts the worktree to the last good state. Earlier stages&apos; work is preserved. This cannot be undone.</p>
                   <div className="mt-4 flex justify-end gap-1.5">
                     <Button variant="quiet" onClick={() => setConfirmDiscard(false)}>Cancel</Button>
                     <button type="button" onClick={() => { setConfirmDiscard(false); onDiscard(); }} className={toneButtonClass("rouge")}>Discard changes</button>

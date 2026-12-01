@@ -51,6 +51,10 @@ describe("RunControlBar · First build (#1318)", () => {
     render(<RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} firstBuild={fb} {...h} />);
     expect(screen.getByText("stage halted")).toBeInTheDocument();
     expect(screen.getByText("The build stopped at Scaffold.")).toBeInTheDocument();
+    // The live region is what happened, not the controls under it.
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("The build stopped at Scaffold.");
+    expect(alert.querySelectorAll("button")).toHaveLength(0);
     expect(screen.getByText("npm init exited 1 · EACCES: permission denied")).toBeInTheDocument();
     expect(screen.getByText("$0.18 of $2.00 spent")).toBeInTheDocument();
     expect(screen.getByText(/3 files exist/)).toBeInTheDocument();

@@ -23,7 +23,7 @@ import { CommentableDocument } from "./comments/CommentableDocument";
 import { useGateComments, useGateCommentsStore } from "../stores/gateCommentsStore";
 import { tourId } from "../lib/tour/ids";
 import { gateKey } from "../lib/gateComments";
-import { DIRECT_FIELD, DIRECT_SHEET, iconButtonClass } from "../lib/directStyles";
+import { DIRECT_FIELD, DIRECT_SHEET, gateMarkClass, iconButtonClass } from "../lib/directStyles";
 
 const EMPTY_ENTRIES: LiveEntry[] = [];
 
@@ -190,7 +190,8 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
 
   async function saveEdit() {
     const action = editRerunsStage ? onRerunFromStage : onUpdateStage;
-    if (!stage || !action) return;
+    // Not only the button's guard: never a second save while one runs.
+    if (saving || !stage || !action) return;
     setSaving(true);
     setEditError(null);
     const patch: RunStagePatch = {
@@ -440,7 +441,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
           <span className="flex shrink-0 items-center gap-0.5">
             {gateTogglable && (
               <label className="mr-1 flex cursor-pointer items-center gap-1.5 text-[12px] text-octo-sage" data-tour="direct-focus-gate">
-                <span className="font-mono text-[12px] leading-none text-octo-brass" aria-hidden>
+                <span className={gateMarkClass(stage.checkpoint)} aria-hidden>
                   ⟜
                 </span>
                 Gate
@@ -688,7 +689,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
             )}
             {editRerunsStage && (
               <label className="flex cursor-pointer items-center gap-1.5 text-[12.5px] text-octo-sage">
-                <span className="font-mono text-[12px] leading-none text-octo-brass" aria-hidden>
+                <span className={gateMarkClass(draftCheckpoint)} aria-hidden>
                   ⟜
                 </span>
                 Gate

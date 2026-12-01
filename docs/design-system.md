@@ -209,11 +209,11 @@ Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment
 ### Switch (Atelier, refined, #1352 PR 8 and PR 12)
 ```tsx
 <label className="flex items-center gap-1.5 text-[12.5px] text-octo-sage">
-  <span aria-hidden className="font-mono text-octo-brass">⟜</span> Gate
+  <span aria-hidden className={gateMarkClass(gated)}>⟜</span> Gate
   <Switch checked={gated} onChange={setGated} ariaLabel="Approval gate" />
 </label>
 ```
-An on/off control with no text of its own, 30×18 (the prototype's `.switch`; one component, `Switch` in `src/components/settings/shared.tsx`, which the Settings PR made and Direct reuses). Off: a `border-strong` edge (the control's boundary, 3:1), a sage knob. On: a brass-dim edge on brass-ghost and a brass knob, the one brass detail, because an "on" switch is the chosen thing. The knob slides on `--ease-octo`; reduced motion makes it instant. Its label is text beside it (wrap both in a `<label>`) and `ariaLabel` names it. It replaces the retired `TogglePill` (a mono caps chip that filled with brass): the Direct gate toggles and the builder's approval gate since PR 8, the mission wizard's sharing list in its PR. (The sweep can move it to `controls/` with the other primitives.)
+An on/off control with no text of its own, 30×18 (the prototype's `.switch`; one component, `Switch` in `src/components/settings/shared.tsx`, which the Settings PR made and Direct reuses). Off: a `border-strong` edge (the control's boundary, 3:1), a sage knob. On: a brass-dim edge on brass-ghost and a brass knob, the one brass detail, because an "on" switch is the chosen thing. The knob slides on `--ease-octo`; reduced motion makes it instant. Its label is text beside it (wrap both in a `<label>`) and `ariaLabel` names it. Beside a gate switch the `⟜` is brass only while the gate is on and mute while it is off (`gateMarkClass` in `lib/directStyles.ts`), so an ungated stage never shows a gate mark in brass. It replaces the retired `TogglePill` (a mono caps chip that filled with brass): the Direct gate toggles and the builder's approval gate since PR 8, the mission wizard's sharing list in its PR. (The sweep can move it to `controls/` with the other primitives.)
 
 **Choice chips** (a stage's tools and MCP servers in the builder, `CHOICE_CHIP` in `lib/directStyles.ts`): several choices that can each be on, each a 6px chip in mono 11 with `role="switch"`. Off: a `border-strong` edge and mute ink. On: a brass-dim edge on brass-ghost with ivory ink, the chosen-thing pattern of a choice card. Never mono caps, never brass ink.
 

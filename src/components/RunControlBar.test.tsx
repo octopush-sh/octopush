@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { RunControlBar } from "./RunControlBar";
 import type { Run, RunStage } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
@@ -551,5 +551,41 @@ describe("RunControlBar — the decision card (Atelier, refined, #1352 PR 8)", (
     render(<RunControlBar run={run("completed")} blockedStage={null} loopTargetRole={null} loopState={null} {...h} />);
     expect(variant(/Run it again/)).toBe("ghost");
     expect(screen.getByText("completed")).toHaveClass("octo-label", "text-octo-verdigris");
+  });
+
+  it("a halt's live region is its label and sentence only: the turn stepper and the actions sit outside it", () => {
+    const h = handlers();
+    render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ status: "failed", error: "compile error: missing semicolon" })}
+        loopTargetRole={null} loopState={null} {...h} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /why this halted/i }));
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    const alert = alerts[0];
+    expect(alert).toHaveTextContent("stage halted");
+    expect(alert).toHaveTextContent(/compile error|halted/);
+    // The stepper relabels the primary on every step: never inside the alert.
+    const stepper = screen.getByLabelText("Turn budget");
+    expect(alert.contains(stepper)).toBe(false);
+    expect(within(alert).queryAllByRole("button")).toHaveLength(0);
+    fireEvent.click(within(stepper).getByLabelText("Increase"));
+    expect(screen.getByRole("button", { name: /^Re-run · 55 turns$/ })).toBeInTheDocument();
+    expect(alert.contains(screen.getByRole("button", { name: /^Re-run · 55 turns$/ }))).toBe(false);
+  });
+
+  it("a gate is no alert at all", () => {
+    const h = handlers();
+    render(<RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} {...h} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("names the stage by its own title, so two stages of one role read apart", () => {
+    const h = handlers();
+    render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ role: "implement", customName: "Wire the totals" })}
+        loopTargetRole={null} loopState={null} {...h} />,
+    );
+    expect(screen.getByText("Wire the totals", { selector: "b" }).parentElement).toHaveTextContent("Wire the totals holds the gate.");
   });
 });

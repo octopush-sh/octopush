@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 
@@ -835,6 +835,27 @@ describe("StageFocus — Atelier, refined (#1352 PR 8)", () => {
     expect(sw.textContent).toBe("");
     expect(sw.closest("label")).toHaveTextContent("⟜Gate");
     expect(sw.className).not.toMatch(/uppercase|tracking/);
+  });
+
+  it("draws the gate mark in brass only while the gate is on (mute while off)", () => {
+    const { rerender } = render(
+      <StageFocus stage={{ ...pendingStage, checkpoint: false }} workspacePath="/tmp" run={runningRun} onUpdateStage={vi.fn()} />,
+    );
+    const mark = () => screen.getByText("⟜");
+    expect(mark()).toHaveClass("text-octo-mute");
+    expect(mark()).not.toHaveClass("text-octo-brass");
+    rerender(<StageFocus stage={{ ...pendingStage, checkpoint: true }} workspacePath="/tmp" run={runningRun} onUpdateStage={vi.fn()} />);
+    expect(mark()).toHaveClass("text-octo-brass");
+  });
+
+  it("the edit sheet's gate mark follows its switch", () => {
+    render(<StageFocus stage={{ ...doneStage, checkpoint: false }} workspacePath="/tmp" run={pausedRun} onRerunFromStage={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit & re-run stage" }));
+    const sheet = screen.getByRole("switch", { name: /approval gate/i }).closest("label")!;
+    const mark = within(sheet).getByText("⟜");
+    expect(mark).toHaveClass("text-octo-mute");
+    fireEvent.click(screen.getByRole("switch", { name: /approval gate/i }));
+    expect(within(sheet).getByText("⟜")).toHaveClass("text-octo-brass");
   });
 
   it("casts the re-run confirm: Re-run · discards downstream is ink, Cancel quiet", () => {

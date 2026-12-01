@@ -231,6 +231,15 @@ describe("StageInspector — Atelier, refined (#1352 PR 8)", () => {
     expect(screen.getByLabelText("Stage name").className).not.toContain("font-serif");
   });
 
+  it("draws the gate mark in brass only on a gated stage", () => {
+    renderInspector({ checkpoint: false });
+    expect(screen.getByText("⟜")).toHaveClass("text-octo-mute");
+    expect(screen.getByText("⟜")).not.toHaveClass("text-octo-brass");
+    cleanup();
+    renderInspector({ checkpoint: true });
+    expect(screen.getByText("⟜")).toHaveClass("text-octo-brass");
+  });
+
   it("gates the stage with a switch beside the ⟜ mark", () => {
     const onPatch = renderInspector({ checkpoint: false });
     const sw = screen.getByRole("switch", { name: "Approval gate" });

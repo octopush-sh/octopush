@@ -64,3 +64,9 @@ export const CHOICE_CHIP_OFF = "border-octo-border-strong text-octo-mute hover:t
  *  a halt's "why this halted"): a chevron, then the label voice; ivory under
  *  the pointer. */
 export const DISCLOSURE_CLASS = `group flex w-fit items-center gap-1.5 rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`;
+
+/** The `⟜` beside a gate switch: brass only while the gate is on, mute
+ *  while it is off, so an ungated stage never shows a gate mark in brass. */
+export function gateMarkClass(on: boolean): string {
+  return `font-mono text-[12px] leading-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${on ? "text-octo-brass" : "text-octo-mute"}`;
+}

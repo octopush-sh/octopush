@@ -23,7 +23,7 @@ import {
 } from "../../lib/claudeCli";
 import { apiEffortOffTitle, EFFORT_OFF_TITLE } from "../../lib/apiEffort";
 import type { ClaudeCliVersion, Effort } from "../../lib/ipc";
-import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS } from "../../lib/directStyles";
+import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS, gateMarkClass } from "../../lib/directStyles";
 
 /** A field's name, in the label voice (Atelier, refined, #1352). */
 const FIELD_LABEL = "octo-label";
@@ -376,7 +376,7 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
             <div className="flex flex-col items-end gap-1.5">
               <span className={FIELD_LABEL}>Approval</span>
               <label className="flex h-[26px] cursor-pointer items-center gap-1.5 text-[12.5px] text-octo-sage" title="Pauses for your approval before the hand-off">
-                <span className="font-mono text-[12px] leading-none text-octo-brass" aria-hidden>
+                <span className={gateMarkClass(data.checkpoint)} aria-hidden>
                   ⟜
                 </span>
                 Gate
