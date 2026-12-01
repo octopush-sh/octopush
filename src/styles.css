@@ -1257,7 +1257,9 @@ button:not(:disabled),
   height: 100%;
   padding: 8px;
   overflow: hidden;
-  background: var(--color-octo-bg);
+  /* The theme's terminal ground, as xterm's own theme has it
+     (lib/xtermTheme.ts) and as the Run card's body is painted. */
+  background: var(--color-octo-terminal-bg);
   /* Ensure the FitAddon can measure a constrained box. */
   box-sizing: border-box;
   position: relative;
@@ -1270,7 +1272,7 @@ button:not(:disabled),
 .xterm-container .xterm,
 .xterm-container .xterm .xterm-viewport,
 .xterm-container .xterm .xterm-screen {
-  background: var(--color-octo-bg) !important;
+  background: var(--color-octo-terminal-bg) !important;
 }
 
 /* xterm.js 6 scrolls through its own scrollable element; .xterm-viewport is

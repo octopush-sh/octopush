@@ -57,6 +57,24 @@ describe("TerminalHost", () => {
     expect(frame("B").style.display).toBe("none");
   });
 
+  it("rounds a frame's corners as its slot asks, so the pane stays inside a rounded card", () => {
+    const { rerender } = render(
+      <div>
+        <TerminalSlot mode="run" terminalId="A" radius="0 0 11px 11px" />
+        <TerminalHost mode="run" terminalIds={["A", "B"]} renderPane={(id, shown) => <Pane id={id} shown={shown} />} />
+      </div>,
+    );
+    expect(frame("A").style.borderRadius).toBe("0px 0px 11px 11px");
+    // A slot that leaves the corner (a pane above another) squares it again.
+    rerender(
+      <div>
+        <TerminalSlot mode="run" terminalId="A" />
+        <TerminalHost mode="run" terminalIds={["A", "B"]} renderPane={(id, shown) => <Pane id={id} shown={shown} />} />
+      </div>,
+    );
+    expect(frame("A").style.borderRadius).toBe("");
+  });
+
   it("places frames against the host origin from the store, in the same render", () => {
     render(<Canvas mode="run" runId="A" />);
     expect(useTerminalSlotsStore.getState().origin).toEqual({ left: 0, top: 60 });

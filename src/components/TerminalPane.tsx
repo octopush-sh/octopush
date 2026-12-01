@@ -1,5 +1,5 @@
 import { useEffect, useRef, useCallback, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, RotateCcw } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -31,6 +31,7 @@ import { describeSpawnFailure, spawnErrorDetail } from "../lib/spawnFailure";
 import { SETUP_EXIT_OSC, parseSetupExit } from "../lib/setupRun";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
+import { Button, FOCUS_RING } from "./controls/Button";
 
 // Terminal zoom bounds. The font size is session-local (not persisted): each
 // pane opens at ZOOM_DEFAULT and resets on remount.
@@ -804,8 +805,9 @@ export function TerminalPane({
 
 /** The prompt's slot before the PTY has drawn anything: a quiet mono line so
  *  the canvas never reads as a terminal that didn't start. It sits on the
- *  canvas background where xterm draws its first row, so when output arrives
- *  it fades out over the prompt (a crossfade, never an abrupt swap). */
+ *  terminal's ground where xterm draws its first row, so when output arrives
+ *  it fades out over the prompt (a crossfade, never an abrupt swap). The
+ *  pane's caption reads `starting` meanwhile (`sessionDoing`). */
 function StartingShell({ name, shown }: { name: string; shown: boolean }) {
   return (
     <div
@@ -814,7 +816,7 @@ function StartingShell({ name, shown }: { name: string; shown: boolean }) {
       data-testid="terminal-starting"
       data-tour="run-starting"
       data-state={shown ? "shown" : "hidden"}
-      className="octo-fade-in pointer-events-none absolute left-0 top-0 flex items-center gap-2 bg-octo-bg p-2 font-mono text-[12px] text-octo-mute"
+      className="octo-fade-in pointer-events-none absolute left-0 top-0 flex items-center gap-2 bg-octo-terminal-bg p-2 font-mono text-[12px] text-octo-mute"
       style={{
         opacity: shown ? 1 : 0,
         transition: "opacity var(--dur-quick) var(--ease-octo)",
@@ -826,8 +828,10 @@ function StartingShell({ name, shown }: { name: string; shown: boolean }) {
   );
 }
 
-/** The Run canvas when a session's PTY was rejected: what happened, why, the
- *  raw error one click away, and a way to try again. */
+/** The Run canvas when a session's PTY was rejected (Atelier, refined, spec
+ *  §4.2): a rouge label for what happened, one sentence for why, the raw
+ *  error behind a **Technical detail** disclosure, and a ghost **Try the
+ *  shell again**. */
 function SpawnFailed({
   detail,
   detailOpen,
@@ -843,15 +847,12 @@ function SpawnFailed({
     <div
       role="alert"
       data-testid="terminal-spawn-failed"
-      className="octo-fade-in absolute inset-0 flex flex-col items-center justify-center gap-4 bg-octo-bg px-8 text-center"
+      className="octo-fade-in absolute inset-0 flex flex-col items-center justify-center gap-3 bg-octo-terminal-bg px-8 text-center"
     >
-      <div
-        data-tour="run-spawn-failed"
-        className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-rouge"
-      >
+      <div data-tour="run-spawn-failed" className="octo-label text-octo-rouge">
         Session didn't start
       </div>
-      <p className="max-w-md text-[13px] leading-[1.6] text-octo-sage">
+      <p className="m-0 max-w-md text-[13px] leading-[1.5] text-octo-sage">
         {describeSpawnFailure(detail)}
       </p>
       <div className="flex w-full max-w-md flex-col items-center gap-2">
@@ -860,7 +861,7 @@ function SpawnFailed({
           data-testid="terminal-spawn-detail-toggle"
           aria-expanded={detailOpen}
           onClick={onToggleDetail}
-          className="flex items-center gap-1 rounded px-1 font-mono text-[10px] uppercase tracking-[0.12em] text-octo-mute transition hover:text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          className={`flex items-center gap-1 rounded-control px-1 text-[12px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
         >
           <ChevronRight
             size={11}
@@ -876,20 +877,15 @@ function SpawnFailed({
         <Reveal open={detailOpen} className="w-full">
           <pre
             data-testid="terminal-spawn-detail"
-            className="m-0 whitespace-pre-wrap break-words rounded-md border border-octo-hairline px-3 py-2 text-left font-mono text-[11px] leading-[1.5] text-octo-mute"
+            className="m-0 whitespace-pre-wrap break-words rounded-control border border-octo-hairline-soft bg-octo-panel px-3 py-2 text-left font-mono text-[11px] leading-[1.5] text-octo-mute"
           >
             {detail}
           </pre>
         </Reveal>
       </div>
-      <button
-        type="button"
-        data-tour="run-spawn-retry"
-        onClick={onRetry}
-        className="mt-2 rounded-lg border border-octo-border-strong px-4 py-2 font-serif text-[13px] text-octo-sage transition hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-      >
+      <Button variant="ghost" icon={RotateCcw} tour="run-spawn-retry" className="mt-1" onClick={onRetry}>
         Try the shell again
-      </button>
+      </Button>
     </div>
   );
 }

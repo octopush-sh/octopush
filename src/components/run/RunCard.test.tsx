@@ -1,0 +1,126 @@
+/**
+ * Run's one card (Atelier, refined, #1352, spec §3.11 / §4.2): the session
+ * line in its head, the captioned panes in its body, and the empty state
+ * when the workspace has no session.
+ */
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, act, within } from "@testing-library/react";
+
+const mockIpc = {
+  createTerminal: vi.fn(),
+  renameTerminal: vi.fn<(id: string, label: string) => Promise<void>>(),
+  deleteTerminal: vi.fn<(id: string) => Promise<void>>(),
+  reorderTerminals: vi.fn<(workspaceId: string, ids: string[]) => Promise<void>>(),
+};
+vi.mock("../../lib/ipc", () => ({ ipc: mockIpc }));
+
+const { useTerminalsStore } = await import("../../stores/terminalsStore");
+const { useTerminalLayoutStore, evenRatios } = await import("../../stores/terminalLayoutStore");
+const { useTerminalSlotsStore } = await import("../../stores/terminalSlotsStore");
+const { useAttentionStore } = await import("../../stores/attentionStore");
+const { RunCard } = await import("./RunCard");
+const { RunEmptyState } = await import("./RunEmptyState");
+
+const WS = "ws-card";
+const noop = () => {};
+
+function seed(ids: string[], slots: (string | null)[]) {
+  useTerminalsStore.setState({
+    terminalsByWs: {
+      [WS]: ids.map((id, position) => ({
+        id,
+        label: `Label ${id}`,
+        position,
+        running: true,
+        busy: false,
+        restored: false,
+        role: "shell" as const,
+        command: null,
+      })),
+    },
+  });
+  act(() =>
+    useTerminalsStore.getState().updateLayout(WS, (l) => ({ ...l, slots, focused: 0, ratios: evenRatios(slots.length) })),
+  );
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  useTerminalsStore.setState({ terminalsByWs: {}, activeByWs: {}, setupByTerminal: {} });
+  useTerminalLayoutStore.setState({ runByWs: {}, mruByWs: {}, splitByWs: {}, resizing: false });
+  useTerminalSlotsStore.setState({ slots: {}, origin: { left: 0, top: 0 } });
+  useAttentionStore.setState({ flagsByWs: {}, waitsByTerminal: {}, waitingByTerminal: {}, soundEnabled: false });
+  vi.clearAllMocks();
+});
+
+describe("RunCard", () => {
+  it("is one card: a 12px corner, the terminal card's border, the soft lift, the terminal ground", () => {
+    seed(["a"], ["a"]);
+    render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
+    const card = screen.getByTestId("run-card");
+    expect(card).toHaveAttribute("data-tour", "run-card");
+    for (const cls of ["rounded-card", "border-octo-border", "shadow-[var(--lift-soft)]", "bg-octo-terminal-bg", "overflow-hidden"]) {
+      expect(card.className).toContain(cls);
+    }
+  });
+
+  it("holds the session line in its 38px head, on panel, over the captioned panes", () => {
+    seed(["a", "b"], ["a"]);
+    render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
+    const head = screen.getByTestId("run-card-head");
+    expect(head.className).toContain("h-[38px]");
+    expect(head.className).toContain("bg-octo-panel");
+    expect(head.className).toContain("border-octo-hairline-soft");
+    // The line, its cells, + and the layout button are all in the head.
+    const line = within(head).getByTestId("session-line");
+    expect(line).toHaveAttribute("data-tour", "run-session-line");
+    expect(within(head).getAllByRole("tab")).toHaveLength(2);
+    expect(within(head).getByTestId("session-new")).toBeInTheDocument();
+    expect(within(head).getByTestId("session-layout")).toBeInTheDocument();
+    // The layout button sits at the head's right end.
+    expect(within(head).getByTestId("session-layout").className).toContain("ml-auto");
+    // The pane's caption is under the head, inside the card.
+    const caption = screen.getByTestId("run-pane-caption-0");
+    expect(head.contains(caption)).toBe(false);
+    expect(screen.getByTestId("run-card").contains(caption)).toBe(true);
+  });
+
+  it("has no prompt line under the terminal: a PTY has its own input", () => {
+    seed(["a"], ["a"]);
+    render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
+    const card = screen.getByTestId("run-card");
+    expect(card.querySelector("textarea, input")).toBeNull();
+  });
+
+  it("opens the switcher from the folded line's button", () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(200);
+    seed(["a", "b", "c", "d", "e", "f"], ["a"]);
+    const onOpenSwitcher = vi.fn();
+    render(<RunCard workspaceId={WS} onOpenSwitcher={onOpenSwitcher} onOpenBeside={noop} />);
+    fireEvent.click(screen.getByTestId("session-more"));
+    expect(onOpenSwitcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("RunEmptyState", () => {
+  it("says what a terminal is here and opens one with an ink Open terminal", () => {
+    const onStart = vi.fn();
+    render(<RunEmptyState onStart={onStart} />);
+    const headline = screen.getByRole("heading", { name: "Start a new terminal." });
+    expect(headline.className).toContain("font-serif");
+    expect(headline.className).not.toContain("italic");
+    expect(
+      screen.getByText(
+        "It opens in this mission's worktree. Keep several sessions, switch between them, or set them side by side.",
+      ),
+    ).toBeInTheDocument();
+    const open = screen.getByRole("button", { name: "Open terminal" });
+    // The everyday primary: ink, sans. Brass is for ceremonial CTAs.
+    expect(open.dataset.variant).toBe("ink");
+    expect(open.className).not.toContain("font-serif");
+    expect(open.className).not.toMatch(/bg-\[var\(--brass|text-octo-brass|border-\[var\(--brass/);
+    expect(open).toHaveAttribute("data-tour", "run-empty-open");
+    fireEvent.click(open);
+    expect(onStart).toHaveBeenCalledTimes(1);
+  });
+});
