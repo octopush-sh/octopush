@@ -1,7 +1,7 @@
 /**
  * Run mode's Companion: Context follows the focused pane's agent session and
  * folds away when there is nothing to say; Changes lists the uncommitted
- * files and hands off to Review; Mission is the mission's Logbook line.
+ * files and hands off to Review; the mission's Logbook line is the Companion's foot.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, act, fireEvent, within } from "@testing-library/react";
@@ -49,6 +49,7 @@ import type { FileChange, GitStatus, LogbookMissionRow, Mission, SessionUsage } 
 import type { SessionRole } from "../lib/sessionRole";
 import { changeStats } from "../lib/runChanges";
 import { CompanionRun, spentLabel } from "./CompanionRun";
+import { CompanionFoot } from "./CompanionFoot";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 
 const WS = "ws-1";
@@ -401,7 +402,7 @@ describe("CompanionRun · Changes", () => {
     expect(within(changes).getByTestId("companion-section-meta")).toHaveTextContent("11 files");
   });
 
-  it("opens Review at the clicked file, and from the serif link", () => {
+  it("opens Review at the clicked file, and from the link", () => {
     const onJumpToFile = vi.fn();
     const onReadDiff = vi.fn();
     render(
@@ -416,7 +417,11 @@ describe("CompanionRun · Changes", () => {
     fireEvent.click(screen.getAllByTestId("run-change-row")[1]);
     expect(onJumpToFile).toHaveBeenCalledWith("docs/plan.md", null);
     const link = screen.getByRole("button", { name: "Read the diff" });
-    expect(link.className).toContain("font-serif");
+    // A Companion link (spec §3.5): sans 12.5/500 ivory, its arrow an icon.
+    expect(link).toHaveClass("text-[12.5px]", "font-medium", "text-octo-ivory");
+    expect(link.className).not.toContain("font-serif");
+    expect(link.querySelector("svg")).not.toBeNull();
+    expect(link.textContent).toBe("Read the diff");
     fireEvent.click(link);
     expect(onReadDiff).toHaveBeenCalledTimes(1);
   });
@@ -453,9 +458,9 @@ describe("CompanionRun · Changes", () => {
     const { rerender } = render(<CompanionRun workspaceId={WS} gitStatus={null} onReadDiff={vi.fn()} />);
     rerender(<CompanionRun workspaceId={WS} gitStatus={status([file("index.html", "new")])} onReadDiff={vi.fn()} />);
     const openIt = screen.getByRole("button", { name: "Open it" });
-    // Sage, so the section keeps one brass link.
-    expect(openIt.className).toContain("font-serif");
-    expect(openIt.className).not.toContain("text-octo-brass ");
+    // The same link as Read the diff: brass only on its arrow, under the pointer.
+    expect(openIt.className).not.toContain("font-serif");
+    expect(openIt.className).not.toMatch(/(^|\s)text-octo-brass(\s|$)/);
     fireEvent.click(openIt);
     expect(useRunRecipeStore.getState().openFor).toBe(WS);
   });
@@ -484,7 +489,7 @@ describe("CompanionRun · Changes", () => {
   });
 });
 
-describe("CompanionRun · Mission", () => {
+describe("CompanionRun · the mission (now the Companion foot)", () => {
   const mission = { id: "m-1", workspaceId: WS, projectId: "p", intent: "build", title: "Ship it" } as Mission;
   const row = (over: Partial<LogbookMissionRow> = {}): LogbookMissionRow => ({
     missionId: "m-1",
@@ -500,40 +505,47 @@ describe("CompanionRun · Mission", () => {
     ...over,
   });
 
-  it("is not drawn for a workspace with no mission", async () => {
+  it("is no section of Run's any more: the mission is the Companion's foot (#1352)", async () => {
+    useMissionsStore.setState({ missionByWorkspaceId: { [WS]: mission } });
+    logbookSummary.mockResolvedValue([row()]);
     render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
     await flush();
     expect(screen.queryByTestId("companion-run-mission")).toBeNull();
+    expect(screen.queryByText("Worked")).toBeNull();
+  });
+
+  it("the foot is not drawn for a workspace with no mission", async () => {
+    render(<CompanionFoot workspaceId={WS} />);
+    await flush();
+    expect(screen.queryByTestId("companion-foot")).toBeNull();
     expect(logbookSummary).not.toHaveBeenCalled();
   });
 
-  it("shows the mission's worked time, spend and savings, and opens the Logbook", async () => {
+  it("the foot shows the mission's worked time, spend and savings, and opens the Logbook", async () => {
     useMissionsStore.setState({ missionByWorkspaceId: { [WS]: mission } });
     logbookSummary.mockResolvedValue([row()]);
     const onOpenLogbook = vi.fn();
-    render(<CompanionRun workspaceId={WS} gitStatus={status([])} onOpenLogbook={onOpenLogbook} />);
+    render(<CompanionFoot workspaceId={WS} onOpenLogbook={onOpenLogbook} />);
     await flush();
-    const section = screen.getByTestId("companion-run-mission");
+    const foot = screen.getByTestId("companion-foot");
     expect(logbookSummary).toHaveBeenCalledWith("mission", "m-1", expect.any(String), expect.any(String));
-    expect(section).toHaveTextContent("Worked");
-    expect(section).toHaveTextContent("2h 10m");
-    expect(section).toHaveTextContent("$4.20");
-    expect(section).toHaveTextContent("Saved");
-    expect(section).toHaveTextContent("$1.10");
-    fireEvent.click(within(section).getByRole("button", { name: "Open the Logbook" }));
+    expect(foot).toHaveTextContent("Worked 2h 10m");
+    expect(foot).toHaveTextContent("$4.20");
+    expect(foot).toHaveTextContent("saved $1.10");
+    fireEvent.click(foot);
     expect(onOpenLogbook).toHaveBeenCalledTimes(1);
   });
 
-  it("says so when the mission has no work recorded, and leaves savings out when there are none", async () => {
+  it("the foot says so when the mission has no work recorded, and leaves savings out when there are none", async () => {
     useMissionsStore.setState({ missionByWorkspaceId: { [WS]: mission } });
-    const { unmount } = render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
+    const { unmount } = render(<CompanionFoot workspaceId={WS} />);
     await flush();
-    expect(screen.getByTestId("companion-run-mission")).toHaveTextContent("No work recorded yet.");
+    expect(screen.getByTestId("companion-foot")).toHaveTextContent("No work recorded yet.");
     unmount();
 
     logbookSummary.mockResolvedValue([row({ savingsUsd: 0 })]);
-    render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
+    render(<CompanionFoot workspaceId={WS} />);
     await flush();
-    expect(screen.getByTestId("companion-run-mission")).not.toHaveTextContent("Saved");
+    expect(screen.getByTestId("companion-foot")).not.toHaveTextContent("saved");
   });
 });

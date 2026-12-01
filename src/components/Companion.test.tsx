@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 // Companion reads the crew focus from the chat store, whose module-level
 // listeners need the Tauri event bridge stubbed under jsdom.
 vi.mock("@tauri-apps/api/event", () => ({
@@ -35,7 +35,6 @@ const baseProps = {
   // jiraProjectKey drives resolveJiraProjectKey — set it so projectKey != null
   project: { id: "p1", name: "Test", path: "/tmp/repo", jiraProjectKey: "CLPNSNS", pinned: false, tint: null },
   collapsed: false,
-  onToggleCollapsed: vi.fn(),
 };
 
 describe("Companion cross-mode visibility of issue tracker block", () => {
@@ -90,27 +89,33 @@ describe("Companion in Run", () => {
   });
 });
 
-describe("Companion collapse", () => {
-  it("expanded: a collapse control toggles the parent state", () => {
-    const onToggleCollapsed = vi.fn();
-    render(<Companion mode="talk" {...baseProps} onToggleCollapsed={onToggleCollapsed} />);
-    const btn = screen.getByRole("button", { name: /collapse companion/i });
-    fireEvent.click(btn);
-    expect(onToggleCollapsed).toHaveBeenCalledTimes(1);
+describe("Companion chrome (Atelier, refined, #1352)", () => {
+  it("sits on the window's ground under a header in the label voice, with no toggle of its own", () => {
+    render(<Companion mode="talk" {...baseProps} />);
+    const aside = screen.getByRole("complementary", { name: "Companion" });
+    expect(aside).toHaveClass("bg-octo-bg", "border-l", "border-octo-hairline-soft");
+    expect(aside.className).not.toMatch(/bg-octo-panel\b/);
+    const label = screen.getByText("Companion");
+    expect(label).toHaveClass("octo-label");
+    // The toggle is the window bar's (and ⌘\): none here.
+    expect(screen.queryByRole("button", { name: /collapse companion|hide the companion/i })).toBeNull();
   });
 
-  it("collapsed: shows only the expand control — the modes live in the band now", () => {
-    const onToggleCollapsed = vi.fn();
-    render(
-      <Companion mode="review" {...baseProps} collapsed onToggleCollapsed={onToggleCollapsed} />,
-    );
-    // The expanded panel chrome is gone…
-    expect(screen.queryByRole("button", { name: /collapse companion/i })).not.toBeInTheDocument();
-    // …replaced by the expand control, and nothing else: the strip no longer
-    // carries a mode switcher, because the band above the canvas always does.
-    const buttons = screen.getAllByRole("button");
-    expect(buttons).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: /expand companion/i }));
-    expect(onToggleCollapsed).toHaveBeenCalledTimes(1);
+  it("folds to nothing: no strip, no expand control", () => {
+    const { container } = render(<Companion mode="review" {...baseProps} collapsed />);
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByRole("button", { name: /expand companion/i })).toBeNull();
+  });
+
+  it("scrolls its sections and keeps the mission foot pinned after them", () => {
+    render(<Companion mode="talk" {...baseProps} />);
+    const body = screen.getByTestId("companion-body");
+    expect(body).toHaveClass("overflow-y-auto", "flex-1");
+    expect(body).toContainElement(screen.getByTestId("hist"));
+  });
+
+  it("casts 'Make it a project' as the ceremonial CTA", () => {
+    render(<Companion mode="talk" {...baseProps} onMakeProject={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Make it a project" })).toHaveAttribute("data-variant", "ceremonial");
   });
 });

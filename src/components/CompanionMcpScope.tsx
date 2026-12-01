@@ -129,7 +129,7 @@ export function CompanionMcpScope({ worktreePath, workspaceId }: { worktreePath?
         );
         if (!threadId) {
           return (
-            <span key={s.name} className="octo-fade-in flex items-center gap-1 text-[10px]" title={title}>
+            <span key={s.name} className="octo-fade-in flex items-center gap-1 text-[11px]" title={title}>
               {body}
             </span>
           );
@@ -143,7 +143,7 @@ export function CompanionMcpScope({ worktreePath, workspaceId }: { worktreePath?
             title={title}
             data-state={isOff ? "off" : s.state}
             onClick={() => void useMcpScopeStore.getState().toggle(threadId, s.name)}
-            className={`octo-fade-in -mx-1 flex items-center gap-1 rounded px-1 text-[10px] ${EASE} hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass`}
+            className={`octo-fade-in -mx-1 flex items-center gap-1 rounded px-1 text-[11px] ${EASE} hover:bg-octo-panel-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass`}
           >
             {body}
           </button>

@@ -43,17 +43,18 @@ export function ContextMeter({ used, limit, label, title, testId }: Props) {
     limit != null ? `${formatContextTokens(used)} / ${formatContextTokens(limit)}` : formatContextTokens(used);
   return (
     <div data-testid={testId} data-tone={tone}>
-      <div className="flex items-baseline justify-between gap-3" title={title}>
+      <div className="flex min-h-[26px] items-center justify-between gap-3" title={title}>
         {label != null && <span className="shrink-0">{label}</span>}
         <span
-          className={`octo-tabular truncate font-mono ${label != null ? "text-[10px]" : "text-[12px] text-octo-ivory"}`}
+          className={`octo-tabular truncate font-mono text-[11.5px] ${label != null ? "" : "text-octo-ivory"}`}
           style={label != null ? { color } : undefined}
         >
           {figure}
         </span>
       </div>
       {limit != null && (
-        <div className="mt-1.5 h-[3px] rounded-sm" style={{ background: "var(--color-octo-hairline)" }}>
+        // A 4px track on `panel-2` (Atelier, refined, #1352, spec §3.5).
+        <div className="mt-0.5 h-1 rounded-sm bg-octo-panel-2">
           <div
             className="h-full rounded-sm transition-[width] duration-[220ms]"
             style={{ width: `${pct}%`, background: color }}

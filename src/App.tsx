@@ -377,10 +377,9 @@ function App() {
   const COMPANION_DEFAULT_WIDTH = 312;
   const COMPANION_MIN_WIDTH = 280;
   const COMPANION_MAX_WIDTH = 600;
-  // Collapsed, the companion shrinks to a slim strip (like the rail) carrying
-  // only the expand control — trading panel content for canvas room. Mode
-  // switching is unaffected: the band above the canvas is always on screen.
-  const COMPANION_COLLAPSED_WIDTH = 56;
+  // Folded, the Companion takes no width at all (Atelier, refined, #1352): its
+  // toggle is in the window bar, so no strip is left standing for it.
+  const COMPANION_COLLAPSED_WIDTH = 0;
   const [isCompanionCollapsed, setIsCompanionCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("companionCollapsed") === "1";
@@ -918,7 +917,7 @@ function App() {
     (activeWorkspaceId && modePerWorkspace[activeWorkspaceId]) || defaultMode;
 
   // ── Companion fold ───────────────────────────────────────────────
-  // While Run shows more than one pane the Companion folds to its strip;
+  // While Run shows more than one pane the Companion folds away;
   // ⌘\ brings it back over the panes (hooks/useCompanionFold).
   const runPaneCount = useTerminalLayoutStore((s) =>
     activeWorkspaceId ? (s.runByWs[activeWorkspaceId]?.slots.length ?? 1) : 1,
@@ -2619,6 +2618,7 @@ function App() {
         onOpenMissionControl={() => setMissionControlOpen(true)}
         onToggleScratchpad={toggleScratchpad}
         companionOpen={!companionFold.collapsed}
+        companionFoldedForPanes={companionFold.folded}
         onToggleCompanion={toggleCompanion}
       />
       <div className="flex min-h-0 flex-1">
@@ -3036,11 +3036,11 @@ function App() {
             />
           )}
           {/* Brought back while the panes are split, it floats over them
-              from the strip's edge instead of taking their width. */}
+              from the window's right edge instead of taking their width. */}
           <div
             className={
               companionFold.over
-                ? "octo-fade-in absolute inset-y-0 right-0 z-30 flex flex-col shadow-2xl"
+                ? "octo-fade-in absolute inset-y-0 right-0 z-30 flex flex-col shadow-[var(--lift-float)]"
                 : "flex min-h-0 flex-1 flex-col"
             }
             style={companionFold.over ? { width: companionWidth } : undefined}
@@ -3067,8 +3067,6 @@ function App() {
             onJumpToFile={handleJumpToFile}
             onOpenReview={() => setMode("review")}
             collapsed={companionFold.collapsed}
-            foldedForPanes={companionFold.folded}
-            onToggleCollapsed={toggleCompanion}
             onOpenLogbook={() => setLogbookOpen(true)}
             onMakeProject={
               sketchbookPath && activeProject?.path === sketchbookPath ? handleMakeProject : undefined

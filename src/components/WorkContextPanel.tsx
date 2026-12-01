@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { ChevronDown, GitBranch, RotateCcw } from "lucide-react";
 import { useIssuesStore } from "../stores/issuesStore";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
@@ -9,6 +9,8 @@ import { ipc } from "../lib/ipc";
 import type { Issue, LinkedIssueRef, StatusCategory, Workspace } from "../lib/types";
 import { detectIssueKey } from "../lib/detectIssueKey";
 import { TINTS } from "../lib/monogram";
+import { COMPANION_ICON_BTN } from "../lib/companionStyles";
+import { SEGMENT_TRAY, segmentClass } from "./controls/SegmentedControl";
 import {
   selectBacklog,
   selectBlocking,
@@ -187,69 +189,32 @@ export function WorkContextPanel({
     else if (activePill === "epic" && epicKey) void loadEpic(epicKey);
   }
 
-  // ── Gliding indicator for the pill nav ────────────────────────
-  // Measure the active pill's bounding box relative to its container
-  // and translate the brass-ghost rect underneath. Same motion family
-  // as the ModeSwitcher (280ms / ease) so the two tab strips read as
-  // siblings.
-  const navRef = useRef<HTMLDivElement | null>(null);
-  const pillRefs = useRef<Map<PillKey, HTMLButtonElement | null>>(new Map());
-  const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null);
-
-  useLayoutEffect(() => {
-    const nav = navRef.current;
-    const pill = pillRefs.current.get(activePill);
-    if (!nav || !pill) {
-      setIndicator(null);
-      return;
-    }
-    const navRect = nav.getBoundingClientRect();
-    const pillRect = pill.getBoundingClientRect();
-    setIndicator({
-      left: pillRect.left - navRect.left + nav.scrollLeft,
-      width: pillRect.width,
-    });
-  }, [activePill, visiblePills.length, visiblePills.map((p) => `${p.key}:${p.count}`).join("|")]);
-
   return (
-    <div className="border-b border-octo-hairline px-3 py-2">
-      {/* ── Pill nav + refresh + chevron ─────────────────────────── */}
+    // A Companion section (Atelier, refined, #1352, spec §3.5): the lists as
+    // a small segmented control, 22px of space under it, no rule.
+    <div data-testid="work-context" className="px-3.5 pb-[22px]">
+      {/* ── Lists (a small segmented control) + refresh + fold ───── */}
       <div className="flex items-center gap-1">
         <div
-          ref={navRef}
           role="tablist"
           aria-label="Work context"
-          // The static right-edge fade hints that the strip scrolls when
-          // pills overflow; on short strips it only grazes trailing padding.
-          className="relative flex flex-1 items-center overflow-x-auto py-0.5 [mask-image:linear-gradient(to_right,black_85%,transparent)]"
+          // Scrolls sideways when the lists overflow a narrow Companion; the
+          // static right-edge fade hints that it does.
+          className={`${SEGMENT_TRAY} flex min-w-0 flex-1 overflow-x-auto [mask-image:linear-gradient(to_right,black_85%,transparent)]`}
         >
-          {/* Gliding indicator. Hidden until the first measurement so it
-              never paints at the wrong (left=0) spot. */}
-          {indicator && (
-            <div
-              aria-hidden
-              className="absolute top-0 bottom-0 rounded-full border border-[var(--brass-dim)] bg-[var(--brass-ghost)] transition-[left,width] duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)]"
-              style={{ left: indicator.left, width: indicator.width }}
-            />
-          )}
           {visiblePills.map((p) => {
             const active = p.key === activePill;
             return (
               <button
                 key={p.key}
-                ref={(el) => { pillRefs.current.set(p.key, el); }}
                 type="button"
                 role="tab"
                 aria-selected={active}
                 onClick={() => setActivePill(p.key)}
-                className={`relative z-10 flex flex-shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.1em] transition-colors duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)] ${
-                  active
-                    ? "text-octo-brass"
-                    : "text-octo-mute hover:text-octo-sage"
-                }`}
+                className={`shrink-0 ${segmentClass({ chosen: active, size: "sm" })}`}
               >
                 {p.label}
-                <span className="text-[9px] opacity-60">{p.count}</span>
+                <span className="octo-tabular font-mono text-[10.5px] font-normal text-octo-mute">{p.count}</span>
               </button>
             );
           })}
@@ -262,9 +227,9 @@ export function WorkContextPanel({
             title={isLoadingActive ? "Refreshing…" : "Refresh"}
             aria-label={isLoadingActive ? "Refreshing" : "Refresh"}
             aria-busy={isLoadingActive}
-            className="flex flex-shrink-0 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-octo-brass"
+            className={`${COMPANION_ICON_BTN} disabled:cursor-default`}
           >
-            <RotateCcw size={16} className={isLoadingActive ? "animate-spin" : ""} />
+            <RotateCcw size={14} aria-hidden className={isLoadingActive ? "animate-spin" : ""} />
           </button>
         )}
         <button
@@ -272,10 +237,11 @@ export function WorkContextPanel({
           onClick={toggleCollapsed}
           aria-label={collapsed ? "Expand work context" : "Collapse work context"}
           title={collapsed ? "Expand work context" : "Collapse work context"}
-          className="flex flex-shrink-0 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass"
+          className={COMPANION_ICON_BTN}
         >
           <ChevronDown
-            size={16}
+            size={14}
+            aria-hidden
             className={`transition-transform duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)] ${collapsed ? "-rotate-90" : ""}`}
           />
         </button>

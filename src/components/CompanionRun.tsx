@@ -1,11 +1,9 @@
 import { useRef } from "react";
-import { GitCompare, Maximize2 } from "lucide-react";
+import { GitCompare } from "lucide-react";
 import type { FileChange, GitStatus, SessionUsage } from "../lib/types";
 import { runBuildEndedAt, useTerminalsStore } from "../stores/terminalsStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useSessionUsage } from "../hooks/useSessionUsage";
-import { useMissionLogbook } from "../hooks/useMissionLogbook";
-import { fmtHours } from "../lib/logbook";
 import { baseName, commitCount } from "../lib/reviewSource";
 import {
   changesMeta,
@@ -19,6 +17,7 @@ import {
 } from "../lib/runChanges";
 import { tourId } from "../lib/tour/ids";
 import { CompanionSection } from "./CompanionSection";
+import { CompanionLink } from "./CompanionLink";
 import { ContextMeter, contextTone } from "./ContextMeter";
 import { usd } from "./CompanionContext";
 import { MidTruncate } from "./primitives/MidTruncate";
@@ -44,23 +43,20 @@ interface Props {
   onJumpToFile?: (file: string, line: number | null) => void;
   /** Switch to Review. */
   onReadDiff?: () => void;
-  /** Open the Logbook Room. */
-  onOpenLogbook?: () => void;
 }
 
 /**
  * Run mode's Companion: what the terminals can't show.
  *
- * Three sections on the Companion's one chrome (`CompanionSection`), top to
+ * Two sections on the Companion's one chrome (`CompanionSection`), top to
  * bottom: **Context** — how much room and money the focused pane's agent
  * session has used; **Changes** — what the sessions have changed in this
- * worktree, and the way into Review; **Mission** — the worked time and
- * spend of the mission this workspace serves. Nothing here repeats the
- * canvas: a session's name, state and controls live on its pane.
+ * worktree, and the way into Review. The mission's worked time and spend are
+ * the Companion's foot, in every mode (`CompanionFoot`, #1352). Nothing here
+ * repeats the canvas: a session's name, state and controls live on its pane.
  *
  * A section that doesn't apply is not drawn: Context folds away unless the
- * focused pane runs a Claude Code session Octopush has figures for, and
- * Mission needs a mission.
+ * focused pane runs a Claude Code session Octopush has figures for.
  */
 export function CompanionRun({
   workspaceId,
@@ -70,33 +66,30 @@ export function CompanionRun({
   ahead = null,
   onJumpToFile,
   onReadDiff,
-  onOpenLogbook,
 }: Props) {
   return (
     <div className="flex flex-col">
       <ContextSection workspaceId={workspaceId} />
-      {/* Their own column, so Changes is its first child and draws no rule
-          of its own: the one above it belongs to Context and folds with it. */}
-      <div className="flex flex-col">
-        <ChangesSection
-          workspaceId={workspaceId}
-          workspacePath={workspacePath}
-          gitStatus={gitStatus}
-          stats={changeStats}
-          ahead={ahead}
-          onJumpToFile={onJumpToFile}
-          onReadDiff={onReadDiff}
-        />
-        <MissionSection workspaceId={workspaceId} onOpenLogbook={onOpenLogbook} />
-      </div>
+      <ChangesSection
+        workspaceId={workspaceId}
+        workspacePath={workspacePath}
+        gitStatus={gitStatus}
+        stats={changeStats}
+        ahead={ahead}
+        onJumpToFile={onJumpToFile}
+        onReadDiff={onReadDiff}
+      />
     </div>
   );
 }
 
 // ─── Context ──────────────────────────────────────────────────────
 
-const LABEL = "pt-px text-[9px] uppercase tracking-[0.15em] text-octo-mute";
-const ROWS = "m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 font-mono text-[10px]";
+/** The section's 26px label/value rows (spec §3.5): a sans label in sage, a
+ *  mono value in ivory at the right. */
+const ROWS = "m-0 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3";
+const LABEL = "flex min-h-[26px] items-center text-[12.5px] text-octo-sage";
+const VALUE = "octo-tabular m-0 truncate text-right font-mono text-[11.5px] text-octo-ivory";
 
 /** The session's spend as the Spent row prints it. Every call unpriced: the
  *  cost is unknown, never `$0.00` (the rule Talk's cost line follows). Some
@@ -136,7 +129,6 @@ function ContextSection({ workspaceId }: { workspaceId: string }) {
           storageKey="run-context"
           testId="companion-run-context"
           tourId={tourId("companion-run-context")}
-          className="border-b"
         >
           <ContextBody usage={view.usage} />
         </CompanionSection>
@@ -151,9 +143,9 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
   const warn = contextTokens != null && maxContext != null && tone !== "ok";
   const unpriced = usage.unpricedCalls > 0;
   return (
-    <div className="px-4 pb-3 pt-1">
+    <div className="px-3.5 pt-1">
       {contextTokens != null && (
-        <div className="mb-2.5">
+        <div className="mb-1.5">
           <ContextMeter
             used={contextTokens}
             limit={maxContext}
@@ -170,7 +162,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
         <dt className={LABEL}>Spent</dt>
         <dd
           data-testid="run-context-spent"
-          className="octo-tabular m-0 truncate text-octo-sage"
+          className={VALUE}
           title={
             unpriced
               ? `This session's cost in the ledger · ${usage.unpricedCalls} of ${usage.calls} model calls ran on a model with no price and are not in it`
@@ -184,7 +176,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
             <dt className={LABEL}>Cached</dt>
             <dd
               data-testid="run-context-cached"
-              className="octo-tabular m-0 truncate text-octo-sage"
+              className={VALUE}
               title="The share of this session's prompt tokens served from the cache"
             >
               {Math.round(usage.cacheHitPct)}% of prompt tokens
@@ -192,7 +184,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
           </>
         )}
         <dt className={LABEL}>Model</dt>
-        <dd data-testid="run-context-model" className="m-0 truncate text-octo-sage" title={usage.model}>
+        <dd data-testid="run-context-model" className={VALUE} title={usage.model}>
           {usage.model}
         </dd>
       </dl>
@@ -247,9 +239,9 @@ function ChangesSection({
       testId="companion-run-changes"
       tourId={tourId("companion-run-changes")}
     >
-      <div className="px-4 pb-3 pt-1">
+      <div className="px-3.5 pt-0.5">
         {files.length > 0 && (
-          <ul className="-mx-1.5 flex list-none flex-col gap-px p-0">
+          <ul className="-mx-1.5 flex list-none flex-col p-0">
             {rows.map((f) => (
               <ChangeRow key={f.path} file={f} stats={stats} onJump={onJumpToFile} />
             ))}
@@ -258,7 +250,7 @@ function ChangesSection({
         {more > 0 && (
           <p
             data-testid="run-changes-more"
-            className="octo-rise-in octo-tabular m-0 pt-1 font-mono text-[10px] text-octo-mute"
+            className="octo-rise-in octo-tabular m-0 pt-1 font-mono text-[10.5px] text-octo-mute"
           >
             +{more} more
           </p>
@@ -267,14 +259,14 @@ function ChangesSection({
             section never claims a clean tree it hasn't seen; the sentence
             fades in once it has. */}
         {files.length === 0 && (
-          <p data-testid="run-changes-clean" className="m-0 min-h-4 text-[11px] text-octo-mute">
+          <p data-testid="run-changes-clean" className="m-0 flex min-h-[26px] items-center text-[12.5px] text-octo-mute">
             {clean && <span className="octo-fade-in">The working tree is clean.</span>}
           </p>
         )}
         {ahead && (
           <div
             data-testid="run-changes-ahead"
-            className="octo-fade-in mt-1.5 flex items-center gap-1.5 font-mono text-[11px] text-octo-sage"
+            className="octo-fade-in flex min-h-[26px] items-center gap-1.5 font-mono text-[11.5px] text-octo-sage"
             title={`Commits on this branch since ${baseName(ahead.base)}${ahead.mergeBase ? ` (merge base ${ahead.mergeBase})` : ""}`}
           >
             <GitCompare size={12} className="shrink-0 text-octo-mute" aria-hidden />
@@ -290,29 +282,28 @@ function ChangesSection({
               <ResultCard workspaceId={workspaceId} workspacePath={workspacePath ?? ""} variant="compact" onReadDiff={onReadDiff} />
             </div>
           ) : (
-            <div className="mt-2.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            // The section's two links (spec §3.5): sans, ivory, with the arrow
+            // icon that turns brass under the pointer.
+            <div className="mt-2 flex flex-wrap items-center gap-x-3.5 gap-y-1">
               {readable && onReadDiff && (
-                <button
-                  type="button"
+                <CompanionLink
                   onClick={onReadDiff}
-                  data-tour="companion-run-read-diff"
+                  tour={tourId("companion-run-read-diff")}
                   title="Open Review"
-                  className="octo-fade-in rounded font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                  className="octo-fade-in"
                 >
                   Read the diff
-                </button>
+                </CompanionLink>
               )}
-              {/* What the workspace builds, run or previewed (#1310). Sage, so
-                  the section keeps one brass link. */}
-              <button
-                type="button"
+              {/* What the workspace builds, run or previewed (#1310). */}
+              <CompanionLink
                 onClick={() => useRunRecipeStore.getState().open(workspaceId)}
-                data-tour="companion-run-open-it"
+                tour={tourId("companion-run-open-it")}
                 title="Run or preview what this workspace builds"
-                className="octo-fade-in rounded font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                className="octo-fade-in"
               >
                 Open it
-              </button>
+              </CompanionLink>
             </div>
           )}
         </FadeSwap>
@@ -352,7 +343,8 @@ function ChangeRow({
       )}
     </>
   );
-  const row = "octo-rise-in flex w-full items-center gap-2 rounded px-1.5 py-[3px] font-mono text-[11px] text-octo-sage";
+  // A 26px row; one that opens Review is a quiet full-width button.
+  const row = "octo-rise-in flex min-h-[26px] w-full items-center gap-2 rounded-control px-1.5 font-mono text-[11.5px] text-octo-sage";
   return (
     <li>
       {onJump ? (
@@ -361,7 +353,7 @@ function ChangeRow({
           data-testid="run-change-row"
           onClick={() => onJump(file.path, null)}
           title={`${file.path} · open in Review`}
-          className={`${row} text-left transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass`}
+          className={`${row} text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass`}
         >
           {body}
         </button>
@@ -371,64 +363,5 @@ function ChangeRow({
         </div>
       )}
     </li>
-  );
-}
-
-// ─── Mission ──────────────────────────────────────────────────────
-
-/** The mission this workspace serves: the Logbook line Talk's Conversation
- *  section and Direct's Logbook card show (`useMissionLogbook` — worked
- *  time, spend, savings over the mission's life), on the section chrome. */
-function MissionSection({ workspaceId, onOpenLogbook }: { workspaceId: string; onOpenLogbook?: () => void }) {
-  const { missionId, row, loaded } = useMissionLogbook(workspaceId);
-  if (!missionId) return null;
-  const hasWork = !!row && (row.hoursSecs > 0 || row.costUsd > 0);
-  return (
-    <CompanionSection
-      title="Mission"
-      hint="This mission's worked time and spend"
-      storageKey="run-mission"
-      testId="companion-run-mission"
-      tourId={tourId("companion-run-mission")}
-      action={
-        onOpenLogbook ? (
-          <button
-            type="button"
-            onClick={onOpenLogbook}
-            title="Open the Logbook"
-            aria-label="Open the Logbook"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
-            <Maximize2 size={11} aria-hidden />
-          </button>
-        ) : undefined
-      }
-    >
-      {/* A reserved first line, so the figures arriving never shift the panel. */}
-      <div className="min-h-4 px-4 pb-3 pt-1">
-        {hasWork ? (
-          <dl className={`octo-fade-in ${ROWS}`}>
-            <dt className={LABEL}>Worked</dt>
-            <dd className="octo-tabular m-0 truncate text-octo-sage" title="Worked time (activity-span union)">
-              {fmtHours(row!.hoursSecs)}
-            </dd>
-            <dt className={LABEL}>Spent</dt>
-            <dd className="octo-tabular m-0 truncate text-octo-sage" title="Spend on this mission">
-              {usd(row!.costUsd)}
-            </dd>
-            {row!.savingsUsd > 0 && (
-              <>
-                <dt className={LABEL}>Saved</dt>
-                <dd className="octo-tabular m-0 truncate text-octo-sage" title="Saved vs an all-premium baseline">
-                  {usd(row!.savingsUsd)}
-                </dd>
-              </>
-            )}
-          </dl>
-        ) : (
-          <p className="m-0 text-[11px] text-octo-mute">{loaded ? "No work recorded yet." : ""}</p>
-        )}
-      </div>
-    </CompanionSection>
   );
 }

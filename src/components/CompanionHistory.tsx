@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from "react";
 import { Plus, X, Pencil, Check, Search, ClipboardCopy, Pin, PinOff, RefreshCw } from "lucide-react";
 import { CompanionSection } from "./CompanionSection";
+import { CompanionLink } from "./CompanionLink";
+import { COMPANION_ICON_BTN } from "../lib/companionStyles";
 import { tourId } from "../lib/tour/ids";
 import { useTourStore } from "../stores/tourStore";
 
@@ -105,24 +107,27 @@ export function CompanionHistory({
           onClick={onNewChat}
           aria-label="New conversation"
           title="New conversation"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          className={COMPANION_ICON_BTN}
         >
-          <Plus size={12} />
+          <Plus size={13} aria-hidden />
         </button>
       }
     >
 
       {/* Filter — appears once there are enough conversations to need it. */}
       {chats.length > 4 && (
-        <div className="flex items-center gap-1.5 border-b border-octo-hairline px-3 py-1.5">
-          <Search size={11} className="shrink-0 text-octo-mute" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter conversations"
-            aria-label="Filter conversations"
-            className="w-full bg-transparent font-mono text-[10px] text-octo-ivory outline-none placeholder:text-octo-mute"
-          />
+        // A find field like the rail's: a 26px well on `panel-2`.
+        <div className="px-3.5 pb-1.5">
+          <label className="flex h-[26px] items-center gap-1.5 rounded-control bg-octo-panel-2 px-2 text-octo-mute focus-within:outline-[1.5px] focus-within:outline-offset-1 focus-within:outline-octo-brass">
+            <Search size={12} aria-hidden className="shrink-0" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter conversations"
+              aria-label="Filter conversations"
+              className="w-full bg-transparent text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute"
+            />
+          </label>
         </div>
       )}
 
@@ -130,22 +135,18 @@ export function CompanionHistory({
         ref={listRef}
         onKeyDown={onRowKeyDown}
         data-tour="companion-chats-list"
-        className="space-y-1 px-2 py-2"
+        className="flex flex-col gap-px px-2"
       >
         {chats.length === 0 && (
-          <li className="px-2 py-3 text-center">
-            <div className="text-[11px] leading-relaxed text-octo-mute">No conversations yet.</div>
-            <button
-              type="button"
-              onClick={onNewChat}
-              className="mt-1.5 font-serif text-[12px] text-octo-brass transition-colors hover:text-octo-ivory"
-            >
+          <li className="px-1.5 py-1">
+            <div className="text-[12.5px] leading-relaxed text-octo-mute">No conversations yet.</div>
+            <CompanionLink onClick={onNewChat} className="mt-1">
               Begin a new conversation
-            </button>
+            </CompanionLink>
           </li>
         )}
         {chats.length > 0 && filtered.length === 0 && (
-          <li className="px-2 py-1 text-[11px] text-octo-mute">No matches.</li>
+          <li className="px-1.5 py-1 text-[12.5px] text-octo-mute">No matches.</li>
         )}
         {filtered.map((c) => {
           const active = c.id === activeChatId;
@@ -154,15 +155,14 @@ export function CompanionHistory({
           const live = !!streamingChatIds?.includes(c.id);
           return (
             <li key={c.id}>
-              {/* Only the open chat is boxed (panel-2 + brass-dim border);
-                  every other row gets a hover-only wash, so a hovered row
-                  can never look like a second selection. */}
+              {/* The open chat is the list's one raised card (`panel` +
+                  `--lift-soft`, spec §3.5); every other row takes `panel-2`
+                  only under the pointer, so a hovered row can never look
+                  like a second selection. */}
               <div
                 data-active={active ? "true" : undefined}
-                className={`octo-rise-in group relative flex items-center rounded-md border transition-colors duration-[220ms] ease-[var(--ease-octo)] ${
-                  active
-                    ? "border-[color:var(--brass-dim)] bg-octo-panel-2"
-                    : "border-transparent hover:bg-[var(--brass-ghost)]"
+                className={`octo-rise-in group relative flex items-center rounded-control transition-[background-color,box-shadow] duration-[220ms] ease-[var(--ease-octo)] ${
+                  active ? "bg-octo-panel shadow-[var(--lift-soft)]" : "hover:bg-octo-panel-2"
                 }`}
               >
                 {editing ? (
@@ -179,7 +179,7 @@ export function CompanionHistory({
                       if (e.key === "Escape") setEditingId(null);
                     }}
                     aria-label="Conversation title"
-                    className="min-w-0 flex-1 rounded-md bg-transparent px-2 py-1.5 font-serif text-[12px] text-octo-ivory outline-none ring-1 ring-octo-brass"
+                    className="min-w-0 flex-1 rounded-control bg-transparent px-1.5 py-1.5 text-[12.5px] text-octo-ivory outline-none ring-1 ring-octo-brass"
                   />
                 ) : (
                   <button
@@ -188,7 +188,7 @@ export function CompanionHistory({
                     aria-current={active ? "true" : undefined}
                     title={c.title}
                     onClick={() => onSelectChat(c.id)}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                    className="flex min-h-[26px] min-w-0 flex-1 items-center gap-1.5 rounded-control px-1.5 py-1 text-left focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
                   >
                     {live && (
                       <span
@@ -210,11 +210,13 @@ export function CompanionHistory({
                       <span
                         key={c.title}
                         data-testid="chat-row-title"
-                        className="octo-fade-in line-clamp-2 break-words font-serif text-[12px] leading-tight text-octo-ivory"
+                        className={`octo-fade-in line-clamp-2 break-words text-[12.5px] leading-snug ${
+                          active ? "text-octo-ivory" : "text-octo-sage group-hover:text-octo-ivory"
+                        }`}
                       >
                         {c.title}
                       </span>
-                      <span className="mt-0.5 block font-mono text-[8px] uppercase tracking-[0.15em] text-octo-mute">
+                      <span className="mt-0.5 block font-mono text-[10px] text-octo-mute">
                         {c.meta}
                       </span>
                     </span>
@@ -224,9 +226,7 @@ export function CompanionHistory({
                 {/* Row actions — confirm-delete swaps in over the default set. */}
                 {!editing && confirming ? (
                   <span className="flex shrink-0 items-center gap-0.5 pr-0.5">
-                    <span className="font-mono text-[8px] uppercase tracking-[0.15em] text-octo-rouge">
-                      Delete?
-                    </span>
+                    <span className="text-[12px] font-medium text-octo-rouge">Delete?</span>
                     <button
                       type="button"
                       onClick={() => {
@@ -261,7 +261,7 @@ export function CompanionHistory({
                   <span
                     data-testid="chat-row-actions"
                     data-chat-row-actions={c.id}
-                    className={`octo-row-actions-fade pointer-events-none absolute inset-y-0 right-0 flex items-center rounded-r-md pl-5 pr-0.5 duration-[220ms] ease-[var(--ease-octo)] group-hover:opacity-100 focus-within:opacity-100 ${
+                    className={`octo-row-actions-fade pointer-events-none absolute inset-y-0 right-0 flex items-center rounded-r-control pl-5 pr-0.5 duration-[220ms] ease-[var(--ease-octo)] group-hover:opacity-100 focus-within:opacity-100 ${
                       tourTarget?.closest?.("[data-chat-row-actions]")?.getAttribute("data-chat-row-actions") === c.id
                         ? "opacity-100"
                         : "opacity-0"
@@ -276,7 +276,7 @@ export function CompanionHistory({
                         }}
                         title={c.pinned ? "Unpin conversation" : "Pin conversation"}
                         aria-label={c.pinned ? "Unpin conversation" : "Pin conversation"}
-                        className={`pointer-events-auto flex items-center justify-center rounded p-1 transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass ${
+                        className={`pointer-events-auto flex items-center justify-center rounded p-1 transition hover:bg-octo-panel hover:text-octo-ivory focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass ${
                           c.pinned ? "text-octo-brass" : "text-octo-mute"
                         }`}
                       >
@@ -289,7 +289,7 @@ export function CompanionHistory({
                         onClick={() => startRename(c)}
                         title="Rename conversation"
                         aria-label="Rename conversation"
-                        className="pointer-events-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
+                        className="pointer-events-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-octo-panel hover:text-octo-ivory focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
                       >
                         <Pencil size={12} />
                       </button>
@@ -305,7 +305,7 @@ export function CompanionHistory({
                         }}
                         title={regenerating.has(c.id) ? "Regenerating the title…" : "Regenerate title"}
                         aria-label="Regenerate title"
-                        className="pointer-events-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-octo-mute focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
+                        className="pointer-events-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-octo-panel hover:text-octo-ivory disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-octo-mute focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
                       >
                         <RefreshCw size={12} />
                       </button>
@@ -319,7 +319,7 @@ export function CompanionHistory({
                         }}
                         title="Copy conversation as Markdown"
                         aria-label="Copy conversation as Markdown"
-                        className="pointer-events-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
+                        className="pointer-events-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-octo-panel hover:text-octo-ivory focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass"
                       >
                         <ClipboardCopy size={12} />
                       </button>

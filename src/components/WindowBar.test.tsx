@@ -128,6 +128,15 @@ describe("WindowBar (#1352)", () => {
     expect(screen.getByRole("button", { name: "Show the Companion ⌘\\" })).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("says why the Companion is folded when the panes folded it (it leaves no strip to say so, #1352)", () => {
+    const { rerender, props } = renderBar({ companionOpen: false, companionFoldedForPanes: true });
+    const toggle = screen.getByRole("button", { name: "Show the Companion ⌘\\ · folded to make room for the panes" });
+    expect(toggle).toHaveAttribute("title", "Show the Companion ⌘\\ · folded to make room for the panes");
+    // Open again (floated over the panes), it reads as any open Companion.
+    rerender(<WindowBar {...props} companionOpen companionFoldedForPanes={false} />);
+    expect(screen.getByRole("button", { name: "Hide the Companion ⌘\\" })).toBeInTheDocument();
+  });
+
   it("opens the scratchpad and shows while it is open", () => {
     const onToggleScratchpad = vi.fn();
     renderBar({ onToggleScratchpad });

@@ -610,15 +610,17 @@
   initial-value: transparent;
 }
 .octo-row-actions-fade {
-  --row-fill: var(--color-octo-panel);
+  /* The row's own ground (Atelier, refined, #1352): the Companion's `bg` at
+     rest, `panel` on the open row, `panel-2` under the pointer. */
+  --row-fill: var(--color-octo-bg);
   --row-wash: transparent;
   transition-property: opacity, --row-wash;
   background:
     linear-gradient(to left, var(--row-wash) calc(100% - 20px), transparent),
     linear-gradient(to left, var(--row-fill) calc(100% - 20px), transparent);
 }
-[data-active] > .octo-row-actions-fade { --row-fill: var(--color-octo-panel-2); }
-.group:not([data-active]):hover > .octo-row-actions-fade { --row-wash: var(--brass-ghost); }
+[data-active] > .octo-row-actions-fade { --row-fill: var(--color-octo-panel); }
+.group:not([data-active]):hover > .octo-row-actions-fade { --row-wash: var(--color-octo-panel-2); }
 
 /* ── Elision primitives · middle truncation ──────────────────────
    For any identifier whose HEAD and TAIL both disambiguate — branch names,

@@ -61,7 +61,7 @@ export function CompanionGrants({ workspaceId }: { workspaceId?: string }) {
       {grants.map((g) => {
         const Icon = ICON[g.kind];
         return (
-          <span key={`${g.kind}:${g.value}`} className="octo-fade-in flex min-w-0 items-center gap-1 text-[10px]" title={grantTitle(g)}>
+          <span key={`${g.kind}:${g.value}`} className="octo-fade-in flex min-w-0 items-center gap-1 text-[11px]" title={grantTitle(g)}>
             <Icon size={10} aria-hidden className="shrink-0 text-octo-mute" />
             <span className="max-w-[14rem] truncate font-mono text-octo-ivory">{g.shown}</span>
             <button
@@ -69,7 +69,7 @@ export function CompanionGrants({ workspaceId }: { workspaceId?: string }) {
               onClick={() => revoke(g)}
               title="Revoke: it asks again"
               aria-label={`Revoke: ${grantTitle(g)}`}
-              className="-mr-1 rounded p-0.5 text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-[var(--brass-ghost)] hover:text-octo-rouge focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className="-mr-1 rounded p-0.5 text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-rouge focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
             >
               <X size={9} aria-hidden />
             </button>

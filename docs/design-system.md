@@ -25,6 +25,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 **Shipped so far:**
 - *PR 1, tokens and primitives:* the derived tokens and radii (§1, §3), `.octo-label`, `Button` and `IconAction`, `Chip`, the restyled `SegmentedControl`, `Fact`'s keyless form and chevron, `--lift-float` in `LIFTED_GROUND`, and the sheet scrim on `ModalShell`.
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
+- *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -668,7 +669,7 @@ Binding norm: **reduce visual noise; give a sense of control and cleanliness —
 | ContextHeader | the bar's left track | The identity cluster, one line: intent glyph · `project / [KEY] name` (sans 13) · the sandbox Shield · the branch fact (mono, middle-truncated) whose popover is the mission card · the working-tree chip · the PR chip. Identity only — never the modes. |
 | ModeSwitcher  | auto, the bar's centre | The segmented control (§4 "Segmented control"), as the app's one segmented **tablist**: sans title-case labels, the chosen segment on `panel` with `--lift-soft` and its icon in brass, the rest mute; one tab stop, ←/→ open the next mode. Four modes: Run (`SquareTerminal`) / Talk (`MessageSquare`) / Review (`GitCompare`) / Direct (`Waypoints`). Icons go on **all four** — iconising only one segment reads as a special case rather than a mode — and the labels stay, because mode navigation is where a wrong guess costs the most; only a narrow window sheds them (≤ 1180px), and only on the inactive modes, which keep icon, tooltip and name. A mode that needs you carries a pulsing 5px brass dot. |
 | Canvas        | flex  | Active mode content (chat / terminal panes, each under its caption / diff / pipeline track+focus pane). Ends `--shell-foot` above the status bar. |
-| Companion     | 280px | Per-mode panels, under one grammar (see "Companion grammar" below): Context+History · Context · Changes · Mission · Changed+commit · Runs+Jira. |
+| Companion     | 312px (280–600), or 0 | On `bg`, folding to nothing (its toggle is in the window bar). Per-mode panels, under one grammar (see "Companion grammar" below): Chats + Conversation · Context + Changes · Ready to commit? + How it was built + Branch · Runs + Current run, the work context above them, the mission foot under them in every mode. |
 | Input bar     | flex  | Serif placeholder, ⌘K kbd hint. |
 
 **Mode canvases at a glance:**
@@ -1172,30 +1173,59 @@ follow rules 1 and 2; new Companion work follows all three.
 |------|--------|-----------------------|
 | Talk | The conversation | Which chats; how full the context is and what it cost |
 | Review | The diff | How the change was built; where the branch stands |
-| Direct | The run | The runs and the logbook |
-| Run | Terminals | **Context** (the focused pane's Claude Code session: context meter, spend, cache share and model; not drawn for anything else in the pane, or when Octopush can't tell the figures are that pane's current session's) · **Changes** (the workspace's uncommitted files, each row opening Review) · **Mission** (the mission's worked time, spend and savings) |
+| Direct | The run | The runs and the current run |
+| Run | Terminals | **Context** (the focused pane's Claude Code session: context meter, spend, cache share and model; not drawn for anything else in the pane, or when Octopush can't tell the figures are that pane's current session's) · **Changes** (the workspace's uncommitted files, each row opening Review) |
+| Every mode | — | **The mission foot**: the mission's worked time, saving and spend, pinned under the sections; it opens the Logbook |
 
-Run's three sections (`CompanionRun`) follow the spec
+**Atelier, refined (2026-11-30, #1352, spec §3.5): the look.** Classes in
+`src/lib/companionStyles.ts`; components `CompanionSection`, `CompanionLink`,
+`CompanionFoot`.
+
+- **Ground.** On `bg`, a `hairline-soft` left edge. The header is the label
+  "Companion" (`.octo-label`), 36px, nothing else: the toggle is the window
+  bar's, and the Companion **folds to nothing** (no strip).
+- **Sections** are split by **22px of space** (`SECTION_SPACE`), never a rule,
+  and hold no framed card. A title is sans 12.5/600 in ivory
+  (`SECTION_TITLE`); its meta sits at the right in mono 10.5, mute
+  (`SECTION_META`). A foldable section folds from its title; the chevron is at
+  the line's right end, shown under the pointer, on focus and while folded.
+- **Rows** are 26px label/value pairs: a sans label in sage, a mono value in
+  ivory at the right (`ROW`, `ROW_VALUE`). A row that is a link is a quiet
+  full-width button, `panel-2` under the pointer (`ROW_BUTTON`); the current
+  one of a list (the open chat, the viewed run) is the raised `panel` card
+  with `--lift-soft` (`ROW_CURRENT`).
+- **Links** are sans 12.5/500 ivory with a trailing `ArrowRight` icon that
+  turns brass and steps forward under the pointer (`CompanionLink`). Arrows are
+  icons, never a glyph in the text.
+- **The foot** is the mission line, `Worked 2h 10m · saved $1.10 · $3.93`, in
+  mono 10.5 over a `hairline-soft`, pinned in every mode; a click opens the
+  Logbook. It replaced Run's Mission section, Talk's mission row and Direct's
+  Logbook card.
+- **The work context's lists** are a small segmented control
+  (`SEGMENT_TRAY`, `segmentClass` `sm`), not pills.
+- **Brass** is left for a meter's fill, a link's arrow under the pointer, a
+  paused run's status and the one ceremonial CTA ("Make it a project").
+
+Run's sections (`CompanionRun`) follow the spec
 `docs/superpowers/specs/2026-11-18-run-mode-and-rail-groups-design.md`, Part 4.
 What they share, for any Companion section built after them:
 
-- **One chrome.** Sections hang on `CompanionSection`: one eyebrow each, one
-  hairline between them, no framed cards inside the panel. A section that
-  folds away as a whole carries the hairline below it, so the rule leaves
-  with it and never doubles under the panel header.
-- **The eyebrow's `meta` says which one.** A section about one thing (a
+- **One chrome.** Sections hang on `CompanionSection` (or its classes): one
+  title each, 22px of space after each, no framed cards inside the panel.
+- **The title's `meta` says which one.** A section about one thing (a
   session) or one figure (`3 files · +84 −12`) puts it at the right of its
-  eyebrow: mute, in its own case, and the part that truncates.
+  title: mono, mute, and the part that truncates.
 - **Figures stay with their owner.** A section that follows the focus is
   cleared when the focus moves and shows the newly focused thing's figures
   only once its own answer arrives; an empty or failed read clears it too.
   While it folds away it keeps what it showed until it has left. Where the
   owner can't be established (Run's Context: see `docs/FEATURES.md`,
   "Session usage"), the section is not drawn.
-- **Label and value rows** are a mono grid: a caps mute label, a sage value.
-- **Brass is spent twice in Run:** the context meter's fill and the serif
-  link into Review. A file path keeps its file name whole (`MidTruncate`,
-  the tail pinned to the name).
+- **Label and value rows** are 26px pairs: a sans label in sage, a mono value
+  in ivory.
+- **Brass in Run** is the context meter's fill and a link's arrow under the
+  pointer. A file path keeps its file name whole (`MidTruncate`, the tail
+  pinned to the name).
 
 ### Direct mode — canvas patterns
 
