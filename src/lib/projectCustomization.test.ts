@@ -9,6 +9,8 @@ vi.mock("./ipc", () => ({
 
 import { ipc } from "./ipc";
 import { saveProjectCustomization } from "./projectCustomization";
+import { useProjectStore } from "../stores/projectStore";
+import type { ProjectInfo } from "./types";
 
 const update = vi.mocked(ipc.updateProjectCustomization);
 const clear = vi.mocked(ipc.clearProjectTint);
@@ -59,5 +61,23 @@ describe("saveProjectCustomization (#1352)", () => {
     const rows = fakeBackend({ p: { name: "Atlas", tint: null } });
     await saveProjectCustomization("p", "Atlas renamed", null);
     expect(rows.p).toEqual({ name: "Atlas renamed", tint: null });
+  });
+
+  it("patches the open project, so the rail shows No tint at once", async () => {
+    const open: ProjectInfo = {
+      id: "p", name: "Atlas", path: "/tmp/atlas", jiraProjectKey: null, pinned: false, tint: "rouge",
+    };
+    useProjectStore.setState({ current: open });
+    await saveProjectCustomization("p", "Atlas renamed", null);
+    expect(useProjectStore.getState().current).toEqual({ ...open, name: "Atlas renamed", tint: null });
+  });
+
+  it("leaves the open project alone when another project is saved", async () => {
+    const open: ProjectInfo = {
+      id: "q", name: "Other", path: "/tmp/other", jiraProjectKey: null, pinned: false, tint: "sage",
+    };
+    useProjectStore.setState({ current: open });
+    await saveProjectCustomization("p", "Atlas", null);
+    expect(useProjectStore.getState().current).toBe(open);
   });
 });
