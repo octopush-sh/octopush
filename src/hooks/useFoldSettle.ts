@@ -10,8 +10,9 @@ export const SETTLED_FRAMES = 3;
 const MAX_SETTLE_FRAMES = 30;
 
 /**
- * A mode switch that flips the Companion between its strip and its width
- * (`strip`, e.g. Run with one pane ↔ Talk with its seat open) glides the
+ * A mode switch that flips the Companion between folded (no width since
+ * #1352; the parameter keeps its old name, `strip`) and its width (e.g. Run
+ * with one pane ↔ Talk with its seat open) glides the
  * canvas wider or narrower. Without a hold, every visible PTY would hear each
  * step of that glide. This holds every PTY's size (`terminalLayoutStore`
  * `settling`, the same suspension as a divider drag: panes refit on frames,

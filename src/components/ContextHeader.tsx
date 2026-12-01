@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, Hammer, PackageX, Wrench } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, Hammer, PackageX, Ticket, Wrench } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { INTENT_ICON, shipsNothing } from "../lib/missionIntent";
 import { checksTitle } from "../lib/prChecks";
@@ -11,7 +11,7 @@ import { issueTypeToken } from "../lib/issueTrackerSelectors";
 import { detectIssueKeys, detectTrackerKey } from "../lib/detectIssueKey";
 import { isKnownStory as isKnownStoryIn, useIssuesStore, useKnownStory } from "../stores/issuesStore";
 import { copyToClipboard } from "../lib/clipboard";
-import { MidTruncate } from "./primitives/MidTruncate";
+import { MidTruncate, seatEllipsis } from "./primitives/MidTruncate";
 import { HeaderSandbox } from "./HeaderSandbox";
 import { portRange, useWorkspacePorts } from "../hooks/useWorkspacePorts";
 import { FOCUS_RING } from "./controls/Button";
@@ -48,8 +48,10 @@ function Sep() {
 }
 
 /** One clickable ticket key, type-tinted, opening that issue in the tracker.
- *  In the bar it is a chip before the name; in the mission popover the
- *  ancestors are plain keys. */
+ *  In the bar it is a chip before the name: a ticket icon and the key, which
+ *  is a rung of the bar's ladder (≤ 1599px the chip is its icon; the key
+ *  stays in its name and its title). In the mission popover the ancestors
+ *  are plain keys. */
 function IssueKey({ issue, chip = false }: { issue: Issue; chip?: boolean }) {
   const tracker = useIssuesStore((s) => (s.tracker === "epiku" ? "Epiku" : "Jira"));
   return (
@@ -57,7 +59,7 @@ function IssueKey({ issue, chip = false }: { issue: Issue; chip?: boolean }) {
       type="button"
       aria-label={`Open ${issue.key} in ${tracker}`}
       title={
-        `${issue.issueType.toUpperCase()}` +
+        `${issue.key} · ${issue.issueType.toUpperCase()}` +
         (issue.priority ? ` · ${issue.priority.toUpperCase()}` : "") +
         ` — ${issue.summary}`
       }
@@ -65,10 +67,21 @@ function IssueKey({ issue, chip = false }: { issue: Issue; chip?: boolean }) {
         void ipc.openFileInSystem(issue.url).catch(() => {});
       }}
       className={`flex-none font-mono text-[11px] ${issueTypeToken(issue)} transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
-        chip ? "rounded-control bg-octo-panel-2 px-[7px] py-[2px] hover:text-octo-ivory" : "-mx-0.5 rounded px-0.5 hover:bg-octo-panel-2"
+        chip
+          ? "inline-flex h-[22px] items-center gap-1 rounded-control bg-octo-panel-2 px-[7px] hover:text-octo-ivory"
+          : "-mx-0.5 rounded px-0.5 hover:bg-octo-panel-2"
       }`}
     >
-      {issue.key}
+      {chip ? (
+        <>
+          <Ticket size={12} aria-hidden className="shrink-0" />
+          <span data-bar-optional="ticket" className="octo-bar-rung octo-bar-ticket-key">
+            {issue.key}
+          </span>
+        </>
+      ) : (
+        issue.key
+      )}
     </button>
   );
 }
@@ -116,6 +129,33 @@ interface Props {
 
 /** The name keeps this many characters before it truncates (#1354 review). */
 const NAME_FLOOR_CH = 12;
+/** The branch value's pinned tail: the characters that tell
+ *  `…-per-shard-copy` from `…-per-shard-guard`. */
+const BRANCH_TAIL = 12;
+/** The branch value shows only while it can keep this many characters (or
+ *  its whole self, when shorter); under that the fact is its icon. */
+export const BRANCH_FLOOR_CH = 8;
+
+/** How many characters the branch value needs to be readable. A branch that
+ *  MidTruncate splits (longer than its tail + 4) needs its pinned tail, then
+ *  one character of its head and the ellipsis (`f…tial-backoff`): with less,
+ *  the tail itself is cut, or the ellipsis is. A shorter one renders whole
+ *  with an end ellipsis, so 8ch of it reads. */
+export function branchFloorChars(branch: string): number {
+  return branch.length > BRANCH_TAIL + 4 ? BRANCH_TAIL + 2 : Math.min(branch.length, BRANCH_FLOOR_CH);
+}
+
+/** Re-cuts the branch value once its collapse has run. MidTruncate re-cuts
+ *  when the cluster resizes, but a value coming back (a rung left, or the
+ *  bar's room kept it) grows inside a cluster that keeps its width, so the
+ *  cut taken as it started to open would stay: the head held at a glyph, or
+ *  less. */
+function recutBranch(e: React.TransitionEvent<HTMLSpanElement>) {
+  if (e.target !== e.currentTarget || e.propertyName !== "max-width") return;
+  const box = e.currentTarget.querySelector<HTMLElement>(".octo-midtrunc");
+  const head = box?.querySelector<HTMLElement>(".octo-midtrunc-head");
+  if (box && head) seatEllipsis(box, head);
+}
 
 /** A row of the mission popover: its key in the label voice, its value. */
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -142,9 +182,12 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
  * hover, a click or Tab, as the provenance popover it replaces was.
  *
  * The bar's ladder (`.octo-bar` in styles.css) sheds what this cluster can
- * spare as the window narrows: the word "unstaged" and the PR number first,
- * then the branch value down to its icon. The name, the Shield, the branch
- * icon, the tree count and the PR and CI glyphs are the floor.
+ * spare as the window narrows: the project and the ticket key (≤ 1599px),
+ * the word "unstaged" and the PR number (≤ 1439px), the branch value
+ * (≤ 1340px). The window bar also measures the cluster (`lib/barFloor.ts`)
+ * and sheds the project, then the branch value, earlier when the room left
+ * can't hold them. The name (12ch), the Shield, the branch icon, the tree
+ * count and the PR and CI glyphs are the floor.
  */
 export function ContextHeader({
   workspaceName,
@@ -255,15 +298,16 @@ export function ContextHeader({
 
       {/* project / [KEY] name — sans 13: the project sage, the name ivory
           600. They are the cluster's own items, not a box of their own, so
-          each keeps its own floor: the project gives way first (a high
-          shrink, no floor) and goes at 1340px, where the status bar still
-          names it; the name keeps 12ch (or its whole self, when shorter), and
-          truncates, whole in its title (#1354 review). */}
+          each keeps its own floor. The project is whole or gone: it goes at
+          1599px, or earlier when the room the bar measures can't hold it
+          (the status bar names it at every width). The name keeps 12ch (or
+          its whole self, when shorter), and truncates, whole in its title
+          (#1354 review). */}
       {projectName && (
-        <span className="octo-bar-rung octo-bar-project ml-0.5 text-[13px] leading-none">
-          {/* The slash truncates with the project, so a project squeezed to
-              nothing never leaves a lone `/` before the name. */}
-          <span className="min-w-0 truncate font-medium text-octo-sage" title={`Project · ${projectName}`}>
+        <span data-bar-optional="project" className="octo-bar-rung octo-bar-project text-[13px] leading-none">
+          {/* The slash is inside the project, so it goes with it; the left
+              padding is the project's own, so the measured need holds it. */}
+          <span className="min-w-0 truncate pl-0.5 font-medium text-octo-sage" title={`Project · ${projectName}`}>
             {projectName}
             <span aria-hidden className="font-normal text-octo-mute">
               {" / "}
@@ -314,12 +358,20 @@ export function ContextHeader({
           <span className="pointer-events-auto flex h-7 min-w-8 items-center gap-1.5 overflow-hidden rounded-control border border-transparent px-2 text-octo-mute transition-colors duration-[var(--dur-quick)] hover:border-octo-hairline-soft hover:bg-octo-panel-2 group-focus-visible:outline-[1.5px] group-focus-visible:outline-offset-2 group-focus-visible:outline-octo-brass">
             <GitBranch size={14} aria-hidden className="shrink-0" />
             {/* The value: a rung of the bar's ladder (≤ 1340px it goes, the
-                icon stays). */}
-            <span className="octo-bar-branch">
-              <MidTruncate text={branch} tail={12} className="font-mono text-[11.5px] text-octo-ivory" />
+                icon stays), and shed earlier when the bar's measured room
+                can't make it readable (`branchFloorChars`,
+                `data-shed-branch`). */}
+            <span data-bar-optional="branch" className="octo-bar-branch" onTransitionEnd={recutBranch}>
+              <MidTruncate text={branch} tail={BRANCH_TAIL} className="font-mono text-[11.5px] text-octo-ivory" />
             </span>
           </span>
         </button>
+        {/* The value's readable minimum in its own face
+            (`branchFloorChars`), measured by the bar: never seen, out of
+            flow. */}
+        <span aria-hidden className="octo-bar-branch-probe font-mono text-[11.5px]">
+          {"0".repeat(branchFloorChars(branch))}
+        </span>
 
         <span
           id="octo-branch-provenance"
@@ -401,7 +453,8 @@ export function ContextHeader({
         </span>
       </span>
 
-      {/* The working tree: a chip, `● 2 unstaged`. The word is a rung. */}
+      {/* The working tree: a chip, `● 2 unstaged`. The word is a rung (the
+          bar's "meta", with the PR number). */}
       {unstaged > 0 ? (
         <span
           title={`${unstaged} files changed in the working tree`}
@@ -409,7 +462,9 @@ export function ContextHeader({
         >
           <span aria-hidden className="h-1.5 w-1.5 flex-none rounded-full bg-octo-verdigris" />
           <span className="octo-tabular">{unstaged}</span>
-          <span className="octo-bar-rung octo-bar-rung-1439">&nbsp;unstaged</span>
+          <span data-bar-optional="meta" className="octo-bar-rung octo-bar-rung-1439 octo-bar-unstaged">
+            &nbsp;unstaged
+          </span>
         </span>
       ) : (
         <span
@@ -432,7 +487,9 @@ export function ContextHeader({
               className={`flex items-center gap-1 rounded font-mono text-[11px] transition-colors ${FOCUS_RING}`}
             >
               <GitPullRequest size={12} aria-hidden className={`shrink-0 ${style.color}`} />
-              <span className={`octo-bar-rung octo-bar-rung-1439 ${style.color}`}>#{pr.number}</span>
+              <span data-bar-optional="meta" className={`octo-bar-rung octo-bar-rung-1439 octo-bar-pr-number ${style.color}`}>
+                #{pr.number}
+              </span>
             </button>
             {pr.checks && (() => {
               const checks = CHECKS_STYLE[pr.checks.state];
@@ -475,7 +532,9 @@ export function ContextHeader({
                 void copyToClipboard(pr.url, "PR URL copied");
               }}
               // No room at rest (it is invisible then): it grows in on the
-              // chip's hover or focus, so it never costs the floor.
+              // chip's hover or focus. The bar's measured floor reserves its
+              // 20px (`w-5`), so the hover never pushes into the switcher.
+              data-bar-reserve="20"
               className={`flex w-0 shrink-0 items-center justify-center overflow-hidden rounded text-octo-mute opacity-0 transition-[width,opacity,color] duration-[var(--dur-quick)] group-focus-within:w-5 group-focus-within:opacity-70 group-hover:w-5 group-hover:opacity-70 hover:!text-octo-ivory focus-visible:opacity-100 ${FOCUS_RING}`}
             >
               <Copy size={11} aria-hidden />

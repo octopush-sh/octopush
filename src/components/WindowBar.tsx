@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { History, NotebookPen, PanelLeft, PanelRight, type LucideIcon } from "lucide-react";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { RunsTray } from "./RunsTray";
@@ -10,6 +10,7 @@ import { useScratchpadStore } from "../stores/scratchpadStore";
 import { useEntitlement } from "../hooks/useEntitlement";
 import type { WorkspaceMode } from "../lib/modes";
 import { tourId } from "../lib/tour/ids";
+import { measureBar } from "../lib/barFloor";
 
 /** The mode's one action on the bar (spec §4.1): Run `New session`, Talk
  *  `New chat`, Direct `Import crew`. Review has none: Accept all stays in its
@@ -53,10 +54,62 @@ interface Props {
 }
 
 /**
+ * Keeps the bar's left floor and its optional atoms in step with what the
+ * cluster really holds (`measureBar`): on every size change of the track or
+ * of an atom in it, whenever an atom mounts or its text changes, and when a
+ * font finishes loading. Runs before paint; one pass a frame at most.
+ * Without ResizeObserver (tests) the CSS fallbacks stand.
+ */
+function useMeasuredFloor(gridRef: RefObject<HTMLDivElement | null>, leftRef: RefObject<HTMLDivElement | null>) {
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    const left = leftRef.current;
+    if (!grid || !left || typeof ResizeObserver === "undefined") return;
+    let frame = 0;
+    const run = () => {
+      frame = 0;
+      measureBar(grid, left);
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(run);
+    };
+    const sizes = new ResizeObserver(schedule);
+    const watch = () => {
+      sizes.disconnect();
+      sizes.observe(left);
+      for (const el of Array.from(left.querySelectorAll(":scope > *, .octo-header > *, .octo-bar-project > span"))) {
+        sizes.observe(el);
+      }
+    };
+    const tree = new MutationObserver(() => {
+      watch();
+      schedule();
+    });
+    watch();
+    run();
+    tree.observe(left, { childList: true, subtree: true, characterData: true });
+    // A face that loads late changes what `ch` and the chips measure without
+    // always resizing an observed box (the name keeps its width while its
+    // 12ch floor moves), so a finished font load measures again.
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    fonts?.addEventListener?.("loadingdone", schedule);
+    void fonts?.ready?.then(schedule);
+    return () => {
+      sizes.disconnect();
+      tree.disconnect();
+      fonts?.removeEventListener?.("loadingdone", schedule);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [gridRef, leftRef]);
+}
+
+/**
  * The window bar (Atelier, refined, #1352, spec §4.1): one 44px bar that holds
  * what the old top bar, the floating ContextHeader card and the mode band held.
- * Three tracks, `1fr auto 1fr`, so the mode switcher sits at the window's
- * centre whatever the sides hold:
+ * Three tracks, `minmax(floor, 1fr) auto minmax(0, 1fr)`, so the mode switcher
+ * sits at the window's centre whenever the centred share holds the left
+ * track's floor, which the bar measures (`useMeasuredFloor`), and moves off
+ * centre only as far as that floor needs:
  *
  * - **left**, the identity cluster: room for the traffic lights, the rail
  *   toggle, then the ContextHeader (intent, `project / name`, the sandbox,
@@ -71,8 +124,9 @@ interface Props {
  * anything marked `data-tauri-drag-region="false"` (the mission popover).
  * Nothing inside carries a bare attribute, which would stop the deep region
  * for its subtree. It is its own query container: its ladder (styles.css,
- * `.octo-bar`) sheds the tail, the project, the branch value, the mode labels
- * and the action's label as the window narrows.
+ * `.octo-bar`) sheds the project, the ticket key, the tail, the branch value,
+ * the mode labels and the action's label as the window narrows, and the
+ * measured room sheds the project, then the branch value, earlier still.
  */
 export function WindowBar({
   railCollapsed,
@@ -104,6 +158,9 @@ export function WindowBar({
   };
 
   const tailText = typeof tail === "string" ? tail : null;
+  const gridRef = useRef<HTMLDivElement>(null);
+  const leftRef = useRef<HTMLDivElement>(null);
+  useMeasuredFloor(gridRef, leftRef);
 
   return (
     <header
@@ -113,15 +170,16 @@ export function WindowBar({
     >
       {/* The grid is a child of the container, not the container itself: a
           container query styles only what is inside it, and the ladder's
-          1340px rung changes the grid's own columns (`.octo-bar-grid`). */}
-      <div className="octo-bar-grid">
+          rungs reach into the grid's tracks. The measured floor and the
+          shed flags are set on the grid (`.octo-bar-grid`, `measureBar`). */}
+      <div ref={gridRef} className="octo-bar-grid">
       {/* Left: the traffic lights' room (the window places them; see
           `trafficLightPosition` in tauri.conf.json), the rail toggle, then
           the identity cluster. */}
       {/* The tracks carry the bar's side padding, not the bar: a container
           query reads its container's content box, and the ladder's rungs are
           the window's widths. */}
-      <div className="flex h-full min-w-0 items-center gap-1 pl-2.5">
+      <div ref={leftRef} className="flex h-full min-w-0 items-center gap-1 pl-2.5">
         <span aria-hidden className="h-full w-[70px] flex-none" />
         <IconAction
           icon={PanelLeft}

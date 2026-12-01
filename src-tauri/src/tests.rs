@@ -1332,6 +1332,43 @@ mod workspace_tests {
     }
 
     #[test]
+    fn update_project_customization_with_none_leaves_the_tint() {
+        let db = test_db();
+        db.insert_project("p", "P", "/tmp/octo-tint-keep-p").unwrap();
+        crate::commands::update_project_customization_in(&db, "p", None, Some("rouge")).unwrap();
+        // A rename with no tint (the genesis "Rename to …", the legacy
+        // migration) keeps the stored tint.
+        crate::commands::update_project_customization_in(&db, "p", Some("Renamed"), None).unwrap();
+        let row = db.list_projects().unwrap().into_iter().find(|t| t.0 == "p").unwrap();
+        assert_eq!(row.1, "Renamed");
+        assert_eq!(row.6, Some("rouge".to_string()));
+        // And a tint with no name keeps the name.
+        crate::commands::update_project_customization_in(&db, "p", None, Some("sage")).unwrap();
+        let row = db.list_projects().unwrap().into_iter().find(|t| t.0 == "p").unwrap();
+        assert_eq!(row.1, "Renamed");
+        assert_eq!(row.6, Some("sage".to_string()));
+    }
+
+    #[test]
+    fn clear_project_tint_clears_only_the_tint() {
+        let db = test_db();
+        db.insert_project("p", "P", "/tmp/octo-tint-clear-p").unwrap();
+        db.insert_project("q", "Q", "/tmp/octo-tint-clear-q").unwrap();
+        crate::commands::update_project_customization_in(&db, "p", Some("Kept"), Some("brass"))
+            .unwrap();
+        crate::commands::update_project_customization_in(&db, "q", None, Some("rouge")).unwrap();
+        // No tint (#1352): the stored tint goes back to NULL; the name stays.
+        crate::commands::clear_project_tint_in(&db, "p").unwrap();
+        let rows = db.list_projects().unwrap();
+        let p = rows.iter().find(|t| t.0 == "p").unwrap();
+        assert_eq!(p.1, "Kept");
+        assert_eq!(p.6, None);
+        // Another project's tint is untouched.
+        let q = rows.iter().find(|t| t.0 == "q").unwrap();
+        assert_eq!(q.6, Some("rouge".to_string()));
+    }
+
+    #[test]
     fn soft_close_hides_then_reopen_restores_project() {
         let db = test_db();
         db.insert_project("p1", "Proj One", "/tmp/octo-p1").unwrap();

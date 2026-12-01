@@ -113,6 +113,10 @@ describe("CompanionContext", () => {
     expect(block).toHaveTextContent("of which sub-agents$0.40");
     expect(block).toHaveTextContent("saved vs all-strong$1.75 · 58%");
     expect(screen.getByText("tool calls")).toBeInTheDocument();
+    // Spent is data: ivory like every value (spec §3.5, as Run's Spent), never brass.
+    const spent = screen.getByText("$1.25");
+    expect(spent.style.color).toBe("var(--color-octo-ivory)");
+    expect(costLines(cost()).find((l) => l.key === "spent")?.tone).toBe("ivory");
   });
 
   it("renders no cost block when nothing was billed yet", async () => {

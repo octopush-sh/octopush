@@ -31,6 +31,7 @@ import { Reveal } from "./primitives/Reveal";
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
 import { CommentTray } from "./review/CommentTray";
 import { SECTION_HEAD, SECTION_SPACE, SECTION_TITLE } from "../lib/companionStyles";
+import { Chip } from "./controls/Chip";
 
 interface Props {
   workspaceId: string;
@@ -382,16 +383,14 @@ function ProvenanceTurn({ turn, onJump }: { turn: Turn; onJump?: (file: string, 
           {/* File chips — click to jump to the file in the diff. */}
           <div className="mb-1 flex flex-wrap gap-1">
             {turn.files.map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => onJump?.(f, null)}
-                title={`Jump to ${f}`}
-                // A chip (spec §3.9): data, mono 11 on `panel-2`, no border.
-                className="max-w-full truncate rounded-control bg-octo-panel-2 px-[7px] py-0.5 font-mono text-[11.5px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
-              >
-                {f.split("/").pop()}
-              </button>
+              // A chip (spec §3.9): data, mono 11 on `panel-2`, no border.
+              // The chip is a flex box, so the ellipsis lives on its text: a
+              // min-w-0 block that can shrink. The title carries the full path.
+              <Chip key={f} onClick={() => onJump?.(f, null)} title={`Jump to ${f}`}>
+                <span data-testid="provenance-chip-name" className="block min-w-0 truncate">
+                  {f.split("/").pop()}
+                </span>
+              </Chip>
             ))}
           </div>
           {loading ? (
@@ -541,9 +540,15 @@ export function BranchSecretScan({ workspacePath, base, commits }: { workspacePa
           data-tour="review-companion-scan-branch"
           onClick={run}
           title={`Check every commit since ${baseName(base)} for possible secrets. Changes nothing.`}
-          className="flex min-h-[26px] items-center gap-1.5 rounded-control text-[12.5px] font-medium text-octo-ivory transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
+          // A Companion link: sage at rest, ivory under the pointer, its
+          // icon turning brass (the same tokens and timing as CompanionLink).
+          className="group/scan flex min-h-[26px] items-center gap-1.5 rounded-control text-[12.5px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
         >
-          <ShieldCheck size={12} aria-hidden className="shrink-0 text-octo-mute" />
+          <ShieldCheck
+            size={12}
+            aria-hidden
+            className="shrink-0 text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover/scan:text-octo-brass"
+          />
           {scan.state === "idle" ? "Scan this branch's commits" : "Scan again"}
         </button>
       )}

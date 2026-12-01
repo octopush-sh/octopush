@@ -41,13 +41,15 @@ export function usd(n: number): string {
  *  wording is tested: spent (sub-agents' share aside), and the saving
  *  against every token running on the strong tier — only when that tier is
  *  priced and the saving is real. */
-export function costLines(cost: ThreadCost | null): Array<{ key: string; label: string; value: string; tone: "brass" | "sage" | "verdigris" }> {
+export function costLines(cost: ThreadCost | null): Array<{ key: string; label: string; value: string; tone: "ivory" | "sage" | "verdigris" }> {
   if (!cost || cost.calls <= 0) return [];
   const unpricedCalls = cost.unpricedCalls ?? 0;
   const allUnpriced = unpricedCalls > 0 && unpricedCalls >= cost.calls;
-  const lines: Array<{ key: string; label: string; value: string; tone: "brass" | "sage" | "verdigris" }> = [
+  const lines: Array<{ key: string; label: string; value: string; tone: "ivory" | "sage" | "verdigris" }> = [
     // Every call unpriced: the cost is unknown, never "$0.00".
-    { key: "spent", label: "spent", value: allUnpriced ? "unpriced" : usd(cost.spentUsd), tone: allUnpriced ? "sage" : "brass" },
+    // A cost is data, so ivory like every row's value (spec §3.5; Run's
+    // Spent reads the same), never brass.
+    { key: "spent", label: "spent", value: allUnpriced ? "unpriced" : usd(cost.spentUsd), tone: allUnpriced ? "sage" : "ivory" },
   ];
   if (cost.subagentsUsd > 0) {
     lines.push({ key: "agents", label: "of which sub-agents", value: usd(cost.subagentsUsd), tone: "sage" });
@@ -119,8 +121,8 @@ export function CompanionContext({
                 label={l.label}
                 value={l.value}
                 valueColor={
-                  l.tone === "brass"
-                    ? "var(--color-octo-brass)"
+                  l.tone === "ivory"
+                    ? "var(--color-octo-ivory)"
                     : l.tone === "verdigris"
                       ? "var(--color-octo-verdigris)"
                       : "var(--color-octo-sage)"
