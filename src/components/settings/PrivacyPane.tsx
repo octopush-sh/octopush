@@ -4,7 +4,8 @@
 // the same change (the website quotes this copy).
 import { useEffect, useState } from "react";
 import { ipc } from "../../lib/ipc";
-import { PaneHeader, ToggleRow } from "./shared";
+import { PaneHeader, SettingsCard, ToggleRow } from "./shared";
+import { tourId } from "../../lib/tour/ids";
 
 /** Inline file path inside body copy: plain content, so ivory mono on the
  *  onyx code chip (as in What's New) — never brass, which stays on the
@@ -71,9 +72,8 @@ export function PrivacyPane() {
   return (
     <>
       <PaneHeader
-        eyebrow="Privacy"
-        title="What stays, what leaves."
-        subtitle="Your work stays on this Mac, unless you turn on sync. Requests to AI providers go straight from this machine to the provider, never through Octopush."
+        title="Privacy"
+        lead="Your work stays on this Mac, unless you turn on sync. Requests to AI providers go straight from this machine to the provider, never through Octopush."
       />
 
       <ul className={INVENTORY_LIST_CLASS} data-testid="privacy-inventory">
@@ -167,7 +167,7 @@ function QuietClaudeCodeRow() {
   }
 
   return (
-    <div data-tour="settings-quiet-claude-code">
+    <SettingsCard tour={tourId("settings-quiet-claude-code")}>
       <ToggleRow
         label={QUIET_LABEL}
         description={
@@ -182,6 +182,6 @@ function QuietClaudeCodeRow() {
         busy={busy}
         testId="quiet-claude-code-switch"
       />
-    </div>
+    </SettingsCard>
   );
 }

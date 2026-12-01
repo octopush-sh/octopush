@@ -30,6 +30,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 6, Run:* the canvas is one terminal card (§8 "Run mode — the terminal card"): the session line in its 38px `panel` head (cells carry names while four or fewer fit), the panes and their captions on the theme's terminal ground in its body, the card's corners kept by the panes' slots; the empty state with an ink **Open terminal**; the spawn failure with a rouge label and a ghost **Try the shell again**; the offline line above the card.
 - *PR 6b, the terminal ground:* a Moon/Sun toggle in the Run card's head and a **Terminal ground** row in Settings › Appearance put every session's terminal on the theme's other ground, with an ANSI ink set solved for it in every theme (§1, `otherGroundPalette`).
 - *PR 7, the Direct launcher:* the brief card with its facts (At most, Runs in, unattended) and the ceremonial Begin, the notes between the card and Crew, the ticket rail as a radiogroup of 150px cards at full ink, the stage line as a card, the runs-left line, and the offline rule (§8 "Direct mode — canvas patterns").
+- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The other panes take the header and the section titles now and their cards in the second half.
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -205,7 +206,7 @@ Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on 
 <SegmentedControl ariaLabel="Tab width" size="sm" value={w} onChange={setW}
                   options={[{ value: "2", label: "2" }, { value: "4", label: "4" }]} />
 ```
-Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
+Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. With `moveOnly` they only move focus, and Space, Enter or a click chooses: for a choice with a side effect beyond the screen. Every Settings segment is move-only (`Segments`, the Editor's tab width), like the theme grid. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
 
 ### Eyebrow label (retiring)
 ```tsx
@@ -1398,8 +1399,32 @@ frames a destination, not an interruption. Rules:
   `octo-fade-in`) and the capture-phase Escape handling (defers to ModalShell
   dialogs stacked on top at z-50; never hijacks Escape from a focused field).
   `<RoomClose>` is the canonical `ESC · CLOSE` affordance.
-- Header: the Settings recipe — mono eyebrow + serif title (or app-scoped live
-  meta) + right-aligned quiet actions + RoomClose.
+- Header (Settings, Atelier, refined, #1352, spec §4.8): 52px; the Octo at
+  18px, the room's name in the label voice (`.octo-label`), and at the right a
+  quiet `Button` reading `Esc` (mono, mute) + "Close". No serif headline in the
+  header: each pane carries one. Mission Control keeps the older recipe (mono
+  eyebrow + serif title + `RoomClose`) until the sweep (PR 13).
+- **Settings nav:** 220px on the room's ground, a `hairline-soft` right edge;
+  groups in the label voice; rows 32px, 6px, sans 13 in sage (ivory on
+  `panel-2` under the pointer); the current row takes `panel` + `--lift-soft`
+  and ivory ink, never a brass fill or a brass edge. Weight and height never
+  change between states, so switching tabs moves nothing.
+- **Settings panes — cards of rows** (`settings/shared.tsx`): `PaneHeader`
+  (one serif 24px headline, the pane's name, over one sans 13px line in sage),
+  `SectionTitle` (sans 12.5/600 ivory, optional sage help line; never mono,
+  never brass), `SettingsCard` (`panel`, `hairline-soft`, `rounded-card`,
+  `--lift-soft`, rows split by the soft hairline) and `SettingRow` (title sans
+  13/500, help sans 12 sage, the control at the right: a `Switch`, a field on
+  `border-strong` (`ROW_INPUT`), a small `SegmentedControl`, a `Stepper`, a
+  quiet or ghost `Button`). `ToggleRow` and `SegmentedRow` are rows of that
+  shape. Sections are 22px apart (`PANE_SECTIONS`). A row's status line
+  ("Saved") is mono 11px verdigris. The `Switch` is 30 × 18: off, a
+  `border-strong` track and a sage knob; on, brass-ghost under a brass-dim
+  edge with a brass knob (the one place a setting spends brass: it is live).
+- **Choosing a theme** (Appearance): `panel` cards (10px, soft hairline) in a
+  2-column `radiogroup`; the chosen card takes a brass-dim edge, the soft lift
+  and a brass check. Arrows move focus without applying (applying repaints
+  the window); Enter, Space or a click applies.
 - Settings panes share one content column: `Settings.tsx` renders every pane
   inside `max-w-[var(--settings-content)]`, so cards and notes end at the same
   x on every tab. A pane never sets a width of its own; one that needs two

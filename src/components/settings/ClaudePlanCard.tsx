@@ -10,7 +10,7 @@ import {
   ageLabel, currentWindows, hasReset, orderWindows, pctLabel, planTone, planWarning, rejectedLabel, resetLabel, toneClass,
   toneColor, windowName, windowTone,
 } from "../../lib/claudePlan";
-import { SectionLabel } from "./shared";
+import { SectionTitle } from "./shared";
 
 /** Only the clock: ages and "reset since" stay true. New windows arrive
  *  through the store's `plan://updated` listener. */
@@ -29,7 +29,7 @@ export function ClaudePlanCard() {
   const warning = planWarning(windows, now);
   return (
     <div className="octo-fade-in mt-8" data-tour="usage-claude-plan">
-      <SectionLabel>Claude plan</SectionLabel>
+      <SectionTitle>Claude plan</SectionTitle>
       <ul className="space-y-1.5" data-testid="usage-claude-plan">
         {orderWindows(windows).map((w) => {
           const reset = hasReset(w, now);
