@@ -242,6 +242,8 @@ describe("stage dock", () => {
       // 960px with the rail and the Companion open leaves the builder ~350px.
       at(350);
       const { unmount } = render(<PipelineBuilder pipeline={null} onClose={vi.fn()} />);
+      // Stacked but closed, the graph has the whole height: the minimap stays.
+      expect(screen.getByTestId("minimap").className).not.toContain("opacity-0");
       fireEvent.click(screen.getByTestId("flow-node-select"));
       const dock = screen.getByTestId("stage-dock");
       expect(dock.parentElement).toHaveAttribute("data-stacked");
@@ -250,8 +252,11 @@ describe("stage dock", () => {
       expect(dock.className).toContain("border-t");
       expect(dock.className).not.toContain("w-[320px]");
       expect(within(dock).getByLabelText("Stage name")).toBeTruthy();
-      // Stacked, the graph is half the height: the minimap yields its corner.
+      // Stacked open, the graph is half the height: the minimap yields its corner.
       expect(screen.getByTestId("minimap").className).toContain("opacity-0");
+      // Closed again, it comes back.
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByTestId("minimap").className).not.toContain("opacity-0");
       unmount();
 
       at(1100);

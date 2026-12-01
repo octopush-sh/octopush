@@ -362,9 +362,10 @@ function BuilderInner({ pipeline, onClose }: Props) {
     ro.observe(row);
     return () => ro.disconnect();
   }, []);
-  // Stacked, the graph is half the height: the minimap yields its corner to
-  // the zoom controls, as it does on a narrow graph.
-  const showMiniMap = miniMapShown && !stacked;
+  // With the inspector stacked open under it, the graph is half the height:
+  // the minimap yields its corner to the zoom controls, as it does on a
+  // narrow graph, and comes back when the inspector closes.
+  const showMiniMap = miniMapShown && !(stacked && dockOpen);
 
   // The crew report card (#983) of the saved pipeline, read once per open.
   const savedId = pipeline?.pipeline.id ?? null;
