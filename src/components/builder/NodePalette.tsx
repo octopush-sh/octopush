@@ -126,7 +126,7 @@ export function NodePalette({ open, onToggle, onAdd, onNewRole, onEditRole }: Pr
                           e.dataTransfer.effectAllowed = "move";
                         }}
                         onClick={() => onAdd(a.role)}
-                        className="flex h-7 min-w-0 flex-1 cursor-grab items-center gap-2 rounded-control px-2 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass active:cursor-grabbing"
+                        className="flex h-7 min-w-0 flex-1 cursor-grab items-center gap-1.5 rounded-control px-2 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass active:cursor-grabbing"
                       >
                         <span className="text-octo-mute transition-colors duration-[var(--dur-quick)] group-hover:text-octo-ivory">
                           <Icon size={14} strokeWidth={1.75} aria-hidden />
