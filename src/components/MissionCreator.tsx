@@ -324,8 +324,21 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setStep(2);
   }
 
+  // One create at a time: `creating` is state, so a second ⌘↵ or click that
+  // lands before the re-render would still read it false. The ref is set
+  // the moment a create starts.
+  const creatingRef = useRef(false);
   async function handleCreate() {
-    if (!taskValid) return;
+    if (!taskValid || creatingRef.current) return;
+    creatingRef.current = true;
+    try {
+      await createMission();
+    } finally {
+      creatingRef.current = false;
+    }
+  }
+
+  async function createMission() {
     setCreating(true);
     setError(null);
     // Picking a PR overrides the manual isolation choice — one effective value.
@@ -441,10 +454,28 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     function onKey(e: KeyboardEvent) {
       if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented) return;
       e.preventDefault();
+      // A held key repeats; a create already under way takes no second one.
+      if (e.repeat || creatingRef.current) return;
       void createRef.current();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  }, [step]);
+
+  // Changing step swaps the body (FadeSwap) and the footer's buttons: the
+  // focused control goes away with them. Hold the focus on the sheet until
+  // the step's first field takes it on mount (the chosen intent card, the
+  // Task field, the setup script), so Tab never leaves the sheet.
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const firstStep = useRef(true);
+  useEffect(() => {
+    if (firstStep.current) {
+      firstStep.current = false;
+      return;
+    }
+    const sheet = sheetRef.current;
+    const at = document.activeElement;
+    if (sheet && (!at || at === document.body || !sheet.contains(at))) sheet.focus({ preventScroll: true });
   }, [step]);
 
   // One fact's popover open at a time.
@@ -478,8 +509,10 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     // click; Escape and Close do, unless an inner menu took the Escape.
     <ModalShell onClose={cancel} closeOnBackdrop={false} yieldEscape ariaLabel="A new mission" panelClassName="w-[620px] max-w-full">
       <div
+        ref={sheetRef}
+        tabIndex={-1}
         data-testid="mission-sheet"
-        className="flex max-h-[calc(100vh-48px)] flex-col overflow-hidden rounded-sheet border border-octo-hairline bg-octo-panel shadow-[var(--lift-float)]"
+        className="flex max-h-[calc(100vh-48px)] flex-col overflow-hidden rounded-sheet border border-octo-hairline bg-octo-panel shadow-[var(--lift-float)] outline-none"
       >
         {/* Header: the project, the step index, Close. */}
         <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-octo-hairline-soft pl-5 pr-3">
@@ -525,6 +558,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       meta={INTENT_META[key]}
                       shortcut={String(i + 1)}
                       selected={intent === key}
+                      autoFocus={intent === key}
                       onSelect={() => chooseIntent(key)}
                     />
                   ))}
@@ -636,7 +670,16 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       onToggle={() => setOpenFact((f) => (f === "ships" ? null : "ships"))}
                       onClose={closeFact}
                     >
-                      <p className="m-0 max-h-[176px] overflow-y-auto pr-1 text-[12px] leading-[1.5] text-octo-sage">{SHIPS_NOTHING}</p>
+                      {/* A scrolling region the keyboard can reach: Tab lands on
+                          it, and the arrows scroll it. */}
+                      <div
+                        role="region"
+                        aria-label="What a mission that ships nothing allows"
+                        tabIndex={0}
+                        className={`max-h-[176px] overflow-y-auto rounded-control pr-1 text-[12px] leading-[1.5] text-octo-sage ${FOCUS_RING}`}
+                      >
+                        <p className="m-0">{SHIPS_NOTHING}</p>
+                      </div>
                     </Fact>
                   ) : fromPr ? (
                     <Fact
@@ -687,6 +730,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     Setup script <span className="font-normal text-octo-mute">(optional)</span>
                   </FieldLabel>
                   <textarea
+                    autoFocus
                     data-tour="mission-setup-script"
                     value={setupScript}
                     onChange={(e) => {
@@ -850,6 +894,7 @@ const IntentCard = ({
   meta,
   shortcut,
   selected,
+  autoFocus,
   onSelect,
 }: {
   ref: (el: HTMLButtonElement | null) => void;
@@ -858,6 +903,8 @@ const IntentCard = ({
   meta: { icon: LucideIcon; title: string; desc: string };
   shortcut: string;
   selected: boolean;
+  /** The step's first field: the chosen card takes the focus on mount. */
+  autoFocus: boolean;
   onSelect: () => void;
 }) => {
   const Icon = meta.icon;
@@ -868,6 +915,7 @@ const IntentCard = ({
       role="radio"
       aria-checked={selected}
       tabIndex={selected ? 0 : -1}
+      autoFocus={autoFocus}
       data-tour={tour}
       onClick={onSelect}
       style={{ animationDelay: `calc(${index} * var(--stagger-step))` }}

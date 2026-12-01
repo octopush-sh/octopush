@@ -1128,6 +1128,30 @@ describe("MissionCreator", () => {
       expect(screen.getByText("1–6 to choose · Esc to cancel")).toHaveClass("font-mono");
     });
 
+    it("every ↵ in the sheet is a key hint inside a <kbd>, on all three steps", async () => {
+      render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
+      /** The text nodes holding a ↵, and the ones that sit outside a <kbd>. */
+      const returns = () => {
+        const sheet = screen.getByTestId("mission-sheet");
+        const walker = document.createTreeWalker(sheet, NodeFilter.SHOW_TEXT);
+        const found: Text[] = [];
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.textContent?.includes("↵")) found.push(n as Text);
+        return { found, loose: found.filter((t) => !t.parentElement?.closest("kbd")) };
+      };
+      let r = returns();
+      expect(r.found.length).toBeGreaterThan(0);
+      expect(r.loose).toEqual([]);
+      const task = await gotoTask();
+      r = returns();
+      expect(r.found.length).toBeGreaterThan(0);
+      expect(r.loose).toEqual([]);
+      fireEvent.keyDown(task, { key: "Enter" });
+      await screen.findByPlaceholderText("npm install");
+      r = returns();
+      expect(r.found.map((t) => t.textContent)).toContain("⌘↵");
+      expect(r.loose).toEqual([]);
+    });
+
     it("Back buttons carry no arrow glyphs in their text", async () => {
       render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
       const noArrows = (el: HTMLElement) => expect(el.textContent).not.toMatch(/[←→⟶↵«»‹›]/);
@@ -1229,6 +1253,73 @@ describe("MissionCreator · the sheet (#1352)", () => {
     expect(begin.querySelector("kbd")).toHaveTextContent("⌘↵");
     fireEvent.keyDown(await screen.findByPlaceholderText("npm install"), { key: "Enter", metaKey: true });
     await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+  });
+
+  it("⌘↵ twice, or held, starts one create only", async () => {
+    let finish!: (ws: typeof mockWorkspace) => void;
+    const mockCreate = vi.fn(() => new Promise<typeof mockWorkspace>((r) => { finish = r; }));
+    vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+    open();
+    const task = await gotoTask();
+    fireEvent.keyDown(task, { key: "Enter" });
+    const field = await screen.findByPlaceholderText("npm install");
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true, repeat: true });
+    // A click on Begin while it runs doesn't start another either.
+    fireEvent.click(screen.getByRole("button", { name: /^Begin/ }));
+    await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      finish(mockWorkspace);
+    });
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("a held ⌘↵ (a key repeat) never begins the mission", async () => {
+    const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+    vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+    open();
+    const task = await gotoTask();
+    fireEvent.keyDown(task, { key: "Enter" });
+    const field = await screen.findByPlaceholderText("npm install");
+    fireEvent.keyDown(field, { key: "Enter", metaKey: true, repeat: true });
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focus in the sheet across steps: each step's first field takes it", async () => {
+    open();
+    const sheet = screen.getByTestId("mission-sheet");
+    // Step 1: the chosen card.
+    expect(screen.getByRole("radio", { name: /Build something new/ })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    // While the body crossfades, the sheet holds the focus.
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    // Step 2: the Task field.
+    expect(await screen.findByPlaceholderText(TASK_PLACEHOLDER)).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    // Step 3: the setup script.
+    expect(await screen.findByPlaceholderText("npm install")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    expect(await screen.findByPlaceholderText(TASK_PLACEHOLDER)).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Build something new/ })).toHaveFocus());
+  });
+
+  it("the Ships nothing account is a scroll region the keyboard can reach", async () => {
+    open();
+    fireEvent.keyDown(window, { key: "6" });
+    await screen.findByPlaceholderText(TASK_PLACEHOLDER);
+    fireEvent.click(screen.getByRole("button", { name: "Git: Ships nothing" }));
+    const region = await screen.findByRole("region", { name: "What a mission that ships nothing allows" });
+    expect(region).toHaveAttribute("tabindex", "0");
+    expect(region).toHaveClass("overflow-y-auto");
+    expect(region).toHaveTextContent(/Octopush refuses the git pushes/);
+    region.focus();
+    expect(region).toHaveFocus();
+    // Focus inside the popover keeps it open.
+    expect(screen.getByRole("dialog", { name: "Runs locally, ships nothing" })).toBeInTheDocument();
   });
 
   it("shows the branch preview under the Branch field: the base and the worktree path", async () => {
