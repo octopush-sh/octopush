@@ -32,6 +32,16 @@ import type { SearchHit } from "../lib/types";
 import { useEditorStore } from "../stores/editorStore";
 import { useRecentFilesStore } from "../stores/recentFilesStore";
 import { ModalShell } from "./ModalShell";
+import { X } from "lucide-react";
+import { IconAction } from "./controls/Button";
+import {
+  PALETTE_EMPTY,
+  PALETTE_FOOT,
+  PALETTE_FRAME,
+  PALETTE_INPUT,
+  PALETTE_QUERY,
+  PALETTE_ROW,
+} from "../lib/sheetStyles";
 
 type Mode = "files" | "text";
 
@@ -44,8 +54,11 @@ const OVERSCAN = 8;
 /** Ranking work per slice; the rest of the frame is left for input and paint. */
 const RANK_SLICE_MS = 8;
 
-const INPUT_CLASS =
-  "flex-1 bg-transparent font-serif text-[14px] text-octo-ivory outline-none placeholder:text-octo-mute";
+const INPUT_CLASS = PALETTE_INPUT;
+
+/** The keyboard-active file row: the palette's marker (an inset brass edge,
+ *  ivory ink, no fill), as `.octo-palette` gives cmdk's rows. */
+const FILE_ROW_ACTIVE = "aria-selected:text-octo-ivory aria-selected:shadow-[inset_2px_0_0_var(--color-octo-brass)]";
 
 const LISTBOX_ID = "file-finder-results";
 const rowId = (i: number) => `file-finder-row-${i}`;
@@ -240,29 +253,20 @@ export function WorkspaceSearchPalette({
 
   return (
     <ModalShell onClose={onClose} align="top" topOffset="pt-[14vh]" ariaLabel="Search workspace">
-      <div
-        onKeyDown={handleKeyDown}
-        className="w-[640px] rounded-xl bg-octo-panel"
-        style={{
-          border: "1px solid var(--brass-dim)",
-          boxShadow:
-            "0 30px 60px -10px rgba(0,0,0,0.6), 0 0 0 6px rgba(212, 165, 116, 0.04)",
-        }}
-      >
+      <div onKeyDown={handleKeyDown} className={`${PALETTE_FRAME} w-[640px] max-w-[92vw]`}>
         <Command
           loop
           // Files are ranked by lib/fileMatch, text by the backend.
           shouldFilter={false}
-          className="overflow-hidden rounded-xl"
         >
-          {/* Header — mode prefix, input, esc hint. */}
-          <div className="flex items-center gap-3 border-b border-octo-hairline px-4 py-3">
+          {/* Header — the mode, the input, Close. */}
+          <div className={PALETTE_QUERY}>
             <button
               type="button"
               onClick={toggleMode}
               data-tour="file-finder-mode"
               title={mode === "files" ? "Search text instead (Tab)" : "Find files instead (Tab)"}
-              className="shrink-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass transition-colors duration-[220ms] hover:text-octo-ivory"
+              className="h-6 shrink-0 rounded-control px-1.5 text-[12.5px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
             >
               {mode === "files" ? "Files" : "Text"}
             </button>
@@ -297,14 +301,7 @@ export function WorkspaceSearchPalette({
                 className={INPUT_CLASS}
               />
             )}
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close"
-              className="rounded border border-octo-hairline bg-octo-onyx px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute transition-colors hover:border-octo-brass hover:text-octo-brass"
-            >
-              ESC
-            </button>
+            <IconAction icon={X} label="Close  Esc" onClick={onClose} />
           </div>
 
           {/* Results */}
@@ -320,7 +317,7 @@ export function WorkspaceSearchPalette({
               onSelect={(path) => openMatch(path)}
             />
           ) : (
-            <Command.List className="max-h-[420px] overflow-y-auto py-2">
+            <Command.List className="max-h-[420px] overflow-y-auto py-1.5">
               <TextResults
                 hits={hits}
                 loading={textLoading}
@@ -339,7 +336,7 @@ export function WorkspaceSearchPalette({
           )}
 
           {/* Footer — cap notice, where Tab goes. */}
-          <div className="flex items-center gap-3 border-t border-octo-hairline px-4 py-2 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute">
+          <div className={PALETTE_FOOT}>
             {mode === "files" && capped && (
               <span data-tour="file-finder-capped">
                 Showing the first {FILE_LIST_CAP.toLocaleString("en-US")} files
@@ -400,21 +397,21 @@ function FilesResults({
 
   if (error) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-rouge">
+      <div className={`${PALETTE_EMPTY} text-octo-rouge`}>
         Couldn't list the files in this workspace: {error}
       </div>
     );
   }
   if (loading && total === 0) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-mute">
+      <div className={PALETTE_EMPTY}>
         Scanning workspace…
       </div>
     );
   }
   if (total === 0 || matches.length === 0) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-mute">
+      <div className={PALETTE_EMPTY}>
         {total === 0 ? "No files in this workspace." : "No matching files."}
       </div>
     );
@@ -439,16 +436,12 @@ function FilesResults({
         aria-selected={i === selected}
         onMouseMove={() => i !== selected && onHover(i)}
         onClick={() => onSelect(path)}
-        // Same highlight as cmdk rows (CommandPalette's `[cmdk-item]` rule).
-        className="absolute inset-x-1 flex cursor-pointer items-center gap-2 rounded-md px-3 text-[12.5px] text-octo-sage aria-selected:bg-[var(--brass-ghost)] aria-selected:text-octo-ivory"
+        // Same marker as cmdk rows (`.octo-palette` in styles.css).
+        className={`${PALETTE_ROW} absolute inset-x-0 gap-2 text-[12.5px] ${FILE_ROW_ACTIVE}`}
         style={{ top: LIST_PAD + i * ROW_HEIGHT, height: ROW_HEIGHT }}
       >
         <span className="truncate font-mono text-octo-ivory">{name}</span>
-        {line !== undefined && (
-          <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass">
-            :{line}
-          </span>
-        )}
+        {line !== undefined && <span className="shrink-0 font-mono text-[11px] text-octo-sage">:{line}</span>}
         {dir && (
           <span className="truncate font-mono text-[11px] text-octo-mute">
             {dir}
@@ -493,28 +486,28 @@ function TextResults({
 }) {
   if (error) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-rouge">
+      <div className={`${PALETTE_EMPTY} text-octo-rouge`}>
         {error}
       </div>
     );
   }
   if (emptyHint) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-mute">
+      <div className={PALETTE_EMPTY}>
         {emptyHint}
       </div>
     );
   }
   if (loading) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-mute">
+      <div className={PALETTE_EMPTY}>
         Searching…
       </div>
     );
   }
   if (hits.length === 0) {
     return (
-      <div className="px-6 py-8 text-center font-serif text-[13px] text-octo-mute">
+      <div className={PALETTE_EMPTY}>
         No matches.
       </div>
     );
@@ -527,15 +520,13 @@ function TextResults({
           // Disable cmdk's filtering for text-mode by using a stable value.
           value={`${hit.file}-${hit.line}-${i}`}
           onSelect={() => onSelect(hit)}
-          className="mx-1 flex cursor-pointer flex-col gap-0.5 rounded-md px-3 py-1.5 text-[12.5px] text-octo-sage aria-selected:text-octo-ivory"
+          className={`${PALETTE_ROW} flex-col items-stretch gap-0.5 py-1.5 text-[12.5px]`}
         >
           <div className="flex items-baseline gap-2">
             <span className="truncate font-mono text-[12px] text-octo-ivory">
               {hit.file}
             </span>
-            <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass">
-              :{hit.line}
-            </span>
+            <span className="shrink-0 font-mono text-[11px] text-octo-sage">:{hit.line}</span>
           </div>
           <div className="truncate font-mono text-[11px] leading-[1.5] text-octo-sage">
             {hit.preview}

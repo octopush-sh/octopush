@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
-import { SwitcherFrame, switcherRowClass } from "./SwitcherFrame";
+import { SWITCHER_EMPTY, SWITCHER_META, SWITCHER_NAME, SWITCHER_NEW, SwitcherFrame, switcherRowClass } from "./SwitcherFrame";
 import { RUN_PANES, useTerminalsStore } from "../../stores/terminalsStore";
 import { besideReplaces, useTerminalLayoutStore } from "../../stores/terminalLayoutStore";
 import { iconForSessionRole } from "../../lib/roleIcons";
@@ -217,7 +217,7 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
         replaces && (
           <div
             data-testid="session-switcher-replaces"
-            className="octo-fade-in border-b border-octo-hairline px-4 py-2 font-mono text-[10px] text-octo-mute"
+            className="octo-fade-in border-b border-octo-hairline-soft px-4 py-2 text-[12px] text-octo-sage"
           >
             Replaces the session in the focused pane
           </div>
@@ -240,7 +240,7 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
       }
     >
           {matches.length === 0 && query.trim() !== "" && (
-            <div className="px-4 py-6 text-center font-serif text-[13px] text-octo-mute">
+            <div className={SWITCHER_EMPTY}>
               No session matches that.
             </div>
           )}
@@ -272,16 +272,14 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
                       aria-hidden
                       className={t.busy ? "text-octo-brass" : "text-octo-verdigris"}
                     />
-                    <span className="min-w-0 flex-1 truncate font-serif text-[13px] text-octo-ivory">
+                    <span className={SWITCHER_NAME}>
                       {t.label}
                     </span>
                     {t.id === activeId && (
-                      <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-brass">
-                        here
-                      </span>
+                      <span className="octo-label shrink-0 text-octo-sage">here</span>
                     )}
                   </span>
-                  <span className="mt-0.5 flex min-w-0 items-center font-mono text-[10px] text-octo-mute">
+                  <span className={SWITCHER_META}>
                     <span className="min-w-0 truncate">{state}</span>
                     {wait && (
                       // The pane caption's suffix: mute mono, one static brass dot.
@@ -311,12 +309,12 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
             aria-selected={selected === maxSel}
             onMouseEnter={() => setSel(maxSel)}
             onClick={() => choose(maxSel)}
-            className={switcherRowClass(selected === maxSel, "border-t border-t-octo-hairline")}
+            className={switcherRowClass(selected === maxSel, "border-t border-t-octo-hairline-soft")}
           >
             <span className="flex w-4 shrink-0 justify-center text-octo-mute">
               <Plus size={12} strokeWidth={1.75} aria-hidden />
             </span>
-            <span className="font-serif text-[13px] text-octo-brass">
+            <span className={SWITCHER_NEW}>
               {pairing ? "Open a new session beside" : "Open a new session"}
             </span>
           </button>

@@ -346,6 +346,29 @@
      transparency" (`accessibilityDisplayShouldReduceTransparency`) into an
      attribute on the root element. The blur is unmeasured in a real WebKit
      build so far. */
+  /* A palette's rows (⌘K, ⌘P, ⌘⇧F; `PALETTE_FRAME` in lib/sheetStyles.ts).
+     cmdk draws its group headings and marks its rows with attributes, which
+     a class on the row can't reach: the heading takes the label voice, and
+     the keyboard-active row the composer popovers' marker (`ACTIVE_ROW`), an
+     inset 2px brass edge with ivory ink and no fill, its icon brass. */
+  .octo-palette [cmdk-group-heading] {
+    padding: 12px 16px 4px;
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--color-octo-mute);
+  }
+  .octo-palette [cmdk-item][aria-selected="true"] {
+    box-shadow: inset 2px 0 0 var(--color-octo-brass);
+    color: var(--color-octo-ivory);
+  }
+  .octo-palette [cmdk-item][aria-selected="true"] [data-palette-icon] {
+    color: var(--color-octo-brass);
+  }
+
   .octo-scrim {
     background: var(--scrim);
   }

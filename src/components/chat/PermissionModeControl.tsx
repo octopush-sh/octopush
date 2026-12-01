@@ -15,7 +15,9 @@ import {
   type PermissionMode,
 } from "../../lib/permissionModes";
 
-const ICONS: Record<PermissionMode, LucideIcon> = { plan: Eye, ask: Hand, edit: PencilLine };
+/** Each mode's icon: the composer's selector and the command palette's rows. */
+export const PERMISSION_MODE_ICONS: Record<PermissionMode, LucideIcon> = { plan: Eye, ask: Hand, edit: PencilLine };
+const ICONS = PERMISSION_MODE_ICONS;
 
 const OPTIONS = PERMISSION_MODES.map((m) => ({
   value: m,
