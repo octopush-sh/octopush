@@ -169,7 +169,8 @@ describe("ClaudePlanCard", () => {
     const name = list.querySelector("li span")!;
     expect(name.className).not.toContain("font-serif");
     const track = list.querySelector("li > div + div")!;
-    expect(track.className).toContain("bg-octo-hairline");
+    // The meter's track is panel-2 (Atelier, refined, #1352: a meter, not a hairline).
+    expect(track.className).toContain("bg-octo-panel-2");
     expect(track.getAttribute("style")).toBeNull();
     expect(track.firstElementChild!.className).toContain("ease-[var(--ease-octo)]");
     expect(list.querySelectorAll("li")[1].textContent).toMatch(/^Extra usageunavailable/);

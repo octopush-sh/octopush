@@ -87,6 +87,25 @@ describe("RunCard", () => {
     expect(screen.getByTestId("run-card").contains(caption)).toBe(true);
   });
 
+  it("keeps the pane dividers' grip above the terminal frames: no filled entrance on their ancestors", () => {
+    // TerminalHost draws the terminals in a later layer; a divider ranks
+    // above them only while nothing between it and the canvas is a stacking
+    // context. A filled entrance (opacity or transform held by `both`) is one.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, width: 1400, height: 800 } as DOMRect);
+    seed(["a", "b"], ["a", "b"]);
+    render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
+    const divider = screen.getByRole("separator");
+    expect(divider.className).toContain("z-10");
+    const card = screen.getByTestId("run-card");
+    const FILLED = ["octo-fade-in", "octo-pop-in", "octo-overlay-enter", "octo-modal-enter", "octo-menu-enter"];
+    for (let el: HTMLElement | null = divider.parentElement; el; el = el.parentElement) {
+      for (const cls of FILLED) expect(el.classList.contains(cls), `${el.dataset.testid ?? el.tagName} has ${cls}`).toBe(false);
+      if (el === card) break;
+    }
+    // The card still enters calmly: its head fades in.
+    expect(screen.getByTestId("run-card-head").classList.contains("octo-fade-in")).toBe(true);
+  });
+
   it("has no prompt line under the terminal: a PTY has its own input", () => {
     seed(["a"], ["a"]);
     render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);

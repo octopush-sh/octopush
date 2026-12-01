@@ -102,13 +102,15 @@ describe("RoutinesPane retiring models", () => {
 });
 
 describe("RoutinesPane upgrade banner", () => {
-  it("offers Pro as a ceremonial brass-ghost phrase for a free user", () => {
+  it("offers Pro as the banner's one ink action for a free user", () => {
     setPlan([]);
     render(<RoutinesPane />);
     const cta = screen.getByRole("button", { name: "Put your crews on a schedule with Pro" });
-    expect(cta.className).toContain("bg-[var(--brass-ghost)]");
-    expect(cta.className).toContain("border-[var(--brass-dim)]");
-    expect(cta.className).toContain("font-serif");
+    // Atelier, refined (#1352): ceremonial brass is for a CTA that starts a
+    // run; an upgrade is the banner's everyday primary, an ink button.
+    expect(cta.className).toContain("bg-octo-ink-fill");
+    expect(cta.className).toContain("font-sans");
+    expect(cta.className).not.toContain("brass-ghost");
     expect(screen.queryByText("Upgrade to Pro")).not.toBeInTheDocument();
   });
 

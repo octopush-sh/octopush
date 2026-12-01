@@ -30,7 +30,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 6, Run:* the canvas is one terminal card (§8 "Run mode — the terminal card"): the session line in its 38px `panel` head (cells carry names while four or fewer fit), the panes and their captions on the theme's terminal ground in its body, the card's corners kept by the panes' slots; the empty state with an ink **Open terminal**; the spawn failure with a rouge label and a ghost **Try the shell again**; the offline line above the card.
 - *PR 6b, the terminal ground:* a Moon/Sun toggle in the Run card's head and a **Terminal ground** row in Settings › Appearance put every session's terminal on the theme's other ground, with an ANSI ink set solved for it in every theme (§1, `otherGroundPalette`).
 - *PR 7, the Direct launcher:* the brief card with its facts (At most, Runs in, unattended) and the ceremonial Begin, the notes between the card and Crew, the ticket rail as a radiogroup of 150px cards at full ink, the stage line as a card, the runs-left line, and the offline rule (§8 "Direct mode — canvas patterns").
-- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The other panes take the header and the section titles now and their cards in the second half.
+- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The second half carries it to Models, Usage, Routines, Integrations, Account, Shortcuts, Privacy and About: lists as cards of rows, stats as cards, master lists on the room's ground with the raised current line, every pane action a sans `Button` casting, and the Settings dialogs on the sheet's frame (`DIALOG_FRAME`).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -199,14 +199,14 @@ Sans 10.5px, 600, uppercase, 0.07em, mute (`src/styles.css`, in the components l
 <Chip icon={GitBranch} title="feat/checkout-webhooks">feat/checkout…</Chip>
 <Chip title="Opens the pull request in the browser" onClick={openPr}>#128</Chip>
 ```
-Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on `panel-2`, 6px, no border, 2px 7px (`src/components/controls/Chip.tsx`). Not clickable unless it is a `<button>` with a `title` (the component requires one with `onClick`). Never a rounded pill.
+Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on `panel-2`, 6px, no border, 2px 7px (`src/components/controls/Chip.tsx`). Its ink is sage; `strong` makes it ivory, for the one value that should read first among its peers (Account's Pro plan beside Free). Never recolour it with a class: its own ink class would compete. Not clickable unless it is a `<button>` with a `title` (the component requires one with `onClick`). Never a rounded pill.
 
 ### Segmented control (Atelier, refined, #1352)
 ```tsx
 <SegmentedControl ariaLabel="Tab width" size="sm" value={w} onChange={setW}
                   options={[{ value: "2", label: "2" }, { value: "4", label: "4" }]} />
 ```
-Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. With `moveOnly` they only move focus, and Space, Enter or a click chooses: for a choice with a side effect beyond the screen. Every Settings segment is move-only (`Segments`, the Editor's tab width), like the theme grid. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
+Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. With `moveOnly` they only move focus, and Space, Enter or a click chooses: for a choice with a side effect beyond the screen. In Settings, `Segments` (every row's segments and Usage's Period and Mode) and the Editor's tab width are move-only, like the theme grid; the MCP server form's type, sign-in and transport controls choose on the arrows, since they only change the form on screen until it is saved. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
 
 ### Eyebrow label (retiring)
 ```tsx
@@ -1120,6 +1120,15 @@ is where you act, the Companion says what surrounds it (principle 1).
   (`paneCorners`: the card's bottom corners, `calc(var(--radius-card) - 1px)`,
   on the panes that reach them), and the host rounds the frame. Any new
   surface that hosts slots in a rounded card does the same.
+- **No entrance on the card itself.** A filled entrance (`.octo-fade-in`,
+  `.octo-pop-in`: anything that keeps its opacity or transform) makes an
+  element a stacking context, the rail's trap (see "A dragged block is a
+  lifted surface"). On the card, it would rank the pane dividers' `z-10`
+  inside the card, under the `TerminalHost` frames, so their ±3px grip and
+  its washes would be lost over the terminals, leaving a 1px target. The
+  head fades in; the panes enter on their own (the frames fade, the
+  captions rise). `RunCard.test.tsx` holds the dividers' ancestors free of
+  filled entrances.
 - **No prompt line under the terminal** (owner, 2026-11-30): a PTY has its
   own input.
 - **States.** *Empty:* the idle Octo, a serif headline, one sans line, an ink
@@ -1421,6 +1430,16 @@ frames a destination, not an interruption. Rules:
   ("Saved") is mono 11px verdigris. The `Switch` is 30 × 18: off, a
   `border-strong` track and a sage knob; on, brass-ghost under a brass-dim
   edge with a brass knob (the one place a setting spends brass: it is live).
+- **Master and detail inside a pane** (Models' providers, Issue tracking's
+  trackers): the master list sits on the room's ground like the nav (32px
+  lines, the current one the raised `panel` line, `aria-pressed`); the detail
+  is a card headed by the item's name (sans 13.5/600) and a chip.
+- **Stats** (`Stat`): a card; the label in the label voice, the figure mono
+  18, its note mono 11. Usage's mode cards are choice-like buttons: the soft
+  hairline at rest, brass-dim edge on brass-ghost when chosen.
+- **A Settings dialog** (`DIALOG_FRAME`): the sheet's frame at 360–420px,
+  `DIALOG_LABEL` (sans 12.5/500) over `DIALOG_FIELD`s, Cancel quiet and the
+  primary ink at the right.
 - **Choosing a theme** (Appearance): `panel` cards (10px, soft hairline) in a
   2-column `radiogroup`; the chosen card takes a brass-dim edge, the soft lift
   and a brass check. Arrows move focus without applying (applying repaints

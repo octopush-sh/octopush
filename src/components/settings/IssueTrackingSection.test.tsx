@@ -27,16 +27,19 @@ describe("IssueTrackingSection — project links", () => {
     expect(screen.queryByRole("button", { name: /^save$/i })).not.toBeInTheDocument();
   });
 
-  it("keeps \"Save changes\" as the one brass CTA; the link save is a ghost button", async () => {
+  it("keeps \"Save changes\" as the one ink primary; the link save is a ghost button, and nothing is brass", async () => {
     const { container } = render(<IssueTrackingSection />);
     const link = await screen.findByRole("button", { name: "Save the link for octopush" });
     expect(link.className).toContain("border-octo-border-strong");
     expect(link.className).not.toContain("border-octo-hairline");
-    expect(link.className).toContain("text-octo-sage");
+    expect(link.className).toContain("font-sans");
     expect(link.className).not.toContain("text-octo-brass");
 
-    const brassButtons = [...container.querySelectorAll("button.font-serif.text-octo-brass")];
-    expect(brassButtons.map((b) => b.textContent)).toEqual(["Save changes"]);
+    // Atelier, refined (#1352): the everyday primary is ink; brass is left
+    // for a CTA that starts something.
+    const inkButtons = [...container.querySelectorAll("button.bg-octo-ink-fill")];
+    expect(inkButtons.map((b) => b.textContent)).toEqual(["Save changes"]);
+    expect(container.querySelector("button.text-octo-brass, button.font-serif")).toBeNull();
   });
 });
 

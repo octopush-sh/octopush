@@ -30,7 +30,7 @@ export function ManagedPricingNote({ pricing }: { pricing: ManagedModelPricing |
     <p
       data-tour="usage-managed-pricing"
       data-testid="usage-managed-pricing"
-      className="octo-fade-in mt-2 text-[11px] leading-[1.55] text-octo-mute"
+      className="octo-fade-in mt-2 text-[12px] leading-[1.5] text-octo-mute"
       title={rows || undefined}
     >
       Your organization set Claude Code's rates on this Mac ({managedPricingSummary(pricing)}). Finished Claude Code

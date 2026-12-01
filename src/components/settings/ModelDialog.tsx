@@ -5,6 +5,8 @@ import { useState } from "react";
 import type { ModelInfo } from "../../lib/types";
 import { modelTakenLine } from "../../lib/builtinModelIds";
 import { ModalShell } from "../ModalShell";
+import { Button } from "../controls/Button";
+import { DIALOG_FIELD, DIALOG_FRAME, DIALOG_LABEL } from "./shared";
 
 export function ModelDialog({
   providerName,
@@ -67,11 +69,9 @@ export function ModelDialog({
 
   return (
     <ModalShell onClose={onClose} ariaLabel={initial ? "Edit model" : "Add model"}>
-      <div className="w-[420px] rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-        <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-          {initial ? "Edit model" : "Add model"}
-        </div>
-        <div className="mb-4 font-serif text-[15px] text-octo-ivory">{providerName}</div>
+      <div className={`${DIALOG_FRAME} w-[420px]`}>
+        <div className="octo-label mb-1">{initial ? "Edit model" : "Add model"}</div>
+        <h2 className="mb-4 text-[15px] font-semibold text-octo-ivory">{providerName}</h2>
 
         <div className="space-y-3">
           <DialogField label="Model ID">
@@ -80,7 +80,7 @@ export function ModelDialog({
               onChange={(e) => setId(e.target.value)}
               placeholder="model id (e.g. claude-3-5-sonnet-20241022)"
               autoFocus
-              className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+              className={DIALOG_FIELD}
             />
           </DialogField>
 
@@ -89,7 +89,7 @@ export function ModelDialog({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="display name (optional)"
-              className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+              className={DIALOG_FIELD}
             />
           </DialogField>
 
@@ -98,44 +98,35 @@ export function ModelDialog({
               <input
                 type="number" min="0" step="0.01" value={inC}
                 onChange={(e) => setInC(e.target.value)} placeholder="0"
-                className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                className={DIALOG_FIELD}
               />
             </DialogField>
             <DialogField label="Cost out /M" className="flex-1">
               <input
                 type="number" min="0" step="0.01" value={outC}
                 onChange={(e) => setOutC(e.target.value)} placeholder="0"
-                className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                className={DIALOG_FIELD}
               />
             </DialogField>
             <DialogField label="Context" className="flex-1">
               <input
                 type="number" min="0" step="1000" value={ctx}
                 onChange={(e) => setCtx(e.target.value)} placeholder="200000"
-                className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                className={DIALOG_FIELD}
               />
             </DialogField>
           </div>
 
-          {err && <div className="font-mono text-[10px] text-octo-rouge">{err}</div>}
+          {err && <div className="text-[12px] text-octo-rouge">{err}</div>}
         </div>
 
-        <div className="mt-5 flex items-center gap-3">
-          <button
-            type="button"
-            onClick={submit}
-            className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition disabled:opacity-50"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-          >
-            {initial ? "Save model" : "Add model"}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-[12px] text-octo-mute transition hover:text-octo-sage"
-          >
+        <div className="mt-5 flex items-center justify-end gap-2">
+          <Button variant="quiet" onClick={onClose}>
             Cancel
-          </button>
+          </Button>
+          <Button variant="ink" onClick={submit}>
+            {initial ? "Save model" : "Add model"}
+          </Button>
         </div>
       </div>
     </ModalShell>
@@ -149,7 +140,7 @@ function DialogField({ label, className = "", children }: {
 }) {
   return (
     <div className={className}>
-      <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">{label}</div>
+      <div className={DIALOG_LABEL}>{label}</div>
       {children}
     </div>
   );
