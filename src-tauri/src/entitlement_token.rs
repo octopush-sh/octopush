@@ -693,6 +693,34 @@ mod tests {
     }
 
     #[test]
+    fn a_non_canonical_s_is_refused() {
+        // s + ℓ is the same scalar mod ℓ, so the group equation still holds:
+        // only the canonical-s check stops this malleated copy of a good signature.
+        // ℓ = 2^252 + 27742317777372353535851937790883648493, little-endian.
+        const ELL: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, //
+            0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, //
+            0, 0, 0, 0, 0, 0, 0, 0, //
+            0, 0, 0, 0, 0, 0, 0, 0x10,
+        ];
+        let good = mint("pro", i64::MAX);
+        assert!(verify_token(&good, &key(), "user_abc", now()).is_ok());
+        let (payload, sig_b64) = good.rsplit_once('.').unwrap();
+        let mut sig: [u8; 64] = URL_SAFE_NO_PAD.decode(sig_b64).unwrap().try_into().unwrap();
+        let mut carry = 0u16;
+        for (b, l) in sig[32..].iter_mut().zip(ELL) {
+            let sum = *b as u16 + l as u16 + carry;
+            *b = sum as u8;
+            carry = sum >> 8;
+        }
+        // s < ℓ < 2^253, so s + ℓ < 2^254 still fits in 32 bytes.
+        assert_eq!(carry, 0);
+        let malleated = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(sig));
+        assert_ne!(malleated, good);
+        assert_eq!(verify_token(&malleated, &key(), "user_abc", now()), Err(TokenRejection::BadSignature));
+    }
+
+    #[test]
     fn the_signature_is_checked_before_the_claims_are_parsed() {
         // Unsigned non-JSON: parsing first would say Malformed.
         let token = format!(
