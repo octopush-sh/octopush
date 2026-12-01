@@ -1424,8 +1424,9 @@ describe("TerminalPane — the bundled face (JetBrains Mono)", () => {
     Object.defineProperty(term.options, "fontSize", {
       configurable: true,
       get: () => size,
+      // Like xterm's own options, a size set to what it is changes nothing.
       set: (v: number) => {
-        log.push(`size ${v}`);
+        if (v !== size) log.push(`size ${v}`);
         size = v;
       },
     });
@@ -1469,6 +1470,34 @@ describe("TerminalPane — the bundled face (JetBrains Mono)", () => {
       await new Promise((res) => setTimeout(res, 0));
     });
     expect(log).toEqual([]);
+  });
+
+  it("converts the line height again with the face's own height once it has loaded", async () => {
+    // A canvas that measures the fallback face (15px high at 13px) until
+    // the bundled face has loaded, then JetBrains Mono's box (1.32em).
+    let loaded = false;
+    const ctx = {
+      font: "",
+      measureText: () => ({ width: 7.8, fontBoundingBoxAscent: loaded ? 13.26 : 12, fontBoundingBoxDescent: loaded ? 3.9 : 3 }),
+    };
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    const { load, d } = deferredFonts();
+    Object.defineProperty(document, "fonts", { configurable: true, value: { load, check: () => loaded } });
+    try {
+      const { term } = await mount("tf-lineheight");
+      const opened = (xtermHoisted.last!.ctorOptions.lineHeight as number);
+      expect(opened).toBeCloseTo((1.45 * 13) / 15, 3);
+      loaded = true;
+      await act(async () => {
+        d.resolve();
+        await new Promise((res) => setTimeout(res, 0));
+      });
+      // Rows 1.45x the font size in the face xterm now draws: not the
+      // fallback's conversion, which nothing had cached.
+      expect(term.options.lineHeight as number).toBeCloseTo((1.45 * 13) / 17.16, 3);
+    } finally {
+      canvas.mockRestore();
+    }
   });
 
   it("does nothing where the page has no font loading API", async () => {
