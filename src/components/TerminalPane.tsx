@@ -22,9 +22,14 @@ import { useAttentionStore } from "../stores/attentionStore";
 import { clearsWait, nextShownWaiting, type ShownWaitingEvent } from "../lib/attentionFocus";
 import { claudeWaitReason, notifyClaudeWaiting } from "../lib/claudeWaiting";
 import { useTerminalsStore } from "../stores/terminalsStore";
-import { useTerminalPrefs, type TerminalGround } from "../stores/terminalPrefsStore";
+import { useTerminalPrefs, type TerminalGround, type TerminalPrefs } from "../stores/terminalPrefsStore";
 import { ptySizeHeld, useTerminalLayoutStore } from "../stores/terminalLayoutStore";
-import { XTERM_FONT_FAMILY, XTERM_FONT_SIZE, getXtermTheme } from "../lib/xtermTheme";
+import { getXtermTheme, xtermMinimumContrast } from "../lib/xtermTheme";
+import { xtermPrefOptions } from "../lib/terminalOptions";
+import { sessionHeaderFits } from "../lib/sessionHeader";
+import { terminalPad } from "../lib/tokens";
+import { agentCliForCommand } from "../lib/sessionRole";
+import { prefersReducedMotion } from "../lib/motion";
 import { legacyAltArrowSequence } from "../lib/xtermAltArrow";
 import { isTypedInput } from "../lib/xtermReports";
 import { isMac } from "../lib/platform";
@@ -33,12 +38,35 @@ import { SETUP_EXIT_OSC, parseSetupExit } from "../lib/setupRun";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
 import { Button, FOCUS_RING } from "./controls/Button";
+import { SessionHeader } from "./run/SessionHeader";
 
-// Terminal zoom bounds. The font size is session-local (not persisted): each
-// pane opens at ZOOM_DEFAULT and resets on remount.
+// Terminal zoom bounds. The zoom is session-local (not persisted): each pane
+// opens at the font size Settings › Appearance › Terminal sets, ⌘0 returns
+// to it, and a new size there resets every pane's zoom to it.
 const ZOOM_MIN = 8;
 const ZOOM_MAX = 28;
-const ZOOM_DEFAULT = XTERM_FONT_SIZE;
+
+/** The xterm options the terminal prefs decide, at `fontSize`. */
+function prefOptions(prefs: TerminalPrefs, fontSize = prefs.fontSize) {
+  return xtermPrefOptions(prefs, { reducedMotion: prefersReducedMotion(), fontSize });
+}
+
+/** How long a folding session header stays mounted: past the standard clock
+ *  (280ms), so its line leaves with the fold. */
+const HEADER_LEAVE_MS = 400;
+
+/** The prefs fields that change xterm's own options (the ground and the
+ *  density change the theme and the stylesheet instead). */
+const XTERM_PREF_KEYS = ["font", "fontSize", "lineHeight", "cursorStyle", "cursorBlink"] as const;
+
+/** The height of one of xterm's rows in CSS pixels, as it laid them out: the
+ *  render service's cell, the figure the FitAddon divides by. Null before
+ *  xterm has measured. Private API, read the way the FitAddon reads it. */
+export function cellHeightOf(term: Terminal): number | null {
+  type Core = { _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } } };
+  const h = (term as unknown as Core)._core?._renderService?.dimensions?.css?.cell?.height;
+  return typeof h === "number" && h > 0 ? h : null;
+}
 
 // How long a foreground "idle" lingers before the rail bar stops marching, so a
 // brief mid-task quiet gap doesn't flicker it off. A re-busy within the window
@@ -140,18 +168,51 @@ export function TerminalPane({
   // The terminal ground (Settings › Appearance, the Run card's head): xterm
   // alone changes, never the pane's caption or the card around it.
   const ground = useTerminalPrefs((s) => s.ground);
+  // The density's padding is the stylesheet's (`data-density` below); the
+  // pane refits through its ResizeObserver when the padding moves.
+  const density = useTerminalPrefs((s) => s.density);
+  // One of xterm's rows as it really laid them out, read after every fit:
+  // the zoom, xterm's own rounding and its refusal of rows shorter than the
+  // face all show in it. The session header's room rule counts in it.
+  const [cellHeight, setCellHeight] = useState<number | null>(null);
+  // The agent CLI holding this session's PTY right now, if any: its command
+  // while one is in the foreground, else null. A primitive, so the pane
+  // re-renders only when that changes.
+  const agentCommand = useTerminalsStore((s) => {
+    const t = s.terminalsByWs[workspaceId]?.find((x) => x.id === terminalId);
+    return t?.busy && agentCliForCommand(t.command) ? t.command : null;
+  });
+  // The last agent the header named, kept while it folds away so its line
+  // leaves with it instead of blanking first, then let go: a folded header
+  // for an agent that has left reads nothing more.
+  const [leaving, setLeaving] = useState<string | null>(null);
+  useEffect(() => {
+    if (agentCommand) {
+      setLeaving(agentCommand);
+      return;
+    }
+    const t = setTimeout(() => setLeaving(null), HEADER_LEAVE_MS);
+    return () => clearTimeout(t);
+  }, [agentCommand]);
+  // The pane's own height (the wrapper's), which decides whether the header
+  // fits. The header lives inside it, so showing or folding the header never
+  // changes the answer.
+  const [paneHeight, setPaneHeight] = useState(0);
   const resizingRef = useRef(resizing);
   resizingRef.current = resizing;
   const workspaceIdRef = useRef(workspaceId);
   workspaceIdRef.current = workspaceId;
-  // Outer wrapper — stable size, observed by ResizeObserver.
+  // Outer wrapper — the pane's stable box, observed by ResizeObserver.
   const wrapperRef = useRef<HTMLDivElement>(null);
-  // Inner container — where xterm attaches its DOM.
+  // The padded box on the terminal's ground (`.xterm-container`).
   const containerRef = useRef<HTMLDivElement>(null);
+  // Where xterm attaches its DOM: the padded box's content, unpadded, so the
+  // FitAddon's rows and columns are exactly what fits (see `.xterm-host`).
+  const hostRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const termRef = useRef<Terminal | null>(null);
   // Current terminal font size (zoom level). Session-local, not persisted.
-  const fontSizeRef = useRef(ZOOM_DEFAULT);
+  const fontSizeRef = useRef(useTerminalPrefs.getState().fontSize);
   // Track last known size to avoid no-op resize IPC calls.
   const lastSizeRef = useRef<{ rows: number; cols: number }>({ rows: 0, cols: 0 });
   // The PTY session id — for TerminalPane this is always equal to `terminalId`
@@ -197,6 +258,8 @@ export function TerminalPane({
     } catch {
       return;
     }
+    const cell = cellHeightOf(term);
+    if (cell !== null) setCellHeight(cell);
     // Mid-drag: the pane refits, the PTY hears about it on pointer-up.
     if (resizingRef.current) return;
     const { rows, cols } = term;
@@ -210,14 +273,22 @@ export function TerminalPane({
 
   // Create xterm + spawn PTY once on mount (keyed by terminalId).
   useEffect(() => {
-    if (!containerRef.current) return;
+    if (!containerRef.current || !hostRef.current) return;
 
+    const prefs = useTerminalPrefs.getState();
     const term = new Terminal({
-      cursorBlink: true,
-      fontFamily: XTERM_FONT_FAMILY,
-      fontSize: 13,
-      lineHeight: 1.3,
-      theme: getXtermTheme(useTerminalPrefs.getState().ground),
+      // The font, its size, the line height and the cursor: Settings ›
+      // Appearance › Terminal (lib/terminalOptions.ts). The blink stops under
+      // Reduce motion.
+      ...prefOptions(prefs),
+      theme: getXtermTheme(prefs.ground),
+      // Our own ANSI inks already clear this on their ground; xterm lifts only
+      // what a program brings for another ground (lib/xtermTheme.ts).
+      minimumContrastRatio: xtermMinimumContrast(prefs.ground),
+      // Bold may brighten: in our palette a bright slot equals its colour
+      // except white (dim → text) and black (ground → faint ink), so bold only
+      // ever moves those two toward more contrast (xtermTheme.test.ts).
+      drawBoldTextInBrightColors: true,
       allowProposedApi: true,
       scrollback: 10000,
       // When a program owns the mouse (Claude Code's fullscreen renderer,
@@ -235,10 +306,10 @@ export function TerminalPane({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon());
-    term.open(containerRef.current);
+    term.open(hostRef.current);
     termRef.current = term;
     fitRef.current = fit;
-    fontSizeRef.current = ZOOM_DEFAULT;
+    fontSizeRef.current = prefs.fontSize;
     // Talk's `@session` reads what this session shows (lib/terminalBuffers).
     const unregisterBuffer = registerTerminalBuffer(terminalId, () => {
       const buf = term.buffer.active;
@@ -257,29 +328,52 @@ export function TerminalPane({
     // `var(--…)` directly, so rebuild its theme from the live tokens (see
     // lib/xtermTheme.ts · getXtermTheme) and assign it in place — no remount.
     const onThemeChange = () => {
-      term.options.theme = getXtermTheme(useTerminalPrefs.getState().ground);
+      const g = useTerminalPrefs.getState().ground;
+      term.options.theme = getXtermTheme(g);
+      term.options.minimumContrastRatio = xtermMinimumContrast(g);
     };
     window.addEventListener("octo:theme", onThemeChange);
-    // The terminal ground switched: the same rebuild, in place, with the
-    // pane's entrance replayed so the new ground fades in rather than flips
-    // (`.octo-fade-in`; off under reduced motion).
-    const unsubscribeGround = useTerminalPrefs.subscribe((next, prev) => {
-      if (next.ground === prev.ground) return;
-      term.options.theme = getXtermTheme(next.ground);
-      replayEntrance(containerRef.current);
+    // The terminal prefs changed (Settings › Appearance › Terminal, the Run
+    // card's ground toggle). Everything applies to the live xterm, in place:
+    // no remount, no lost scrollback.
+    const unsubscribePrefs = useTerminalPrefs.subscribe((next, prev) => {
+      // The ground: the same rebuild as a theme switch, with the pane's
+      // entrance replayed so the new ground fades in rather than flips
+      // (`.octo-fade-in`; off under reduced motion).
+      if (next.ground !== prev.ground) {
+        term.options.theme = getXtermTheme(next.ground);
+        term.options.minimumContrastRatio = xtermMinimumContrast(next.ground);
+        replayEntrance(containerRef.current);
+      }
+      if (!XTERM_PREF_KEYS.some((k) => next[k] !== prev[k])) return;
+      // A new size in Settings is every pane's new zoom origin.
+      if (next.fontSize !== prev.fontSize) fontSizeRef.current = next.fontSize;
+      Object.assign(term.options, prefOptions(next, fontSizeRef.current));
+      // The cells changed size: rows and columns follow, and the PTY hears.
+      syncSize();
     });
+    // Reduce motion switched on (or off) while the pane is open: the blink
+    // follows it at once, like the CSS motion the stylesheet neutralizes.
+    const motionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const onMotionChange = () => {
+      term.options.cursorBlink = prefOptions(useTerminalPrefs.getState(), fontSizeRef.current).cursorBlink;
+    };
+    motionQuery?.addEventListener?.("change", onMotionChange);
 
     // ── Zoom ──────────────────────────────────────────────────────────
     // xterm has no built-in zoom: changing `fontSize` then refitting is the
     // whole mechanism. `syncSize` recomputes rows/cols and notifies the PTY,
-    // so the inner app reflows to the new geometry.
+    // so the inner app reflows to the new geometry. Half-pixel steps, as in
+    // Settings, so a 12.5 setting zooms 13.5, 14.5, ….
     const applyFontSize = (next: number) => {
-      const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(next)));
+      const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(next * 2) / 2));
       if (clamped === term.options.fontSize) return;
       fontSizeRef.current = clamped;
-      term.options.fontSize = clamped;
+      // The line height is a multiple of the font size: it follows the zoom.
+      Object.assign(term.options, prefOptions(useTerminalPrefs.getState(), clamped));
       syncSize();
     };
+    const zoomDefault = () => useTerminalPrefs.getState().fontSize;
 
     // ── Clipboard bridge ──────────────────────────────────────────────
     // xterm paints its OWN selection (not a native DOM range), so the
@@ -313,7 +407,7 @@ export function TerminalPane({
             return false;
           }
           if (e.key === "0") {
-            applyFontSize(ZOOM_DEFAULT);
+            applyFontSize(zoomDefault());
             e.preventDefault();
             return false;
           }
@@ -457,13 +551,22 @@ export function TerminalPane({
     });
     }
 
-    // Debounced ResizeObserver — observe the WRAPPER (stable outer box),
-    // not the xterm container (whose dimensions shift as content flows).
-    // While a divider is dragged it refits once per animation frame instead.
+    // Debounced ResizeObserver — observe the WRAPPER (the pane's stable outer
+    // box) and the HOST xterm opens in, whose box changes without the
+    // wrapper's when the session header folds or the density's padding moves
+    // (both on the standard clock: the debounce refits once they settle).
+    // Neither box shifts as content flows. While a divider is dragged it
+    // refits once per animation frame instead.
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     let resizeFrame = 0;
     let framePending = false;
-    const ro = new ResizeObserver(() => {
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries ?? []) {
+        // A hidden pane measures 0: keep the height it had, so coming back on
+        // screen never replays the header's fold.
+        const h = entry.contentRect?.height ?? 0;
+        if (entry.target === wrapperRef.current && h > 0) setPaneHeight(h);
+      }
       if (resizeTimer) clearTimeout(resizeTimer);
       if (resizingRef.current) {
         if (!framePending) {
@@ -480,6 +583,7 @@ export function TerminalPane({
     if (wrapperRef.current) {
       ro.observe(wrapperRef.current);
     }
+    ro.observe(hostRef.current);
 
     // PTY → term (listens on the global event bus; filters by session id).
     let unlistenData: UnlistenFn | undefined;
@@ -714,7 +818,8 @@ export function TerminalPane({
       applyShownWaiting({ type: "hidden" });
       if (busyOffTimerRef.current) clearTimeout(busyOffTimerRef.current);
       window.removeEventListener("octo:theme", onThemeChange);
-      unsubscribeGround();
+      unsubscribePrefs();
+      motionQuery?.removeEventListener?.("change", onMotionChange);
       copyEl.removeEventListener("contextmenu", onContextMenu);
       copyEl.removeEventListener("mousedown", onMouseDownCapture, true);
       copyEl.removeEventListener("wheel", onWheel);
@@ -789,17 +894,38 @@ export function TerminalPane({
     spawnRef.current();
   }, []);
 
+  // The session header shows for an agent CLI in the foreground, and only
+  // while the pane keeps a full screen of rows beneath it.
+  const padY = parseFloat(terminalPad[density].y);
+  const headerOpen = agentCommand !== null && cellHeight !== null && sessionHeaderFits(paneHeight, cellHeight, padY);
+  const headerCommand = agentCommand ?? leaving;
+
   return (
     <div
       ref={wrapperRef}
-      className="relative h-full w-full overflow-hidden"
+      data-density={density}
+      className="octo-terminal relative h-full w-full overflow-hidden"
       style={{ display: shown ? "block" : "none" }}
     >
-      <div
-        ref={containerRef}
-        data-ground={ground}
-        className="xterm-container h-full w-full"
-      />
+      <div className="flex h-full w-full flex-col">
+        <Reveal open={headerOpen} className="shrink-0">
+          {headerCommand && (
+            <SessionHeader
+              command={headerCommand}
+              terminalId={terminalId}
+              workspacePath={workspacePath}
+              ground={ground}
+            />
+          )}
+        </Reveal>
+        <div
+          ref={containerRef}
+          data-ground={ground}
+          className="xterm-container min-h-0 w-full flex-1"
+        >
+          <div ref={hostRef} className="xterm-host" />
+        </div>
+      </div>
       {spawnError === null && (
         <StartingShell
           ground={ground}
@@ -833,7 +959,7 @@ function StartingShell({ name, shown, ground }: { name: string; shown: boolean; 
       data-tour="run-starting"
       data-state={shown ? "shown" : "hidden"}
       data-ground={ground}
-      className={`octo-fade-in pointer-events-none absolute left-0 top-0 flex items-center gap-2 p-2 font-mono text-[12px] ${
+      className={`octo-fade-in pointer-events-none absolute left-0 top-0 flex items-center gap-2 px-[var(--terminal-pad-x)] py-[var(--terminal-pad-y)] font-mono text-[12px] ${
         // On the other ground the line takes that ground's ink, not the
         // theme's mute, which fails there.
         ground === "other" ? "bg-octo-terminal-alt-bg text-octo-terminal-alt-fg" : "bg-octo-terminal-bg text-octo-mute"
