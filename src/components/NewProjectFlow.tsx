@@ -12,6 +12,7 @@ import { Button, FOCUS_RING, IconAction, buttonClass } from "./controls/Button";
 import { Switch } from "./settings/shared";
 import { useProjectStore } from "../stores/projectStore";
 import { ipc } from "../lib/ipc";
+import { FOLDER_DROP_OUTLINE, useFolderDrop } from "../hooks/useFolderDrop";
 import { parseGitUrl } from "../lib/parseGitUrl";
 import type { ProjectInfo } from "../lib/types";
 
@@ -209,7 +210,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
   function handleTypeSelect(type: ProjectType) {
     setProjectType(type);
     setChosen(type);
-    setDropError(null);
+    clearDropError();
     setStep(2);
     if (type !== "open") {
       // Reset open-folder state when switching away
@@ -370,54 +371,17 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
   }, []);
 
   // ── A folder dropped anywhere on the room opens the Open step with it ─
-  // Tauri's drag-drop handler takes every OS drag before the webview sees it,
-  // so this listens through `ipc.onFileDrop`, never DOM `drop` events. The
-  // listener lives only while the room is mounted, and the room is then the
-  // visible surface (the Welcome screen is never mounted beside it), so one
-  // drop is handled once.
-  const [dragOver, setDragOver] = useState(false);
-  const [dropError, setDropError] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    let unlisten: (() => void) | null = null;
-    const accept = async (paths: string[]) => {
-      const path = paths[0];
-      if (!path) return;
-      const isDir = await ipc.pathIsDir(path).catch(() => false);
-      if (!live) return;
-      if (!isDir) {
-        setDropError(`${baseName(path)} isn't a folder. Drop a folder to open it as a project.`);
-        return;
-      }
-      setDropError(null);
-      setProjectType("open");
-      setChosen("open");
-      setOpenFolderPath(path);
-      setOpenFolderError(null);
-      setStep(2);
-    };
-    ipc
-      .onFileDrop((event) => {
-        if (event.type === "enter" || event.type === "over") {
-          setDragOver(true);
-          return;
-        }
-        setDragOver(false);
-        if (event.type === "drop") void accept(event.paths);
-      })
-      .then((stop) => {
-        if (live) unlisten = stop;
-        else stop();
-      })
-      .catch(() => {
-        // Outside Tauri (tests, the clips harness) there is no drag-drop
-        // channel; the room works without it.
-      });
-    return () => {
-      live = false;
-      unlisten?.();
-    };
-  }, []);
+  // Through `ipc.onFileDrop` (DOM `drop` never fires for files in Tauri),
+  // only while the room is mounted: the Welcome screen is never mounted
+  // beside it, so one drop is handled once. Ignored while a clone, a
+  // creation or an open is under way.
+  const { dragOver, dropError, clearDropError } = useFolderDrop((path) => {
+    setProjectType("open");
+    setChosen("open");
+    setOpenFolderPath(path);
+    setOpenFolderError(null);
+    setStep(2);
+  }, cloning || createLoading || openFolderLoading);
 
   function goToTypes() {
     setStep(1);
@@ -776,12 +740,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
         </div>
 
         {/* Where a dropped folder lands: the whole room, outlined. */}
-        {dragOver && (
-          <div
-            aria-hidden
-            className="pointer-events-none absolute inset-6 rounded-sheet border border-dashed border-[var(--brass-dim)] bg-[var(--brass-faint)]"
-          />
-        )}
+        {dragOver && <div aria-hidden className={FOLDER_DROP_OUTLINE} />}
       </div>
     </OverlayRoom>
   );
@@ -790,11 +749,6 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
 // ──────────────────────────────────────────────────────────────────────────────
 // Sub-components
 // ──────────────────────────────────────────────────────────────────────────────
-
-/** The last part of a path, for a sentence about it. */
-function baseName(path: string): string {
-  return path.split("/").filter(Boolean).pop() ?? path;
-}
 
 /** A card on the room: `panel`, the soft hairline, 12px, the soft lift. */
 const CARD = "rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]";

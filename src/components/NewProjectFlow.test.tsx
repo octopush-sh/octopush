@@ -95,6 +95,7 @@ vi.mock("../stores/projectStore", async () => {
 
 // Dynamic import AFTER mocks
 const { NewProjectFlow } = await import("./NewProjectFlow");
+const { useProjectStore } = await import("../stores/projectStore");
 const { Fact } = await import("./genesis/Fact");
 const { CircleDollarSign } = await import("lucide-react");
 
@@ -940,6 +941,60 @@ describe("NewProjectFlow — the room", () => {
     fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
     await screen.findByText("Clone a repository");
     expect(screen.queryByTestId("new-project-drop-error")).toBeNull();
+  });
+
+  it("ignores drops, and draws no outline, while a clone is under way", async () => {
+    cloneProjectMock.mockReset().mockReturnValue(new Promise(() => {}));
+    render_flow();
+    fireEvent.click(screen.getByRole("radio", { name: /clone/i }));
+    fireEvent.change(await screen.findByPlaceholderText(/paste a git remote url/i), {
+      target: { value: "https://github.com/sample-org/sample-project.git" },
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /clone it/i })).not.toBeDisabled());
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /clone it/i }));
+    });
+    await waitFor(() => expect(cloneProjectMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    act(() => fireFileDrop({ type: "enter" }));
+    expect(document.querySelector(".border-dashed")).toBeNull();
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: ["/Users/sample-person/Projects/sketchbook"] });
+    });
+    expect(pathIsDirMock).not.toHaveBeenCalled();
+    expect(screen.getByText("Clone a repository")).toBeInTheDocument();
+    expect(screen.queryByText("Open a folder")).toBeNull();
+  });
+
+  it("ignores drops while a project is being created, and a check that answers after it began", async () => {
+    render_flow();
+    await waitFor(() => expect(fileDropHandlers.size).toBe(1));
+    // A check still out when the creation begins is dropped too.
+    let answer!: (isDir: boolean) => void;
+    pathIsDirMock.mockImplementationOnce(() => new Promise<boolean>((r) => (answer = r)));
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: ["/Users/sample-person/Projects/sketchbook"] });
+    });
+    try {
+      act(() => useProjectStore.setState({ loading: true }));
+      await act(async () => answer(true));
+      expect(screen.queryByText("Open a folder")).toBeNull();
+      pathIsDirMock.mockClear();
+      act(() => fireFileDrop({ type: "enter" }));
+      expect(document.querySelector(".border-dashed")).toBeNull();
+      await act(async () => {
+        fireFileDrop({ type: "drop", paths: ["/Users/sample-person/Projects/sketchbook"] });
+      });
+      expect(pathIsDirMock).not.toHaveBeenCalled();
+      expect(screen.getByText("Where does it begin?")).toBeInTheDocument();
+    } finally {
+      act(() => useProjectStore.setState({ loading: false }));
+    }
+    // Once it is done, a drop is taken again.
+    await act(async () => {
+      fireFileDrop({ type: "drop", paths: ["/Users/sample-person/Projects/sketchbook"] });
+    });
+    expect(await screen.findByText("Open a folder")).toBeInTheDocument();
   });
 
   it("stops listening for drops when the room closes", async () => {
