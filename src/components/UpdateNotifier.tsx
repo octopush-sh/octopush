@@ -20,7 +20,8 @@
 
 import { useEffect } from "react";
 import { UpdateAlert } from "./UpdateAlert";
-import { Download, X, Loader2, ExternalLink } from "lucide-react";
+import { Download, Loader2, ArrowUpRight } from "lucide-react";
+import { Button } from "./controls/Button";
 import { useUpdaterStore } from "../stores/updaterStore";
 import { ipc } from "../lib/ipc";
 
@@ -87,28 +88,17 @@ export function UpdateNotifier() {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-4 right-4 z-50 w-[340px] rounded-xl bg-octo-panel octo-rise-in"
-      style={{
-        border: "1px solid var(--brass-dim)",
-        boxShadow:
-          "0 20px 50px -10px rgba(0,0,0,0.6), 0 0 0 6px rgba(212, 165, 116, 0.04)",
-      }}
+      className="octo-rise-in fixed bottom-[calc(var(--status-h)+12px)] right-4 z-50 w-[340px] rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-float)]"
     >
-      <div className="flex items-start gap-3 px-4 pt-3 pb-2">
-        <Download
-          size={14}
-          className="mt-0.5 shrink-0 text-octo-brass"
-          aria-hidden
-        />
+      <div className="flex items-start gap-2.5 px-3.5 pt-3 pb-2">
+        <Download size={15} className="mt-0.5 shrink-0 text-octo-brass" aria-hidden />
         <div className="min-w-0 flex-1">
-          <div className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">
-            Update available
-          </div>
-          <div className="mt-0.5 font-serif text-[14px] leading-tight text-octo-ivory">
+          <div className="octo-label">Update available</div>
+          <div className="mt-1 text-[13px] font-medium leading-[1.35] text-octo-ivory">
             Octopush {update.version} is ready.
           </div>
           {update.body && (
-            <div className="mt-1 line-clamp-2 text-[11px] leading-[1.5] text-octo-sage">
+            <div className="mt-1 line-clamp-2 text-[12px] leading-[1.5] text-octo-sage">
               {update.body}
             </div>
           )}
@@ -117,79 +107,50 @@ export function UpdateNotifier() {
             onClick={() =>
               ipc.openFileInSystem(`${RELEASES_URL}/v${update.version}`)
             }
-            className="mt-1.5 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-brass transition-colors hover:text-octo-brass-hi"
+            className="group mt-1.5 inline-flex items-center gap-1 rounded-control text-[12.5px] font-medium text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
           >
             What's new
-            <ExternalLink size={9} aria-hidden />
+            <ArrowUpRight
+              size={13}
+              aria-hidden
+              className="text-octo-mute transition-colors duration-[var(--dur-quick)] group-hover:text-octo-brass"
+            />
           </button>
           {error && (
-            <div className="mt-1.5 text-[11px] leading-[1.45] text-octo-rouge">
+            <div className="mt-1.5 text-[12px] leading-[1.45] text-octo-rouge">
               Install failed: {error}
             </div>
           )}
         </div>
-        {!installing && (
-          <button
-            type="button"
-            onClick={dismiss}
-            aria-label="Dismiss"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors hover:bg-octo-panel-2 hover:text-octo-sage"
-          >
-            <X size={14} />
-          </button>
-        )}
       </div>
 
       {phase === "downloading" && progress > 0 && progress < 100 && (
-        <div className="px-4 pb-2">
-          <div
-            className="h-[3px] overflow-hidden rounded-sm"
-            style={{ background: "var(--color-octo-hairline)" }}
-          >
-            <div
-              className="h-full transition-all"
-              style={{
-                width: `${progress}%`,
-                background: "var(--color-octo-brass)",
-              }}
-            />
+        <div className="px-3.5 pb-2">
+          <div className="h-[3px] overflow-hidden rounded-sm bg-octo-hairline">
+            <div className="h-full bg-octo-brass transition-[width]" style={{ width: `${progress}%` }} />
           </div>
-          <div className="mt-1 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-            Downloading · {progress}%
-          </div>
+          <div className="octo-tabular mt-1 font-mono text-[11px] text-octo-mute">Downloading · {progress}%</div>
         </div>
       )}
 
-      <div className="flex items-center gap-2 border-t border-octo-hairline px-3 py-2">
-        <button
-          type="button"
-          onClick={dismiss}
-          disabled={installing}
-          className="rounded px-2 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute transition-colors hover:text-octo-sage disabled:opacity-40"
-        >
+      <div className="flex items-center gap-2 border-t border-octo-hairline-soft px-2.5 py-2">
+        <Button variant="quiet" onClick={dismiss} disabled={installing}>
           Later
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          variant="ink"
           onClick={installAndRelaunch}
           disabled={installing}
-          className="ml-auto flex items-center gap-1.5 rounded px-3 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-brass transition-colors disabled:opacity-40"
-          style={{
-            background: "var(--brass-ghost)",
-            border: "1px solid var(--brass-dim)",
-          }}
+          className="ml-auto"
+          icon={installing ? undefined : Download}
         >
-          {installing ? (
-            <Loader2 size={11} className="animate-spin" />
-          ) : (
-            <Download size={11} />
-          )}
+          {installing && <Loader2 size={14} className="animate-spin" aria-hidden />}
           {phase === "installing"
             ? "Installing…"
             : phase === "downloading"
               ? "Downloading…"
               : "Install and relaunch"}
-        </button>
+        </Button>
       </div>
     </div>
   );

@@ -215,12 +215,14 @@ describe("RunPanes", () => {
     expect(dialog).toHaveTextContent("Close this session while it works?");
     expect(dialog).toHaveTextContent("claude is still running in Label b.");
     expect(mockIpc.deleteTerminal).not.toHaveBeenCalled();
-    // The safe answer has the focus; the other is an upright-serif rouge phrase.
+    // The safe answer is the ink primary and has the focus; closing is the
+    // ghost beside it, in sans (Atelier, refined, #1352).
     const keep = screen.getByRole("button", { name: "Keep the session" });
     expect(document.activeElement).toBe(keep);
+    expect(keep).toHaveAttribute("data-variant", "ink");
     const confirm = screen.getByRole("button", { name: "Close the session" });
-    expect(confirm.className).toContain("font-serif");
-    expect(confirm.className).toContain("text-octo-rouge");
+    expect(confirm).toHaveAttribute("data-variant", "ghost");
+    expect(confirm.className).not.toContain("font-serif");
     expect(confirm.className).not.toContain("italic");
 
     fireEvent.click(keep);

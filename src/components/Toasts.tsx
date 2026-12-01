@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, CheckCircle, XCircle, Info, X } from "lucide-react";
-import { clsx } from "clsx";
+import { Button, IconAction } from "./controls/Button";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
 
@@ -16,12 +16,21 @@ export interface Toast {
   action?: { label: string; onClick: () => void };
 }
 
+/** Each level's icon and ink. The icon carries the level as well as its
+ *  ink, so it never rests on colour alone; info is quiet (mute), the rest
+ *  take their status ink. */
 const ICONS: Record<ToastLevel, React.ReactNode> = {
-  info: <Info size={16} className="text-blue-400" />,
-  success: <CheckCircle size={16} className="text-octo-success" />,
-  warning: <AlertTriangle size={16} className="text-octo-warning" />,
-  error: <XCircle size={16} className="text-octo-danger" />,
+  info: <Info size={15} aria-hidden className="text-octo-mute" />,
+  success: <CheckCircle size={15} aria-hidden className="text-octo-verdigris" />,
+  warning: <AlertTriangle size={15} aria-hidden className="text-octo-warning" />,
+  error: <XCircle size={15} aria-hidden className="text-octo-rouge" />,
 };
+
+/** A toast (Atelier, refined, #1352, spec §4.1): a `panel` card with a
+ *  12px corner, lifted by `--lift-float` because it floats over the window;
+ *  its edge the soft hairline, or the level's ink for a warning or an error. */
+const TOAST_CARD =
+  "octo-rise-in pointer-events-auto flex w-80 items-start gap-2.5 rounded-card border bg-octo-panel py-2.5 pl-3 pr-2 shadow-[var(--lift-float)]";
 
 let toastId = 0;
 
@@ -109,46 +118,40 @@ export function ToastContainer() {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
+    <div className="pointer-events-none fixed right-4 bottom-[calc(var(--status-h)+12px)] z-50 flex flex-col gap-2">
       {toasts.map((t) => (
         <div
           key={t.id}
-          className={clsx(
-            "pointer-events-auto flex w-80 items-start gap-3 rounded-lg border bg-octo-panel p-3 shadow-xl animate-in slide-in-from-right",
+          role={t.level === "error" ? "alert" : "status"}
+          data-level={t.level}
+          className={`${TOAST_CARD} ${
             t.level === "error"
-              ? "border-octo-danger/40"
+              ? "border-octo-rouge/40"
               : t.level === "warning"
                 ? "border-octo-warning/40"
-                : "border-octo-border",
-          )}
+                : "border-octo-hairline-soft"
+          }`}
         >
-          <span className="mt-0.5 shrink-0">{ICONS[t.level]}</span>
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium">{t.title}</div>
+          <span className="mt-[2px] shrink-0">{ICONS[t.level]}</span>
+          <div className="min-w-0 flex-1 py-px">
+            <div className="text-[12.5px] font-medium leading-[1.4] text-octo-ivory">{t.title}</div>
             {t.body && (
-              <div className="mt-0.5 break-words text-xs text-zinc-400">{t.body}</div>
+              <div className="mt-0.5 break-words text-[12px] leading-[1.45] text-octo-sage">{t.body}</div>
             )}
             {t.action && (
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                className="mt-2"
                 onClick={() => {
                   t.action?.onClick();
                   dismiss(t.id);
                 }}
-                className="mt-2 rounded-md px-2.5 py-1 font-serif text-[12px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
               >
                 {t.action.label}
-              </button>
+              </Button>
             )}
           </div>
-          <button
-            onClick={() => dismiss(t.id)}
-            aria-label="Dismiss notification"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors hover:bg-octo-panel-2 hover:text-octo-sage"
-          >
-            <X size={14} />
-          </button>
+          <IconAction icon={X} label="Dismiss notification" onClick={() => dismiss(t.id)} className="-my-0.5" />
         </div>
       ))}
     </div>

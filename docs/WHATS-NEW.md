@@ -261,7 +261,7 @@ Current anchors:
 | `palette-workspaces` | Command palette: the Workspaces group (every open project's workspaces, needs-you first) | `CommandPalette.tsx` |
 | `palette-groups` | Command palette: the Groups section (every rail group of the open projects, in rail order; only when there is one) | `CommandPalette.tsx` |
 | `file-finder-input` · `file-finder-results` | ⌘P / ⌘⇧F palette: the query input · the virtualized file list (files mode, with matches) | `WorkspaceSearchPalette.tsx` |
-| `file-finder-mode` · `file-finder-tab-hint` | ⌘P / ⌘⇧F palette: the brass `FILES` / `TEXT` mode prefix in the search line (a click switches mode) · the footer's "Tab · search text" / "Tab · find files" | `WorkspaceSearchPalette.tsx` |
+| `file-finder-mode` · `file-finder-tab-hint` | ⌘P / ⌘⇧F palette: the `Files` / `Text` mode word at the start of the search line (a click switches mode) · the footer's "Tab · search text" / "Tab · find files" | `WorkspaceSearchPalette.tsx` |
 | `file-finder-capped` | ⌘P footer: "Showing the first 20,000 files" (only when the listing hit the cap) | `WorkspaceSearchPalette.tsx` |
 | `companion-run-context` · `companion-run-changes` · `companion-run-read-diff` | Run Companion: the Context section (only while the focused pane is an agent session Octopush has usage for) · the Changes section · its "Read the diff" link (only with something to read in Review) | `CompanionRun.tsx` |
 | `companion-mission-foot` | The Companion's foot, in every mode: the mission line (worked time · saving · spend), which opens the Logbook (only with a mission) | `CompanionFoot.tsx` via `Companion.tsx` |

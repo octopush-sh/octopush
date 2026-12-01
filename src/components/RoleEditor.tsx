@@ -11,7 +11,12 @@ import { useState } from "react";
 import { ipc, type Role } from "../lib/ipc";
 import { ModalShell } from "./ModalShell";
 import { MenuSurface } from "./MenuSurface";
-import { MENU_ITEM, MENU_HEADER } from "../lib/menuStyles";
+import { MENU_ITEM, MENU_HEADER, MENU_SEP } from "../lib/menuStyles";
+import { Check, ChevronDown } from "lucide-react";
+import { Button, FOCUS_RING } from "./controls/Button";
+import { SegmentedControl } from "./controls/SegmentedControl";
+import { SheetFoot, SheetHead } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 
 // ─── Key derivation ───────────────────────────────────────────────────────────
 
@@ -67,15 +72,16 @@ function ChipMenu({ label, warn, menu }: ChipMenuProps) {
       <button
         type="button"
         onClick={open}
+        aria-expanded={anchor !== null}
         className={[
-          "inline-block cursor-pointer rounded px-0.5 transition-colors duration-[150ms]",
+          `inline-flex cursor-pointer items-center gap-0.5 rounded-control border-b px-1 align-baseline transition-colors duration-[var(--dur-quick)] ${FOCUS_RING}`,
           warn
-            ? "border-b border-octo-warning text-octo-warning hover:bg-[var(--warning-ghost)]"
-            : "border-b border-[var(--brass-dim)] text-octo-brass hover:bg-[var(--brass-ghost)]",
+            ? "border-octo-warning text-octo-warning hover:bg-[var(--warning-ghost)]"
+            : "border-octo-border-strong text-octo-ivory hover:bg-octo-panel-2",
         ].join(" ")}
       >
         {label}
-        <span className="ml-0.5 font-mono text-[9px] text-octo-mute">▾</span>
+        <ChevronDown size={12} aria-hidden className="text-octo-mute" />
       </button>
       {anchor && (
         <MenuSurface
@@ -228,10 +234,13 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
       panelClassName="w-full max-w-[600px]"
       closeOnBackdrop={false}
     >
-      <div className="octo-modal-enter flex flex-col rounded-[14px] border border-[var(--brass-dim)] bg-octo-panel shadow-2xl">
+      <div className={`${SHEET_FRAME} flex flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">Role</span>
+        </SheetHead>
 
-        {/* ── Top bar: name + key + environment flip ─────────────────── */}
-        <div className="flex items-center gap-2.5 px-[18px] pt-[14px]">
+        {/* ── Top: name (the sheet's headline) + key + environment ───── */}
+        <div className="flex items-center gap-2.5 px-5 pt-[18px]">
           {/* Inline-editable name */}
           <input
             type="text"
@@ -240,76 +249,65 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
             placeholder="Role name"
             aria-label="Role name"
             autoFocus
-            className="min-w-[60px] flex-1 border-b border-transparent bg-transparent pb-0.5 font-serif text-[22px] text-octo-ivory outline-none transition-colors duration-[180ms] placeholder:text-octo-mute hover:border-[var(--brass-dim)] focus:border-[var(--brass-dim)]"
+            className="min-w-[60px] flex-1 border-b border-transparent bg-transparent pb-0.5 font-serif text-[24px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute hover:border-octo-border-strong focus:border-octo-brass"
           />
 
           {/* Derived key display */}
-          <span className="shrink-0 font-mono text-[10px] text-octo-mute">
-            · key{" "}
+          <span className="shrink-0 text-[12px] text-octo-mute">
+            key{" "}
             <input
               type="text"
               value={key}
               onChange={(e) => handleKeyChange(e.target.value)}
               aria-label="Role key"
               title="Unique identifier (auto-derived from name)"
-              className="inline w-[120px] border-b border-transparent bg-transparent font-mono text-[10px] text-octo-brass outline-none transition-colors duration-[150ms] hover:border-[var(--brass-dim)] focus:border-[var(--brass-dim)]"
+              className="inline w-[120px] border-b border-transparent bg-transparent font-mono text-[11.5px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong focus:border-octo-brass"
             />
           </span>
 
           {/* Environment flip */}
-          <div className="flex shrink-0 overflow-hidden rounded-[7px] border border-octo-hairline">
-            <button
-              type="button"
-              onClick={() => selectEnvironment("worktree")}
-              className={[
-                "border-r border-octo-hairline px-[10px] py-[5px] font-mono text-[10px] transition-colors duration-[150ms]",
-                !isAction ? "bg-[var(--brass-ghost)] text-octo-brass" : "bg-transparent text-octo-sage hover:text-octo-ivory",
-              ].join(" ")}
-            >
-              Worktree
-            </button>
-            <button
-              type="button"
-              onClick={() => selectEnvironment("action")}
-              className={[
-                "px-[10px] py-[5px] font-mono text-[10px] transition-colors duration-[150ms]",
-                isAction ? "bg-[var(--warning-ghost)] text-octo-warning" : "bg-transparent text-octo-sage hover:text-octo-ivory",
-              ].join(" ")}
-            >
-              Action
-            </button>
-          </div>
+          {/* An action role takes its warning ink when chosen: it may commit,
+              push and release. */}
+          <SegmentedControl
+            ariaLabel="Environment"
+            size="sm"
+            moveOnly
+            value={isAction ? "action" : "worktree"}
+            onChange={(v) => selectEnvironment(v)}
+            options={[
+              { value: "worktree", label: "Worktree" },
+              { value: "action", label: "Action", activeClass: "bg-[var(--warning-ghost)] text-octo-warning" },
+            ]}
+          />
         </div>
 
         {/* ── Description subtitle ───────────────────────────────────── */}
-        <div className="px-[18px] pt-[4px]">
+        <div className="px-5 pt-1">
           <input
             type="text"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="One-line description (shown in the palette)"
             aria-label="Role description"
-            className="w-full border-b border-transparent bg-transparent pb-0.5 font-mono text-[11px] text-octo-sage outline-none transition-colors duration-[180ms] placeholder:text-octo-mute hover:border-[var(--brass-dim)] focus:border-[var(--brass-dim)]"
+            className="w-full border-b border-transparent bg-transparent pb-0.5 text-[13px] text-octo-sage outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute hover:border-octo-border-strong focus:border-octo-brass"
           />
         </div>
 
         {/* ── Hero prompt ────────────────────────────────────────────── */}
-        <div className="px-[18px] pb-[6px] pt-[16px]">
+        <div className="px-5 pb-1.5 pt-4">
           <textarea
             value={promptBody}
             onChange={(e) => setPromptBody(e.target.value)}
             placeholder="Describe this role's job. The agent reads this as its core instruction."
             aria-label="Role prompt"
             rows={5}
-            className="w-full resize-none border-none bg-transparent font-serif text-[17px] leading-relaxed text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute"
+            className="w-full resize-none rounded-control border border-octo-border-strong bg-octo-onyx px-3 py-2 text-[14px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute focus:border-octo-brass"
           />
         </div>
 
         {/* ── Brief ("Octopush reads your role as...") ─────────────────── */}
-        <div className="mx-[18px] border-t border-octo-hairline pb-[4px] pt-[13px]">
-          <p className="mb-[9px] font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">
-            Octopush reads your role as
-          </p>
+        <div className="mx-5 border-t border-octo-hairline-soft pb-1 pt-3">
+          <p className="octo-label mb-2">Octopush reads your role as</p>
           <p className="text-[14px] leading-[2.0] text-octo-sage">
             {isAction ? (
               <>
@@ -328,7 +326,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { selectEnvironment(env); close(); }}
                         >
-                          {env === environment && <span className="text-octo-brass">✓ </span>}
+                          {env === environment && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {env}
                         </button>
                       ))}
@@ -350,7 +348,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { toggleTool(t); close(); }}
                         >
-                          {tools.has(t) && <span className="text-octo-brass">✓ </span>}
+                          {tools.has(t) && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {t}
                         </button>
                       ))}
@@ -371,7 +369,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setSubstrate(s); close(); }}
                         >
-                          {s === substrate && <span className="text-octo-brass">✓ </span>}
+                          {s === substrate && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {s.toUpperCase()}
                         </button>
                       ))}
@@ -393,7 +391,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setCheckpoint(v); close(); }}
                         >
-                          {v === checkpoint && <span className="text-octo-brass">✓ </span>}
+                          {v === checkpoint && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {v ? "pause for approval" : "run unattended"}
                         </button>
                       ))}
@@ -414,7 +412,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setArtifactKind(k); close(); }}
                         >
-                          {k === artifactKind && <span className="text-octo-brass">✓ </span>}
+                          {k === artifactKind && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {k}
                         </button>
                       ))}
@@ -439,7 +437,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setArtifactKind(k); close(); }}
                         >
-                          {k === artifactKind && <span className="text-octo-brass">✓ </span>}
+                          {k === artifactKind && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {k}
                         </button>
                       ))}
@@ -460,7 +458,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { selectEnvironment(env); close(); }}
                         >
-                          {env === environment && <span className="text-octo-brass">✓ </span>}
+                          {env === environment && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {env}
                         </button>
                       ))}
@@ -482,17 +480,17 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           onClick={() => toggleTool(t)}
                         >
                           {tools.has(t) ? (
-                            <span className="text-octo-brass">✓ </span>
+                            <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />
                           ) : (
-                            <span className="opacity-0">✓ </span>
+                            <Check size={12} aria-hidden className="invisible shrink-0" />
                           )}
                           {t}
                           {t === "run_command" && !tools.has(t) && (
-                            <span className="ml-auto font-mono text-[9px] text-octo-mute">click to add</span>
+                            <span className="ml-auto text-[11px] text-octo-mute">click to add</span>
                           )}
                         </button>
                       ))}
-                      <div className="h-px bg-octo-hairline" />
+                      <div className={MENU_SEP} />
                       <button
                         type="button"
                         role="menuitem"
@@ -518,7 +516,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setCanLoop(v); close(); }}
                         >
-                          {v === canLoop && <span className="text-octo-brass">✓ </span>}
+                          {v === canLoop && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {v ? "can loop back when it finds problems" : "runs once and finishes"}
                         </button>
                       ))}
@@ -539,7 +537,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setSubstrate(s); close(); }}
                         >
-                          {s === substrate && <span className="text-octo-brass">✓ </span>}
+                          {s === substrate && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {s.toUpperCase()}
                         </button>
                       ))}
@@ -560,7 +558,7 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
                           className={MENU_ITEM}
                           onClick={() => { setCheckpoint(v); close(); }}
                         >
-                          {v === checkpoint && <span className="text-octo-brass">✓ </span>}
+                          {v === checkpoint && <Check size={12} aria-hidden className="shrink-0 text-octo-brass" />}
                           {v ? "pause for approval" : "do not pause"}
                         </button>
                       ))}
@@ -573,30 +571,17 @@ export function RoleEditor({ initial, onSaved, onClose }: Props) {
           </p>
         </div>
 
-        {/* ── Footer ─────────────────────────────────────────────────── */}
-        <div className="mt-[10px] flex items-center gap-[10px] border-t border-octo-hairline px-[18px] py-[14px]">
-          <button
-            type="button"
-            disabled={!canSave}
-            onClick={() => void handleSave()}
-            className="rounded-lg border border-octo-brass bg-transparent px-[15px] py-[8px] font-serif text-[14px] text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] disabled:opacity-40"
-          >
-            {saving ? "Saving…" : "Save role"}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-octo-hairline bg-transparent px-[13px] py-[8px] font-mono text-[12px] text-octo-mute transition-colors duration-[180ms] hover:text-octo-sage"
-          >
-            Cancel
-          </button>
-          <span className="flex-1" />
-          <span className="font-mono text-[10px] text-octo-mute">global library · reusable anywhere</span>
-        </div>
+        {error && <p className="mx-5 mt-2 text-[12.5px] text-octo-rouge">{error}</p>}
 
-        {error && (
-          <p className="mx-[18px] mb-[12px] font-mono text-[11px] text-octo-rouge">{error}</p>
-        )}
+        {/* ── Foot ───────────────────────────────────────────────────── */}
+        <SheetFoot keys="global library · reusable anywhere">
+          <Button variant="quiet" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="ink" disabled={!canSave} onClick={() => void handleSave()}>
+            {saving ? "Saving…" : "Save role"}
+          </Button>
+        </SheetFoot>
       </div>
     </ModalShell>
   );

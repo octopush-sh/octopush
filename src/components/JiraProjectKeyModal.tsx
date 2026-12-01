@@ -1,5 +1,10 @@
+import { tourId } from "../lib/tour/ids";
 import { useEffect, useRef, useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { Button } from "./controls/Button";
+import { SegmentedControl } from "./controls/SegmentedControl";
+import { SheetHead } from "./controls/Sheet";
+import { DIALOG_ACTIONS, FIELD, SHEET_FRAME } from "../lib/sheetStyles";
 
 type Choice = "jira" | "epiku" | "none";
 
@@ -59,53 +64,27 @@ export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave
 
   return (
     <ModalShell onClose={onClose} ariaLabel={tracker ? "Issue tracking" : "Set Jira project key"}>
-      <div className="flex w-[400px] flex-col rounded-md border border-octo-hairline bg-octo-panel">
-        <div className="flex items-center justify-between border-b border-octo-hairline px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-            {tracker ? "Issue tracking" : "Set Jira project key"}
-            {projectName && (
-              <>
-                {" · "}
-                <span className="text-octo-brass">{projectName}</span>
-              </>
-            )}
-          </div>
-          <button
-            type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute hover:text-octo-brass"
-          >
-            ESC
-          </button>
-        </div>
+      <div className={`${SHEET_FRAME} flex w-[420px] max-w-[92vw] flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">{tracker ? "Issue tracking" : "Set Jira project key"}</span>
+          {projectName && <span className="min-w-0 truncate text-[12.5px] text-octo-sage">{projectName}</span>}
+        </SheetHead>
 
-        <div className="p-4">
+        <div className="p-5">
           {tracker && (
-            <div role="radiogroup" aria-label="Tracker" data-tour="project-issue-tracker" className="mb-4 flex gap-1.5">
-              {CHOICES.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={choice === c.id}
-                  onClick={() => setChoice(c.id)}
-                  className={`rounded px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors ${
-                    choice === c.id ? "text-octo-brass" : "text-octo-mute hover:text-octo-ivory"
-                  }`}
-                  style={{
-                    background: choice === c.id ? "var(--brass-ghost)" : "transparent",
-                    border: `1px solid ${choice === c.id ? "var(--brass-dim)" : "var(--color-octo-hairline)"}`,
-                  }}
-                >
-                  {c.label}
-                </button>
-              ))}
+            <div className="mb-4">
+              <SegmentedControl
+                ariaLabel="Tracker"
+                tour={tourId("project-issue-tracker")}
+                value={choice}
+                onChange={setChoice}
+                options={CHOICES.map((c) => ({ value: c.id, label: c.label }))}
+              />
             </div>
           )}
           {showJira && (
             <div key="jira" className="octo-fade-in">
-              <p className="mb-3 text-[12px] text-octo-sage">
+              <p className="mb-3 text-[13px] leading-[1.5] text-octo-sage">
                 Enter the Jira project key (e.g. <span className="font-mono text-octo-ivory">PROJ</span>). Leave blank to clear the override.
               </p>
               <input
@@ -116,13 +95,13 @@ export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave
                 onKeyDown={handleKeyDown}
                 placeholder="PROJ"
                 aria-label="Jira project key"
-                className="w-full rounded border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[13px] text-octo-ivory outline-none focus:border-octo-brass"
+                className={`${FIELD} h-8 font-mono text-[12.5px]`}
               />
             </div>
           )}
           {tracker && choice === "epiku" && (
             <div key="epiku" className="octo-fade-in">
-              <p className="mb-3 text-[12px] text-octo-sage">
+              <p className="mb-3 text-[13px] leading-[1.5] text-octo-sage">
                 {tracker.epikuConnected
                   ? `Read stories from this Epiku project. Leave blank to use ${tracker.epikuDefault ?? "the one in Settings"}.`
                   : "Connect Epiku in Settings › Integrations › Issue tracking first."}
@@ -135,31 +114,22 @@ export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave
                 onKeyDown={handleKeyDown}
                 placeholder={tracker.epikuDefault ?? "your-project"}
                 aria-label="Epiku project"
-                className="w-full rounded border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[13px] text-octo-ivory outline-none focus:border-octo-brass"
+                className={`${FIELD} h-8 font-mono text-[12.5px]`}
               />
             </div>
           )}
           {tracker && choice === "none" && (
-            <p key="none" className="octo-fade-in text-[12px] text-octo-sage">
+            <p key="none" className="octo-fade-in text-[13px] text-octo-sage">
               This project shows no tickets and no backlog.
             </p>
           )}
-          <div className="mt-4 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded border border-octo-hairline px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute transition hover:text-octo-brass"
-            >
+          <div className={DIALOG_ACTIONS}>
+            <Button variant="quiet" onClick={onClose}>
               Cancel
-            </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="rounded px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass transition"
-              style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-            >
+            </Button>
+            <Button variant="ink" onClick={handleSave}>
               Save
-            </button>
+            </Button>
           </div>
         </div>
       </div>

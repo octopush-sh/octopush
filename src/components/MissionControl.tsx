@@ -28,6 +28,8 @@ import { claudeWaitReason, claudeWaitingCopy, type ClaudeWaitReason } from "../l
 import { stageTitle } from "../lib/stageMeta";
 import { formatUsd } from "../lib/cost";
 import { OverlayRoom, RoomClose } from "./primitives/OverlayRoom";
+import { Button, FOCUS_RING, IconAction } from "./controls/Button";
+import { OctoMark } from "./icons/OctoMark";
 import { StageDots } from "./direct/StageDots";
 import { Reveal } from "./primitives/Reveal";
 import { ClaudeLoginNote } from "./ClaudeLoginNote";
@@ -204,12 +206,14 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
 
   return (
     <OverlayRoom onClose={onClose} ariaLabel="Mission Control">
-      <header className="border-b border-octo-hairline px-8 py-6">
-        <div className="flex items-baseline gap-4">
-          <span className="shrink-0 font-mono text-[10px] uppercase tracking-[0.3em] text-octo-brass">
-            Mission Control
-          </span>
-          <span className="flex min-w-0 items-baseline gap-2 font-mono text-[11px]">
+      {/* Header (Atelier, refined, #1352): the room's recipe, as Settings
+          has it: the Octo, the label, then the fleet's counts and ledger, the
+          dispatch and Close. The board carries no serif headline. */}
+      <header className="shrink-0 border-b border-octo-hairline-soft pl-5 pr-4">
+        <div className="flex h-[52px] items-center gap-2.5">
+          <OctoMark size={18} />
+          <h1 className="octo-label shrink-0">Mission Control</h1>
+          <span className="ml-2 flex min-w-0 items-baseline gap-2 font-mono text-[11.5px]">
             {counts
               .filter((c) => c.n > 0)
               .map((c, i) => (
@@ -221,10 +225,10 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
                 </span>
               ))}
           </span>
-          <span className="ml-auto flex shrink-0 items-baseline gap-3">
+          <span className="ml-auto flex shrink-0 items-center gap-2">
             {activeRuns.length > 0 && (
               <span
-                className="hidden items-baseline gap-2 font-mono text-[11px] sm:flex"
+                className="mr-1 hidden items-baseline gap-2 font-mono text-[11.5px] sm:flex"
                 title="Combined live cost across all active runs"
               >
                 {baseline > 0 && (
@@ -236,46 +240,33 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
                 <span className="octo-tabular text-octo-ivory">spent {formatUsd(spent)}</span>
               </span>
             )}
-            <button
-              type="button"
-              onClick={onDispatch}
-              aria-label="Send out a crew"
-              title="Send out a crew"
-              className="flex shrink-0 items-center justify-center self-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
-              <Plus size={12} />
-            </button>
+            <IconAction icon={Plus} label="Send out a crew" onClick={onDispatch} />
             <RoomClose onClose={onClose} label="Close Mission Control" />
           </span>
         </div>
         {away && (
           <p
             data-tour="mission-control-away"
-            className="octo-rise-in mt-2 font-mono text-[11px] text-octo-sage"
+            className="octo-rise-in -mt-1 pb-3 text-[12.5px] text-octo-sage"
             title="Runs that settled while Octopush was closed"
           >
-            While you were away · <span className="octo-tabular">{away.count}</span> settled ·{" "}
-            <span className="octo-tabular">{away.saved}</span>
+            While you were away · <span className="octo-tabular font-mono text-[11.5px]">{away.count}</span> settled ·{" "}
+            <span className="octo-tabular font-mono text-[11.5px]">{away.saved}</span>
           </p>
         )}
-        <ClaudeLoginNote tourId={tourId("mission-control-login-expiry")} className="mt-2" />
+        <ClaudeLoginNote tourId={tourId("mission-control-login-expiry")} className="mb-3" />
       </header>
 
       {isEmpty ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-5 p-8">
-          <p className="font-serif text-[22px] tracking-[-0.005em] text-octo-sage">
-            The floor is quiet.
-          </p>
-          <button
-            type="button"
-            onClick={onDispatch}
-            className="rounded-lg border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-sm text-octo-brass"
-          >
+        <div className="octo-fade-in flex flex-1 flex-col items-center justify-center gap-4 p-8">
+          <OctoMark size={40} />
+          <p className="font-serif text-[24px] text-octo-ivory">The floor is quiet.</p>
+          <Button variant="ink" icon={Plus} onClick={onDispatch}>
             Send out a crew
-          </button>
+          </Button>
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto px-8 pb-8">
+        <div className="flex-1 overflow-y-auto px-6 pb-8">
           <BandSection title="Needs you" items={board.needsYou} band="needs-you" onJumpToRun={onJumpToRun} onJumpToAttention={onJumpToAttention} />
           <BandSection title="In flight" items={board.inFlight.map((r) => ({ kind: "run" as const, run: r }))} band="in-flight" onJumpToRun={onJumpToRun} onJumpToAttention={onJumpToAttention} />
           <BandSection
@@ -291,9 +282,9 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
                 onClick={() => setSettledOrder((o) => (o === "oldest" ? "smallest" : "oldest"))}
                 aria-label={settledOrder === "oldest" ? "Order settled crews by smallest diff first" : "Order settled crews oldest first"}
                 title={settledOrder === "oldest" ? "Oldest first — click for smallest diff first" : "Smallest diff first — click for oldest first"}
-                className="flex items-center gap-1.5 rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                className={`-mr-1 flex h-6 items-center gap-1.5 rounded-control px-1.5 text-[12px] font-medium normal-case tracking-normal text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
               >
-                <ArrowDownUp size={11} aria-hidden />
+                <ArrowDownUp size={13} aria-hidden />
                 <span key={settledOrder} className="octo-fade-in">
                   {settledOrder === "oldest" ? "Oldest first" : "Smallest first"}
                 </span>
@@ -328,7 +319,7 @@ function BandSection({
   // eyebrow row is a fixed 12px so a band control can't push its cards down.
   return (
     <section className="mt-8 first:mt-4">
-      <div className="mb-3 flex h-3 items-center justify-between font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
+      <div className="octo-label mb-3 flex h-3 items-center justify-between">
         {title}
         {control}
       </div>
@@ -394,12 +385,12 @@ function AttentionCard({
     <div
       {...jumpProps}
       style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
-      className={`octo-rise-in group relative flex flex-col gap-1.5 rounded-lg border border-octo-brass bg-octo-panel px-4 py-3 text-left transition duration-[180ms] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${canJump ? "cursor-pointer" : ""} ${isLongestWaiting ? "octo-stage-pulse" : ""}`}
+      className={`octo-rise-in group relative flex flex-col gap-1.5 rounded-card border border-octo-brass bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] ${FOCUS_RING} ${canJump ? "cursor-pointer" : ""} ${isLongestWaiting ? "octo-stage-pulse" : ""}`}
     >
       {/* Row 1 — glyph · word · time waiting. */}
-      <span className="flex h-4 items-center gap-1.5 font-mono text-[10px]">
-        <Icon size={11} aria-hidden className="text-octo-brass" />
-        <span className="truncate uppercase tracking-[0.25em] text-octo-mute">{word}</span>
+      <span className="flex h-4 items-center gap-1.5 font-mono text-[11px]">
+        <Icon size={12} aria-hidden className="text-octo-brass" />
+        <span className="truncate font-sans text-[12px] text-octo-mute">{word}</span>
         <span
           className="octo-tabular ml-auto w-[7ch] shrink-0 text-right text-octo-mute"
           title="Time waiting"
@@ -410,7 +401,7 @@ function AttentionCard({
 
       {/* Row 2 — mission. */}
       <span className="flex h-5 items-baseline gap-2">
-        <span className="min-w-0 truncate font-serif text-[15px] text-octo-ivory" title={title}>
+        <span className="min-w-0 truncate text-[14px] font-medium text-octo-ivory" title={title}>
           {title}
         </span>
       </span>
@@ -524,7 +515,7 @@ function CrewCard({
   const skin =
     band === "needs-you"
       ? `border-octo-brass ${isLongestWaiting ? "octo-stage-pulse" : ""}`
-      : "border-octo-hairline hover:border-[var(--brass-dim)]";
+      : "border-octo-hairline-soft hover:border-octo-border-strong";
 
   // Law 1 ink grading by band: needs-you full ink, in-flight 75%, settled 45%
   // rising to 85% on hover/focus (progressive disclosure, nothing removed).
@@ -561,13 +552,13 @@ function CrewCard({
     <div
       {...jumpProps}
       style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
-      className={`octo-rise-in group relative flex flex-col gap-1.5 rounded-lg border bg-octo-panel px-4 py-3 text-left transition duration-[180ms] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${canJump ? "cursor-pointer" : ""} ${skin} ${ink}`}
+      className={`octo-rise-in group relative flex flex-col gap-1.5 rounded-card border bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] ${FOCUS_RING} ${canJump ? "cursor-pointer" : ""} ${skin} ${ink}`}
     >
       {/* Row 1 — status glyph · word · workspace · time-in-state. The status
           word never truncates; the workspace name gives way first. */}
-      <span className="flex h-4 items-center gap-1.5 font-mono text-[10px]">
+      <span className="flex h-4 items-center gap-1.5 font-mono text-[11px]">
         <span key={glyph.word} className={`octo-pop-in ${glyph.cls}`} title={glyph.title}>{glyph.label}</span>
-        <span className="shrink-0 uppercase tracking-[0.25em] text-octo-mute">{glyph.word}</span>
+        <span className="shrink-0 font-sans text-[12px] text-octo-mute">{glyph.word}</span>
         {wsName && (
           <>
             <span aria-hidden className="shrink-0 text-octo-mute">·</span>
@@ -613,21 +604,22 @@ function CrewCard({
       </span>
 
       {/* Row 2 — the title: intent glyph + the run's task. The task is what
-          tells crews apart (many runs share one workspace), so it carries the
-          serif; the full task is on the tooltip. */}
+          tells crews apart (many runs share one workspace), so it is the
+          card's one ivory line, in sans 14/500 (serif is for headlines,
+          #1352); the full task is on the tooltip. */}
       <span className="flex h-5 items-center gap-1.5">
         {missionIntent &&
           (() => {
             const Icon = INTENT_ICON[missionIntent] ?? Hammer;
             return (
               <span title={`${missionIntent} mission`} className="flex shrink-0 items-center">
-                <Icon size={11} aria-hidden className="text-octo-mute" />
+                <Icon size={13} aria-hidden className="text-octo-mute" />
               </span>
             );
           })()}
         <span
           data-tour="mission-control-card-task"
-          className="min-w-0 truncate font-serif text-[15px] text-octo-ivory"
+          className="min-w-0 truncate text-[14px] font-medium text-octo-ivory"
           title={run.task}
         >
           {run.task}
@@ -662,7 +654,7 @@ function CrewCard({
  *  retired roman-numeral track. */
 function MicroTrack({ stages }: { stages: RunStage[] }) {
   if (stages.length === 0) {
-    return <span className="block h-4 font-mono text-[10px] leading-4 text-octo-mute">· · ·</span>;
+    return <span className="block h-4 font-mono text-[11px] leading-4 text-octo-mute">· · ·</span>;
   }
   return (
     <span className="flex h-4 items-center">
@@ -739,7 +731,7 @@ function LiveSlot({
     : undefined;
   return (
     <span
-      className={`block h-4 truncate font-mono text-[10px] leading-4 ${cls}`}
+      className={`block h-4 truncate text-[12px] leading-4 ${cls}`}
       title={planTitle ?? (text || undefined)}
       data-tour={planTitle ? "mission-control-plan-wait" : undefined}
     >
@@ -803,12 +795,12 @@ function AskPanel({
         }}
         aria-expanded={open}
         aria-controls={panelId}
-        className="flex h-4 w-fit items-center gap-1.5 font-mono text-[10px] text-octo-mute transition-colors duration-[180ms] hover:text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+        className={`flex h-5 w-fit items-center gap-1.5 rounded-control text-[12px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
       >
         <ChevronRight
-          size={11}
+          size={13}
           aria-hidden
-          className="transition-transform duration-[180ms]"
+          className="transition-transform duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
           style={{ transform: open ? "rotate(90deg)" : "none" }}
         />
         {count} · recommended answers
@@ -819,8 +811,8 @@ function AskPanel({
         <div id={panelId} onClick={(e) => e.stopPropagation()} className="flex cursor-default flex-col gap-2 pt-2">
           {questions.map((q, i) => (
             <div key={i} className="flex flex-col gap-0.5">
-              <span className="text-[12px] leading-4 text-octo-ivory">{q.question}</span>
-              <span className="font-mono text-[10px] leading-4 text-octo-sage">
+              <span className="text-[12.5px] leading-[1.4] text-octo-ivory">{q.question}</span>
+              <span className="text-[12px] leading-[1.4] text-octo-sage">
                 <span className="text-octo-mute">recommended · </span>
                 {q.recommendedDefault || "no default given"}
               </span>
@@ -828,33 +820,33 @@ function AskPanel({
           ))}
           <div className="flex items-center gap-2 pt-1">
             {allHaveDefaults && (
-              <button
-                type="button"
-                data-tour="mission-control-ask-accept"
+              <Button
+                variant="ink"
+                size="sm"
+                tour={tourId("mission-control-ask-accept")}
                 onClick={accept}
                 disabled={sending}
                 title="Answer every question with the crew's recommended default"
-                className="rounded-md border border-[var(--brass-dim)] px-2.5 py-1 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:opacity-50"
               >
                 {sending ? "Sending…" : "Accept recommended"}
-              </button>
+              </Button>
             )}
             {onAnswer && (
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={(e) => {
                   e.stopPropagation();
                   onAnswer();
                 }}
                 title="Open the full answer form"
-                className="rounded-md border border-octo-border-strong px-2.5 py-1 font-mono text-[11px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
               >
                 Answer…
-              </button>
+              </Button>
             )}
           </div>
           {failed && (
-            <span role="alert" className="octo-fade-in font-mono text-[10px] leading-4 text-octo-rouge">
+            <span role="alert" className="octo-fade-in text-[12px] leading-4 text-octo-rouge">
               Couldn't send the answers · open the run to answer
             </span>
           )}
@@ -863,6 +855,10 @@ function AskPanel({
     </div>
   );
 }
+
+/** A card foot's icon action: 24px (the foot is a 20px row), mute, `panel-2`
+ *  and ivory under the pointer, the one focus ring. */
+const CARD_ICON = `inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`;
 
 function CardFoot({ run, band, size }: { run: Run; band: Band; size: DiffSize | null }) {
   const abort = useRunsStore((s) => s.abort);
@@ -933,7 +929,7 @@ function CardFoot({ run, band, size }: { run: Run; band: Band; size: DiffSize | 
           saved {formatUsd(run.baselineUsd - run.costUsd)}
         </span>
       )}
-      <span className="relative z-10 ml-auto flex items-center gap-1 opacity-0 transition-opacity duration-[180ms] group-hover:opacity-100 group-focus-within:opacity-100">
+      <span className="relative z-10 ml-auto flex items-center gap-0.5 opacity-0 transition-opacity duration-[var(--dur-quick)] group-hover:opacity-100 group-focus-within:opacity-100">
         {planWaiting && (
           <>
             <button
@@ -945,9 +941,9 @@ function CardFoot({ run, band, size }: { run: Run; band: Band; size: DiffSize | 
               aria-label="Resume now"
               title="Resume now — continue the same session before the plan's window resets"
               data-tour="mission-control-plan-resume-now"
-              className="flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={CARD_ICON}
             >
-              <Play size={11} />
+              <Play size={13} aria-hidden />
             </button>
             <button
               type="button"
@@ -957,9 +953,9 @@ function CardFoot({ run, band, size }: { run: Run; band: Band; size: DiffSize | 
               }}
               aria-label="Don't resume automatically"
               title="Don't resume automatically — keep it parked until you resume it"
-              className="flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={CARD_ICON}
             >
-              <TimerOff size={11} />
+              <TimerOff size={13} aria-hidden />
             </button>
           </>
         )}
@@ -969,12 +965,12 @@ function CardFoot({ run, band, size }: { run: Run; band: Band; size: DiffSize | 
             onClick={onAbort}
             aria-label={arming ? "Confirm abort" : "Abort run"}
             title={arming ? "Click again to abort" : "Abort run"}
-            className={`flex items-center justify-center gap-1 rounded p-1 transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge ${
-              arming ? "text-octo-rouge" : "text-octo-mute hover:bg-[var(--brass-ghost)] hover:text-octo-rouge"
+            className={`inline-flex h-6 min-w-6 shrink-0 items-center justify-center gap-1 rounded-control px-1 transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
+              arming ? "text-octo-rouge" : "text-octo-mute hover:bg-octo-panel-2 hover:text-octo-rouge"
             }`}
           >
-            <Square size={11} />
-            {arming && <span className="text-[9px] uppercase tracking-[0.15em]">sure?</span>}
+            <Square size={13} aria-hidden />
+            {arming && <span className="font-sans text-[11.5px]">sure?</span>}
           </button>
         ) : (
           <button
@@ -985,9 +981,9 @@ function CardFoot({ run, band, size }: { run: Run; band: Band; size: DiffSize | 
             }}
             aria-label="Dismiss from the board"
             title="Dismiss from the board"
-            className="flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            className={CARD_ICON}
           >
-            <X size={11} />
+            <X size={13} aria-hidden />
           </button>
         )}
       </span>

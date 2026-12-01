@@ -10,8 +10,9 @@
  * commits are pushed first, then `gh pr create` runs with the body in a file.
  */
 
+import { tourId } from "../lib/tour/ids";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { GitBranch, Loader2, Sparkles } from "lucide-react";
+import { GitBranch, Loader2, PenLine } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import { formatUsd } from "../lib/cost";
 import type { BranchList, Workspace } from "../lib/types";
@@ -28,10 +29,13 @@ import {
   provenanceTurns,
 } from "../lib/prDraft";
 import { usePrStore } from "../stores/prStore";
+import { Button, IconAction } from "./controls/Button";
+import { SheetFoot, SheetHead, SheetTitle } from "./controls/Sheet";
+import { Switch } from "./controls/Switch";
+import { FIELD, SHEET_FRAME } from "../lib/sheetStyles";
 import { ModalShell } from "./ModalShell";
 import { BaseBranchPicker } from "./BaseBranchPicker";
 import { FadeSwap } from "./primitives/FadeSwap";
-import { TogglePill } from "./controls/TogglePill";
 import { pushToast } from "./Toasts";
 import { SecretGuardDialog } from "./SecretGuardDialog";
 import { secretRefusal, type SecretRefusal } from "../lib/secretGuard";
@@ -244,19 +248,21 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
 
   return (
     <ModalShell onClose={onClose} closeOnBackdrop={false} ariaLabel="Open a pull request" panelClassName="w-full max-w-[680px]">
-      <div className="flex max-h-[84vh] flex-col overflow-hidden rounded-xl border border-octo-hairline bg-octo-panel shadow-2xl">
-        <header className="border-b border-octo-hairline px-5 pt-4 pb-3">
-          <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">Review · pull request</span>
-          <h2 className="mt-1 font-serif text-[17px] leading-tight text-octo-ivory">Open a pull request</h2>
+      <div className={`${SHEET_FRAME} flex max-h-[84vh] flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">Pull request</span>
+        </SheetHead>
+        <header className="px-5 pt-[22px] pb-1">
+          <SheetTitle title="Open a pull request" />
           {phase.kind === "ready" && (
-            <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[10px] text-octo-mute">
+            <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px] text-octo-mute">
               <span title="Branch" className="flex items-center">
-                <GitBranch size={10} aria-hidden />
+                <GitBranch size={12} aria-hidden />
               </span>
               <span className="max-w-[28ch] truncate text-octo-sage" title={branch ?? undefined}>
                 {branch ?? workspace.branch}
               </span>
-              <span>into</span>
+              <span className="font-sans text-[12px]">into</span>
               <BaseBranchPicker
                 branches={branches.local}
                 remoteBranches={branches.remote}
@@ -270,8 +276,8 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           <FadeSwap swapKey={phase.kind}>
             {phase.kind === "checking" && (
-              <div className="flex items-center gap-2 py-6 text-[12px] text-octo-sage">
-                <Loader2 size={12} className="animate-spin text-octo-sage" />
+              <div className="flex items-center gap-2 py-6 text-[13px] text-octo-sage">
+                <Loader2 size={13} aria-hidden className="animate-spin text-octo-mute" />
                 Checking GitHub…
               </div>
             )}
@@ -291,7 +297,7 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
               </div>
             )}
             {phase.kind === "error" && (
-              <p className="py-6 text-center font-mono text-[11px] text-octo-mute">{phase.message}</p>
+              <p className="py-6 text-center font-mono text-[11.5px] text-octo-mute">{phase.message}</p>
             )}
             {phase.kind === "ready" && (
               <div className="space-y-3">
@@ -305,18 +311,15 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
                     disabled={drafting || creating}
                     placeholder="Name the change…"
                     aria-label="Pull request title"
-                    className="min-w-0 flex-1 rounded-md border border-octo-border-strong bg-octo-onyx px-2.5 py-1.5 text-[13px] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute focus-visible:ring-1 focus-visible:ring-octo-brass disabled:opacity-50"
+                    className={`${FIELD} h-8 min-w-0 flex-1 disabled:opacity-50`}
                   />
-                  <button
-                    type="button"
+                  <IconAction
+                    icon={drafting ? Loader2 : PenLine}
+                    label="Draft the title and description again from the diff"
                     onClick={() => base && void runDraft(base)}
                     disabled={!base || drafting || creating}
-                    title="Draft the title and description again from the diff"
-                    aria-label="Draft again"
-                    className="shrink-0 rounded border border-octo-border-strong p-1.5 text-octo-sage transition-colors hover:text-octo-ivory disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                  >
-                    {drafting ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
-                  </button>
+                    className={drafting ? "[&>svg]:animate-spin" : ""}
+                  />
                 </div>
                 <textarea
                   value={body}
@@ -328,29 +331,25 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
                   rows={14}
                   placeholder={drafting ? "Drafting from the diff…" : "Describe the change…"}
                   aria-label="Pull request description"
-                  className="w-full resize-y rounded-md border border-octo-border-strong bg-octo-onyx p-2.5 font-mono text-[12px] leading-[1.55] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute focus-visible:ring-1 focus-visible:ring-octo-brass disabled:opacity-50"
+                  className={`${FIELD} resize-y p-2.5 font-mono text-[12px] leading-[1.55] disabled:opacity-50`}
                 />
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                  <TogglePill
-                    on={draft}
-                    onChange={(on) => !creating && setDraft(on)}
-                    label="Draft"
-                    ariaLabel="Open as a draft"
-                  />
-                  {unpushed && (
-                    <span className="font-mono text-[10px] text-octo-mute">Unpublished commits are pushed first.</span>
-                  )}
+                  <label className="flex items-center gap-2 text-[12.5px] text-octo-sage">
+                    <Switch checked={draft} onChange={(on) => !creating && setDraft(on)} ariaLabel="Open as a draft" />
+                    Draft
+                  </label>
+                  {unpushed && <span className="text-[12px] text-octo-mute">Unpublished commits are pushed first.</span>}
                 </div>
                 {draftNote && (
                   <p
                     data-tour="pr-composer-draft-note"
-                    className={`octo-rise-in font-mono text-[10px] ${draftNote.tone === "rouge" ? "text-octo-rouge" : "text-octo-mute"}`}
+                    className={`octo-rise-in text-[12px] ${draftNote.tone === "rouge" ? "text-octo-rouge" : "text-octo-mute"}`}
                   >
                     {draftNote.text}
                   </p>
                 )}
                 {createError && (
-                  <p role="alert" className="octo-rise-in text-[12px] leading-relaxed text-octo-rouge">
+                  <p role="alert" className="octo-rise-in text-[12.5px] leading-[1.5] text-octo-rouge">
                     {createError}
                   </p>
                 )}
@@ -359,28 +358,22 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
           </FadeSwap>
         </div>
 
-        <footer className="flex items-center justify-end gap-2 border-t border-octo-hairline px-5 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded px-3 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute transition-colors hover:text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
+        <SheetFoot>
+          <Button variant="quiet" onClick={onClose}>
             Cancel
-          </button>
+          </Button>
           {phase.kind === "ready" && (
-            <button
-              type="button"
-              data-tour="pr-composer-create"
+            <Button
+              variant="ink"
+              tour={tourId("pr-composer-create")}
               onClick={() => void handleCreate()}
               disabled={!canCreate}
-              className="flex items-center gap-1.5 rounded-md px-3 py-1 font-serif text-[13px] text-octo-brass transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-              style={{ border: "1px solid var(--brass-dim)", background: "var(--brass-ghost)" }}
             >
-              {creating && <Loader2 size={12} className="animate-spin" />}
+              {creating && <Loader2 size={14} aria-hidden className="animate-spin" />}
               {draft ? "Open the draft pull request" : "Open the pull request"}
-            </button>
+            </Button>
           )}
-        </footer>
+        </SheetFoot>
       </div>
       {secretHold && (
         <SecretGuardDialog

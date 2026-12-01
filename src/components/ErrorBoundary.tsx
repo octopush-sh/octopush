@@ -1,6 +1,8 @@
 import { Component, useState, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle } from "lucide-react";
 import { ModalShell } from "./ModalShell";
+import { Button, FOCUS_RING } from "./controls/Button";
+import { DIALOG_SHEET } from "../lib/sheetStyles";
 import { copyToClipboard } from "../lib/clipboard";
 import { formatErrorDetails, reloadWindow, reportRenderError, toError } from "../lib/errorReport";
 
@@ -82,7 +84,7 @@ export class ErrorBoundary extends Component<Props, State> {
     if (variant === "overlay") {
       return (
         <ModalShell onClose={this.dismiss} ariaLabel={`${surface} hit an error`} panelClassName="w-full max-w-[420px]">
-          <div className="rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
+          <div className={`${DIALOG_SHEET} w-full`}>
             <PanelErrorBody surface={surface} details={details} onRetry={this.reset} onClose={this.dismiss} />
           </div>
         </ModalShell>
@@ -97,7 +99,7 @@ export class ErrorBoundary extends Component<Props, State> {
             onClick={this.reset}
             title={`${surface} hit an error · Try again`}
             aria-label={`${surface} hit an error. Try again`}
-            className="rounded-md p-1.5 text-octo-rouge transition hover:bg-octo-panel focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-control text-octo-rouge transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 ${FOCUS_RING}`}
           >
             <AlertTriangle size={14} strokeWidth={1.75} aria-hidden />
           </button>
@@ -116,15 +118,14 @@ export class ErrorBoundary extends Component<Props, State> {
 function CopyDetailsButton({ details }: { details: () => string }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   return (
-    <button
-      type="button"
+    <Button
+      variant="quiet"
       onClick={() => {
         void copyToClipboard(details()).then((ok) => setState(ok ? "copied" : "failed"));
       }}
-      className="rounded-md px-3 py-2 font-mono text-[11px] text-octo-sage transition hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
     >
       {state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : "Copy error details"}
-    </button>
+    </Button>
   );
 }
 
@@ -148,31 +149,21 @@ function PanelErrorBody({
       className="flex flex-col items-center gap-3 text-center"
       style={interactive ? { pointerEvents: "auto" } : undefined}
     >
-      <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-rouge">{surface}</div>
-      <div className="font-serif text-[18px] leading-tight tracking-[-0.005em] text-octo-ivory">
-        This panel hit an error.
-      </div>
-      <p className="max-w-sm text-[12px] leading-[1.6] text-octo-sage">
+      <div className="octo-label text-octo-rouge">{surface}</div>
+      <div className="text-[15px] font-semibold leading-[1.35] text-octo-ivory">This panel hit an error.</div>
+      <p className="max-w-sm text-[13px] leading-[1.5] text-octo-sage">
         The rest of Octopush is still working. Try again to reload just this panel.
       </p>
-      <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
         {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md px-3 py-2 font-mono text-[11px] text-octo-sage transition hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
+          <Button variant="quiet" onClick={onClose}>
             Close
-          </button>
+          </Button>
         )}
         <CopyDetailsButton details={details} />
-        <button
-          type="button"
-          onClick={onRetry}
-          className="rounded-lg border border-octo-border-strong px-4 py-2 font-serif text-[13px] text-octo-sage transition hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-        >
+        <Button variant="ghost" onClick={onRetry}>
           Try again
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -185,25 +176,17 @@ function RootErrorScreen({ details }: { details: () => string }) {
       data-testid="root-error-screen"
       className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-octo-bg px-8 text-center text-octo-ivory octo-fade-in"
     >
-      <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-octo-rouge">Something went wrong</div>
-      <div className="font-serif text-[22px] leading-tight tracking-[-0.005em] text-octo-ivory">
-        Octopush hit an unexpected error.
-      </div>
+      <div className="octo-label text-octo-rouge">Something went wrong</div>
+      <div className="font-serif text-[24px] leading-[1.2] text-octo-ivory">Octopush hit an unexpected error.</div>
       <p className="max-w-md text-[13px] leading-[1.6] text-octo-sage">
         Your projects, workspaces and runs are kept on disk. Reload the window to carry on. If it keeps happening,
         copy the error details into a bug report.
       </p>
       <div className="mt-2 flex items-center gap-3">
         <CopyDetailsButton details={details} />
-        <button
-          type="button"
-          autoFocus
-          onClick={reloadWindow}
-          className="rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-        >
+        <Button variant="ink" autoFocus onClick={reloadWindow}>
           Reload Octopush
-        </button>
+        </Button>
       </div>
     </div>
   );

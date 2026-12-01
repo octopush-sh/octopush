@@ -3,6 +3,8 @@ import { useTerminalsStore, type TerminalState } from "../../stores/terminalsSto
 import { useAttentionStore } from "../../stores/attentionStore";
 import { claudeWaitingCopy, type ClaudeWaitReason } from "../../lib/claudeWaiting";
 import { ModalShell } from "../ModalShell";
+import { Button } from "../controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE } from "../../lib/sheetStyles";
 
 /**
  * True when closing `session` asks first: something is running in it, or
@@ -83,12 +85,12 @@ export function useCloseSession(
       // The safe answer takes the focus, and takes it again if the shell's
       // focus hand-off runs twice (React's development double-mount).
       initialFocus={keepRef}
-      panelClassName="w-[420px] max-w-[92vw] rounded-lg border border-octo-hairline bg-octo-panel p-6"
+      panelClassName={`${DIALOG_SHEET} w-[420px]`}
     >
-      <p className="font-serif text-[17px] text-octo-ivory">
+      <h2 className={DIALOG_TITLE}>
         {pendingWait ? "Close this session while it waits on you?" : "Close this session while it works?"}
-      </p>
-      <p className="mt-2 text-sm text-octo-sage">
+      </h2>
+      <p className={DIALOG_TEXT}>
         {pending.command ? (
           <span className="break-all font-mono text-[12px] text-octo-ivory">{pending.command}</span>
         ) : pendingWait ? (
@@ -100,27 +102,21 @@ export function useCloseSession(
         <span className="text-octo-ivory">{pending.label}</span>. Closing ends it now, and the session can&apos;t be
         reopened: its scrollback goes with it.
       </p>
-      <div className="mt-4 flex justify-end gap-2">
-        <button
-          ref={keepRef}
-          type="button"
-          autoFocus
-          onClick={keep}
-          className="rounded-md border border-octo-hairline px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-        >
-          Keep the session
-        </button>
-        <button
-          type="button"
+      {/* Keeping it is the safe answer: the primary, focused. */}
+      <div className={DIALOG_ACTIONS}>
+        <Button
+          variant="ghost"
           onClick={() => {
             const id = pending.id;
             setPendingId(null);
             run(id);
           }}
-          className="rounded-md border border-[color:var(--rouge-border)] px-3 py-1.5 font-serif text-sm text-octo-rouge transition-colors duration-[180ms] hover:bg-[var(--rouge-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge"
         >
           Close the session
-        </button>
+        </Button>
+        <Button ref={keepRef} variant="ink" autoFocus onClick={keep}>
+          Keep the session
+        </Button>
       </div>
     </ModalShell>
   ) : null;

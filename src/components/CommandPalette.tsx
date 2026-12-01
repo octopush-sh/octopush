@@ -28,7 +28,46 @@ import { firstRevealedModel, paletteModelValue, paletteModels } from "../lib/pal
 import { GROUP_VALUE_PREFIX, paletteGroups, type PaletteGroup } from "../lib/paletteGroups";
 import { useGroupsStore } from "../stores/groupsStore";
 import { groupMarkColor } from "./RailMissionGroup";
-import { ChevronDown } from "lucide-react";
+import {
+  ArrowLeftRight,
+  ChartColumn,
+  ChevronDown,
+  CircleAlert,
+  Coins,
+  Copy,
+  Cpu,
+  Download,
+  Ellipsis,
+  GitPullRequest,
+  Info,
+  LayoutTemplate,
+  ListOrdered,
+  MessageSquarePlus,
+  Minus,
+  Palette,
+  Play,
+  Plus,
+  RefreshCw,
+  SquareTerminal,
+  UserPen,
+  WrapText,
+  X,
+  IndentIncrease,
+  type LucideIcon,
+} from "lucide-react";
+import { IconAction } from "./controls/Button";
+import { PERMISSION_MODE_ICONS } from "./chat/PermissionModeControl";
+import {
+  PALETTE_EMPTY,
+  PALETTE_FRAME,
+  PALETTE_ICON,
+  PALETTE_ICON_ON_SELECTED,
+  PALETTE_INPUT,
+  PALETTE_KBD,
+  PALETTE_KEY,
+  PALETTE_QUERY,
+  PALETTE_ROW,
+} from "../lib/sheetStyles";
 import {
   MODE_CHORD,
   PERMISSION_MODES,
@@ -169,14 +208,7 @@ export function CommandPalette({
 
   return (
     <ModalShell onClose={onClose} align="top" topOffset="pt-[18vh]" ariaLabel="Command palette">
-      <div
-        className="w-[560px] rounded-xl bg-octo-panel"
-        style={{
-          border: "1px solid var(--brass-dim)",
-          boxShadow:
-            "0 30px 60px -10px rgba(0,0,0,0.6), 0 0 0 6px rgba(212, 165, 116, 0.04)",
-        }}
-      >
+      <div className={`${PALETTE_FRAME} w-[560px] max-w-[92vw]`}>
         <Command
           loop
           filter={paletteFilter}
@@ -189,40 +221,30 @@ export function CommandPalette({
           onKeyDown={(e) => {
             if (e.key === "Enter" && e.repeat) e.preventDefault();
           }}
-          className="overflow-hidden rounded-xl"
         >
-          <div className="flex items-center gap-3 border-b border-octo-hairline px-4 py-3">
-            <span className="font-mono text-[11px] text-octo-brass">⌘ K</span>
+          <div className={PALETTE_QUERY}>
+            <span aria-hidden className={PALETTE_KEY}>⌘K</span>
             <Command.Input
               data-tour="palette-input"
               autoFocus
               value={search}
               onValueChange={setSearch}
               placeholder="Type a command, or search…"
-              className="flex-1 bg-transparent font-serif text-[14px] text-octo-ivory outline-none placeholder:text-octo-mute"
+              className={PALETTE_INPUT}
             />
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close"
-              className="rounded border border-octo-hairline bg-octo-onyx px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute transition-colors hover:border-octo-brass hover:text-octo-brass"
-            >
-              ESC
-            </button>
+            <IconAction icon={X} label="Close  Esc" onClick={onClose} />
           </div>
 
-          <Command.List ref={listRef} className="max-h-[380px] overflow-y-auto py-2">
-            <Command.Empty className="px-6 py-8 text-center font-serif text-[13px] text-octo-mute">
-              Nothing matches.
-            </Command.Empty>
+          <Command.List ref={listRef} className="max-h-[380px] overflow-y-auto pb-2">
+            <Command.Empty className={PALETTE_EMPTY}>Nothing matches.</Command.Empty>
 
             {/* Sessions */}
             <Group heading="Sessions">
-              <Item glyph="+" label="New session" onSelect={() => run(onNewSession)} />
+              <Item icon={Plus} label="New session" onSelect={() => run(onNewSession)} />
               {sessions.map((s) => (
                 <Item
                   key={s.id}
-                  glyph={s.name.charAt(0).toUpperCase() || "?"}
+                  icon={SquareTerminal}
                   label={`Switch to ${s.name}`}
                   detail={s.agent.model}
                   onSelect={() => run(() => select(s.id))}
@@ -230,7 +252,7 @@ export function CommandPalette({
               ))}
               {activeSession && (
                 <Item
-                  glyph="×"
+                  icon={X}
                   label={`Kill ${activeSession.name}`}
                   onSelect={() =>
                     run(async () => {
@@ -253,14 +275,14 @@ export function CommandPalette({
                 shows Talk; the shortcuts are the ones Talk answers. */}
             {talk && (
               <Group heading="Talk" tour={tourId("palette-talk")}>
-                <Item glyph="+" label="New conversation" shortcut="⌘⌥N" onSelect={() => run(talk.onNew)} />
-                <Item glyph="⇄" label="Switch conversation…" shortcut="⌘⌥K" onSelect={() => run(talk.onSwitch)} />
+                <Item icon={MessageSquarePlus} label="New conversation" shortcut="⌘⌥N" onSelect={() => run(talk.onNew)} />
+                <Item icon={ArrowLeftRight} label="Switch conversation…" shortcut="⌘⌥K" onSelect={() => run(talk.onSwitch)} />
                 {talk.onCopy && (
-                  <Item glyph="#" label="Copy conversation as Markdown" onSelect={() => run(talk.onCopy!)} />
+                  <Item icon={Copy} label="Copy conversation as Markdown" onSelect={() => run(talk.onCopy!)} />
                 )}
                 {talk.onFocusApproval && (
                   <Item
-                    glyph="!"
+                    icon={CircleAlert}
                     label="Focus the waiting approval card"
                     shortcut="⌘⌥A"
                     onSelect={() => run(talk.onFocusApproval!)}
@@ -271,7 +293,7 @@ export function CommandPalette({
                   PERMISSION_MODES.filter((m) => m !== talk.mode!.current).map((m) => (
                     <Item
                       key={m}
-                      glyph="◐"
+                      icon={PERMISSION_MODE_ICONS[m]}
                       label={`Permission mode: ${PERMISSION_MODE_LABELS[m]}`}
                       shortcut={m === nextPermissionMode(talk.mode!.current) ? MODE_CHORD : undefined}
                       onSelect={() => run(() => talk.mode!.onSet(m))}
@@ -290,7 +312,7 @@ export function CommandPalette({
                   key={m.model.id}
                   value={paletteModelValue(m)}
                   keywords={[m.model.displayName, m.provider]}
-                  glyph="◇"
+                  icon={Cpu}
                   label={m.model.displayName}
                   detail={`${m.provider} · ${m.model.unpriced ? "unpriced" : `$${m.model.inputCostPerM}/M in`}`}
                   onSelect={() =>
@@ -310,7 +332,7 @@ export function CommandPalette({
               ))}
               {modelRows.hidden > 0 && (
                 <Item
-                  glyph="⋯"
+                  icon={Ellipsis}
                   label="Show all models"
                   detail={`${modelRows.hidden} more`}
                   tour={tourId("palette-models-more")}
@@ -344,7 +366,7 @@ export function CommandPalette({
                 {templates.map((t) => (
                   <Item
                     key={t.name}
-                    glyph="❦"
+                    icon={LayoutTemplate}
                     label={`Template: ${t.name}`}
                     detail={t.projectRoot}
                     onSelect={() => run(onNewSession)}
@@ -357,7 +379,7 @@ export function CommandPalette({
             <Group heading="Actions">
               {onOpenIt && (
                 <Item
-                  glyph="▸"
+                  icon={Play}
                   label="Open what this workspace builds"
                   detail="run or preview it"
                   keywords={["open it", "run", "preview", "serve", "dev server", "localhost"]}
@@ -367,21 +389,21 @@ export function CommandPalette({
               )}
               {onOpenPullRequest && (
                 <Item
-                  glyph="↗"
+                  icon={GitPullRequest}
                   label="Open a pull request"
                   shortcut="⌘⇧P"
                   onSelect={() => run(onOpenPullRequest)}
                 />
               )}
               <Item
-                glyph="↓"
+                icon={Download}
                 label="Import a crew…"
                 detail=".octocrew.json"
                 tour={tourId("palette-import-crew")}
                 onSelect={() => run(() => useCrewImportStore.getState().show())}
               />
               <Item
-                glyph="↺"
+                icon={RefreshCw}
                 label="Check for updates"
                 onSelect={() =>
                   run(async () => {
@@ -413,28 +435,28 @@ export function CommandPalette({
                 }
               />
               <Item
-                glyph="i"
+                icon={Info}
                 label="What's new"
                 detail="this version"
                 onSelect={() => run(openWhatsNewForCurrentVersion)}
               />
               {import.meta.env.DEV && (
                 <Item
-                  glyph="i"
+                  icon={Info}
                   label="Preview unreleased tips"
                   detail="dev"
                   onSelect={() => run(previewUnreleasedTips)}
                 />
               )}
               <Item
-                glyph="&"
+                icon={ChartColumn}
                 label="Open Settings · Usage"
                 shortcut="⌘⇧T"
                 onSelect={() => run(onToggleTokens)}
               />
               {activeSession && (
                 <Item
-                  glyph="◷"
+                  icon={Coins}
                   label="Set token budget"
                   onSelect={() =>
                     run(async () => {
@@ -453,7 +475,7 @@ export function CommandPalette({
               {activeSession && (
                 <>
                   <Item
-                    glyph="↓"
+                    icon={Download}
                     label="Export session (JSON)"
                     onSelect={() =>
                       run(async () => {
@@ -463,7 +485,7 @@ export function CommandPalette({
                     }
                   />
                   <Item
-                    glyph="↓"
+                    icon={Download}
                     label="Export session (CSV)"
                     onSelect={() =>
                       run(async () => {
@@ -479,34 +501,34 @@ export function CommandPalette({
             {/* Editor */}
             <Group heading="Editor">
               <Item
-                glyph="¶"
+                icon={WrapText}
                 label={`Toggle word wrap — ${editorWrap ? "on" : "off"}`}
                 onSelect={() => run(() => useEditorPrefs.getState().toggleWrap())}
               />
               <Item
-                glyph="+"
+                icon={Plus}
                 label="Increase font size"
                 detail={`${editorFontSize}px`}
                 onSelect={() => run(() => useEditorPrefs.getState().bumpFontSize(1))}
               />
               <Item
-                glyph="−"
+                icon={Minus}
                 label="Decrease font size"
                 detail={`${editorFontSize}px`}
                 onSelect={() => run(() => useEditorPrefs.getState().bumpFontSize(-1))}
               />
               <Item
-                glyph="⌶"
+                icon={IndentIncrease}
                 label={`Cycle tab width — ${editorTabWidth} spaces`}
                 onSelect={() => run(() => useEditorPrefs.getState().cycleTabWidth())}
               />
               <Item
-                glyph="#"
+                icon={ListOrdered}
                 label={`Toggle line numbers — ${editorLineNumbers ? "on" : "off"}`}
                 onSelect={() => run(() => useEditorPrefs.getState().toggleLineNumbers())}
               />
               <Item
-                glyph="@"
+                icon={UserPen}
                 label={`Toggle blame — ${blameOn ? "on" : "off"}`}
                 onSelect={() => run(() => useBlameStore.getState().toggle())}
               />
@@ -518,7 +540,7 @@ export function CommandPalette({
                 {themes.map((t) => (
                   <Item
                     key={t.name}
-                    glyph="◐"
+                    icon={Palette}
                     label={`Theme: ${t.name}`}
                     detail={t.accent}
                     onSelect={() => run(() => applyTheme(t))}
@@ -542,12 +564,10 @@ function Group({
   tour?: string;
   children: React.ReactNode;
 }) {
+  // The heading takes the label voice through `.octo-palette` (styles.css):
+  // cmdk draws it, so no class here can reach it.
   return (
-    <Command.Group
-      heading={heading}
-      data-tour={tour}
-      className="px-1 pb-1 [&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pb-1.5 [&_[cmdk-group-heading]]:pt-3 [&_[cmdk-group-heading]]:font-mono [&_[cmdk-group-heading]]:text-[8px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[0.3em] [&_[cmdk-group-heading]]:text-octo-brass"
-    >
+    <Command.Group heading={heading} data-tour={tour}>
       {children}
     </Command.Group>
   );
@@ -566,7 +586,7 @@ function selectRow(list: HTMLElement | null, value: string) {
 }
 
 function Item({
-  glyph,
+  icon: Icon,
   label,
   detail,
   shortcut,
@@ -577,7 +597,7 @@ function Item({
 }: {
   value?: string;
   keywords?: string[];
-  glyph: string;
+  icon: LucideIcon;
   label: string;
   detail?: string;
   shortcut?: string;
@@ -591,40 +611,19 @@ function Item({
       onSelect={onSelect}
       data-tour={tour}
       data-palette-value={value}
-      className="group mx-1 flex cursor-pointer items-center gap-3 rounded-md px-3 py-2 text-[13px] text-octo-sage aria-selected:text-octo-ivory"
-      style={
-        {
-          // Tailwind aria-selected variant doesn't reach inline style; use a CSS variable
-          // here so the rule below can pick it up via `aria-selected="true"` attribute.
-        }
-      }
+      className={`${PALETTE_ROW} h-9`}
     >
-      <span
-        aria-hidden
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded font-serif text-[12px] text-octo-mute group-aria-selected:text-octo-brass"
-        style={{
-          border: "1px solid var(--color-octo-hairline)",
-        }}
-      >
-        {glyph}
-      </span>
+      <Icon size={15} aria-hidden data-palette-icon className={PALETTE_ICON} />
       {/* The label is what tells rows apart, so the detail gives way first
           (shrink-[100] against the label's content-sized basis); both ellipsize
           and keep their full text in a title. */}
       <span className="min-w-0 flex-auto truncate" title={label}>{label}</span>
       {detail && (
-        <span
-          className="min-w-0 shrink-[100] truncate font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute"
-          title={detail}
-        >
+        <span className="min-w-0 shrink-[100] truncate font-mono text-[11px] text-octo-mute" title={detail}>
           {detail}
         </span>
       )}
-      {shortcut && (
-        <kbd className="shrink-0 rounded border border-octo-hairline bg-octo-onyx px-1.5 py-0.5 font-mono text-[9px] tracking-[0.05em] text-octo-mute">
-          {shortcut}
-        </kbd>
-      )}
+      {shortcut && <kbd className={PALETTE_KBD}>{shortcut}</kbd>}
     </Command.Item>
   );
 }
@@ -640,20 +639,20 @@ function GroupItem({ row, onSelect }: { row: PaletteGroup; onSelect: () => void 
       keywords={row.keywords}
       onSelect={onSelect}
       data-testid="palette-group"
-      className="group mx-1 flex cursor-pointer items-center gap-3 rounded-md px-3 py-1.5 text-[13px] text-octo-sage aria-selected:text-octo-ivory"
+      className={`${PALETTE_ROW} py-1.5`}
     >
       <span
         aria-hidden
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-octo-hairline"
+        className="flex w-[15px] shrink-0 items-center justify-center"
         style={{ color: groupMarkColor(row, "var(--color-octo-mute)") }}
       >
-        <ChevronDown size={12} />
+        <ChevronDown size={14} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0" title={`${kind}: ${row.name}`}>
           <MidTruncate text={row.name} className="min-w-0 flex-1" />
         </span>
-        <span className="flex min-w-0 font-mono text-[10px] text-octo-mute" title={row.meta}>
+        <span className="flex min-w-0 font-mono text-[11px] text-octo-mute" title={row.meta}>
           <MidTruncate text={row.meta} tail={16} className="min-w-0 flex-1" />
         </span>
       </span>
@@ -689,11 +688,13 @@ function WorkspaceItem({
       keywords={row.keywords}
       onSelect={onSelect}
       data-testid="palette-workspace"
-      className="group mx-1 flex cursor-pointer items-center gap-3 rounded-md px-3 py-1.5 text-[13px] text-octo-sage aria-selected:text-octo-ivory"
+      className={`${PALETTE_ROW} py-1.5`}
     >
+      {/* The mission's monogram, in mono as on the rail (an id is data). */}
       <span
         aria-hidden
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-octo-hairline font-serif text-[12px] text-octo-mute group-aria-selected:text-octo-brass"
+        data-palette-icon
+        className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-control bg-octo-panel-2 font-mono text-[11px] text-octo-mute ${PALETTE_ICON_ON_SELECTED}`}
       >
         {row.glyph}
       </span>
@@ -701,7 +702,7 @@ function WorkspaceItem({
         <span className="flex min-w-0" title={row.name}>
           <MidTruncate text={row.name} className="min-w-0 flex-1" />
         </span>
-        <span className="flex min-w-0 font-mono text-[10px] text-octo-mute" title={fullMeta}>
+        <span className="flex min-w-0 font-mono text-[11px] text-octo-mute" title={fullMeta}>
           <MidTruncate text={meta} tail={16} className="min-w-0 flex-1" />
         </span>
       </span>
@@ -719,23 +720,6 @@ function WorkspaceItem({
       </span>
     </Command.Item>
   );
-}
-
-// CSS for aria-selected highlight (overrides Tailwind ordering and applies a
-// brass-ghost background to the currently focused item).
-const _styleInject = `
-[cmdk-item][aria-selected="true"] {
-  background: var(--brass-ghost);
-}
-[cmdk-item][aria-selected="true"] > span:first-child {
-  border-color: var(--brass-dim);
-}
-`;
-if (typeof document !== "undefined" && !document.getElementById("cmdk-brass-styles")) {
-  const el = document.createElement("style");
-  el.id = "cmdk-brass-styles";
-  el.textContent = _styleInject;
-  document.head.appendChild(el);
 }
 
 function downloadFile(name: string, content: string, mime: string) {

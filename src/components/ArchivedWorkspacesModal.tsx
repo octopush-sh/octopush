@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { ipc } from "../lib/ipc";
 import { useGroupsStore } from "../stores/groupsStore";
 import type { Workspace } from "../lib/types";
+import { Button } from "./controls/Button";
+import { SheetHead } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 
 interface Props {
   projectId: string;
@@ -57,54 +60,41 @@ export function ArchivedWorkspacesModal({
   }
 
   return (
-    <div className="w-[360px] rounded-xl border border-octo-hairline bg-octo-panel p-4 shadow-xl" aria-label="Archived workspaces">
-      <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-        Archived · {projectName}
-      </div>
-      <div className="mt-3 max-h-[300px] overflow-y-auto">
+    <div className={`${SHEET_FRAME} flex w-[420px] max-w-[92vw] flex-col`} aria-label="Archived workspaces">
+      <SheetHead onClose={onClose}>
+        <span className="octo-label">Archived</span>
+        <span className="min-w-0 truncate text-[12.5px] text-octo-sage">{projectName}</span>
+      </SheetHead>
+      <div className="max-h-[300px] overflow-y-auto p-1.5">
         {items === null ? (
-          <div className="py-4 text-center font-mono text-[11px] text-octo-mute">Loading…</div>
+          <div className="py-4 text-center text-[13px] text-octo-mute">Loading…</div>
         ) : loadError ? (
-          <div className="py-4 text-center font-mono text-[11px] text-octo-rouge">
-            Couldn't load archived workspaces
-          </div>
+          <div className="py-4 text-center text-[13px] text-octo-rouge">Couldn't load archived workspaces</div>
         ) : items.length === 0 ? (
-          <div className="py-4 text-center font-mono text-[11px] text-octo-mute">No archived workspaces</div>
+          <div className="py-4 text-center text-[13px] text-octo-mute">No archived workspaces</div>
         ) : (
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col">
             {items.map((w) => (
-              <li key={w.id} className="group flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-octo-panel-2">
-                <span className="flex-1 truncate text-[13px] text-octo-sage">{w.name}</span>
+              <li key={w.id} className="flex h-9 items-center gap-2 rounded-control px-2.5 hover:bg-octo-panel-2">
+                <span className="flex-1 truncate text-[13px] text-octo-ivory">{w.name}</span>
                 {groupNameOf(w) && (
                   <span
-                    className="max-w-[90px] shrink-0 truncate font-mono text-[10px] text-octo-mute"
+                    className="max-w-[90px] shrink-0 truncate font-mono text-[11px] text-octo-mute"
                     title={`In the group "${groupNameOf(w)}": restoring returns it there`}
                   >
                     {groupNameOf(w)} ·
                   </span>
                 )}
-                <span className="truncate font-mono text-[10px] text-octo-mute">{w.branch}</span>
-                <button
-                  type="button"
-                  onClick={() => void restore(w)}
-                  disabled={busyId === w.id}
-                  className="font-mono text-[10px] text-octo-brass disabled:opacity-40"
-                >
+                <span className="truncate font-mono text-[11px] text-octo-mute">{w.branch}</span>
+                <Button variant="ghost" size="sm" onClick={() => void restore(w)} disabled={busyId === w.id}>
                   {busyId === w.id ? "Restoring…" : "Restore"}
-                </button>
+                </Button>
               </li>
             ))}
           </ul>
         )}
       </div>
-      {actionError && (
-        <div className="mt-2 font-mono text-[10px] text-octo-rouge">{actionError}</div>
-      )}
-      <div className="mt-4 flex justify-end">
-        <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 font-sans text-[12px] text-octo-mute hover:text-octo-sage">
-          Close
-        </button>
-      </div>
+      {actionError && <div className="px-5 pb-3 text-[12px] text-octo-rouge">{actionError}</div>}
     </div>
   );
 }

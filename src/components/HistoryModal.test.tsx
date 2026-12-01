@@ -154,6 +154,22 @@ describe("HistoryModal — per-commit actions (G7 IV/V)", () => {
     expect(onRepoChanged).toHaveBeenCalled();
   });
 
+  it("reset: the chosen mode stands on its ghost alone, the rest on onyx (#1352 review)", async () => {
+    ipcMock.gitLog.mockResolvedValue([commit(3)]);
+    render(<HistoryModal projectPath="/repo" onClose={() => {}} />);
+    await screen.findByText("commit number 3");
+    await userEvent.click(screen.getByRole("button", { name: /reset to sha3xx/i }));
+    await screen.findByRole("radiogroup", { name: /reset mode/i });
+    const grounds = (name: RegExp) =>
+      screen.getByRole("radio", { name }).className.split(/\s+/).filter((c) => c.startsWith("bg-"));
+    // Mixed is chosen on open.
+    expect(grounds(/mixed/i)).toEqual(["bg-[var(--brass-ghost)]"]);
+    expect(grounds(/soft/i)).toEqual(["bg-octo-onyx"]);
+    await userEvent.click(screen.getByRole("radio", { name: /hard/i }));
+    expect(grounds(/hard/i)).toEqual(["bg-[var(--rouge-ghost)]"]);
+    expect(grounds(/mixed/i)).toEqual(["bg-octo-onyx"]);
+  });
+
   it("reset soft routes soft", async () => {
     ipcMock.gitLog.mockResolvedValue([commit(4)]);
     ipcMock.resetHead.mockResolvedValue("");

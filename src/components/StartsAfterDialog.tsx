@@ -5,6 +5,8 @@ import { usePrerequisitesStore } from "../stores/prerequisitesStore";
 import { Switch } from "./settings/shared";
 import { Listbox } from "./controls/Listbox";
 import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedControl";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE, FIELD_LABEL } from "../lib/sheetStyles";
 
 interface Props {
   /** The mission that will wait. */
@@ -18,7 +20,7 @@ const CONDITIONS: SegmentedOption<PrerequisiteCondition>[] = [
   { value: "run_finished", label: "Run passes last gate", title: "Its run passes the last gate" },
   { value: "pr_merged", label: "Pull request merges", title: "Its pull request merges" },
 ];
-const EYEBROW = "block font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute";
+const EYEBROW = FIELD_LABEL;
 
 /** "Start after…" (#960): make a mission wait on another of its project. When
  *  the condition holds, the run is staged in Direct for Begin the run, or
@@ -55,15 +57,15 @@ export function StartsAfterDialog({ workspace, candidates, onClose }: Props) {
       onSubmit={submit}
       data-tour="starts-after-dialog"
       aria-label={`Start ${workspace.name} after another mission`}
-      className="w-[360px] rounded-xl border border-octo-hairline bg-octo-panel p-4 shadow-xl"
+      className={`${DIALOG_SHEET} w-[400px]`}
     >
-      <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">Start after</div>
+      <h2 className={DIALOG_TITLE}>Start after</h2>
       {candidates.length === 0 ? (
-        <p className="mt-3 text-[12px] text-octo-mute">This project has no other mission to wait on.</p>
+        <p className={DIALOG_TEXT}>This project has no other mission to wait on.</p>
       ) : (
         <>
-          <span className={`mt-3 ${EYEBROW}`}>Mission</span>
-          <div className="mt-1">
+          <span className={`mt-4 ${EYEBROW}`}>Mission</span>
+          <div>
             <Listbox
               value={after}
               options={candidates.map((c) => ({ value: c.id, label: c.name }))}
@@ -72,38 +74,33 @@ export function StartsAfterDialog({ workspace, candidates, onClose }: Props) {
               className="w-full"
             />
           </div>
-          <span className={`mt-3 ${EYEBROW}`}>When</span>
-          <div className="mt-1">
+          <span className={`mt-3.5 ${EYEBROW}`}>When</span>
+          <div>
             <SegmentedControl options={CONDITIONS} value={condition} onChange={setCondition} ariaLabel="When" fill />
           </div>
-          <div className="mt-3 flex items-start gap-3" data-tour="starts-after-auto-start">
-            <Switch checked={autoStart} onChange={setAutoStart} ariaLabel="Start the run on its own" testId="starts-after-auto-start" />
-            <span className="flex flex-col text-[12px] text-octo-ivory">
+          <div className="mt-4 flex items-start gap-3" data-tour="starts-after-auto-start">
+            <span className="flex flex-1 flex-col text-[13px] font-medium text-octo-ivory">
               Start the run on its own
-              <span className="text-[11px] text-octo-mute">Off: its brief and crew wait in Direct for Begin the run.</span>
+              <span className="mt-0.5 text-[12px] font-normal text-octo-sage">Off: its brief and crew wait in Direct for Begin the run.</span>
             </span>
+            <Switch checked={autoStart} onChange={setAutoStart} ariaLabel="Start the run on its own" testId="starts-after-auto-start" />
           </div>
         </>
       )}
-      <div className="mt-4 flex items-center gap-2">
-        {candidates.length > 0 && (
-          <button
-            type="submit"
-            disabled={!after || saving}
-            className="rounded-md px-3 py-1.5 font-serif text-[12px] text-octo-brass disabled:opacity-40"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-          >
-            Wait for it
-          </button>
-        )}
+      <div className={DIALOG_ACTIONS}>
         {existing && (
-          <button type="button" onClick={() => void stopWaiting()} disabled={saving} className="rounded-md px-3 py-1.5 text-[12px] text-octo-sage hover:text-octo-ivory disabled:opacity-40">
+          <Button variant="quiet" onClick={() => void stopWaiting()} disabled={saving} className="mr-auto -ml-2.5">
             Stop waiting
-          </button>
+          </Button>
         )}
-        <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 text-[12px] text-octo-mute hover:text-octo-sage">
+        <Button variant="quiet" onClick={onClose}>
           Cancel
-        </button>
+        </Button>
+        {candidates.length > 0 && (
+          <Button variant="ink" type="submit" disabled={!after || saving}>
+            Wait for it
+          </Button>
+        )}
       </div>
     </form>
   );

@@ -62,13 +62,18 @@ export function segmentClass({
   size = "md",
   fill = false,
   activeClass,
+  mono = false,
 }: {
   chosen: boolean;
   size?: SegmentSize;
   fill?: boolean;
   activeClass?: string;
+  /** The segment names data (a ticket key): mono in place of sans. A voice
+   *  appended after the call would lose to `font-sans` on Tailwind's order. */
+  mono?: boolean;
 }): string {
-  const frame = `relative inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-control border font-sans font-medium transition-[color,background-color,border-color,box-shadow] duration-[var(--dur-quick)] ease-[var(--ease-octo)] disabled:cursor-not-allowed ${FOCUS_RING}`;
+  const voice = mono ? "font-mono" : "font-sans";
+  const frame = `relative inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-control border ${voice} font-medium transition-[color,background-color,border-color,box-shadow] duration-[var(--dur-quick)] ease-[var(--ease-octo)] disabled:cursor-not-allowed ${FOCUS_RING}`;
   const box = fill
     ? `${size === "sm" ? "h-[22px]" : "h-[24px]"} min-w-0 flex-1 px-1 text-[11.5px]`
     : size === "sm"

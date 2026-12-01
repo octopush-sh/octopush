@@ -89,7 +89,7 @@ describe("ConflictAiModal", () => {
       <ConflictAiModal workspacePath="/repo" file="src/a.ts" model="m" onClose={vi.fn()} onResolved={vi.fn()} />,
     );
     expect(await screen.findByText(/still contains conflict markers/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^apply$/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^apply$/i })).not.toHaveAttribute("aria-disabled");
   });
 
   it("Discard closes without writing", async () => {

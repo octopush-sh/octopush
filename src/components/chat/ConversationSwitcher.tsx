@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { MessageSquare, Pin, Plus } from "lucide-react";
 import type { CompanionHistoryChat } from "../CompanionHistory";
-import { SwitcherFrame, switcherRowClass } from "../run/SwitcherFrame";
+import { SWITCHER_EMPTY, SWITCHER_META, SWITCHER_NAME, SWITCHER_NEW, SwitcherFrame, switcherRowClass } from "../run/SwitcherFrame";
 import { tourId } from "../../lib/tour/ids";
 
 interface Props {
@@ -87,7 +87,7 @@ export function ConversationSwitcher({ chats, activeChatId, streamingChatIds, on
       }
     >
       {matches.length === 0 && query.trim() !== "" && (
-        <div className="px-4 py-6 text-center font-serif text-[13px] text-octo-mute">
+        <div className={SWITCHER_EMPTY}>
           No conversation matches that.
         </div>
       )}
@@ -118,14 +118,10 @@ export function ConversationSwitcher({ chats, activeChatId, streamingChatIds, on
             </span>
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-2">
-                <span className="min-w-0 flex-1 truncate font-serif text-[13px] text-octo-ivory">{c.title}</span>
-                {c.id === activeChatId && (
-                  <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-brass">
-                    here
-                  </span>
-                )}
+                <span className={SWITCHER_NAME}>{c.title}</span>
+                {c.id === activeChatId && <span className="octo-label shrink-0 text-octo-sage">here</span>}
               </span>
-              <span className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono text-[10px] text-octo-mute">
+              <span className={`${SWITCHER_META} gap-1.5`}>
                 {live && (
                   <>
                     <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-octo-brass" />
@@ -147,12 +143,12 @@ export function ConversationSwitcher({ chats, activeChatId, streamingChatIds, on
         title="Start a new conversation (⌘⏎)"
         onMouseEnter={() => setSel(maxSel)}
         onClick={() => choose(maxSel)}
-        className={switcherRowClass(selected === maxSel, matches.length > 0 ? "border-t border-t-octo-hairline" : "")}
+        className={switcherRowClass(selected === maxSel, matches.length > 0 ? "border-t border-t-octo-hairline-soft" : "")}
       >
         <span className="flex w-4 shrink-0 justify-center text-octo-mute">
           <Plus size={12} strokeWidth={1.75} aria-hidden />
         </span>
-        <span className="font-serif text-[13px] text-octo-brass">Begin a new conversation</span>
+        <span className={SWITCHER_NEW}>Begin a new conversation</span>
       </button>
     </SwitcherFrame>
   );

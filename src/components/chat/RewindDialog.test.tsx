@@ -142,6 +142,32 @@ describe("Talk rewind & fork (#958)", () => {
     expect(toasts).toHaveLength(0);
   });
 
+  it("rewinds once for a double press, before the buttons re-render as busy (#1352 review)", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
+    await flush();
+    const confirm = screen.getByRole("button", { name: "Rewind the files" });
+    // Both presses land in one act, so the second sees the first render.
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+    });
+    await flush();
+    expect(ipc.rewindTalkFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("can try again after a refused rewind: the guard opens with the dialog", async () => {
+    vi.mocked(ipc.rewindTalkFiles).mockRejectedValueOnce("other: The files changed since the preview. Look at the rewind again.");
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind the files" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Rewind the files" }));
+    await flush();
+    expect(ipc.rewindTalkFiles).toHaveBeenCalledTimes(2);
+  });
+
   it("does both: rewinds, then forks from the same turn", async () => {
     await mount();
     fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
@@ -174,8 +200,8 @@ describe("Talk rewind & fork (#958)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
     await flush();
     expect(screen.getByText("Reading the files…")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Rewind the files" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Rewind and fork from here" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rewind the files" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Rewind and fork from here" })).toHaveAttribute("aria-disabled", "true");
     const dialog = document.querySelector('[data-tour="talk-rewind-dialog"]')!;
     for (const icon of dialog.querySelectorAll("svg")) expect(icon.closest("[title]")).not.toBeNull();
   });
@@ -188,8 +214,8 @@ describe("Talk rewind & fork (#958)", () => {
     expect(screen.getByText("This turn can't be rewound.")).toBeInTheDocument();
     expect(screen.getByText("This turn has no checkpoint.")).toBeInTheDocument();
     const confirm = screen.getByRole("button", { name: "Rewind the files" });
-    expect(confirm).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Rewind and fork from here" })).toBeDisabled();
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Rewind and fork from here" })).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(confirm);
     await flush();
     expect(ipc.rewindTalkFiles).not.toHaveBeenCalled();
@@ -202,8 +228,8 @@ describe("Talk rewind & fork (#958)", () => {
     await flush();
     expect(screen.getByText("The files already match this turn.")).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "What will change" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Rewind the files" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Rewind and fork from here" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rewind the files" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Rewind and fork from here" })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("closes on Escape and on Cancel without writing anything", async () => {
@@ -271,7 +297,7 @@ describe("Talk rewind & fork (#958)", () => {
     expect(screen.getByText("The rewind stopped part-way.")).toBeInTheDocument();
     expect(screen.getByText(/2 files were changed before it stopped: checkout-index: unable to create file/)).toBeInTheDocument();
     expect(ipc.forkChatThread).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Rewind the files" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Rewind the files" })).toHaveAttribute("aria-disabled", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "Undo the rewind" }));
     await flush();

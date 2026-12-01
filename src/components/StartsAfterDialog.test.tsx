@@ -73,7 +73,7 @@ describe("StartsAfterDialog", () => {
 
     fireEvent.click(screen.getByText("Stop waiting"));
     await waitFor(() => expect(clear).toHaveBeenCalledWith("billing"));
-    await waitFor(() => expect(screen.getByText("Stop waiting")).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByText("Stop waiting")).not.toHaveAttribute("aria-disabled"));
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByText("Stop waiting")).toBeInTheDocument();
   });

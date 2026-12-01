@@ -1,5 +1,8 @@
+import { tourId } from "../lib/tour/ids";
 import { useEffect, useRef, useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { Button, FOCUS_RING, buttonClass } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE } from "../lib/sheetStyles";
 import { ipc } from "../lib/ipc";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useChatStore } from "../stores/chatStore";
@@ -24,10 +27,13 @@ import {
   type RunRecipe,
 } from "../lib/runRecipe";
 
-const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
-const GHOST = `rounded-md px-4 py-2 font-mono text-[11px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${RING}`;
-const STOP = `rounded-md border border-[color:var(--rouge-border)] px-3 py-1.5 font-mono text-[11px] text-octo-rouge transition-colors duration-[var(--dur-quick)] hover:bg-[var(--rouge-active-bg)] ${RING}`;
-const LINK = `rounded font-mono text-[11px] text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${RING}`;
+const RING = FOCUS_RING;
+/** Stop is the ghost beside what runs (spec §3.8: Stop is a ghost). */
+const STOP = buttonClass("ghost", false, "sm");
+/** Open a served page: the quiet button (no edge, sage). */
+const LINK = buttonClass("quiet", false, "sm");
+/** A heading over a list of lines (It runs, Also runs): the label voice. */
+const LIST_LABEL = "octo-label m-0";
 
 /** How long a started dev server may take to answer before the dialog stops waiting. */
 export const ANSWER_WAIT_MS = 90_000;
@@ -243,20 +249,20 @@ export function OpenItDialog({
     >
       <div
         data-tour="open-it-dialog"
-        className="flex max-h-[80vh] flex-col overflow-y-auto rounded-xl border border-octo-hairline bg-octo-panel p-6 normal-case tracking-normal shadow-2xl"
+        className={`${DIALOG_SHEET} flex max-h-[80vh] w-full flex-col overflow-y-auto normal-case tracking-normal`}
       >
-        <p className="m-0 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">Open it</p>
-        <h2 className="mt-2 font-serif text-[18px] leading-tight text-octo-ivory" title={title}>
+        <p className="octo-label m-0">Open it</p>
+        <h2 className={`mt-2 ${DIALOG_TITLE}`} title={title}>
           {title}
         </h2>
         {loadError && (
-          <p role="alert" className="octo-fade-in mt-3 text-[12px] text-octo-rouge">
+          <p role="alert" className="octo-fade-in mt-3 text-[12.5px] text-octo-rouge">
             {loadError}
           </p>
         )}
 
         {report?.expectedMismatch && (
-          <p className="octo-fade-in m-0 mt-3 text-[12px] leading-relaxed text-octo-warning">{report.expectedMismatch}</p>
+          <p className="octo-fade-in m-0 mt-3 text-[12.5px] leading-[1.5] text-octo-warning">{report.expectedMismatch}</p>
         )}
 
         {choices.length > 1 && (
@@ -272,16 +278,16 @@ export function OpenItDialog({
                     setPhase({ at: "idle" });
                     setLive(null);
                   }}
-                  className={`octo-rise-in flex w-full items-center gap-3 rounded-md border px-3 py-1.5 text-left transition-colors duration-[var(--dur-quick)] ${RING} ${
+                  className={`octo-rise-in flex h-8 w-full items-center gap-3 rounded-control border px-3 text-left transition-colors duration-[var(--dur-quick)] ${RING} ${
                     i === chosen
                       ? "border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-ivory"
                       : "border-transparent text-octo-sage hover:bg-octo-panel-2"
                   }`}
                 >
-                  <span className="min-w-0 flex-1 truncate text-[12px]" title={r.label}>
+                  <span className="min-w-0 flex-1 truncate text-[12.5px]" title={r.label}>
                     {r.label}
                   </span>
-                  <span className="shrink-0 font-mono text-[10px] text-octo-mute">
+                  <span className="shrink-0 text-[12px] text-octo-mute">
                     {originWord(recipeOrigin(r, report)) ?? kindWord(r.kind)}
                     {r.runsProjectCode && " · runs project code"}
                   </span>
@@ -294,7 +300,7 @@ export function OpenItDialog({
         {recipe && (
           <div key={`${recipe.kind}:${chosen}`} className="octo-fade-in mt-4 flex flex-col gap-3">
             {recipeOrigin(recipe, report) === "suggested" && (
-              <p data-tour="open-it-suggested" className="m-0 text-[12px] leading-relaxed text-octo-warning">
+              <p data-tour="open-it-suggested" className="m-0 text-[12.5px] leading-[1.5] text-octo-warning">
                 {report?.changed && report.changed.length > 0
                   ? `Changed since you chose it in Octopush, so it needs your yes again. Read what changed before you run it.`
                   : report?.chosenUnresolved
@@ -304,12 +310,12 @@ export function OpenItDialog({
             )}
             {recipeOrigin(recipe, report) === "suggested" && report?.changed && report.changed.length > 0 && (
               <div>
-                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">What changed since you chose it</p>
+                <p className={LIST_LABEL}>What changed since you chose it</p>
                 <ul data-tour="open-it-changed" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {report.changed.map((line) => (
                     <li
                       key={line}
-                      className={`break-all font-mono text-[11px] ${line.startsWith("+ ") ? "text-octo-verdigris" : "text-octo-rouge"}`}
+                      className={`break-all font-mono text-[11.5px] ${line.startsWith("+ ") ? "text-octo-verdigris" : "text-octo-rouge"}`}
                     >
                       {line}
                     </li>
@@ -318,38 +324,38 @@ export function OpenItDialog({
               </div>
             )}
             {recipe.runsProjectCode && (
-              <p data-tour="open-it-project-code" className="m-0 text-[12px] leading-relaxed text-octo-warning">
+              <p data-tour="open-it-project-code" className="m-0 text-[12.5px] leading-[1.5] text-octo-warning">
                 It runs project code, so what it does is up to that code.
               </p>
             )}
-            <p className="m-0 text-[12px] leading-relaxed text-octo-sage">{recipePromise(recipe, port)}</p>
+            <p className="m-0 text-[13px] leading-[1.5] text-octo-sage">{recipePromise(recipe, port)}</p>
             {command && (
               <div>
-                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">It runs</p>
+                <p className={LIST_LABEL}>It runs</p>
                 <pre
                   data-tour="open-it-command"
-                  className="m-0 mt-1 whitespace-pre-wrap break-all rounded-md bg-octo-onyx px-3 py-2 font-mono text-[11px] text-octo-ivory"
+                  className="m-0 mt-1.5 whitespace-pre-wrap break-all rounded-control bg-octo-onyx px-3 py-2 font-mono text-[11.5px] text-octo-ivory"
                 >
                   {command}
                 </pre>
-                <p className="m-0 mt-1 font-mono text-[10px] text-octo-mute">
+                <p className="m-0 mt-1 font-mono text-[11px] text-octo-mute">
                   {recipePlace(recipe)}
                   {posture && ` · ${posture}`}
                 </p>
               </div>
             )}
             {recipe.kind === "static" && (
-              <p className="m-0 font-mono text-[10px] text-octo-mute">
+              <p className="m-0 font-mono text-[11px] text-octo-mute">
                 {recipePlace(recipe)}
                 {port != null && ` · 127.0.0.1:${port}`}
               </p>
             )}
             {recipe.alsoRuns && recipe.alsoRuns.length > 0 && (
               <div>
-                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Also runs</p>
+                <p className={LIST_LABEL}>Also runs</p>
                 <ul data-tour="open-it-also-runs" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.alsoRuns.map((line) => (
-                    <li key={line} className="break-all font-mono text-[11px] text-octo-ivory">
+                    <li key={line} className="break-all font-mono text-[11.5px] text-octo-ivory">
                       {line}
                     </li>
                   ))}
@@ -358,10 +364,10 @@ export function OpenItDialog({
             )}
             {recipe.reads && recipe.reads.length > 0 && (
               <div>
-                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Package manager settings it reads</p>
+                <p className={LIST_LABEL}>Package manager settings it reads</p>
                 <ul data-tour="open-it-reads" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.reads.map((line) => (
-                    <li key={line} className="break-all font-mono text-[11px] text-octo-sage">
+                    <li key={line} className="break-all font-mono text-[11.5px] text-octo-sage">
                       {line}
                     </li>
                   ))}
@@ -369,23 +375,23 @@ export function OpenItDialog({
               </div>
             )}
             {recipe.usesPackageManager && (
-              <p data-tour="open-it-global-config" className="m-0 text-[11px] leading-relaxed text-octo-mute">
+              <p data-tour="open-it-global-config" className="m-0 text-[12px] leading-[1.5] text-octo-mute">
                 Your own global package manager settings (~/.npmrc and the like) apply too. Octopush doesn't read them.
               </p>
             )}
             {recipe.setup && (
-              <p className="m-0 text-[12px] text-octo-warning">
-                It installs dependencies first: <span className="font-mono text-[11px]">{recipe.setup}</span>
+              <p className="m-0 text-[12.5px] text-octo-warning">
+                It installs dependencies first: <span className="font-mono text-[11.5px]">{recipe.setup}</span>
               </p>
             )}
             {downloadsFirst(recipe) && (
               <div data-tour="open-it-downloads">
-                <p className="m-0 text-[12px] leading-relaxed text-octo-warning">
+                <p className="m-0 text-[12.5px] leading-[1.5] text-octo-warning">
                   It may download before or while it runs, so Octopush asks for your yes every time:
                 </p>
                 <ul className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.downloads?.map((what) => (
-                    <li key={what} className="text-[11px] leading-snug text-octo-warning">
+                    <li key={what} className="text-[12px] leading-snug text-octo-warning">
                       {what}
                     </li>
                   ))}
@@ -394,10 +400,10 @@ export function OpenItDialog({
             )}
             {recipe.evidence.length > 0 && (
               <div>
-                <p className="m-0 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Why Octopush thinks so</p>
+                <p className={LIST_LABEL}>Why Octopush thinks so</p>
                 <ul data-tour="open-it-evidence" className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0">
                   {recipe.evidence.map((e) => (
-                    <li key={e} className="break-words text-[11px] leading-snug text-octo-sage">
+                    <li key={e} className="break-words text-[12px] leading-snug text-octo-sage">
                       {e}
                     </li>
                   ))}
@@ -405,10 +411,10 @@ export function OpenItDialog({
               </div>
             )}
             {report?.savedError && (
-              <p className="m-0 text-[11px] text-octo-rouge">{report.savedError}</p>
+              <p className="m-0 text-[12px] text-octo-rouge">{report.savedError}</p>
             )}
             {runnable && !isSaved && (
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-octo-sage">
+              <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-octo-sage">
                 <input
                   type="checkbox"
                   checked={remember}
@@ -416,14 +422,14 @@ export function OpenItDialog({
                   onChange={(e) => setRemember(e.target.checked)}
                   className={`accent-octo-brass ${RING}`}
                 />
-                Remember this for the workspace in <span className="font-mono">{RUN_FILE}</span>
+                Remember this for the workspace in <span className="font-mono text-[11.5px]">{RUN_FILE}</span>
               </label>
             )}
           </div>
         )}
 
         {report?.preview && phase.at === "idle" && (
-          <div className="octo-fade-in mt-4 flex items-center gap-3 text-[11px] text-octo-sage">
+          <div className="octo-fade-in mt-4 flex items-center gap-2 text-[12.5px] text-octo-sage">
             <span className="min-w-0 flex-1 truncate">Serving now at {report.preview.url}</span>
             <button type="button" className={LINK} onClick={() => open(report.preview!.url)}>
               Open
@@ -443,33 +449,26 @@ export function OpenItDialog({
         />
         {busy && recipe && (recipe.kind === "cli" || recipe.kind === "tests") && (
           <div className="octo-fade-in mt-4 flex items-center gap-3">
-            <p className="m-0 flex-1 font-mono text-[11px] text-octo-sage">Running…</p>
+            <p className="m-0 flex-1 text-[12.5px] text-octo-sage">Running…</p>
             <button type="button" className={STOP} onClick={() => void ipc.stopRunRecipe(workspaceId).catch(() => false)}>
               Stop it
             </button>
           </div>
         )}
         {note && (
-          <p role="status" className="octo-fade-in m-0 mt-3 text-[11px] text-octo-mute">
+          <p role="status" className="octo-fade-in m-0 mt-3 text-[12px] text-octo-mute">
             {note}
           </p>
         )}
 
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button type="button" onClick={onClose} className={GHOST}>
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="quiet" onClick={onClose}>
             {outcome ? "Close" : "Not now"}
-          </button>
+          </Button>
           {runnable && (
-            <button
-              ref={confirm}
-              type="button"
-              data-tour="open-it-begin"
-              disabled={busy}
-              onClick={() => void begin()}
-              className={`rounded-md border border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-[14px] text-octo-brass transition-colors duration-[var(--dur-quick)] hover:text-octo-brass-hi disabled:cursor-default disabled:opacity-50 ${RING}`}
-            >
+            <Button ref={confirm} variant="ink" tour={tourId("open-it-begin")} disabled={busy} onClick={() => void begin()}>
               {outcome ? "Again" : ctaFor(recipe!.kind)}
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -493,14 +492,14 @@ function Result({
   if (!outcome) return null;
   if (outcome.outcome === "refused") {
     return (
-      <p role="alert" data-tour="open-it-result" className="octo-fade-in m-0 mt-4 text-[12px] leading-relaxed text-octo-rouge">
+      <p role="alert" data-tour="open-it-result" className="octo-fade-in m-0 mt-4 text-[12.5px] leading-[1.5] text-octo-rouge">
         {outcome.message}
       </p>
     );
   }
   if (outcome.outcome === "serving") {
     return (
-      <div data-tour="open-it-result" className="octo-fade-in mt-4 flex items-center gap-3 text-[12px] text-octo-sage">
+      <div data-tour="open-it-result" className="octo-fade-in mt-4 flex items-center gap-2 text-[12.5px] text-octo-sage">
         <span className="min-w-0 flex-1 truncate">Serving at {outcome.url}</span>
         <button type="button" className={LINK} onClick={() => onOpen(outcome.url)}>
           Open again
@@ -514,10 +513,10 @@ function Result({
   if (outcome.outcome === "started") {
     const running = live?.state === "waiting" || live?.state === "open" || live?.state === "slow";
     return (
-      <div data-tour="open-it-result" className="octo-fade-in mt-4 flex flex-col gap-2 text-[12px] text-octo-sage">
+      <div data-tour="open-it-result" className="octo-fade-in mt-4 flex flex-col gap-2 text-[12.5px] text-octo-sage">
         <div className="flex items-center gap-3">
           <span className="min-w-0 flex-1">
-            Started as <span className="font-mono">{outcome.procId}</span> in this workspace's conversation.
+            Started as <span className="font-mono text-[11.5px]">{outcome.procId}</span> in this workspace's conversation.
             {live?.state === "waiting" && ` Waiting for it to answer on port ${outcome.port}…`}
             {live?.state === "slow" && " It hasn't answered yet; its output is in Talk's process panel."}
             {live?.state === "ended" && ` ${live.why}`}
@@ -534,7 +533,7 @@ function Result({
           </button>
         )}
         {live?.state === "ended" && outcome.output && (
-          <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-octo-onyx px-3 py-2 font-mono text-[11px] text-octo-sage">
+          <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-control bg-octo-onyx px-3 py-2 font-mono text-[11.5px] text-octo-sage">
             {outcome.output}
           </pre>
         )}
@@ -543,11 +542,11 @@ function Result({
   }
   return (
     <div data-tour="open-it-result" className="octo-fade-in mt-4 flex flex-col gap-2">
-      <p className={`m-0 font-mono text-[11px] ${outcome.ok ? "text-octo-verdigris" : "text-octo-rouge"}`}>
+      <p className={`m-0 text-[12.5px] ${outcome.ok ? "text-octo-verdigris" : "text-octo-rouge"}`}>
         {outcome.stopped ? "Stopped." : outcome.ok ? "It ran and exited 0." : "It failed."}
       </p>
       {outcome.output && (
-        <pre className="m-0 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md bg-octo-onyx px-3 py-2 font-mono text-[11px] text-octo-sage">
+        <pre className="m-0 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-control bg-octo-onyx px-3 py-2 font-mono text-[11.5px] text-octo-sage">
           {outcome.output}
         </pre>
       )}
