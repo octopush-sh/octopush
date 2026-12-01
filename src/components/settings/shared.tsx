@@ -87,7 +87,7 @@ export const ROW_HELP = "mt-0.5 text-[12px] leading-[1.5] text-octo-sage";
  *  padding or type size: the caller gives those (`h-7 font-mono text-[12px]`),
  *  so nothing has to be overridden. */
 export const ROW_INPUT =
-  "rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
+  "rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
 
 /** A Settings dialog (add a provider, a model, a budget): the sheet's frame
  *  (`panel`, `border`, 14px, `--lift-float`) at a small width. */

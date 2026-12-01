@@ -30,7 +30,7 @@ export function iconButtonClass(disabled: boolean, danger = false): string {
  *  inspector's inputs): the control's `border-strong` edge (3:1) on the
  *  window's ground, a 6px corner, brass while focused. */
 export const DIRECT_FIELD =
-  "rounded-control border border-octo-border-strong bg-octo-bg text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:text-octo-mute focus:border-octo-brass";
+  "rounded-control border border-octo-border-strong bg-octo-bg text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
 
 /** A sheet's panel for a dialog of the run view (abort, discard, keep what
  *  exists, edit a stage): `panel`, the strong hairline, a 14px corner, the

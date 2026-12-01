@@ -673,7 +673,7 @@ export function ReviewCanvas({
                     if (e.key === "Escape") { e.stopPropagation(); setTestsOpen(false); }
                   }}
                   aria-label="Test command"
-                  className="h-7 min-w-0 flex-1 rounded-control border border-octo-border-strong bg-octo-onyx px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors focus:border-octo-brass placeholder:text-octo-mute"
+                  className="h-7 min-w-0 flex-1 rounded-control border border-octo-border-strong bg-octo-onyx px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors focus:border-octo-brass placeholder:font-sans placeholder:text-octo-mute"
                   placeholder="npm test"
                   autoFocus
                 />

@@ -147,7 +147,7 @@ const SHIPS_NOTHING =
 
 /** The sheet's text field (spec §3.6): 34px, the control edge, the ground. */
 const FIELD =
-  "h-[34px] w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute focus:border-octo-brass";
+  "h-[34px] w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
 
 export function MissionCreator({ projectId, projectPath, onCreated, onCancel, initialTask, linkIssueKeyOnCreate, projectJiraKey, groupId, initialIntent }: Props) {
   const [step, setStep] = useState<Step>(1);
@@ -739,7 +739,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     }}
                     placeholder="npm install"
                     rows={SETUP_FIELD_ROWS}
-                    className="block w-full resize-y rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-2 font-mono text-[12px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:text-octo-mute focus:border-octo-brass"
+                    className="block w-full resize-y rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-2 font-mono text-[12px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass"
                   />
                 </label>
 
