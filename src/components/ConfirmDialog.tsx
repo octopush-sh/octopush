@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE, FIELD, FIELD_LABEL } from "../lib/sheetStyles";
 
 interface Props {
   title: string;
@@ -48,22 +50,14 @@ export function ConfirmDialog({
       ariaLabel={title}
       panelClassName="w-full max-w-[420px]"
     >
-      <div className="rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-        <h2
-          className="font-serif text-[18px] leading-tight tracking-[-0.005em] text-octo-ivory"
-        >
-          {title}
-        </h2>
+      <div className={`${DIALOG_SHEET} w-full`}>
+        <h2 className={DIALOG_TITLE}>{title}</h2>
 
-        <p className="mt-3 text-[12px] leading-relaxed text-octo-sage">
-          {body}
-        </p>
+        <p className={DIALOG_TEXT}>{body}</p>
 
         {requireInput && (
-          <div className="mt-5 space-y-2">
-            <label className="block text-[11px] font-mono text-octo-mute">
-              Type "{requireInput}" to confirm:
-            </label>
+          <div className="mt-4">
+            <label className={FIELD_LABEL}>Type &quot;{requireInput}&quot; to confirm</label>
             <input
               type="text"
               value={inputValue}
@@ -71,40 +65,30 @@ export function ConfirmDialog({
               placeholder="Type here to confirm"
               aria-label={`Type "${requireInput}" to confirm`}
               autoFocus
-              className="w-full rounded-md border border-octo-border-strong bg-octo-bg px-3 py-2 font-mono text-[11px] text-octo-ivory outline-none transition focus:border-octo-brass"
+              className={`${FIELD} h-8 font-mono text-[12px]`}
             />
           </div>
         )}
 
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-md px-4 py-2 font-mono text-[11px] text-octo-sage transition hover:text-octo-ivory"
-          >
+        {/* The confirm is the dialog's one primary, cast ink like every
+            everyday primary (spec §3.8). What it destroys is said in its
+            label and the sentence above, never in a colour alone. */}
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="quiet" onClick={onCancel}>
             {cancelLabel}
-          </button>
+          </Button>
           {secondaryLabel && onSecondary && (
-            <button
-              type="button"
-              onClick={onSecondary}
-              className="rounded-md px-4 py-2 font-mono text-[11px] text-octo-sage transition hover:text-octo-ivory"
-            >
+            <Button variant="ghost" onClick={onSecondary}>
               {secondaryLabel}
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
+          <Button
+            variant="ink"
             onClick={() => void onConfirm()}
-            disabled={isConfirmDisabled}
-            className={`rounded-md border border-[color:var(--rouge-border)] px-4 py-2 font-mono text-[11px] text-octo-rouge transition disabled:cursor-not-allowed disabled:opacity-50 ${
-              isConfirmDisabled
-                ? "bg-[var(--rouge-disabled-bg)]"
-                : "bg-[var(--rouge-active-bg)]"
-            }`}
+            disabledReason={isConfirmDisabled ? `Type "${requireInput}" first` : null}
           >
             {destructiveLabel}
-          </button>
+          </Button>
         </div>
       </div>
     </ModalShell>

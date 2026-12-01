@@ -52,8 +52,9 @@ export const SHEET_FOOT =
  *  A key is data, so it is mono; its words are not shouted in caps. */
 export const SHEET_KEYS = "font-mono text-[10.5px] text-octo-mute";
 
-/** A dialog: the frame at 420px, for one question. */
-export const DIALOG_SHEET = `${SHEET_FRAME} w-[420px] max-w-[calc(100vw-32px)] p-5`;
+/** A dialog: the frame with its padding, for one question. Its width is the
+ *  caller's (360px for one field, 420px for a sentence and a choice). */
+export const DIALOG_SHEET = `${SHEET_FRAME} max-w-[calc(100vw-32px)] p-5`;
 
 /** A dialog's title: sans 15/600. A dialog asks; it is not a surface with a
  *  headline. */

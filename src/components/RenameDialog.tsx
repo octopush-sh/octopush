@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE, FIELD, FIELD_LABEL } from "../lib/sheetStyles";
 
 interface Props {
   title: string;
@@ -19,15 +21,9 @@ export function RenameDialog({ title, label, initialValue, onSubmit, onCancel }:
   }
 
   return (
-    <form
-      onSubmit={handleSubmit}
-      className="w-[300px] rounded-xl border border-octo-hairline bg-octo-panel p-4 shadow-xl"
-      aria-label={title}
-    >
-      <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-        {title}
-      </div>
-      <label htmlFor="rename-input" className="mt-3 block font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">
+    <form onSubmit={handleSubmit} className={`${DIALOG_SHEET} w-[360px]`} aria-label={title}>
+      <h2 className={DIALOG_TITLE}>{title}</h2>
+      <label htmlFor="rename-input" className={`mt-4 ${FIELD_LABEL}`}>
         {label}
       </label>
       <input
@@ -36,24 +32,15 @@ export function RenameDialog({ title, label, initialValue, onSubmit, onCancel }:
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}
-        className="mt-1 w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-sans text-[14px] text-octo-ivory outline-none focus:border-octo-brass"
+        className={`${FIELD} h-8`}
       />
-      <div className="mt-4 flex items-center gap-2">
-        <button
-          type="submit"
-          disabled={!trimmed}
-          className="rounded-md px-3 py-1.5 font-serif text-[12px] text-octo-brass disabled:opacity-40"
-          style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-        >
-          Save
-        </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="rounded-md px-3 py-1.5 font-sans text-[12px] text-octo-mute hover:text-octo-sage"
-        >
+      <div className={DIALOG_ACTIONS}>
+        <Button variant="quiet" onClick={onCancel}>
           Cancel
-        </button>
+        </Button>
+        <Button variant="ink" type="submit" disabledReason={trimmed ? null : "Give it a name"}>
+          Save
+        </Button>
       </div>
     </form>
   );

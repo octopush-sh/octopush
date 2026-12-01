@@ -3,6 +3,8 @@ import { ipc } from "../lib/ipc";
 import type { Issue, StatusCategory } from "../lib/types";
 import { selectElsewhereIssues, issueTypeToken } from "../lib/issueTrackerSelectors";
 import { ModalShell } from "./ModalShell";
+import { SheetHead } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 
 const STATUS_DOT: Record<StatusCategory, string> = {
   todo: "text-octo-mute",
@@ -33,36 +35,24 @@ export function ElsewhereModal({ issues, activeProjectKey, onClose }: Props) {
 
   return (
     <ModalShell onClose={onClose} ariaLabel="Tickets elsewhere">
-      <div className="flex max-h-[80vh] w-[640px] flex-col rounded-md border border-octo-hairline bg-octo-panel">
-        <div className="flex items-center justify-between border-b border-octo-hairline px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-            Tickets elsewhere
-          </div>
-          <button
-            type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute hover:text-octo-brass"
-          >
-            ESC
-          </button>
-        </div>
+      <div className={`${SHEET_FRAME} flex max-h-[80vh] w-[640px] max-w-[92vw] flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">Tickets elsewhere</span>
+        </SheetHead>
 
-        <div className="overflow-y-auto px-4 py-3">
+        <div className="overflow-y-auto px-3 py-3">
           {grouped.length === 0 && (
-            <p className="text-[12px] text-octo-mute">Nothing in-progress elsewhere.</p>
+            <p className="px-2 text-[13px] text-octo-sage">Nothing in-progress elsewhere.</p>
           )}
           {grouped.map(([prefix, items]) => (
             <div key={prefix} className="mb-4">
-              <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
-                {prefix}
-              </div>
+              <div className="octo-label mb-1 px-2">{prefix}</div>
               {items.map((it) => (
                 <button
                   key={it.key}
                   type="button"
                   onClick={() => ipc.openFileInSystem(it.url).catch(() => {})}
-                  className="flex w-full items-center gap-2 rounded px-1 py-[5px] text-left transition-colors duration-[220ms] hover:bg-octo-panel-2"
+                  className="flex h-8 w-full items-center gap-2 rounded-control px-2 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
                 >
                   <span
                     aria-label={it.statusCategory}
@@ -70,12 +60,10 @@ export function ElsewhereModal({ issues, activeProjectKey, onClose }: Props) {
                     style={{ background: "currentColor" }}
                   />
                   <span className={`font-mono text-[11px] ${issueTypeToken(it)}`}>{it.key}</span>
-                  <span className="flex-1 truncate text-[12px] text-octo-sage" title={it.summary}>
+                  <span className="flex-1 truncate text-[12.5px] text-octo-sage" title={it.summary}>
                     {it.summary}
                   </span>
-                  <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-octo-mute">
-                    {it.statusName}
-                  </span>
+                  <span className="shrink-0 text-[12px] text-octo-mute">{it.statusName}</span>
                 </button>
               ))}
             </div>

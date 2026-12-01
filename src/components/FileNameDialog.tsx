@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE, FIELD } from "../lib/sheetStyles";
 
 interface Props {
   /** Dialog heading, e.g. "New file" / "Rename". */
@@ -54,56 +56,42 @@ export function FileNameDialog({
 
   return (
     <ModalShell onClose={onClose} ariaLabel={title} panelClassName="w-full max-w-[360px]">
-      <div className="rounded-md border border-octo-hairline bg-octo-panel shadow-2xl">
-        <div className="border-b border-octo-hairline px-4 py-3 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-          {title}
-        </div>
+      <div className={DIALOG_SHEET}>
+        <h2 className={DIALOG_TITLE}>{title}</h2>
+        <input
+          type="text"
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              submit();
+            }
+          }}
+          onFocus={(e) => e.currentTarget.select()}
+          aria-label={label}
+          autoFocus
+          spellCheck={false}
+          autoCorrect="off"
+          autoCapitalize="off"
+          className={`${FIELD} mt-4 h-8 font-mono text-[12.5px]`}
+        />
+        {error && (
+          <p role="alert" className="octo-rise-in mt-2 text-[12px] text-octo-rouge">
+            {error}
+          </p>
+        )}
 
-        <div className="p-4">
-          <input
-            type="text"
-            value={value}
-            onChange={(e) => {
-              setValue(e.target.value);
-              setError(null);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                submit();
-              }
-            }}
-            onFocus={(e) => e.currentTarget.select()}
-            aria-label={label}
-            autoFocus
-            spellCheck={false}
-            autoCorrect="off"
-            autoCapitalize="off"
-            className="w-full rounded border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[13px] text-octo-ivory outline-none transition focus:border-octo-brass"
-          />
-          {error && (
-            <p role="alert" className="octo-rise-in mt-2 font-mono text-[11px] text-octo-rouge">
-              {error}
-            </p>
-          )}
-
-          <div className="mt-4 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded border border-octo-hairline px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute transition hover:text-octo-brass"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={submit}
-              className="rounded px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass transition"
-              style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-            >
-              {confirmLabel}
-            </button>
-          </div>
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="quiet" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="ink" onClick={submit}>
+            {confirmLabel}
+          </Button>
         </div>
       </div>
     </ModalShell>

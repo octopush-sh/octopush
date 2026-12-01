@@ -1,6 +1,8 @@
 import type { Issue, TrackerKind } from "../lib/types";
 import { InlineTicketPicker } from "./InlineTicketPicker";
 import { ModalShell } from "./ModalShell";
+import { SheetHead } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 
 interface Props {
   candidates: Issue[];
@@ -16,22 +18,12 @@ interface Props {
 export function JiraTicketPickerModal({ candidates, projectKey, projectId = null, tracker = null, title, onPick, onClose }: Props) {
   return (
     <ModalShell onClose={onClose} ariaLabel={title}>
-      <div className="flex max-h-[80vh] w-[560px] flex-col rounded-md border border-octo-hairline bg-octo-panel">
-        <div className="flex items-center justify-between border-b border-octo-hairline px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-            {title}
-          </div>
-          <button
-            type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute hover:text-octo-brass"
-          >
-            ESC
-          </button>
-        </div>
+      <div className={`${SHEET_FRAME} flex max-h-[80vh] w-[560px] max-w-[92vw] flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">{title}</span>
+        </SheetHead>
 
-        <div className="overflow-y-auto p-4">
+        <div className="overflow-y-auto p-5">
           <InlineTicketPicker
             candidates={candidates}
             projectKey={projectKey}
