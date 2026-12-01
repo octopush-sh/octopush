@@ -384,8 +384,12 @@ function ProvenanceTurn({ turn, onJump }: { turn: Turn; onJump?: (file: string, 
           <div className="mb-1 flex flex-wrap gap-1">
             {turn.files.map((f) => (
               // A chip (spec §3.9): data, mono 11 on `panel-2`, no border.
-              <Chip key={f} onClick={() => onJump?.(f, null)} title={`Jump to ${f}`} className="truncate">
-                {f.split("/").pop()}
+              // The chip is a flex box, so the ellipsis lives on its text: a
+              // min-w-0 block that can shrink. The title carries the full path.
+              <Chip key={f} onClick={() => onJump?.(f, null)} title={`Jump to ${f}`}>
+                <span data-testid="provenance-chip-name" className="block min-w-0 truncate">
+                  {f.split("/").pop()}
+                </span>
               </Chip>
             ))}
           </div>

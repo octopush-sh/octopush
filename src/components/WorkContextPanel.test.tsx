@@ -205,4 +205,71 @@ describe("WorkContextPanel lists (Atelier, refined, #1352)", () => {
       client.mockRestore();
     }
   });
+
+  /** Lists 400px wide in 240px of room, scrolled to `left`. */
+  function mockOverflow(left: () => number) {
+    const isWrap = (el: HTMLElement) => el.dataset.testid === "work-context-lists";
+    const spies = [
+      vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+        return isWrap(this) ? 400 : 0;
+      }),
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+        return isWrap(this) ? 240 : 0;
+      }),
+      vi.spyOn(Element.prototype, "scrollLeft", "get").mockImplementation(function (this: Element) {
+        return isWrap(this as HTMLElement) ? left() : 0;
+      }),
+    ];
+    return () => spies.forEach((s) => s.mockRestore());
+  }
+
+  it("fades the right edge only while more of the lists lies past it", async () => {
+    let left = 0;
+    const restore = mockOverflow(() => left);
+    try {
+      renderPanel();
+      const wrap = await screen.findByTestId("work-context-lists");
+      expect(wrap).toHaveAttribute("data-more", "true");
+      expect(wrap.className).toMatch(/mask-image/);
+      // Scrolled to the end: still a scroll box, but the last segment reads
+      // in full, with no fade over it.
+      left = 160;
+      fireEvent.scroll(wrap);
+      expect(wrap).toHaveAttribute("data-overflow", "true");
+      expect(wrap).not.toHaveAttribute("data-more");
+      expect(wrap.className).not.toMatch(/mask-image/);
+      // Back from the end, the fade returns.
+      left = 40;
+      fireEvent.scroll(wrap);
+      expect(wrap.className).toMatch(/mask-image/);
+    } finally {
+      restore();
+    }
+  });
+
+  it("scrolls a focused segment clear of the fade", async () => {
+    const restore = mockOverflow(() => 0);
+    const scrollIntoView = vi.fn();
+    const had = Object.prototype.hasOwnProperty.call(Element.prototype, "scrollIntoView");
+    const before = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      renderPanel();
+      const wrap = await screen.findByTestId("work-context-lists");
+      // The scroll padding on the right matches the 24px fade, so `nearest`
+      // stops a focused segment short of it; 4px on the left keeps its ring.
+      expect(wrap).toHaveClass("scroll-pr-6", "scroll-pl-1");
+      expect(wrap.className).toMatch(/black_24px/);
+      const tabs = within(screen.getByRole("tablist", { name: "Work context" })).getAllByRole("tab");
+      const last = tabs[tabs.length - 1];
+      fireEvent.focus(last);
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView.mock.contexts[0]).toBe(last);
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+    } finally {
+      if (had) Element.prototype.scrollIntoView = before;
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      restore();
+    }
+  });
 });

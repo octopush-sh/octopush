@@ -105,6 +105,27 @@ describe("CompanionReview", () => {
     expect(await screen.findByText(/Added const y for the demo/i)).toBeInTheDocument();
   });
 
+  it("ellipsizes a long file chip's name and keeps the full path in its title", async () => {
+    const long = "src/features/billing/reconciliation/a-very-long-file-name-for-the-ledger-export.ts";
+    listFileEdits.mockResolvedValue([
+      { id: 1, workspaceId: "w1", filePath: long, toolName: "edit_file", messageId: 7, createdAt: new Date().toISOString() },
+    ]);
+    getMessage.mockResolvedValue(null);
+    const status = gitStatus({
+      changedFiles: [{ path: long, status: "modified", staged: false, unstaged: true, conflicted: false }],
+    } as Partial<GitStatus>);
+    render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={status} />);
+    await waitFor(() => expect(screen.getByText(/shaped by/i)).toBeInTheDocument());
+    const name = await screen.findByTestId("provenance-chip-name");
+    expect(name).toHaveTextContent("a-very-long-file-name-for-the-ledger-export.ts");
+    // The ellipsis sits on a block that can shrink inside the flex chip, not
+    // on the chip itself (where it never draws).
+    expect(name).toHaveClass("block", "min-w-0", "truncate");
+    const chip = name.closest("button")!;
+    expect(chip.className).not.toMatch(/\btruncate\b/);
+    expect(chip).toHaveAttribute("title", `Jump to ${long}`);
+  });
+
   it("notes hand-written changes when no agent edits are tracked", async () => {
     listFileEdits.mockResolvedValue([]);
     render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
