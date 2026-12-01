@@ -38,6 +38,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 13a, the sweep's surfaces:* the sheet, the dialog and the palette on one frame (§4 "Sheets, dialogs and palettes", `lib/sheetStyles.ts`, `controls/Sheet.tsx`): the command palette, the file finder and text search, the two ⌘⌥K switchers and Go to definition as palettes (icons for the old glyphs, label-voice headings, the inset brass edge on the keyboard's row); every remaining `ModalShell` user as a sheet or a dialog with its buttons cast ink / ghost / quiet (the safe answer of a confirm is the focused ink primary); toasts and the update toast as lifted `panel` cards; Mission Control and the Logbook with the Settings room header (`RoomClose` is the quiet `Esc` Close); context menus in sans with label-voice headers; `Listbox` in sans; `Switch` moved to `controls/`.
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 - *PR 13b, the sweep's rules and cleanup:* `CLAUDE.md` / `AGENTS.md` take §2.3; the dead code earlier PRs left goes (`keyfade-tool`, `DIRECT_SMALL_CARD`, `COMPANION_X`, `SECTION_BODY`, `ROW_VALUE`, and three components nothing mounted: `ModelSwitcher`, `SessionSidebar`, `NewSessionDialog`); a shed bar tail takes no room (§8 "The window bar"); Review's navigator opens over the canvas where it can't sit beside it (§8 "Review mode — the canvas"); the builder's inspector docks under the flow on a narrow builder (§8 "Direct mode — canvas patterns"). **The epic is complete.**
+- *Follow-up R3, terminal polish (owner feedback, 2026-12-01):* the terminal itself, inside the card: the density's padding, the face and line height as Settings › Appearance › Terminal sets them, a soft bar cursor, a quiet scrollbar, contrast held for what programs bring, and the session header on an agent session's pane (§8 "Run mode — the terminal card").
 
 ---
 
@@ -1168,6 +1169,46 @@ is where you act, the Companion says what surrounds it (principle 1).
   head fades in; the panes enter on their own (the frames fade, the
   captions rise). `RunCard.test.tsx` holds the dividers' ancestors free of
   filled entrances.
+- **The terminal itself** (terminal polish, R3). Run stays a real terminal:
+  xterm.js, nothing rendered into it. Its look is Settings › Appearance ›
+  Terminal (`terminalPrefsStore`), and every choice applies to the open
+  terminals in place, then refits.
+  - *Density* is the padding around xterm, inside the pane: three token pairs,
+    `--terminal-pad-{y,x}-compact` 6/10px, `-comfortable` 12/18px (the
+    default), `-roomy` 20/30px (mirrored in `tokens.ts` as `terminalPad`),
+    chosen by the pane's `.octo-terminal[data-density]`. The right side gives
+    half its padding to xterm's 14px scrollbar gutter. The padding sits on
+    `.xterm-container`; xterm opens in the unpadded `.xterm-host` inside it,
+    because the FitAddon counts padding on the element xterm opens in as room
+    for rows. Anything that aligns to the terminal's first column (the session
+    header, the starting line) uses `--terminal-pad-x`.
+  - *Type:* one monospace face (JetBrains Mono by default; the faces this Mac
+    has in Settings, SF Mono through `ui-monospace`), 13px, rows 1.45× the
+    font size. The line height is a multiple of the font size, as in CSS, in
+    every face (`xtermLineHeight` converts it for xterm, which multiplies the
+    face's own height).
+  - *Cursor:* a 2px bar in the theme's accent (on the other ground, its solved
+    ink); block and underline on request. It blinks in the focused pane and
+    stays still under Reduce motion; other panes show a hollow cell.
+  - *Scrollbar:* a 6px rounded thumb in xterm's gutter, shown while the
+    terminal scrolls or is pointed at, fading on the standard clock.
+  - *Contrast:* `minimumContrastRatio` is the target our ANSI inks already
+    clear on their ground, so xterm never recolours them and lifts only what a
+    program brings (truecolor inks picked for another ground, ANSI black).
+    Bold may brighten only where that adds contrast: every bright slot is its
+    colour, but white and black.
+- **The session header** (R3). An agent session's pane opens on one 30px line
+  (`--session-header-h`) at its top, on the terminal's ground, above xterm and
+  inside the pane (never in the card's head): a `Bot` icon, the agent's name
+  in sans 12.5/500 ivory, then mono 11px meta in mute split by `·`: the
+  version, the model (sage), the worktree (middle-truncated, `~` for home). An
+  inset `hairline-soft` line sits under it, from the first column to the last.
+  On the other ground it takes that ground's ink (70% for the meta). It shows
+  only what Octopush knows (a value it can't vouch for is left out with its
+  separator), only while an agent CLI holds the PTY, and only while the pane
+  keeps 24 rows beneath it: it never takes rows from a short pane. It folds
+  on the grid-rows `Reveal`. A plain shell gets none: its prompt already
+  says where it is.
 - **No prompt line under the terminal** (owner, 2026-11-30): a PTY has its
   own input.
 - **States.** *Empty:* the idle Octo, a serif headline, one sans line, an ink

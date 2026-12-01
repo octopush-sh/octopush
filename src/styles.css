@@ -1252,30 +1252,84 @@ button:not(:disabled):not([aria-disabled="true"]),
   cursor: pointer;
 }
 
+/* Terminal density (Settings › Appearance › Terminal): the room inside a
+   session's pane, around xterm. A pane carries `data-density` on its
+   `.octo-terminal` wrapper and picks one pair; the session header and the
+   "Starting shell" line align to the same left edge. Mirrored in tokens.ts as
+   `terminalPad`. */
+:root {
+  --terminal-pad-y-compact:     6px;
+  --terminal-pad-x-compact:     10px;
+  --terminal-pad-y-comfortable: 12px;
+  --terminal-pad-x-comfortable: 18px;
+  --terminal-pad-y-roomy:       20px;
+  --terminal-pad-x-roomy:       30px;
+  /* The session header's line, above an agent session's terminal. */
+  --session-header-h:           30px;
+}
+
+.octo-terminal {
+  --terminal-pad-y: var(--terminal-pad-y-comfortable);
+  --terminal-pad-x: var(--terminal-pad-x-comfortable);
+}
+.octo-terminal[data-density="compact"] {
+  --terminal-pad-y: var(--terminal-pad-y-compact);
+  --terminal-pad-x: var(--terminal-pad-x-compact);
+}
+.octo-terminal[data-density="roomy"] {
+  --terminal-pad-y: var(--terminal-pad-y-roomy);
+  --terminal-pad-x: var(--terminal-pad-x-roomy);
+}
+
 /* xterm container — must be overflow:hidden to prevent the terminal
-   from expanding beyond its flex/grid parent. The FitAddon measures
-   this element to determine how many cols/rows fit. */
+   from expanding beyond its flex/grid parent. It carries the density's
+   padding; xterm opens in `.xterm-host` inside it, which has none. The
+   FitAddon measures the element xterm opens in (its parent's computed
+   height and width) and subtracts only `.xterm`'s own padding: padding on
+   that element itself would be counted as room for rows (its border-box
+   height includes it), and the last row would be clipped. */
 .xterm-container {
   /* The theme's terminal ground, as xterm's own theme has it
      (lib/xtermTheme.ts) and as the Run card's body is painted; the other
      ground (Settings › Appearance › Terminal ground, #1352) swaps it below. */
   --xterm-ground: var(--color-octo-terminal-bg);
-  width: 100%;
-  height: 100%;
-  padding: 8px;
+  /* The right side gives half its padding to the scrollbar's gutter, which
+     xterm always keeps clear of text. */
+  padding: var(--terminal-pad-y) calc(var(--terminal-pad-x) / 2) var(--terminal-pad-y) var(--terminal-pad-x);
   overflow: hidden;
   background: var(--xterm-ground);
-  /* Ensure the FitAddon can measure a constrained box. */
   box-sizing: border-box;
   position: relative;
+  transition: padding var(--dur-standard) var(--ease-octo);
 }
 
 .xterm-container[data-ground="other"] {
   --xterm-ground: var(--color-octo-terminal-alt-bg);
 }
 
+/* What xterm opens in: the padded box's content, exactly. */
+.xterm-host {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+}
+
 .xterm-container .xterm {
   height: 100%;
+}
+
+/* xterm's scrollbar, quiet: a 6px rounded thumb in its 14px gutter, shown
+   while the terminal scrolls or the pointer is over it, and leaving on the
+   standard clock rather than xterm's own 800ms linear fade. */
+.xterm-container .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  width: 6px !important;
+  left: 4px !important;
+  border-radius: 3px;
+}
+.xterm-container .xterm .xterm-scrollable-element > .visible,
+.xterm-container .xterm .xterm-scrollable-element > .invisible.fade {
+  transition: opacity var(--dur-standard) var(--ease-octo);
 }
 
 .xterm-container .xterm,

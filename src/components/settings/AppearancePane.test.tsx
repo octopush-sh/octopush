@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, within, act } from "@testing-library/react";
 import type { ThemeConfig } from "../../lib/types";
 import { useThemeStore } from "../../stores/themeStore";
-import { useTerminalPrefs } from "../../stores/terminalPrefsStore";
+import { TERMINAL_DEFAULTS, useTerminalPrefs } from "../../stores/terminalPrefsStore";
 import { AppearancePane } from "./AppearancePane";
 
 function theme(name: string, accent: string): ThemeConfig {
@@ -33,7 +33,7 @@ const applyMock = vi.fn().mockResolvedValue(undefined);
 beforeEach(() => {
   vi.clearAllMocks();
   useThemeStore.setState({ themes: [ATELIER, VELLUM], theme: ATELIER, apply: applyMock });
-  useTerminalPrefs.setState({ ground: "theme" });
+  useTerminalPrefs.setState({ ...TERMINAL_DEFAULTS });
 });
 
 describe("AppearancePane — theme cards", () => {
@@ -163,5 +163,66 @@ describe("AppearancePane — the terminal ground (#1352, spec §3.11)", () => {
     render(<AppearancePane />);
     act(() => useTerminalPrefs.getState().toggleGround());
     expect(screen.getByRole("radio", { name: "Other" })).toHaveAttribute("aria-checked", "true");
+  });
+});
+
+describe("AppearancePane — terminal options (terminal polish)", () => {
+  const section = (container: HTMLElement) =>
+    container.querySelector('[data-tour="settings-appearance-terminal-ground"]') as HTMLElement;
+
+  it("keeps the ground first, then the face, size, line height, cursor, blink, density and a preview", () => {
+    const { container } = render(<AppearancePane />);
+    const s = section(container);
+    const titles = [...s.querySelectorAll(".text-\\[13px\\].font-medium")].map((el) => el.textContent);
+    expect(titles).toEqual(["Terminal ground", "Font", "Font size", "Line height", "Cursor", "Blinking cursor", "Density"]);
+    expect(within(s).getByTestId("settings-terminal-preview")).toBeInTheDocument();
+  });
+
+  it("offers the default faces even where nothing can be measured", () => {
+    const { container } = render(<AppearancePane />);
+    const trigger = within(section(container)).getByRole("combobox", { name: "Terminal font" });
+    expect(trigger).toHaveTextContent("JetBrains Mono");
+    fireEvent.click(trigger);
+    for (const face of ["JetBrains Mono", "SF Mono", "Menlo"]) {
+      expect(screen.getByRole("option", { name: new RegExp(face) })).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("option", { name: /SF Mono/ }));
+    expect(useTerminalPrefs.getState().fontFamily).toBe("SF Mono");
+  });
+
+  it("steps the size by half a pixel and the line height by 0.05, within their bounds", () => {
+    const { container } = render(<AppearancePane />);
+    const s = section(container);
+    const size = within(s).getByTestId("settings-terminal-font-size");
+    fireEvent.click(within(size).getByRole("button", { name: "Increase" }));
+    expect(useTerminalPrefs.getState().fontSize).toBe(13.5);
+    const lh = within(s).getByTestId("settings-terminal-line-height");
+    fireEvent.click(within(lh).getByRole("button", { name: "Decrease" }));
+    expect(useTerminalPrefs.getState().lineHeight).toBe(1.4);
+    act(() => useTerminalPrefs.setState({ lineHeight: 1.8 }));
+    expect(within(lh).getByRole("button", { name: "Increase" })).toBeDisabled();
+  });
+
+  it("chooses the cursor's shape, its blink and the density", () => {
+    const { container } = render(<AppearancePane />);
+    const s = section(container);
+    fireEvent.click(within(within(s).getByTestId("settings-terminal-cursor")).getByRole("radio", { name: "Block" }));
+    expect(useTerminalPrefs.getState().cursorStyle).toBe("block");
+    fireEvent.click(within(s).getByTestId("settings-terminal-blink"));
+    expect(useTerminalPrefs.getState().cursorBlink).toBe(false);
+    fireEvent.click(within(within(s).getByTestId("settings-terminal-density")).getByRole("radio", { name: "Roomy" }));
+    expect(useTerminalPrefs.getState().density).toBe("roomy");
+  });
+
+  it("previews the choices on the terminal's ground", () => {
+    const { container } = render(<AppearancePane />);
+    const preview = within(section(container)).getByTestId("settings-terminal-preview");
+    expect(preview).toHaveAttribute("data-density", "comfortable");
+    act(() => useTerminalPrefs.setState({ density: "compact", fontFamily: "Menlo", fontSize: 15, ground: "other" }));
+    expect(preview).toHaveAttribute("data-density", "compact");
+    const sample = preview.firstElementChild as HTMLElement;
+    expect(sample.style.fontFamily).toMatch(/^"?Menlo"?,/);
+    expect(sample.style.fontSize).toBe("15px");
+    expect(sample.className).toContain("bg-octo-terminal-alt-bg");
   });
 });

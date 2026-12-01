@@ -19,7 +19,7 @@ import {
 } from "./contrast";
 import { stateInks, terminalGroundInks, tokens, vellumInks } from "./tokens";
 import { SYNTAX_KINDS } from "./syntaxPalette";
-import { OTHER_GROUND_INK_TARGET, otherGroundPalette } from "./xtermTheme";
+import { OTHER_GROUND_INK_TARGET, minimumContrastFor, otherGroundPalette } from "./xtermTheme";
 import themeRs from "../../src-tauri/src/theme.rs?raw";
 
 /** Every built-in theme, mirroring src-tauri/src/theme.rs · builtin_themes().
@@ -607,6 +607,41 @@ describe("the terminal's ANSI inks on both grounds (Atelier, refined, #1352, spe
       expect(new Set(hues).size, t.name).toBe(5);
       // None collapses into the ink itself.
       for (const h of hues) expect(h, t.name).not.toBe(p.foreground);
+    }
+  });
+
+  it("xterm's minimum contrast leaves our own inks alone, and lifts only what a program brings", () => {
+    // minimumContrastRatio (terminal polish) is the contrast every ink of
+    // ours already clears on its ground: xterm never recolours them.
+    for (const t of themes) {
+      const min = minimumContrastFor(t.text, t.terminalBg);
+      expect(min, t.name).toBe(NOT_AA_CAPABLE.includes(t.name) ? 3 : 4.5);
+      for (const [k, ink] of Object.entries(themeGround(t).ansi)) {
+        // Solarized's text_muted (2.79:1) is the one exception: xterm lifts
+        // it to 3:1, a step toward legibility in a theme exempt from AA.
+        if (NOT_AA_CAPABLE.includes(t.name) && ink === t.textMuted) continue;
+        expect(ratio(ink, t.terminalBg), `${t.name} ${k}`).toBeGreaterThanOrEqual(min);
+      }
+      // On the other ground it is the target the ink set was solved to.
+      const p = otherGroundPalette(t.text, t.bg);
+      expect(minimumContrastFor(p.foreground, p.background), t.name).toBe(p.target);
+      for (const k of ANSI) expect(ratio(p[k], p.background), `${t.name} ${k}`).toBeGreaterThanOrEqual(p.target);
+    }
+  });
+
+  it("bold brightens only toward contrast, on both grounds, in every theme", () => {
+    // drawBoldTextInBrightColors is on: bold ANSI 0–7 draws in 8–15. In our
+    // palette a bright slot is its colour except white and black, so bold
+    // moves only those two, and only toward more contrast.
+    for (const t of themes) {
+      const g = themeGround(t);
+      // Theme ground: white is text_dim, bright white the text; black the
+      // ground itself, bright black text_muted.
+      expect(ratio(t.text, t.terminalBg), t.name).toBeGreaterThan(ratio(g.ansi.white, t.terminalBg));
+      expect(ratio(t.textMuted, t.terminalBg), t.name).toBeGreaterThan(1);
+      const p = otherGroundPalette(t.text, t.bg);
+      expect(ratio(p.foreground, p.background), t.name).toBeGreaterThan(ratio(p.dim, p.background));
+      expect(ratio(p.faint, p.background), t.name).toBeGreaterThan(1);
     }
   });
 

@@ -15,8 +15,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, act } from "@testing-library/react";
 
 // ─── JSDOM shims ──────────────────────────────────────────────────
-// ResizeObserver is not available in JSDOM.
+// ResizeObserver is not available in JSDOM. Each observer's callback is kept,
+// so a test can report a size the way the browser would.
+const roCallbacks: ResizeObserverCallback[] = [];
 class ResizeObserverMock {
+  constructor(cb: ResizeObserverCallback) {
+    roCallbacks.push(cb);
+  }
   observe = vi.fn();
   unobserve = vi.fn();
   disconnect = vi.fn();
@@ -178,13 +183,15 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 // ─── Import component after mocks ─────────────────────────────────
 
 const { TerminalPane, RESTARTED_NOTE } = await import("./TerminalPane");
-const { useTerminalPrefs } = await import("../stores/terminalPrefsStore");
+const { useTerminalPrefs, TERMINAL_DEFAULTS } = await import("../stores/terminalPrefsStore");
+const { useTerminalsStore } = await import("../stores/terminalsStore");
 
 // ─── Tests ────────────────────────────────────────────────────────
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useTerminalPrefs.setState({ ground: "theme" });
+  useTerminalPrefs.setState({ ...TERMINAL_DEFAULTS });
+  roCallbacks.length = 0;
   // Reset event listeners between tests.
   Object.keys(eventListeners).forEach((k) => delete eventListeners[k]);
   mockIpc.spawnOrAttachTerminal.mockResolvedValue({ mode: "Spawned", pid: 12345 });
@@ -1071,5 +1078,230 @@ describe("TerminalPane — the terminal ground (#1352, spec §3.11)", () => {
     const before = term.options.theme;
     act(() => useTerminalPrefs.getState().toggleGround());
     expect(term.options.theme).toBe(before);
+  });
+});
+
+// ─── Terminal polish: prefs, padding and the session header ──────
+
+type LiveTerm = {
+  options: Record<string, unknown>;
+  ctorOptions: Record<string, unknown>;
+  open: ReturnType<typeof vi.fn>;
+  loadAddon: ReturnType<typeof vi.fn>;
+  dispose: ReturnType<typeof vi.fn>;
+  attachCustomKeyEventHandler: ReturnType<typeof vi.fn>;
+};
+
+/** The FitAddon instance the pane loaded (the mock's `fit` is a spy). */
+function fitOf(term: LiveTerm): { fit: ReturnType<typeof vi.fn> } {
+  return term.loadAddon.mock.calls.map((c) => c[0]).find((a) => a && typeof a.fit === "function");
+}
+
+describe("TerminalPane — padding and fit (terminal polish)", () => {
+  it("opens xterm in an unpadded host inside the padded box, so the fit counts only real room", async () => {
+    const { container } = render(<TerminalPane terminalId="tp-host" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last! as unknown as LiveTerm;
+    const host = term.open.mock.calls[0][0] as HTMLElement;
+    expect(host.className).toBe("xterm-host");
+    // The padding lives on the parent, the box the FitAddon never measures.
+    expect(host.parentElement?.classList.contains("xterm-container")).toBe(true);
+    expect(container.querySelector(".xterm-container")!.contains(host)).toBe(true);
+  });
+
+  it("carries the density on the pane, and changes it live", async () => {
+    const { container } = render(<TerminalPane terminalId="tp-density" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const wrapper = container.firstChild as HTMLElement;
+    expect(wrapper.getAttribute("data-density")).toBe("comfortable");
+    act(() => useTerminalPrefs.getState().setDensity("roomy"));
+    expect(wrapper.getAttribute("data-density")).toBe("roomy");
+    expect(wrapper.classList.contains("octo-terminal")).toBe(true);
+  });
+
+  it("refits when the host's box changes without the pane's (the header folding, the padding moving)", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    try {
+      render(<TerminalPane terminalId="tp-refit" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+      await act(async () => { await new Promise((r) => setTimeout(r, 250)); });
+      const term = xtermHoisted.last! as unknown as LiveTerm;
+      const fit = fitOf(term).fit;
+      fit.mockClear();
+      const host = term.open.mock.calls[0][0] as HTMLElement;
+      act(() => roCallbacks[0]([{ target: host, contentRect: { height: 500 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
+      await act(async () => { await new Promise((r) => setTimeout(r, 150)); });
+      expect(fit).toHaveBeenCalledTimes(1);
+    } finally {
+      width.mockRestore();
+      height.mockRestore();
+    }
+  });
+});
+
+describe("TerminalPane — the terminal prefs, live (terminal polish)", () => {
+  it("opens xterm on the prefs: the face, a soft blinking bar, contrast held, bold toward contrast", async () => {
+    render(<TerminalPane terminalId="tp-open" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const o = xtermHoisted.last!.ctorOptions;
+    expect(String(o.fontFamily).startsWith('"JetBrains Mono"')).toBe(true);
+    expect(o.fontSize).toBe(13);
+    expect(o.cursorStyle).toBe("bar");
+    expect(o.cursorBlink).toBe(true);
+    expect(o.cursorWidth).toBe(2);
+    // jsdom: atelier's fallbacks, a text pair far over 7:1, so AA.
+    expect(o.minimumContrastRatio).toBe(4.5);
+    expect(o.drawBoldTextInBrightColors).toBe(true);
+    // jsdom has no canvas: the line height assumes a 1.2em face.
+    expect(o.lineHeight).toBeCloseTo(1.45 / 1.2, 3);
+  });
+
+  it("applies every change to the live terminal, in place, and refits", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    try {
+      render(<TerminalPane terminalId="tp-live" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+      await act(async () => { await new Promise((r) => setTimeout(r, 250)); });
+      const term = xtermHoisted.last! as unknown as LiveTerm;
+      const fit = fitOf(term).fit;
+      fit.mockClear();
+
+      act(() => {
+        const s = useTerminalPrefs.getState();
+        s.setFontFamily("Menlo");
+        s.setFontSize(15);
+        s.setLineHeight(1.6);
+        s.setCursorStyle("block");
+        s.setCursorBlink(false);
+      });
+      expect(String(term.options.fontFamily).startsWith('"Menlo"')).toBe(true);
+      expect(term.options.fontSize).toBe(15);
+      expect(term.options.lineHeight).toBeCloseTo(1.6 / 1.2, 3);
+      expect(term.options.cursorStyle).toBe("block");
+      expect(term.options.cursorBlink).toBe(false);
+      // Each change refit the pane; none remounted it.
+      expect(fit).toHaveBeenCalled();
+      expect(xtermHoisted.last).toBe(term);
+      expect(term.dispose).not.toHaveBeenCalled();
+    } finally {
+      width.mockRestore();
+      height.mockRestore();
+    }
+  });
+
+  it("zooms from the Settings size, and ⌘0 returns to it", async () => {
+    useTerminalPrefs.setState({ fontSize: 12.5 });
+    render(<TerminalPane terminalId="tp-zoom" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last! as unknown as LiveTerm;
+    const handler = term.attachCustomKeyEventHandler.mock.calls[0][0] as (e: Partial<KeyboardEvent>) => boolean;
+    handler({ type: "keydown", metaKey: true, key: "=", preventDefault: vi.fn() });
+    expect(term.options.fontSize).toBe(13.5);
+    // A new size in Settings is the zoom's new origin.
+    act(() => useTerminalPrefs.getState().setFontSize(14));
+    expect(term.options.fontSize).toBe(14);
+    handler({ type: "keydown", metaKey: true, key: "=", preventDefault: vi.fn() });
+    handler({ type: "keydown", metaKey: true, key: "0", preventDefault: vi.fn() });
+    expect(term.options.fontSize).toBe(14);
+  });
+
+  it("keeps the cursor still under Reduce motion, whatever the setting says", async () => {
+    const original = window.matchMedia;
+    window.matchMedia = ((q: string) => ({
+      matches: q.includes("reduce"),
+      media: q,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      render(<TerminalPane terminalId="tp-rm" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+      await act(async () => { await Promise.resolve(); });
+      expect(xtermHoisted.last!.ctorOptions.cursorBlink).toBe(false);
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+});
+
+describe("TerminalPane — the session header (terminal polish)", () => {
+  /** One session in the store: an agent CLI in the foreground, or a shell. */
+  function seed(id: string, command: string | null) {
+    useTerminalsStore.setState({
+      terminalsByWs: {
+        ws: [
+          {
+            id,
+            label: "L",
+            position: 0,
+            running: true,
+            busy: command !== null,
+            restored: false,
+            role: command ? "agent" : "shell",
+            agentCli: command,
+            command,
+          },
+        ],
+      },
+    });
+  }
+
+  /** Report the pane's height, as the browser's ResizeObserver would. */
+  function paneIs(container: HTMLElement, height: number) {
+    const wrapper = container.firstChild as HTMLElement;
+    act(() => roCallbacks[0]([{ target: wrapper, contentRect: { height } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
+  }
+
+  const headerOpen = (container: HTMLElement) =>
+    container.querySelector('[data-testid="session-header"]')?.closest("[aria-hidden]")?.getAttribute("aria-hidden") === "false";
+
+  afterEach(() => useTerminalsStore.setState({ terminalsByWs: {} }));
+
+  it("gives a plain shell session no header", async () => {
+    seed("th-shell", null);
+    const { container } = render(<TerminalPane terminalId="th-shell" workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    paneIs(container, 900);
+    expect(container.querySelector('[data-testid="session-header"]')).toBeNull();
+  });
+
+  it("names the agent in the foreground when the pane has room, omitting what it doesn't know", async () => {
+    seed("th-agent", "codex");
+    const { container } = render(<TerminalPane terminalId="th-agent" workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    paneIs(container, 900);
+    expect(headerOpen(container)).toBe(true);
+    const header = container.querySelector('[data-testid="session-header"]') as HTMLElement;
+    expect(header.textContent).toContain("Codex");
+    expect(header.textContent).toContain("~/app");
+    // No detection ran and Codex reports no model: neither is shown.
+    expect(header.querySelector('[data-testid="session-header-version"]')).toBeNull();
+    expect(header.querySelector('[data-testid="session-header-model"]')).toBeNull();
+  });
+
+  it("never steals rows when space is short: a short pane folds it", async () => {
+    seed("th-short", "codex");
+    const { container } = render(<TerminalPane terminalId="th-short" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    paneIs(container, 320);
+    expect(headerOpen(container)).toBe(false);
+    paneIs(container, 900);
+    expect(headerOpen(container)).toBe(true);
+    // A hidden pane measures 0: the header keeps its state for when it returns.
+    paneIs(container, 0);
+    expect(headerOpen(container)).toBe(true);
+  });
+
+  it("folds when the agent leaves the foreground", async () => {
+    seed("th-exit", "codex");
+    const { container } = render(<TerminalPane terminalId="th-exit" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    paneIs(container, 900);
+    expect(headerOpen(container)).toBe(true);
+    act(() => seed("th-exit", null));
+    expect(headerOpen(container)).toBe(false);
+    // Its line leaves with the fold, then the header is gone.
+    expect(container.querySelector('[data-testid="session-header"]')).not.toBeNull();
+    await act(async () => { await new Promise((r) => setTimeout(r, 450)); });
+    expect(container.querySelector('[data-testid="session-header"]')).toBeNull();
   });
 });

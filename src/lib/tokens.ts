@@ -121,6 +121,16 @@ export const talkSeat = {
   chatFloor: "18rem",
 } as const;
 
+/** The padding inside a session's pane, by density (mirrors
+ *  `--terminal-pad-{y,x}-*` in styles.css), and the session header's line
+ *  (`--session-header-h`, `lib/sessionHeader.ts` · `SESSION_HEADER_PX`). */
+export const terminalPad = {
+  compact: { y: "6px", x: "10px" },
+  comfortable: { y: "12px", x: "18px" },
+  roomy: { y: "20px", x: "30px" },
+  sessionHeader: "30px",
+} as const;
+
 /** Shell spacing (mirrors `--shell-*` in styles.css): `<main>`'s inset from
  *  the rail and the Companion, the gap between the ContextHeader, the mode
  *  band and the canvas, and the canvas's bottom padding. */
