@@ -665,3 +665,13 @@ describe("OverlayRoom — Escape", () => {
     unmount();
   });
 });
+
+describe("the pointer cursor (#1352 PR 8)", () => {
+  it("skips a button that is aria-disabled, so its cursor-not-allowed wins", async () => {
+    const css = await stylesCss();
+    const rule = css.match(/([^{}]*)\{\s*cursor:\s*pointer;\s*\}/);
+    expect(rule).not.toBeNull();
+    expect(rule![1]).toContain('button:not(:disabled):not([aria-disabled="true"])');
+    expect(rule![1]).not.toMatch(/button:not\(:disabled\)\s*,/);
+  });
+});

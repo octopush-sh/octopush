@@ -75,8 +75,10 @@ describe("RunFlow — depth of field & the single beacon", () => {
     const { container } = render(
       <RunFlow stages={stages} selectedStageId="b" beaconStageId="b" onSelectStage={() => {}} />,
     );
-    // done + pending recede; the running subject keeps full ink
-    expect(container.querySelectorAll(".opacity-\\[0\\.38\\]")).toHaveLength(2);
+    // done + pending recede to 55% (Atelier, refined, #1352); the running
+    // subject keeps full ink
+    expect(container.querySelectorAll(".opacity-\\[0\\.55\\]")).toHaveLength(2);
+    expect(container.querySelectorAll(".w-\\[220px\\]")).toHaveLength(1);
   });
 
   it("keeps the essence meta on one nowrap line in the compact token format (#874)", () => {
@@ -171,7 +173,9 @@ describe("RunFlow — depth of field & the single beacon", () => {
     const { container } = render(
       <RunFlow stages={tiny} selectedStageId="s" beaconStageId="s" onSelectStage={() => {}} />,
     );
-    expect(screen.getByText("<$0.01")).toHaveClass("text-octo-brass");
+    // A cost is data, never brass (#1017, #1352).
+    expect(screen.getByText("<$0.01")).toHaveClass("text-octo-ivory");
+    expect(screen.getByText("<$0.01")).not.toHaveClass("text-octo-brass");
     expect(container.textContent).not.toContain("$0.00");
   });
 
@@ -224,8 +228,11 @@ describe("RunFlow — depth of field & the single beacon", () => {
     const { container } = render(
       <RunFlow stages={[escalated, plain]} selectedStageId="e" beaconStageId={null} onSelectStage={() => {}} />,
     );
-    // Brass ↑ escalated badge names the strong model (short form).
-    expect(container.textContent).toContain("↑ opus-4-6");
+    // The escalated note names the strong model (short form) after an arrow
+    // icon (arrows are icons, #1352).
+    const note = container.querySelector('[title*="Escalated"]')!;
+    expect(note.textContent).toBe("opus-4-6");
+    expect(note.querySelector("svg")).not.toBeNull();
     // A non-escalated stage carries no badge.
     expect(container.querySelector('[title*="Escalated"]')).toBeTruthy();
     const titles = Array.from(container.querySelectorAll('[title*="Escalated"]'));
@@ -559,5 +566,57 @@ describe("RunFlow — the running stage's context meter (#895)", () => {
       />,
     );
     expect(container.querySelector('[data-tour="direct-stage-context"]')).toBeNull();
+  });
+});
+
+describe("RunFlow — Atelier, refined (#1352 PR 8)", () => {
+  it("draws every card on `panel` with sans titles; the subject is 220px and lifted", () => {
+    const { container } = render(
+      <RunFlow stages={stages} selectedStageId="b" beaconStageId="b" onSelectStage={() => {}} />,
+    );
+    const cards = Array.from(container.querySelectorAll("button.flex-col"));
+    for (const card of cards) {
+      expect(card).toHaveClass("rounded-pop");
+      expect(card.className).not.toMatch(/font-serif|bg-octo-panel-2/);
+    }
+    expect(cards[1]).toHaveClass("w-[220px]", "shadow-[var(--lift-soft)]", "bg-octo-panel");
+    expect(cards[0]).toHaveClass("w-[150px]", "opacity-[0.55]");
+    expect(container.querySelector(".font-serif")).toBeNull();
+  });
+
+  it("marks a hard halt with an alert icon and a rouge word", () => {
+    const halted = [mk({ id: "h", status: "failed", error: "compile error: missing semicolon" })];
+    const { container } = render(
+      <RunFlow stages={halted} selectedStageId="h" beaconStageId={null} onSelectStage={() => {}} />,
+    );
+    const mark = screen.getByRole("img", { name: "halted" });
+    expect(mark).toHaveClass("text-octo-rouge");
+    expect(mark.querySelector("svg")).not.toBeNull();
+    const word = screen.getByText("halted", { selector: "span.capitalize" });
+    expect(word).toHaveClass("text-octo-rouge");
+    expect(container.textContent).not.toContain("✕");
+  });
+
+  it("keeps a transient halt amber with ⟳ and 'stalled', no alert icon", () => {
+    const stalled = [mk({ id: "t", status: "failed", error: "rate limit exceeded" })];
+    render(<RunFlow stages={stalled} selectedStageId="t" beaconStageId={null} onSelectStage={() => {}} />);
+    expect(screen.queryByRole("img", { name: "halted" })).toBeNull();
+    expect(screen.getByTitle("stalled").textContent).toBe("⟳");
+    expect(screen.getByText("stalled", { selector: "span.capitalize" })).toHaveClass("text-octo-warning");
+  });
+
+  it("names the substrate as plain mono in its state ink, never a pill", () => {
+    const cli = [mk({ id: "c", status: "running", startedAt: 1, substrate: "cli" })];
+    render(<RunFlow stages={cli} selectedStageId="c" beaconStageId={null} onSelectStage={() => {}} />);
+    const sub = screen.getByText("cli");
+    expect(sub).toHaveClass("text-octo-state-purple");
+    expect(sub.className).not.toMatch(/bg-|rounded|uppercase/);
+  });
+
+  it("keeps the effort note out of brass", () => {
+    const withEffort = [mk({ id: "e", status: "running", startedAt: 1, effort: "high" })];
+    render(<RunFlow stages={withEffort} selectedStageId="e" beaconStageId={null} onSelectStage={() => {}} />);
+    const effort = screen.getByTitle("Reasoning effort for this stage");
+    expect(effort.className).not.toContain("brass");
   });
 });
