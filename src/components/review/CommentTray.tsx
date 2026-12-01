@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { MessageSquare, X } from "lucide-react";
+import { X } from "lucide-react";
 import { commentLocation, isOutdated, quoteCutNote, type ReviewComment } from "../../lib/reviewComments";
 import { commentTarget, sendReviewComments } from "../../lib/sendReviewComments";
 import { selectComments, useReviewComments } from "../../stores/reviewCommentsStore";
@@ -8,6 +8,8 @@ import { commentCount } from "../../lib/gateComments";
 import { useRunsStore } from "../../stores/runsStore";
 import { useChatStore } from "../../stores/chatStore";
 import { Reveal } from "../primitives/Reveal";
+import { buttonClass } from "../controls/Button";
+import { SECTION_HEAD, SECTION_SPACE, SECTION_TITLE } from "../../lib/companionStyles";
 
 const QUOTE_SHOWN = 3;
 
@@ -53,14 +55,15 @@ export function CommentTray({
 
   return (
     <Reveal open={has}>
-      <section data-tour="review-companion-comments" className="border-b border-octo-hairline">
-        <div className="flex h-9 items-center px-4">
-          <h3 className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-            <MessageSquare size={11} aria-hidden />
-            For the agent · <span className="octo-tabular">{n}</span>
+      {/* A Companion section (Atelier, refined, #1352, spec §3.5): a sans
+          title with the count in mono, 22px of space under it, no rule. */}
+      <section data-tour="review-companion-comments" className={SECTION_SPACE}>
+        <div className={SECTION_HEAD}>
+          <h3 className={SECTION_TITLE}>
+            For the agent · <span className="octo-tabular font-mono text-[10.5px] font-normal text-octo-mute">{n}</span>
           </h3>
         </div>
-        <div className="px-4 pb-3">
+        <div className="px-3.5">
           <ul aria-label="Comments for the agent" className="space-y-2">
             {view.map((c) => (
               <TrayComment key={c.id} c={c} outdated={isOutdated(c, live)} onJump={onJump} workspaceId={workspaceId} />
@@ -73,11 +76,12 @@ export function CommentTray({
               disabled={!has || blocked}
               onClick={() => void sendReviewComments(workspaceId, workspacePath)}
               title={blocked ? "Talk is still answering. Send when it finishes." : undefined}
-              className="rounded-md border border-[var(--brass-dim)] px-2.5 py-1 font-serif text-[12px] text-octo-brass transition-colors duration-[var(--dur-quick)] hover:bg-[var(--brass-ghost)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              // It sends: the section's ink button (spec §3.8).
+              className={buttonClass("ink", !has || blocked)}
             >
               Send to the agent
             </button>
-            <span className="min-w-0 truncate font-mono text-[10px] text-octo-mute" title={target.kind === "gate" && onGate.length > 0 ? `The ${commentCount(onGate.length)} on ${target.gateRole}'s output at the gate go in the same message.` : undefined}>
+            <span className="min-w-0 truncate font-mono text-[10.5px] text-octo-mute" title={target.kind === "gate" && onGate.length > 0 ? `The ${commentCount(onGate.length)} on ${target.gateRole}'s output at the gate go in the same message.` : undefined}>
               {target.kind === "gate" ? `as send-back to ${target.role}` : "in Talk"}
               {target.kind === "gate" && onGate.length > 0 && (
                 <span data-tour="review-companion-gate-comments">, with {commentCount(onGate.length)} on {target.gateRole}</span>

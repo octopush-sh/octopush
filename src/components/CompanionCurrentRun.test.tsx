@@ -43,8 +43,12 @@ describe("CompanionCurrentRun", () => {
       ],
     });
     render(<CompanionCurrentRun workspaceId="w1" />);
-    expect(screen.getByText("current run")).toBeInTheDocument();
+    // A section title in sans 12.5/600 (Atelier, refined), not a brass eyebrow.
+    const title = screen.getByText("Current run");
+    expect(title).toHaveClass("font-semibold", "text-octo-ivory");
+    expect(title.className).not.toMatch(/brass|uppercase|tracking/);
     expect(screen.getByText("Build it")).toBeInTheDocument(); // the running stage spotlighted
+    expect(screen.getByTestId("current-run-stage").className).not.toContain("font-serif");
     expect(screen.getByText("$0.42")).toBeInTheDocument(); // run cost
     expect(screen.getByText(/↑1\.0k ↓200/)).toBeInTheDocument(); // run tokens (shared fmtTokens)
   });

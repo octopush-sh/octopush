@@ -74,13 +74,13 @@ export function CompanionInstructions({ worktreePath, workspaceId }: { worktreeP
       {files.map((f) => (
         <span
           key={f.path}
-          className={`octo-fade-in font-mono text-[10px] ${f.tokens === 0 ? "text-octo-mute line-through decoration-octo-mute/60" : "text-octo-ivory"}`}
+          className={`octo-fade-in font-mono text-[11px] ${f.tokens === 0 ? "text-octo-mute line-through decoration-octo-mute/60" : "text-octo-ivory"}`}
         >
           {f.label}
         </span>
       ))}
       {moreSkipped > 0 && (
-        <span className="octo-fade-in font-mono text-[10px] text-octo-mute">+{moreSkipped} more</span>
+        <span className="octo-fade-in font-mono text-[11px] text-octo-mute">+{moreSkipped} more</span>
       )}
     </div>
   );

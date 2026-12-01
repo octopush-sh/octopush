@@ -6,6 +6,7 @@ import { StageDots } from "./direct/StageDots";
 import { ClaudePlanLine } from "./ClaudePlanLine";
 import { runsClaudeCli } from "../lib/claudePlan";
 import { formatUsd } from "../lib/cost";
+import { SECTION_HEAD, SECTION_SPACE, SECTION_TITLE } from "../lib/companionStyles";
 
 interface Props {
   workspaceId: string;
@@ -41,33 +42,39 @@ export function CompanionCurrentRun({ workspaceId }: Props) {
   const tokOut = stages.reduce((a, s) => a + s.outputTokens, 0);
 
   return (
-    <div className="octo-fade-in border-b border-octo-hairline px-3.5 py-3">
-      <div className="mb-2 flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.3em]">
-        <span className="text-octo-brass">current run</span>
-        <span className={`ml-auto ${meta.className}`} title={meta.word}>{meta.glyph} {meta.word}</span>
+    <section data-testid="companion-current-run" className={`octo-fade-in ${SECTION_SPACE}`}>
+      <div className={SECTION_HEAD}>
+        <h3 className={SECTION_TITLE}>Current run</h3>
+        {/* The run's status at the title's right, in its own colour: running
+            is verdigris, a pause that needs you brass. */}
+        <span className={`ml-auto shrink-0 font-mono text-[10.5px] ${meta.className}`} title={meta.word}>
+          {meta.glyph} {meta.word}
+        </span>
       </div>
 
-      {/* Glanceable stage progress — the universal micro-track. */}
-      <div className="mb-2">
-        <StageDots stages={stages.map((s) => ({ status: s.status, checkpoint: s.checkpoint, error: s.error, title: stageTitle(s) }))} />
-      </div>
+      <div className="px-3.5">
+        {/* Glanceable stage progress — the universal micro-track. */}
+        <div className="flex min-h-[26px] items-center gap-2">
+          <StageDots stages={stages.map((s) => ({ status: s.status, checkpoint: s.checkpoint, error: s.error, title: stageTitle(s) }))} />
+          {/* Which stage is current — a fixed-height truncating slot (S1),
+              rendered unconditionally so pre-hydration layout never shifts;
+              the canvas RunFlow owns the live activity stream, this is a
+              static label. */}
+          <span data-testid="current-run-stage" className="h-[18px] min-w-0 flex-1 truncate text-[12.5px] leading-[18px] text-octo-ivory">
+            {stage ? stageTitle(stage) : ""}
+          </span>
+        </div>
 
-      {/* Which stage is current — fixed-height truncating slot (S1), rendered
-          unconditionally so pre-hydration layout never shifts; the canvas
-          RunFlow owns the live activity stream, this is a static label. */}
-      <div className="mb-1.5 h-[18px] truncate font-serif text-[13px] leading-[18px] text-octo-ivory">
-        {stage ? stageTitle(stage) : ""}
-      </div>
+        <div className="flex min-h-[26px] items-center gap-2 font-mono text-[11.5px] text-octo-mute">
+          <span className="octo-tabular text-octo-ivory">{formatUsd(run.costUsd)}</span>
+          {(tokIn > 0 || tokOut > 0) && (
+            <span className="octo-tabular text-[10.5px]" title="input / output tokens">↑{fmtTokens(tokIn)} ↓{fmtTokens(tokOut)}</span>
+          )}
+        </div>
 
-      <div className="flex items-center gap-2 font-mono text-[10px] text-octo-mute">
-        <span className="octo-tabular text-octo-ivory">{formatUsd(run.costUsd)}</span>
-        {(tokIn > 0 || tokOut > 0) && (
-          <span className="octo-tabular" title="input / output tokens">↑{fmtTokens(tokIn)} ↓{fmtTokens(tokOut)}</span>
-        )}
+        {/* The Claude plan's headroom, when this run has Claude Code stages. */}
+        {runsClaudeCli(stages) && <ClaudePlanLine reloadKey={run.costUsd} />}
       </div>
-
-      {/* The Claude plan's headroom, when this run has Claude Code stages. */}
-      {runsClaudeCli(stages) && <ClaudePlanLine reloadKey={run.costUsd} />}
-    </div>
+    </section>
   );
 }

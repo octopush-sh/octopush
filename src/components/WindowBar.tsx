@@ -46,6 +46,10 @@ interface Props {
   onOpenMissionControl: () => void;
   onToggleScratchpad: () => void;
   companionOpen: boolean;
+  /** Folded because Run shows more than one pane (or Talk's seat is open),
+   *  not by the user's choice: the toggle's title says so, since the
+   *  Companion folds to nothing and leaves no strip to say it. */
+  companionFoldedForPanes?: boolean;
   onToggleCompanion: () => void;
 }
 
@@ -137,6 +141,7 @@ export function WindowBar({
   onOpenMissionControl,
   onToggleScratchpad,
   companionOpen,
+  companionFoldedForPanes = false,
   onToggleCompanion,
 }: Props) {
   const openHistory = useHistoryStore((s) => s.openSheet);
@@ -238,7 +243,13 @@ export function WindowBar({
         <IconAction icon={History} label="Run history across your Macs (Pro)" tour={tourId("bar-history")} onClick={onHistoryClick} />
         <IconAction
           icon={PanelRight}
-          label={companionOpen ? "Hide the Companion ⌘\\" : "Show the Companion ⌘\\"}
+          label={
+            companionOpen
+              ? "Hide the Companion ⌘\\"
+              : companionFoldedForPanes
+                ? "Show the Companion ⌘\\ · folded to make room for the panes"
+                : "Show the Companion ⌘\\"
+          }
           pressed={companionOpen}
           tour={tourId("bar-companion-toggle")}
           onClick={onToggleCompanion}

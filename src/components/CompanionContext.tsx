@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Maximize2 } from "lucide-react";
 import type { Budget, ThreadCost } from "../lib/types";
 import { meterCaps, spendKey, stillStanding, type CachedSpend, type CapStanding } from "../lib/budgetCaps";
 import { ipc } from "../lib/ipc";
 import { useChatStore } from "../stores/chatStore";
-import { useMissionLogbook } from "../hooks/useMissionLogbook";
-import { fmtHours } from "../lib/logbook";
 import { formatUsd, unpricedTitle } from "../lib/cost";
 import { CompanionSection } from "./CompanionSection";
 import { ContextMeter, contextTone } from "./ContextMeter";
@@ -32,8 +29,6 @@ interface Props {
   onReviewClick?: () => void;
   /** Open Settings (e.g. clicking a spending row to manage budgets). */
   onSettingsClick?: () => void;
-  /** Open the Logbook Room (the mission line is its teaser). */
-  onOpenLogbook?: () => void;
 }
 
 /** `$4.20`, `$12,843.27` — three decimals under a cent so a cheap turn never
@@ -46,13 +41,15 @@ export function usd(n: number): string {
  *  wording is tested: spent (sub-agents' share aside), and the saving
  *  against every token running on the strong tier — only when that tier is
  *  priced and the saving is real. */
-export function costLines(cost: ThreadCost | null): Array<{ key: string; label: string; value: string; tone: "brass" | "sage" | "verdigris" }> {
+export function costLines(cost: ThreadCost | null): Array<{ key: string; label: string; value: string; tone: "ivory" | "sage" | "verdigris" }> {
   if (!cost || cost.calls <= 0) return [];
   const unpricedCalls = cost.unpricedCalls ?? 0;
   const allUnpriced = unpricedCalls > 0 && unpricedCalls >= cost.calls;
-  const lines: Array<{ key: string; label: string; value: string; tone: "brass" | "sage" | "verdigris" }> = [
+  const lines: Array<{ key: string; label: string; value: string; tone: "ivory" | "sage" | "verdigris" }> = [
     // Every call unpriced: the cost is unknown, never "$0.00".
-    { key: "spent", label: "spent", value: allUnpriced ? "unpriced" : usd(cost.spentUsd), tone: allUnpriced ? "sage" : "brass" },
+    // A cost is data, so ivory like every row's value (spec §3.5; Run's
+    // Spent reads the same), never brass.
+    { key: "spent", label: "spent", value: allUnpriced ? "unpriced" : usd(cost.spentUsd), tone: allUnpriced ? "sage" : "ivory" },
   ];
   if (cost.subagentsUsd > 0) {
     lines.push({ key: "agents", label: "of which sub-agents", value: usd(cost.subagentsUsd), tone: "sage" });
@@ -73,9 +70,10 @@ export function costLines(cost: ThreadCost | null): Array<{ key: string; label: 
  * The Conversation section — everything about the thread on screen in one
  * place: how full its context is, what it has cost (from the ledger, so the
  * figure matches Settings › Usage: director rounds and sub-agent runs,
- * cache-aware), the mission's logbook line, the instruction files it
- * follows, the MCP servers it can use and the budgets it counts against. One eyebrow, quiet labels,
- * no boxes inside boxes.
+ * cache-aware), the instruction files it follows, the MCP servers it can use
+ * and the budgets it counts against. One title, 26px label/value rows (a
+ * sans label in sage, a mono value in ivory), no boxes inside boxes. The
+ * mission's logbook line is the Companion's foot (#1352).
  */
 export function CompanionContext({
   tokensUsed,
@@ -89,22 +87,19 @@ export function CompanionContext({
   worktreePath,
   onReviewClick,
   onSettingsClick,
-  onOpenLogbook,
 }: Props) {
   // The meter warns as the context window fills — amber past 80%, rouge
   // past 95% (`ContextMeter`, shared with Run's Context section).
   const { pct } = contextTone(tokensUsed, tokensLimit);
 
   const cost = useThreadCost(workspaceId ?? "");
-  const logbook = useMissionLogbook(workspaceId ?? "");
   const recordedCap = useChatStore((s) => (workspaceId ? s.budgetCapByWs[workspaceId] ?? null : null));
   const spendingRows = buildSpendingRows(budgets, spend, workspaceId ?? "", projectId ?? "", recordedCap);
   const lines = costLines(cost);
-  const logbookHasWork = !!logbook.row && (logbook.row.hoursSecs > 0 || logbook.row.costUsd > 0);
 
   return (
     <CompanionSection title="Conversation" storageKey="conversation" testId="companion-conversation">
-      <div className="px-4 pb-3 pt-1 text-[11px] text-octo-sage">
+      <div className="px-3.5 pt-1 text-[12.5px] text-octo-sage">
         {/* Context meter */}
         <ContextMeter
           label="context"
@@ -119,15 +114,15 @@ export function CompanionContext({
 
         {/* Cost — from the ledger, so it agrees with Settings › Usage. */}
         {lines.length > 0 && (
-          <div className="octo-fade-in mt-3 space-y-1" data-testid="conversation-cost">
+          <div className="octo-fade-in mt-1.5" data-testid="conversation-cost">
             {lines.map((l) => (
               <Row
                 key={l.key}
                 label={l.label}
                 value={l.value}
                 valueColor={
-                  l.tone === "brass"
-                    ? "var(--color-octo-brass)"
+                  l.tone === "ivory"
+                    ? "var(--color-octo-ivory)"
                     : l.tone === "verdigris"
                       ? "var(--color-octo-verdigris)"
                       : "var(--color-octo-sage)"
@@ -146,7 +141,7 @@ export function CompanionContext({
           </div>
         )}
 
-        <div className="mt-3 space-y-1">
+        <div className="mt-1.5">
           <Row
             label="unstaged"
             value={String(unstaged)}
@@ -154,27 +149,6 @@ export function CompanionContext({
             title={unstaged > 0 && onReviewClick ? "Review changes" : undefined}
           />
           <Row label="tool calls" value={String(toolCalls)} />
-          {logbook.missionId && (
-            <Row
-              label="mission"
-              value={
-                logbookHasWork
-                  ? `${fmtHours(logbook.row!.hoursSecs)} · ${usd(logbook.row!.costUsd)}${
-                      logbook.row!.savingsUsd > 0 ? ` · saved ${usd(logbook.row!.savingsUsd)}` : ""
-                    }`
-                  : logbook.loaded
-                    ? "no work yet"
-                    : ""
-              }
-              title="This mission's worked time and spend — the Logbook"
-              onClick={onOpenLogbook}
-              trailing={
-                onOpenLogbook ? (
-                  <Maximize2 size={10} aria-hidden className="ml-1.5 shrink-0 text-octo-mute" />
-                ) : null
-              }
-            />
-          )}
         </div>
 
         {/* Capabilities — the instruction files this conversation follows,
@@ -190,7 +164,7 @@ export function CompanionContext({
 
         {/* Budgets — only when one exists (an empty block earns no space). */}
         {spendingRows.length > 0 && (
-          <div className="octo-rise-in mt-3 space-y-2">
+          <div className="octo-rise-in mt-2 space-y-2">
             {spendingRows.map((row) => (
               <SpendRow key={row.key} row={row} onClick={onSettingsClick} />
             ))}
@@ -289,7 +263,7 @@ function SpendRow({ row, onClick }: { row: SpendRowData; onClick?: () => void })
           <span>{row.label}</span>
           <span className="text-octo-mute"> · {row.scope}</span>
         </span>
-        <span className="octo-tabular font-mono text-[10px] text-octo-ivory">
+        <span className="octo-tabular font-mono text-[11.5px] text-octo-ivory">
           {formatUsd(row.costUsd)} / {formatUsd(row.limitUsd)}
         </span>
       </div>
@@ -311,45 +285,45 @@ function SpendRow({ row, onClick }: { row: SpendRowData; onClick?: () => void })
       type="button"
       onClick={onClick}
       title="Manage budgets in Settings"
-      className="w-full rounded text-left transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+      className="-mx-1.5 w-[calc(100%+12px)] rounded-control px-1.5 py-1 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
     >
       {body}
     </button>
   );
 }
 
+/** A 26px label/value row (spec §3.5): the label in sans sage, the value in
+ *  mono ivory at the right. A row that is a link is a quiet full-width
+ *  button, `panel-2` under the pointer. */
 function Row({
   label,
   value,
   valueColor,
   onClick,
   title,
-  trailing,
 }: {
   label: string;
   value: string;
   valueColor?: string;
   onClick?: () => void;
   title?: string;
-  trailing?: React.ReactNode;
 }) {
   const content = (
     <>
       <span className="shrink-0">{label}</span>
       <span className="flex min-w-0 items-center justify-end">
         <span
-          className="octo-tabular truncate font-mono text-[10px]"
+          className="octo-tabular truncate font-mono text-[11.5px]"
           style={{ color: valueColor ?? "var(--color-octo-ivory)" }}
         >
           {value}
         </span>
-        {trailing}
       </span>
     </>
   );
   if (!onClick) {
     return (
-      <div className="flex items-baseline justify-between gap-3" title={title}>
+      <div className="flex min-h-[26px] items-center justify-between gap-3" title={title}>
         {content}
       </div>
     );
@@ -359,7 +333,7 @@ function Row({
       type="button"
       onClick={onClick}
       title={title}
-      className="-mx-1 flex w-[calc(100%+0.5rem)] items-baseline justify-between gap-3 rounded px-1 text-left transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+      className="-mx-1.5 flex min-h-[26px] w-[calc(100%+12px)] items-center justify-between gap-3 rounded-control px-1.5 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
     >
       {content}
     </button>

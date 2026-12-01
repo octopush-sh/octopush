@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { PanelRightClose, PanelRightOpen } from "lucide-react";
 import { type WorkspaceMode } from "../lib/modes";
 import type { Budget, SpendSnapshot, ProjectInfo, Workspace, Issue, GitStatus } from "../lib/types";
 import type { ChangeStats } from "../lib/runChanges";
@@ -9,7 +8,8 @@ import { CompanionHistory, type CompanionHistoryChat } from "./CompanionHistory"
 import { CompanionCrewJournal } from "./CompanionCrewJournal";
 import { CompanionRun, type CommitsAhead } from "./CompanionRun";
 import { CompanionRuns } from "./CompanionRuns";
-import { LogbookCard } from "./LogbookCard";
+import { CompanionFoot } from "./CompanionFoot";
+import { Button } from "./controls/Button";
 import { WorkContextPanel } from "./WorkContextPanel";
 import { ElsewhereFooter } from "./ElsewhereFooter";
 import { ElsewhereModal } from "./ElsewhereModal";
@@ -33,7 +33,6 @@ interface ContextProps {
   spend?: Record<string, SpendSnapshot>;
   onReviewClick?: () => void;
   onSettingsClick?: () => void;
-  onOpenLogbook?: () => void;
 }
 
 interface HistoryProps {
@@ -68,15 +67,11 @@ interface Props {
   onJumpToFile?: (file: string, line: number | null) => void;
   /** Switch to Review (Run's "Read the diff"). */
   onOpenReview?: () => void;
-  /** Collapsed state is owned by the parent (App), mirroring the rail. When
-   *  collapsed the companion shrinks to a slim strip carrying only the expand
-   *  control — the modes live in the band above the canvas, which stays put
-   *  either way, so the strip has nothing else to hold. */
+  /** Collapsed state is owned by the parent (App), mirroring the rail. Folded,
+   *  the Companion is gone (Atelier, refined, #1352): its toggle is in the
+   *  window bar (and `⌘\\`), so nothing is left standing for it. */
   collapsed: boolean;
-  /** Collapsed because Run shows more than one pane, not by the user's choice. */
-  foldedForPanes?: boolean;
-  onToggleCollapsed: () => void;
-  /** Opens the Logbook Room (⌘⇧L) from the Companion Logbook card. */
+  /** Opens the Logbook Room (⌘⇧L) from the mission foot. */
   onOpenLogbook?: () => void;
   /** Promote a Sketchbook thread to a real project — only wired when the active
    *  project IS the Sketchbook, so the CTA is hidden everywhere else. */
@@ -97,8 +92,6 @@ export function Companion({
   onJumpToFile,
   onOpenReview,
   collapsed,
-  foldedForPanes = false,
-  onToggleCollapsed,
   onOpenLogbook,
   onMakeProject,
 }: Props) {
@@ -143,55 +136,26 @@ export function Companion({
   const showJiraBlock =
     issueTrackerConfigured && workspace !== null && project !== null && (epiku || projectKey !== null);
 
-  // ── Collapsed strip — slim, like the workspace rail ─────────────
-  if (collapsed) {
-    return (
-      <aside
-        // Flush to the window's right edge, floor to ceiling — the mirror of
-        // the WorkspaceRail. One `border-l` hairline, no radius, no margin.
-        className="flex h-full min-h-0 flex-col items-center gap-1 border-l border-octo-hairline bg-octo-panel py-2"
-        aria-label="Companion"
-      >
-        <button
-          type="button"
-          onClick={onToggleCollapsed}
-          aria-label="Expand companion"
-          title={foldedForPanes ? "Folded to make room for the panes · ⌘\\" : "Expand companion"}
-          className="flex h-7 w-7 items-center justify-center rounded text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-        >
-          <PanelRightOpen size={16} />
-        </button>
-      </aside>
-    );
-  }
+  // ── Folded: nothing. The window bar's toggle and ⌘\\ bring it back. ──
+  if (collapsed) return null;
 
   // ── Expanded panel ──────────────────────────────────────────────
   return (
     <aside
-      // Flush to the window's right edge, floor to ceiling — the mirror of the
-      // WorkspaceRail. One `border-l` hairline, no radius, no margin, so the
-      // app reads as three columns with two hairlines rather than a canvas
-      // with a card floating beside it.
-      className="flex h-full min-h-0 flex-col overflow-y-auto border-l border-octo-hairline bg-octo-panel"
+      // Flush to the window's right edge, floor to ceiling, on the window's
+      // ground — the mirror of the WorkspaceRail. One soft hairline toward
+      // the canvas, no radius, no margin (Atelier, refined, #1352).
+      className="flex h-full min-h-0 flex-col border-l border-octo-hairline-soft bg-octo-bg"
       aria-label="Companion"
     >
-      {/* Header: the panel's name and its collapse control. The mode switcher
-          used to live here; it now has a band of its own above the canvas. */}
-      <div className="flex items-center gap-1 border-b border-octo-hairline px-3 py-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-[10px] uppercase tracking-[0.25em] text-octo-mute">
-          Companion
-        </span>
-        <button
-          type="button"
-          onClick={onToggleCollapsed}
-          aria-label="Collapse companion"
-          title="Collapse companion"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-        >
-          <PanelRightClose size={16} />
-        </button>
+      {/* Header: the panel's name in the label voice. Its toggle is in the
+          window bar. */}
+      <div className="flex h-9 shrink-0 items-center px-3.5">
+        <span className="octo-label">Companion</span>
       </div>
 
+      {/* The sections scroll; the mission foot stays pinned under them. */}
+      <div data-testid="companion-body" className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
       {showJiraBlock && (
         <>
           <WorkContextPanel
@@ -210,9 +174,9 @@ export function Companion({
       )}
 
       {/* Mode-specific content — crossfades (exit 120ms, then enter) when the
-          mode changes, following the band's gliding brass indicator. The
-          shared header and Jira block above stay outside this wrapper so they
-          persist across modes. Review mode shows a "change intelligence"
+          mode changes. The shared header, the work context above and the
+          mission foot below stay outside this wrapper so they persist across
+          modes. Review mode shows a "change intelligence"
           cockpit (readiness, provenance, branch/publish) — the Changes/Files
           navigator lives on the left and AI review inside the diff, so the
           companion answers the questions those surfaces can't. */}
@@ -223,27 +187,26 @@ export function Companion({
         {mode === "talk" && !(workspaceId && crewFocus) && (
           <div className="flex flex-col">
             {/* Two sections, one chrome: the conversations of this workspace,
-                and everything about the one on screen (context, cost, the
-                mission line, capabilities, budgets). */}
+                and everything about the one on screen (context, cost,
+                capabilities, budgets). The mission line is the foot. */}
             <CompanionHistory {...historyProps} />
             <CompanionContext
               {...contextProps}
               workspaceId={workspaceId ?? undefined}
               projectId={workspace?.projectId ?? project?.id ?? undefined}
               worktreePath={workspace?.worktreePath ?? undefined}
-              onOpenLogbook={onOpenLogbook}
             />
+            {/* It starts a project: the ceremonial casting, one per surface. */}
             {onMakeProject && (
-              <div className="border-t border-octo-hairline px-3 py-3">
-                <button
-                  type="button"
+              <div className="px-3.5 pb-[22px]">
+                <Button
+                  variant="ceremonial"
                   onClick={onMakeProject}
                   title="Turn this sketch into a real project — a crew builds it from here"
-                  className="w-full rounded-md px-3 py-2 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi"
-                  style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+                  className="w-full"
                 >
                   Make it a project
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -259,7 +222,6 @@ export function Companion({
             ahead={runProps?.ahead}
             onJumpToFile={onJumpToFile}
             onReadDiff={onOpenReview}
-            onOpenLogbook={onOpenLogbook}
           />
         )}
         {mode === "review" && workspaceId && reviewProps && (
@@ -273,10 +235,13 @@ export function Companion({
         {mode === "direct" && workspaceId && (
           <div className="flex min-h-0 flex-1 flex-col">
             <CompanionRuns workspaceId={workspaceId} />
-            <LogbookCard workspaceId={workspaceId} onOpenRoom={onOpenLogbook} />
           </div>
         )}
       </FadeSwap>
+      </div>
+
+      {/* The mission line, pinned in every mode; it opens the Logbook. */}
+      {workspaceId && <CompanionFoot workspaceId={workspaceId} onOpenLogbook={onOpenLogbook} />}
 
       {showJiraBlock && elsewhereOpen && (
         <ElsewhereModal

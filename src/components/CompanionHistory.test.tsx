@@ -161,7 +161,7 @@ describe("CompanionHistory — rendering & actions", () => {
     ]);
   });
 
-  it("boxes only the open chat; other rows get a hover-only wash", () => {
+  it("raises only the open chat; other rows take panel-2 under the pointer only", () => {
     renderHistory({
       chats: [
         { id: "a", title: "Same title", meta: "14:32" },
@@ -173,17 +173,21 @@ describe("CompanionHistory — rendering & actions", () => {
     const rows = Array.from(document.querySelectorAll("[data-row-select]")).map(
       (b) => b.parentElement!,
     );
-    const selected = rows.filter(
-      (r) => r.className.includes("bg-octo-panel-2") || r.className.includes("var(--brass-dim)"),
-    );
+    // The open chat is the raised card (Atelier, refined): `panel` and
+    // `--lift-soft`, no border, no brass.
+    const selected = rows.filter((r) => /(^|\s)bg-octo-panel(\s|$)/.test(r.className));
     expect(selected).toEqual([rows[1]]);
+    expect(rows[1].className).toContain("shadow-[var(--lift-soft)]");
+    expect(rows[1].className).not.toMatch(/brass|border/);
     expect(rows[1].dataset.active).toBe("true");
     expect(rows[1].className).not.toContain("hover:bg-");
     for (const r of [rows[0], rows[2]]) {
-      expect(r.className).toContain("hover:bg-[var(--brass-ghost)]");
-      expect(r.className).not.toMatch(/(^|\s)bg-\[var\(--brass-ghost\)\]/);
+      expect(r.className).toContain("hover:bg-octo-panel-2");
+      expect(r.className).not.toMatch(/(^|\s)bg-octo-panel(-2)?(\s|$)/);
       expect(r.dataset.active).toBeUndefined();
     }
+    // Titles are sans now (serif is for headlines).
+    for (const t of screen.getAllByTestId("chat-row-title")) expect(t.className).not.toContain("font-serif");
   });
 
   it("lets a long title wrap to two lines instead of cutting it to one", () => {

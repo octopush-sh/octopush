@@ -9,6 +9,8 @@ import { ipc } from "../lib/ipc";
 import type { Issue, LinkedIssueRef, StatusCategory, Workspace } from "../lib/types";
 import { detectIssueKey } from "../lib/detectIssueKey";
 import { TINTS } from "../lib/monogram";
+import { COMPANION_ICON_BTN } from "../lib/companionStyles";
+import { SEGMENT_TRAY, segmentClass } from "./controls/SegmentedControl";
 import {
   selectBacklog,
   selectBlocking,
@@ -182,77 +184,80 @@ export function WorkContextPanel({
         : false;
   const refreshable = activePill === "mine" || activePill === "epic";
 
+  // Whether the lists overflow the room they have: only then does their
+  // wrapper scroll (measured, and re-measured as the Companion is resized or
+  // the lists change). The right edge fades only while more of the lists lies
+  // past it, so at the end of the scroll the last segment reads in full.
+  const listsRef = useRef<HTMLDivElement | null>(null);
+  const [listsOverflow, setListsOverflow] = useState(false);
+  const [listsMore, setListsMore] = useState(false);
+  const listsKey = visiblePills.map((p) => `${p.key}:${p.count}`).join("|");
+  useLayoutEffect(() => {
+    const el = listsRef.current;
+    if (!el) return;
+    const measure = () => {
+      const over = el.scrollWidth > el.clientWidth + 1;
+      setListsOverflow(over);
+      setListsMore(over && el.scrollLeft + el.clientWidth < el.scrollWidth - 1);
+    };
+    measure();
+    el.addEventListener("scroll", measure, { passive: true });
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(el);
+    if (el.firstElementChild) ro?.observe(el.firstElementChild);
+    return () => {
+      el.removeEventListener("scroll", measure);
+      ro?.disconnect();
+    };
+  }, [listsKey]);
+
   function handleRefresh() {
     if (activePill === "mine") void load();
     else if (activePill === "epic" && epicKey) void loadEpic(epicKey);
   }
 
-  // ── Gliding indicator for the pill nav ────────────────────────
-  // Measure the active pill's bounding box relative to its container
-  // and translate the brass-ghost rect underneath. Same motion family
-  // as the ModeSwitcher (280ms / ease) so the two tab strips read as
-  // siblings.
-  const navRef = useRef<HTMLDivElement | null>(null);
-  const pillRefs = useRef<Map<PillKey, HTMLButtonElement | null>>(new Map());
-  const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null);
-
-  useLayoutEffect(() => {
-    const nav = navRef.current;
-    const pill = pillRefs.current.get(activePill);
-    if (!nav || !pill) {
-      setIndicator(null);
-      return;
-    }
-    const navRect = nav.getBoundingClientRect();
-    const pillRect = pill.getBoundingClientRect();
-    setIndicator({
-      left: pillRect.left - navRect.left + nav.scrollLeft,
-      width: pillRect.width,
-    });
-  }, [activePill, visiblePills.length, visiblePills.map((p) => `${p.key}:${p.count}`).join("|")]);
-
   return (
-    <div className="border-b border-octo-hairline px-3 py-2">
-      {/* ── Pill nav + refresh + chevron ─────────────────────────── */}
+    // A Companion section (Atelier, refined, #1352, spec §3.5): the lists as
+    // a small segmented control, 22px of space under it, no rule.
+    <div data-testid="work-context" className="px-3.5 pb-[22px]">
+      {/* ── Lists (a small segmented control) + refresh + fold ───── */}
       <div className="flex items-center gap-1">
+        {/* The tray keeps its natural width; when it is wider than the room
+            this wrapper scrolls it sideways, and only then. Its 4px of padding
+            keeps the segments' focus ring inside the scroll box, so the ring
+            is never clipped. The right-edge fade is 24px, and the scroll
+            padding matches it: a focused segment is scrolled clear of the
+            fade (or to the end, where the fade is gone). */}
         <div
-          ref={navRef}
-          role="tablist"
-          aria-label="Work context"
-          // The static right-edge fade hints that the strip scrolls when
-          // pills overflow; on short strips it only grazes trailing padding.
-          className="relative flex flex-1 items-center overflow-x-auto py-0.5 [mask-image:linear-gradient(to_right,black_85%,transparent)]"
+          ref={listsRef}
+          data-testid="work-context-lists"
+          data-overflow={listsOverflow || undefined}
+          data-more={listsMore || undefined}
+          className={`-my-1 min-w-0 flex-1 py-1 pl-1 -ml-1 ${
+            listsOverflow ? "overflow-x-auto scroll-pl-1 scroll-pr-6 pr-1" : ""
+          } ${listsMore ? "[mask-image:linear-gradient(to_left,transparent,black_24px)]" : ""}`}
         >
-          {/* Gliding indicator. Hidden until the first measurement so it
-              never paints at the wrong (left=0) spot. */}
-          {indicator && (
-            <div
-              aria-hidden
-              className="absolute top-0 bottom-0 rounded-full border border-[var(--brass-dim)] bg-[var(--brass-ghost)] transition-[left,width] duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)]"
-              style={{ left: indicator.left, width: indicator.width }}
-            />
-          )}
-          {visiblePills.map((p) => {
-            const active = p.key === activePill;
-            return (
-              <button
-                key={p.key}
-                ref={(el) => { pillRefs.current.set(p.key, el); }}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setActivePill(p.key)}
-                className={`relative z-10 flex flex-shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.1em] transition-colors duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)] ${
-                  active
-                    ? "text-octo-brass"
-                    : "text-octo-mute hover:text-octo-sage"
-                }`}
-              >
-                {p.label}
-                <span className="text-[9px] opacity-60">{p.count}</span>
-              </button>
-            );
-          })}
+          <div role="tablist" aria-label="Work context" className={`${SEGMENT_TRAY} inline-flex`}>
+            {visiblePills.map((p) => {
+              const active = p.key === activePill;
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActivePill(p.key)}
+                  // `nearest` honours the wrapper's scroll padding, so the
+                  // focused segment never rests under the fade.
+                  onFocus={(e) => e.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
+                  className={`shrink-0 ${segmentClass({ chosen: active, size: "sm" })}`}
+                >
+                  {p.label}
+                  <span className="octo-tabular font-mono text-[10.5px] font-normal text-octo-mute">{p.count}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
         {refreshable && configured && (
           <button
@@ -262,9 +267,9 @@ export function WorkContextPanel({
             title={isLoadingActive ? "Refreshing…" : "Refresh"}
             aria-label={isLoadingActive ? "Refreshing" : "Refresh"}
             aria-busy={isLoadingActive}
-            className="flex flex-shrink-0 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-octo-brass"
+            className={`${COMPANION_ICON_BTN} disabled:cursor-default`}
           >
-            <RotateCcw size={16} className={isLoadingActive ? "animate-spin" : ""} />
+            <RotateCcw size={14} aria-hidden className={isLoadingActive ? "animate-spin" : ""} />
           </button>
         )}
         <button
@@ -272,10 +277,11 @@ export function WorkContextPanel({
           onClick={toggleCollapsed}
           aria-label={collapsed ? "Expand work context" : "Collapse work context"}
           title={collapsed ? "Expand work context" : "Collapse work context"}
-          className="flex flex-shrink-0 items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass"
+          className={COMPANION_ICON_BTN}
         >
           <ChevronDown
-            size={16}
+            size={14}
+            aria-hidden
             className={`transition-transform duration-[280ms] ease-[cubic-bezier(0.2,0.8,0.3,1)] ${collapsed ? "-rotate-90" : ""}`}
           />
         </button>

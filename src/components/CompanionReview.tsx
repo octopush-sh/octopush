@@ -16,7 +16,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Sparkles, GitBranch, GitCompareArrows, Loader2, ChevronDown, GitCommit, GitCompare, ShieldAlert, ShieldCheck } from "lucide-react";
+import { GitBranch, GitCompareArrows, Loader2, ChevronDown, GitCommit, GitCompare, ShieldAlert, ShieldCheck } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { LastCommit } from "../lib/ipc";
 import type { GitStatus, FileEdit, ChatMessage } from "../lib/types";
@@ -30,6 +30,8 @@ import { baseName, commitCount } from "../lib/reviewSource";
 import { Reveal } from "./primitives/Reveal";
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
 import { CommentTray } from "./review/CommentTray";
+import { SECTION_HEAD, SECTION_SPACE, SECTION_TITLE } from "../lib/companionStyles";
+import { Chip } from "./controls/Chip";
 
 interface Props {
   workspaceId: string;
@@ -62,14 +64,16 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
             : { text: `${fileCount} file${fileCount !== 1 ? "s" : ""} to review.`, tone: "text-octo-ivory" };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-      {/* ── Readiness hero ──────────────────────────────────────── */}
-      <div className="border-b border-octo-hairline px-4 py-3">
-        <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">Review</div>
-        <div data-tour="review-companion-verdict" className={`mt-1.5 font-serif text-[15px] leading-snug ${verdict.tone}`}>{verdict.text}</div>
+    // The Companion's body scrolls; these are its sections (Atelier,
+    // refined, #1352, spec §4.5).
+    <div className="flex flex-col">
+      {/* ── Ready to commit? — the verdict, then the secret guard's and the
+          collision radar's lines ──────────────────────────────────────── */}
+      <Section title="Ready to commit?">
+        <div data-tour="review-companion-verdict" className={`text-[12.5px] leading-[1.5] ${verdict.tone}`}>{verdict.text}</div>
         <SecretVerdict preview={staged > 0 && conflicted === 0 ? secret : null} onJump={onJump} />
         <CollisionVerdict workspaceId={workspaceId} />
-      </div>
+      </Section>
 
       {/* ── Comments for the agent (#956) ───────────────────────── */}
       <CommentTray workspaceId={workspaceId} workspacePath={workspacePath} onJump={onJump} />
@@ -137,7 +141,7 @@ export function CollisionVerdict({ workspaceId }: { workspaceId: string }) {
               type="button"
               onClick={() => useWorkspaceStore.getState().select(view.top.otherId)}
               title={`Open ${view.top.otherName}`}
-              className="font-serif text-octo-ivory underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-brass hover:decoration-octo-brass-dim focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className="rounded-control font-medium text-octo-ivory underline decoration-octo-hairline-soft underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:decoration-octo-brass focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
             >
               Open {view.top.otherName}
             </button>
@@ -233,7 +237,7 @@ export function SecretVerdict({
                   type="button"
                   onClick={() => onJump(view.first!.file, view.first!.line)}
                   title={`Jump to ${findingLocation(view.first)}`}
-                  className="font-serif text-octo-ivory underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-brass hover:decoration-octo-brass-dim focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                  className="rounded-control font-medium text-octo-ivory underline decoration-octo-hairline-soft underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:decoration-octo-brass focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
                 >
                   Show it
                 </button>
@@ -309,16 +313,16 @@ function Provenance({
   return (
     <Section title="How this change was built">
       {edits === null ? (
-        <div className="flex items-center gap-2 text-[11px] text-octo-sage">
+        <div className="flex items-center gap-2 text-[12.5px] text-octo-sage">
           <Loader2 size={12} className="animate-spin" /> Tracing edits…
         </div>
       ) : turns.length === 0 ? (
-        <p className="text-[11px] leading-[1.5] text-octo-mute">
+        <p className="text-[12.5px] leading-[1.5] text-octo-mute">
           No agent edits tracked for these files — likely hand-written (or made before edit tracking).
         </p>
       ) : (
         <div className="space-y-1.5">
-          <p className="text-[11px] leading-[1.5] text-octo-sage">
+          <p className="text-[12.5px] leading-[1.5] text-octo-sage">
             Shaped by{" "}
             <span className="text-octo-ivory">{turns.length} agent turn{turns.length !== 1 ? "s" : ""}</span>{" "}
             across {touched} file{touched !== 1 ? "s" : ""}.
@@ -358,10 +362,10 @@ function ProvenanceTurn({ turn, onJump }: { turn: Turn; onJump?: (file: string, 
         className="flex w-full items-center gap-1.5 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
       >
         <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-octo-brass" />
-        <span className="font-mono text-[10px] text-octo-sage">
+        <span className="font-mono text-[10.5px] text-octo-sage">
           {turn.latest ? formatRelTime(turn.latest) : "edit"}
         </span>
-        <span className="font-mono text-[10px] text-octo-mute">
+        <span className="font-mono text-[10.5px] text-octo-mute">
           · {turn.files.length} file{turn.files.length !== 1 ? "s" : ""}
         </span>
         <ChevronDown
@@ -379,33 +383,31 @@ function ProvenanceTurn({ turn, onJump }: { turn: Turn; onJump?: (file: string, 
           {/* File chips — click to jump to the file in the diff. */}
           <div className="mb-1 flex flex-wrap gap-1">
             {turn.files.map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => onJump?.(f, null)}
-                title={`Jump to ${f}`}
-                className="max-w-full truncate rounded-sm px-1.5 py-px font-mono text-[9px] text-octo-brass transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                style={{ border: "1px solid var(--brass-dim)" }}
-              >
-                {f.split("/").pop()}
-              </button>
+              // A chip (spec §3.9): data, mono 11 on `panel-2`, no border.
+              // The chip is a flex box, so the ellipsis lives on its text: a
+              // min-w-0 block that can shrink. The title carries the full path.
+              <Chip key={f} onClick={() => onJump?.(f, null)} title={`Jump to ${f}`}>
+                <span data-testid="provenance-chip-name" className="block min-w-0 truncate">
+                  {f.split("/").pop()}
+                </span>
+              </Chip>
             ))}
           </div>
           {loading ? (
-            <div className="flex items-center gap-2 text-[10px] text-octo-mute">
+            <div className="flex items-center gap-2 text-[11px] text-octo-mute">
               <Loader2 size={11} className="animate-spin" /> Loading turn…
             </div>
           ) : msg ? (
             <>
               {msg.model && (
-                <div className="font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute">{msg.model}</div>
+                <div className="font-mono text-[10.5px] text-octo-mute">{msg.model}</div>
               )}
-              <p className="mt-0.5 max-h-24 overflow-y-auto whitespace-pre-wrap text-[11px] leading-[1.5] text-octo-sage">
+              <p className="mt-0.5 max-h-24 overflow-y-auto whitespace-pre-wrap text-[12.5px] leading-[1.5] text-octo-sage">
                 {msg.content.length > 360 ? msg.content.slice(0, 360) + "…" : msg.content}
               </p>
             </>
           ) : (
-            <p className="text-[10px] text-octo-mute">No message linked to this turn.</p>
+            <p className="text-[12px] text-octo-mute">No message linked to this turn.</p>
           )}
         </div>
       </div>
@@ -459,15 +461,15 @@ function BranchPublish({
       : { text: `${ahead > 0 ? `↑${ahead} ahead` : ""}${ahead > 0 && behind > 0 ? " · " : ""}${behind > 0 ? `↓${behind} behind` : ""}`, tone: "text-octo-sage" };
 
   return (
-    <Section title="Branch & publish" border={false}>
-      <div className="flex items-center gap-1.5 font-mono text-[11px]">
+    <Section title="Branch & publish">
+      <div className="flex items-center gap-1.5 font-mono text-[11.5px]">
         <GitBranch size={12} className="shrink-0 text-octo-mute" aria-hidden />
         <span className={`octo-tabular ${sync.tone}`} title={"title" in sync ? sync.title : undefined}>{sync.text}</span>
       </div>
       {sinceBase && (
         <div
           data-tour="review-companion-ahead"
-          className="octo-fade-in mt-1.5 flex items-center gap-1.5 font-mono text-[11px] text-octo-sage"
+          className="octo-fade-in mt-1.5 flex items-center gap-1.5 font-mono text-[11.5px] text-octo-sage"
           title={`Commits on this branch since ${baseName(sinceBase.base)}${sinceBase.mergeBase ? ` (merge base ${sinceBase.mergeBase})` : ""}`}
         >
           <GitCompare size={12} className="shrink-0 text-octo-mute" aria-hidden />
@@ -485,10 +487,10 @@ function BranchPublish({
         />
       )}
       {lastCommit && (
-        <div className="mt-1.5 flex items-start gap-1.5 text-[11px] text-octo-sage">
+        <div className="mt-1.5 flex items-start gap-1.5 text-[12.5px] text-octo-sage">
           <GitCommit size={12} className="mt-0.5 shrink-0 text-octo-mute" aria-hidden />
           <span className="min-w-0">
-            <span className="font-mono text-[10px] text-octo-mute">{lastCommit.shortSha}</span>{" "}
+            <span className="font-mono text-[10.5px] text-octo-mute">{lastCommit.shortSha}</span>{" "}
             <span className="text-octo-sage">{lastCommit.subject}</span>
           </span>
         </div>
@@ -526,7 +528,7 @@ export function BranchSecretScan({ workspacePath, base, commits }: { workspacePa
   };
 
   return (
-    <div className="mt-1.5 text-[11px]">
+    <div className="mt-1.5 text-[12.5px]">
       {scan.state === "scanning" ? (
         <div className="octo-fade-in flex items-center gap-1.5 font-mono text-octo-sage">
           <Loader2 size={12} aria-hidden className="shrink-0 animate-spin text-octo-mute" />
@@ -538,9 +540,15 @@ export function BranchSecretScan({ workspacePath, base, commits }: { workspacePa
           data-tour="review-companion-scan-branch"
           onClick={run}
           title={`Check every commit since ${baseName(base)} for possible secrets. Changes nothing.`}
-          className="flex items-center gap-1.5 font-serif text-[12px] text-octo-sage underline decoration-octo-hairline underline-offset-2 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-brass hover:decoration-octo-brass-dim focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          // A Companion link: sage at rest, ivory under the pointer, its
+          // icon turning brass (the same tokens and timing as CompanionLink).
+          className="group/scan flex min-h-[26px] items-center gap-1.5 rounded-control text-[12.5px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
         >
-          <ShieldCheck size={12} aria-hidden className="shrink-0 text-octo-mute" />
+          <ShieldCheck
+            size={12}
+            aria-hidden
+            className="shrink-0 text-octo-mute transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover/scan:text-octo-brass"
+          />
           {scan.state === "idle" ? "Scan this branch's commits" : "Scan again"}
         </button>
       )}
@@ -570,7 +578,7 @@ function BranchScanResult({ result, commits }: { result: SecretPreview; commits:
         <>
           <ul aria-label="Found in this branch's commits" className="mt-1 space-y-0.5 pl-[18px]">
             {shown.map((f, i) => (
-              <li key={`${f.file}:${f.line ?? 0}:${f.rule}:${i}`} className="flex min-w-0 items-baseline gap-2 font-mono text-[10px]">
+              <li key={`${f.file}:${f.line ?? 0}:${f.rule}:${i}`} className="flex min-w-0 items-baseline gap-2 font-mono text-[10.5px]">
                 <span className="shrink-0 text-octo-sage">{f.kind}</span>
                 <span className="min-w-0 truncate text-octo-mute" title={findingLocation(f)}>{findingLocation(f)}</span>
                 {f.preview && (
@@ -578,7 +586,7 @@ function BranchScanResult({ result, commits }: { result: SecretPreview; commits:
                 )}
               </li>
             ))}
-            {more > 0 && <li className="font-mono text-[10px] text-octo-mute">and {more} more</li>}
+            {more > 0 && <li className="font-mono text-[10.5px] text-octo-mute">and {more} more</li>}
           </ul>
           {result.partial && <p className="mt-1 pl-[18px] text-octo-mute">{PARTIAL_NOTE}</p>}
           <p className="mt-1 pl-[18px] leading-snug text-octo-mute">
@@ -592,24 +600,15 @@ function BranchScanResult({ result, commits }: { result: SecretPreview; commits:
 
 // ─── Section shell ────────────────────────────────────────────────
 
-function Section({
-  title,
-  children,
-  border = true,
-}: {
-  title: string;
-  children: React.ReactNode;
-  border?: boolean;
-}) {
+/** A Review section on the Companion's one grammar (spec §3.5): a sans
+ *  12.5/600 title, the body under it, 22px of space after it, no rule. */
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className={border ? "border-b border-octo-hairline" : ""}>
-      <div className="flex h-9 items-center px-4">
-        <h3 className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-          {title === "How this change was built" && <Sparkles size={11} aria-hidden />}
-          {title}
-        </h3>
+    <section className={SECTION_SPACE}>
+      <div className={SECTION_HEAD}>
+        <h3 className={SECTION_TITLE}>{title}</h3>
       </div>
-      <div className="px-4 pb-3">{children}</div>
+      <div className="px-3.5">{children}</div>
     </section>
   );
 }

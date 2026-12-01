@@ -30,12 +30,22 @@ describe("CompanionRuns hub", () => {
     expect(useRunsStore.getState().getViewedRunId("w1")).toBe("rDone");
   });
 
-  it("renders a standard eyebrow bar with a plain Runs label (no count)", () => {
+  it("titles the section in sans 12.5/600 with the count in mono at its right, and raises the viewed run", () => {
     render(<CompanionRuns workspaceId="w1" />);
-    const eyebrow = screen.getByText("Runs");
-    expect(eyebrow.className).toContain("tracking-[0.3em]");
-    expect(eyebrow.className).toContain("text-octo-brass");
-    expect(screen.queryByText(/· 2/)).not.toBeInTheDocument();
+    const title = screen.getByText("Runs");
+    expect(title).toHaveClass("text-[12.5px]", "font-semibold", "text-octo-ivory");
+    expect(title.className).not.toMatch(/tracking|uppercase|brass|font-mono/);
+    const count = title.parentElement!.querySelector(".font-mono");
+    expect(count).toHaveTextContent("2");
+    // The viewed run is the list's raised card; the past one keeps the
+    // depth-of-field optic. No brass edge, no brass wash.
+    const viewed = screen.getByText("task rRun").closest("button")!;
+    expect(viewed).toHaveAttribute("aria-current", "true");
+    expect(viewed).toHaveClass("bg-octo-panel", "shadow-[var(--lift-soft)]");
+    expect(viewed.className).not.toMatch(/brass-ghost|border-l|border-octo-brass/);
+    const past = screen.getByText("task rDone").closest("button")!;
+    expect(past).toHaveClass("opacity-45", "hover:opacity-85");
+    expect(screen.getByTestId("companion-runs")).toHaveClass("pb-[22px]");
   });
 
   it("the new-run icon button selects the launcher (null)", () => {

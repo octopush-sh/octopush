@@ -60,6 +60,7 @@ import { ToastContainer, pushToast } from "./components/Toasts";
 import { UpgradeSheet } from "./components/UpgradeSheet";
 import { HistorySheet } from "./components/HistorySheet";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { CompanionDock } from "./components/CompanionDock";
 import { useHistoryStore } from "./stores/historyStore";
 import { useUpgradeStore } from "./stores/upgradeStore";
 import { useWhatsNewStore } from "./stores/whatsNewStore";
@@ -378,10 +379,9 @@ function App() {
   const COMPANION_DEFAULT_WIDTH = 312;
   const COMPANION_MIN_WIDTH = 280;
   const COMPANION_MAX_WIDTH = 600;
-  // Collapsed, the companion shrinks to a slim strip (like the rail) carrying
-  // only the expand control — trading panel content for canvas room. Mode
-  // switching is unaffected: the band above the canvas is always on screen.
-  const COMPANION_COLLAPSED_WIDTH = 56;
+  // Folded, the Companion takes no width at all (Atelier, refined, #1352): its
+  // toggle is in the window bar, so no strip is left standing for it.
+  const COMPANION_COLLAPSED_WIDTH = 0;
   const [isCompanionCollapsed, setIsCompanionCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("companionCollapsed") === "1";
@@ -919,7 +919,7 @@ function App() {
     (activeWorkspaceId && modePerWorkspace[activeWorkspaceId]) || defaultMode;
 
   // ── Companion fold ───────────────────────────────────────────────
-  // While Run shows more than one pane the Companion folds to its strip;
+  // While Run shows more than one pane the Companion folds away;
   // ⌘\ brings it back over the panes (hooks/useCompanionFold).
   const runPaneCount = useTerminalLayoutStore((s) =>
     activeWorkspaceId ? (s.runByWs[activeWorkspaceId]?.slots.length ?? 1) : 1,
@@ -939,8 +939,9 @@ function App() {
   const panesFold = (activeMode === "run" && runPaneCount > 1) || (activeMode === "talk" && talkSeatOpen);
   const companionFold = useCompanionFold(panesFold, isCompanionCollapsed, setIsCompanionCollapsed);
   const companionCollapsed = companionFold.collapsed;
-  // A mode switch that glides the Companion to or from its strip holds every
-  // PTY's size until the glide ends: one resize per visible session.
+  // A mode switch that glides the Companion away or back (it folds to no width
+  // since #1352) holds every PTY's size until the glide ends: one resize per
+  // visible session.
   const companionStrip = isCompanionCollapsed || panesFold;
   const companionRef = useRef<HTMLDivElement>(null);
   const onCompanionGlideEnd = useFoldSettle(activeMode, companionStrip, {
@@ -2623,6 +2624,7 @@ function App() {
         onOpenMissionControl={() => setMissionControlOpen(true)}
         onToggleScratchpad={toggleScratchpad}
         companionOpen={!companionFold.collapsed}
+        companionFoldedForPanes={companionFold.folded}
         onToggleCompanion={toggleCompanion}
       />
       <div className="flex min-h-0 flex-1">
@@ -3011,45 +3013,25 @@ function App() {
 
       {/* RIGHT RAIL — the Companion, always mounted. When there's no active
           workspace the panel just shows empty/default data; the structure is
-          preserved. It is a SIBLING of the WorkspaceRail, not a child of
-          <main>: full height between the window bar and the status bar, flush
-          to the window's right edge, carrying a single `border-l` hairline —
-          the mirror of the rail's `border-r`. The mode switcher and the
-          Companion's toggle live in the window bar. Resizable via the 4px handle on the left
-          edge: drag to widen/narrow, double-click to reset to default. */}
-      <div
+          preserved. The mode switcher and the Companion's toggle live in the
+          window bar. The dock (`CompanionDock`) holds its place, its resize
+          handle, its fold to no width and its float over split panes. */}
+      <CompanionDock
         ref={companionRef}
-        className="relative flex shrink-0 flex-col transition-all duration-[220ms]"
-        style={{
-          width: companionStrip ? COMPANION_COLLAPSED_WIDTH : companionWidth,
-        }}
-        onTransitionEnd={onCompanionGlideEnd}
+        folded={companionFold.collapsed}
+        width={companionStrip ? COMPANION_COLLAPSED_WIDTH : companionWidth}
+        over={companionFold.over}
+        floatWidth={companionWidth}
+        resizable={!isCompanionCollapsed && !panesFold}
+        resizing={companionResizing}
+        onResizeStart={startCompanionResize}
+        onResetWidth={resetCompanionWidth}
+        onGlideEnd={onCompanionGlideEnd}
       >
-          {/* The resize handle only makes sense when expanded in place. */}
-          {!isCompanionCollapsed && !panesFold && (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize Companion"
-              title="Drag to resize · Double-click to reset"
-              onMouseDown={startCompanionResize}
-              onDoubleClick={resetCompanionWidth}
-              className={`absolute left-0 top-0 bottom-0 z-10 w-[4px] cursor-col-resize transition-colors hover:bg-octo-brass ${
-                companionResizing ? "bg-octo-brass" : "bg-transparent"
-              }`}
-            />
-          )}
-          {/* Brought back while the panes are split, it floats over them
-              from the strip's edge instead of taking their width. */}
-          <div
-            className={
-              companionFold.over
-                ? "octo-fade-in absolute inset-y-0 right-0 z-30 flex flex-col shadow-2xl"
-                : "flex min-h-0 flex-1 flex-col"
-            }
-            style={companionFold.over ? { width: companionWidth } : undefined}
-          >
-          <ErrorBoundary surface="Companion" resetKey={activeWorkspaceId} compact={companionFold.collapsed}>
+          {/* No compact form: folded, the Companion takes no width and its
+              dock clips and goes inert, so an error card from before the fold
+              can neither spill into the canvas nor take focus (#1352). */}
+          <ErrorBoundary surface="Companion" resetKey={activeWorkspaceId}>
           <Companion
             mode={activeMode}
             workspaceId={activeWorkspaceId}
@@ -3071,16 +3053,13 @@ function App() {
             onJumpToFile={handleJumpToFile}
             onOpenReview={() => setMode("review")}
             collapsed={companionFold.collapsed}
-            foldedForPanes={companionFold.folded}
-            onToggleCollapsed={toggleCompanion}
             onOpenLogbook={() => setLogbookOpen(true)}
             onMakeProject={
               sketchbookPath && activeProject?.path === sketchbookPath ? handleMakeProject : undefined
             }
         />
           </ErrorBoundary>
-          </div>
-      </div>
+      </CompanionDock>
       </div>
       <PerfMonitorBar
         workspacePath={activeWorkspace?.worktreePath ?? project?.path}

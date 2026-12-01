@@ -15,6 +15,8 @@ import { formatUsd } from "../lib/cost";
 import { buildJournalItems } from "./direct/JournalItems";
 import { findCrewAgent, type CrewAgent } from "./chat/CrewCard";
 import { ChatMarkdown } from "./chat/ChatMarkdown";
+import { buttonClass } from "./controls/Button";
+import { COMPANION_ICON_BTN, SECTION_TITLE } from "../lib/companionStyles";
 
 /** The turn budgets a continuation can be given; `null` = no limit, the
  *  default — the run takes the turns the work needs, like a fresh one. */
@@ -111,24 +113,23 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
 
   return (
     <section data-testid="crew-journal" className="octo-fade-in flex min-h-0 flex-1 flex-col">
-      {/* Eyebrow bar — the same 36px rule every Companion section hangs on;
-          the back control returns to the conversation sections. */}
-      <div className="flex h-9 shrink-0 items-center gap-1 pl-2 pr-3">
+      {/* The title line every Companion section has (Atelier, refined,
+          #1352): a sans title, its status in mono at the right; the back
+          control returns to the conversation sections. */}
+      <div className="flex min-h-8 shrink-0 items-center gap-1 pl-2 pr-3.5">
         <button
           type="button"
           onClick={() => focusCrewAgent(workspaceId, null)}
           aria-label="Close the crew journal"
           title="Back to the conversation"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          className={COMPANION_ICON_BTN}
         >
-          <ChevronLeft size={13} />
+          <ChevronLeft size={14} aria-hidden />
         </button>
-        <h3 className="min-w-0 flex-1 truncate font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-          Crew journal
-        </h3>
+        <h3 className={`flex-1 ${SECTION_TITLE}`}>Crew journal</h3>
         <span
           data-testid="crew-journal-status"
-          className={`octo-tabular shrink-0 font-mono text-[9px] uppercase tracking-[0.15em] ${
+          className={`octo-tabular shrink-0 font-mono text-[10.5px] ${
             statusWord === "running" || continuing
               ? "text-octo-brass"
               : agent.status === "failed" && statusWord !== "stopped"
@@ -140,14 +141,14 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
         </span>
       </div>
 
-      <div className="min-h-0 flex-1 px-4 pb-3 pt-1">
+      <div className="min-h-0 flex-1 px-3.5 pb-[22px] pt-1">
         <div className="flex items-center gap-2">
           <span title={agent.subagentType ?? "sub-agent"} className="shrink-0 text-octo-sage">
             <RoleIcon size={12} strokeWidth={1.75} />
           </span>
-          <div className="min-w-0 flex-1 truncate font-serif text-[14px] text-octo-ivory">{agent.description}</div>
+          <div className="min-w-0 flex-1 truncate text-[13px] font-medium text-octo-ivory">{agent.description}</div>
         </div>
-        <div className="octo-tabular mt-1 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute">
+        <div className="octo-tabular mt-1 font-mono text-[10.5px] text-octo-mute">
           {agent.subagentType && `${agent.subagentType} · `}
           {agent.model && `${agent.model} · `}
           {agent.tier && `${agent.tier} · `}
@@ -161,24 +162,23 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
 
         {agent.report != null && agent.report.length > 0 && (
           <>
-            <div className="mt-3 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">report</div>
+            <div className="octo-label mt-4">Report</div>
             <div
               data-testid="crew-report"
-              className="octo-selectable mt-1 max-h-[40vh] overflow-auto rounded-md px-3 py-2 text-[12px] leading-[1.6] text-octo-sage"
-              style={{ background: "var(--color-octo-onyx)" }}
+              className="octo-selectable mt-1.5 max-h-[40vh] overflow-auto rounded-pop bg-octo-panel px-3 py-2 text-[12.5px] leading-[1.6] text-octo-sage"
             >
               <ChatMarkdown text={agent.report} />
             </div>
           </>
         )}
 
-        <div className="mt-3 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
-          work journal · <span className="octo-tabular tracking-normal">{journal.length}</span>
+        <div className="octo-label mt-4">
+          Work journal · <span className="octo-tabular font-mono font-normal tracking-normal">{journal.length}</span>
         </div>
         {journal.length > 0 ? (
           <div className="mt-2 flex flex-col gap-2 text-[12px]">{journal}</div>
         ) : (
-          <div className="mt-2 text-[11px] text-octo-mute">
+          <div className="mt-2 text-[12.5px] text-octo-mute">
             {agent.status === "running" || continuing ? "Waiting for the first entry." : "No journal was kept for this sub-agent."}
           </div>
         )}
@@ -190,17 +190,17 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
       {agent.meta != null && (
         <div
           data-testid="crew-continue"
-          className="sticky bottom-0 shrink-0 border-t border-octo-hairline bg-octo-panel px-4 py-3"
+          className="sticky bottom-0 shrink-0 border-t border-octo-hairline-soft bg-octo-bg px-3.5 py-3"
         >
           {continuing ? (
-            <div className="flex items-center gap-2 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-brass">
-              <span aria-hidden className="h-[6px] w-[6px] animate-pulse rounded-full bg-octo-brass" />
-              continuing
+            <div className="flex items-center gap-2 text-[12.5px] text-octo-sage">
+              <span aria-hidden className="h-[6px] w-[6px] animate-pulse rounded-full bg-octo-brass motion-reduce:animate-none" />
+              Continuing
             </div>
           ) : (
             <>
               {directorMovedOn && (
-                <div data-testid="crew-moved-on" className="mb-2 text-[11px] leading-snug text-octo-mute">
+                <div data-testid="crew-moved-on" className="mb-2 text-[12px] leading-snug text-octo-mute">
                   The director already went on with this report. A continuation updates it for the next turn and may clash with what the director did since.
                 </div>
               )}
@@ -216,17 +216,17 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
                 rows={2}
                 aria-label="Reply to this sub-agent"
                 placeholder={agent.meta.blocked ? "Answer the sub-agent…" : "Reply to this sub-agent…"}
-                className="octo-selectable w-full resize-none rounded-md bg-octo-onyx px-2.5 py-2 text-[12px] leading-[1.5] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute focus-visible:ring-1 focus-visible:ring-octo-brass"
+                className="octo-selectable w-full resize-none rounded-control border border-octo-border-strong bg-octo-panel px-2.5 py-2 text-[12.5px] leading-[1.5] text-octo-ivory outline-none placeholder:text-octo-mute focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
               />
               <div className="mt-2 flex items-center gap-2">
-                <label className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">
-                  turns
+                <label className="flex items-center gap-1.5 text-[12px] text-octo-sage">
+                  Turns
                   <select
                     value={turns === null ? NO_LIMIT_VALUE : turns}
                     onChange={(e) => setTurns(e.target.value === NO_LIMIT_VALUE ? null : Number(e.target.value))}
                     aria-label="More turns to give"
                     title="How many more tool turns the sub-agent may take — no limit lets it run until it finishes"
-                    className="rounded bg-octo-onyx px-1 py-0.5 font-mono text-[10px] tracking-normal text-octo-ivory outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                    className="h-6 rounded-control border border-octo-border-strong bg-octo-panel px-1 font-mono text-[11px] text-octo-ivory outline-none focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
                   >
                     {CONTINUE_TURN_OPTIONS.map((n) => (
                       <option key={n ?? NO_LIMIT_VALUE} value={n ?? NO_LIMIT_VALUE}>
@@ -240,8 +240,8 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
                   onClick={submit}
                   disabled={!canContinue}
                   title="Resume this sub-agent where it left off (⌘↵)"
-                  className="ml-auto rounded-md px-2.5 py-1 font-serif text-[12px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi disabled:opacity-50"
-                  style={{ background: "var(--brass-ghost)" }}
+                  // It sends the reply: the room's ink button (spec §3.8).
+                  className={`ml-auto ${buttonClass("ink", !canContinue)}`}
                 >
                   {continueLabel(agent, hasText, turns)}
                 </button>
@@ -249,7 +249,7 @@ export function CompanionCrewJournal({ workspaceId }: { workspaceId: string }) {
             </>
           )}
           {continueError && (
-            <div role="alert" className="mt-2 text-[11px] leading-snug text-octo-rouge">
+            <div role="alert" className="mt-2 text-[12px] leading-snug text-octo-rouge">
               {continueError}
             </div>
           )}

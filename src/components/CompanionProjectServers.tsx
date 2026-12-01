@@ -61,7 +61,7 @@ export function CompanionProjectServers({ worktreePath, workspaceId }: { worktre
         project servers
       </span>
       {servers.map((s) => (
-        <span key={s.name} className="octo-fade-in flex items-center gap-1 text-[10px]" title={projectServerTitle(s)} data-state={s.state}>
+        <span key={s.name} className="octo-fade-in flex items-center gap-1 text-[11px]" title={projectServerTitle(s)} data-state={s.state}>
           <Server size={10} aria-hidden className={`shrink-0 ${s.state === "approved" ? "text-octo-sage" : "text-octo-mute"}`} />
           <span className={`font-mono ${s.state === "approved" ? "text-octo-ivory" : "text-octo-mute line-through decoration-octo-mute/60"}`}>
             {s.name}
@@ -81,7 +81,7 @@ export function CompanionProjectServers({ worktreePath, workspaceId }: { worktre
         </span>
       ))}
       {error && (
-        <span role="alert" className="octo-fade-in w-full font-mono text-[10px] text-octo-rouge">
+        <span role="alert" className="octo-fade-in w-full font-mono text-[11px] text-octo-rouge">
           {error}
         </span>
       )}
