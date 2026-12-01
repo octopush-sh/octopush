@@ -77,8 +77,10 @@ describe("RunCard", () => {
     expect(within(head).getAllByRole("tab")).toHaveLength(2);
     expect(within(head).getByTestId("session-new")).toBeInTheDocument();
     expect(within(head).getByTestId("session-layout")).toBeInTheDocument();
-    // The layout button sits at the head's right end.
-    expect(within(head).getByTestId("session-layout").className).toContain("ml-auto");
+    // The view's controls sit at the head's right end: the ground toggle,
+    // then the layout button.
+    expect(within(head).getByTestId("session-ground").className).toContain("ml-auto");
+    expect(within(head).getByTestId("session-ground").nextElementSibling).toBe(within(head).getByTestId("session-layout"));
     // The pane's caption is under the head, inside the card.
     const caption = screen.getByTestId("run-pane-caption-0");
     expect(head.contains(caption)).toBe(false);

@@ -17,8 +17,10 @@ import {
   mixHex,
   rgbToHex,
 } from "./contrast";
-import { tokens, vellumInks } from "./tokens";
+import { stateInks, terminalGroundInks, tokens, vellumInks } from "./tokens";
 import { SYNTAX_KINDS } from "./syntaxPalette";
+import { OTHER_GROUND_INK_TARGET, otherGroundPalette } from "./xtermTheme";
+import themeRs from "../../src-tauri/src/theme.rs?raw";
 
 /** Every built-in theme, mirroring src-tauri/src/theme.rs · builtin_themes().
  *  Kept here so the search-match guarantee is asserted against the real
@@ -477,5 +479,109 @@ describe("vellum, the light theme", () => {
     expect(luminance(hexToRgb(VELLUM.inks.accentDim)!)).toBeLessThan(
       luminance(hexToRgb(VELLUM.inks.accent)!),
     );
+  });
+});
+
+describe("the terminal's ANSI inks on both grounds (Atelier, refined, #1352, spec §3.11)", () => {
+  // Every built-in theme, read from theme.rs itself, all fifteen fields.
+  const camel = (k: string) => k.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
+  const themes = [...themeRs.matchAll(/^\s*name: "([a-z-]+)"\.into\(\),/gm)].map((m) => {
+    const start = themeRs.indexOf(`name: "${m[1]}".into(),`);
+    const block = themeRs.slice(start, themeRs.indexOf("},", start));
+    const t: Record<string, string> = { name: m[1] };
+    for (const f of block.matchAll(/^\s*([a-z_0-9]+): "(#[0-9a-fA-F]{6})"\.into\(\),/gm)) t[camel(f[1])] = f[2];
+    return t;
+  });
+  // theme.rs's own exemption: Solarized's palette can't clear AA by design.
+  const NOT_AA_CAPABLE = ["solarized-dark"];
+  const ratio = (a: string, b: string) => contrastRatio(hexToRgb(a)!, hexToRgb(b)!);
+  const ANSI = ["red", "green", "yellow", "blue", "magenta", "dim", "faint"] as const;
+
+  it("reads all eight built-in themes", () => {
+    expect(themes.map((t) => t.name)).toEqual([
+      "atelier", "vellum", "mossbank", "porcelain-indigo", "ember", "dark", "midnight", "solarized-dark",
+    ]);
+  });
+
+  it("clears AA for every ANSI ink on the theme's own ground", () => {
+    // What getXtermTheme("theme") paints: the theme's inks on terminal_bg,
+    // with the state hues for its side (themeStore.stateInks).
+    for (const t of themes) {
+      if (NOT_AA_CAPABLE.includes(t.name)) continue;
+      const st = stateInks(isDarkBackground(t.terminalBg));
+      const inks = {
+        foreground: t.text, red: t.danger, green: t.success, yellow: t.warning,
+        blue: st.stateBlue, magenta: st.statePurple, white: t.textDim, brightBlack: t.textMuted,
+      };
+      for (const [k, ink] of Object.entries(inks)) {
+        expect(ratio(ink, t.terminalBg), `${t.name} ${k} on its own ground`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it("clears AA for every ANSI ink on the other ground, and the cursor 3:1", () => {
+    for (const t of themes) {
+      const p = otherGroundPalette(t.text, t.bg);
+      expect(p.background, t.name).toBe(t.text);
+      expect(p.foreground, t.name).toBe(t.bg);
+      // The text pair is the theme's strongest, Solarized's included (4.75:1).
+      expect(ratio(p.foreground, p.background), `${t.name} foreground`).toBeGreaterThanOrEqual(4.5);
+      if (!NOT_AA_CAPABLE.includes(t.name)) expect(p.target, t.name).toBe(OTHER_GROUND_INK_TARGET);
+      for (const k of ANSI) {
+        expect(ratio(p[k], p.background), `${t.name} ${k} on the other ground`).toBeGreaterThanOrEqual(p.target);
+      }
+      expect(ratio(p.cursor, p.background), `${t.name} cursor`).toBeGreaterThanOrEqual(3);
+      // Selection and the scrollbar are washes that still read as the ground.
+      expect(ratio(p.foreground, p.selection), `${t.name} text on a selection`).toBeGreaterThan(ratio(p.foreground, p.background) / 2);
+    }
+  });
+
+  it("starts from the opposite ground's solved set, and moves an ink only as far as it must", () => {
+    const byName = (n: string) => themes.find((t) => t.name === n)!;
+    // Atelier's ivory is close to Vellum's own ground: Vellum's inks already
+    // clear AA there, so they are used as they are.
+    const atelier = byName("atelier");
+    const onIvory = otherGroundPalette(atelier.text, atelier.bg);
+    for (const k of ANSI) expect(onIvory[k], k).toBe(terminalGroundInks.light[k]);
+    // Vellum's other ground is dark: the Onyx set, lifted where it must be.
+    const vellum = byName("vellum");
+    const onUmber = otherGroundPalette(vellum.text, vellum.bg);
+    expect(onUmber.red).toBe(terminalGroundInks.dark.red);
+    expect(ratio(terminalGroundInks.dark.faint, vellum.text)).toBeLessThan(4.5);
+    expect(onUmber.faint).not.toBe(terminalGroundInks.dark.faint);
+    // Midnight's grey text is darker: an ink that fails there is darkened,
+    // but no further than the step that clears AA; one that clears it stays.
+    const midnight = byName("midnight");
+    const onGrey = otherGroundPalette(midnight.text, midnight.bg);
+    let moved = 0;
+    for (const k of ANSI) {
+      const base = terminalGroundInks.light[k];
+      if (ratio(base, midnight.text) >= 4.5) {
+        expect(onGrey[k], k).toBe(base);
+      } else {
+        moved++;
+        expect(onGrey[k], k).not.toBe(base);
+        expect(ratio(onGrey[k], midnight.text), k).toBeLessThan(5.2);
+      }
+    }
+    expect(moved).toBeGreaterThanOrEqual(4);
+  });
+
+  it("keeps the five hues apart on the other ground in every theme", () => {
+    for (const t of themes) {
+      const p = otherGroundPalette(t.text, t.bg);
+      const hues = [p.red, p.green, p.yellow, p.blue, p.magenta];
+      expect(new Set(hues).size, t.name).toBe(5);
+      // None collapses into the ink itself.
+      for (const h of hues) expect(h, t.name).not.toBe(p.foreground);
+    }
+  });
+
+  it("solves Solarized, the one theme exempt from AA, to 3:1 so its hues survive", () => {
+    const sol = themes.find((t) => t.name === "solarized-dark")!;
+    const p = otherGroundPalette(sol.text, sol.bg);
+    expect(p.target).toBe(3);
+    // At 4.5:1 every hue would have to sit within a step of the ink.
+    for (const k of ANSI) expect(ratio(p[k], p.background), k).toBeLessThan(ratio(p.foreground, p.background));
   });
 });

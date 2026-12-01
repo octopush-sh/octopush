@@ -27,6 +27,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
 - *PR 6, Run:* the canvas is one terminal card (§8 "Run mode — the terminal card"): the session line in its 38px `panel` head (cells carry names while four or fewer fit), the panes and their captions on the theme's terminal ground in its body, the card's corners kept by the panes' slots; the empty state with an ink **Open terminal**; the spawn failure with a rouge label and a ghost **Try the shell again**.
+- *PR 6b, the terminal ground:* a Moon/Sun toggle in the Run card's head and a **Terminal ground** row in Settings › Appearance put every session's terminal on the theme's other ground, with an ANSI ink set solved for it in every theme (§1, `otherGroundPalette`).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -53,13 +54,14 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 --color-octo-hairline-soft:   #2a2419; /* a card's own edge, dividers inside a card, lines between chrome regions */
 --color-octo-ink-fill:        #f4ecdb; /* the ink button's ground = the theme's text */
 --color-octo-ink-on:          #0c0a08; /* the ink button's label = the theme's bg */
---color-octo-terminal-alt-bg: #f4ecdb; /* the terminal's other ground (the Run PR) */
---color-octo-terminal-alt-fg: #0c0a08;
+--color-octo-terminal-alt-bg: #f4ecdb; /* the terminal's other ground: the theme's text */
+--color-octo-terminal-alt-fg: #0c0a08; /* its ink: the theme's bg */
 ```
 
 **Derived, never stored (Atelier, refined, #1352).** Every new value comes from the 15 `ThemeConfig` fields (`deriveRefinedTokens` in `stores/themeStore.ts`), so a hand-written `theme.json` keeps working; `styles.css` holds atelier's answers for first paint, held to the derivation by `styles_css_first_paint_matches_atelier` (theme.rs) and `themeStore.test.ts`, which also checks every built-in theme against the spec's table.
 - `--color-octo-hairline-soft`: the theme's `border` where `contrast(border, panel) ≤ 1.4` (`HAIRLINE_SOFT_MAX_STEP`), else the half-way mix of `border` and `panel`. So it equals the hairline in atelier, mossbank, porcelain-indigo, ember, dark and midnight, and softens Vellum's (`#e2d8c1`) and Solarized's (`#30525c`). **Decorative only:** never a control's resting edge (inputs, trays and switches keep `border-strong`); the drift gate holds that. `border` itself stays for popovers, sheets and the terminal card.
 - `--color-octo-ink-fill` / `--color-octo-ink-on`: `text` / `bg`. 12.3–16.8:1, and 4.75:1 on Solarized (`contrast.test.ts`). Nothing but `text-octo-ink-on` ever sits on `bg-octo-ink-fill` (drift gate).
+- `--color-octo-terminal-alt-bg` / `-alt-fg`: `text` / `bg`, the terminal's other ground (PR 6b, the terminal ground toggle). A theme's own accent and muted inks fail on that ground, so xterm takes the **other-ground ink set** there (`lib/xtermTheme.ts` · `otherGroundPalette`). Each ANSI colour starts from the opposite ground's solved set (`tokens.terminalGroundInks`: Vellum's on a light ground, the Onyx set on a dark one) and is moved toward the ink only as far as it takes to clear 4.5:1 on that theme's ground. The cursor is held to 3:1, and selection and scrollbar are washes of the ink over the ground. Solarized, whose own text pair is under 7:1 and which is already exempt from AA, is solved to 3:1 so its hues survive. `contrast.test.ts` holds both grounds in all eight themes.
 - `--lift-float`: `0 18px 48px -18px`, black at 60% on a dark ground, the theme's text at 35% on a light one. What floats: popovers, menus, sheets (`LIFTED_GROUND`).
 - `--scrim`: the theme's `bg` at 55% on a dark ground, its text at 28% on a light one. A sheet's backdrop (`.octo-scrim`), under a 6px blur that is drawn only with `prefers-reduced-motion: no-preference`, so it drops under reduced motion. The blur is unmeasured in a real WebKit build. A follow-up (#1355) will read macOS "Reduce transparency" (`accessibilityDisplayShouldReduceTransparency`) into an attribute on the root element, because WKWebView doesn't support `prefers-reduced-transparency`.
 - `--bar-h: 44px` · `--status-h: 24px`: the window bar and the status bar. `--bar-left-floor`: the narrowest the bar's left track goes, measured by the bar (`lib/barFloor.ts`; the 420px in `:root` is only the fallback before that). `--bar-fact-min: 32px`: the branch fact's icon box. `--bar-project-max: 168px`: the most the project takes in the bar (static; `bars` in `tokens.ts`).
@@ -1053,9 +1055,18 @@ is where you act, the Companion says what surrounds it (principle 1).
   keeps the stronger hairline, like popovers and sheets; other cards take
   `hairline-soft`), `--lift-soft`, on `terminal-bg`. `RunCard.tsx`.
 - **The head** (38px, `panel`, a `hairline-soft` line under it) is the session
-  line: cells and `+` from the left, the view's controls (the layout button;
-  the terminal ground toggle in PR 6b) at the right end. Controls are the 28px
+  line: cells and `+` from the left, the view's controls (the terminal ground
+  toggle, then the layout button) at the right end. Controls are the 28px
   icon button; cells are 26px.
+- **The terminal ground** (PR 6b). Off (the default), xterm sits on the
+  theme's `terminal_bg`. On, every session's terminal takes the other ground:
+  the theme's text as the ground, its background as the ink, and the
+  other-ground ink set (§1). It changes xterm alone: the head, the captions
+  and the card stay on the theme. The toggle is a `Moon` or `Sun` icon button
+  showing the ground the terminals are on now ("Terminal ground: switch to the
+  other one", `aria-pressed` while on). The same choice is in Settings ›
+  Appearance. A switch replays the pane's `.octo-fade-in` in place, so the new
+  ground fades in rather than flips, and the terminal never remounts.
 - **The body** is the panes, each under its 32px caption. Captions sit on the
   theme's terminal ground over a `hairline-soft` line, so a caption reads as
   the top of its pane rather than as more chrome; panes split by

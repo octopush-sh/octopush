@@ -5,9 +5,10 @@
  * hex caption (the swatch is the preview — Minimalism doctrine).
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, within, act } from "@testing-library/react";
 import type { ThemeConfig } from "../../lib/types";
 import { useThemeStore } from "../../stores/themeStore";
+import { useTerminalPrefs } from "../../stores/terminalPrefsStore";
 import { AppearancePane } from "./AppearancePane";
 
 function theme(name: string, accent: string): ThemeConfig {
@@ -32,6 +33,7 @@ const applyMock = vi.fn().mockResolvedValue(undefined);
 beforeEach(() => {
   vi.clearAllMocks();
   useThemeStore.setState({ themes: [ATELIER, VELLUM], theme: ATELIER, apply: applyMock });
+  useTerminalPrefs.setState({ ground: "theme" });
 });
 
 describe("AppearancePane — theme cards", () => {
@@ -83,5 +85,31 @@ describe("AppearancePane — theme cards", () => {
     render(<AppearancePane />);
     expect(screen.queryByText(/accent #/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/#d4a574/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("AppearancePane — the terminal ground (#1352, spec §3.11)", () => {
+  it("offers the theme's ground or the other one, under the themes, following the choice", () => {
+    const { container } = render(<AppearancePane />);
+    const section = container.querySelector('[data-tour="settings-appearance-terminal-ground"]') as HTMLElement;
+    expect(section).not.toBeNull();
+    expect(within(section).getByText("Terminal ground")).toBeInTheDocument();
+    expect(within(section).getByText(/Follow the theme, or always use the other ground/)).toBeInTheDocument();
+    const group = within(section).getByRole("radiogroup", { name: "Terminal ground" });
+    const [themeGround, other] = within(group).getAllByRole("radio");
+    expect(themeGround).toHaveTextContent("Theme");
+    expect(themeGround).toHaveAttribute("aria-checked", "true");
+    expect(other).toHaveTextContent("Other");
+
+    fireEvent.click(other);
+    expect(useTerminalPrefs.getState().ground).toBe("other");
+    expect(other).toHaveAttribute("aria-checked", "true");
+    expect(themeGround).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("is the same choice as the Run card's toggle", () => {
+    render(<AppearancePane />);
+    act(() => useTerminalPrefs.getState().toggleGround());
+    expect(screen.getByRole("radio", { name: "Other" })).toHaveAttribute("aria-checked", "true");
   });
 });

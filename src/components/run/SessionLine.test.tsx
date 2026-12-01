@@ -23,6 +23,8 @@ vi.mock("../../lib/ipc", () => ({ ipc: mockIpc }));
 const { useTerminalsStore } = await import("../../stores/terminalsStore");
 const { useAttentionStore } = await import("../../stores/attentionStore");
 const { useTerminalLayoutStore, evenRatios } = await import("../../stores/terminalLayoutStore");
+const { useTerminalPrefs } = await import("../../stores/terminalPrefsStore");
+const { useThemeStore } = await import("../../stores/themeStore");
 const {
   SessionLine,
   MAX_CELLS,
@@ -35,6 +37,7 @@ const {
   namedLineWidth,
   planLine,
   visibleSessions,
+  groundIsDark,
 } = await import("./SessionLine");
 
 const WS = "ws-line";
@@ -84,6 +87,8 @@ beforeEach(() => {
   useTerminalsStore.setState({ terminalsByWs: {}, activeByWs: {}, setupByTerminal: {} });
   useTerminalLayoutStore.setState({ runByWs: {}, mruByWs: {}, splitByWs: {}, resizing: false });
   useAttentionStore.setState({ flagsByWs: {}, waitsByTerminal: {}, waitingByTerminal: {}, soundEnabled: false });
+  useTerminalPrefs.setState({ ground: "theme" });
+  useThemeStore.setState({ theme: null });
   vi.clearAllMocks();
 });
 
@@ -433,8 +438,8 @@ describe("SessionLine — keyboard", () => {
     render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
     const stops = Array.from(screen.getByTestId("session-line").querySelectorAll<HTMLElement>("[data-line-stop]"));
     expect(stops.filter((el) => el.tabIndex === 0)).toEqual([cell("b")]);
-    // Cells, then +, then the layout button.
-    expect(stops).toHaveLength(5);
+    // Cells, then +, then the ground toggle and the layout button.
+    expect(stops).toHaveLength(6);
   });
 
   it("moves focus with the arrow keys without switching session, through every control", () => {
@@ -447,6 +452,8 @@ describe("SessionLine — keyboard", () => {
     fireEvent.keyDown(cell("b"), { key: "End" });
     expect(document.activeElement).toBe(screen.getByTestId("session-layout"));
     fireEvent.keyDown(screen.getByTestId("session-layout"), { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(screen.getByTestId("session-ground"));
+    fireEvent.keyDown(screen.getByTestId("session-ground"), { key: "ArrowLeft" });
     expect(document.activeElement).toBe(screen.getByTestId("session-new"));
     fireEvent.keyDown(screen.getByTestId("session-new"), { key: "Home" });
     expect(document.activeElement).toBe(cell("a"));
@@ -680,7 +687,7 @@ describe("SessionLine — more sessions than cells", () => {
 
 describe("SessionLine — a narrow band", () => {
   it("folds the cells into one button that opens the switcher; focused cell, + and layout stay", () => {
-    track(200);
+    track(220);
     seed(many(6), ["s3"]);
     const onOpenSwitcher = vi.fn();
     render(<SessionLine workspaceId={WS} onOpenSwitcher={onOpenSwitcher} />);
@@ -722,7 +729,7 @@ describe("SessionLine — a narrow band", () => {
     expect(planLine(lineWidth(7, true), 7, true)).toEqual({ ...full, counter: "more" });
     expect(planLine(lineWidth(6, false) - 1, 6, false)).toEqual({ cells: "focused", counter: "sessions" });
     // Narrower: the button is an icon beside the focused cell, + and layout.
-    for (const width of [140, LINE_FLOOR_PX - 2 * LINE_PAD_PX]) {
+    for (const width of [150, LINE_FLOOR_PX - 2 * LINE_PAD_PX]) {
       expect(planLine(width, 6, false)).toEqual({ cells: "focused", counter: "list" });
     }
     // Narrower than those: the list button alone, which never goes.
@@ -730,10 +737,10 @@ describe("SessionLine — a narrow band", () => {
       expect(planLine(width, 6, false)).toEqual({ cells: "none", counter: "list" });
     }
     // The floor holds the focused rung exactly: the 28px list button, the
-    // 26px cell, the 28px + and layout button, the gaps, and the root's 4px
-    // padding each side (room for the focus ring). The last rung's is one
-    // 28px button and that padding.
-    expect(LINE_FLOOR_PX).toBe(28 + 26 + 28 + 28 + 2 * 3 + 2 * 4);
+    // 26px cell, the 28px +, ground toggle and layout button, the gaps, and
+    // the root's 4px padding each side (room for the focus ring). The last
+    // rung's is one 28px button and that padding.
+    expect(LINE_FLOOR_PX).toBe(28 + 26 + 28 + 28 + 28 + 2 * 4 + 2 * 4);
     expect(LINE_LAST_PX).toBe(28 + 2 * 4);
   });
 
@@ -822,13 +829,70 @@ describe("SessionLine — a narrow band", () => {
   });
 
   it("names the icon-only sessions button", () => {
-    track(142);
+    track(160);
     seed(many(6));
     render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
     const all = screen.getByTestId("session-more");
     expect(all).toHaveAccessibleName("All 6 sessions");
     expect(all).toHaveAttribute("title", "All 6 sessions · ⌘⌥K");
     expect(all.querySelector("svg")).not.toBeNull();
+  });
+});
+
+describe("SessionLine — the terminal ground toggle (#1352, spec §3.11)", () => {
+  it("sits at the head's right end, before the layout button, named for what it does", () => {
+    seed([{ id: "a", label: "a" }]);
+    render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    const toggle = screen.getByRole("button", { name: "Terminal ground: switch to the other one" });
+    expect(toggle).toBe(screen.getByTestId("session-ground"));
+    expect(toggle).toHaveAttribute("title", "Terminal ground: switch to the other one");
+    expect(toggle).toHaveAttribute("data-tour", "run-terminal-ground");
+    expect(toggle.className).toContain("ml-auto");
+    expect(toggle.nextElementSibling).toBe(screen.getByTestId("session-layout"));
+  });
+
+  it("switches every terminal to the other ground and back, pressed while it is on", () => {
+    seed([{ id: "a", label: "a" }]);
+    render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    const toggle = screen.getByTestId("session-ground");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    expect(useTerminalPrefs.getState().ground).toBe("other");
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(toggle);
+    expect(useTerminalPrefs.getState().ground).toBe("theme");
+  });
+
+  it("shows the ground the terminals are on: a moon on a dark one, a sun on a light one", () => {
+    const atelier = { name: "atelier", terminalBg: "#0c0a08", text: "#f4ecdb" };
+    const vellum = { name: "vellum", terminalBg: "#f2ece0", text: "#2a201a" };
+    useThemeStore.setState({ theme: atelier as never });
+    seed([{ id: "a", label: "a" }]);
+    render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    const icon = () => screen.getByTestId("session-ground").querySelector("svg")!.getAttribute("class");
+    expect(icon()).toContain("lucide-moon");
+    act(() => useTerminalPrefs.getState().toggleGround());
+    expect(icon()).toContain("lucide-sun");
+    // Vellum turns the other way round.
+    act(() => useThemeStore.setState({ theme: vellum as never }));
+    expect(icon()).toContain("lucide-moon");
+    act(() => useTerminalPrefs.getState().toggleGround());
+    expect(icon()).toContain("lucide-sun");
+  });
+
+  it("decides dark or light from the ground in use, atelier's before the theme loads", () => {
+    expect(groundIsDark("theme", null)).toBe(true);
+    expect(groundIsDark("other", null)).toBe(false);
+    expect(groundIsDark("theme", { terminalBg: "#f2ece0", text: "#2a201a" })).toBe(false);
+    expect(groundIsDark("other", { terminalBg: "#f2ece0", text: "#2a201a" })).toBe(true);
+    expect(groundIsDark("other", { terminalBg: "#0d1117", text: "#c9d1d9" })).toBe(false);
+  });
+
+  it("sheds with the layout button on the last rung", () => {
+    track(40);
+    seed(many(3));
+    render(<SessionLine workspaceId={WS} onOpenSwitcher={noop} />);
+    expect(screen.queryByTestId("session-ground")).toBeNull();
   });
 });
 
