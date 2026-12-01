@@ -11,7 +11,9 @@ import { tourId } from "../../lib/tour/ids";
 import type { EpikuConfigView, ProjectInfo } from "../../lib/types";
 import { pushToast } from "../Toasts";
 import { MidTruncate } from "../primitives/MidTruncate";
-import { SectionTitle } from "./shared";
+import { DIALOG_FIELD, DIALOG_LABEL, ROW_HELP, ROW_PAD, ROW_TITLE, SectionTitle, SettingsCard } from "./shared";
+import { FOCUS_RING, buttonClass } from "../controls/Button";
+import { Chip } from "../controls/Chip";
 
 // Sentinel shown in the API-token field when a saved token is loaded; if the
 // user submits without editing the field we substitute the original token so
@@ -49,16 +51,14 @@ export function IssueTrackingSection({ onConfigSaved }: { onConfigSaved?: () => 
   }, []);
 
   return (
-    <div>
-      <SectionTitle>Issue tracking</SectionTitle>
-      <p className="mb-4 text-[12px] leading-[1.55] text-octo-mute">
-        Connect a tracker so Octopush can surface your backlog and the ticket chip, and link each
-        project to it.
-      </p>
+    <section>
+      <SectionTitle help="Connect a tracker so Octopush can surface your backlog and the ticket chip, and link each project to it.">
+        Issue tracking
+      </SectionTitle>
 
-      <div className="grid grid-cols-[190px_1fr] gap-5">
-        {/* Master — tracker list */}
-        <div className="flex flex-col gap-1">
+      <div className="grid grid-cols-[176px_minmax(0,1fr)] items-start gap-4">
+        {/* Master — tracker list, on the room's ground */}
+        <div className="flex flex-col gap-px">
           {TRACKERS.map((t) => (
             <TrackerListItem
               key={t.id}
@@ -83,7 +83,7 @@ export function IssueTrackingSection({ onConfigSaved }: { onConfigSaved?: () => 
           ) : null}
         </div>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -103,29 +103,21 @@ function TrackerListItem({ tracker, active, connected, onSelect, dataTour }: {
       aria-pressed={active}
       data-tour={dataTour}
       title={disabled ? `${tracker.name} — coming soon` : connected ? `${tracker.name} — connected` : undefined}
-      className={`flex items-center gap-2.5 rounded-md px-3 py-2 text-left transition-colors duration-[180ms] ${
-        disabled ? "cursor-default" : ""
+      className={`flex h-8 items-center gap-2.5 rounded-control px-2.5 text-left transition-[color,background-color,box-shadow] duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${FOCUS_RING} ${
+        disabled
+          ? "cursor-default text-octo-mute"
+          : active
+            ? "bg-octo-panel text-octo-ivory shadow-[var(--lift-soft)]"
+            : "text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory"
       }`}
-      style={{
-        background: active ? "var(--brass-ghost)" : "transparent",
-        border: active ? "1px solid var(--brass-dim)" : "1px solid transparent",
-      }}
     >
       <span
         aria-hidden
         className="h-2 w-2 shrink-0 rounded-full"
-        style={{ background: connected ? "var(--color-octo-verdigris)" : "var(--color-octo-hairline)" }}
+        style={{ background: connected ? "var(--color-octo-verdigris)" : "var(--color-octo-border-strong)" }}
       />
-      <span
-        className={`flex-1 truncate font-serif text-[14px] ${
-          disabled ? "text-octo-mute" : active ? "text-octo-brass" : "text-octo-ivory"
-        }`}
-      >
-        {tracker.name}
-      </span>
-      {disabled && (
-        <span className="shrink-0 font-mono text-[8px] uppercase tracking-[0.2em] text-octo-mute">Soon</span>
-      )}
+      <span className="flex-1 truncate text-[13px]">{tracker.name}</span>
+      {disabled && <span className="shrink-0 text-[11.5px] text-octo-mute">Soon</span>}
     </button>
   );
 }
@@ -209,12 +201,13 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
   }
 
   return (
-    <div className="octo-fade-in">
-      <div className="flex items-baseline gap-2.5">
-        <h3 className="font-serif text-[17px] text-octo-ivory">Jira</h3>
-        <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Cloud</span>
+    <SettingsCard className="octo-fade-in">
+     <div className={ROW_PAD}>
+      <div className="flex items-center gap-2.5">
+        <h4 className="text-[13.5px] font-semibold text-octo-ivory">Jira</h4>
+        <Chip>Cloud</Chip>
       </div>
-      <p className="mt-1 text-[12px] leading-[1.55] text-octo-sage">
+      <p className={ROW_HELP}>
         Read-only access for the backlog and ticket chip. The token lives on this machine in
         ~/.octopush/settings.json.
       </p>
@@ -246,12 +239,12 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
               value={apiToken}
               onChange={(e) => setApiToken(e.target.value)}
               placeholder="API token"
-              className={`${inputClass} pr-12`}
+              className={`${inputClass} pr-16`}
             />
             <button
               type="button"
               onClick={() => setShowToken((v) => !v)}
-              className="absolute right-2 top-1/2 -translate-y-1/2 px-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute hover:text-octo-brass"
+              className={SHOW_TOGGLE}
             >
               {showToken ? "Hide" : "Show"}
             </button>
@@ -262,25 +255,24 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
             type="button"
             onClick={handleSave}
             disabled={saving}
-            className="inline-flex min-w-[140px] items-center justify-center gap-1.5 rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition-colors disabled:opacity-50"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+            className={`min-w-[120px] ${buttonClass("ink", saving)}`}
           >
-            {saved && <Check size={13} />}
+            {saved && <Check size={13} aria-hidden />}
             {saved ? "Saved" : saving ? "Saving…" : "Save changes"}
           </button>
         </div>
       </div>
 
+     </div>
+
       {/* Project links */}
-      <div className="mt-6">
-        <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">Project links</div>
-        <p className="mb-3 text-[12px] leading-[1.55] text-octo-sage">
+      <div className={ROW_PAD}>
+        <div className={ROW_TITLE}>Project links</div>
+        <p className={`${ROW_HELP} mb-2.5`}>
           Map each project to its Jira project key. Empty = inferred from the workspace branch.
         </p>
         {projects.length === 0 ? (
-          <div className="rounded-md border border-dashed border-octo-hairline px-3 py-4 text-center font-serif text-[12px] text-octo-mute">
-            No projects opened yet.
-          </div>
+          <p className="text-[12.5px] text-octo-mute">No projects opened yet.</p>
         ) : (
           <div className="space-y-2">
             {projects.map((p, i) => (
@@ -313,9 +305,9 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
                   onClick={() => void saveMapping(p.id)}
                   disabled={mapSaving[p.id]}
                   aria-label={`Save the link for ${p.name}`}
-                  className="inline-flex min-w-[88px] items-center justify-center gap-1.5 rounded-md border border-octo-border-strong px-3 py-2 font-serif text-[12px] text-octo-sage transition-colors hover:text-octo-ivory disabled:opacity-50"
+                  className={`min-w-[96px] ${buttonClass("ghost", !!mapSaving[p.id])}`}
                 >
-                  {mapSaved[p.id] ? <Check size={12} /> : null}
+                  {mapSaved[p.id] ? <Check size={12} aria-hidden /> : null}
                   {mapSaved[p.id] ? "Saved" : mapSaving[p.id] ? "Saving…" : "Save the link"}
                 </button>
               </div>
@@ -323,7 +315,7 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
           </div>
         )}
       </div>
-    </div>
+    </SettingsCard>
   );
 }
 
@@ -406,12 +398,13 @@ function EpikuDetail({ connection, onConfigSaved }: {
   }
 
   return (
-    <div className="octo-fade-in">
-      <div className="flex items-baseline gap-2.5">
-        <h3 className="font-serif text-[17px] text-octo-ivory">Epiku</h3>
-        <span className="font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute">Read-only</span>
+    <SettingsCard className="octo-fade-in">
+     <div className={ROW_PAD}>
+      <div className="flex items-center gap-2.5">
+        <h4 className="text-[13.5px] font-semibold text-octo-ivory">Epiku</h4>
+        <Chip>Read-only</Chip>
       </div>
-      <p className="mt-1 text-[12px] leading-[1.55] text-octo-sage">
+      <p className={ROW_HELP}>
         Octopush reads the project&apos;s stories for the backlog and the ticket chip, and never writes to
         Epiku. Requests carry only the token, the project id and a story or epic id. The token is kept in
         the macOS Keychain.
@@ -444,12 +437,12 @@ function EpikuDetail({ connection, onConfigSaved }: {
               onChange={(e) => setToken(e.target.value)}
               placeholder={config?.hasToken ? "Kept in the Keychain. Leave blank to keep it" : "Epiku token"}
               aria-label="Epiku token"
-              className={`${inputClass} pr-12`}
+              className={`${inputClass} pr-16`}
             />
             <button
               type="button"
               onClick={() => setShowToken((v) => !v)}
-              className="absolute right-2 top-1/2 -translate-y-1/2 px-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute hover:text-octo-brass"
+              className={SHOW_TOGGLE}
             >
               {showToken ? "Hide" : "Show"}
             </button>
@@ -458,7 +451,7 @@ function EpikuDetail({ connection, onConfigSaved }: {
         <div
           data-tour="settings-epiku-status"
           aria-live="polite"
-          className={`min-h-[16px] font-mono text-[10px] ${
+          className={`min-h-[16px] font-mono text-[11px] ${
             status.kind === "connected" ? "text-octo-verdigris" : status.kind === "failed" ? "text-octo-rouge" : "text-octo-mute"
           }`}
         >
@@ -472,8 +465,7 @@ function EpikuDetail({ connection, onConfigSaved }: {
             type="button"
             onClick={handleSave}
             disabled={saving}
-            className="inline-flex min-w-[140px] items-center justify-center gap-1.5 rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition-colors disabled:opacity-50"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
+            className={`min-w-[120px] ${buttonClass("ink", saving)}`}
           >
             {saving ? "Connecting…" : "Save and connect"}
           </button>
@@ -481,27 +473,30 @@ function EpikuDetail({ connection, onConfigSaved }: {
             <button
               type="button"
               onClick={() => void handleForget()}
-              className="octo-fade-in rounded-md border border-octo-border-strong px-3 py-2 font-serif text-[12px] text-octo-sage transition-colors hover:text-octo-ivory"
+              className={`octo-fade-in ${buttonClass("ghost")}`}
             >
               Forget this connection
             </button>
           )}
         </div>
-        <p className="text-[12px] leading-[1.55] text-octo-mute">
+        <p className="text-[12px] leading-[1.5] text-octo-mute">
           A project reads Epiku once you choose it in the project&apos;s menu, under Issue tracking.
         </p>
       </div>
-    </div>
+     </div>
+    </SettingsCard>
   );
 }
 
-const inputClass =
-  "w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass";
+const inputClass = DIALOG_FIELD;
+
+/** A secret field's Show / Hide: sans, sage, ivory on hover. */
+const SHOW_TOGGLE = `absolute right-1.5 top-1/2 -translate-y-1/2 rounded-control px-1.5 py-0.5 text-[12px] font-medium text-octo-sage transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING}`;
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div>
-      <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">{label}</div>
+      <div className={DIALOG_LABEL}>{label}</div>
       {children}
     </div>
   );

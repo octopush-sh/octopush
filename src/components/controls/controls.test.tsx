@@ -11,6 +11,17 @@ import { Chip } from "./Chip";
 
 const classes = (el: Element) => el.className.split(/\s+/);
 
+describe("Chip — strong", () => {
+  it("is sage by default and ivory with strong, with one ink class either way", () => {
+    const { rerender } = render(<Chip testId="c">Free</Chip>);
+    expect(screen.getByTestId("c")).toHaveClass("text-octo-sage");
+    expect(screen.getByTestId("c")).not.toHaveClass("text-octo-ivory");
+    rerender(<Chip testId="c" strong>Pro</Chip>);
+    expect(screen.getByTestId("c")).toHaveClass("text-octo-ivory");
+    expect(screen.getByTestId("c")).not.toHaveClass("text-octo-sage");
+  });
+});
+
 describe("SegmentedControl", () => {
   const opts = [
     { value: "api", label: "API" },

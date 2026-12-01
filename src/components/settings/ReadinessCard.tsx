@@ -215,7 +215,7 @@ function ReadinessRow({
                 onClick={() => void copy(check.command!)}
                 title={copied ? "Copied" : "Copy command"}
                 aria-label={`Copy ${check.command}`}
-                className={`${ICON_BUTTON_CLASS} h-6 w-6`}
+                className={ICON_BUTTON_CLASS}
               >
                 <Copy size={12} aria-hidden />
               </button>
