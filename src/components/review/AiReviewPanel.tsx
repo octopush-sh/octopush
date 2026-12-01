@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { ChevronDown, Loader2, X, Sparkles } from "lucide-react";
+import { ChevronDown, Loader2, X, ScanSearch } from "lucide-react";
+import { Button, IconAction } from "../controls/Button";
 import { useAiReview, diffHash } from "../../stores/aiReviewStore";
 import { AiFindingCard } from "./AiFindingCard";
 import { FadeSwap } from "../primitives/FadeSwap";
@@ -94,70 +95,49 @@ export function AiReviewPanel({
   );
 
   // ── Embedded (Diff drawer) — slim header, body owns the controls ──
+  // Atelier, refined (#1352): the review pass's card over the diff. A label
+  // header with `ScanSearch` (the retired `Sparkles` gave way), the model
+  // picker and one ghost action in the body; sans throughout.
   if (embedded) {
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        <header className="flex h-10 shrink-0 items-center gap-2 border-b border-octo-hairline px-3">
-          <span className="flex items-center gap-1.5 whitespace-nowrap font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-            <Sparkles size={11} aria-hidden /> AI Review
-          </span>
-          {countLabel && (
-            <span className="font-mono text-[9px] text-octo-mute">{countLabel}</span>
-          )}
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close AI review"
-              title="Close AI review"
-              className="ml-auto flex h-6 w-6 items-center justify-center rounded text-octo-mute transition-colors hover:bg-octo-panel-2 hover:text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-            >
-              <X size={14} />
-            </button>
-          )}
+        <header className="flex h-10 shrink-0 items-center gap-2 border-b border-octo-hairline-soft pl-3 pr-1.5">
+          <ScanSearch size={14} aria-hidden className="shrink-0 text-octo-mute" />
+          <span className="octo-label whitespace-nowrap">Review pass</span>
+          {countLabel && <span className="font-mono text-[10.5px] text-octo-mute">{countLabel}</span>}
+          {onClose && <IconAction icon={X} label="Close the review pass" onClick={onClose} className="ml-auto" />}
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 text-[12.5px]">
           {!hasDiff ? (
-            <p className="text-[11px] text-octo-mute">Nothing to review.</p>
+            <p className="m-0 text-octo-mute">Nothing to review.</p>
           ) : (
             <>
               {/* Control row — the picker gets the full drawer width here. */}
               <div className="mb-3 flex items-center justify-between gap-2">
                 <ModelPicker activeModel={model} onSelectModel={(m) => setModel(workspaceId, m)} />
                 {review.status === "done" && (
-                  <button
-                    type="button"
-                    onClick={start}
-                    className="shrink-0 whitespace-nowrap font-mono text-[10px] text-octo-brass transition hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                  >
-                    re-review
-                  </button>
+                  <Button variant="quiet" onClick={start}>
+                    Review again
+                  </Button>
                 )}
               </div>
 
               <FadeSwap swapKey={bodyKey}>
                 {review.status === "running" ? (
-                  <div className="flex items-center gap-2 text-[11px] text-octo-sage">
-                    <Loader2 size={12} className="animate-spin" /> Reading the change…
-                  </div>
+                  <p role="status" className="m-0 text-octo-sage">Reading the change…</p>
                 ) : review.status === "error" ? (
-                  <p className="text-[11px] text-octo-rouge">
-                    {review.error}{" "}
-                    <button onClick={start} className="text-octo-brass focus-visible:ring-1 focus-visible:ring-octo-brass">Retry</button>
-                  </p>
+                  <div className="flex flex-col items-start gap-2">
+                    <p className="m-0 text-octo-rouge">{review.error}</p>
+                    <Button variant="ghost" onClick={start}>Retry</Button>
+                  </div>
                 ) : review.status === "done" ? (
                   renderFindings()
                 ) : (
-                  // Idle — a prominent, ceremonial call to action.
-                  <button
-                    type="button"
-                    onClick={start}
-                    className="flex w-full items-center justify-center gap-2 rounded-md py-2 font-serif text-[13px] text-octo-brass transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                    style={{ border: "1px solid var(--brass-dim)" }}
-                  >
+                  // Idle — the pass's one action.
+                  <Button variant="ghost" icon={ScanSearch} onClick={start} className="w-full">
                     Review this change
-                  </button>
+                  </Button>
                 )}
               </FadeSwap>
             </>

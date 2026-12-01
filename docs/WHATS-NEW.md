@@ -198,13 +198,13 @@ Current anchors:
 | `review-companion-verdict` | Review Companion: the serif readiness verdict ("2 files to review.") | `CompanionReview.tsx` |
 | `review-companion-collision` | Review Companion, under the verdict: "Will conflict with refund-webhooks in 1 file." + "Open refund-webhooks" (only while the workspace overlaps another) | `CompanionReview.tsx` |
 | `review-companion-secret` | Review Companion, under the verdict: "possible secret · GitHub token in src/a.ts:3" + "Show it" (only while the staged diff holds what Commit's secret guard would stop for) | `CompanionReview.tsx` |
-| `review-diff-source` | Review toolbar: the "Working tree" / "Since base · N commits" toggle (only while the workspace has commits since its base) | `ReviewCanvas.tsx` |
+| `review-diff-source` | Review toolbar: the "Working tree" / "Since base · N commits" small segmented control (only while the workspace has commits since its base, or a Talk turn was opened here) | `ReviewCanvas.tsx` |
 | `review-diff-readonly` | Review toolbar: the lock beside that toggle (only in the read-only Since base view) | `ReviewCanvas.tsx` |
 | `review-companion-ahead` | Review Companion, Branch & publish: "3 commits ahead of main" (only with commits since the base) | `CompanionReview.tsx` |
 | `review-companion-scan-branch` · `review-companion-scan-result` | Review Companion, Branch & publish, only with commits since the base: "Scan this branch's commits" (then "Scan again"; hidden while a scan runs) · its result ("No possible secrets in 3 commits." or what it found; only once a scan answered) | `CompanionReview.tsx` |
-| `review-ai-pass` | Review: the AI review button | `ReviewCanvas.tsx` |
+| `review-ai-pass` | Review toolbar: the review pass icon, "Review this change with a model" (diff view, with changes) | `ReviewCanvas.tsx` |
 | `ai-review-partial` | AI review drawer, under the summary: "Read the first 2 of 14 files; the rest wasn't reviewed." (only when the review read part of the diff) | `review/AiReviewPanel.tsx` |
-| `review-accept-all` | Review: "Accept all", the toolbar's one brass action (diff view, with changes) | `ReviewCanvas.tsx` |
+| `review-accept-all` | Review: "Accept all", the raised button at the toolbar's end, next to the diff (diff view, with changes) | `ReviewCanvas.tsx` |
 | `review-toolbar-more` | Review: "More view options" (only while the canvas toolbar is ≤ 600px wide; hidden at 1280×800) | `ReviewCanvas.tsx` |
 | `review-editor` | Review, Editor view: the code editor pane (tabs excluded, status bar included) | `EditorPane.tsx` |
 | `review-editor-ask-talk` | Review, Editor view, status bar: "Ask Talk about this" (only while text is selected) | `EditorStatusBar.tsx` |
@@ -214,9 +214,10 @@ Current anchors:
 | `review-comment-pick-keys` | Review diff, in the open "Ask for a change" field's header: "⌥↑ ⌥↓ lines · ⇧ extends" | `review/HunkComments.tsx` |
 | `review-companion-comments` · `review-companion-send-comments` | Review Companion, only while a comment is waiting: the "For the agent" tray · its "Send to the agent" | `review/CommentTray.tsx` |
 | `review-companion-gate-comments` | Review Companion tray, beside "as send-back to Implementer": ", with 2 comments on Reviewer" (only while the waiting gate has inline comments) | `review/CommentTray.tsx` |
-| `review-file-viewed` · `review-file-changed` | Review diff, file header: "mark viewed" / "✓ viewed" · the "changed since viewed" chip (only after a viewed file changed) | `review/FileDiffSection.tsx` |
+| `review-file-viewed` · `review-file-changed` | Review diff, file header: the "Mark as viewed" check icon (pressed once viewed) · the "Changed since viewed" chip (only after a viewed file changed) | `review/FileDiffSection.tsx` |
 | `review-provenance` · `review-provenance-format` · `review-provenance-trailers` | Review commit box (with a workspace): the "Add provenance trailers" switch and what it opens · its trailer-format field (only while on) · the list of trailers the commit will carry (only while on and an agent changed a committed file) | `review/ProvenanceTrailers.tsx` via `ChangesPanel.tsx` |
 | `review-open-pr` | Review: "Open a pull request" (published branch, no PR yet, `gh` signed in) | `ChangesPanel.tsx` |
+| `review-commit` | Review navigator, under the commit card: the split Commit button (Commit · the chevron for Commit and push) | `ChangesPanel.tsx` |
 | `pr-composer-create` | PR composer: "Open the pull request" | `PrComposer.tsx` |
 | `pr-composer-draft-note` | PR composer, once a draft answered: the note under the form ("Drafted by claude-sonnet-5-5 · $0.02") | `PrComposer.tsx` |
 | `settings-nav-<tab>` | Settings nav item, for `general` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |

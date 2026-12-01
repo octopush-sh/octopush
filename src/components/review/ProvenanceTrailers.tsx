@@ -11,7 +11,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { ipc } from "../../lib/ipc";
-import { TogglePill } from "../controls/TogglePill";
+import { Switch } from "../settings/shared";
 import {
   DEFAULT_TRAILER_FORMAT,
   commitPaths,
@@ -99,14 +99,17 @@ export function ProvenanceTrailers({ workspaceId, workspacePath, staged, amendSh
 
   return (
     <div className="space-y-1.5" data-tour="review-provenance">
-      <TogglePill
-        on={on}
-        onChange={toggle}
-        disabled={disabled}
-        label="Provenance trailers"
-        ariaLabel="Add provenance trailers"
-        title="For this project: commits made here name each model that changed their files since the last commit"
-      />
+      {/* A switch row (Atelier, refined, #1352: the toggle pill retired). */}
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span className="text-[12px] text-octo-sage">Provenance trailers</span>
+        <Switch
+          checked={on}
+          onChange={toggle}
+          disabled={disabled}
+          ariaLabel="Add provenance trailers"
+          title="For this project: commits made here name each model that changed their files since the last commit"
+        />
+      </div>
       {on && (
         <div className="octo-rise-in space-y-1">
           <input
@@ -120,19 +123,19 @@ export function ProvenanceTrailers({ workspaceId, workspacePath, staged, amendSh
             title="The trailer format for this project: {model} and {tool} are filled in"
             spellCheck={false}
             data-tour="review-provenance-format"
-            className="w-full rounded border border-octo-border-strong bg-octo-onyx px-1.5 py-0.5 font-mono text-[10px] text-octo-ivory outline-none transition-colors focus-visible:ring-1 focus-visible:ring-octo-brass disabled:opacity-50"
+            className="h-7 w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2 font-mono text-[11px] text-octo-ivory outline-none transition-colors focus:border-octo-brass disabled:opacity-50"
           />
-          {error && <div className="font-mono text-[9px] text-octo-rouge">{error}</div>}
+          {error && <div className="px-1 text-[11.5px] text-octo-rouge">{error}</div>}
           {found && (
             kept.length === 0 ? (
-              <div className="font-serif text-[11px] text-octo-mute">
+              <div className="px-1 text-[12px] text-octo-mute">
                 {all.length === 0 ? "No agent changed these files." : "Every trailer left out."}
               </div>
             ) : (
               <ul className="space-y-0.5" data-tour="review-provenance-trailers">
                 {kept.map((t) => (
                   <li key={t} className="octo-rise-in group flex items-center gap-1">
-                    <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-octo-sage" title={t}>
+                    <span className="min-w-0 flex-1 truncate px-1 font-mono text-[10.5px] text-octo-sage" title={t}>
                       {t}
                     </span>
                     <button
@@ -141,9 +144,9 @@ export function ProvenanceTrailers({ workspaceId, workspacePath, staged, amendSh
                       disabled={disabled}
                       aria-label={`Leave out ${t}`}
                       title="Leave this trailer out of the commit"
-                      className="shrink-0 rounded p-0.5 text-octo-mute transition-colors hover:text-octo-rouge disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors hover:text-octo-rouge disabled:opacity-40 focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
                     >
-                      <X size={10} />
+                      <X size={12} aria-hidden />
                     </button>
                   </li>
                 ))}

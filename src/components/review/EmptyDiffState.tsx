@@ -1,4 +1,5 @@
-import { CheckCircle } from "lucide-react";
+import { ArrowRight, RotateCw } from "lucide-react";
+import { Button, FOCUS_RING } from "../controls/Button";
 import { baseName, commitCount, type ReviewSource } from "../../lib/reviewSource";
 import type { TurnReadState } from "../../lib/turnChanges";
 
@@ -66,12 +67,18 @@ export function emptyDiffCopy(
   return {
     title: "Nothing to review.",
     body: ctx
-      ? `No uncommitted changes, and no commits since ${base}. When the agent edits or commits in this workspace, the diff appears here.`
+      ? `The working tree is clean, and there are no commits since ${base}.`
       : "When the agent edits files in this workspace, the diff will appear here for hunk-by-hunk approval.",
     showCommitted: false,
   };
 }
 
+/**
+ * The empty diff (Atelier, refined, #1352, spec §4.5): one serif headline,
+ * one sans line in sage and, where the committed view has something, the
+ * link that switches to it (sans, with an arrow icon that turns brass on
+ * hover). A wait (`quiet`) is the loading card instead.
+ */
 export function EmptyDiffState({
   stagedCount,
   context,
@@ -82,29 +89,64 @@ export function EmptyDiffState({
   onShowCommitted?: () => void;
 }) {
   const copy = emptyDiffCopy(stagedCount, context);
-  if (copy.quiet) {
-    return (
-      <div className="octo-fade-in flex h-full items-center justify-center font-mono text-[11px] text-octo-mute" role="status">
-        {copy.body}
-      </div>
-    );
-  }
+  if (copy.quiet) return <DiffLoadingState label={copy.body} />;
   return (
-    <div className="octo-fade-in flex h-full flex-col items-center justify-center gap-4 text-center">
-      <CheckCircle size={24} className="text-octo-brass opacity-60" />
-      <div className="font-serif text-[20px] leading-tight tracking-[-0.005em] text-octo-ivory">{copy.title}</div>
-      <p className="max-w-xs text-[12px] leading-[1.6] text-octo-sage">{copy.body}</p>
+    <div className="octo-fade-in flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
+      <h2 className="m-0 font-serif text-[26px] font-medium leading-[1.2] tracking-[-0.01em] text-octo-ivory">{copy.title}</h2>
+      <p className="m-0 max-w-[440px] text-[13px] leading-[1.5] text-octo-sage">{copy.body}</p>
       {copy.showCommitted && onShowCommitted && (
         <button
           type="button"
           onClick={onShowCommitted}
           title="Show the committed changes since the base, read-only"
-          className="font-serif text-[14px] text-octo-brass transition-colors hover:text-octo-ivory focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
+          className={`group/link mt-1 inline-flex items-center gap-[5px] rounded-control text-[12.5px] font-medium text-octo-ivory ${FOCUS_RING}`}
         >
           Read what was committed
+          <ArrowRight
+            size={13}
+            aria-hidden
+            className="text-octo-mute transition-[color,transform] duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover/link:translate-x-0.5 group-hover/link:text-octo-brass"
+          />
         </button>
       )}
-      <div className="h-px w-7 bg-octo-brass/60" aria-hidden />
+    </div>
+  );
+}
+
+/** The diff is being read (spec §4.5): a card with the label and skeleton
+ *  rows, never a spinner. It fades in after a beat, so a read that lands at
+ *  once never flashes it. */
+export function DiffLoadingState({ label = "Reading the diff…" }: { label?: string }) {
+  return (
+    <div className="px-0.5">
+      <div
+        role="status"
+        aria-busy="true"
+        data-testid="review-diff-loading"
+        className="octo-fade-in flex flex-col gap-2.5 rounded-card border border-octo-hairline-soft bg-octo-panel p-4 shadow-[var(--lift-soft)]"
+        style={{ animationDelay: "120ms" }}
+      >
+        <span className="octo-label">{label}</span>
+        <div aria-hidden className="mt-1 h-2.5 w-[60%] rounded-[5px] bg-octo-panel-2" />
+        <div aria-hidden className="h-2.5 w-[85%] rounded-[5px] bg-octo-panel-2" />
+        <div aria-hidden className="h-2.5 w-[72%] rounded-[5px] bg-octo-panel-2" />
+      </div>
+    </div>
+  );
+}
+
+/** Git couldn't read the diff (spec §4.5): a rouge label, one sentence and
+ *  the ghost action that reads it again. */
+export function DiffErrorState({ onRetry }: { onRetry?: () => void }) {
+  return (
+    <div role="alert" className="octo-fade-in flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
+      <span className="octo-label text-octo-rouge">Couldn&apos;t read the diff</span>
+      <p className="m-0 max-w-[440px] text-[13px] leading-[1.5] text-octo-sage">Git didn&apos;t answer for this worktree.</p>
+      {onRetry && (
+        <Button variant="ghost" icon={RotateCw} onClick={onRetry} className="mt-1">
+          Read it again
+        </Button>
+      )}
     </div>
   );
 }
