@@ -3,8 +3,11 @@
 // changesets (lib/whatsNew.ts); "Show me" hands over to the guided tour. A
 // long upgrade opens on a digest page first (DigestPage).
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { Pause, Play, X } from "lucide-react";
+import { Pause, Play } from "lucide-react";
 import { ModalShell } from "./ModalShell";
+import { Button, FOCUS_RING, ICON_BUTTON_CLASS } from "./controls/Button";
+import { SheetFoot, SheetHead } from "./controls/Sheet";
+import { SHEET_FOOT, SHEET_FRAME, SHEET_HEADLINE } from "../lib/sheetStyles";
 import { StageDots } from "./direct/StageDots";
 import { useWhatsNewStore } from "../stores/whatsNewStore";
 import { useReducedMotion } from "../hooks/useReducedMotion";
@@ -92,7 +95,7 @@ function Clip({ src, title }: { src: string; title: string }) {
   };
 
   return (
-    <div className="relative mt-4 overflow-hidden rounded-lg border border-octo-hairline bg-octo-onyx">
+    <div className="relative mt-4 overflow-hidden rounded-pop border border-octo-hairline-soft bg-octo-onyx">
       <video
         ref={ref}
         key={src}
@@ -110,9 +113,9 @@ function Clip({ src, title }: { src: string; title: string }) {
           onClick={toggle}
           title={playing ? "Pause demo" : "Play demo"}
           aria-label={playing ? "Pause demo" : "Play demo"}
-          className="absolute bottom-2 right-2 flex items-center justify-center rounded-md border border-octo-hairline bg-octo-panel p-1.5 text-octo-sage transition-colors hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          className={`absolute bottom-2 right-2 border border-octo-hairline-soft bg-octo-panel ${ICON_BUTTON_CLASS}`}
         >
-          {playing ? <Pause size={12} /> : <Play size={12} />}
+          {playing ? <Pause size={14} aria-hidden /> : <Play size={14} aria-hidden />}
         </button>
       )}
     </div>
@@ -137,10 +140,10 @@ export function pagerWindow(total: number, index: number): number[] {
 /** The public changelog: every release's notes. */
 export const CHANGELOG_URL = "https://github.com/octopush-sh/octopush/releases";
 
-const SECONDARY_CTA =
-  "shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
-const PRIMARY_CTA =
-  "shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-3 py-1.5 font-serif text-[13px] text-octo-ivory transition-colors hover:border-octo-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+/** A tip's headline: the sheet's one serif headline. */
+const TIP_HEADLINE = `m-0 ${SHEET_HEADLINE}`;
+/** A version beside the tip or in the digest: mono 11 in mute (data). */
+const VERSION = "octo-tabular shrink-0 font-mono text-[11px] text-octo-mute";
 
 /** The first page after a long gap: the shape of what changed on one
  *  screen. Each title opens its own page; fixes fold into one line. */
@@ -149,10 +152,8 @@ function DigestPage({ tips, since }: { tips: Tip[]; since: string | null }) {
   const digest = digestOf(tips);
   return (
     <>
-      <div className="octo-fade-in px-6 pb-2 pt-3">
-        <h2 className="m-0 font-serif text-[22px] font-normal leading-[1.2] tracking-[-0.005em] text-octo-ivory">
-          {digestHeading(tips, since)}
-        </h2>
+      <div className="octo-fade-in px-5 pb-4 pt-[22px]">
+        <h2 className={TIP_HEADLINE}>{digestHeading(tips, since)}</h2>
         {digest.entries.length > 0 && (
           <ul data-tour="whats-new-digest" className="m-0 mt-3 max-h-[320px] list-none overflow-y-auto p-0">
             {digest.entries.map(({ tip, index }) => (
@@ -161,10 +162,10 @@ function DigestPage({ tips, since }: { tips: Tip[]; since: string | null }) {
                   type="button"
                   onClick={() => goTo(index)}
                   title={`Open "${tip.title}"`}
-                  className="flex w-full items-baseline gap-3 rounded-md px-2 py-1 text-left text-[13px] text-octo-ivory transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                  className={`flex h-8 w-full items-center gap-3 rounded-control px-2 text-left text-[13px] text-octo-ivory transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 ${FOCUS_RING}`}
                 >
                   <span className="min-w-0 flex-1 truncate">{tip.title}</span>
-                  <span className="octo-tabular shrink-0 font-mono text-[10px] tracking-[0.1em] text-octo-mute">
+                  <span className={VERSION}>
                     {tip.version === UNRELEASED ? "Unreleased" : `v${tip.version}`}
                   </span>
                 </button>
@@ -178,7 +179,7 @@ function DigestPage({ tips, since }: { tips: Tip[]; since: string | null }) {
             data-tour="whats-new-digest-fixes"
             onClick={() => goTo(digest.firstFix ?? 0)}
             title="Open the first fix"
-            className="mt-1 rounded-md px-2 py-1 text-left text-[13px] text-octo-sage transition-colors hover:text-octo-ivory focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+            className={`mt-1 h-8 rounded-control px-2 text-left text-[13px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
           >
             {digest.entries.length > 0 ? "and " : ""}
             {digest.fixes} {digest.fixes === 1 ? "fix" : "fixes"}
@@ -186,27 +187,19 @@ function DigestPage({ tips, since }: { tips: Tip[]; since: string | null }) {
         )}
       </div>
 
-      <div className="flex items-center justify-end gap-2 px-6 pb-5 pt-3">
-        <button
-          type="button"
-          data-tour="whats-new-digest-changelog"
+      <SheetFoot>
+        <Button
+          variant="quiet"
+          tour="whats-new-digest-changelog"
           onClick={() => void ipc.openFileInSystem(CHANGELOG_URL).catch(() => {})}
           title="Every release's notes, in the browser"
-          className={SECONDARY_CTA}
         >
           Read the changelog
-        </button>
-        <button
-          type="button"
-          autoFocus
-          data-tour="whats-new-digest-walk"
-          onClick={next}
-          title="One tip per page (→)"
-          className={PRIMARY_CTA}
-        >
+        </Button>
+        <Button variant="ink" autoFocus tour="whats-new-digest-walk" onClick={next} title="One tip per page (→)">
           Walk through them
-        </button>
-      </div>
+        </Button>
+      </SheetFoot>
     </>
   );
 }
@@ -250,41 +243,28 @@ export function WhatsNewModal() {
 
   return (
     <ModalShell onClose={close} ariaLabel="What's new">
-      <div className="w-[520px] max-w-[calc(100vw-48px)] rounded-xl border border-octo-hairline bg-octo-panel">
-        <div className="flex items-center gap-3 px-6 pt-5">
-          <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">What's new</span>
-          <span className="octo-tabular font-mono text-[10px] tracking-[0.1em] text-octo-mute" title={!onDigest && range !== tipVersion ? `This tip arrived in ${tipVersion}` : undefined}>
+      <div className={`${SHEET_FRAME} w-[520px] max-w-[calc(100vw-48px)]`}>
+        <SheetHead onClose={close} closeLabel="Close">
+          <span className="octo-label">What's new</span>
+          <span className={VERSION} title={!onDigest && range !== tipVersion ? `This tip arrived in ${tipVersion}` : undefined}>
             {range}
           </span>
-          <button
-            type="button"
-            onClick={close}
-            title="Close"
-            aria-label="Close"
-            className="ml-auto flex items-center justify-center rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
-            <X size={12} />
-          </button>
-        </div>
+        </SheetHead>
 
         {onDigest ? (
           <DigestPage tips={tips} since={since} />
         ) : (
           <>
-            <div key={`${tip.version}/${tip.slug}`} className="octo-fade-in px-6 pb-2 pt-3">
-              <h2 className="m-0 font-serif text-[22px] font-normal leading-[1.2] tracking-[-0.005em] text-octo-ivory">
-                {tip.title}
-              </h2>
-              {range !== tipVersion && (
-                <div className="mt-1 font-mono text-[10px] tracking-[0.1em] text-octo-mute">{tipVersion}</div>
-              )}
+            <div key={`${tip.version}/${tip.slug}`} className="octo-fade-in px-5 pb-4 pt-[22px]">
+              <h2 className={TIP_HEADLINE}>{tip.title}</h2>
+              {range !== tipVersion && <div className={`mt-1 ${VERSION}`}>{tipVersion}</div>}
               <p className="m-0 mt-2 text-[13px] leading-[1.6] text-octo-sage">
                 <InlineMarkdown text={tip.body} />
               </p>
               {tip.clip && <Clip src={tip.clip} title={tip.title} />}
             </div>
 
-            <div className="flex items-center gap-2 px-6 pb-5 pt-3">
+            <div className={SHEET_FOOT}>
               {tips.length > 1 && (
                 <div className="flex min-w-0 items-center gap-2">
                   <StageDots
@@ -295,7 +275,7 @@ export function WhatsNewModal() {
                     }))}
                   />
                   {tips.length > PAGER_DOTS && (
-                    <span className="octo-tabular shrink-0 font-mono text-[10px] tracking-[0.1em] text-octo-mute" data-testid="whats-new-count">
+                    <span className={VERSION} data-testid="whats-new-count">
                       {index + 1} / {tips.length}
                     </span>
                   )}
@@ -303,34 +283,18 @@ export function WhatsNewModal() {
               )}
               <span className="ml-auto" />
               {!first && (
-                <button
-                  type="button"
-                  onClick={back}
-                  title={index === 0 ? "Back to the summary (←)" : "Previous tip (←)"}
-                  className={SECONDARY_CTA}
-                >
+                <Button variant="quiet" onClick={back} title={index === 0 ? "Back to the summary (←)" : "Previous tip (←)"}>
                   Back
-                </button>
+                </Button>
               )}
               {hasTour && (
-                <button
-                  type="button"
-                  onClick={() => void showMe()}
-                  title="Walk through it on the real app"
-                  className="shrink-0 whitespace-nowrap rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1.5 font-serif text-[13px] text-octo-brass transition-colors hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                >
+                <Button variant="ghost" onClick={() => void showMe()} title="Walk through it on the real app">
                   Show me
-                </button>
+                </Button>
               )}
-              <button
-                type="button"
-                autoFocus
-                onClick={last ? close : next}
-                title={last ? "Close" : "Next tip (→)"}
-                className={PRIMARY_CTA}
-              >
+              <Button variant="ink" autoFocus onClick={last ? close : next} title={last ? "Close" : "Next tip (→)"}>
                 {last ? "Done" : "Next"}
-              </button>
+              </Button>
             </div>
           </>
         )}
