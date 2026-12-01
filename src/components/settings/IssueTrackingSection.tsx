@@ -11,7 +11,7 @@ import { tourId } from "../../lib/tour/ids";
 import type { EpikuConfigView, ProjectInfo } from "../../lib/types";
 import { pushToast } from "../Toasts";
 import { MidTruncate } from "../primitives/MidTruncate";
-import { SectionLabel } from "./shared";
+import { SectionTitle } from "./shared";
 
 // Sentinel shown in the API-token field when a saved token is loaded; if the
 // user submits without editing the field we substitute the original token so
@@ -50,7 +50,7 @@ export function IssueTrackingSection({ onConfigSaved }: { onConfigSaved?: () => 
 
   return (
     <div>
-      <SectionLabel>Issue tracking</SectionLabel>
+      <SectionTitle>Issue tracking</SectionTitle>
       <p className="mb-4 text-[12px] leading-[1.55] text-octo-mute">
         Connect a tracker so Octopush can surface your backlog and the ticket chip, and link each
         project to it.

@@ -27,6 +27,8 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 2, the window bar:* `WindowBar` replaces `AppTopBar`, the floating `ContextHeader` card and `ModeBand` (§8 "The window bar"); the mode switcher is the segmented tablist; the Octo and the project are in the status bar; Settings is at the rail foot; the rail toggle is in the bar; Run's session line heads the Run canvas.
 - *PR 4, the Companion:* on `bg` with a `hairline-soft` edge; a label-voice header; sections split by 22px of space (no rules) with sans 12.5/600 titles and mono meta; 26px label/value rows; links with an arrow icon; the open chat and the viewed run raised; the work context's lists a small segmented control; the mission foot pinned in every mode; folds to nothing (§8 "Companion grammar", `src/lib/companionStyles.ts`).
 - *PR 5, Talk:* the composer card (§4 "Composer card") with model, effort and mode as selectors in its bar (`Selector`, `OptionList`; the effort's segmented control retired, owner decision 4), the estimate in mono mute, Send as the ink button and Stop as a ghost; the ask as a `panel-2` block to the right, the answer in sans 14/1.6 (the key phrase retired), the error card with its rouge edge, the empty and loading states, the offline line (`useOnline`), and Talk's cards (approval, turn limit, process panel, first-run invite) cast ink / ghost / quiet. The Composer's send glyph `⟶` retired with it (§5).
+- *PR 7, the Direct launcher:* the brief card with its facts (At most, Runs in, unattended) and the ceremonial Begin, the notes between the card and Crew, the ticket rail as a radiogroup of 150px cards at full ink, the stage line as a card, the runs-left line, and the offline rule (§8 "Direct mode — canvas patterns").
+- *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The other panes take the header and the section titles now and their cards in the second half.
 - *PR 10, New mission:* the wizard sheet (§8 "The New mission sheet"): `ModalShell` at 620px with the project chip, the step index and Close in its header, one serif headline per step, the footer on the ground (Continue ink, Begin the mission ceremonial); six choice cards in a radiogroup; the Isolation disclosure replaced by the From, Git and Runs in facts (Read-only and Ships nothing in their place); the share list as switch rows (the toggle pill retired there).
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
@@ -202,7 +204,7 @@ Data only: a branch, a ticket key, a count, a file, a key binding. Mono 11px on 
 <SegmentedControl ariaLabel="Tab width" size="sm" value={w} onChange={setW}
                   options={[{ value: "2", label: "2" }, { value: "4", label: "4" }]} />
 ```
-Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
+Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment: 26px (`sm` 22px), 6px, sans 12.5/500, mute, ivory on hover. Chosen: `panel`, `hairline-soft`, `--lift-soft`, ivory (`segmentClass`; an option's `activeClass` can recolour its ground and ink, as the builder's API / CLI substrate does). A radiogroup with one tab stop; the arrows and Home / End move and choose, and wrap. With `moveOnly` they only move focus, and Space, Enter or a click chooses: for a choice with a side effect beyond the screen. Every Settings segment is move-only (`Segments`, the Editor's tab width), like the theme grid. `fill` stretches 5+ options across the width. Options may carry a lucide `icon`. Not navigation: the window bar's mode switcher is the one segmented tablist, and it shares the look through `SEGMENT_TRAY` and `segmentClass`. No mono caps, no brass fill.
 
 ### Eyebrow label (retiring)
 ```tsx
@@ -1334,7 +1336,14 @@ Pills share the same geometry as the existing status pills (mono uppercase, `sm`
 - No progress bar beneath: the printed `N% under all-premium` is the one encoding of the savings share (a bar's width restating a printed percentage reads as a second, opposite number, and would put a metric in brass). Clicking the strip unfolds the per-stage breakdown via `<Reveal>`.
 - **Completion moment:** when a run completes, a one-shot **solid** brass line (`.octo-sweep`, no gradient) crosses the strip and a serif phrase restates the savings. The one ceremony in Direct; failed/aborted runs get none.
 
-**The launcher ("The Commission", `PipelineSetup`)** — a composition surface, not a wizard: no step numbering anywhere (the old `I · The brief / II · The ensemble` framing is gone). Reading order is ceremony header (serif "Direct the work" + one sans line) → **the brief** (Spectral serif, 15px/1.5, on `--panel` inside a hairline card, linked-issue chip + `⌘⏎ to begin` hint in its footer) → **the ensemble** (`PipelineTicket` cards under Law 1: selected = full ink + `--brass-dim` border + `StageDots`; others `opacity-[0.38]`→`0.70` hover; a "Compose a new one" dashed ticket opens the builder) → the selected ticket's crew line (`StageFlow`: role icon + name + model in mute, solid hairline connectors, `⟜` before a gated role, pencil-icon edit) → **the foot**, the same ledger grammar as the run (`est. saves ~$0.31 · 78% under all-premium · N runs left` — the retired standalone `DirectRunsMeter` folds its quota fragment into this line — + a budget input + **Begin the run**, ghost until brief + quota + concurrency are satisfied, then solid brass carrying the beacon).
+**The launcher ("The Commission", `PipelineSetup`; Atelier, refined, #1352 PR 7, spec §4.4)** — a composition surface, not a wizard, in a 760px column. Reading order:
+
+1. **The headline** "Direct the work" (serif 28px) and one sans line; under it, offline only, the line that says what still works.
+2. **The brief card** (the composer card of §4, `data-tour="direct-launcher-brief"`): the brief in serif 17px/1.5 (a brief is the headline of a run), then the bar — the linked-issue `Chip`, **Ship an issue** (quiet, `CircleDot`), the **At most** fact (the budget, its input and the estimate in the popover), the **Runs in** fact (a sandbox / this Mac / read-only), the unattended fact (`Moon`: "Runs unattended" for Pro; `Pro` with the upsell popover for Free), a spacer, and **Begin the run ⌘↵**, the ceremonial `Button`, carrying the single beacon (`.octo-stage-pulse`) only when ready. Disabled, it is the ceremonial frame in mute on a hairline, focusable, the reason in its `title` and again in one line under the card. The bar's facts open one at a time: the launcher holds which (`openFact`), as the Welcome desk does; a fact also closes when the focus leaves it, and its popover slides to stay inside the canvas (`usePopoverFit`).
+3. **The notes**: every preflight line, between the card and Crew, each an `AlertTriangle` (amber) or `Info` (mute) icon and one sans sentence (versions in mono). None blocks; each says the run can still begin.
+4. **Crew**: the label, then the estimate (mono 11, mute, the range in sage, the saving verdigris, the per-stage breakdown in its tooltip) and **Import a crew** (quiet) on its line; the ticket rail, a radiogroup of 150px `PipelineTicket` cards (`panel`, soft hairline; chosen = `--brass-dim` edge + `--lift-soft`; every crew at full ink, the depth-of-field dimming dropped in the launcher; one tab stop, the arrows move without choosing) and the dashed **Compose a new one**; the chosen crew's description (sans); its **stage line** (`StageFlow`, a card: role icon in mute + name in sans ivory per stage, solid 22px hairline connectors, `⟜` and `⟲ ×N` in brass, mute mono meta for an override, an effort or an escalation, and the pencil icon button that unfolds the crew editor); the runs-left line (`3 runs left this month · Free`, mono, tinted by how much is left); the crew suggestion line; the repo's crews under the label "From this repo".
+
+No rule anywhere; structure is the card step and space. Brass in the launcher: the open fact's icon, `⟜` / `⟲`, the `&` seal on an Octopush original, the ceremonial CTA's frame and its beacon.
 
 **The builder (`PipelineBuilder` + `builder/*`)** — nodes are essence cards (role icon + name + status glyph, meta `n · model · substrate`; gate nodes carry `⟜` before the icon; a looping node's meta line carries `⟲ ×N` in brass); the selected node takes subject styling. **No beacon in the builder** — nothing needs the user in an editor, brass marks selection only. Edges: normal flow is a solid hairline with a minimal arrowhead; a review-loop edge is a **dashed** `--brass-line` arc with an `⟲ ×N` pill (dashed is structure, not a gradient). The palette groups role rows under mono eyebrows; the inspector header is role icon + mono eyebrow (no `§`); validation is one quiet header line (`✓ VALID` verdigris, or the first concrete error in rouge) — no jumping panels.
 
@@ -1350,8 +1359,32 @@ frames a destination, not an interruption. Rules:
   `octo-fade-in`) and the capture-phase Escape handling (defers to ModalShell
   dialogs stacked on top at z-50; never hijacks Escape from a focused field).
   `<RoomClose>` is the canonical `ESC · CLOSE` affordance.
-- Header: the Settings recipe — mono eyebrow + serif title (or app-scoped live
-  meta) + right-aligned quiet actions + RoomClose.
+- Header (Settings, Atelier, refined, #1352, spec §4.8): 52px; the Octo at
+  18px, the room's name in the label voice (`.octo-label`), and at the right a
+  quiet `Button` reading `Esc` (mono, mute) + "Close". No serif headline in the
+  header: each pane carries one. Mission Control keeps the older recipe (mono
+  eyebrow + serif title + `RoomClose`) until the sweep (PR 13).
+- **Settings nav:** 220px on the room's ground, a `hairline-soft` right edge;
+  groups in the label voice; rows 32px, 6px, sans 13 in sage (ivory on
+  `panel-2` under the pointer); the current row takes `panel` + `--lift-soft`
+  and ivory ink, never a brass fill or a brass edge. Weight and height never
+  change between states, so switching tabs moves nothing.
+- **Settings panes — cards of rows** (`settings/shared.tsx`): `PaneHeader`
+  (one serif 24px headline, the pane's name, over one sans 13px line in sage),
+  `SectionTitle` (sans 12.5/600 ivory, optional sage help line; never mono,
+  never brass), `SettingsCard` (`panel`, `hairline-soft`, `rounded-card`,
+  `--lift-soft`, rows split by the soft hairline) and `SettingRow` (title sans
+  13/500, help sans 12 sage, the control at the right: a `Switch`, a field on
+  `border-strong` (`ROW_INPUT`), a small `SegmentedControl`, a `Stepper`, a
+  quiet or ghost `Button`). `ToggleRow` and `SegmentedRow` are rows of that
+  shape. Sections are 22px apart (`PANE_SECTIONS`). A row's status line
+  ("Saved") is mono 11px verdigris. The `Switch` is 30 × 18: off, a
+  `border-strong` track and a sage knob; on, brass-ghost under a brass-dim
+  edge with a brass knob (the one place a setting spends brass: it is live).
+- **Choosing a theme** (Appearance): `panel` cards (10px, soft hairline) in a
+  2-column `radiogroup`; the chosen card takes a brass-dim edge, the soft lift
+  and a brass check. Arrows move focus without applying (applying repaints
+  the window); Enter, Space or a click applies.
 - Settings panes share one content column: `Settings.tsx` renders every pane
   inside `max-w-[var(--settings-content)]`, so cards and notes end at the same
   x on every tab. A pane never sets a width of its own; one that needs two

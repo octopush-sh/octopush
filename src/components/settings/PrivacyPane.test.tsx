@@ -192,8 +192,9 @@ describe("PrivacyPane — inline paths (#560)", () => {
         expect(chip).not.toHaveClass("text-octo-brass");
       }
     }
-    // Brass survives only on the eyebrow.
-    expect(Array.from(container.querySelectorAll(".text-octo-brass")).map((e) => e.textContent)).toEqual(["Privacy"]);
+    // No brass on the pane: the headline is ivory serif (Atelier, refined,
+    // #1352), and nothing in the statement is live.
+    expect(Array.from(container.querySelectorAll(".text-octo-brass")).map((e) => e.textContent)).toEqual([]);
   });
 });
 

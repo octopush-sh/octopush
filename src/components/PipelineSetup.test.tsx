@@ -102,7 +102,8 @@ describe("PipelineSetup crews from the repo", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
     expect(await screen.findByText("Repo relay")).toBeInTheDocument();
     expect(repoCrewsMock).toHaveBeenCalledWith("/tmp/w1");
-    expect(screen.getByText("from this repo")).toBeInTheDocument();
+    // A label in the label voice (#1352): sans, uppercase by CSS.
+    expect(screen.getByText("From this repo")).toHaveClass("octo-label");
     expect(screen.getByText("This isn't JSON")).toBeInTheDocument();
     // Only the valid file can be forked, and forking only opens the review.
     const forks = screen.getAllByRole("button", { name: "Fork into my library" });
@@ -120,7 +121,7 @@ describe("PipelineSetup crews from the repo", () => {
   it("hides the group when the repo has no crews", async () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
     await waitFor(() => expect(repoCrewsMock).toHaveBeenCalled());
-    expect(screen.queryByText("from this repo")).not.toBeInTheDocument();
+    expect(screen.queryByText("From this repo")).not.toBeInTheDocument();
   });
 });
 
@@ -128,28 +129,39 @@ describe("PipelineSetup begin gate", () => {
   it("disables Begin + shows the helper when a run is executing", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun onEditPipeline={vi.fn()} />);
     const begin = screen.getByRole("button", { name: /Begin the run/i });
-    expect(begin).toBeDisabled();
+    // Disabled says why (#1352): focusable, aria-disabled, the reason as its
+    // title and in the line under the card.
+    expect(begin).toHaveAttribute("aria-disabled", "true");
+    expect(begin).toHaveAttribute("title", "A run is in progress — finish or abort it before starting another.");
     expect(screen.getByText(/A run is in progress/i)).toBeInTheDocument();
   });
 
   it("enables Begin when no run is executing and a task is set", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
-    expect(screen.getByRole("button", { name: /Begin the run/i })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /Begin the run/i })).not.toHaveAttribute("aria-disabled");
     expect(screen.queryByText(/A run is in progress/i)).not.toBeInTheDocument();
   });
 });
 
 describe("PipelineSetup budget field", () => {
-  it("renders the optional budget input with its quiet eyebrow", () => {
+  it("reads the budget at rest as the At most fact, and changes it one click away (#1352)", () => {
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="t" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    const fact = screen.getByRole("button", { name: "At most: no budget" });
+    expect(screen.queryByPlaceholderText("no budget")).not.toBeInTheDocument();
+    fireEvent.click(fact);
+    const pop = screen.getByRole("dialog", { name: "At most" });
     const input = screen.getByPlaceholderText("no budget");
-    expect(input).toBeInTheDocument();
-    expect(screen.getByText("budget")).toBeInTheDocument(); // eyebrow label
+    expect(pop).toContainElement(input);
+    expect(document.activeElement).toBe(input);
+    expect(screen.getByText("The crew stops and asks when it reaches this.")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "1.5" } });
+    expect(screen.getByRole("button", { name: "At most: $1.50" })).toBeInTheDocument();
   });
 
   it("passes the parsed budget to onBegin", () => {
     const onBegin = vi.fn();
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /^At most:/ }));
     fireEvent.change(screen.getByPlaceholderText("no budget"), { target: { value: "2.50" } });
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalledWith("p1", "build it", [], 2.5);
@@ -161,6 +173,7 @@ describe("PipelineSetup budget field", () => {
     const begin = screen.getByRole("button", { name: /Begin the run/i });
     fireEvent.click(begin); // empty
     expect(onBegin).toHaveBeenLastCalledWith("p1", "build it", [], null);
+    fireEvent.click(screen.getByRole("button", { name: /^At most:/ }));
     fireEvent.change(screen.getByPlaceholderText("no budget"), { target: { value: "free" } });
     fireEvent.click(begin); // unparseable
     expect(onBegin).toHaveBeenLastCalledWith("p1", "build it", [], null);
@@ -289,6 +302,7 @@ describe("PipelineSetup designed states", () => {
     expect(tag.textContent).toBe("· claude-mythos-1 unpriced");
     expect(tag.getAttribute("title")).toContain("claude-mythos-1");
     expect(screen.queryByTestId("estimate-budget-unenforceable")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^At most:/ }));
     fireEvent.change(screen.getByPlaceholderText("no budget"), { target: { value: "2" } });
     expect(screen.getByTestId("estimate-budget-unenforceable").textContent).toBe("· budget not enforceable: 2 stages unpriced");
   });
@@ -379,7 +393,7 @@ describe("PipelineSetup designed states", () => {
       <PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />,
     );
     expect(container.querySelectorAll(".octo-stage-pulse")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: /Begin the run/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Begin the run/i })).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByText("Monthly Direct runs are used up.")).toBeInTheDocument();
   });
 });
@@ -412,6 +426,7 @@ describe("PipelineSetup launcher prefill (R3)", () => {
     useRunsStore.getState().setLauncherPrefill({ task: "a page", pipelineId: "p2", overrides: [], budgetUsd: 2 });
     const onBegin = vi.fn();
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "At most: $2.00" }));
     expect(screen.getByPlaceholderText("no budget")).toHaveValue("2.00");
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalledWith("p2", "a page", [], 2);
@@ -815,5 +830,150 @@ describe("PipelineSetup on a connection's lineup (#1319)", () => {
     await waitFor(() => expect(screen.queryByText(/as your connection does/)).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalledWith("p1", "t", [], null);
+  });
+});
+
+describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
+  function setOnline(on: boolean) {
+    Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => on });
+  }
+  const render0 = (task = "build it", onBegin = vi.fn()) =>
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask={task} onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+
+  it("puts the brief's bar in one card: Ship an issue, At most, then the ceremonial Begin", () => {
+    render0();
+    const card = document.querySelector('[data-tour="direct-launcher-brief"]') as HTMLElement;
+    expect(card.className).toContain("rounded-card");
+    const ship = screen.getByRole("button", { name: "Ship a GitHub issue" });
+    const atMost = screen.getByRole("button", { name: "At most: no budget" });
+    const begin = screen.getByRole("button", { name: "Begin the run" });
+    for (const el of [ship, atMost, begin]) expect(card).toContainElement(el);
+    expect(begin).toHaveAttribute("data-variant", "ceremonial");
+    expect(begin).toHaveTextContent("⌘↵");
+    expect(screen.getByLabelText("The brief")).toHaveAttribute("placeholder", "What should the crew take on?  @ file · / skill");
+  });
+
+  it("says why Begin can't be used yet, in its title", () => {
+    render0("");
+    const begin = screen.getByRole("button", { name: "Begin the run" });
+    expect(begin).toHaveAttribute("aria-disabled", "true");
+    expect(begin).toHaveAttribute("title", "Write the brief first");
+  });
+
+  it("sets the notes between the brief card and Crew", async () => {
+    codexTrustMock.mockResolvedValue(null);
+    entitlementState.usage = { used: 4, limit: 25 };
+    render0();
+    const crew = screen.getByText("Crew");
+    expect(crew).toHaveClass("octo-label");
+    const card = document.querySelector('[data-tour="direct-launcher-brief"]') as HTMLElement;
+    expect(card.compareDocumentPosition(crew) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText("21 runs left this month")).toHaveAttribute("data-tour", "direct-launcher-runs-left");
+  });
+
+  it("is a radiogroup of tickets: the arrows move without choosing, Enter chooses", () => {
+    storeState.pipelines = [PIPE, PERF];
+    render0();
+    const group = screen.getByRole("radiogroup", { name: "Crew" });
+    const [ff, perf] = Array.from(group.querySelectorAll<HTMLElement>('[role="radio"]'));
+    expect(ff).toHaveAttribute("aria-checked", "true");
+    expect(ff).toHaveAttribute("tabindex", "0");
+    expect(perf).toHaveAttribute("tabindex", "-1");
+    ff.focus();
+    fireEvent.keyDown(ff, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(perf);
+    expect(perf).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(perf);
+    expect(perf).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("offline, says what still works and holds Begin back only for a crew that needs the network", () => {
+    setOnline(false);
+    try {
+      const { unmount } = render0();
+      expect(screen.getByText("You're offline. A crew on cloud models can't start; one on Claude Code or a local model can.")).toBeVisible();
+      const begin = screen.getByRole("button", { name: "Begin the run" });
+      expect(begin).toHaveAttribute("aria-disabled", "true");
+      expect(begin).toHaveAttribute("title", "Offline: pick a crew that runs on Claude Code or a local model");
+      unmount();
+      // A crew of Claude Code stages can still begin.
+      storeState.pipelines = [{ ...PIPE, stages: PIPE.stages.map((s) => ({ ...s, substrate: "cli" })) }];
+      const onBegin = vi.fn();
+      render0("build it", onBegin);
+      const begin2 = screen.getByRole("button", { name: "Begin the run" });
+      expect(begin2).not.toHaveAttribute("aria-disabled");
+      fireEvent.click(begin2);
+      expect(onBegin).toHaveBeenCalled();
+    } finally {
+      setOnline(true);
+    }
+  });
+
+  it("offline with a cloud crew, Begin is not ready: no beacon, and ⌘⏎ does nothing", () => {
+    setOnline(false);
+    try {
+      const onBegin = vi.fn();
+      const { container } = render0("build it", onBegin);
+      expect(container.querySelectorAll(".octo-stage-pulse")).toHaveLength(0);
+      fireEvent.keyDown(screen.getByLabelText("The brief"), { key: "Enter", metaKey: true });
+      expect(onBegin).not.toHaveBeenCalled();
+    } finally {
+      setOnline(true);
+    }
+  });
+
+  it("offline, an API crew on local models can begin, unless a stage escalates to a cloud model", async () => {
+    const { useProvidersStore } = await import("../stores/providersStore");
+    const before = useProvidersStore.getState().providers;
+    useProvidersStore.setState({
+      providers: [{ name: "ollama", enabled: true, local: true, models: [{ id: "m" }, { id: "m2" }] }] as never,
+    });
+    setOnline(false);
+    try {
+      const onBegin = vi.fn();
+      const { unmount, container } = render0("build it", onBegin);
+      expect(container.querySelectorAll(".octo-stage-pulse")).toHaveLength(1);
+      fireEvent.keyDown(screen.getByLabelText("The brief"), { key: "Enter", metaKey: true });
+      expect(onBegin).toHaveBeenCalledTimes(1);
+      unmount();
+      storeState.pipelines = [{ ...PIPE, stages: PIPE.stages.map((st, i) => (i === 1 ? { ...st, escalateModel: "cloud-model" } : st)) }];
+      render0("build it", onBegin);
+      expect(screen.getByRole("button", { name: "Begin the run" })).toHaveAttribute("title", "Offline: pick a crew that runs on Claude Code or a local model");
+    } finally {
+      setOnline(true);
+      useProvidersStore.setState({ providers: before });
+    }
+  });
+
+  it("says every reason Begin can't be used in the line under the card", () => {
+    render0("");
+    expect(screen.getByText("Write the brief first")).toBeInTheDocument();
+  });
+
+  it("keeps the arrow keys to the tickets: the pencil and a ticket's menu keep theirs", async () => {
+    storeState.pipelines = [PIPE, PERF];
+    render0();
+    const group = screen.getByRole("radiogroup", { name: "Crew" });
+    const [ff] = Array.from(group.querySelectorAll<HTMLElement>('[role="radio"]'));
+    const pencil = screen.getByRole("button", { name: "Edit Feature Factory" });
+    pencil.focus();
+    fireEvent.keyDown(pencil, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(pencil);
+    fireEvent.contextMenu(ff);
+    const item = await screen.findByRole("menuitem", { name: /Export crew/ });
+    item.focus();
+    fireEvent.keyDown(item, { key: "ArrowDown" });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(group.contains(document.activeElement)).toBe(false);
+  });
+
+  it("opens one fact at a time: the host holds which", () => {
+    render0();
+    fireEvent.click(screen.getByRole("button", { name: "At most: no budget" }));
+    expect(screen.getByRole("dialog", { name: "At most" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Runs unattended: Pro" }));
+    expect(screen.queryByRole("dialog", { name: "At most" })).toBeNull();
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "Runs while you're away" })).toBeInTheDocument();
   });
 });

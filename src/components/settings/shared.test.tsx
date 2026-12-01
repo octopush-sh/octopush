@@ -4,8 +4,8 @@
  * ToggleRow and on its own.
  */
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
-import { Switch, ToggleRow, usd } from "./shared";
+import { render, screen, within } from "@testing-library/react";
+import { PaneHeader, SectionTitle, SettingRow, SettingsCard, Switch, ToggleRow, usd } from "./shared";
 
 describe("usd — the Usage page's dollar figure", () => {
   it("keeps cents under $100 and whole dollars from there, grouped", () => {
@@ -23,7 +23,9 @@ describe("Switch", () => {
     const sw = screen.getByRole("switch", { name: "Limit rounds" });
     expect(sw).toHaveAttribute("aria-label", "Limit rounds");
     expect(sw).toHaveAttribute("title", "Limit rounds");
-    expect(sw.className).toContain("h-5 w-9");
+    // 30 × 18 (Atelier, refined, #1352, spec §2.3), with the one focus ring.
+    expect(sw.className).toContain("h-[18px] w-[30px]");
+    expect(sw.className).toContain("focus-visible:outline-octo-brass");
   });
 
   it("prefers a specific title over the label for the tooltip", () => {
@@ -77,5 +79,43 @@ describe("ToggleRow", () => {
     rerender(<ToggleRow label="Sync" checked={false} onChange={vi.fn()} testId="t" disabled />);
     expect(row()).toHaveClass("opacity-55");
     expect(row()).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("the pane grammar (Atelier, refined, #1352)", () => {
+  it("heads a pane with one serif headline and a sans line, no eyebrow", () => {
+    render(<PaneHeader title="Editor" lead="The editor in Review." />);
+    const h = screen.getByRole("heading", { level: 2, name: "Editor" });
+    expect(h).toHaveClass("font-serif", "text-[24px]");
+    expect(screen.getByText("The editor in Review.")).not.toHaveClass("font-serif");
+    expect(document.querySelector(".font-mono")).toBeNull();
+  });
+
+  it("titles a section in sans 12.5/600, not in mono caps or brass", () => {
+    render(<SectionTitle help="One line.">Attention</SectionTitle>);
+    const t = screen.getByRole("heading", { level: 3, name: "Attention" });
+    expect(t).toHaveClass("text-[12.5px]", "font-semibold", "text-octo-ivory");
+    expect(t.className).not.toMatch(/font-mono|uppercase|brass/);
+    expect(screen.getByText("One line.")).toHaveClass("text-octo-sage");
+  });
+
+  it("frames rows in a panel card split by the soft hairline", () => {
+    render(
+      <SettingsCard testId="card">
+        <SettingRow title="Font size" help="From 10 to 22." control={<button type="button">13</button>} />
+        <ToggleRow label="Word wrap" checked={false} onChange={vi.fn()} />
+      </SettingsCard>,
+    );
+    const card = screen.getByTestId("card");
+    expect(card).toHaveClass("bg-octo-panel", "rounded-card", "border-octo-hairline-soft", "divide-octo-hairline-soft");
+    expect(within(card).getByText("Font size")).toHaveClass("font-medium");
+    expect(within(card).getByText("Font size").className).not.toContain("font-serif");
+    expect(within(card).getByRole("button", { name: "13" })).toBeInTheDocument();
+    expect(within(card).getByRole("switch", { name: "Word wrap" })).toBeInTheDocument();
+  });
+
+  it("labels a row's field with its title", () => {
+    render(<SettingRow title="Editor command" htmlFor="cmd" control={<input id="cmd" />} />);
+    expect(screen.getByLabelText("Editor command")).toHaveAttribute("id", "cmd");
   });
 });

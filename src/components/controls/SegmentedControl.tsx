@@ -34,6 +34,11 @@ interface Props<T extends string> {
    *  tree / Since base, Changes / Files, tab width). */
   size?: SegmentSize;
   tour?: string;
+  /** Arrows move focus only; Space, Enter or a click chooses. For a choice
+   *  with a side effect beyond the screen (Settings: a saved setting, an
+   *  update check), so walking the options never commits them. Default:
+   *  arrows move and choose. */
+  moveOnly?: boolean;
 }
 
 /** The tray (Atelier, refined, #1352, spec §3.3): `panel-2`, a `border-strong`
@@ -82,6 +87,7 @@ export function SegmentedControl<T extends string>({
   disabled = false,
   size = "md",
   tour,
+  moveOnly = false,
 }: Props<T>) {
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
   // One tab stop: the chosen segment, or the first when none is.
@@ -94,14 +100,17 @@ export function SegmentedControl<T extends string>({
     // choice: let it through untouched.
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const last = options.length - 1;
+    // Move-only walks from the focused segment, which needn't be the chosen one.
+    const focused = refs.current.findIndex((el) => el === document.activeElement);
+    const here = moveOnly && focused !== -1 ? focused : stop;
     let to: number | null = null;
-    if (e.key === "ArrowRight" || e.key === "ArrowDown") to = stop === last ? 0 : stop + 1;
-    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") to = stop === 0 ? last : stop - 1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") to = here === last ? 0 : here + 1;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") to = here === 0 ? last : here - 1;
     else if (e.key === "Home") to = 0;
     else if (e.key === "End") to = last;
     if (to === null) return;
     e.preventDefault();
-    onChange(options[to].value);
+    if (!moveOnly) onChange(options[to].value);
     refs.current[to]?.focus();
   };
 
