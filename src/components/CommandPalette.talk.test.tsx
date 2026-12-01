@@ -105,7 +105,7 @@ describe("CommandPalette Talk group", () => {
     const items = Array.from(document.querySelectorAll('[data-tour="palette-talk"] [cmdk-item]'))
       .map((item) => item.textContent)
       .filter((text) => text?.includes("Permission mode"));
-    expect(items).toEqual(["◐Permission mode: Plan only⌘⌥P", "◐Permission mode: Ask first"]);
+    expect(items).toEqual(["Permission mode: Plan only⌘⌥P", "Permission mode: Ask first"]);
     fireEvent.click(screen.getByText("Permission mode: Ask first"));
     expect(onClose).toHaveBeenCalled();
     expect(onSet).toHaveBeenCalledWith("ask");

@@ -219,7 +219,7 @@ describe("WorkspaceSearchPalette — file finder matching", () => {
     expect(rows.map((r) => r.getAttribute("aria-selected"))).toEqual(["false", "true", "false"]);
     // The highlight is a background on the row itself; the cmdk rule in
     // CommandPalette doesn't reach these rows.
-    expect(rows[1].className).toContain("aria-selected:bg-[var(--brass-ghost)]");
+    expect(rows[1].className).toContain("aria-selected:shadow-[inset_2px_0_0_var(--color-octo-brass)]");
     // Focus stays in the input, so it carries the active option.
     expect(document.activeElement).toBe(input());
     expect(input().getAttribute("aria-activedescendant")).toBe(rows[1].id);

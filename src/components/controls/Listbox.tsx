@@ -1,6 +1,9 @@
 // src/components/controls/Listbox.tsx
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Check, ChevronDown } from "lucide-react";
+import { ACTIVE_ROW, LIFTED_GROUND } from "../../lib/menuStyles";
+import { FOCUS_RING } from "./Button";
 
 export interface ListboxOption {
   value: string;
@@ -24,17 +27,20 @@ interface Props {
 
 const PANEL_MAX_H = 280;
 
-/** Structural classes always applied to the trigger (never overridable). */
-const TRIGGER_STRUCTURE =
-  "flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors duration-[180ms]";
+/** Structural classes always applied to the trigger (never overridable): a
+ *  6px control (Atelier, refined, #1352) with the one focus ring. */
+const TRIGGER_STRUCTURE = `flex items-center gap-2 rounded-control px-2.5 py-1.5 text-left transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${FOCUS_RING}`;
 
-/** Default trigger surface — the ModelPicker's onyx look.
+/** Default trigger surface — the field's onyx look.
  *  Uses `border-octo-border-strong`, not the panel hairline: this is a
  *  combobox the user operates, so WCAG 1.4.11 asks 3:1 of its boundary. */
-const DEFAULT_TRIGGER_SURFACE =
-  "border border-octo-border-strong bg-octo-onyx hover:border-[var(--brass-dim)]";
+const DEFAULT_TRIGGER_SURFACE = "border border-octo-border-strong bg-octo-onyx hover:bg-octo-panel-2";
 
-/** Anchored popover listbox in the ModelPicker's visual language.
+/** Anchored popover listbox (Atelier, refined, #1352: sans, not serif; a
+ *  value is a choice's name, not a headline). The trigger reads the value in
+ *  sans 13 with a chevron; the list floats on the popover's ground
+ *  (`LIFTED_GROUND`, 10px), the chosen option carries a brass check, and the
+ *  keyboard's row the composer popovers' inset brass edge (`ACTIVE_ROW`).
  *  Portal + position:fixed so overflow containers never clip it (PR #8 lesson).
  *
  *  Keyboard-navigable native-select replacement (ARIA combobox pattern):
@@ -207,10 +213,10 @@ export function Listbox({
         onKeyDown={onTriggerKeyDown}
         className={`${TRIGGER_STRUCTURE} ${triggerClassName} ${className}`}
       >
-        <span className={`truncate font-serif text-sm ${current ? "text-octo-ivory" : "text-octo-mute"}`}>
+        <span className={`truncate text-[13px] ${current ? "text-octo-ivory" : "text-octo-mute"}`}>
           {current?.label ?? placeholder}
         </span>
-        <span className="ml-auto font-mono text-[9px] text-octo-mute">▾</span>
+        <ChevronDown size={13} aria-hidden className="ml-auto shrink-0 text-octo-mute" />
       </button>
       {open &&
         pos &&
@@ -220,11 +226,11 @@ export function Listbox({
             id={panelId}
             role="listbox"
             aria-label={ariaLabel}
-            className="octo-menu-enter fixed z-50 overflow-auto rounded-md border border-octo-hairline bg-octo-panel py-1 shadow-xl"
+            className={`octo-menu-enter fixed z-50 overflow-auto rounded-pop border border-octo-hairline p-1 ${LIFTED_GROUND}`}
             style={{ top: pos.top, left: pos.left, minWidth: pos.width, maxHeight: PANEL_MAX_H }}
           >
             {options.length === 0 ? (
-              <div className="px-3 py-1.5 font-serif text-sm text-octo-mute">No options</div>
+              <div className="px-2.5 py-1.5 text-[13px] text-octo-mute">No options</div>
             ) : (
               options.map((o, i) => {
                 const active = o.value === value;
@@ -241,18 +247,18 @@ export function Listbox({
                       onChange(o.value);
                       setOpen(false);
                     }}
-                    // Keyboard-roving highlight uses --brass-glow (inline so it
-                    // wins over the mouse hover:bg-octo-panel-2 class).
-                    style={isHi ? { background: "var(--brass-glow)" } : undefined}
-                    className={`flex w-full flex-col gap-0.5 px-3 py-1.5 text-left transition-colors duration-[120ms] hover:bg-octo-panel-2 ${
-                      !isHi && active ? "bg-[var(--brass-ghost)]" : ""
+                    // The keyboard's row wears the composer popovers' marker
+                    // (an inset brass edge, ivory ink); the pointer's, panel-2.
+                    // Square on the left, so the edge runs straight.
+                    className={`flex w-full flex-col gap-0.5 rounded-r-control px-2.5 py-1.5 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 ${
+                      isHi ? ACTIVE_ROW : ""
                     }`}
                   >
                     <span className="flex w-full items-center gap-2">
-                      <span className={`font-serif text-sm ${active ? "text-octo-brass" : "text-octo-ivory"}`}>{o.label}</span>
-                      {active && <span className="ml-auto font-mono text-[10px] text-octo-brass">✓</span>}
+                      <span className={`text-[13px] ${active || isHi ? "text-octo-ivory" : "text-octo-sage"}`}>{o.label}</span>
+                      {active && <Check size={13} aria-hidden className="ml-auto shrink-0 text-octo-brass" />}
                     </span>
-                    {o.description && <span className="font-mono text-[10px] text-octo-mute">{o.description}</span>}
+                    {o.description && <span className="text-[12px] leading-[1.4] text-octo-mute">{o.description}</span>}
                   </button>
                 );
               })

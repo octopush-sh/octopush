@@ -346,6 +346,22 @@
      transparency" (`accessibilityDisplayShouldReduceTransparency`) into an
      attribute on the root element. The blur is unmeasured in a real WebKit
      build so far. */
+  /* A palette's group headings (⌘K, ⌘P, ⌘⇧F; `PALETTE_FRAME` in
+     lib/sheetStyles.ts): cmdk draws them with no class of ours, so they take
+     the label voice here. The keyboard's row is marked by variants on the row
+     (`PALETTE_ROW`), not here: this layer sits under the utilities, and the
+     row's own ink would win. */
+  .octo-palette [cmdk-group-heading] {
+    padding: 12px 16px 4px;
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--color-octo-mute);
+  }
+
   .octo-scrim {
     background: var(--scrim);
   }

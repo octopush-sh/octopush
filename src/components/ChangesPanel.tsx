@@ -39,6 +39,7 @@ import { Button, FOCUS_RING, IconAction } from "./controls/Button";
 import { LIFTED_GROUND } from "../lib/menuStyles";
 import { pushToast } from "./Toasts";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE } from "../lib/sheetStyles";
 import { SecretGuardDialog } from "./SecretGuardDialog";
 import { secretRefusal, type SecretRefusal } from "../lib/secretGuard";
 import { ModalShell } from "./ModalShell";
@@ -842,10 +843,10 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
 
       {reconcile && (
         <ModalShell onClose={() => setReconcile(false)} ariaLabel="Reconcile diverged branch">
-          <div className="p-5">
-            <h2 className="m-0 mb-1 text-[13.5px] font-semibold text-octo-ivory">The branch has diverged</h2>
-            <p className="m-0 mb-4 text-[12.5px] text-octo-sage">Your branch and its upstream have diverged. Reconcile by:</p>
-            <div className="flex justify-end gap-2">
+          <div className={`${DIALOG_SHEET} w-[420px]`}>
+            <h2 className={DIALOG_TITLE}>The branch has diverged</h2>
+            <p className={DIALOG_TEXT}>Your branch and its upstream have diverged. Reconcile by:</p>
+            <div className={DIALOG_ACTIONS}>
               <Button variant="quiet" onClick={() => setReconcile(false)}>Cancel</Button>
               <Button variant="ghost" onClick={() => reconcileWith("merge")}>Merge</Button>
               <Button variant="ink" onClick={() => reconcileWith("rebase")}>Rebase</Button>

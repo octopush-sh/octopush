@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { Columns2, GitBranch, Plus } from "lucide-react";
 import { SegmentedControl, SEGMENT_TRAY, segmentClass } from "./SegmentedControl";
-import { TogglePill } from "./TogglePill";
+import { Switch } from "./Switch";
 import { Stepper } from "./Stepper";
 import { IconButton } from "./IconButton";
 import { Button, buttonClass, IconAction, type ButtonVariant } from "./Button";
@@ -256,11 +256,12 @@ describe("Chip", () => {
   });
 });
 
-describe("TogglePill", () => {
+// The TogglePill retired for the Switch (#1352); the switch keeps its tests.
+describe("Switch", () => {
   it("is a switch reflecting its state and toggling", () => {
     const onChange = vi.fn();
-    render(<TogglePill on={false} onChange={onChange} label="⟜ gate" />);
-    const sw = screen.getByRole("switch", { name: "⟜ gate" });
+    render(<Switch checked={false} onChange={onChange} ariaLabel="Approval gate" />);
+    const sw = screen.getByRole("switch", { name: "Approval gate" });
     expect(sw).toHaveAttribute("aria-checked", "false");
     fireEvent.click(sw);
     expect(onChange).toHaveBeenCalledWith(true);
@@ -268,11 +269,21 @@ describe("TogglePill", () => {
 
   it("does nothing while disabled", () => {
     const onChange = vi.fn();
-    render(<TogglePill on={false} onChange={onChange} label="Trailers" disabled />);
+    render(<Switch checked={false} onChange={onChange} ariaLabel="Trailers" disabled />);
     const sw = screen.getByRole("switch", { name: "Trailers" });
     expect(sw).toBeDisabled();
     fireEvent.click(sw);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("rests on border-strong, the control's 3:1 boundary, and spends brass only while on", () => {
+    const { rerender } = render(<Switch checked={false} onChange={() => {}} ariaLabel="Draft" />);
+    const sw = screen.getByRole("switch", { name: "Draft" });
+    expect(sw.className).toContain("border-octo-border-strong");
+    expect(sw.className).not.toContain("brass-ghost");
+    expect(sw.className).not.toContain("brass-dim");
+    rerender(<Switch checked onChange={() => {}} ariaLabel="Draft" />);
+    expect(sw.className).toContain("border-[var(--brass-dim)]");
   });
 });
 

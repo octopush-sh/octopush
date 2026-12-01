@@ -6,6 +6,7 @@
 // capture-phase Escape handling with its two subtleties: defer to any
 // ModalShell stacked on top, and never hijack Escape from a focused field.
 import { useEffect } from "react";
+import { Button } from "../controls/Button";
 import { isModalOpen } from "../ModalShell";
 
 interface Props {
@@ -79,9 +80,10 @@ export function OverlayRoom({ onClose, ariaLabel, children, closeOnEscape = true
   );
 }
 
-/** The canonical room-dismiss affordance — top-right `ESC · CLOSE`. Callers
- *  own its placement (pass `ml-auto` when it's the only right-aligned item;
- *  omit it inside an already right-aligned cluster). */
+/** The canonical room-dismiss affordance (Atelier, refined, #1352): a quiet
+ *  button reading `Esc` (mono, mute) and "Close", at the header's right, as
+ *  Settings has it. Callers own its placement (pass `ml-auto` when it's the
+ *  only right-aligned item; omit it inside an already right-aligned cluster). */
 export function RoomClose({
   onClose,
   label,
@@ -92,13 +94,9 @@ export function RoomClose({
   className?: string;
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClose}
-      aria-label={label}
-      className={`rounded-md px-3 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute hover:text-octo-brass ${className}`}
-    >
-      ESC · CLOSE
-    </button>
+    <Button variant="quiet" onClick={onClose} aria-label={label} title={`${label} (Esc)`} className={className}>
+      <kbd className="font-mono text-[10.5px] font-normal text-octo-mute">Esc</kbd>
+      Close
+    </Button>
   );
 }

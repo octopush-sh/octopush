@@ -20,6 +20,8 @@ import { pushToast } from "./Toasts";
 import { MenuSurface } from "./MenuSurface";
 import { MENU_DANGER, MENU_HEADER, MENU_ITEM, MENU_SEP } from "../lib/menuStyles";
 import { ModalShell } from "./ModalShell";
+import { SheetHead } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FileNameDialog } from "./FileNameDialog";
 import { ICON_BUTTON_CLASS } from "./controls/Button";
@@ -159,7 +161,7 @@ export function GitOpsMenu({ projectPath, branch, dirty, untrackedCount, onChang
                 <span className="flex w-3 shrink-0 items-center justify-center">
                   {b === branch && <Check size={12} className="text-octo-brass" />}
                 </span>
-                <span className="truncate">{b}</span>
+                <span className="truncate font-mono text-[11.5px]">{b}</span>
               </button>
             ))}
           </div>
@@ -331,20 +333,20 @@ function StashesModal({
   return (
     <>
       <ModalShell onClose={onClose} ariaLabel="Stashes" panelClassName="w-[480px] max-w-[92vw]">
-        <div className="flex max-h-[60vh] flex-col overflow-hidden rounded-lg border border-octo-hairline bg-octo-panel">
-          <header className="flex h-11 shrink-0 items-center gap-3 border-b border-octo-hairline px-4">
-            <span className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">Stashes</span>
+        <div className={`${SHEET_FRAME} flex max-h-[60vh] flex-col`}>
+          <SheetHead onClose={onClose}>
+            <span className="octo-label">Stashes</span>
             {stashes !== null && stashes.length > 0 && (
-              <span className="font-mono text-[10px] text-octo-mute">{stashes.length}</span>
+              <span className="font-mono text-[11px] text-octo-mute">{stashes.length}</span>
             )}
-          </header>
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          </SheetHead>
+          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
             {stashes === null ? (
               <div className="flex items-center justify-center py-8">
                 <Loader2 size={14} className="animate-spin text-octo-mute" />
               </div>
             ) : stashes.length === 0 ? (
-              <div className="px-4 py-8 text-center font-serif text-[13px] text-octo-mute">
+              <div className="px-4 py-8 text-center text-[13px] text-octo-mute">
                 Nothing stashed away.
               </div>
             ) : (
@@ -352,15 +354,15 @@ function StashesModal({
                 {stashes.map((s) => (
                   <li
                     key={s.index}
-                    className="octo-rise-in group flex items-center gap-2 border-b border-octo-hairline/60 px-4 py-2 last:border-b-0 hover:bg-octo-panel-2"
+                    className="octo-rise-in group flex h-9 items-center gap-2 rounded-control pl-2.5 pr-1 hover:bg-octo-panel-2"
                   >
-                    <span className="shrink-0 font-mono text-[10px]" style={{ color: "var(--brass-dim)" }}>
+                    <span className="shrink-0 font-mono text-[11px] text-octo-mute">
                       {`{${s.index}}`}
                     </span>
                     <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-octo-ivory" title={s.message}>
                       {s.message}
                     </span>
-                    <span className="shrink-0 font-mono text-[9.5px] text-octo-mute">
+                    <span className="shrink-0 font-mono text-[11px] text-octo-mute">
                       {formatRelTime(s.timestampMs)}
                     </span>
                     <button
@@ -369,12 +371,12 @@ function StashesModal({
                       title="Pop — apply this stash and remove it from the stack"
                       aria-label={`Pop stash ${s.index}`}
                       onClick={() => void pop(s)}
-                      className="shrink-0 rounded p-1 text-octo-sage transition-colors hover:text-octo-brass disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                      className={`${ICON_BUTTON_CLASS} disabled:opacity-40`}
                     >
                       {busyIndex === s.index ? (
-                        <Loader2 size={12} className="animate-spin" />
+                        <Loader2 size={14} aria-hidden className="animate-spin" />
                       ) : (
-                        <ArchiveRestore size={12} />
+                        <ArchiveRestore size={14} aria-hidden />
                       )}
                     </button>
                     <button
@@ -383,9 +385,9 @@ function StashesModal({
                       title="Drop — discard this stash without applying it"
                       aria-label={`Drop stash ${s.index}`}
                       onClick={() => setDropTarget(s)}
-                      className="shrink-0 rounded p-1 text-octo-sage transition-colors hover:text-octo-rouge disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge"
+                      className={`${ICON_BUTTON_CLASS} hover:text-octo-rouge disabled:opacity-40`}
                     >
-                      <Trash2 size={12} />
+                      <Trash2 size={14} aria-hidden />
                     </button>
                   </li>
                 ))}

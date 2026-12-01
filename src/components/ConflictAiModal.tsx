@@ -9,6 +9,9 @@
 import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { ModalShell } from "./ModalShell";
+import { Button } from "./controls/Button";
+import { SheetFoot, SheetHead } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { pushToast } from "./Toasts";
 import { ipc } from "../lib/ipc";
@@ -86,26 +89,24 @@ export function ConflictAiModal({ workspacePath, workspaceId, file, model, onClo
 
   return (
     <ModalShell onClose={onClose} closeOnBackdrop={false} ariaLabel="Resolve conflict with AI" panelClassName="w-full max-w-[640px]">
-      <div className="rounded-xl border border-octo-hairline bg-octo-panel shadow-2xl">
-        <header className="flex items-center gap-2 border-b border-octo-hairline px-5 py-3">
-          <span className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">
-            Resolve with AI
-          </span>
-          <span className="min-w-0 flex-1 truncate text-right font-mono text-[10px] text-octo-sage" title={file}>
+      <div className={SHEET_FRAME}>
+        <SheetHead>
+          <span className="octo-label">Resolve with AI</span>
+          <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-octo-sage" title={file}>
             {file}
           </span>
-        </header>
+        </SheetHead>
 
         <div className="px-5 py-4">
           <FadeSwap swapKey={phase.kind}>
             {phase.kind === "loading" && (
-              <div className="flex items-center gap-2 py-6 text-[12px] text-octo-sage">
-                <Loader2 size={12} className="animate-spin text-octo-brass" />
+              <div className="flex items-center gap-2 py-6 text-[13px] text-octo-sage">
+                <Loader2 size={13} aria-hidden className="animate-spin text-octo-mute" />
                 Proposing a merged version…
               </div>
             )}
             {phase.kind === "error" && (
-              <div className="octo-rise-in py-4 text-[12px] leading-relaxed text-octo-rouge">
+              <div className="octo-rise-in py-4 text-[13px] leading-[1.5] text-octo-rouge">
                 {phase.message}
               </div>
             )}
@@ -113,13 +114,13 @@ export function ConflictAiModal({ workspacePath, workspaceId, file, model, onClo
               <div className="space-y-2">
                 {phase.hasMarkers && (
                   <div
-                    className="octo-rise-in font-mono text-[10px] text-octo-rouge"
+                    className="octo-rise-in text-[12px] text-octo-rouge"
                     title="The model left conflict markers in the output. You can still apply and finish by hand in the editor."
                   >
                     The proposal still contains conflict markers — review before applying.
                   </div>
                 )}
-                <pre className="max-h-[50vh] overflow-auto whitespace-pre rounded-md border border-octo-hairline bg-octo-onyx p-3 font-mono text-[11px] leading-[1.55] text-octo-ivory">
+                <pre className="max-h-[50vh] overflow-auto whitespace-pre rounded-pop border border-octo-hairline-soft bg-octo-onyx p-3 font-mono text-[11.5px] leading-[1.55] text-octo-ivory">
                   {phase.text}
                 </pre>
               </div>
@@ -127,28 +128,22 @@ export function ConflictAiModal({ workspacePath, workspaceId, file, model, onClo
           </FadeSwap>
         </div>
 
-        <footer className="flex items-center justify-end gap-2 border-t border-octo-hairline px-5 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded px-3 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-mute transition-colors hover:text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
+        <SheetFoot>
+          <Button variant="quiet" onClick={onClose}>
             Discard
-          </button>
+          </Button>
           {phase.kind === "preview" && (
-            <button
-              type="button"
+            <Button
+              variant="ink"
               onClick={handleApply}
               disabled={applying}
               title="Write the merged file and mark the conflict resolved"
-              className="flex items-center gap-1.5 rounded px-3 py-1 font-mono text-[10px] uppercase tracking-[0.15em] text-octo-brass transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-              style={{ border: "1px solid var(--brass-dim)", background: "var(--brass-ghost)" }}
             >
-              {applying && <Loader2 size={11} className="animate-spin" />}
+              {applying && <Loader2 size={14} aria-hidden className="animate-spin" />}
               Apply
-            </button>
+            </Button>
           )}
-        </footer>
+        </SheetFoot>
       </div>
     </ModalShell>
   );

@@ -5,7 +5,8 @@ import { pushToast } from "./Toasts";
 import { useMissionsStore } from "../stores/missionsStore";
 import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
 import { sandboxOnBody } from "../lib/shareWithMissions";
-import { FOCUS_RING, ICON_BUTTON_CLASS } from "./controls/Button";
+import { Button, FOCUS_RING, ICON_BUTTON_CLASS } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE } from "../lib/sheetStyles";
 
 /** The Shield's titles, one per state. Pure copy, so it is tested. */
 export const SANDBOX_TITLES = {
@@ -14,16 +15,14 @@ export const SANDBOX_TITLES = {
   off: "Not sandboxed: this mission's agents write wherever you can. Click to confine their writes to the workspace, from the next Talk turn or stage. Folders linked from the main checkout, and env files copied from it and left unchanged, are removed.",
 } as const;
 
-const RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
-
 /** The forced (read-only) Shield: the icon button's frame, pressed, inert. */
 const FORCED_CLASS = `inline-flex h-7 w-7 shrink-0 cursor-default items-center justify-center rounded-control bg-octo-panel-2 text-octo-ivory ${FOCUS_RING}`;
 
 /**
  * The confirmation before a mission's sandbox goes off (#1230), shared by the
  * header's Shield and the launcher foot: it says what turning it off unlocks,
- * **Keep the sandbox** takes the focus, Esc cancels, nothing outside or Enter
- * confirms, and the CTA is an upright-serif phrase.
+ * **Keep the sandbox** is the primary (ink) and takes the focus, Esc cancels,
+ * nothing outside or Enter confirms, and turning it off is the ghost beside it.
  */
 export function SandboxOffDialog({
   onConfirm,
@@ -38,33 +37,26 @@ export function SandboxOffDialog({
   const keep = useRef<HTMLButtonElement | null>(null);
   return (
     <ModalShell onClose={onCancel} closeOnBackdrop={false} ariaLabel="Turn off the sandbox" initialFocus={keep} panelClassName="w-full max-w-[440px]">
-      <div data-tour="header-sandbox-confirm" className="rounded-xl border border-octo-hairline bg-octo-panel p-6 normal-case tracking-normal shadow-2xl">
-        <h2 className="font-serif text-[18px] leading-tight text-octo-ivory">Turn off the sandbox?</h2>
-        <p className="mt-3 text-[12px] leading-relaxed text-octo-sage">
+      <div data-tour="header-sandbox-confirm" className={`${DIALOG_SHEET} w-full normal-case tracking-normal`}>
+        <h2 className={DIALOG_TITLE}>Turn off the sandbox?</h2>
+        <p className={DIALOG_TEXT}>
           This mission's agents will be able to write outside the workspace: anywhere your account can, such as your home folder and
           other projects. A command already running finishes as it is; the change applies from the next Talk turn or stage.
         </p>
         {endsFirstBuild && (
-          <p data-tour="header-sandbox-first-build" className="mt-2 text-[12px] leading-relaxed text-octo-sage">
+          <p data-tour="header-sandbox-first-build" className="mt-2 text-[13px] leading-[1.5] text-octo-sage">
             This also ends the unattended first build: every next stage will wait for you.
           </p>
         )}
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            ref={keep}
-            type="button"
-            onClick={onCancel}
-            className={`rounded-md px-4 py-2 font-mono text-[11px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${RING}`}
-          >
-            Keep the sandbox
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            className={`rounded-md border border-[color:var(--rouge-border)] bg-[var(--rouge-active-bg)] px-4 py-2 font-serif text-[14px] text-octo-rouge transition-colors duration-[var(--dur-quick)] ${RING}`}
-          >
+        {/* Keeping it is the safe answer: the primary, and it takes the
+            focus. Turning it off is the secondary beside it. */}
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="ghost" onClick={onConfirm}>
             Let its agents write outside the workspace
-          </button>
+          </Button>
+          <Button ref={keep} variant="ink" onClick={onCancel}>
+            Keep the sandbox
+          </Button>
         </div>
       </div>
     </ModalShell>

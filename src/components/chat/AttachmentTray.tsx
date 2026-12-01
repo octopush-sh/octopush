@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import type { Attachment } from "../../lib/types";
 import { attachmentDataUrl } from "../../lib/attachments";
 import { ModalShell } from "../ModalShell";
+import { SHEET_FRAME } from "../../lib/sheetStyles";
 
 interface Props {
   attachments: Attachment[];
@@ -68,17 +69,15 @@ export function AttachmentTray({ attachments, onRemove }: Props) {
 
       {preview && (
         <ModalShell onClose={() => setPreview(null)} ariaLabel={`Preview of ${preview.name}`}>
-          <div className="flex max-h-[80vh] max-w-[80vw] flex-col gap-2 rounded-lg border border-octo-hairline bg-octo-panel p-3">
+          <div className={`${SHEET_FRAME} flex max-h-[80vh] max-w-[80vw] flex-col gap-2 p-3`}>
             <div className="flex items-center gap-2">
-              <span className="truncate font-mono text-[11px] text-octo-sage">{preview.name}</span>
-              <span className="ml-auto font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute">
-                {formatAttachmentSize(preview.data)}
-              </span>
+              <span className="truncate font-mono text-[11.5px] text-octo-sage">{preview.name}</span>
+              <span className="ml-auto font-mono text-[11px] text-octo-mute">{formatAttachmentSize(preview.data)}</span>
             </div>
             <img
               src={attachmentDataUrl(preview)}
               alt={preview.name}
-              className="max-h-[70vh] max-w-full rounded object-contain"
+              className="max-h-[70vh] max-w-full rounded-control object-contain"
             />
           </div>
         </ModalShell>

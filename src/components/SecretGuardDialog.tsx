@@ -11,6 +11,8 @@
  */
 import { ShieldAlert } from "lucide-react";
 import { ModalShell } from "./ModalShell";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE } from "../lib/sheetStyles";
 import {
   PARTIAL_NOTE,
   PREVIEW_TIP,
@@ -45,12 +47,12 @@ export function SecretGuardDialog({ action, refusal, onLeaveOut, onOverride, onC
   const yours = findings.some((f) => f.yours);
   return (
     <ModalShell onClose={onClose ?? onLeaveOut} closeOnBackdrop={false} ariaLabel="Possible secret" panelClassName="w-full max-w-[460px]">
-      <div data-tour="secret-guard-dialog" className="rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-        <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-rouge">
-          <ShieldAlert size={12} strokeWidth={1.75} aria-hidden />
-          <span>Possible secret</span>
+      <div data-tour="secret-guard-dialog" className={`${DIALOG_SHEET} w-full`}>
+        <div className="flex items-center gap-1.5 text-octo-rouge">
+          <ShieldAlert size={14} strokeWidth={1.75} aria-hidden />
+          <span className="octo-label text-octo-rouge">Possible secret</span>
         </div>
-        <h2 className="mt-2 font-serif text-[18px] leading-tight tracking-[-0.005em] text-octo-ivory">
+        <h2 className={`mt-2 ${DIALOG_TITLE}`}>
           {guardHeadline(action, findings, total, unchecked)}
         </h2>
         {findings.length > 1 || total > findings.length ? (
@@ -84,29 +86,22 @@ export function SecretGuardDialog({ action, refusal, onLeaveOut, onOverride, onC
             {unchecked.length > 0 ? uncheckedNote(unchecked) : PARTIAL_NOTE}
           </p>
         )}
-        <p className="mt-3 text-[12px] leading-relaxed text-octo-sage">
+        <p className="mt-3 text-[13px] leading-[1.5] text-octo-sage">
           {yours ? "It matches a key you saved in Octopush. " : ""}
           {action === "message"
             ? "Leave it out and the rest of the message is sent without it, or confirm for this one message."
             : `${total > 0 ? "Take it out of the change, or confirm" : "Confirm"} for this one ${action === "pr" ? "pull request" : action}.`}{" "}
           Octopush shows only a provider's prefix and the last four characters, and never stores the value.
         </p>
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={onOverride}
-            className="rounded-md border border-[color:var(--rouge-border)] px-4 py-2 font-mono text-[11px] text-octo-rouge transition-colors duration-[180ms] hover:bg-[var(--rouge-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge"
-          >
+        {/* Leaving it out is the safe answer and the primary (ink, focused);
+            sending it anyway is the secondary beside it. */}
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="ghost" onClick={onOverride}>
             {overrideLabel(action)}
-          </button>
-          <button
-            type="button"
-            autoFocus
-            onClick={onLeaveOut}
-            className="rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
+          </Button>
+          <Button variant="ink" autoFocus onClick={onLeaveOut}>
             Leave it out
-          </button>
+          </Button>
         </div>
       </div>
     </ModalShell>

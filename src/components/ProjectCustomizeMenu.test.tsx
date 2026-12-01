@@ -83,7 +83,7 @@ describe('ProjectCustomizeMenu', () => {
 
     await waitFor(() => {
       const saveButton = screen.getByText('Save') as HTMLButtonElement;
-      expect(saveButton).toBeDisabled();
+      expect(saveButton).toHaveAttribute('aria-disabled', 'true');
     });
   });
 
@@ -95,7 +95,7 @@ describe('ProjectCustomizeMenu', () => {
 
     await waitFor(() => {
       const saveButton = screen.getByText('Save') as HTMLButtonElement;
-      expect(saveButton).toBeDisabled();
+      expect(saveButton).toHaveAttribute('aria-disabled', 'true');
     });
   });
 

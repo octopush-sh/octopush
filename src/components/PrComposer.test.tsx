@@ -149,7 +149,7 @@ describe("PrComposer", () => {
     renderComposer();
     expect(await screen.findByText(/Couldn't draft: budget exceeded/)).toBeTruthy();
     expect((screen.getByLabelText("Pull request title") as HTMLInputElement).value).toBe("Export CSV");
-    expect(screen.getByRole("button", { name: "Open the pull request" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open the pull request" })).not.toHaveAttribute("aria-disabled");
   });
 
   it("pushes unpublished commits first, creates a draft PR and updates the chip store", async () => {
@@ -267,7 +267,7 @@ describe("PrComposer", () => {
     ipcMock.prDraftContext.mockResolvedValue({ branch: "feat/csv", diff: "", commits: [], template: null });
     renderComposer();
     expect(await screen.findByText(/no changes against main/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Open the pull request" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open the pull request" })).toHaveAttribute("aria-disabled", "true");
     expect(ipcMock.aiComplete).not.toHaveBeenCalled();
   });
 

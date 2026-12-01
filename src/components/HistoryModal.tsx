@@ -15,6 +15,9 @@ import { copyToClipboard } from "../lib/clipboard";
 import { formatRelTime } from "../lib/relTime";
 import { pushToast } from "./Toasts";
 import { ModalShell } from "./ModalShell";
+import { Button, FOCUS_RING } from "./controls/Button";
+import { SheetHead } from "./controls/Sheet";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE, SHEET_FRAME } from "../lib/sheetStyles";
 import { FileNameDialog } from "./FileNameDialog";
 import { Reveal } from "./primitives/Reveal";
 
@@ -146,18 +149,16 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
   return (
     <>
     <ModalShell onClose={onClose} ariaLabel="Commit history" panelClassName="w-[680px] max-w-[92vw]">
-      <div className="flex max-h-[72vh] flex-col overflow-hidden rounded-lg border border-octo-hairline bg-octo-panel">
-        <header className="flex h-11 shrink-0 items-center gap-3 border-b border-octo-hairline px-4">
-          <span className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-            History
-          </span>
+      <div className={`${SHEET_FRAME} flex max-h-[72vh] flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">Commit history</span>
           {loaded && commits.length > 0 && (
-            <span className="font-mono text-[10px] text-octo-mute">
+            <span className="font-mono text-[11px] text-octo-mute">
               {commits.length}
               {hasMore ? "+" : ""} commit{commits.length === 1 && !hasMore ? "" : "s"}
             </span>
           )}
-        </header>
+        </SheetHead>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           {!loaded ? (
@@ -165,36 +166,31 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
               <Loader2 size={14} className="animate-spin text-octo-mute" />
             </div>
           ) : commits.length === 0 ? (
-            <div className="px-4 py-10 text-center font-serif text-[13px] text-octo-mute">
+            <div className="px-4 py-10 text-center text-[13px] text-octo-mute">
               No commits yet on this branch.
             </div>
           ) : (
-            <ul>
+            <ul className="p-1.5">
               {commits.map((c) => {
                 const open = expandedSha === c.sha;
                 return (
-                  <li key={c.sha} className="octo-rise-in border-b border-octo-hairline/60 last:border-b-0">
+                  <li key={c.sha} className="octo-rise-in">
                     <div
-                      className={`group flex items-center gap-2 px-4 transition-colors ${
-                        open ? "bg-[var(--brass-ghost)]" : "hover:bg-octo-panel-2"
+                      className={`group flex items-center gap-1 rounded-control pl-2.5 pr-1 transition-colors duration-[var(--dur-quick)] ${
+                        open ? "bg-octo-panel-2" : "hover:bg-octo-panel-2"
                       }`}
                     >
                       <button
                         type="button"
                         onClick={() => void toggleExpand(c)}
                         title={open ? "Collapse this commit's diff" : "Show this commit's diff"}
-                        className="flex min-w-0 flex-1 items-baseline gap-2.5 py-2 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+                        className={`flex min-w-0 flex-1 items-baseline gap-2.5 rounded-control py-2 text-left ${FOCUS_RING}`}
                       >
-                        <span
-                          className="shrink-0 font-mono text-[10.5px]"
-                          style={{ color: "var(--brass-dim)" }}
-                        >
-                          {c.shaShort}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-octo-ivory">
+                        <span className="shrink-0 font-mono text-[11px] text-octo-mute">{c.shaShort}</span>
+                        <span className="min-w-0 flex-1 truncate text-[13px] text-octo-ivory">
                           {c.summary}
                         </span>
-                        <span className="shrink-0 font-mono text-[9.5px] text-octo-mute">
+                        <span className="shrink-0 font-mono text-[11px] text-octo-mute">
                           {c.authorName} · {formatRelTime(c.timestampMs)}
                         </span>
                       </button>
@@ -208,7 +204,7 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
                         }}
                         className={ROW_ACTION}
                       >
-                        <Copy size={12} />
+                        <Copy size={14} aria-hidden />
                       </button>
                       <button
                         type="button"
@@ -222,9 +218,9 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
                         className={ROW_ACTION}
                       >
                         {busySha === c.sha ? (
-                          <Loader2 size={12} className="animate-spin" />
+                          <Loader2 size={14} aria-hidden className="animate-spin" />
                         ) : (
-                          <Cherry size={12} />
+                          <Cherry size={14} aria-hidden />
                         )}
                       </button>
                       <button
@@ -238,7 +234,7 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
                         }}
                         className={ROW_ACTION}
                       >
-                        <Tag size={12} />
+                        <Tag size={14} aria-hidden />
                       </button>
                       <button
                         type="button"
@@ -251,17 +247,17 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
                         }}
                         className={ROW_ACTION_DANGER}
                       >
-                        <Undo2 size={12} />
+                        <Undo2 size={14} aria-hidden />
                       </button>
                     </div>
                     <Reveal open={open}>
-                      <div className="border-t border-octo-hairline/60 bg-octo-onyx px-4 py-2">
+                      <div className="mx-1 my-1 rounded-control bg-octo-onyx px-3 py-2">
                         {diffBySha[c.sha] === undefined ? (
-                          <div className="flex items-center gap-2 py-1 font-mono text-[10px] text-octo-mute">
-                            <Loader2 size={10} className="animate-spin" /> loading diff
+                          <div className="flex items-center gap-2 py-1 text-[12px] text-octo-mute">
+                            <Loader2 size={12} aria-hidden className="animate-spin" /> Loading the diff…
                           </div>
                         ) : diffBySha[c.sha] === "" ? (
-                          <div className="py-1 font-serif text-[12px] text-octo-mute">
+                          <div className="py-1 text-[12.5px] text-octo-mute">
                             This commit introduces no textual changes.
                           </div>
                         ) : (
@@ -279,18 +275,18 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
 
           {loaded && hasMore && (
             <div className="flex justify-center py-2">
-              <button
-                type="button"
+              <Button
+                variant="quiet"
+                size="sm"
                 disabled={loadingMore}
                 onClick={() => {
                   setLoadingMore(true);
                   void loadPage(commits.length);
                 }}
                 title="Load older commits"
-                className="rounded px-3 py-1 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute transition-colors hover:text-octo-brass disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
               >
                 {loadingMore ? "…" : "More"}
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -321,13 +317,13 @@ export function HistoryModal({ projectPath, onClose, onRepoChanged }: Props) {
   );
 }
 
-// Hidden-until-hover per-row action chrome (shared by copy/cherry-pick/tag).
-const ROW_ACTION =
-  "shrink-0 rounded p-1 text-octo-mute opacity-0 transition group-hover:opacity-70 hover:!text-octo-brass disabled:opacity-30 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass";
+// Hidden-until-hover per-row actions (copy, cherry-pick, tag): the icon
+// button at 24px, revealed by the row's hover or the button's own focus.
+const ROW_ACTION_FRAME = `inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute opacity-0 transition-[opacity,color,background-color] duration-[var(--dur-quick)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-30 ${FOCUS_RING}`;
+const ROW_ACTION = `${ROW_ACTION_FRAME} hover:bg-octo-panel hover:text-octo-ivory`;
 
-// Reset is destructive-leaning — it warms to rouge instead of brass.
-const ROW_ACTION_DANGER =
-  "shrink-0 rounded p-1 text-octo-mute opacity-0 transition group-hover:opacity-70 hover:!text-octo-rouge disabled:opacity-30 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-rouge";
+// Reset is destructive-leaning — it warms to rouge instead.
+const ROW_ACTION_DANGER = `${ROW_ACTION_FRAME} hover:bg-octo-panel hover:text-octo-rouge`;
 
 // ─── Reset dialog ──────────────────────────────────────────────────
 
@@ -356,15 +352,15 @@ function ResetDialog({
       ariaLabel="Reset branch"
       panelClassName="w-full max-w-[420px]"
     >
-      <div className="rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-        <h2 className="font-serif text-[18px] leading-tight tracking-[-0.005em] text-octo-ivory">
-          Reset to {commit.shaShort}
+      <div className={`${DIALOG_SHEET} w-full`}>
+        <h2 className={DIALOG_TITLE}>
+          Reset to <span className="font-mono text-[13px]">{commit.shaShort}</span>
         </h2>
-        <p className="mt-2 truncate font-mono text-[11px] text-octo-sage" title={commit.summary}>
+        <p className="mt-1.5 truncate text-[13px] text-octo-sage" title={commit.summary}>
           {commit.summary}
         </p>
 
-        <div role="radiogroup" aria-label="Reset mode" className="mt-4 space-y-1">
+        <div role="radiogroup" aria-label="Reset mode" className="mt-4 space-y-1.5">
           {RESET_MODES.map((m) => {
             const selected = mode === m.mode;
             return (
@@ -374,50 +370,36 @@ function ResetDialog({
                 role="radio"
                 aria-checked={selected}
                 onClick={() => setMode(m.mode)}
-                className={`flex w-full items-baseline gap-2 rounded-md border px-3 py-2 text-left transition focus-visible:outline-none focus-visible:ring-1 ${
-                  m.danger
-                    ? "focus-visible:ring-octo-rouge"
-                    : "focus-visible:ring-octo-brass"
-                } ${
+                // One ground each way: a rest `bg-octo-onyx` beside the chosen
+                // ghost would win on Tailwind's order, not the list's.
+                className={`flex w-full items-baseline gap-2.5 rounded-pop border px-3 py-2 text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
                   selected
                     ? m.danger
                       ? "border-[color:var(--rouge-border)] bg-[var(--rouge-ghost)]"
                       : "border-[color:var(--brass-dim)] bg-[var(--brass-ghost)]"
-                    : "border-octo-hairline hover:bg-octo-panel-2"
+                    : "border-octo-hairline-soft bg-octo-onyx hover:border-octo-border-strong"
                 }`}
               >
                 <span
-                  className={`w-12 shrink-0 font-mono text-[10px] uppercase tracking-[0.12em] ${
-                    m.danger ? "text-octo-rouge" : selected ? "text-octo-brass" : "text-octo-sage"
+                  className={`w-12 shrink-0 text-[13px] font-semibold capitalize ${
+                    m.danger ? "text-octo-rouge" : "text-octo-ivory"
                   }`}
                 >
                   {m.mode}
                 </span>
-                <span className="text-[11px] leading-snug text-octo-sage">{m.hint}</span>
+                <span className="text-[12.5px] leading-snug text-octo-sage">{m.hint}</span>
               </button>
             );
           })}
         </div>
 
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-md px-4 py-2 font-mono text-[11px] text-octo-sage transition hover:text-octo-ivory"
-          >
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="quiet" onClick={onCancel}>
             Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => onConfirm(mode)}
-            className={`rounded-md border px-4 py-2 font-mono text-[11px] transition ${
-              hard
-                ? "border-[color:var(--rouge-border)] bg-[var(--rouge-active-bg)] text-octo-rouge"
-                : "border-[color:var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-brass"
-            }`}
-          >
+          </Button>
+          <Button variant="ink" onClick={() => onConfirm(mode)}>
             {hard ? "Reset hard" : `Reset (${mode})`}
-          </button>
+          </Button>
         </div>
       </div>
     </ModalShell>

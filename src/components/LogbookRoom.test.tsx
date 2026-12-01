@@ -36,13 +36,13 @@ describe("LogbookRoom", () => {
     expect(logbookSummaryMock).not.toHaveBeenCalled();
   });
 
-  it("draws the upsell CTA as a ceremonial brass-ghost phrase, not a solid-brass button", () => {
+  it("draws the upsell CTA as the ink button: everyday, not ceremonial, never solid brass (#1352)", () => {
     setPlan([]);
     render(<LogbookRoom open onClose={vi.fn()} project={null} />);
     const cta = screen.getByRole("button", { name: "Open the full logbook with Pro" });
-    expect(cta.className).toContain("bg-[var(--brass-ghost)]");
-    expect(cta.className).toContain("border-[var(--brass-dim)]");
-    expect(cta.className).toContain("font-serif");
+    expect(cta).toHaveAttribute("data-variant", "ink");
+    expect(cta.className).toContain("bg-octo-ink-fill");
+    expect(cta.className).not.toContain("font-serif");
     expect(cta.className).not.toMatch(/(^|\s)bg-octo-brass(\s|$)/);
     expect(screen.queryByText("Upgrade to Pro")).not.toBeInTheDocument();
   });
@@ -172,7 +172,7 @@ describe("LogbookRoom", () => {
     }
   });
 
-  it("marks the active scope and period with a brass-ghost fill and ivory ink, not brass text", () => {
+  it("marks the active scope and period as the raised segment in ivory, never brass (#1352)", () => {
     setPlan(["logbook.reports"]);
     render(
       <LogbookRoom open onClose={vi.fn()} project={{ id: "p1", name: "atlas" } as ProjectInfo} />,
@@ -180,12 +180,13 @@ describe("LogbookRoom", () => {
     const active = screen.getAllByRole("button", { pressed: true });
     expect(active.map((b) => b.textContent)).toEqual(["atlas", "30 days"]);
     for (const b of active) {
-      expect(b).toHaveClass("bg-[var(--brass-ghost)]", "text-octo-ivory");
+      expect(b).toHaveClass("bg-octo-panel", "shadow-[var(--lift-soft)]", "text-octo-ivory");
       expect(b).not.toHaveClass("text-octo-brass");
+      expect(b.className).not.toContain("brass-ghost");
     }
     const idle = screen.getByRole("button", { name: "All missions" });
     expect(idle).toHaveClass("text-octo-mute");
-    expect(idle).not.toHaveClass("bg-[var(--brass-ghost)]");
+    expect(idle).not.toHaveClass("bg-octo-panel");
   });
 
   it("keeps brass off spend: the header total is ivory, the table's spent cells sage", async () => {

@@ -3,6 +3,8 @@ import { ipc } from "../lib/ipc";
 import { awaitProAfterCheckout } from "../lib/awaitPro";
 import { pushToast } from "./Toasts";
 import { ModalShell } from "./ModalShell";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE } from "../lib/sheetStyles";
 
 /** Shown when a Free user hits the monthly Direct-run cap (P2). The plan + the
  *  Dodo checkout link come from the Rust core; checkout opens in the browser. */
@@ -87,29 +89,17 @@ export function UpgradeSheet() {
 
   return (
     <ModalShell onClose={hide} ariaLabel="Upgrade to Pro" panelClassName="w-full max-w-[440px]">
-      <div className="rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-        <span className="font-mono text-[11px] uppercase tracking-wide text-octo-brass">
-          {copy.eyebrow}
-        </span>
-        <h2 className="mt-2 font-serif text-[18px] leading-tight text-octo-ivory">
-          {copy.title}
-        </h2>
-        <p className="mt-3 text-[13px] leading-relaxed text-octo-sage">{copy.body}</p>
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={hide}
-            className="rounded-md px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-sage"
-          >
+      <div className={`${DIALOG_SHEET} w-full`}>
+        <span className="octo-label">{copy.eyebrow}</span>
+        <h2 className={`mt-2 ${DIALOG_TITLE}`}>{copy.title}</h2>
+        <p className={DIALOG_TEXT}>{copy.body}</p>
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="quiet" onClick={hide}>
             Maybe later
-          </button>
-          <button
-            type="button"
-            onClick={() => void upgrade()}
-            className="rounded-lg bg-octo-brass px-4 py-2 font-serif text-sm text-octo-onyx transition-colors duration-[180ms] hover:bg-octo-brass-hi"
-          >
+          </Button>
+          <Button variant="ink" onClick={() => void upgrade()}>
             Upgrade to Pro
-          </button>
+          </Button>
         </div>
       </div>
     </ModalShell>

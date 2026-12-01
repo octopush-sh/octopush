@@ -18,7 +18,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 | ModeSwitcher: mono caps, brass-ghost fill, gliding brass indicator | A **segmented control**: sans title case; the chosen segment takes `panel` + `--lift-soft` and its icon turns brass (the window bar PR; the look is `SEGMENT_TRAY` / `segmentClass`, §4). |
 | Companion: sections split by hairlines; folds to a 56px strip | Sections split by 22px of space; folds to nothing (the Companion PR). |
 | `Sparkles` on "From a prompt" and the AI review | Retired with `✦`: `PenLine` (From a prompt), `ScanSearch` (the review pass), `CircleHelp` (Why?). Each surface's PR swaps it. |
-| `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR). |
+| `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR; the PR composer's Draft in the sweep, which deleted `TogglePill`). |
 
 **Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the sanctioned `⟶` sites (two since the Talk PR: `InlineTicketPicker`'s prompt and `HunkRail`'s focus marker; `CLAUDE.md` names three until the sweep); StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
 
@@ -35,6 +35,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - *PR 12, Settings, first half (the room, General, Editor, Appearance):* the room's header (the Octo, the label, a quiet `Esc` Close), the 220px nav with label-voice groups and the raised current row, and the pane grammar: one serif headline, one sans line, sans section titles over cards of rows; the 30 × 18 `Switch`; the theme grid as a radiogroup (§8 "Full-screen rooms", `src/components/settings/shared.tsx`). The second half carries it to Models, Usage, Routines, Integrations, Account, Shortcuts, Privacy and About: lists as cards of rows, stats as cards, master lists on the room's ground with the raised current line, every pane action a sans `Button` casting, and the Settings dialogs on the sheet's frame (`DIALOG_FRAME`).
 - *PR 9, Review:* the navigator on the ground (head: the small segmented `Changes · N` / `Files` and the fold; the lists under label-voice headings; the commit card and the split ink Commit at its foot); the toolbar as one row of named icons with Accept all (raised) at its end; one card per file; the hunk header of spec §3.10 in sans; the loading card, the error state and the empty state (§8 "Review mode — the canvas").
 - *PR 10, New mission:* the wizard sheet (§8 "The New mission sheet"): `ModalShell` at 620px with the project chip, the step index and Close in its header, one serif headline per step, the footer on the ground (Continue ink, Begin the mission ceremonial); six choice cards in a radiogroup; the Isolation disclosure replaced by the From, Git and Runs in facts (Read-only and Ships nothing in their place); the share list as switch rows (the toggle pill retired there).
+- *PR 13a, the sweep's surfaces:* the sheet, the dialog and the palette on one frame (§4 "Sheets, dialogs and palettes", `lib/sheetStyles.ts`, `controls/Sheet.tsx`): the command palette, the file finder and text search, the two ⌘⌥K switchers and Go to definition as palettes (icons for the old glyphs, label-voice headings, the inset brass edge on the keyboard's row); every remaining `ModalShell` user as a sheet or a dialog with its buttons cast ink / ghost / quiet (the safe answer of a confirm is the focused ink primary); toasts and the update toast as lifted `panel` cards; Mission Control and the Logbook with the Settings room header (`RoomClose` is the quiet `Esc` Close); context menus in sans with label-voice headers; `Listbox` in sans; `Switch` moved to `controls/`.
 - *PR 3, the rail:* on `bg` with a `hairline-soft` edge; every line a 6px card (`panel-2` under the pointer, the active mission the raised `panel` card); sans project lines and group names, the project group's label, mono monograms; the find field; Recently closed and Settings at the foot; the one focus ring on the line (§8 "Workspace rail — the index", `src/lib/railStyles.ts`).
 
 ---
@@ -191,7 +192,7 @@ One component, five castings: `src/components/controls/Button.tsx`. Height 28px,
 - **The icon button** (`IconAction`, or `ICON_BUTTON_CLASS`): 28px, mute, `panel-2` and ivory on hover, while pressed or while its menu is open. Always a `title` and an `aria-label` (the component takes one `label` for both).
 - **One focus ring** (`FOCUS_RING`): 1.5px brass, 2px off the control.
 - `buttonClass(variant, off)` gives the same casting to an element that can't be a `<button>`.
-- Until a surface's own PR of the epic lands, its existing buttons keep their look (the genesis block's CTA and quiet actions included).
+- Every surface of the epic is cast (the sweep, PR 13, did the rest). The genesis block keeps its own CTA and quiet framed actions (`genesisStyles.ts`), the Welcome desk's grammar.
 
 ### Label
 ```tsx
@@ -220,7 +221,7 @@ Tray: `panel-2`, 1px `border-strong`, 8px, 2px padding (`SEGMENT_TRAY`). Segment
   <Switch checked={gated} onChange={setGated} ariaLabel="Approval gate" />
 </label>
 ```
-An on/off control with no text of its own, 30×18 (the prototype's `.switch`; one component, `Switch` in `src/components/settings/shared.tsx`, which the Settings PR made and Direct reuses). Off: a `border-strong` edge (the control's boundary, 3:1), a sage knob. On: a brass-dim edge on brass-ghost and a brass knob, the one brass detail, because an "on" switch is the chosen thing. The knob slides on `--ease-octo`; reduced motion makes it instant. Its label is text beside it (wrap both in a `<label>`) and `ariaLabel` names it. Beside a gate switch the `⟜` is brass only while the gate is on and mute while it is off (`gateMarkClass` in `lib/directStyles.ts`), so an ungated stage never shows a gate mark in brass. It replaces the retired `TogglePill` (a mono caps chip that filled with brass): the Direct gate toggles and the builder's approval gate since PR 8, the mission wizard's sharing list in its PR. (The sweep can move it to `controls/` with the other primitives.)
+An on/off control with no text of its own, 30×18 (the prototype's `.switch`; one component, `Switch` in `src/components/controls/Switch.tsx`: the Settings PR made it, Direct, the mission wizard and the PR composer reuse it, and the sweep moved it to the primitives; `settings/shared.tsx` re-exports it). Off: a `border-strong` edge (the control's boundary, 3:1), a sage knob. On: a brass-dim edge on brass-ghost and a brass knob, the one brass detail, because an "on" switch is the chosen thing. The knob slides on `--ease-octo`; reduced motion makes it instant. Its label is text beside it (wrap both in a `<label>`) and `ariaLabel` names it. Beside a gate switch the `⟜` is brass only while the gate is on and mute while it is off (`gateMarkClass` in `lib/directStyles.ts`), so an ungated stage never shows a gate mark in brass. It replaces the retired `TogglePill` (a mono caps chip that filled with brass): the Direct gate toggles and the builder's approval gate since PR 8, the mission wizard's sharing list in PR 10, the PR composer's Draft in PR 13.
 
 **Choice chips** (a stage's tools and MCP servers in the builder, `CHOICE_CHIP` in `lib/directStyles.ts`): several choices that can each be on, each a 6px chip in mono 11 with `role="switch"`. Off: a `border-strong` edge and mute ink. On: a brass-dim edge on brass-ghost with ivory ink, the chosen-thing pattern of a choice card. Never mono caps, never brass ink.
 
@@ -338,6 +339,23 @@ A setting whose value is one of a list, read at rest and changed one click away 
 - **The options:** a radiogroup, one tab stop; a brass check on the current one (the popover's one brass, with the open icon), the label in sans 13 ivory and one line of help in sage under it; a longer tooltip on each. The arrows move and wrap (Home / End jump) and never choose; Space, Enter or a click chooses, closes and gives the focus back to the selector. ↑ / ↓ on the closed selector opens it.
 - **Locked:** a value the user can't change now (Plan only under a read-only mission) is the same 28px line with a `Lock`, `aria-disabled`, the reason as its title, and no popover.
 - The model picker is a selector drawn by `ModelPicker variant="fact"` (`Cpu`, the model's name, the chevron), because its list is long and lives in a portal; `factTriggerClass(open)` gives it the same frame.
+
+### Sheets, dialogs and palettes (Atelier, refined, #1352 PR 13)
+```tsx
+<ModalShell onClose={close} ariaLabel="Import a crew" panelClassName="w-full max-w-[720px]">
+  <div className={`${SHEET_FRAME} flex max-h-[84vh] flex-col`}>
+    <SheetHead onClose={close}><span className="octo-label">Import a crew</span></SheetHead>
+    <div className={SHEET_BODY}><SheetTitle title="Bring in a crew" lead="Nothing runs on import." /></div>
+    <SheetFoot keys="⌘↵ add · Esc close"><Button variant="quiet">Cancel</Button><Button variant="ink">Add</Button></SheetFoot>
+  </div>
+</ModalShell>
+```
+Everything in a `ModalShell` sits on **one frame** (`SHEET_FRAME`, `lib/sheetStyles.ts`): `panel`, the theme's `border`, `rounded-sheet` (14px), `--lift-float`, over `.octo-scrim`. Inside, structure is the `hairline-soft` line between head, body and foot; never a box in a box (a card inside a sheet sits on `bg` so it recedes: a crew's stage, a reset mode, a clip).
+- **A sheet** (spec §3.6): `SheetHead` (52px; what it is about in the label voice, a chip or a step index; Close as an `IconAction`, *Close  Esc*), the body with one serif 24px headline (`SheetTitle`, `SHEET_HEADLINE`) and one sans line, `SheetFoot` on `bg` (mono key hints at the left in sentence case, then the actions, the primary last). For a surface with its own work: the PR composer, a crew import, the role editor, What's new, the update alert, History, commit history.
+- **A dialog** (`DIALOG_SHEET` at 360–420px, 20px padding): one question. `DIALOG_TITLE` sans 15/600 (a dialog asks; it has no headline), `DIALOG_TEXT` sans 13 sage, fields on `border-strong` (`FIELD`, `FIELD_LABEL`), `DIALOG_ACTIONS` right-aligned: Cancel quiet, the primary ink. **A confirm's safe answer is its primary** where there is one (keep the sandbox, keep the session, leave the secret out): ink and focused, the risky one the ghost beside it. A destructive confirm (`ConfirmDialog`) casts its confirm ink and says what it destroys in the label and the sentence, never in a colour alone; there is no rouge button.
+- **A palette** (`PALETTE_FRAME`, top-anchored): the key that opened it in mono, a sans 14 query (`PALETTE_QUERY`, `PALETTE_INPUT`), rows in sans 13 (`PALETTE_ROW`: a 15px lucide icon or a mono monogram, mono 11 meta, a mono key on `panel-2`), cmdk's group headings in the label voice, a foot of mono key hints (`PALETTE_FOOT`). The keyboard's row is marked like the composer popovers' (`ACTIVE_ROW`): an inset 2px brass edge, ivory ink, no fill, the row's icon brass. A row whose own `aria-selected` says so (cmdk's, the file finder's) takes it from `aria-selected:` variants on `PALETTE_ROW`, and its icon from `group-aria-selected/palette-row:` (`PALETTE_ICON`, `PALETTE_ICON_ON_SELECTED`); a hand-rolled list uses `paletteRowClass(active)`, one ink each way. Never mark a row from a rule in `styles.css`'s components layer: the utilities come after it, so the row's own ink wins. `.octo-palette` only gives cmdk's group headings, which no class reaches, the label voice.
+- **Never:** glyph boxes or text glyphs as icons (`❦`, `◇`, `▸`, `↗`, `✓`, `▾`; arrows are icons), mono caps eyebrows, serif rows or placeholders, `shadow-2xl`, a `brass-ghost` row wash, `rounded-xl` frames, a runtime-injected `<style>`.
+- **Toasts** are the same family at the corner: a `panel` card, `rounded-card`, `--lift-float`, `.octo-rise-in`, the level's icon in its ink (info mute), title sans 12.5/500, body sans 12 sage, an action as a ghost `Button`, Dismiss as an `IconAction`.
 
 ### Solid connector line (traversed vs. pending)
 ```tsx
@@ -1060,7 +1078,7 @@ a secondary cue (WCAG 1.4.1).
 **Groups beyond the rail, as built.** Keep these when touching them:
 
 - **⌘K, a Groups section.** One row per group, in the rail's reading order
-  (`paletteGroups`). The glyph box holds the group's own mark, the 12px
+  (`paletteGroups`). The row leads with the group's own mark, the 14px
   chevron in its tint (mute untinted): the palette borrows the rail's sign
   for "this holds things and folds" rather than inventing a glyph. Name over
   a mono meta line (`acme-api · 3 missions`, `2 projects`, `empty`), the
@@ -1402,7 +1420,7 @@ Atelier, refined (#1352 PR 8): on the run track and the builder's nodes the subs
 
 **Provider dot tokens** — `--provider-anthropic / -openai / -deepseek / -ollama` exist for the decorative identity dots in the ModelPicker (and Direct surfaces that embed it). Decorative only; never for text or borders.
 
-**Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `TogglePill` (retiring: the `Switch` of §4, in `settings/shared.tsx`, replaces it surface by surface), `Stepper`, `Listbox` (portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
+**Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `Switch` (§4; `TogglePill` is retired), `Stepper`, `Sheet` (`SheetHead`, `SheetTitle`, `SheetFoot`; §4 "Sheets, dialogs and palettes"), `Listbox` (sans 13 with a `ChevronDown`, the list on `LIFTED_GROUND` at 10px, a brass `Check` on the chosen option and the inset brass edge on the keyboard's row; portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
 
 **The run view's grammar (Atelier, refined, #1352 PR 8, spec §4.4; classes in `src/lib/directStyles.ts`).** The run view sits on the canvas's ground, padded 12px 14px: the run header and the stage track are chrome, the focus pane is **the one card** where you act (`DIRECT_CARD`: `panel`, `hairline-soft`, 12px, `--lift-soft`), the ledger is a mono line, and the decision card appears only when the run waits on you or has ended. Nothing else is standing chrome: the panel bands under the header and the track are gone.
 
@@ -1459,12 +1477,16 @@ frames a destination, not an interruption. Rules:
   the container (`absolute inset-0 z-40`, onyx + `--brass-faint` radial wash,
   `octo-fade-in`) and the capture-phase Escape handling (defers to ModalShell
   dialogs stacked on top at z-50; never hijacks Escape from a focused field).
-  `<RoomClose>` is the canonical `ESC · CLOSE` affordance.
+  `<RoomClose>` is the canonical Close: a quiet `Button` reading `Esc` (mono,
+  mute) and "Close", titled with its label and `(Esc)` (#1352 PR 13).
 - Header (Settings, Atelier, refined, #1352, spec §4.8): 52px; the Octo at
   18px, the room's name in the label voice (`.octo-label`), and at the right a
   quiet `Button` reading `Esc` (mono, mute) + "Close". No serif headline in the
-  header: each pane carries one. Mission Control keeps the older recipe (mono
-  eyebrow + serif title + `RoomClose`) until the sweep (PR 13).
+  header: each pane carries one. Mission Control and the Logbook take the
+  same header since the sweep (PR 13): the Octo, the label, then their own
+  facts (the fleet's counts and ledger; the scope and period switches and the
+  totals) and actions, and `RoomClose`. Their bands and table heads are in
+  the label voice; their cards are `panel` cards on `--lift-soft`.
 - **Settings nav:** 220px on the room's ground, a `hairline-soft` right edge;
   groups in the label voice; rows 32px, 6px, sans 13 in sage (ivory on
   `panel-2` under the pointer); the current row takes `panel` + `--lift-soft`

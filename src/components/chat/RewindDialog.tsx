@@ -11,9 +11,12 @@
  * A rewind that stops part-way keeps the dialog open with the reason and
  * its own "Undo the rewind".
  */
-import { useEffect, useState } from "react";
+import { tourId } from "../../lib/tour/ids";
+import { useEffect, useRef, useState } from "react";
 import { History } from "lucide-react";
 import { ModalShell } from "../ModalShell";
+import { Button } from "../controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE } from "../../lib/sheetStyles";
 import { pushToast } from "../Toasts";
 import { ipc } from "../../lib/ipc";
 import { useChatStore } from "../../stores/chatStore";
@@ -57,6 +60,16 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
     };
   }, [threadId, messageId]);
 
+  const changes = preview?.changes ?? [];
+  const untouched = stopped?.untouched ?? preview?.untouched ?? [];
+  const note = outsideNote(changes);
+  const leftNote = untouchedNote(untouched);
+  const disabled = busy || !preview || changes.length === 0 || stopped !== null;
+
+  // A second press lands before React re-renders the buttons as disabled; the
+  // ref holds the gate shut from the first one.
+  const inFlight = useRef(false);
+
   async function undo() {
     try {
       const back = await ipc.undoTalkRewind(threadId);
@@ -78,20 +91,27 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
   }
 
   async function undoStopped() {
+    if (busy || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     const done = await undo();
+    inFlight.current = false;
     setBusy(false);
     if (done) onClose();
   }
 
   async function confirm(fork: boolean) {
-    if (!preview) return;
+    // The buttons say why they can't be used; the handler holds the same
+    // line, so no path (a key, a stale render) rewinds what it shouldn't.
+    if (disabled || inFlight.current || !preview) return;
+    inFlight.current = true;
     setBusy(true);
     let outcome: RewindOutcome;
     try {
       outcome = await ipc.rewindTalkFiles(threadId, messageId, preview.current);
     } catch (e) {
       setError(rewindError(e));
+      inFlight.current = false;
       setBusy(false);
       return;
     }
@@ -100,6 +120,7 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
       // offer the way back to how the files were before.
       setStopped(outcome);
       setError(null);
+      inFlight.current = false;
       setBusy(false);
       await refreshThread(workspaceId).catch(() => {});
       return;
@@ -123,22 +144,16 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
     }
   }
 
-  const changes = preview?.changes ?? [];
-  const untouched = stopped?.untouched ?? preview?.untouched ?? [];
-  const note = outsideNote(changes);
-  const leftNote = untouchedNote(untouched);
-  const disabled = busy || !preview || changes.length === 0 || stopped !== null;
-
   return (
     <ModalShell onClose={onClose} closeOnBackdrop={false} ariaLabel="Rewind files" panelClassName="w-full max-w-[520px]">
-      <div data-tour="talk-rewind-dialog" className="rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
-        <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
+      <div data-tour="talk-rewind-dialog" className={`${DIALOG_SHEET} w-full`}>
+        <div className="flex items-center gap-1.5 text-octo-mute">
           <span title="Rewind files" className="inline-flex">
-            <History size={12} strokeWidth={1.75} aria-hidden />
+            <History size={14} strokeWidth={1.75} aria-hidden />
           </span>
-          <span>Rewind files</span>
+          <span className="octo-label">Rewind files</span>
         </div>
-        <h2 className="mt-2 font-serif text-[18px] leading-tight tracking-[-0.005em] text-octo-ivory">
+        <h2 className={`mt-2 ${DIALOG_TITLE}`}>
           {stopped
             ? "The rewind stopped part-way."
             : preview
@@ -150,14 +165,14 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
         {changes.length > 0 && (
           <ul className="octo-scroll mt-3 max-h-[240px] space-y-1 overflow-y-auto" aria-label="What will change">
             {changes.map((c) => (
-              <li key={c.path} className="octo-rise-in flex min-w-0 items-baseline gap-2 font-mono text-[11px]">
-                <span className="w-12 shrink-0 text-octo-mute">{KIND_LABEL[c.kind]}</span>
+              <li key={c.path} className="octo-rise-in flex min-w-0 items-baseline gap-2 font-mono text-[11.5px]">
+                <span className="w-14 shrink-0 font-sans text-[12px] text-octo-mute">{KIND_LABEL[c.kind]}</span>
                 <span className="min-w-0 truncate text-octo-sage" title={c.path}>
                   {c.path}
                 </span>
                 {c.outsideTalk && (
                   <span
-                    className="ml-auto shrink-0 text-octo-warning"
+                    className="ml-auto shrink-0 font-sans text-[12px] text-octo-warning"
                     title="Changed outside this conversation since this turn: by you, another conversation or a terminal"
                   >
                     changed outside
@@ -168,20 +183,20 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
           </ul>
         )}
         {note && (
-          <p data-tour="talk-rewind-outside" className="mt-3 text-[12px] leading-relaxed text-octo-warning">
+          <p data-tour="talk-rewind-outside" className="mt-3 text-[12.5px] leading-[1.5] text-octo-warning">
             {note}
           </p>
         )}
         {leftNote && (
           <div data-tour="talk-rewind-untouched" className="mt-3">
-            <p className="text-[12px] leading-relaxed text-octo-sage">{leftNote}</p>
+            <p className="text-[12.5px] leading-[1.5] text-octo-sage">{leftNote}</p>
             <ul className="octo-scroll mt-1 max-h-[120px] space-y-1 overflow-y-auto" aria-label="Left untouched">
               {untouched.map((u) => (
-                <li key={u.path} className="octo-rise-in flex min-w-0 items-baseline gap-2 font-mono text-[11px]">
+                <li key={u.path} className="octo-rise-in flex min-w-0 items-baseline gap-2 font-mono text-[11.5px]">
                   <span className="min-w-0 truncate text-octo-mute" title={u.path}>
                     {u.path}
                   </span>
-                  <span className="ml-auto shrink-0 text-octo-mute" title={UNTOUCHED_TITLE[u.reason]}>
+                  <span className="ml-auto shrink-0 font-sans text-[12px] text-octo-mute" title={UNTOUCHED_TITLE[u.reason]}>
                     {UNTOUCHED_LABEL[u.reason]}
                   </span>
                 </li>
@@ -190,57 +205,37 @@ export function RewindDialog({ workspaceId, threadId, messageId, onClose }: Prop
           </div>
         )}
         {stopped && (
-          <p className="mt-3 text-[12px] leading-relaxed text-octo-rouge">
+          <p className="mt-3 text-[12.5px] leading-[1.5] text-octo-rouge">
             {stopped.changed} {stopped.changed === 1 ? "file was" : "files were"} changed before it stopped: {stopped.error}
             {stopped.canUndo
               ? " The files as they were before the rewind are kept, and you can put them back."
               : " The state before the rewind could not be recorded, so there is no undo."}
           </p>
         )}
-        {error && <p className="mt-3 text-[12px] leading-relaxed text-octo-rouge">{error}</p>}
-        <p className="mt-3 text-[12px] leading-relaxed text-octo-sage">
+        {error && <p className="mt-3 text-[12.5px] leading-[1.5] text-octo-rouge">{error}</p>}
+        <p className="mt-3 text-[12.5px] leading-[1.5] text-octo-sage">
           The conversation stays as it is. Your staged changes and branch are left alone, and so is any file that is git-ignored now or was at that turn. The notice that follows offers an undo for a few seconds.
         </p>
-        <p data-tour="talk-rewind-storage" className="mt-2 text-[11px] leading-relaxed text-octo-mute">
+        <p data-tour="talk-rewind-storage" className="mt-2 text-[12px] leading-[1.5] text-octo-mute">
           Checkpoints are kept in this repository as git objects under refs/octopush/talk/, untracked files included, for up to 30 days. Files with a sensitive name, such as an env file or a private key, are never stored.
         </p>
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="font-mono text-[10px] uppercase tracking-[0.2em] text-octo-mute transition-colors hover:text-octo-sage"
-          >
+        {/* Rewind the files is the one primary (ink, focused); forking is
+            the secondary beside it. After a stop, Undo is the way back. */}
+        <div className={DIALOG_ACTIONS}>
+          <Button variant="quiet" onClick={onClose}>
             {stopped ? "Close" : "Cancel"}
-          </button>
+          </Button>
           {stopped?.canUndo && (
-            <button
-              type="button"
-              disabled={busy}
-              data-tour="talk-rewind-undo"
-              onClick={() => void undoStopped()}
-              className="rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:cursor-not-allowed disabled:opacity-40"
-            >
+            <Button variant="ghost" disabled={busy} tour={tourId("talk-rewind-undo")} onClick={() => void undoStopped()}>
               Undo the rewind
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => void confirm(true)}
-            className="rounded-md border border-octo-border-strong px-4 py-2 font-serif text-[13px] text-octo-sage transition-colors duration-[180ms] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:cursor-not-allowed disabled:opacity-40"
-          >
+          <Button variant="ghost" disabled={disabled} onClick={() => void confirm(true)}>
             Rewind and fork from here
-          </button>
-          <button
-            type="button"
-            autoFocus
-            disabled={disabled}
-            data-tour="talk-rewind-confirm"
-            onClick={() => void confirm(false)}
-            className="rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass disabled:cursor-not-allowed disabled:opacity-40"
-          >
+          </Button>
+          <Button variant="ink" autoFocus disabled={disabled} tour={tourId("talk-rewind-confirm")} onClick={() => void confirm(false)}>
             Rewind the files
-          </button>
+          </Button>
         </div>
       </div>
     </ModalShell>

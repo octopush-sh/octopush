@@ -175,7 +175,7 @@ describe("CrewImportSheet", () => {
     expect(screen.getByText("Stage 2: unknown tool 'format_disk'")).toBeInTheDocument();
     expect(screen.queryByText(/Stage \d+: Stage/i)).not.toBeInTheDocument();
     expect(screen.getByText("role 'odd' has an unknown tool 'teleport'")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Add this crew to my library" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add this crew to my library" })).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByText(/nothing was saved/)).toBeInTheDocument();
   });
 
@@ -205,7 +205,7 @@ describe("CrewImportSheet", () => {
     useCrewImportStore.getState().show("{crew}", null);
     render(<CrewImportHost />);
     expect(screen.getByText("Reading the crew…")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Add this crew to my library" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add this crew to my library" })).toHaveAttribute("aria-disabled", "true");
     resolve(GOOD);
     expect(await screen.findByText("Bugfix relay")).toBeInTheDocument();
     expect(screen.queryByText("Reading the crew…")).not.toBeInTheDocument();
@@ -222,7 +222,7 @@ describe("CrewImportSheet", () => {
     expect(await screen.findByText("database is locked")).toBeInTheDocument();
     expect(useCrewImportStore.getState().open).toBe(true);
     expect(screen.getByText("Bugfix relay")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Add this crew to my library" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add this crew to my library" })).not.toHaveAttribute("aria-disabled"));
     expect(createRunMock).not.toHaveBeenCalled();
   });
 

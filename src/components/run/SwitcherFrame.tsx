@@ -1,10 +1,19 @@
 import type { ReactNode, RefObject } from "react";
 import { ModalShell } from "../ModalShell";
+import {
+  PALETTE_EMPTY,
+  PALETTE_FOOT,
+  PALETTE_FRAME,
+  PALETTE_INPUT,
+  PALETTE_KEY,
+  PALETTE_QUERY,
+  paletteRowClass,
+} from "../../lib/sheetStyles";
 
 interface Props {
   onClose: () => void;
   ariaLabel: string;
-  /** The brass key glyph before the query (`⌘⌥K`, `⌘D`). */
+  /** The key that opened it, before the query (`⌘⌥K`, `⌘D`), in mono. */
   glyph: string;
   inputRef: RefObject<HTMLInputElement | null>;
   query: string;
@@ -23,18 +32,31 @@ interface Props {
   hints: ReactNode;
 }
 
-/** A switcher row's border and wash, selected or not. */
+/** A switcher row, selected or not: the palette's row (`paletteRowClass`),
+ *  its keyboard-active one marked by the inset brass edge. */
 export function switcherRowClass(selected: boolean, extra = ""): string {
-  return `flex w-full items-center gap-3 border-l-2 px-4 py-2 text-left transition-colors duration-[180ms] ${extra} ${
-    selected ? "border-l-octo-brass bg-[var(--brass-ghost)]" : "border-l-transparent hover:bg-octo-panel-2"
-  }`;
+  return paletteRowClass(selected, `py-2 ${extra}`);
 }
+
+/** A switcher's line when nothing matches. */
+export const SWITCHER_EMPTY = PALETTE_EMPTY;
+
+/** A switcher row's name: sans 13 in ivory (a name, not data). */
+export const SWITCHER_NAME = "min-w-0 flex-1 truncate text-[13px] text-octo-ivory";
+
+/** A switcher row's second line: mono 11 in mute (a command, a time). */
+export const SWITCHER_META = "mt-0.5 flex min-w-0 items-center font-mono text-[11px] text-octo-mute";
+
+/** The last row that opens a new one: sans 13/500 in ivory, a `Plus` before
+ *  it. Everyday, so not brass and not serif. */
+export const SWITCHER_NEW = "text-[13px] font-medium text-octo-ivory";
 
 /**
  * The chrome both ⌘⌥K switchers share: Run's sessions and Talk's
- * conversations. A top-anchored ModalShell (scrim, entrance motion, Escape),
- * the query line with its key glyph, the list, and the foot of key hints.
- * Each switcher owns its rows and its keys.
+ * conversations. A top-anchored ModalShell (scrim, entrance motion, Escape)
+ * holding the palette's frame (Atelier, refined, #1352; `lib/sheetStyles.ts`):
+ * the query line with its key, the list, and the foot of key hints. Each
+ * switcher owns its rows and its keys.
  */
 export function SwitcherFrame({
   onClose,
@@ -55,9 +77,9 @@ export function SwitcherFrame({
 }: Props) {
   return (
     <ModalShell onClose={onClose} align="top" topOffset="pt-[16vh]" ariaLabel={ariaLabel} initialFocus={inputRef}>
-      <div className="w-[470px] max-w-[92vw] overflow-hidden rounded-xl border border-octo-hairline bg-octo-panel">
-        <div className="flex items-center gap-3 border-b border-octo-hairline px-4 py-3">
-          <span className="font-mono text-[10px] tracking-[0.1em] text-octo-brass">{glyph}</span>
+      <div className={`${PALETTE_FRAME} w-[470px] max-w-[92vw]`}>
+        <div className={PALETTE_QUERY}>
+          <span aria-hidden className={PALETTE_KEY}>{glyph}</span>
           <input
             ref={inputRef}
             autoFocus
@@ -68,7 +90,7 @@ export function SwitcherFrame({
             onKeyDown={onKeyDown}
             placeholder={placeholder}
             aria-label={inputLabel}
-            className="flex-1 bg-transparent font-serif text-[14px] text-octo-ivory outline-none placeholder:font-serif placeholder:text-octo-mute"
+            className={PALETTE_INPUT}
           />
         </div>
 
@@ -78,8 +100,8 @@ export function SwitcherFrame({
           {children}
         </div>
 
-        {/* The app's canonical key-hint voice: mono caps, `ESC · CLOSE`. */}
-        <div className="flex gap-4 border-t border-octo-hairline px-4 py-2 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute">
+        {/* The palette's foot: keys in mono, their words in sentence case. */}
+        <div className={PALETTE_FOOT}>
           {hints}
           <span>Esc · Dismiss</span>
         </div>

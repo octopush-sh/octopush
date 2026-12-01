@@ -3,6 +3,8 @@ import { Search } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { GhIssue } from "../lib/types";
 import { ModalShell } from "./ModalShell";
+import { SheetHead, SheetTitle } from "./controls/Sheet";
+import { SHEET_FRAME } from "../lib/sheetStyles";
 
 /** Pick an open GitHub issue for the "Ship it" flow. Preflights readiness
  *  FIRST — the crew's `pull_request` stage needs a github.com origin and an
@@ -64,14 +66,12 @@ export function GithubIssuePicker({
 
   return (
     <ModalShell onClose={onClose} ariaLabel="Ship a GitHub issue" panelClassName="w-full max-w-[560px]">
-      <div className="flex max-h-[64vh] flex-col overflow-hidden rounded-xl border border-octo-hairline bg-octo-panel shadow-2xl">
-        <div className="border-b border-octo-hairline px-5 pt-4 pb-3">
-          <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
-            Direct · ship an issue
-          </span>
-          <h2 className="mt-1 font-serif text-[17px] leading-tight text-octo-ivory">
-            Pick an issue — the crew takes it from here.
-          </h2>
+      <div className={`${SHEET_FRAME} flex max-h-[64vh] flex-col`}>
+        <SheetHead onClose={onClose}>
+          <span className="octo-label">Ship an issue</span>
+        </SheetHead>
+        <div className="px-5 pb-3 pt-[22px]">
+          <SheetTitle title="Pick an issue — the crew takes it from here." />
         </div>
 
         {state.kind === "loading" && (
@@ -96,23 +96,23 @@ export function GithubIssuePicker({
         )}
 
         {state.kind === "error" && (
-          <p className="px-5 py-10 text-center font-mono text-[11px] text-octo-mute">{state.message}</p>
+          <p className="px-5 py-10 text-center font-mono text-[11.5px] text-octo-mute">{state.message}</p>
         )}
 
         {state.kind === "ready" && (
           <>
-            <div className="flex items-center gap-2 border-b border-octo-hairline px-5 py-2">
-              <Search size={12} className="shrink-0 text-octo-mute" aria-hidden />
+            <div className="mx-5 mb-2 flex h-8 items-center gap-2 rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 focus-within:border-octo-brass">
+              <Search size={13} className="shrink-0 text-octo-mute" aria-hidden />
               <input
                 autoFocus
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
                 placeholder="Filter by title or number"
                 aria-label="Filter issues"
-                className="w-full bg-transparent font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute"
+                className="w-full bg-transparent text-[13px] text-octo-ivory outline-none placeholder:text-octo-mute"
               />
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="min-h-0 flex-1 overflow-y-auto border-t border-octo-hairline-soft p-1.5">
               {filtered.length === 0 ? (
                 <p className="px-5 py-10 text-center text-[13px] text-octo-mute">
                   {state.issues.length === 0 ? "No open issues." : "Nothing matches."}
@@ -120,15 +120,15 @@ export function GithubIssuePicker({
               ) : (
                 <ul>
                   {filtered.map((issue) => (
-                    <li key={issue.number} className="border-b border-octo-hairline/60 last:border-b-0">
+                    <li key={issue.number}>
                       <button
                         type="button"
                         onClick={() => onPick(issue)}
                         title="Put the crew on this issue"
-                        className="block w-full px-5 py-2.5 text-left transition-colors duration-[180ms] hover:bg-[var(--brass-ghost)] focus-visible:bg-[var(--brass-ghost)] focus-visible:outline-none"
+                        className="block w-full rounded-control px-3.5 py-2 text-left transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
                       >
                         <div className="flex items-baseline gap-2">
-                          <span className="octo-tabular shrink-0 font-mono text-[11px] text-octo-brass">
+                          <span className="octo-tabular shrink-0 font-mono text-[11.5px] text-octo-mute">
                             #{issue.number}
                           </span>
                           <span className="min-w-0 flex-1 truncate text-[13px] text-octo-ivory">
@@ -136,7 +136,7 @@ export function GithubIssuePicker({
                           </span>
                         </div>
                         {issue.body.trim() && (
-                          <p className="mt-0.5 truncate pl-6 font-mono text-[10px] text-octo-mute">
+                          <p className="mt-0.5 truncate text-[12px] text-octo-sage">
                             {issue.body.split("\n")[0].slice(0, 120)}
                           </p>
                         )}
