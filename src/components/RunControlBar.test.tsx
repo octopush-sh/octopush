@@ -99,7 +99,7 @@ describe("RunControlBar", () => {
     const h = handlers();
     render(<RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} {...h} />);
     expect(screen.getByText(/checkpoint/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Approve & continue/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Approve$/i }));
     expect(h.onApprove).toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /^Reject$/i }));
     // The editor crossfades in (FadeSwap holds the old view ~120ms first).
@@ -111,7 +111,7 @@ describe("RunControlBar", () => {
 
   it("checkpoint: the beacon pulses the primary CTA — and only when granted", () => {
     // Law 2 — the single brass beacon. With beacon the decide row pulses
-    // exactly one element (Approve & continue); without it, nothing pulses.
+    // exactly one element (Approve); without it, nothing pulses.
     const h = handlers();
     const withBeacon = render(
       <RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} beacon {...h} />,
@@ -285,7 +285,7 @@ describe("RunControlBar", () => {
     render(<RunControlBar run={run("paused")} blockedStage={blocked} loopTargetRole={null} loopState={null} {...h} />);
     // The answer form replaces the Approve/Reject decision.
     expect(screen.getByText(/the crew asked you/i)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Approve & continue/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Approve$/i })).not.toBeInTheDocument();
     expect(screen.getByText("Postgres or SQLite?")).toBeInTheDocument();
     expect(screen.getByText("the schema differs")).toBeInTheDocument();
 
@@ -316,7 +316,7 @@ describe("RunControlBar", () => {
   it("normal gate: a stage without blockedQuestions keeps Approve/Reject, not the answer form", () => {
     const h = handlers();
     render(<RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} {...h} />);
-    expect(screen.getByRole("button", { name: /Approve & continue/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Approve$/i })).toBeInTheDocument();
     expect(screen.queryByText(/the crew asked you/i)).not.toBeInTheDocument();
   });
   it("secret hold: names what was found and makes approving an explicit override", () => {
@@ -330,7 +330,7 @@ describe("RunControlBar", () => {
     render(<RunControlBar run={run("paused")} blockedStage={held} loopTargetRole={null} loopState={null} beacon {...h} />);
     expect(screen.getByText("possible secret")).toBeInTheDocument();
     expect(screen.getByText(/possible secret · GitHub token in tests\/fixtures\.ts:12/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Approve & continue/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Approve$/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Proceed regardless" }));
     expect(h.onApprove).toHaveBeenCalled();
   });
@@ -408,7 +408,7 @@ describe("RunControlBar", () => {
       render(<RunControlBar run={run("paused")} blockedStage={gate} loopTargetRole={null} loopState={null} nextStageLabel={null} {...h2} />);
       // Visible text, not a tooltip.
       expect(screen.getByText(/2 comments\. No stage follows to take them: Approve leaves them out, Reject carries them\./)).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /Approve & continue/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Approve$/ })).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Approve without comments" }));
       // They go with the approve; the store sets them aside once it went through.
       expect(h2.onApprove.mock.calls[0][0]).toHaveLength(2);
@@ -423,8 +423,10 @@ describe("RunControlBar", () => {
     useRunsStore.setState({ approvingGates: { [`${gate.runId}:${gate.id}`]: true } });
     try {
       render(<RunControlBar run={run("paused")} blockedStage={gate} loopTargetRole={null} loopState={null} {...h} />);
-      const approve = screen.getByRole("button", { name: /Approve & continue/ });
-      expect(approve).toBeDisabled();
+      const approve = screen.getByRole("button", { name: /^Approve$/ });
+      // Disabled says why (#1352): focusable, aria-disabled, the reason as its title.
+      expect(approve).toHaveAttribute("aria-disabled", "true");
+      expect(approve).toHaveAttribute("title", "Approving: the decision is on its way");
       fireEvent.click(approve);
       expect(h.onApprove).not.toHaveBeenCalled();
     } finally {
@@ -492,5 +494,62 @@ describe("RunControlBar", () => {
       // An amber halt: the pulse follows its ink, never brass (#818).
       expect(container.querySelector(".octo-stage-pulse")).toHaveClass("octo-stage-pulse-warning");
     });
+  });
+});
+
+describe("RunControlBar — the decision card (Atelier, refined, #1352 PR 8)", () => {
+  const variant = (name: RegExp | string) => screen.getByRole("button", { name }).getAttribute("data-variant");
+
+  it("a gate: a card saying who holds it; Approve is ink at the right edge, Send back ghost, Reject and Abort quiet", () => {
+    const h = handlers();
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ loopTargetPosition: 0, loopMaxIterations: 3 })}
+        loopTargetRole="Implement" loopState={{ iteration: 0, max: 3 }} {...h} />,
+    );
+    const card = container.firstElementChild!;
+    expect(card).toHaveClass("rounded-card", "bg-octo-panel", "border-octo-hairline-soft");
+    expect(card.textContent).toContain("holds the gate.");
+    expect(variant(/^Approve$/)).toBe("ink");
+    expect(variant(/^Send back to Implement$/)).toBe("ghost");
+    expect(variant(/^Reject$/)).toBe("quiet");
+    expect(variant(/^Abort$/)).toBe("quiet");
+    const buttons = Array.from(card.querySelectorAll("button"));
+    expect(buttons.at(-1)).toHaveTextContent("Approve");
+  });
+
+  it("a halt: the stage's name and cause, an alert icon, Re-run · N turns ink, Re-run with feedback ghost", () => {
+    const h = handlers();
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ status: "failed", error: "compile error: missing semicolon" })}
+        loopTargetRole={null} loopState={null} {...h} />,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText("stage halted").parentElement!.querySelector("svg")).not.toBeNull();
+    expect(variant(/^Re-run · 50 turns$/)).toBe("ink");
+    expect(variant(/^Re-run with feedback$/)).toBe("ghost");
+    expect(container.textContent).not.toContain("✕");
+  });
+
+  it("a draft begins with the ceremonial CTA, the only casting that spends brass", () => {
+    const h = handlers();
+    render(<RunControlBar run={run("draft")} blockedStage={null} loopTargetRole={null} loopState={null} {...h} />);
+    expect(variant(/Begin this run/)).toBe("ceremonial");
+  });
+
+  it("no everyday action is serif or solid brass anymore", () => {
+    const h = handlers();
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole="Implement" loopState={{ iteration: 0, max: 3 }} {...h} />,
+    );
+    for (const b of Array.from(container.querySelectorAll("button"))) {
+      expect(b.className).not.toMatch(/\bfont-serif\b|\bbg-octo-brass\b/);
+    }
+  });
+
+  it("the terminal bar re-runs with a ghost Run it again", () => {
+    const h = handlers();
+    render(<RunControlBar run={run("completed")} blockedStage={null} loopTargetRole={null} loopState={null} {...h} />);
+    expect(variant(/Run it again/)).toBe("ghost");
+    expect(screen.getByText("completed")).toHaveClass("octo-label", "text-octo-verdigris");
   });
 });

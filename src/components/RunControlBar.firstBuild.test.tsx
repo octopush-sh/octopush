@@ -49,7 +49,7 @@ describe("RunControlBar · First build (#1318)", () => {
     const fb = firstBuild(3);
     const h = handlers();
     render(<RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} firstBuild={fb} {...h} />);
-    expect(screen.getByText("✕ stage halted")).toBeInTheDocument();
+    expect(screen.getByText("stage halted")).toBeInTheDocument();
     expect(screen.getByText("The build stopped at Scaffold.")).toBeInTheDocument();
     expect(screen.getByText("npm init exited 1 · EACCES: permission denied")).toBeInTheDocument();
     expect(screen.getByText("$0.18 of $2.00 spent")).toBeInTheDocument();
@@ -138,7 +138,10 @@ describe("RunControlBar · the end of a First build (#1318, B4)", () => {
     expect(screen.getByText("First build · 5 stages · 1 review loop · 3 steps continued on their own · $0.62 of $2.00")).toBeInTheDocument();
     const keep = screen.getByRole("button", { name: "Keep it" });
     expect(keep).toHaveAttribute("data-tour", "first-build-keep");
-    expect(keep).toHaveClass("octo-stage-pulse", "font-serif");
+    // The one everyday primary of the card (spec §2.3: Keep it isn't one of
+    // the ceremonial CTAs), carrying the beacon.
+    expect(keep).toHaveClass("octo-stage-pulse");
+    expect(keep).toHaveAttribute("data-variant", "ink");
     // No approve, reject, re-run or abort of the gate's own.
     for (const name of [/Approve/, /Reject/, /Re-run/, /^Abort$/]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     fireEvent.click(keep);
@@ -156,13 +159,15 @@ describe("RunControlBar · the end of a First build (#1318, B4)", () => {
     expect(screen.getByText("Start from what the reviewer noticed")).toBeInTheDocument();
     expect(screen.getByText("$1.38 left in this build's budget")).toBeInTheDocument();
     const send = screen.getByRole("button", { name: "Send it back to the crew" });
-    expect(send).toBeDisabled();
+    expect(send).toHaveAttribute("aria-disabled", "true");
     expect(send).toHaveAttribute("title", "Say what should change");
+    fireEvent.click(send);
+    expect(e.onSendBack).not.toHaveBeenCalled();
     const note = screen.getByRole("button", { name: "the hero image has no alt text" });
     expect(note).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(note);
     expect(note).toHaveAttribute("aria-pressed", "true");
-    expect(send).toBeEnabled();
+    expect(send).not.toHaveAttribute("aria-disabled");
     fireEvent.change(screen.getByLabelText("What should change"), { target: { value: "add the opening hours" } });
     fireEvent.click(send);
     expect(e.onSendBack).toHaveBeenCalledWith("add the opening hours\n\nReviewer's notes the director chose:\n- the hero image has no alt text");
@@ -210,10 +215,12 @@ describe("RunControlBar · the end of a First build (#1318, B4)", () => {
     expect(e.onRaiseAndContinue).toHaveBeenCalledWith(4.5);
     // Not above the budget: nothing to raise to.
     fireEvent.change(field, { target: { value: "1" } });
-    expect(screen.getByRole("button", { name: /and continue/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /and continue/ })).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("button", { name: /and continue/ }));
+    expect(e.onRaiseAndContinue).toHaveBeenCalledTimes(1);
     // Not an amount: `5e2` isn't five hundred dollars.
     fireEvent.change(field, { target: { value: "5e2" } });
-    expect(screen.getByRole("button", { name: /and continue/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /and continue/ })).toHaveAttribute("aria-disabled", "true");
     fireEvent.change(field, { target: { value: "4.5" } });
     fireEvent.click(screen.getByRole("button", { name: "Stop and look at what exists" }));
     expect(e.onStopAndLook).toHaveBeenCalledTimes(1);

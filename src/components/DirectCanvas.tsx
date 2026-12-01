@@ -4,7 +4,7 @@ import { useRunsStore } from "../stores/runsStore";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { labelForRole } from "../lib/stageMeta";
 import { beaconAnchor } from "../lib/beacon";
-import { IconButton } from "./controls/IconButton";
+import { DIRECT_CARD, iconButtonClass } from "../lib/directStyles";
 import { PipelineSetup } from "./PipelineSetup";
 import { PipelineBuilder } from "./PipelineBuilder";
 import { RunFlow } from "./RunFlow";
@@ -215,88 +215,111 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
       selectRun(workspaceId, null);
     };
 
+    const showRunControls = run.status === "running" && !blockedStage;
     body = (
-      <div className="flex min-h-0 flex-1 flex-col">
-        {/* Run header — stage count + the brief, always legible. */}
-        <div className="flex items-center gap-4 border-b border-octo-hairline bg-octo-panel px-4 py-2.5">
-          <div className="shrink-0">
-            <div className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">stage</div>
-            <div className="octo-tabular font-mono text-[13px] text-octo-ivory">
-              {Math.min(doneCount + 1, stages.length)} / {stages.length}
-            </div>
-          </div>
+      // Atelier, refined (#1352 PR 8, spec §4.4): the run view sits on the
+      // canvas's ground. The run header and the stage track are chrome; the
+      // focus pane is the one card where you act; the ledger is a line; the
+      // decision card appears only when the run waits on you.
+      <div className="flex min-h-0 flex-1 flex-col px-3.5 pb-3 pt-3">
+        {/* Run header — the stage count in the label voice, the brief, and
+            the director's run controls as icon buttons. */}
+        <div className="mb-2.5 flex min-h-7 items-center gap-2.5">
+          <span className="octo-label octo-tabular shrink-0" data-tour="direct-run-header">
+            Stage {Math.min(doneCount + 1, stages.length)} of {stages.length}
+          </span>
           <button
             type="button"
             onClick={() => setBriefOpen(true)}
             aria-label="View the full brief"
             title="View the full brief"
-            className="group flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+            className="group flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-control text-left focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
           >
-            <div className="min-w-0 flex-1">
-              <div className="font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">the brief</div>
-              <div className="truncate font-serif text-[13px] text-octo-ivory">{run.task}</div>
-            </div>
-            <Maximize2 size={12} className="shrink-0 text-octo-mute transition-colors duration-[180ms] group-hover:text-octo-brass" />
+            <span className="min-w-0 truncate text-[13px] text-octo-ivory">{run.task}</span>
+            <Maximize2
+              size={12}
+              aria-hidden
+              className="shrink-0 text-octo-mute opacity-0 transition-[opacity,color] duration-[var(--dur-quick)] group-hover:text-octo-ivory group-hover:opacity-100 group-focus-visible:opacity-100"
+            />
           </button>
           {detail && isFirstBuild(detail) && <PromiseStrip mode="live" run={run} detail={detail} />}
-          {(() => {
-            const showRunControls = run.status === "running" && !blockedStage;
-            return (
-              <span
-                aria-hidden={!showRunControls}
-                className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-[220ms] ${
-                  showRunControls ? "opacity-100" : "pointer-events-none opacity-0"
-                }`}
-              >
-                <IconButton label="Pause at the next stage" onClick={() => void pauseRun(run.id)} disabled={!showRunControls}>
-                  <Pause size={12} strokeWidth={1.75} />
-                </IconButton>
-                <IconButton label="Stop the current stage" onClick={() => void stopStage(run.id)} disabled={!showRunControls}>
-                  <CircleStop size={12} strokeWidth={1.75} />
-                </IconButton>
-                <IconButton label="Abort the run" onClick={() => void abort(run.id)} danger disabled={!showRunControls}>
-                  <Ban size={12} strokeWidth={1.75} />
-                </IconButton>
-              </span>
-            );
-          })()}
+          {/* Always mounted, so nothing shifts: off (faded, natively disabled)
+              while the run waits on a decision or isn't running. */}
+          <span
+            aria-hidden={!showRunControls}
+            className={`flex shrink-0 items-center gap-0.5 transition-opacity duration-[var(--dur-quick)] ${
+              showRunControls ? "opacity-100" : "pointer-events-none opacity-0"
+            }`}
+          >
+            <button
+              type="button"
+              aria-label="Pause at the next stage"
+              title="Pause at the next stage"
+              onClick={() => void pauseRun(run.id)}
+              disabled={!showRunControls}
+              className={iconButtonClass(!showRunControls)}
+            >
+              <Pause size={15} strokeWidth={1.75} aria-hidden />
+            </button>
+            <button
+              type="button"
+              aria-label="Stop the current stage"
+              title="Stop the current stage"
+              onClick={() => void stopStage(run.id)}
+              disabled={!showRunControls}
+              className={iconButtonClass(!showRunControls)}
+            >
+              <CircleStop size={15} strokeWidth={1.75} aria-hidden />
+            </button>
+            <button
+              type="button"
+              aria-label="Abort the run"
+              title="Abort the run"
+              onClick={() => void abort(run.id)}
+              disabled={!showRunControls}
+              className={iconButtonClass(!showRunControls, true)}
+            >
+              <Ban size={15} strokeWidth={1.75} aria-hidden />
+            </button>
+          </span>
         </div>
         {/* The living pipeline. */}
-        <div className="border-b border-octo-hairline bg-octo-panel px-4 py-2">
-          <RunFlow
-            stages={stages}
-            selectedStageId={showResult ? null : shownStageId}
-            beaconStageId={anchor?.kind === "stage" ? anchor.stageId : null}
-            runAborted={run.status === "aborted"}
-            // At the run's end, picking the stage on show again goes back to
-            // the result card.
-            onSelectStage={(id) => selectStage(run.id, atEnd && id === selectedStageId ? null : id)}
-          />
+        <RunFlow
+          stages={stages}
+          selectedStageId={showResult ? null : shownStageId}
+          beaconStageId={anchor?.kind === "stage" ? anchor.stageId : null}
+          runAborted={run.status === "aborted"}
+          // At the run's end, picking the stage on show again goes back to
+          // the result card.
+          onSelectStage={(id) => selectStage(run.id, atEnd && id === selectedStageId ? null : id)}
+        />
+        {/* The focus pane: the one card where you act. */}
+        <div data-tour="direct-focus-pane" className={`${DIRECT_CARD} mt-2.5 flex min-h-0 flex-1 flex-col overflow-hidden`}>
+          <FadeSwap swapKey={showResult ? "result" : "stage"} className="flex min-h-0 flex-1 flex-col">
+            {showResult ? (
+              <DirectResult
+                run={run}
+                stages={stages}
+                detail={detail ?? null}
+                stoppedAt={looking && blockedStage ? stageTitle(blockedStage) : null}
+                workspaceId={workspaceId}
+                workspacePath={workspacePath}
+                focusTitle={revealFocus.title}
+                focusNext={revealFocus.next}
+              />
+            ) : (
+              <StageFocus
+                stage={shownStage}
+                workspacePath={workspacePath}
+                run={run}
+                runBlocked={blockedStage !== null}
+                boundaryPending={firstBuildProving}
+                onUpdateStage={(patch) => (shownStage ? updateStage(run.id, shownStage.id, patch) : Promise.resolve())}
+                onRerunFromStage={(patch) => (shownStage ? rerunFromStage(run.id, shownStage.id, patch) : Promise.resolve())}
+              />
+            )}
+          </FadeSwap>
         </div>
-        <FadeSwap swapKey={showResult ? "result" : "stage"} className="flex min-h-0 flex-1 flex-col">
-          {showResult ? (
-            <DirectResult
-              run={run}
-              stages={stages}
-              detail={detail ?? null}
-              stoppedAt={looking && blockedStage ? stageTitle(blockedStage) : null}
-              workspaceId={workspaceId}
-              workspacePath={workspacePath}
-              focusTitle={revealFocus.title}
-              focusNext={revealFocus.next}
-            />
-          ) : (
-            <StageFocus
-              stage={shownStage}
-              workspacePath={workspacePath}
-              run={run}
-              runBlocked={blockedStage !== null}
-              boundaryPending={firstBuildProving}
-              onUpdateStage={(patch) => (shownStage ? updateStage(run.id, shownStage.id, patch) : Promise.resolve())}
-              onRerunFromStage={(patch) => (shownStage ? rerunFromStage(run.id, shownStage.id, patch) : Promise.resolve())}
-            />
-          )}
-        </FadeSwap>
         <RunLedger run={run} stages={stages} kept={firstBuildRun} />
         <RunControlBar
           run={run}

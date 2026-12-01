@@ -182,7 +182,7 @@ describe("StageFocus live journal", () => {
     const { container } = render(
       <StageFocus stage={{ ...baseStage, status: "failed", error: "agent exploded" }} workspacePath="/tmp" />,
     );
-    expect(screen.getByText("✕ stage halted")).toBeInTheDocument();
+    expect(screen.getByText("stage halted")).toBeInTheDocument();
     expect(screen.getByText("agent exploded")).toBeInTheDocument();
     expect(screen.getByText("evidence line")).toBeInTheDocument(); // journal is evidence…
     expect(container.querySelector(".opacity-70")).toBeNull();     // …shown at full opacity
@@ -192,15 +192,16 @@ describe("StageFocus live journal", () => {
     render(
       <StageFocus stage={{ ...baseStage, status: "failed", error: "agent exploded" }} workspacePath="/tmp" />,
     );
-    const banner = screen.getByText("✕ stage halted").closest(".sticky");
+    const banner = screen.getByText("stage halted").closest(".sticky");
     expect(banner).not.toBeNull(); // sticky wrapper exists
     expect(banner!.className).toContain("top-0");
     expect(banner!.className).toContain("z-10");
-    // Opaque layer under the rouge tint so scrolled journal lines never show through.
-    expect(banner!.className).toContain("bg-octo-onyx");
+    // Opaque layer under the rouge tint so scrolled journal lines never show
+    // through: the focus card's own ground (#1352).
+    expect(banner!.className).toContain("bg-octo-panel");
   });
 
-  it("uses the serif empty state", () => {
+  it("says what to do when no stage is picked", () => {
     render(<StageFocus stage={null} workspacePath="/tmp" />);
     expect(screen.getByText("Pick a stage above to see its work.")).toBeInTheDocument();
   });
@@ -395,7 +396,7 @@ describe("StageFocus iteration navigation (D5)", () => {
     render(<StageFocus stage={{ ...baseStage, status: "done", artifact }} workspacePath="/tmp" />);
     fireEvent.click(await screen.findByRole("button", { name: "Previous attempt" }));
     await waitFor(() => expect(screen.getByText("attempt exploded")).toBeInTheDocument());
-    expect(screen.getByText("✕ stage halted")).toBeInTheDocument();
+    expect(screen.getByText("stage halted")).toBeInTheDocument();
     expect(screen.queryByText("sent back with")).not.toBeInTheDocument();
   });
 });
@@ -453,7 +454,7 @@ describe("StageFocus diff snapshots", () => {
         workspacePath="/tmp"
       />,
     );
-    expect(screen.getByText("✕ stage halted")).toBeInTheDocument();
+    expect(screen.getByText("stage halted")).toBeInTheDocument();
     expect(screen.getByText("worktree when this stage finished")).toBeInTheDocument();
     expect(screen.getByText("src/foo.ts")).toBeInTheDocument();
     expect(ipc.getGitDiff).not.toHaveBeenCalled();
@@ -668,13 +669,13 @@ describe("StageFocus director controls", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Edit stage" }));
-    expect(screen.getByText("loop mode")).toBeInTheDocument();
+    expect(screen.getByText("Loop mode")).toBeInTheDocument();
   });
 
   it("omits the loop-mode control for a non-looping stage", () => {
     render(<StageFocus stage={pendingStage} workspacePath="/tmp" run={runningRun} onUpdateStage={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Edit stage" }));
-    expect(screen.queryByText("loop mode")).not.toBeInTheDocument();
+    expect(screen.queryByText("Loop mode")).not.toBeInTheDocument();
   });
 
   it("re-run needs an inline confirm before calling onRerunFromStage", () => {
@@ -806,5 +807,54 @@ describe("StageFocus director controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Re-run from here" }));
     fireEvent.click(screen.getByRole("button", { name: "Re-run · discards downstream" }));
     expect(onRerunFromStage).toHaveBeenCalledWith();
+  });
+});
+
+describe("StageFocus — Atelier, refined (#1352 PR 8)", () => {
+  beforeEach(() => {
+    useRunsStore.setState({ liveByStage: {}, liveContextByStage: {} });
+    vi.mocked(ipc.getStageLog).mockResolvedValue([]);
+    vi.mocked(ipc.listStageIterations).mockResolvedValue([]);
+  });
+
+  it("heads the card with the stage's name in sans on one line, and its role only when the name is the author's own", () => {
+    const { container, rerender } = render(<StageFocus stage={baseStage} workspacePath="/tmp" />);
+    // No serif title, no mono caps eyebrow in brass.
+    expect(container.querySelector(".font-serif")).toBeNull();
+    expect(container.querySelector(".tracking-\\[0\\.25em\\]")).toBeNull();
+    expect(container.querySelector(".octo-label")).toBeNull();
+    rerender(<StageFocus stage={{ ...baseStage, customName: "Check the diff" }} workspacePath="/tmp" />);
+    expect(screen.getByText("Check the diff")).toHaveClass("font-semibold", "text-octo-ivory");
+    expect(container.querySelector(".octo-label")).toHaveTextContent(/code.review/i);
+  });
+
+  it("toggles the gate with a switch beside the ⟜ mark, not a pill", () => {
+    const onUpdateStage = vi.fn().mockResolvedValue(undefined);
+    render(<StageFocus stage={pendingStage} workspacePath="/tmp" run={runningRun} onUpdateStage={onUpdateStage} />);
+    const sw = screen.getByRole("switch", { name: /approval gate/i });
+    expect(sw.textContent).toBe("");
+    expect(sw.closest("label")).toHaveTextContent("⟜Gate");
+    expect(sw.className).not.toMatch(/uppercase|tracking/);
+  });
+
+  it("casts the re-run confirm: Re-run · discards downstream is ink, Cancel quiet", () => {
+    render(<StageFocus stage={doneStage} workspacePath="/tmp" run={runningRun} runBlocked onRerunFromStage={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Re-run from here" }));
+    expect(screen.getByRole("button", { name: "Re-run · discards downstream" })).toHaveAttribute("data-variant", "ink");
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute("data-variant", "quiet");
+  });
+
+  it("reads the journal's prose in sans and a tool call as a ledger row", () => {
+    useRunsStore.setState({ liveByStage: { st1: [
+      { kind: "text", text: "Looking at the totals." },
+      { kind: "tool", tool: "Edit", hint: "src/cart/total.ts" },
+      { kind: "tool_result", ok: true, detail: "+2 −2" },
+    ] } });
+    render(<StageFocus stage={baseStage} workspacePath="/tmp" />);
+    expect(screen.getByText("Looking at the totals.")).toHaveClass("font-sans");
+    const tool = screen.getByText("Edit");
+    expect(tool).toHaveClass("uppercase", "text-octo-mute");
+    expect(tool.parentElement).toHaveClass("min-h-6", "font-mono");
+    expect(screen.getByText("src/cart/total.ts")).toHaveClass("text-octo-sage");
   });
 });

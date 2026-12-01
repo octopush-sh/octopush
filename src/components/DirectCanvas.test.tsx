@@ -83,6 +83,27 @@ describe("DirectCanvas viewed-run routing", () => {
     expect(screen.getByText("RUNVIEW")).toBeInTheDocument();
   });
 
+  it("lays the run out on the canvas's ground: the stage count in the label voice, the brief, and the focus pane as the one card (#1352)", () => {
+    useRunsStore.setState({ detailByRun: { r1: { run: { ...run, task: "Fix the cart total" }, stages: [mkStage("s1", 0, "done"), mkStage("s2", 1, "running")] } } });
+    useRunsStore.getState().selectRun("w1", "r1");
+    const { container } = render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    const label = container.querySelector('[data-tour="direct-run-header"]')!;
+    expect(label).toHaveTextContent("Stage 2 of 2");
+    expect(label).toHaveClass("octo-label");
+    expect(screen.getByRole("button", { name: "View the full brief" })).toHaveTextContent("Fix the cart total");
+    const pane = container.querySelector('[data-tour="direct-focus-pane"]')!;
+    expect(pane).toHaveClass("rounded-card", "bg-octo-panel");
+    expect(pane).toHaveTextContent("STAGEFOCUS");
+    // The run controls are the spec's icon buttons, each named.
+    for (const name of ["Pause at the next stage", "Stop the current stage", "Abort the run"]) {
+      const b = screen.getByRole("button", { name });
+      expect(b).toHaveAttribute("title", name);
+      expect(b).toHaveClass("h-7", "w-7");
+    }
+    // No band of chrome under the header any more.
+    expect(container.querySelector(".border-b.bg-octo-panel")).toBeNull();
+  });
+
   it("opens the builder from the launcher and closes back", () => {
     vi.useFakeTimers(); // the canvas FadeSwap holds the old view for the 120ms exit
     useRunsStore.getState().selectRun("w1", null);

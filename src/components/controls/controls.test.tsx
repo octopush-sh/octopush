@@ -8,6 +8,7 @@ import { Stepper } from "./Stepper";
 import { IconButton } from "./IconButton";
 import { Button, buttonClass, IconAction, type ButtonVariant } from "./Button";
 import { Chip } from "./Chip";
+import { Switch } from "./Switch";
 
 const classes = (el: Element) => el.className.split(/\s+/);
 
@@ -261,5 +262,40 @@ describe("IconButton", () => {
     expect(btn).toBeDisabled();
     fireEvent.click(btn);
     expect(onClick).not.toHaveBeenCalled();
+  });
+});
+
+describe("Switch (Atelier, refined, #1352)", () => {
+  it("is a named switch that flips on click, with no text of its own", () => {
+    const onChange = vi.fn();
+    render(<Switch checked={false} onChange={onChange} ariaLabel="Approval gate" />);
+    const sw = screen.getByRole("switch", { name: "Approval gate" });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(sw).toHaveAttribute("title", "Approval gate");
+    expect(sw.textContent).toBe("");
+    fireEvent.click(sw);
+    expect(onChange).toHaveBeenCalledWith(true);
+  });
+
+  it("rests on the control's border-strong edge; on, the brass-dim edge and a brass knob", () => {
+    const { rerender } = render(<Switch checked={false} onChange={() => {}} ariaLabel="Gate" />);
+    const sw = screen.getByRole("switch");
+    expect(classes(sw)).toContain("border-octo-border-strong");
+    expect(sw.className).not.toMatch(/hairline/);
+    expect(sw.firstElementChild!.className).toContain("bg-octo-sage");
+    rerender(<Switch checked onChange={() => {}} ariaLabel="Gate" />);
+    expect(classes(sw)).toContain("border-[var(--brass-dim)]");
+    expect(sw.firstElementChild!.className).toContain("bg-octo-brass");
+    expect(sw.className).not.toMatch(/rounded-full|uppercase|tracking/);
+  });
+
+  it("says why it can't be used and ignores clicks then", () => {
+    const onChange = vi.fn();
+    render(<Switch checked={false} onChange={onChange} ariaLabel="Gate" disabledReason="The stage has begun" />);
+    const sw = screen.getByRole("switch");
+    expect(sw).toHaveAttribute("aria-disabled", "true");
+    expect(sw).toHaveAttribute("title", "The stage has begun");
+    fireEvent.click(sw);
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
