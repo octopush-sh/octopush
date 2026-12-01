@@ -536,7 +536,9 @@ describe("ContextHeader", () => {
       expect(pop.contains(await screen.findByText("EPIC-1"))).toBe(true);
       expect(pop.contains(screen.getByText("develop"))).toBe(true);
       // The active key is the floor: a chip before the name, on the bar, once.
-      const key = screen.getByText("PROJ-7");
+      // The chip is the button; its key is a rung inside it (≤ 1599px the
+      // chip is its ticket icon).
+      const key = screen.getByText("PROJ-7").closest("button")!;
       expect(pop.contains(key)).toBe(false);
       expect(key).toHaveClass("bg-octo-panel-2", "rounded-control");
       expect(key.nextElementSibling).toHaveTextContent("Fix login");
@@ -794,7 +796,7 @@ describe("ContextHeader", () => {
 
     const epicKey = await screen.findByText("EPIC-50");
     expect(epicKey).toHaveClass("text-state-purple");
-    const storyKey = screen.getByText("CLPNSNS-92");
+    const storyKey = screen.getByText("CLPNSNS-92").closest("button");
     expect(storyKey).toHaveClass("text-octo-verdigris");
   });
 
@@ -833,8 +835,8 @@ describe("ContextHeader", () => {
     renderHeader({ workspace: workspaceWithLink, issueTrackerConfigured: true });
 
     expect(await screen.findByText("EPIC-50")).toHaveClass("text-state-purple");
-    expect(screen.getByText("CLPNSNS-92")).toHaveClass("text-octo-verdigris");
-    expect(screen.getByText("CLPNSNS-92.1")).toHaveClass("text-state-blue");
+    expect(screen.getByText("CLPNSNS-92").closest("button")).toHaveClass("text-octo-verdigris");
+    expect(screen.getByText("CLPNSNS-92.1").closest("button")).toHaveClass("text-state-blue");
   });
 
   it("Bug with Epic parent: ticket key uses rouge", async () => {
@@ -865,7 +867,7 @@ describe("ContextHeader", () => {
 
     renderHeader({ workspace, issueTrackerConfigured: true, jiraProjectKey: "CLPNSNS" });
 
-    expect(await screen.findByText("CLPNSNS-101")).toHaveClass("text-octo-rouge");
+    expect((await screen.findByText("CLPNSNS-101")).closest("button")).toHaveClass("text-octo-rouge");
     expect(screen.getByText("EPIC-50")).toHaveClass("text-state-purple");
   });
 
@@ -886,7 +888,7 @@ describe("ContextHeader", () => {
 
     renderHeader({ workspace, issueTrackerConfigured: true, jiraProjectKey: "SPIKE" });
 
-    expect(await screen.findByText("SPIKE-1")).toHaveClass("text-octo-brass");
+    expect((await screen.findByText("SPIKE-1")).closest("button")).toHaveClass("text-octo-brass");
   });
 
   it("PR chip in open state uses brass", () => {

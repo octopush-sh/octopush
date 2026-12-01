@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
-import { TINTS, TINT_NAMES, normalizeGlyph } from "../lib/monogram";
+import { normalizeGlyph } from "../lib/monogram";
+import { TintSwatches } from "./TintSwatches";
 import type { TintName } from "../lib/types";
 
 interface Props {
@@ -43,7 +44,8 @@ export function WorkspaceCustomizeMenu({
     const normalized = normalizeGlyph(glyph) ?? defaultGlyph;
     const glyphOut = normalized === defaultGlyph ? null : normalized;
     // What is picked is what is saved: brass on an untinted item is brass, a
-    // real choice now that untinted is its own (mute) look (#1352).
+    // real choice now that untinted is its own (mute) look; No tint saves
+    // null, the way back to it (#1352).
     const tintOut = tint;
     onSubmit(glyphOut, tintOut);
   }
@@ -72,31 +74,7 @@ export function WorkspaceCustomizeMenu({
       <div className="mt-3 font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">
         Tint
       </div>
-      <div className="mt-2 grid grid-cols-7 gap-1.5">
-        {TINT_NAMES.map((name) => {
-          const t = TINTS[name];
-          const selected = name === tint;
-          return (
-            <button
-              key={name}
-              type="button"
-              onClick={() => setTint(name)}
-              title={name}
-              aria-label={name}
-              aria-pressed={selected}
-              className="h-7 w-7 rounded-md border transition"
-              style={{
-                background: t.bg,
-                borderColor: selected ? t.accent : "transparent",
-                outline: selected ? `1px solid ${t.accent}` : "none",
-                outlineOffset: "1px",
-              }}
-            >
-              <span className="font-serif" style={{ color: t.accent }}>•</span>
-            </button>
-          );
-        })}
-      </div>
+      <TintSwatches value={tint} onChange={setTint} />
 
       <div className="mt-4 flex items-center gap-2">
         <button

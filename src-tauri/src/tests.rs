@@ -1332,6 +1332,25 @@ mod workspace_tests {
     }
 
     #[test]
+    fn set_project_tint_sets_and_clears_the_tint() {
+        let db = test_db();
+        db.insert_project("p", "P", "/tmp/octo-tint-clear-p").unwrap();
+        db.set_project_tint("p", Some("brass")).unwrap();
+        let row = db.list_projects().unwrap().into_iter().find(|t| t.0 == "p").unwrap();
+        assert_eq!(row.6, Some("brass".to_string()));
+        // No tint (#1352): the stored tint goes back to NULL.
+        db.set_project_tint("p", None).unwrap();
+        let row = db.list_projects().unwrap().into_iter().find(|t| t.0 == "p").unwrap();
+        assert_eq!(row.6, None);
+        // A rename through `update_project` leaves the tint as it is.
+        db.set_project_tint("p", Some("rouge")).unwrap();
+        db.update_project("p", Some("Renamed"), None).unwrap();
+        let row = db.list_projects().unwrap().into_iter().find(|t| t.0 == "p").unwrap();
+        assert_eq!(row.1, "Renamed");
+        assert_eq!(row.6, Some("rouge".to_string()));
+    }
+
+    #[test]
     fn soft_close_hides_then_reopen_restores_project() {
         let db = test_db();
         db.insert_project("p1", "Proj One", "/tmp/octo-p1").unwrap();
