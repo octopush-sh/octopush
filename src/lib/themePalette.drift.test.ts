@@ -203,6 +203,32 @@ describe("static fallbacks track theme.rs", () => {
     }
   });
 
+  it("the terminal's other-ground inks start from Vellum's and atelier's own (#1352)", async () => {
+    // tokens.terminalGroundInks restates four Vellum inks as literals (the
+    // rest come from vellumInks and tokens); hold them to theme.rs.
+    const { terminalGroundInks } = await import("./tokens");
+    const v = themeFromRust("vellum");
+    const a = atelier();
+    expect(terminalGroundInks.light).toEqual({
+      red: v.danger,
+      green: v.success,
+      yellow: v.warning,
+      blue: terminalGroundInks.light.blue,
+      magenta: terminalGroundInks.light.magenta,
+      dim: v.text_dim,
+      faint: v.text_muted,
+      cursor: v.accent,
+    });
+    expect(terminalGroundInks.dark).toMatchObject({
+      red: a.danger,
+      green: a.success,
+      yellow: a.warning,
+      dim: a.text_dim,
+      faint: a.text_muted,
+      cursor: a.accent,
+    });
+  });
+
   it("no component hardcodes a palette hex where a token would do", () => {
     // ToolCallCard held the entire atelier palette as literals, so its cards
     // rendered onyx-on-cream under vellum and froze `mute` at the pre-AA value.

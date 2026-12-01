@@ -13,6 +13,9 @@
 //! regardless of theme direction.
 
 import type { ITheme } from "@xterm/xterm";
+import { contrastRatio, hexToRgb, isDarkBackground, MARK_INK_TARGET, mixHex, solveMarkInk } from "./contrast";
+import { terminalGroundInks } from "./tokens";
+import type { TerminalGround } from "../stores/terminalPrefsStore";
 
 /** Installed Nerd Font faces, tried only for glyphs the mono faces before them
  *  lack: prompt icons in the Private Use Area (starship's branch icon U+E0A0, powerline
@@ -96,10 +99,78 @@ function readVar(name: string, fallback: string): string {
   return v || fallback;
 }
 
-/** Build the live xterm.js theme from the active Octopush theme tokens.
+/** AA for text (WCAG 1.4.3): what every ANSI ink on the other ground clears. */
+export const OTHER_GROUND_INK_TARGET = 4.5;
+
+/** The other ground's ink set: the ANSI colours, cursor, selection and
+ *  scrollbar xterm takes on the theme's other ground. */
+export interface OtherGroundPalette {
+  background: string;
+  foreground: string;
+  red: string;
+  green: string;
+  yellow: string;
+  blue: string;
+  magenta: string;
+  /** ANSI white: the dim text ink. */
+  dim: string;
+  /** ANSI bright black: the faint text ink. */
+  faint: string;
+  cursor: string;
+  selection: string;
+  scrollbar: string;
+  scrollbarActive: string;
+  /** The contrast every ANSI ink was solved to on this ground. */
+  target: number;
+}
+
+/**
+ * The ink set for the terminal's other ground (spec §3.11): `ground` is the
+ * theme's text, `ink` its background. Each colour starts from the opposite
+ * ground's solved set (`terminalGroundInks`: Vellum's on a light ground, the
+ * Onyx set on a dark one) and is moved toward `ink` only as far as it takes
+ * to clear AA (4.5:1) on this theme's ground — which a theme's own inks never
+ * do there. A theme whose own text pair is under 7:1 (Solarized Dark, the one
+ * theme already exempt from AA) can't hold distinct hues at 4.5:1, so its
+ * inks are solved to 3:1 instead and keep their hue. The text on the
+ * selection wash clears the same target (contrast.test.ts). The cursor, a
+ * control rather than text, is solved to 3:1 (WCAG 1.4.11). Pure, so it is
+ * tested across all eight themes.
+ */
+export function otherGroundPalette(ground: string, ink: string): OtherGroundPalette {
+  const light = !isDarkBackground(ground);
+  const base = light ? terminalGroundInks.light : terminalGroundInks.dark;
+  const g = hexToRgb(ground);
+  const i = hexToRgb(ink);
+  const pairRatio = g && i ? contrastRatio(g, i) : 21;
+  const target = pairRatio >= 7 ? OTHER_GROUND_INK_TARGET : MARK_INK_TARGET;
+  const solve = (color: string, to = target) => solveMarkInk(color, ink, ground, to) ?? color;
+  return {
+    background: ground,
+    foreground: ink,
+    red: solve(base.red),
+    green: solve(base.green),
+    yellow: solve(base.yellow),
+    blue: solve(base.blue),
+    magenta: solve(base.magenta),
+    dim: solve(base.dim),
+    faint: solve(base.faint),
+    cursor: solve(base.cursor, MARK_INK_TARGET),
+    // Washes of the ink over the ground, as the theme ground's panel_2 and
+    // border tokens are washes of its text over its background.
+    selection: mixHex(ground, ink, 0.18) ?? ground,
+    scrollbar: mixHex(ground, ink, 0.22) ?? ground,
+    scrollbarActive: mixHex(ground, ink, 0.42) ?? ink,
+    target,
+  };
+}
+
+/** Build the live xterm.js theme from the active Octopush theme tokens, on
+ *  the theme's own terminal ground (the default) or on its other ground.
  *  Call again — and reassign `terminal.options.theme` — whenever the
- *  `octo:theme` event fires. */
-export function getXtermTheme(): ITheme {
+ *  `octo:theme` event fires or the terminal ground changes. */
+export function getXtermTheme(ground: TerminalGround = "theme"): ITheme {
+  if (ground === "other") return otherGroundTheme();
   const terminalBg = readVar("--color-octo-terminal-bg", FALLBACK.terminalBg);
   const text = readVar("--color-octo-ivory", FALLBACK.ivory);
   const textDim = readVar("--color-octo-sage", FALLBACK.sage);
@@ -149,5 +220,39 @@ export function getXtermTheme(): ITheme {
     brightMagenta: statePurple,
     brightCyan: stateBlue,
     brightWhite: text,
+  };
+}
+
+/** The other ground from the live tokens: `--color-octo-terminal-alt-bg` (the
+ *  theme's text) as the ground, `-alt-fg` (its background) as the ink. */
+function otherGroundTheme(): ITheme {
+  const ground = readVar("--color-octo-terminal-alt-bg", FALLBACK.ivory);
+  const ink = readVar("--color-octo-terminal-alt-fg", FALLBACK.terminalBg);
+  const p = otherGroundPalette(ground, ink);
+  return {
+    background: p.background,
+    foreground: p.foreground,
+    cursor: p.cursor,
+    cursorAccent: p.background,
+    selectionBackground: p.selection,
+    scrollbarSliderBackground: p.scrollbar,
+    scrollbarSliderHoverBackground: p.scrollbarActive,
+    scrollbarSliderActiveBackground: p.scrollbarActive,
+    black: p.background,
+    red: p.red,
+    green: p.green,
+    yellow: p.yellow,
+    blue: p.blue,
+    magenta: p.magenta,
+    cyan: p.blue,
+    white: p.dim,
+    brightBlack: p.faint,
+    brightRed: p.red,
+    brightGreen: p.green,
+    brightYellow: p.yellow,
+    brightBlue: p.blue,
+    brightMagenta: p.magenta,
+    brightCyan: p.blue,
+    brightWhite: p.foreground,
   };
 }

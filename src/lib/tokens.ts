@@ -64,6 +64,40 @@ export const vellumInks = {
   warning: "#7f5300",
 } as const;
 
+/**
+ * The ANSI inks xterm starts from on the terminal's other ground (Atelier,
+ * refined, #1352, spec §2.2 and §3.11): the solved set of the opposite ground,
+ * because a theme's own accent and muted inks fail on its inverted ground
+ * (atelier's mute on ivory is 3.3:1). `light` is Vellum's (its danger,
+ * text_dim, text_muted and accent from theme.rs, and `vellumInks`), for the
+ * light ground a dark theme turns to; `dark` is the Onyx set, for the dark
+ * ground Vellum turns to. `lib/xtermTheme.ts` · `otherGroundPalette` then
+ * solves each against the theme's actual ground, so every theme clears AA.
+ * The literals are held to theme.rs by themePalette.drift.test.ts.
+ */
+export const terminalGroundInks = {
+  light: {
+    red: "#b33024",
+    green: vellumInks.verdigris,
+    yellow: vellumInks.warning,
+    blue: vellumInks.stateBlue,
+    magenta: vellumInks.statePurple,
+    dim: "#6d5e4b",
+    faint: "#6f5f4a",
+    cursor: "#91522c",
+  },
+  dark: {
+    red: tokens.rouge,
+    green: tokens.verdigris,
+    yellow: tokens.warning,
+    blue: tokens.stateBlue,
+    magenta: tokens.statePurple,
+    dim: tokens.sage,
+    faint: tokens.mute,
+    cursor: tokens.brass,
+  },
+} as const;
+
 /** The state hues for a theme, by whether its ground is dark. */
 export function stateInks(dark: boolean): { stateBlue: string; statePurple: string } {
   const src = dark ? tokens : vellumInks;

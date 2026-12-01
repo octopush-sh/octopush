@@ -22,6 +22,7 @@ import { useAttentionStore } from "../stores/attentionStore";
 import { clearsWait, nextShownWaiting, type ShownWaitingEvent } from "../lib/attentionFocus";
 import { claudeWaitReason, notifyClaudeWaiting } from "../lib/claudeWaiting";
 import { useTerminalsStore } from "../stores/terminalsStore";
+import { useTerminalPrefs, type TerminalGround } from "../stores/terminalPrefsStore";
 import { ptySizeHeld, useTerminalLayoutStore } from "../stores/terminalLayoutStore";
 import { XTERM_FONT_FAMILY, XTERM_FONT_SIZE, getXtermTheme } from "../lib/xtermTheme";
 import { legacyAltArrowSequence } from "../lib/xtermAltArrow";
@@ -136,6 +137,9 @@ export function TerminalPane({
   // refit on animation frames but hold the PTY's size (no SIGWINCH storm)
   // until pointer-up or the glide's end: one resize per change.
   const resizing = useTerminalLayoutStore(ptySizeHeld);
+  // The terminal ground (Settings › Appearance, the Run card's head): xterm
+  // alone changes, never the pane's caption or the card around it.
+  const ground = useTerminalPrefs((s) => s.ground);
   const resizingRef = useRef(resizing);
   resizingRef.current = resizing;
   const workspaceIdRef = useRef(workspaceId);
@@ -213,7 +217,7 @@ export function TerminalPane({
       fontFamily: XTERM_FONT_FAMILY,
       fontSize: 13,
       lineHeight: 1.3,
-      theme: getXtermTheme(),
+      theme: getXtermTheme(useTerminalPrefs.getState().ground),
       allowProposedApi: true,
       scrollback: 10000,
       // When a program owns the mouse (Claude Code's fullscreen renderer,
@@ -253,9 +257,17 @@ export function TerminalPane({
     // `var(--…)` directly, so rebuild its theme from the live tokens (see
     // lib/xtermTheme.ts · getXtermTheme) and assign it in place — no remount.
     const onThemeChange = () => {
-      term.options.theme = getXtermTheme();
+      term.options.theme = getXtermTheme(useTerminalPrefs.getState().ground);
     };
     window.addEventListener("octo:theme", onThemeChange);
+    // The terminal ground switched: the same rebuild, in place, with the
+    // pane's entrance replayed so the new ground fades in rather than flips
+    // (`.octo-fade-in`; off under reduced motion).
+    const unsubscribeGround = useTerminalPrefs.subscribe((next, prev) => {
+      if (next.ground === prev.ground) return;
+      term.options.theme = getXtermTheme(next.ground);
+      replayEntrance(containerRef.current);
+    });
 
     // ── Zoom ──────────────────────────────────────────────────────────
     // xterm has no built-in zoom: changing `fontSize` then refitting is the
@@ -702,6 +714,7 @@ export function TerminalPane({
       applyShownWaiting({ type: "hidden" });
       if (busyOffTimerRef.current) clearTimeout(busyOffTimerRef.current);
       window.removeEventListener("octo:theme", onThemeChange);
+      unsubscribeGround();
       copyEl.removeEventListener("contextmenu", onContextMenu);
       copyEl.removeEventListener("mousedown", onMouseDownCapture, true);
       copyEl.removeEventListener("wheel", onWheel);
@@ -783,10 +796,12 @@ export function TerminalPane({
     >
       <div
         ref={containerRef}
+        data-ground={ground}
         className="xterm-container h-full w-full"
       />
       {spawnError === null && (
         <StartingShell
+          ground={ground}
           name={workspaceName || workspacePath.split(/[\\/]/).filter(Boolean).pop() || label}
           shown={!hasOutput}
         />
@@ -808,7 +823,7 @@ export function TerminalPane({
  *  terminal's ground where xterm draws its first row, so when output arrives
  *  it fades out over the prompt (a crossfade, never an abrupt swap). The
  *  pane's caption reads `starting` meanwhile (`sessionDoing`). */
-function StartingShell({ name, shown }: { name: string; shown: boolean }) {
+function StartingShell({ name, shown, ground }: { name: string; shown: boolean; ground: TerminalGround }) {
   return (
     <div
       role="status"
@@ -816,7 +831,12 @@ function StartingShell({ name, shown }: { name: string; shown: boolean }) {
       data-testid="terminal-starting"
       data-tour="run-starting"
       data-state={shown ? "shown" : "hidden"}
-      className="octo-fade-in pointer-events-none absolute left-0 top-0 flex items-center gap-2 bg-octo-terminal-bg p-2 font-mono text-[12px] text-octo-mute"
+      data-ground={ground}
+      className={`octo-fade-in pointer-events-none absolute left-0 top-0 flex items-center gap-2 p-2 font-mono text-[12px] ${
+        // On the other ground the line takes that ground's ink, not the
+        // theme's mute, which fails there.
+        ground === "other" ? "bg-octo-terminal-alt-bg text-octo-terminal-alt-fg" : "bg-octo-terminal-bg text-octo-mute"
+      }`}
       style={{
         opacity: shown ? 1 : 0,
         transition: "opacity var(--dur-quick) var(--ease-octo)",
@@ -888,4 +908,14 @@ function SpawnFailed({
       </Button>
     </div>
   );
+}
+
+/** Replay an element's `.octo-fade-in` entrance in place: the class comes
+ *  off, a reflow, and it goes back on. For a recolour that would otherwise
+ *  flip, on an element that must never remount (a live xterm). */
+function replayEntrance(el: HTMLElement | null) {
+  if (!el) return;
+  el.classList.remove("octo-fade-in");
+  void el.offsetWidth;
+  el.classList.add("octo-fade-in");
 }
