@@ -12,7 +12,12 @@
  * On a narrow Review area (below AUTO_COLLAPSE_BELOW) it starts collapsed
  * whatever the stored preference, so the diff keeps its width; expanding it
  * there lasts until the area changes width class and never overwrites the
- * stored preference.
+ * stored preference. On an area too narrow to hold the navigator beside the
+ * canvas at their least widths (below OVERLAY_BELOW: a 960px window with the
+ * rail and the Companion open leaves Review about 368px), it opens **over**
+ * the canvas instead, as a lifted panel beside the strip, and folds again on
+ * Escape, a click outside it or a file picked from it (#1352 sweep: it used
+ * to open a few px wide and show nothing).
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -22,6 +27,7 @@ import { CompanionFileTree } from "./CompanionFileTree";
 import { NO_LOCATE } from "../lib/locate";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { FOCUS_RING, IconAction } from "./controls/Button";
+import { LIFTED_GROUND } from "../lib/menuStyles";
 import { SegmentedControl } from "./controls/SegmentedControl";
 
 type Tab = "changes" | "files";
@@ -43,6 +49,10 @@ const MIN_CANVAS_WIDTH = 360;
  *  its icon strip by default: an expanded 280px tree would leave the diff and
  *  its toolbar too little room to show their controls whole. */
 export const AUTO_COLLAPSE_BELOW = 760;
+/** Below this Review-area width the open navigator can't sit beside the
+ *  canvas (its least width, the canvas's and the 12px gap between them), so
+ *  it opens over the canvas. */
+export const OVERLAY_BELOW = SIDEBAR_MIN_WIDTH + MIN_CANVAS_WIDTH + 12;
 
 function clampWidth(w: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, w));
@@ -140,13 +150,17 @@ export function ReviewSidebar({
   // outside its mode; jsdom) and keeps the last known answer.
   const rootRef = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
+  const [areaWidth, setAreaWidth] = useState(0);
   const [openWhileNarrow, setOpenWhileNarrow] = useState(false);
   useLayoutEffect(() => {
     const parent = rootRef.current?.parentElement;
     if (!parent) return;
     const measure = () => {
       const w = parent.clientWidth;
-      if (w > 0) setNarrow(w < AUTO_COLLAPSE_BELOW);
+      if (w > 0) {
+        setNarrow(w < AUTO_COLLAPSE_BELOW);
+        setAreaWidth(w);
+      }
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -158,6 +172,8 @@ export function ReviewSidebar({
   useEffect(() => setOpenWhileNarrow(false), [narrow]);
 
   const effectiveCollapsed = narrow ? !openWhileNarrow : collapsed;
+  // Too narrow to sit beside the canvas: the open navigator floats over it.
+  const overlay = narrow && areaWidth > 0 && areaWidth < OVERLAY_BELOW;
   // While narrow, the user's choice is transient: it never overwrites the
   // stored preference that applies once there is room again.
   const setOpen = useCallback(
@@ -308,14 +324,47 @@ export function ReviewSidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileTree.registerLocate, tab, effectiveCollapsed, setTab, setOpen]);
 
+  // ── Over the canvas (a cramped area): Escape, a click outside or a
+  // picked file folds it, as a drawer does. The strip stays in flow under
+  // it, so the canvas never moves.
+  const overlayOpen = overlay && !effectiveCollapsed;
+  const overlayRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!overlayOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node | null;
+      if (t && (overlayRef.current?.contains(t) || rootRef.current?.contains(t))) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (!overlayRef.current?.contains(document.activeElement)) return;
+      e.preventDefault();
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [overlayOpen, setOpen]);
+  const pickThenFold = <A extends unknown[]>(fn?: (...args: A) => void) =>
+    fn && overlayOpen
+      ? (...args: A) => {
+          fn(...args);
+          setOpen(false);
+        }
+      : fn;
+
   // ── Folded strip — slim icons, mirrors the workspace rail ───────
-  if (effectiveCollapsed) {
+  if (effectiveCollapsed || overlay) {
     return (
       <div
         ref={rootRef}
         data-tour="review-sidebar"
         data-testid="review-sidebar-strip"
-        className="flex w-[44px] shrink-0 flex-col items-center gap-1 transition-all duration-[var(--dur-quick)]"
+        className="relative flex w-[44px] shrink-0 flex-col items-center gap-1 transition-all duration-[var(--dur-quick)]"
       >
         <IconAction icon={PanelLeft} label="Show the navigator" onClick={() => setOpen(true)} />
         <StripButton
@@ -333,6 +382,19 @@ export function ReviewSidebar({
         >
           <FolderTree size={15} aria-hidden />
         </StripButton>
+        {overlayOpen && (
+          <div
+            ref={overlayRef}
+            data-testid="review-sidebar"
+            data-overlay=""
+            role="dialog"
+            aria-label="Navigator"
+            className={`octo-menu-enter absolute inset-y-0 left-0 z-30 flex flex-col rounded-r-card border border-l-0 border-octo-hairline px-2 pb-2 ${LIFTED_GROUND}`}
+            style={{ width: Math.min(width, areaWidth - 12) }}
+          >
+            {renderPanel(pickThenFold(onChangesFileClick), pickThenFold(fileTree.onFileClick))}
+          </div>
+        )}
       </div>
     );
   }
@@ -371,6 +433,16 @@ export function ReviewSidebar({
           resizing ? "bg-octo-brass" : "bg-transparent"
         }`}
       />
+      {renderPanel(onChangesFileClick, fileTree.onFileClick)}
+    </div>
+  );
+
+  function renderPanel(
+    onChangesPick: ((filePath: string) => void) | undefined,
+    onTreePick: ((absPath: string) => void) | undefined,
+  ) {
+    return (
+      <>
       <div className="flex h-8 min-w-0 shrink-0 items-center gap-1.5 overflow-hidden" data-testid="review-sidebar-head">
         <div className="min-w-0 flex-1 overflow-hidden">
           <SegmentedControl<Tab>
@@ -398,7 +470,7 @@ export function ReviewSidebar({
             projectPath={projectPath}
             workspaceId={workspaceId}
             diff={diff}
-            onFileClick={onChangesFileClick}
+            onFileClick={onChangesPick}
             onChange={onChangesChange}
             registerFocusCommit={handleChildFocusRegister}
           />
@@ -407,14 +479,15 @@ export function ReviewSidebar({
             rootPath={fileTree.rootPath}
             rootLabel={fileTree.rootLabel}
             changedPaths={fileTree.changedPaths}
-            onFileClick={fileTree.onFileClick}
+            onFileClick={onTreePick}
             activePath={fileTree.activePath}
             registerLocate={handleTreeLocateRegister}
           />
         )}
       </FadeSwap>
-    </div>
-  );
+      </>
+    );
+  }
 }
 
 // ─── Controls ─────────────────────────────────────────────────────

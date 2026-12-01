@@ -11,11 +11,19 @@ const treeLocateSpy = vi.fn();
 vi.mock("./ChangesPanel", () => ({
   ChangesPanel: ({
     registerFocusCommit,
+    onFileClick,
   }: {
     registerFocusCommit?: (fn: () => void) => void;
+    onFileClick?: (path: string) => void;
   }) => {
     registerFocusCommit?.(changesFocusSpy);
-    return <div data-testid="changes-panel" />;
+    return (
+      <div data-testid="changes-panel">
+        <button type="button" onClick={() => onFileClick?.("src/a.ts")}>
+          src/a.ts
+        </button>
+      </div>
+    );
   },
 }));
 vi.mock("./CompanionFileTree", () => ({
@@ -258,6 +266,48 @@ describe("ReviewSidebar", () => {
       await userEvent.click(screen.getByRole("button", { name: "Fold the navigator" }));
       expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
       expect(localStorage.getItem("reviewSidebarCollapsed")).toBe("1");
+    });
+
+    it("opens over the canvas where it can't sit beside it (a 368px area), and folds like a drawer (#1352 sweep)", async () => {
+      const onPick = vi.fn();
+      renderInArea(368, { onChangesFileClick: onPick });
+      expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      const panel = screen.getByTestId("review-sidebar");
+      // Over the canvas at its own width, never squeezed to a few px: the
+      // strip stays in flow under it, so the canvas doesn't move.
+      expect(panel).toHaveAttribute("data-overlay");
+      expect(panel.className).toContain("absolute");
+      expect(panel.style.width).toBe("232px");
+      expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
+      expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
+
+      // A picked file folds it, so the diff shows.
+      await userEvent.click(screen.getByRole("button", { name: "src/a.ts" }));
+      expect(onPick).toHaveBeenCalledWith("src/a.ts");
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      // Escape from inside it folds it too.
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      screen.getByRole("button", { name: "src/a.ts" }).focus();
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+
+      // And so does a click outside it.
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      await userEvent.click(document.body);
+      expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+      expect(localStorage.getItem("reviewSidebarCollapsed")).toBeNull();
+    });
+
+    it("sits beside the canvas again once the area holds both", async () => {
+      renderInArea(368);
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+      expect(screen.getByTestId("review-sidebar")).toHaveAttribute("data-overlay");
+      resizeArea(1000);
+      expect(screen.getByTestId("review-sidebar")).not.toHaveAttribute("data-overlay");
     });
 
     it("the focus-commit shortcut still reveals Changes on a narrow area", async () => {
