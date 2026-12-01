@@ -75,6 +75,8 @@ interface Props {
   /** The Mac is offline (Talk's composer): the local models come first,
    *  since only they can answer (spec §4.3). */
   offline?: boolean;
+  /** The trigger's `data-tour` id. */
+  tour?: string;
 }
 
 export function ModelPicker({
@@ -84,6 +86,7 @@ export function ModelPicker({
   autoOption = false,
   variant = "chip",
   offline = false,
+  tour,
 }: Props) {
   // Shared catalog — a model saved in Settings · Models shows up here live.
   const catalog = useProvidersStore((s) => s.providers);
@@ -306,7 +309,7 @@ export function ModelPicker({
           aria-expanded={open}
           aria-label={`Model: ${activeInfo.displayName}`}
           title={`Model: ${activeInfo.displayName}`}
-          data-tour="talk-model"
+          data-tour={tour}
           className={`min-w-0 ${factTriggerClass(open)}`}
         >
           <Cpu

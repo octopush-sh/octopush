@@ -1,3 +1,4 @@
+import { tourId } from "../../lib/tour/ids";
 import { Gauge } from "lucide-react";
 import { Selector } from "../controls/Selector";
 import type { OptionItem } from "../controls/OptionList";
@@ -48,7 +49,7 @@ export function EffortSelector() {
       options={OPTIONS}
       onChoose={setEffort}
       title="Effort: how much the model reasons, and how long it may answer"
-      tour="talk-effort"
+      tour={tourId("talk-effort")}
     />
   );
 }

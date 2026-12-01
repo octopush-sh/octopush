@@ -1,3 +1,4 @@
+import { tourId } from "../../lib/tour/ids";
 import { useEffect } from "react";
 import { Eye, Hand, Lock, PencilLine, type LucideIcon } from "lucide-react";
 import { usePermissionModeStore } from "../../stores/permissionModeStore";
@@ -81,7 +82,7 @@ export function PermissionModeControl({ threadId, streaming }: Props) {
       ariaLabel={`Permission mode: ${label}`}
       keyShortcuts="Meta+Alt+P"
       title={`Permission mode: ${label}. ${PERMISSION_MODE_HINTS[current]} ${MODE_CHORD} switches to ${next} (with the focus in the composer).`}
-      tour="talk-permission-mode"
+      tour={tourId("talk-permission-mode")}
     />
   );
 }

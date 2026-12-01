@@ -860,7 +860,7 @@ function ErrorBlock({
           <Button
             variant="ghost"
             icon={action === "retry" ? RefreshCw : action === "configure" ? Settings : copied ? Check : Copy}
-            tour="talk-error-action"
+            tour={tourId("talk-error-action")}
             title={label}
             onClick={() => run?.()}
             className="mt-2.5"

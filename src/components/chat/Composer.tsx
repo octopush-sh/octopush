@@ -1,3 +1,4 @@
+import { tourId } from "../../lib/tour/ids";
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { clsx } from "clsx";
 import { useChatStore } from "../../stores/chatStore";
@@ -1066,10 +1067,10 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
             line, keeping the right edge. The bar is the query container of
             the estimate's own demotion ladder (ComposerEstimate). */}
         <div className="octo-composerbar flex flex-wrap items-center gap-x-0.5 gap-y-1.5 border-t border-octo-hairline-soft px-2.5 py-2">
-          <ModelPicker activeModel={model} onSelectModel={setModel} autoOption variant="fact" offline={!online} />
+          <ModelPicker activeModel={model} onSelectModel={setModel} autoOption variant="fact" offline={!online} tour={tourId("talk-model")} />
           <EffortSelector />
           {threadId && <PermissionModeControl threadId={threadId} streaming={streaming} />}
-          <IconAction icon={Paperclip} label="Attach an image" onClick={pickAttachments} tour="talk-attach" />
+          <IconAction icon={Paperclip} label="Attach an image" onClick={pickAttachments} tour={tourId("talk-attach")} />
           <div ref={helpRef} className="relative">
             <IconAction
               icon={CircleHelp}
@@ -1109,7 +1110,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
                 onClick={() => stop(workspaceId)}
                 title="Stop (Esc)"
                 aria-label="Stop (Esc)"
-                tour="talk-stop"
+                tour={tourId("talk-stop")}
               >
                 Stop
               </Button>
@@ -1121,7 +1122,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
                 disabled={!canSend}
                 title="Send (Enter)"
                 aria-label="Send (Enter)"
-                tour="talk-send"
+                tour={tourId("talk-send")}
               >
                 Send
               </Button>
