@@ -18,7 +18,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 | ModeSwitcher: mono caps, brass-ghost fill, gliding brass indicator | A **segmented control**: sans title case; the chosen segment takes `panel` + `--lift-soft` and its icon turns brass (the window bar PR; the look is `SEGMENT_TRAY` / `segmentClass`, §4). |
 | Companion: sections split by hairlines; folds to a 56px strip | Sections split by 22px of space; folds to nothing (the Companion PR). |
 | `Sparkles` on "From a prompt" and the AI review | Retired with `✦`: `PenLine` (From a prompt), `ScanSearch` (the review pass), `CircleHelp` (Why?). Each surface's PR swaps it. |
-| `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR). |
+| `TogglePill` (Link / Copy in the mission wizard) | `Switch` (the New mission PR; the PR composer's Draft in the sweep, which deleted `TogglePill`). |
 
 **Unchanged:** tokens only; three families plus Fraunces for the wordmark; no italics; `⟜`, `⟲` and the sanctioned `⟶` sites (two since the Talk PR: `InlineTicketPicker`'s prompt and `HunkRail`'s focus marker; `CLAUDE.md` names three until the sweep); StageDots and the single beacon; English copy; `ModalShell` and `OverlayRoom`; all 15 `ThemeConfig` fields of all eight themes.
 
