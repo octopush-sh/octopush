@@ -81,8 +81,10 @@ export function segmentClass({
 }
 
 /** 2–4 mutually exclusive options in one tray (or 5+ with `fill`): a
- *  radiogroup with one tab stop, whose arrow keys (and Home / End) move and
- *  choose. Never navigation: the window bar's mode switcher is the one
+ *  radiogroup with one tab stop. By default its arrow keys (and Home / End)
+ *  move and choose; with `moveOnly` they move focus only, and Space, Enter
+ *  or a click chooses (for a choice with a side effect, such as a saved
+ *  setting). Never navigation: the window bar's mode switcher is the one
  *  segmented tablist, and it shares this look through `SEGMENT_TRAY` and
  *  `segmentClass`. */
 export function SegmentedControl<T extends string>({

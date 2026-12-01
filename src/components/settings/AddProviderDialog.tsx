@@ -4,8 +4,9 @@
 import { useState } from "react";
 import type { ProviderConfig } from "../../lib/types";
 import { ModalShell } from "../ModalShell";
+import { Button } from "../controls/Button";
+import { DIALOG_FIELD, DIALOG_FRAME, DIALOG_LABEL, Switch } from "./shared";
 import { Listbox } from "../controls/Listbox";
-import { TogglePill } from "../controls/TogglePill";
 
 type Protocol = "anthropic" | "openai-compatible";
 
@@ -66,29 +67,29 @@ export function AddProviderDialog({
 
   return (
     <ModalShell onClose={onClose} ariaLabel="Add a provider">
-      <div className="w-[400px] rounded-xl border border-octo-hairline bg-octo-panel p-6 shadow-2xl">
+      <div className={DIALOG_FRAME}>
         <div className="mb-4 flex items-baseline justify-between">
-          <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">New provider</div>
-          <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">
-            <span className={step === 1 ? "text-octo-brass" : ""}>1</span>
-            {!local && <> · <span className={step === 2 ? "text-octo-brass" : ""}>2</span></>}
+          <h2 className="text-[15px] font-semibold text-octo-ivory">New provider</h2>
+          <div className="font-mono text-[11px] text-octo-mute" aria-label={local ? "Step 1 of 1" : `Step ${step} of 2`}>
+            <span className={step === 1 ? "text-octo-ivory" : ""}>1</span>
+            {!local && <> · <span className={step === 2 ? "text-octo-ivory" : ""}>2</span></>}
           </div>
         </div>
 
         {step === 1 ? (
           <div className="space-y-3">
             <div>
-              <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">Name</div>
+              <div className={DIALOG_LABEL}>Name</div>
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. my-gateway"
                 autoFocus
-                className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                className={DIALOG_FIELD}
               />
             </div>
             <div>
-              <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">Protocol</div>
+              <div className={DIALOG_LABEL}>Protocol</div>
               <Listbox
                 ariaLabel="Protocol"
                 className="w-full"
@@ -100,23 +101,23 @@ export function AddProviderDialog({
                 ]}
               />
             </div>
-            <div className="flex items-center justify-between rounded-md border border-octo-hairline bg-octo-onyx px-3 py-2">
-              <span className="text-[12px] text-octo-sage">Runs locally (no API key needed)</span>
-              <TogglePill on={local} onChange={setLocal} label={local ? "Local" : "Cloud"} ariaLabel="Runs locally" />
-            </div>
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-control bg-octo-panel-2 px-3 py-2">
+              <span className="text-[12.5px] text-octo-sage">Runs locally (no API key needed)</span>
+              <Switch checked={local} onChange={setLocal} ariaLabel="Runs locally" />
+            </label>
           </div>
         ) : (
           <div className="space-y-3">
             <div>
-              <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">Base URL</div>
+              <div className={DIALOG_LABEL}>Base URL</div>
               <input
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder={protocol === "anthropic" ? "https://api.anthropic.com" : "https://api.example.com/v1"}
                 autoFocus
-                className="w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-mono text-[12px] text-octo-ivory outline-none placeholder:text-octo-mute focus:border-octo-brass"
+                className={DIALOG_FIELD}
               />
-              <p className="mt-1.5 text-[11px] leading-[1.5] text-octo-mute">
+              <p className="mt-1.5 text-[12px] leading-[1.5] text-octo-mute">
                 {protocol === "anthropic"
                   ? "Requests go to base URL + /v1/messages. For gateways, use their Anthropic root (e.g. https://api.moonshot.ai/anthropic)."
                   : "Requests go to base URL + /chat/completions. Most providers' base ends in /v1."}
@@ -125,33 +126,20 @@ export function AddProviderDialog({
           </div>
         )}
 
-        {err && <div className="mt-3 font-mono text-[10px] text-octo-rouge">{err}</div>}
+        {err && <div className="mt-3 text-[12px] text-octo-rouge">{err}</div>}
 
-        <div className="mt-5 flex items-center gap-3">
+        <div className="mt-5 flex items-center gap-2">
           {step === 2 && (
-            <button
-              type="button"
-              onClick={() => { setErr(null); setStep(1); }}
-              className="text-[12px] text-octo-mute transition hover:text-octo-sage"
-            >
+            <Button variant="quiet" onClick={() => { setErr(null); setStep(1); }}>
               Back
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            onClick={step === 1 ? next : finish}
-            className="ml-auto rounded-md px-4 py-2 font-serif text-[13px] text-octo-brass transition"
-            style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-          >
-            {step === 1 ? (local ? "Add a provider" : "Continue") : "Add a provider"}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-[12px] text-octo-mute transition hover:text-octo-sage"
-          >
+          <Button variant="quiet" onClick={onClose} className="ml-auto">
             Cancel
-          </button>
+          </Button>
+          <Button variant="ink" onClick={step === 1 ? next : finish}>
+            {step === 1 ? (local ? "Add a provider" : "Continue") : "Add a provider"}
+          </Button>
         </div>
       </div>
     </ModalShell>

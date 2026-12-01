@@ -38,18 +38,22 @@ const { ModelsPane } = await import("./ModelsPane");
 const { useConnectionStore } = await import("../../stores/connectionStore");
 
 describe("ModelsPane — brass budget", () => {
-  it("renders the add actions as ghost buttons, keeping brass on the selected provider", async () => {
+  it("renders the add actions as sans ghost buttons, and the selected provider as the raised line with no brass", async () => {
     const { container } = render(<ModelsPane />);
     const selected = await screen.findByRole("button", { pressed: true });
-    expect(selected.querySelector(".text-octo-brass")).not.toBeNull();
+    // Atelier, refined (#1352): the current row is panel + the soft lift.
+    expect(selected).toHaveClass("bg-octo-panel", "shadow-[var(--lift-soft)]", "text-octo-ivory");
+    expect(selected.querySelector(".text-octo-brass")).toBeNull();
+    expect(selected.className).not.toMatch(/brass-(ghost|dim)|(^|\s)text-octo-brass/);
 
     for (const id of ["settings-models-add-provider", "settings-models-add-model"]) {
       const btn = container.querySelector(`[data-tour="${id}"]`) as HTMLElement;
       expect(btn).not.toBeNull();
-      expect(btn.className).toContain("font-serif");
+      expect(btn).toHaveAttribute("data-variant", "ghost");
+      expect(btn.className).toContain("font-sans");
+      expect(btn.className).not.toContain("font-serif");
       expect(btn.className).toContain("border-octo-border-strong");
       expect(btn.className).not.toContain("border-octo-hairline");
-      expect(btn.className).toContain("text-octo-sage");
       expect(btn.className).not.toContain("text-octo-brass");
       expect(btn.style.background).toBe("");
     }
@@ -57,12 +61,12 @@ describe("ModelsPane — brass budget", () => {
 });
 
 describe("ModelsPane — model rows", () => {
-  it("lists models as plain rows on one hairline, with no frame per row", async () => {
+  it("lists models as plain rows on one soft hairline, with no frame per row", async () => {
     const { container } = render(<ModelsPane />);
     await screen.findByText("claude-sonnet-5-5");
     const list = container.querySelector('[data-tour="settings-models-list"]') as HTMLElement;
     expect(list.className).toContain("divide-y");
-    expect(list.className).toContain("divide-octo-hairline");
+    expect(list.className).toContain("divide-octo-hairline-soft");
     const rows = list.querySelectorAll("li");
     expect(rows).toHaveLength(2);
     for (const row of rows) {
@@ -80,8 +84,9 @@ describe("ModelsPane — model rows", () => {
       expect(btn.className).not.toMatch(/(^|\s)border(\s|$)/);
       expect(btn.className).not.toContain("border-octo-hairline");
       expect(btn.className).toContain("text-octo-mute");
-      expect(btn.className).toContain("hover:bg-[var(--brass-ghost)]");
-      expect(btn.querySelector("svg")?.getAttribute("width")).toBe("12");
+      // The spec's icon button (§3.8): panel-2 under the pointer, never brass.
+      expect(btn.className).toContain("hover:bg-octo-panel-2");
+      expect(btn.className).not.toContain("brass-ghost");
     }
     const actions = edit.closest('[data-testid="model-row-actions"]') as HTMLElement;
     expect(actions.className).toMatch(/(^|\s)opacity-0(\s|$)/);
