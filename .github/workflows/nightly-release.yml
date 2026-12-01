@@ -4,7 +4,10 @@
 # bump, open the release PR, wait for CI, merge only if the PR's head still
 # contains main (else cut it again from the new main), tag the merge — which
 # has the tree CI tested — and start release.yml on the tag, which publishes a
-# beta (prerelease).
+# beta (prerelease). With a merge queue on main (docs/ROUTINES.md "The merge
+# queue"), the PR goes in the queue instead, at the head CI passed on, with the
+# App's token; the queue tests it on top of main and merges that tested commit,
+# which is then tagged.
 # The owner promotes it to stable. No agent involved. Twice a day: 05:13 and
 # 17:13 Bogotá.
 name: nightly-release
@@ -27,9 +30,10 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-24.04
-    # The check waits up to 30 min for main's CI; the cut has its own limit
-    # below, and the job leaves room after it for the clean-up step.
-    timeout-minutes: 230
+    # The check waits up to 30 min for main's CI; the cut and the landing have
+    # their own limits below, and the job leaves room after them for the
+    # clean-up step. (automerge.mjs RELEASE_PR_STALE_MS outlasts this.)
+    timeout-minutes: 320
     env:
       OCTOPUSH_DISPATCH: "1"
       OCTOPUSH_SKIP_CLIPS: "1"
@@ -61,24 +65,80 @@ jobs:
           esac
 
       - name: Cut the beta
+        id: cut
         if: steps.check.outputs.go == '1'
         # No agent code runs here: dependencies install without scripts and
         # clips aren't recorded (scripts/routines/release-beta.sh). CI on the
         # release PR (≤ 45 min, longer with starved re-runs), again after a
         # re-cut, and CI on the merge itself when main slipped in: a step
-        # limit, so a run that overruns still gets the clean-up below.
+        # limit, so a run that overruns still gets the clean-up below. With a
+        # merge queue on main it stops once CI is green on the PR's head and
+        # hands the PR to the steps below.
         timeout-minutes: 180
         env:
           GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_RELEASE_HANDOFF: ${{ runner.temp }}/release-handoff
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           bash scripts/routines/release-beta.sh run
+          if [ -s "$OCTOPUSH_RELEASE_HANDOFF" ]; then
+            read -r pr head version < "$OCTOPUSH_RELEASE_HANDOFF"
+            [[ "$pr" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::malformed handoff"; exit 1; }
+            { echo "pr=$pr"; echo "head=$head"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Queue token (this repo only; only to put the release PR in main's merge queue)
+        # A GITHUB_TOKEN enqueue would start no merge_group run, and the entry
+        # would wait for checks until the queue timed it out.
+        id: queue-token
+        if: steps.cut.outputs.pr != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: octopush
+          skip-token-revoke: true   # revoked right after the enqueue
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Put the release PR in main's merge queue, at the head CI passed on
+        id: enqueue
+        if: steps.cut.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_QUEUE_TOKEN: ${{ steps.queue-token.outputs.token }}
+          PR: ${{ steps.cut.outputs.pr }}
+          PR_HEAD: ${{ steps.cut.outputs.head }}
+        run: node scripts/routines/merge-queue.mjs enqueue "$PR" "$PR_HEAD"
+
+      - name: Revoke the queue token
+        if: always() && steps.queue-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.queue-token.outputs.token }}
+        run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning::could not revoke the queue token (it expires within the hour)"
+
+      - name: Wait for the merge queue, then tag
+        if: steps.enqueue.outcome == 'success'
+        # The queue's CI (a merge group) and its place in line; a step limit,
+        # so the clean-up below still runs.
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.cut.outputs.pr }}
+          PR_HEAD: ${{ steps.cut.outputs.head }}
+          VERSION: ${{ steps.cut.outputs.version }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          bash scripts/routines/release-beta.sh land "$PR" "$PR_HEAD" "$VERSION"
 
       - name: Close a release PR the run left open
         # A finished run leaves none (merged, or closed by its own failure
-        # path). One left by a timeout or a cancel would pause auto-merge
-        # (automerge.mjs): close it; the next run starts over.
+        # path). One left by a timeout, a cancel or a failed enqueue would
+        # pause auto-merge (automerge.mjs): close it (which also takes it out
+        # of the merge queue); the next run starts over.
         if: always() && steps.check.outputs.go == '1'
         env:
           GH_TOKEN: ${{ github.token }}

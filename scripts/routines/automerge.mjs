@@ -13,7 +13,10 @@
 //                                               "user_visible":true|false,"user_visible_reason":"…"})
 //                                               after validating it and scanning it for secrets
 //   automerge.mjs approved                      builder PRs already approved on their head (merge retries)
-//   automerge.mjs merge <n>                     verify every rule, merge; exit 0 merged, 1 refused, 2 error
+//   automerge.mjs merge <n>                     verify every rule, then merge (or, when main has a
+//                                               merge queue, put it in the queue at that head with
+//                                               OCTOPUSH_QUEUE_TOKEN); exit 0 merged or queued,
+//                                               1 refused, 2 error
 //
 //   --repo octopush-sh/octopush-web (before the command) runs queue / review-json for the
 //   website's agent PRs (web-review.yml). Website PRs never auto-merge (VISION.md §8): there is
@@ -28,6 +31,7 @@
 import { readFileSync } from "node:fs";
 import { makeGh, ghRunAs, ghForRepo, APP_REPO, WEB_REPO, EPIKU_REPO, tokenEnvFor, markPrivate, safeError, ciStatus, mainCi, labelsOf, sanitize, reportFatal } from "./gh.mjs";
 import { loadIdentities, requireIdentities, reviewerToken, assertActingAs, sameLogin, idsForRepo } from "./identity.mjs";
+import { queueRule, enqueue } from "./merge-queue.mjs";
 
 export const MAX_CHANGED_LINES = 800;
 export const MAX_REVIEW_ROUNDS = 3;
@@ -381,13 +385,17 @@ export function reviewRounds(comments, reviewer) {
  *   - `main`: mainCi's `{ state, sha }`, or `{ state: "error" }` when it couldn't be read;
  *   - `behind`: how many commits of main the head lacks (null: unknown) — while main is red,
  *     only a head that contains it may merge (its green CI then proves the fix);
- *   - `release`: the number of an open release PR, "error" when that couldn't be read, or null.
+ *   - `release`: the number of an open release PR, "error" when that couldn't be read, or null;
+ *   - `queue`: main has a merge queue (true), none (false), or "error" when its rules couldn't be read;
+ *   - `canEnqueue`: this run holds the token to put a PR in that queue (OCTOPUSH_QUEUE_TOKEN).
  * Paused, conflicted and not-yet reasons are transient: they never park the PR.
  */
-export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null }) {
+export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false }) {
   const r = [];
   const labels = labelsOf(pr);
   if (!betaLive) r.push("the beta channel isn't live yet (no .github/workflows/promote.yml on main) — auto-merge would reach every user");
+  if (queue === "error") r.push("paused: can't tell whether main has a merge queue — retried next run");
+  else if (queue === true && !canEnqueue) r.push("paused: main has a merge queue and this run has no token to put the PR in it (OCTOPUSH_QUEUE_TOKEN) — retried next run");
   if (release === "error") r.push("paused: can't tell whether a release PR is open — retried next run");
   else if (release != null) r.push(`paused: release PR #${release} is open — merges wait until it lands, so the release merges the main it tested`);
   if (main?.state === "error") r.push("paused: can't read main's CI — retried next run");
@@ -446,7 +454,7 @@ export function parseVerdict(text, secrets = [], { dataClass = false } = {}) {
 }
 
 /** "Not yet" reasons that shouldn't park a PR (paused, conflicts: a fix round). */
-const transient = (w) => /^CI is (pending|none)|^no approving review|^GitHub hasn't computed|^the beta channel isn't live|^paused: |^PR has merge conflicts/.test(w);
+const transient = (w) => /^CI is (pending|none)|^no approving review|^GitHub hasn't computed|^the beta channel isn't live|^paused: |^PR has merge conflicts|^could not put it in the merge queue/.test(w);
 
 export function betaChannelLive(gh) {
   try { return !!gh.get(`repos/${APP_REPO}/contents/.github/workflows/promote.yml?ref=main`)?.sha; } catch { return false; }
@@ -523,18 +531,26 @@ const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0
  */
 export const RELEASE_BRANCH = /^release\/v\d+\.\d+\.\d+$/;
 /**
- * A release run lasts at most nightly-release.yml's job timeout (230 min). A release
+ * A release run lasts at most nightly-release.yml's job timeout (320 min). A release
  * PR untouched for longer was left by a run that was killed: it no longer pauses
  * anything (the next release run reuses or closes it).
  */
-export const RELEASE_PR_STALE_MS = 4 * 3600e3;
+export const RELEASE_PR_STALE_MS = 6 * 3600e3;
 export function openReleasePr(gh, repo = APP_REPO, now = Date.now()) {
   return gh.list(`repos/${repo}/pulls?state=open`)
     .find((p) => RELEASE_BRANCH.test(p.head?.ref ?? "") && p.head?.repo?.full_name === repo && p.base?.ref === "main"
       && !(now - Date.parse(p.updated_at) > RELEASE_PR_STALE_MS))?.number ?? null;
 }
 
-export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6 } = {}) {
+/**
+ * Merge an approved app PR, after re-checking every rule on its current head.
+ * Without a merge queue on main: a direct merge pinned to that head (`actGh`).
+ * With one (docs/ROUTINES.md "The merge queue"): the PR goes in the queue at
+ * that head with the App's token (`queueGh`; merge-queue.mjs), and the queue
+ * merges it once CI passes on it on top of main. Returns { merged }, { queued }
+ * or { merged: false, why }.
+ */
+export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh = null } = {}) {
   // GitHub computes mergeability lazily (null right after main moves): ask again briefly.
   let pr = gh.get(`repos/${APP_REPO}/pulls/${n}`);
   for (let i = 1; pr.mergeable == null && i < tries; i++) { sleepMs(waitMs); pr = gh.get(`repos/${APP_REPO}/pulls/${n}`); }
@@ -543,11 +559,12 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6 } = {}) {
   const ci = ciStatus(gh, APP_REPO, pr.head.sha);
   const verdict = verdictFor(comments, pr.head.sha, ids.reviewer);
   // The pauses fail closed: a lookup that fails is "paused", retried next run.
-  let main, release, behind = null;
+  let main, release, behind = null, queue;
   try { main = mainCi(gh, APP_REPO); } catch { main = { state: "error" }; }
   try { release = openReleasePr(gh, APP_REPO); } catch { release = "error"; }
+  try { queue = queueRule(gh, APP_REPO) != null; } catch { queue = "error"; }
   if (main.state === "red") { try { behind = gh.get(`repos/${APP_REPO}/compare/${main.sha}...${pr.head.sha}`)?.behind_by ?? null; } catch { behind = null; } }
-  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, pr.head.sha, ids.reviewer), main, behind, release });
+  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, pr.head.sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh });
   if (why.length) {
     if (why.some((w) => !transient(w))) {
       actGh.send("POST", `repos/${APP_REPO}/issues/${n}/labels`, { labels: ["needs-owner"] });
@@ -556,6 +573,17 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6 } = {}) {
       });
     }
     return { merged: false, why };
+  }
+  if (queue === true) {
+    // The queue tests the PR on top of main and merges that tested commit, so
+    // nothing here needs the head to contain main (only the red-main pause above
+    // asks for it). enqueue re-reads the PR and pins the mutation to this head.
+    try {
+      const q = enqueue(gh, queueGh, APP_REPO, n, pr.head.sha);
+      return q.queued ? { merged: false, queued: true, state: q.state, already: q.already, why: [] } : { merged: false, why: q.why.map((w) => `could not put it in the merge queue: ${w}`) };
+    } catch (e) {
+      return { merged: false, why: [`could not put it in the merge queue: ${String(e?.message ?? e).split("\n")[0]}`] };
+    }
   }
   const res = actGh.send("PUT", `repos/${APP_REPO}/pulls/${n}/merge`, { merge_method: "merge", sha: pr.head.sha });
   return { merged: !!res?.merged, why: res?.merged ? [] : [res?.message ?? "merge failed"] };
@@ -700,8 +728,11 @@ async function main() {
   }
   if (cmd === "merge") {
     if (!/^\d+$/.test(a ?? "")) throw new Error("usage: merge <pr-number>");
-    const r = tryMerge(gh, reviewerGh(), Number(a), ids);
+    // Main's merge queue is entered only with the App's token: a GITHUB_TOKEN enqueue starts no merge_group run.
+    const queueToken = process.env.OCTOPUSH_QUEUE_TOKEN;
+    const r = tryMerge(gh, reviewerGh(), Number(a), ids, { queueGh: queueToken ? makeGh(ghRunAs(queueToken)) : null });
     if (r.merged) { console.log(`merged #${a}`); return 0; }
+    if (r.queued) { console.log(`queued #${a} in main's merge queue (${r.already ? "already there, " : ""}${r.state})`); return 0; }
     console.log(`not merged #${a}:\n${r.why.map((w) => `  - ${w}`).join("\n")}`);
     return 1;
   }

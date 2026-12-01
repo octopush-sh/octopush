@@ -78,6 +78,16 @@ export function makeGh(run = ghRun) {
     send(method, path, body) {
       return parse(run(["-X", method, path, "--input", "-"], JSON.stringify(body ?? {})));
     },
+    /**
+     * A GraphQL query or mutation, only for what REST lacks (main's merge
+     * queue: merge-queue.mjs). Throws on GraphQL errors, which can come back
+     * with HTTP 200.
+     */
+    graphql(query, variables = {}) {
+      const res = parse(run(["-X", "POST", "graphql", "--input", "-"], JSON.stringify({ query, variables })));
+      if (Array.isArray(res?.errors) && res.errors.length) throw new Error(`GraphQL: ${res.errors.map((e) => e?.message ?? "error").join("; ")}`);
+      return res;
+    },
     viewer: () => gh.get("user").login,
   };
   return gh;
