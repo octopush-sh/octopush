@@ -1,3 +1,4 @@
+import { buttonClass, FOCUS_RING } from "../controls/Button";
 import type { KeyboardEvent } from "react";
 import { ShieldAlert } from "lucide-react";
 import type { PendingApproval } from "../../stores/chatStore";
@@ -155,7 +156,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
       </span>
       <div className="flex items-baseline gap-2">
         <ShieldAlert size={14} aria-hidden className="shrink-0 self-center text-octo-rouge" />
-        <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-rouge">{copy.eyebrow}</span>
+        <span className="octo-label shrink-0 text-octo-rouge">{copy.eyebrow}</span>
         <span data-testid="approval-reason" className="ml-auto min-w-0 break-words text-right font-mono text-[10px] text-octo-mute">
           {approval.reason}
         </span>
@@ -198,7 +199,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
           onClick={() => onRespond(lead)}
           title={copy.lead[1]}
           aria-keyshortcuts={safeLead ? "Meta+Enter Enter Escape" : "Meta+Enter"}
-          className={`rounded-md border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-3 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-brass ${QUICK}`}
+          className={buttonClass(safeLead ? "ghost" : "ink")}
         >
           {copy.lead[0]}
         </button>
@@ -207,7 +208,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
           onClick={() => onRespond(safeLead ? "approve" : "deny")}
           title={copy.other[1]}
           aria-keyshortcuts={safeLead ? undefined : "Escape"}
-          className={`rounded-md border border-octo-hairline px-3 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-octo-rouge hover:border-[var(--rouge-border)] ${QUICK}`}
+          className={buttonClass("quiet")}
         >
           {copy.other[0]}
         </button>
@@ -216,7 +217,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
             type="button"
             onClick={() => onRespond("grant")}
             title={grant.title}
-            className={`ml-auto truncate font-mono text-[10px] text-octo-mute hover:text-octo-sage ${QUICK}`}
+            className={`ml-auto max-w-full truncate rounded-control px-1.5 py-1 text-[12px] text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING} ${QUICK}`}
           >
             {grant.label}
           </button>
@@ -226,7 +227,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
             type="button"
             onClick={() => onRespond("always")}
             title="Approve this, and stop asking about flagged commands and MCP tool calls for the rest of this conversation (a possible secret, or a file or command reaching outside the workspace, still asks)"
-            className={`${grant ? "shrink-0" : "ml-auto"} font-mono text-[10px] text-octo-mute hover:text-octo-sage ${QUICK}`}
+            className={`${grant ? "shrink-0" : "ml-auto"} rounded-control px-1.5 py-1 text-[12px] text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING} ${QUICK}`}
           >
             Approve &amp; don't ask again
           </button>
@@ -237,7 +238,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
               type="button"
               onClick={() => onRespond("tool")}
               title={`Run this, and let ${trust.tool} run without asking in Edit freely, in every conversation, until you revoke it in Settings › Integrations`}
-              className={`font-serif text-[12px] text-octo-sage hover:text-octo-ivory ${QUICK}`}
+              className={buttonClass("quiet")}
             >
               Always allow this tool
             </button>
@@ -245,7 +246,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
               type="button"
               onClick={() => onRespond("server")}
               title={`Run this, and let every ${trust.server} tool run without asking in Edit freely, in every conversation, until you revoke it in Settings › Integrations (a tool it marks destructive still asks)`}
-              className={`font-serif text-[12px] text-octo-sage hover:text-octo-ivory ${QUICK}`}
+              className={buttonClass("quiet")}
             >
               Trust {trust.server}
             </button>

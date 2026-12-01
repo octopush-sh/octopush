@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { ChevronDown, type LucideIcon } from "lucide-react";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { FOCUS_RING } from "../controls/Button";
@@ -32,6 +32,21 @@ interface Props {
   wide?: boolean;
   /** The popover's content; none: the fact is plain text, with no popover. */
   children?: ReactNode;
+  /** The trigger's accessible name, when `label: value` doesn't say enough
+   *  (the Composer's mode: `Permission mode: Edit freely`). */
+  ariaLabel?: string;
+  /** Keys on the closed trigger (a selector opens on ↑ / ↓). */
+  onTriggerKeyDown?: (e: ReactKeyboardEvent<HTMLButtonElement>) => void;
+  /** The trigger's `aria-keyshortcuts`. */
+  keyShortcuts?: string;
+}
+
+/** The keyless fact's trigger frame at rest and open (spec §3.2), for a
+ *  selector that draws its own popover (the model picker's portal list). */
+export function factTriggerClass(open: boolean): string {
+  return `flex h-7 items-center gap-1.5 px-2 rounded-control border text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
+    open ? "border-octo-hairline-soft bg-octo-panel-2" : "border-transparent hover:border-octo-hairline-soft hover:bg-octo-panel-2"
+  }`;
 }
 
 /**
@@ -43,10 +58,12 @@ interface Props {
  * closes it and focus returns to the fact (unless the click put it on another
  * control). The host opens one at a time.
  */
-export function Fact({ icon: Icon, label, keyless = false, caret = false, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children }: Props) {
+export function Fact({ icon: Icon, label, keyless = false, caret = false, value, mono = false, invalid = false, title, open, onToggle, onClose, popLabel, tour, wide = false, children, ariaLabel, onTriggerKeyDown, keyShortcuts }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const popId = useId();
+  const pop = useRef<HTMLDivElement>(null);
+  const fit = usePopoverFit(open, pop);
 
   useEffect(() => {
     if (!open) return;
@@ -72,10 +89,22 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
         if (!at || at === document.body || !at.isConnected) button.current?.focus({ preventScroll: true });
       }, 0);
     };
+    // Focus leaving the fact (Tab, or a click that focuses another control)
+    // closes it, so one popover is open at a time from the keyboard too. A
+    // listbox inside draws its options in a portal: focus there stays.
+    const onFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget;
+      if (!(next instanceof Element)) return;
+      if (wrap.current?.contains(next) || next.closest('[role="listbox"]')) return;
+      onClose();
+    };
+    const node = wrap.current;
+    node?.addEventListener("focusout", onFocusOut);
     // Capture, so Escape closes the popover before anything behind it.
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onDown);
     return () => {
+      node?.removeEventListener("focusout", onFocusOut);
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onDown);
     };
@@ -110,7 +139,7 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
 
   if (!children) {
     return (
-      <div data-tour={tour} title={title} aria-label={`${label}: ${value}`} role="group" className={`flex items-center ${box}`}>
+      <div data-tour={tour} title={title} aria-label={ariaLabel ?? `${label}: ${value}`} role="group" className={`flex items-center ${box}`}>
         {body}
       </div>
     );
@@ -124,9 +153,11 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? popId : undefined}
-        aria-label={`${label}: ${value}`}
+        aria-label={ariaLabel ?? `${label}: ${value}`}
+        aria-keyshortcuts={keyShortcuts}
         title={title}
         onClick={onToggle}
+        onKeyDown={onTriggerKeyDown}
         className={`flex items-center ${box} rounded-control border text-left transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
           open ? "border-octo-hairline-soft bg-octo-panel-2" : "border-transparent hover:border-octo-hairline-soft hover:bg-octo-panel-2"
         }`}
@@ -135,11 +166,12 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
       </button>
       {open && (
         <div
+          ref={pop}
           id={popId}
           role="dialog"
           aria-label={popLabel}
           className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 ${wide ? "w-[340px]" : "w-[292px]"} max-w-[84vw] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
-          style={{ transformOrigin: "bottom left" }}
+          style={{ transformOrigin: fit.left ? "bottom center" : "bottom left", left: fit.left || undefined, maxWidth: fit.maxWidth }}
         >
           <p className="octo-label m-0 mb-2 leading-none">{popLabel}</p>
           {children}
@@ -147,4 +179,51 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
       )}
     </div>
   );
+}
+
+/** The room a popover keeps from the edge that clips it. */
+const CLIP_GAP = 8;
+
+/**
+ * Keeps a popover inside what clips it. The popover is anchored at its
+ * (positioned) parent's left edge; where that would run past the right edge
+ * of the nearest ancestor that clips it sideways (a narrow canvas) or of the
+ * window, it slides left just enough to fit, never past the left edge; one
+ * wider than that room is capped to it. Measured from layout boxes
+ * (`offsetLeft` / `offsetWidth`), which ignore the entrance's scale, so the
+ * slide is exact. Returns the `left` (≤ 0, px) and the `maxWidth` to apply.
+ */
+export function usePopoverFit(open: boolean, pop: RefObject<HTMLElement | null>): { left: number; maxWidth?: number } {
+  const [fit, setFit] = useState<{ left: number; maxWidth?: number }>({ left: 0 });
+  useLayoutEffect(() => {
+    if (!open) {
+      setFit({ left: 0 });
+      return;
+    }
+    const el = pop.current;
+    const anchor = el?.parentElement;
+    if (!el || !anchor) return;
+    const clip = clipBox(el);
+    const room = clip.right - clip.left - 2 * CLIP_GAP;
+    const width = Math.min(el.offsetWidth, room);
+    const left = anchor.getBoundingClientRect().left + el.offsetLeft;
+    const over = left + width - (clip.right - CLIP_GAP);
+    const slide = over > 0 ? -Math.min(over, Math.max(0, left - (clip.left + CLIP_GAP))) : 0;
+    const maxWidth = el.offsetWidth > room && room > 0 ? room : undefined;
+    if (slide || maxWidth) setFit({ left: slide, maxWidth });
+  }, [open, pop]);
+  return fit;
+}
+
+/** The sides of the nearest ancestor that clips `el` sideways (a scrolling
+ *  canvas), else the window's. */
+function clipBox(el: HTMLElement): { left: number; right: number } {
+  for (let at = el.parentElement; at; at = at.parentElement) {
+    const x = getComputedStyle(at).overflowX;
+    if (x !== "visible" && x !== "") {
+      const r = at.getBoundingClientRect();
+      return { left: r.left, right: r.right };
+    }
+  }
+  return { left: 0, right: window.innerWidth };
 }

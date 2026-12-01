@@ -52,10 +52,15 @@ describe("ChatMessage — GFM in assistant prose", () => {
     expect((boxes[1] as HTMLInputElement).checked).toBe(false);
   });
 
-  it("still splits the lead sentence into the serif key phrase", () => {
-    render(<ChatMessage message={{ role: "assistant", content: "Perfecto! Aquí va el resto.", model: "m" }} />);
-    expect(screen.getByText("Perfecto!")).toBeInTheDocument();
-    expect(screen.getByText("Aquí va el resto.")).toBeInTheDocument();
+  it("reads the whole answer as one sans body: the serif key phrase is retired (#1352)", () => {
+    const { container } = render(
+      <ChatMessage message={{ role: "assistant", content: "Perfecto! Aquí va el resto.", model: "m" }} />,
+    );
+    const body = container.querySelector("[data-answer-body]")!;
+    expect(body.textContent).toBe("Perfecto! Aquí va el resto.");
+    expect(body.className).toContain("text-[14px]");
+    expect(body.className).toContain("text-octo-ivory");
+    expect(container.querySelector(".font-serif")).toBeNull();
   });
 
   it("keeps a reply that opens with a URL whole, as one linked body", () => {
@@ -64,22 +69,18 @@ describe("ChatMessage — GFM in assistant prose", () => {
         message={{ role: "assistant", content: "The PR is open: https://github.com/acme/api/pull/12", model: "m" }}
       />,
     );
-    // No serif lead cut at "github." …
-    expect(container.querySelector(".animate-keyfade-key")).toBeNull();
-    // …and the body links the whole address.
     const link = container.querySelector("a");
     expect(link?.getAttribute("href")).toBe("https://github.com/acme/api/pull/12");
     expect(container.textContent).toContain("The PR is open: https://github.com/acme/api/pull/12");
   });
 
-  it("renders inline code in the serif lead as code, not backticks", () => {
+  it("renders a lead sentence's inline code as code, not backticks", () => {
     const { container } = render(
       <ChatMessage message={{ role: "assistant", content: "Bumped `app` to v0.4.141. Tests pass.", model: "m" }} />,
     );
-    const lead = container.querySelector(".animate-keyfade-key");
-    expect(lead?.textContent).toBe("Bumped app to v0.4.141.");
-    expect(lead?.querySelector("code")?.textContent).toBe("app");
-    expect(lead?.querySelector("a")).toBeNull();
+    const body = container.querySelector("[data-answer-body]")!;
+    expect(body.textContent).toContain("Bumped app to v0.4.141. Tests pass.");
+    expect(body.querySelector("code")?.textContent).toBe("app");
   });
 });
 
@@ -184,13 +185,17 @@ describe("turns read apart at a glance", () => {
   // whatever the machine's time zone or today's date.
   const SENT = new Date(2025, 11, 30, 14, 2).toISOString();
 
-  it("sets a user turn on the panel surface, with the brass eyebrow and the time it was sent", () => {
+  it("sets a user turn apart: a panel-2 block to the right, with the time it was sent (#1352)", () => {
     render(<ChatMessage message={{ role: "user", content: "Should it fail open?", createdAt: SENT }} />);
     const turn = screen.getByRole("article", { name: "You, Dec 30, 2025, 14:02" });
     expect(turn).toHaveAttribute("data-role", "user");
-    expect(turn.className).toContain("bg-octo-panel");
-    expect(turn.className).toContain("border-octo-hairline");
-    expect(within(turn).getByText("— You").className).toContain("text-octo-brass");
+    expect(turn.className).toContain("bg-octo-panel-2");
+    expect(turn.className).toContain("rounded-card");
+    expect(turn.className).toContain("ml-auto");
+    expect(turn.className).toContain("max-w-[84%]");
+    // No eyebrow: the side says whose turn it is, and brass isn't spent on it.
+    expect(within(turn).queryByText("— You")).toBeNull();
+    expect(turn.querySelector(".text-octo-brass")).toBeNull();
     expect(turn).toHaveAttribute("data-tour", "talk-turn-ask");
     const stamp = turn.querySelector("time")!;
     expect(stamp).toHaveAttribute("dateTime", SENT);
@@ -198,7 +203,7 @@ describe("turns read apart at a glance", () => {
     expect(stamp).toHaveAttribute("title", "Tue, Dec 30, 2025, 14:02");
   });
 
-  it("puts a user turn's actions in its header, between the eyebrow and the time", () => {
+  it("puts a user turn's actions in its header, before the time", () => {
     render(
       <ChatMessage
         message={{ role: "user", content: "Do it", createdAt: SENT }}
@@ -206,10 +211,10 @@ describe("turns read apart at a glance", () => {
       />,
     );
     const turn = screen.getByRole("article", { name: /^You/ });
-    const header = within(turn).getByText("— You").parentElement!;
+    const header = turn.querySelector("[data-turn-header]")!;
     const order = Array.from(header.children).map((el) => el.tagName.toLowerCase());
-    expect(order).toEqual(["span", "div", "time"]);
-    expect(within(header).getByRole("button", { name: "Fork from here" })).toBeInTheDocument();
+    expect(order).toEqual(["div", "time"]);
+    expect(within(header as HTMLElement).getByRole("button", { name: "Fork from here" })).toBeInTheDocument();
     // The actions come before the text in the DOM, so focus reaches them
     // right after the ask's own label.
     const body = turn.querySelector(".whitespace-pre-wrap")!;
@@ -221,12 +226,14 @@ describe("turns read apart at a glance", () => {
     expect(screen.getByRole("article", { name: "You" }).querySelector("time")).toBeNull();
   });
 
-  it("keeps the model's eyebrow mute: brass belongs to the director's turn", () => {
+  it("names the model that answered in a quiet mono line: brass is not spent on meta", () => {
     render(<ChatMessage message={{ role: "assistant", content: "Done. All green.", model: "claude-opus-4-7" }} />);
     const answer = screen.getByRole("article", { name: "Opus 4.7" });
-    const eyebrow = within(answer).getByText("— Opus 4.7");
-    expect(eyebrow.className).toContain("text-octo-mute");
-    expect(eyebrow.className).not.toContain("text-octo-brass");
+    const line = within(answer).getByText("Opus 4.7");
+    expect(line).toHaveAttribute("data-answer-model");
+    expect(line.className).toContain("font-mono");
+    expect(line.className).toContain("text-octo-mute");
+    expect(line.className).not.toContain("text-octo-brass");
   });
 });
 

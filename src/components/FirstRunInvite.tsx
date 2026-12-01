@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { buttonClass, ICON_BUTTON_CLASS } from "./controls/Button";
 import { Users, X, XCircle } from "lucide-react";
 import { useFirstRunStore } from "../stores/firstRunStore";
 import { hasReadinessFailure, useReadinessStore } from "../stores/readinessStore";
@@ -35,13 +36,13 @@ export function FirstRunInvite({ onSendCrew, onOpenReadiness }: {
 
   return (
     <div className="octo-rise-in pointer-events-none absolute inset-x-0 bottom-36 z-30 flex justify-center px-6">
-      <div className="pointer-events-auto w-full max-w-[520px] rounded-xl border border-octo-hairline bg-octo-panel p-5 shadow-2xl">
+      <div className="pointer-events-auto w-full max-w-[520px] rounded-card border border-octo-hairline-soft bg-octo-panel p-5 shadow-[var(--lift-float)]">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">
+            <span className="octo-label">
               Direct · your first crew
             </span>
-            <h2 className="mt-1.5 font-serif text-[19px] leading-tight text-octo-ivory">
+            <h2 className="mt-1.5 font-serif text-[22px] font-medium leading-tight text-octo-ivory">
               Put a crew on it.
             </h2>
           </div>
@@ -50,9 +51,9 @@ export function FirstRunInvite({ onSendCrew, onOpenReadiness }: {
             onClick={dismiss}
             aria-label="Dismiss the crew invite"
             title="Not now"
-            className="shrink-0 rounded p-1 text-octo-mute transition hover:bg-[var(--brass-ghost)] hover:text-octo-ivory"
+            className={ICON_BUTTON_CLASS}
           >
-            <X size={14} />
+            <X size={15} aria-hidden />
           </button>
         </div>
         <p className="mt-2 text-[13px] leading-relaxed text-octo-sage">
@@ -68,26 +69,26 @@ export function FirstRunInvite({ onSendCrew, onOpenReadiness }: {
             <button
               type="button"
               onClick={onOpenReadiness}
-              className="shrink-0 font-serif text-[13px] text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi"
+              className={buttonClass("quiet")}
             >
               See what's missing
             </button>
           </div>
         )}
-        <div className="mt-4 flex items-center justify-end gap-3">
+        <div className="mt-4 flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={dismiss}
-            className="rounded-md px-3 py-1.5 font-mono text-xs text-octo-mute transition-colors duration-[180ms] hover:text-octo-sage"
+            className={buttonClass("quiet")}
           >
             Not now
           </button>
           <button
             type="button"
             onClick={onSendCrew}
-            className="octo-stage-pulse flex items-center gap-1.5 rounded-lg border border-[var(--brass-dim)] bg-[var(--brass-ghost)] px-4 py-2 font-serif text-sm text-octo-brass transition-colors duration-[180ms] hover:text-octo-brass-hi"
+            className={`octo-stage-pulse ${buttonClass("ceremonial")}`}
           >
-            <Users size={13} strokeWidth={1.75} />
+            <Users size={15} strokeWidth={1.75} aria-hidden />
             Send out the crew
           </button>
         </div>

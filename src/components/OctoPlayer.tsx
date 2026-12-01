@@ -178,7 +178,7 @@ export function OctoPlayer({ identity, active, role, skipBeat, placement = "pinn
       </svg>
       {shownLabel && (
         <span
-          className={`whitespace-nowrap font-serif text-[12px] transition-opacity duration-[220ms] ${
+          className={`whitespace-nowrap font-sans text-[12px] transition-opacity duration-[220ms] ${
             labelSwap ? "opacity-0" : "opacity-100"
           } ${role.key === "wait" ? "text-octo-brass" : "text-octo-sage"}`}
         >

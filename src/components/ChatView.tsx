@@ -24,7 +24,7 @@ interface Props {
 
 /**
  * TALK mode host. A thin layout shell composing the conversation timeline
- * (ChatCanvas) above the input (Composer). All chat state lives in
+ * (ChatCanvas) above the composer card (Composer), both in one 720px column. All chat state lives in
  * `chatStore`; both children read it directly, scoped by workspaceId.
  * Esc with the focus in here stops the running turn (`talkEscape`).
  */
@@ -50,7 +50,9 @@ export function ChatView({
         onRunInTerminal={onRunInTerminal}
       />
       <LiveProcessPanel workspaceId={workspaceId} />
-      <div className="shrink-0 border-t border-octo-hairline bg-octo-panel">
+      {/* The composer card sits on the canvas's ground, pinned under the
+          conversation in the same column (Atelier, refined, spec §4.3). */}
+      <div className="shrink-0">
         <Composer workspaceId={workspaceId} workspacePath={workspacePath} onOpenBudgets={onOpenBudgets} />
       </div>
     </div>
