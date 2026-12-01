@@ -1266,6 +1266,32 @@ button:not(:disabled):not([aria-disabled="true"]),
   --terminal-pad-x-roomy:       30px;
   /* The session header's line, above an agent session's terminal. */
   --session-header-h:           30px;
+
+  /* The terminal's curated faces (Settings › Appearance › Terminal), each as
+     a font-family value without fallbacks: a pane puts the chosen one before
+     the mono stack. Keys mirror tokens.ts `terminalFaces`. SF Mono is a
+     system face WebKit hands out only through `ui-monospace` (its name
+     resolves only where it was installed by hand). */
+  --font-face-jetbrains-mono:  "JetBrains Mono";
+  --font-face-sf-mono:         "SF Mono", ui-monospace;
+  --font-face-menlo:           Menlo;
+  --font-face-monaco:          Monaco;
+  --font-face-fira-code:       "Fira Code";
+  --font-face-cascadia-code:   "Cascadia Code";
+  --font-face-ibm-plex-mono:   "IBM Plex Mono";
+  --font-face-source-code-pro: "Source Code Pro";
+  --font-face-hack:            Hack;
+  --font-face-iosevka:         Iosevka;
+  --font-face-geist-mono:      "Geist Mono";
+  --font-face-roboto-mono:     "Roboto Mono";
+  --font-face-inconsolata:     Inconsolata;
+  --font-face-berkeley-mono:   "Berkeley Mono";
+}
+
+/* A sample in the chosen face (Settings' terminal preview): the face's token,
+   set as `--terminal-face`, before the mono stack. */
+.octo-terminal-face {
+  font-family: var(--terminal-face, var(--font-mono)), var(--font-mono);
 }
 
 .octo-terminal {

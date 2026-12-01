@@ -25,7 +25,7 @@ import { useTerminalsStore } from "../stores/terminalsStore";
 import { useTerminalPrefs, type TerminalGround, type TerminalPrefs } from "../stores/terminalPrefsStore";
 import { ptySizeHeld, useTerminalLayoutStore } from "../stores/terminalLayoutStore";
 import { getXtermTheme, xtermMinimumContrast } from "../lib/xtermTheme";
-import { rowHeight, xtermPrefOptions } from "../lib/terminalOptions";
+import { xtermPrefOptions } from "../lib/terminalOptions";
 import { sessionHeaderFits } from "../lib/sessionHeader";
 import { terminalPad } from "../lib/tokens";
 import { agentCliForCommand } from "../lib/sessionRole";
@@ -57,7 +57,16 @@ const HEADER_LEAVE_MS = 400;
 
 /** The prefs fields that change xterm's own options (the ground and the
  *  density change the theme and the stylesheet instead). */
-const XTERM_PREF_KEYS = ["fontFamily", "fontSize", "lineHeight", "cursorStyle", "cursorBlink"] as const;
+const XTERM_PREF_KEYS = ["font", "fontSize", "lineHeight", "cursorStyle", "cursorBlink"] as const;
+
+/** The height of one of xterm's rows in CSS pixels, as it laid them out: the
+ *  render service's cell, the figure the FitAddon divides by. Null before
+ *  xterm has measured. Private API, read the way the FitAddon reads it. */
+export function cellHeightOf(term: Terminal): number | null {
+  type Core = { _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } } };
+  const h = (term as unknown as Core)._core?._renderService?.dimensions?.css?.cell?.height;
+  return typeof h === "number" && h > 0 ? h : null;
+}
 
 // How long a foreground "idle" lingers before the rail bar stops marching, so a
 // brief mid-task quiet gap doesn't flicker it off. A re-busy within the window
@@ -162,8 +171,10 @@ export function TerminalPane({
   // The density's padding is the stylesheet's (`data-density` below); the
   // pane refits through its ResizeObserver when the padding moves.
   const density = useTerminalPrefs((s) => s.density);
-  // One row's height at the prefs: the session header's room rule counts in it.
-  const row = useTerminalPrefs((s) => rowHeight(s));
+  // One of xterm's rows as it really laid them out, read after every fit:
+  // the zoom, xterm's own rounding and its refusal of rows shorter than the
+  // face all show in it. The session header's room rule counts in it.
+  const [cellHeight, setCellHeight] = useState<number | null>(null);
   // The agent CLI holding this session's PTY right now, if any: its command
   // while one is in the foreground, else null. A primitive, so the pane
   // re-renders only when that changes.
@@ -247,6 +258,8 @@ export function TerminalPane({
     } catch {
       return;
     }
+    const cell = cellHeightOf(term);
+    if (cell !== null) setCellHeight(cell);
     // Mid-drag: the pane refits, the PTY hears about it on pointer-up.
     if (resizingRef.current) return;
     const { rows, cols } = term;
@@ -883,7 +896,7 @@ export function TerminalPane({
   // The session header shows for an agent CLI in the foreground, and only
   // while the pane keeps a full screen of rows beneath it.
   const padY = parseFloat(terminalPad[density].y);
-  const headerOpen = agentCommand !== null && sessionHeaderFits(paneHeight, row, padY);
+  const headerOpen = agentCommand !== null && cellHeight !== null && sessionHeaderFits(paneHeight, cellHeight, padY);
   const headerCommand = agentCommand ?? leaving;
 
   return (

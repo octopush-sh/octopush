@@ -3,7 +3,7 @@
 // follow-up to #1352), and a preview on the terminal's ground. Every choice
 // applies to the open terminals at once (TerminalPane subscribes), so the
 // preview is the only terminal this pane needs to show.
-import { useMemo } from "react";
+import { useMemo, type CSSProperties } from "react";
 import {
   TERMINAL_FONT_SIZE_MAX,
   TERMINAL_FONT_SIZE_MIN,
@@ -11,12 +11,13 @@ import {
   TERMINAL_LINE_HEIGHT_MAX,
   TERMINAL_LINE_HEIGHT_MIN,
   TERMINAL_LINE_HEIGHT_STEP,
-  isTerminalFontName,
+  isTerminalFaceKey,
   useTerminalPrefs,
   type TerminalCursorStyle,
   type TerminalDensity,
 } from "../../stores/terminalPrefsStore";
-import { DENSITY_LABEL, fontChoices, terminalFontStack, type FontChoice } from "../../lib/terminalOptions";
+import { DENSITY_LABEL, fontChoiceNote, fontChoices } from "../../lib/terminalOptions";
+import { terminalFaces } from "../../lib/tokens";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import { tourId } from "../../lib/tour/ids";
 import { Listbox } from "../controls/Listbox";
@@ -33,20 +34,14 @@ const DENSITY_OPTIONS: ReadonlyArray<{ value: TerminalDensity; label: string }> 
   ["compact", "comfortable", "roomy"] as const
 ).map((value) => ({ value, label: DENSITY_LABEL[value] }));
 
-/** A face's line in the list: only a face that isn't here says so. */
-function fontDescription(choice: FontChoice): string | undefined {
-  if (choice.installed !== false) return undefined;
-  return choice.font === "Menlo" ? undefined : "Not found on this Mac: falls back to Menlo";
-}
-
 export function TerminalFontRow() {
-  const font = useTerminalPrefs((s) => s.fontFamily);
-  const setFont = useTerminalPrefs((s) => s.setFontFamily);
+  const font = useTerminalPrefs((s) => s.font);
+  const setFont = useTerminalPrefs((s) => s.setFont);
   // Asked once per visit: a face installed meanwhile shows the next time.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const choices = useMemo(() => fontChoices(font), []);
-  const options = choices.map((c) => ({ value: c.font, label: c.font, description: fontDescription(c) }));
-  if (!options.some((o) => o.value === font)) options.push({ value: font, label: font, description: undefined });
+  const options = choices.map((c) => ({ value: c.key, label: c.name, description: fontChoiceNote(c) }));
+  if (!options.some((o) => o.value === font)) options.push({ value: font, label: terminalFaces[font], description: undefined });
   return (
     <SettingRow
       title="Font"
@@ -58,7 +53,7 @@ export function TerminalFontRow() {
             value={font}
             options={options}
             onChange={(v) => {
-              if (isTerminalFontName(v)) setFont(v);
+              if (isTerminalFaceKey(v)) setFont(v);
             }}
             ariaLabel="Terminal font"
             className="w-[180px]"
@@ -196,15 +191,20 @@ export function TerminalPreview() {
       role="img"
       className={`octo-terminal ${ROW_PAD}`}
     >
+      {/* The face is a token (`--font-face-<key>`), set as `--terminal-face`
+          for `.octo-terminal-face`; size and line height are the user's
+          numbers. */}
       <div
-        className={`overflow-hidden rounded-control border border-octo-hairline-soft px-[var(--terminal-pad-x)] py-[var(--terminal-pad-y)] transition-[padding] duration-[var(--dur-standard)] ${
+        className={`octo-terminal-face overflow-hidden rounded-control border border-octo-hairline-soft px-[var(--terminal-pad-x)] py-[var(--terminal-pad-y)] transition-[padding] duration-[var(--dur-standard)] ${
           other ? "bg-octo-terminal-alt-bg" : "bg-octo-terminal-bg"
         }`}
-        style={{
-          fontFamily: terminalFontStack(prefs.fontFamily),
-          fontSize: `${prefs.fontSize}px`,
-          lineHeight: prefs.lineHeight,
-        }}
+        style={
+          {
+            "--terminal-face": `var(--font-face-${prefs.font})`,
+            fontSize: `${prefs.fontSize}px`,
+            lineHeight: prefs.lineHeight,
+          } as CSSProperties
+        }
       >
         <div className={meta}>~/projects/sample-app</div>
         <div className={ink}>

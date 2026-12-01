@@ -44,6 +44,9 @@ Object.defineProperty(globalThis, "requestAnimationFrame", {
 // uses `new Terminal(...)` which requires a constructable function.
 
 const xtermHoisted = vi.hoisted(() => ({
+  /** The row height xterm's render service reports (what the pane reads
+   *  after a fit); 0 reads as "not measured yet". */
+  cellHeight: 19,
   last: null as unknown as {
     getSelection: ReturnType<typeof vi.fn>;
     options: { fontSize: number; altClickMovesCursor: boolean };
@@ -99,6 +102,11 @@ vi.mock("@xterm/xterm", () => {
     };
     options = { fontSize: 13, altClickMovesCursor: true };
     modes = { mouseTrackingMode: "none" };
+    // What the FitAddon and the pane read off xterm's private core: the cell
+    // as laid out.
+    get _core() {
+      return { _renderService: { dimensions: { css: { cell: { width: 8, height: xtermHoisted.cellHeight } } } } };
+    }
     constructor(opts: Record<string, unknown>) {
       this.ctorOptions = opts;
       xtermHoisted.last = this;
@@ -192,6 +200,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   useTerminalPrefs.setState({ ...TERMINAL_DEFAULTS });
   roCallbacks.length = 0;
+  xtermHoisted.cellHeight = 19;
   // Reset event listeners between tests.
   Object.keys(eventListeners).forEach((k) => delete eventListeners[k]);
   mockIpc.spawnOrAttachTerminal.mockResolvedValue({ mode: "Spawned", pid: 12345 });
@@ -1168,7 +1177,7 @@ describe("TerminalPane — the terminal prefs, live (terminal polish)", () => {
 
       act(() => {
         const s = useTerminalPrefs.getState();
-        s.setFontFamily("Menlo");
+        s.setFont("menlo");
         s.setFontSize(15);
         s.setLineHeight(1.6);
         s.setCursorStyle("block");
@@ -1254,20 +1263,39 @@ describe("TerminalPane — the session header (terminal polish)", () => {
   const headerOpen = (container: HTMLElement) =>
     container.querySelector('[data-testid="session-header"]')?.closest("[aria-hidden]")?.getAttribute("aria-hidden") === "false";
 
-  afterEach(() => useTerminalsStore.setState({ terminalsByWs: {} }));
+  /** The comfortable density's padding, top and bottom, and the header. */
+  const CHROME = 30 + 2 * 12;
+
+  let spies: { mockRestore: () => void }[] = [];
+  beforeEach(() => {
+    // A pane on screen, so the fits run and xterm's cell is read.
+    spies = [
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800),
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600),
+    ];
+  });
+  afterEach(() => {
+    spies.forEach((s) => s.mockRestore());
+    useTerminalsStore.setState({ terminalsByWs: {} });
+  });
+
+  /** Mount a pane and let its first fits run. */
+  async function mount(id: string) {
+    const r = render(<TerminalPane terminalId={id} workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
+    await act(async () => { await new Promise((res) => setTimeout(res, 250)); });
+    return r;
+  }
 
   it("gives a plain shell session no header", async () => {
     seed("th-shell", null);
-    const { container } = render(<TerminalPane terminalId="th-shell" workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
-    await act(async () => { await Promise.resolve(); });
+    const { container } = await mount("th-shell");
     paneIs(container, 900);
     expect(container.querySelector('[data-testid="session-header"]')).toBeNull();
   });
 
   it("names the agent in the foreground when the pane has room, omitting what it doesn't know", async () => {
     seed("th-agent", "codex");
-    const { container } = render(<TerminalPane terminalId="th-agent" workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
-    await act(async () => { await Promise.resolve(); });
+    const { container } = await mount("th-agent");
     paneIs(container, 900);
     expect(headerOpen(container)).toBe(true);
     const header = container.querySelector('[data-testid="session-header"]') as HTMLElement;
@@ -1280,8 +1308,7 @@ describe("TerminalPane — the session header (terminal polish)", () => {
 
   it("never steals rows when space is short: a short pane folds it", async () => {
     seed("th-short", "codex");
-    const { container } = render(<TerminalPane terminalId="th-short" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
-    await act(async () => { await Promise.resolve(); });
+    const { container } = await mount("th-short");
     paneIs(container, 320);
     expect(headerOpen(container)).toBe(false);
     paneIs(container, 900);
@@ -1291,10 +1318,62 @@ describe("TerminalPane — the session header (terminal polish)", () => {
     expect(headerOpen(container)).toBe(true);
   });
 
+  it("counts xterm's own rows: exactly 24 under it shows it, 23 folds it", async () => {
+    seed("th-edge", "codex");
+    const { container } = await mount("th-edge");
+    paneIs(container, CHROME + 24 * 19);
+    expect(headerOpen(container)).toBe(true);
+    paneIs(container, CHROME + 24 * 19 - 1);
+    expect(headerOpen(container)).toBe(false);
+  });
+
+  it("counts the rows xterm really draws at a tight line height in a tall face, not the setting's", async () => {
+    // At 1.2 the setting asks for 15.6px rows; JetBrains Mono's own box at
+    // 13px is about 17px, and xterm never draws rows shorter than the face.
+    act(() => useTerminalPrefs.getState().setLineHeight(1.2));
+    xtermHoisted.cellHeight = 17;
+    seed("th-tight", "codex");
+    const { container } = await mount("th-tight");
+    // Enough for 24 rows of 15.6px, not for 24 of 17px.
+    paneIs(container, CHROME + 24 * 15.6 + 10);
+    expect(headerOpen(container)).toBe(false);
+    paneIs(container, CHROME + 24 * 17);
+    expect(headerOpen(container)).toBe(true);
+  });
+
+  it("follows the zoom: taller rows after ⌘= fold a header that fit before", async () => {
+    seed("th-zoom", "codex");
+    const { container } = await mount("th-zoom");
+    paneIs(container, 560);
+    expect(headerOpen(container)).toBe(true);
+    const term = xtermHoisted.last! as unknown as { attachCustomKeyEventHandler: ReturnType<typeof vi.fn> };
+    const handler = term.attachCustomKeyEventHandler.mock.calls[0][0] as (e: Partial<KeyboardEvent>) => boolean;
+    // Two steps up: xterm lays out 23px rows, and 24 of them no longer fit.
+    xtermHoisted.cellHeight = 23;
+    act(() => {
+      handler({ type: "keydown", metaKey: true, key: "=", preventDefault: vi.fn() });
+      handler({ type: "keydown", metaKey: true, key: "=", preventDefault: vi.fn() });
+    });
+    expect(headerOpen(container)).toBe(false);
+    // ⌘0: back to 19px rows, and it returns.
+    xtermHoisted.cellHeight = 19;
+    act(() => {
+      handler({ type: "keydown", metaKey: true, key: "0", preventDefault: vi.fn() });
+    });
+    expect(headerOpen(container)).toBe(true);
+  });
+
+  it("stays folded until xterm has measured its rows", async () => {
+    xtermHoisted.cellHeight = 0;
+    seed("th-unmeasured", "codex");
+    const { container } = await mount("th-unmeasured");
+    paneIs(container, 2000);
+    expect(headerOpen(container)).toBe(false);
+  });
+
   it("folds when the agent leaves the foreground", async () => {
     seed("th-exit", "codex");
-    const { container } = render(<TerminalPane terminalId="th-exit" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
-    await act(async () => { await Promise.resolve(); });
+    const { container } = await mount("th-exit");
     paneIs(container, 900);
     expect(headerOpen(container)).toBe(true);
     act(() => seed("th-exit", null));

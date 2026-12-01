@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { TERMINAL_FACE_KEYS, terminalFaces, type TerminalFaceKey } from "../lib/tokens";
 
 /**
  * How every session's terminal looks, kept on this Mac (`localStorage`, like
@@ -15,7 +16,7 @@ import { persist } from "zustand/middleware";
  *
  * **The type, the cursor and the density** (terminal polish, follow-up to
  * #1352): Settings › Appearance › Terminal. The font is one of a curated list
- * of monospace faces (`TERMINAL_FONT_NAMES`); the line height is a multiple of
+ * of monospace faces (`tokens.ts` · `terminalFaces`); the line height is a multiple of
  * the font size, as in CSS, whatever the face's own metrics
  * (`lib/terminalOptions.ts` · `xtermLineHeight`); the density maps to the
  * padding inside the pane (`--terminal-pad-*` in styles.css). Every open
@@ -34,26 +35,10 @@ export const TERMINAL_GROUNDS: readonly TerminalGround[] = ["theme", "other"];
 export const TERMINAL_CURSOR_STYLES: readonly TerminalCursorStyle[] = ["bar", "block", "underline"];
 export const TERMINAL_DENSITIES: readonly TerminalDensity[] = ["compact", "comfortable", "roomy"];
 
-/** The curated faces, by the family name each is installed under. Kept here,
- *  not in `lib/terminalOptions.ts`, so the store validates a stored face
- *  without importing the DOM probing that lives there. */
-export const TERMINAL_FONT_NAMES = [
-  "JetBrains Mono",
-  "SF Mono",
-  "Menlo",
-  "Monaco",
-  "Fira Code",
-  "Cascadia Code",
-  "IBM Plex Mono",
-  "Source Code Pro",
-  "Hack",
-  "Iosevka",
-  "Geist Mono",
-  "Roboto Mono",
-  "Inconsolata",
-  "Berkeley Mono",
-] as const;
-export type TerminalFontName = (typeof TERMINAL_FONT_NAMES)[number];
+/** The curated faces live in `lib/tokens.ts` (`terminalFaces`: keys and
+ *  display names) and their CSS in styles.css (`--font-face-<key>`); the store
+ *  keeps the key. */
+export { TERMINAL_FACE_KEYS, type TerminalFaceKey };
 
 /** Font size bounds, in CSS pixels, in half-pixel steps. ⌘= / ⌘− still zoom
  *  one pane from 8 to 28; ⌘0 returns it to this size. */
@@ -68,7 +53,8 @@ export const TERMINAL_LINE_HEIGHT_STEP = 0.05;
 
 export interface TerminalPrefs {
   ground: TerminalGround;
-  fontFamily: TerminalFontName;
+  /** The face's key in `terminalFaces`. */
+  font: TerminalFaceKey;
   fontSize: number;
   lineHeight: number;
   cursorStyle: TerminalCursorStyle;
@@ -79,7 +65,7 @@ export interface TerminalPrefs {
 /** The polished look every terminal opens with. */
 export const TERMINAL_DEFAULTS: Readonly<TerminalPrefs> = {
   ground: "theme",
-  fontFamily: "JetBrains Mono",
+  font: "jetbrains-mono",
   fontSize: 13,
   lineHeight: 1.45,
   cursorStyle: "bar",
@@ -95,7 +81,11 @@ const oneOf =
 export const isTerminalGround = oneOf(TERMINAL_GROUNDS);
 export const isTerminalCursorStyle = oneOf(TERMINAL_CURSOR_STYLES);
 export const isTerminalDensity = oneOf(TERMINAL_DENSITIES);
-export const isTerminalFontName = oneOf<TerminalFontName>(TERMINAL_FONT_NAMES);
+/** A key of `terminalFaces`, by own property only: `constructor` or
+ *  `__proto__` from a hand-edited store never passes. */
+export function isTerminalFaceKey(v: unknown): v is TerminalFaceKey {
+  return typeof v === "string" && Object.hasOwn(terminalFaces, v);
+}
 
 /** A number on the step grid inside the bounds, or null for anything that
  *  isn't a finite number. Rounding to the step also cleans the float drift a
@@ -121,7 +111,7 @@ export function readTerminalPrefs(stored: unknown): TerminalPrefs {
   const d = TERMINAL_DEFAULTS;
   return {
     ground: isTerminalGround(s.ground) ? s.ground : d.ground,
-    fontFamily: isTerminalFontName(s.fontFamily) ? s.fontFamily : d.fontFamily,
+    font: isTerminalFaceKey(s.font) ? s.font : d.font,
     fontSize: normalizeFontSize(s.fontSize) ?? d.fontSize,
     lineHeight: normalizeLineHeight(s.lineHeight) ?? d.lineHeight,
     cursorStyle: isTerminalCursorStyle(s.cursorStyle) ? s.cursorStyle : d.cursorStyle,
@@ -134,7 +124,7 @@ export function readTerminalPrefs(stored: unknown): TerminalPrefs {
 export function terminalPrefsOf(s: TerminalPrefs): TerminalPrefs {
   return {
     ground: s.ground,
-    fontFamily: s.fontFamily,
+    font: s.font,
     fontSize: s.fontSize,
     lineHeight: s.lineHeight,
     cursorStyle: s.cursorStyle,
@@ -147,7 +137,7 @@ interface TerminalPrefsState extends TerminalPrefs {
   setGround: (ground: TerminalGround) => void;
   /** Switch to the other ground: the card head's toggle. */
   toggleGround: () => void;
-  setFontFamily: (font: TerminalFontName) => void;
+  setFont: (font: TerminalFaceKey) => void;
   setFontSize: (size: number) => void;
   setLineHeight: (lineHeight: number) => void;
   setCursorStyle: (style: TerminalCursorStyle) => void;
@@ -163,8 +153,8 @@ export const useTerminalPrefs = create<TerminalPrefsState>()(
         if (isTerminalGround(ground)) set({ ground });
       },
       toggleGround: () => set((s) => ({ ground: s.ground === "theme" ? "other" : "theme" })),
-      setFontFamily: (fontFamily) => {
-        if (isTerminalFontName(fontFamily)) set({ fontFamily });
+      setFont: (font) => {
+        if (isTerminalFaceKey(font)) set({ font });
       },
       setFontSize: (size) => {
         const fontSize = normalizeFontSize(size);

@@ -128,7 +128,7 @@ export function SessionHeaderLine({ facts, ground }: { facts: SessionHeaderFacts
         {facts.version && (
           <span
             data-testid="session-header-version"
-            title={`The ${facts.name} installed on this Mac, which this session runs`}
+            title={`The version \`${facts.cli} --version\` gave when Octopush last asked on this Mac. The session runs \`${facts.cli}\` from its own PATH, which may hold another copy.`}
             className="shrink-0"
           >
             {facts.version}

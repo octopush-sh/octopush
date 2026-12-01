@@ -20,7 +20,10 @@ export interface SessionHeaderFacts {
   cli: string;
   /** Its name, as the product calls itself. */
   name: string;
-  /** `x.y.z`, only when it is the version of the binary the session runs. */
+  /** `x.y.z`: the version Octopush's own probe last read for this CLI, shown
+   *  only when the session runs the CLI by its bare name. The probe is cached
+   *  and the daemon reports no binary path, so it is the installed CLI's
+   *  version, not a reading of this session's binary. */
   version: string | null;
   /** The model, only when Octopush has read it for this session. */
   model: string | null;
@@ -51,10 +54,11 @@ export function shortPath(path: string): string {
 }
 
 /**
- * Whether the installed version describes what this session runs: only when
- * the agent is the command itself, by its bare name, as the probe ran it. A
- * runner that fetches its own copy (`npx codex`, `bunx …`) may run another
- * version, so it gets none.
+ * Whether the installed version may stand for what this session runs: only
+ * when the agent is the command itself, by its bare name, as the probe ran
+ * it. A runner that fetches its own copy (`npx codex`, `bunx …`) is likely to
+ * run another version, so it gets none. Even then it is the installed
+ * version, not a reading of the session's binary (see `version`).
  */
 export function versionApplies(command: string | null, cli: string): boolean {
   const first = command?.trim().split(/\s+/)[0];
@@ -94,8 +98,11 @@ export const SESSION_HEADER_MIN_ROWS = 24;
 
 /**
  * Whether the header fits: the pane keeps at least `SESSION_HEADER_MIN_ROWS`
- * rows beneath it. Decided on the pane's own height, which the header doesn't
- * change, so showing or folding it can never flip the answer back.
+ * rows beneath it. `rowHeight` is xterm's own cell height as it laid the rows
+ * out (after the zoom, its rounding, and its refusal of rows shorter than the
+ * face), so the count is the FitAddon's. Decided on the pane's own height,
+ * which the header doesn't change, so showing or folding it can never flip
+ * the answer back.
  */
 export function sessionHeaderFits(paneHeight: number, rowHeight: number, padY = 0): boolean {
   if (!(paneHeight > 0) || !(rowHeight > 0)) return false;

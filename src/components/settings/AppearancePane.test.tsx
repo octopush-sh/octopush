@@ -187,7 +187,7 @@ describe("AppearancePane — terminal options (terminal polish)", () => {
       expect(screen.getByRole("option", { name: new RegExp(face) })).toBeInTheDocument();
     }
     fireEvent.click(screen.getByRole("option", { name: /SF Mono/ }));
-    expect(useTerminalPrefs.getState().fontFamily).toBe("SF Mono");
+    expect(useTerminalPrefs.getState().font).toBe("sf-mono");
   });
 
   it("steps the size by half a pixel and the line height by 0.05, within their bounds", () => {
@@ -200,7 +200,7 @@ describe("AppearancePane — terminal options (terminal polish)", () => {
     fireEvent.click(within(lh).getByRole("button", { name: "Decrease" }));
     expect(useTerminalPrefs.getState().lineHeight).toBe(1.4);
     act(() => useTerminalPrefs.setState({ lineHeight: 1.8 }));
-    expect(within(lh).getByRole("button", { name: "Increase" })).toBeDisabled();
+    expect(within(lh).getByRole("button", { name: "Increase" })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("chooses the cursor's shape, its blink and the density", () => {
@@ -218,10 +218,13 @@ describe("AppearancePane — terminal options (terminal polish)", () => {
     const { container } = render(<AppearancePane />);
     const preview = within(section(container)).getByTestId("settings-terminal-preview");
     expect(preview).toHaveAttribute("data-density", "comfortable");
-    act(() => useTerminalPrefs.setState({ density: "compact", fontFamily: "Menlo", fontSize: 15, ground: "other" }));
+    act(() => useTerminalPrefs.setState({ density: "compact", font: "menlo", fontSize: 15, ground: "other" }));
     expect(preview).toHaveAttribute("data-density", "compact");
     const sample = preview.firstElementChild as HTMLElement;
-    expect(sample.style.fontFamily).toMatch(/^"?Menlo"?,/);
+    // The face is its stylesheet token, never a family written in the component.
+    expect(sample.classList.contains("octo-terminal-face")).toBe(true);
+    expect(sample.style.getPropertyValue("--terminal-face")).toBe("var(--font-face-menlo)");
+    expect(sample.style.fontFamily).toBe("");
     expect(sample.style.fontSize).toBe("15px");
     expect(sample.className).toContain("bg-octo-terminal-alt-bg");
   });

@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
   TERMINAL_DEFAULTS,
-  TERMINAL_FONT_NAMES,
+  TERMINAL_FACE_KEYS,
+  isTerminalFaceKey,
   isTerminalGround,
   normalizeFontSize,
   normalizeLineHeight,
@@ -58,14 +59,14 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
   it("opens on the polished defaults", () => {
     const s = useTerminalPrefs.getState();
     expect({
-      fontFamily: s.fontFamily,
+      font: s.font,
       fontSize: s.fontSize,
       lineHeight: s.lineHeight,
       cursorStyle: s.cursorStyle,
       cursorBlink: s.cursorBlink,
       density: s.density,
     }).toEqual({
-      fontFamily: "JetBrains Mono",
+      font: "jetbrains-mono",
       fontSize: 13,
       lineHeight: 1.45,
       cursorStyle: "bar",
@@ -77,7 +78,7 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
   it("keeps every choice on this Mac, and only the choices", () => {
     const s = useTerminalPrefs.getState();
     s.setGround("other");
-    s.setFontFamily("Menlo");
+    s.setFont("menlo");
     s.setFontSize(14.5);
     s.setLineHeight(1.6);
     s.setCursorStyle("block");
@@ -86,7 +87,7 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
     const saved = JSON.parse(localStorage.getItem(KEY)!);
     expect(saved.state).toEqual({
       ground: "other",
-      fontFamily: "Menlo",
+      font: "menlo",
       fontSize: 14.5,
       lineHeight: 1.6,
       cursorStyle: "block",
@@ -100,7 +101,7 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
     await useTerminalPrefs.persist.rehydrate();
     const s = useTerminalPrefs.getState();
     expect(s.ground).toBe("other");
-    expect(s.fontFamily).toBe(TERMINAL_DEFAULTS.fontFamily);
+    expect(s.font).toBe(TERMINAL_DEFAULTS.font);
     expect(s.fontSize).toBe(TERMINAL_DEFAULTS.fontSize);
     expect(s.lineHeight).toBe(TERMINAL_DEFAULTS.lineHeight);
     expect(s.cursorStyle).toBe(TERMINAL_DEFAULTS.cursorStyle);
@@ -114,7 +115,7 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
       JSON.stringify({
         state: {
           ground: "other",
-          fontFamily: "Comic Sans MS",
+          font: "comic-sans",
           fontSize: "13px",
           lineHeight: null,
           cursorStyle: "beam",
@@ -128,7 +129,7 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
     const s = useTerminalPrefs.getState();
     expect(s.ground).toBe("other");
     expect(s.density).toBe("roomy");
-    expect(s.fontFamily).toBe("JetBrains Mono");
+    expect(s.font).toBe("jetbrains-mono");
     expect(s.fontSize).toBe(13);
     expect(s.lineHeight).toBe(1.45);
     expect(s.cursorStyle).toBe("bar");
@@ -141,7 +142,7 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
     await useTerminalPrefs.persist.rehydrate();
     // Unparseable storage changes nothing: the prefs in memory stand.
     expect(useTerminalPrefs.getState().density).toBe("roomy");
-    expect(useTerminalPrefs.getState().fontFamily).toBe("JetBrains Mono");
+    expect(useTerminalPrefs.getState().font).toBe("jetbrains-mono");
     for (const junk of [null, undefined, 42, "x", []]) {
       expect(readTerminalPrefs(junk), String(junk)).toEqual(TERMINAL_DEFAULTS);
     }
@@ -161,20 +162,25 @@ describe("terminalPrefsStore — face, size, line height, cursor and density", (
     s.setFontSize(13 + 0.5);
     expect(useTerminalPrefs.getState().fontSize).toBe(13.5);
     s.setFontSize(Number.NaN);
-    s.setFontFamily("Papyrus" as never);
+    s.setFont("papyrus" as never);
     s.setCursorStyle("beam" as never);
     s.setDensity("airy" as never);
     s.setCursorBlink("no" as never);
     const after = useTerminalPrefs.getState();
     expect(after.fontSize).toBe(13.5);
-    expect(after.fontFamily).toBe("JetBrains Mono");
+    expect(after.font).toBe("jetbrains-mono");
     expect(after.cursorStyle).toBe("bar");
     expect(after.density).toBe("comfortable");
     expect(after.cursorBlink).toBe(true);
   });
 
-  it("offers JetBrains Mono, SF Mono and Menlo first among its curated faces", () => {
-    expect(TERMINAL_FONT_NAMES.slice(0, 3)).toEqual(["JetBrains Mono", "SF Mono", "Menlo"]);
-    expect(new Set(TERMINAL_FONT_NAMES).size).toBe(TERMINAL_FONT_NAMES.length);
+  it("keeps a face by its key, JetBrains Mono, SF Mono and Menlo first", () => {
+    expect(TERMINAL_FACE_KEYS.slice(0, 3)).toEqual(["jetbrains-mono", "sf-mono", "menlo"]);
+    expect(new Set(TERMINAL_FACE_KEYS).size).toBe(TERMINAL_FACE_KEYS.length);
+    // A display name is not a key, and an object's own machinery never is.
+    for (const junk of ["JetBrains Mono", "constructor", "__proto__", "toString", ""]) {
+      expect(isTerminalFaceKey(junk), junk).toBe(false);
+      expect(readTerminalPrefs({ font: junk }).font, junk).toBe("jetbrains-mono");
+    }
   });
 });

@@ -1183,8 +1183,12 @@ is where you act, the Companion says what surrounds it (principle 1).
     for rows. Anything that aligns to the terminal's first column (the session
     header, the starting line) uses `--terminal-pad-x`.
   - *Type:* one monospace face (JetBrains Mono by default; the faces this Mac
-    has in Settings, SF Mono through `ui-monospace`), 13px, rows 1.45× the
-    font size. The line height is a multiple of the font size, as in CSS, in
+    has in Settings), 13px, rows 1.45× the font size. Each curated face is a
+    token, `--font-face-<key>` in styles.css (SF Mono's reaches the system
+    face through `ui-monospace`), keyed in `tokens.ts` · `terminalFaces`;
+    no component writes a family. xterm needs a literal stack, so it reads
+    the token off `:root` as the colours are read; Settings' preview sets it
+    as `--terminal-face` on `.octo-terminal-face`. The line height is a multiple of the font size, as in CSS, in
     every face (`xtermLineHeight` converts it for xterm, which multiplies the
     face's own height).
   - *Cursor:* a 2px bar in the theme's accent (on the other ground, its solved
@@ -1206,7 +1210,9 @@ is where you act, the Companion says what surrounds it (principle 1).
   On the other ground it takes that ground's ink (70% for the meta). It shows
   only what Octopush knows (a value it can't vouch for is left out with its
   separator), only while an agent CLI holds the PTY, and only while the pane
-  keeps 24 rows beneath it: it never takes rows from a short pane. It folds
+  keeps 24 of xterm's own rows beneath it (their height read after every
+  fit, so the zoom and xterm's rounding count): it never takes rows from a
+  short pane. It folds
   on the grid-rows `Reveal`. A plain shell gets none: its prompt already
   says where it is.
 - **No prompt line under the terminal** (owner, 2026-11-30): a PTY has its
@@ -1462,7 +1468,7 @@ Atelier, refined (#1352 PR 8): on the run track and the builder's nodes the subs
 
 **Provider dot tokens** — `--provider-anthropic / -openai / -deepseek / -ollama` exist for the decorative identity dots in the ModelPicker (and Direct surfaces that embed it). Decorative only; never for text or borders.
 
-**Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `Switch` (§4; `TogglePill` is retired), `Stepper`, `Sheet` (`SheetHead`, `SheetTitle`, `SheetFoot`; §4 "Sheets, dialogs and palettes"), `Listbox` (sans 13 with a `ChevronDown`, the list on `LIFTED_GROUND` at 10px, a brass `Check` on the chosen option and the inset brass edge on the keyboard's row; portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
+**Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `Switch` (§4; `TogglePill` is retired), `Stepper` (a `role="group"` named by its setting; the value an `<output>` that is a polite live region, so each step is announced; at a limit its button is `aria-disabled`, never `disabled`, so the keyboard focus stays on it), `Sheet` (`SheetHead`, `SheetTitle`, `SheetFoot`; §4 "Sheets, dialogs and palettes"), `Listbox` (sans 13 with a `ChevronDown`, the list on `LIFTED_GROUND` at 10px, a brass `Check` on the chosen option and the inset brass edge on the keyboard's row; portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
 
 **The run view's grammar (Atelier, refined, #1352 PR 8, spec §4.4; classes in `src/lib/directStyles.ts`).** The run view sits on the canvas's ground, padded 12px 14px: the run header and the stage track are chrome, the focus pane is **the one card** where you act (`DIRECT_CARD`: `panel`, `hairline-soft`, 12px, `--lift-soft`), the ledger is a mono line, and the decision card appears only when the run waits on you or has ended. Nothing else is standing chrome: the panel bands under the header and the track are gone.
 
