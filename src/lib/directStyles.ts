@@ -51,3 +51,16 @@ export function toneButtonClass(tone: "warning" | "rouge"): string {
       : "border-[var(--rouge-border)] text-octo-rouge hover:bg-[var(--rouge-ghost)]";
   return `inline-flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control border px-2.5 font-sans text-[12.5px] font-medium transition-[color,background-color,border-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING} ${ink}`;
 }
+
+/** A choice among several that can each be on (a stage's tools, its MCP
+ *  servers): a 6px chip, mono 11, a switch to assistive tech. Off: the
+ *  control's `border-strong` edge (3:1), mute. On: the brass-dim edge on
+ *  brass-ghost with ivory ink, the chosen-thing pattern of a choice card. */
+export const CHOICE_CHIP = `inline-flex h-6 items-center gap-1 rounded-control border px-2 font-mono text-[11px] transition-[color,background-color,border-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`;
+export const CHOICE_CHIP_ON = "border-[var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-ivory";
+export const CHOICE_CHIP_OFF = "border-octo-border-strong text-octo-mute hover:text-octo-ivory";
+
+/** A disclosure line (the inspector's Escalate on failure and Track record,
+ *  a halt's "why this halted"): a chevron, then the label voice; ivory under
+ *  the pointer. */
+export const DISCLOSURE_CLASS = `group flex w-fit items-center gap-1.5 rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`;

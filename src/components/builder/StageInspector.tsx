@@ -3,7 +3,8 @@ import { ChevronRight, X } from "lucide-react";
 import { ModelPicker } from "../ModelPicker";
 import { Listbox } from "../controls/Listbox";
 import { SegmentedControl } from "../controls/SegmentedControl";
-import { TogglePill } from "../controls/TogglePill";
+import { Switch } from "../controls/Switch";
+import { FOCUS_RING, IconAction } from "../controls/Button";
 import { Stepper } from "../controls/Stepper";
 import { Reveal } from "../primitives/Reveal";
 import { TrackRecord, type StageRecord } from "./TrackRecord";
@@ -22,6 +23,12 @@ import {
 } from "../../lib/claudeCli";
 import { apiEffortOffTitle, EFFORT_OFF_TITLE } from "../../lib/apiEffort";
 import type { ClaudeCliVersion, Effort } from "../../lib/ipc";
+import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS } from "../../lib/directStyles";
+
+/** A field's name, in the label voice (Atelier, refined, #1352). */
+const FIELD_LABEL = "octo-label";
+/** A quiet hint under a field: sans, mute. */
+const HINT = "text-[12px] leading-snug text-octo-mute";
 
 const SUBSTRATE_OPTIONS = [
   { value: "api" as const, label: "API", activeClass: "bg-[var(--state-blue-ghost)] text-octo-state-blue" },
@@ -125,7 +132,7 @@ function EffortControl({
         </div>
       </Reveal>
       <Reveal open={tooOld}>
-        <span className="font-mono text-[9px] text-octo-mute">
+        <span className={HINT}>
           Update Claude Code ({cli?.floor} or newer) to set reasoning on this stage.
         </span>
       </Reveal>
@@ -157,7 +164,12 @@ interface Props {
 /** The Companion: edits the selected stage as an agent — archetype, model,
  *  substrate, tools, MCP servers, gate, turn budget, free-form instructions, and (for review
  *  archetypes) the loop. The archetype is the operability anchor; everything
- *  else is the author's to shape. */
+ *  else is the author's to shape.
+ *
+ *  Atelier, refined (#1352 PR 8): the inspector reads like the Companion. It
+ *  stands on the window's ground; its groups are split by space, never rules;
+ *  field names are in the label voice; fields rest on `border-strong`; the
+ *  gate is a switch beside the ⟜ mark; tool and server choices are 6px chips. */
 export function StageInspector({ node, ancestors, loop, issue, record, onPatch, onSetLoop, onClose }: Props) {
   const data = node.data;
   // Subscribe to roles store so the Listbox re-renders when roles load late.
@@ -204,67 +216,59 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
     onPatch({ tools: TOOLS.filter((t) => next.has(t.id)).map((t) => t.id) });
   };
 
+  const HeaderIcon = iconForRole(data.role);
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Fixed header — archetype eyebrow + name + close. */}
-      <div className="flex items-start justify-between border-b border-octo-hairline px-4 py-3">
-        <div>
-          <p className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">
-            {(() => {
-              const HeaderIcon = iconForRole(data.role);
-              return <HeaderIcon size={11} strokeWidth={1.75} />;
-            })()}
-            {a.label}
+      {/* Fixed header — role icon, the stage's name, its archetype, close. */}
+      <div className="flex items-center gap-2 py-2.5 pl-4 pr-2.5">
+        <span className="shrink-0 text-octo-brass" title={a.label}>
+          <HeaderIcon size={14} strokeWidth={1.75} aria-hidden />
+        </span>
+        <div className="flex min-w-0 flex-1 items-baseline gap-2">
+          <p className="m-0 min-w-0 truncate text-[13px] font-semibold text-octo-ivory" title={stageLabel(data)}>
+            {stageLabel(data)}
           </p>
-          <p className="font-serif text-[16px] text-octo-ivory">{stageLabel(data)}</p>
+          {/* The archetype, said beside the name only when the name is the author's own. */}
+          {stageLabel(data).toLowerCase() !== a.label.toLowerCase() && <span className="octo-label shrink-0">{a.label}</span>}
         </div>
-        <button
-          type="button"
-          aria-label="Close inspector"
-          title="Close"
-          onClick={onClose}
-          className="flex h-6 w-6 items-center justify-center rounded-sm text-octo-mute transition-colors duration-[150ms] hover:text-octo-ivory"
-        >
-          <X size={13} />
-        </button>
+        <IconAction icon={X} label="Close inspector" onClick={onClose} />
       </div>
 
-      {/* Scrollable body — everything below the header. */}
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+      {/* Scrollable body — groups split by space (the Companion's grammar). */}
+      <div className="flex min-h-0 flex-1 flex-col gap-[22px] overflow-y-auto px-4 pb-5 pt-1">
         {/* Why this stage is flagged — the cause behind the node's ring/icon. */}
         {issue?.error ? (
-          <div className="rounded-md border-l-2 border-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2 font-mono text-[11px] leading-relaxed text-octo-rouge">
+          <div className="rounded-control border-l-2 border-l-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2 text-[12.5px] leading-relaxed text-octo-rouge">
             {issue.error}
           </div>
         ) : issue?.warning ? (
-          <div className="rounded-md border-l-2 border-octo-warning bg-[var(--warning-ghost)] px-3 py-2 font-mono text-[11px] leading-relaxed text-octo-warning">
+          <div className="rounded-control border-l-2 border-l-octo-warning bg-[var(--warning-ghost)] px-3 py-2 text-[12.5px] leading-relaxed text-octo-warning">
             {issue.warning}
           </div>
         ) : null}
 
-        {/* Name */}
-        <label className="flex flex-col gap-1">
-          <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Name</span>
-          <input
-            value={data.customName ?? ""}
-            onChange={(e) => onPatch({ customName: e.target.value })}
-            placeholder={a.label}
-            aria-label="Stage name"
-            className="w-full rounded-sm border border-octo-border-strong bg-octo-onyx px-2 py-1.5 font-serif text-[13px] text-octo-ivory outline-none transition-colors duration-[150ms] placeholder:text-octo-mute focus:border-[var(--brass-dim)]"
-          />
-        </label>
-
-        {/* Archetype */}
-        <label className="flex flex-col gap-1">
-          <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Archetype</span>
-          <Listbox value={data.role} options={roleOptions} onChange={(r) => onPatch({ role: r })} ariaLabel="Stage archetype" className="w-full" />
-        </label>
+        {/* Identity: name and archetype. */}
+        <div className="flex flex-col gap-3">
+          <label className="flex flex-col gap-1.5">
+            <span className={FIELD_LABEL}>Name</span>
+            <input
+              value={data.customName ?? ""}
+              onChange={(e) => onPatch({ customName: e.target.value })}
+              placeholder={a.label}
+              aria-label="Stage name"
+              className={`${DIRECT_FIELD} h-8 w-full px-2.5 text-[13px]`}
+            />
+          </label>
+          <label className="flex flex-col gap-1.5">
+            <span className={FIELD_LABEL}>Archetype</span>
+            <Listbox value={data.role} options={roleOptions} onChange={(r) => onPatch({ role: r })} ariaLabel="Stage archetype" className="w-full" />
+          </label>
+        </div>
 
         {/* Engine group: model, reasoning, escalation. */}
-        <div className="flex flex-col gap-4 border-t border-octo-hairline pt-4">
-          {/* Model */}
-          <div className="flex flex-col gap-1">
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Model</span>
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-1.5">
+            <span className={FIELD_LABEL}>Model</span>
             <ModelPicker
               activeModel={data.agentModel}
               onSelectModel={(m) => onPatch({ agentModel: m })}
@@ -275,9 +279,9 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
           {/* Reasoning effort — how hard the model thinks per turn. API: Off =
               no thinking (GPT-6: `none` or the model's default). CLI: passed as Claude Code's `--effort` or Codex's
               `model_reasoning_effort`, Auto = the CLI's default. */}
-          <div className="flex flex-col gap-1" data-tour="builder-stage-reasoning">
+          <div className="flex flex-col gap-1.5" data-tour="builder-stage-reasoning">
             <span
-              className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute"
+              className={FIELD_LABEL}
               title={
                 isCli
                   ? "How hard the model thinks on this stage — the cost/quality lever. Claude Code gets it as --effort, Codex as model_reasoning_effort; Auto keeps the CLI's default for the model."
@@ -310,14 +314,15 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
               aria-expanded={escalateOpen}
               onClick={() => setEscalateOpen((v) => !v)}
               title="If this stage fails, retry once with this model/effort before halting."
-              className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute transition-colors duration-[150ms] hover:text-octo-sage"
+              className={DISCLOSURE_CLASS}
             >
               <ChevronRight
-                size={11}
+                size={12}
                 strokeWidth={1.75}
-                className={`transition-transform duration-[220ms] ${escalateOpen ? "rotate-90" : ""}`}
+                aria-hidden
+                className={`transition-transform duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${escalateOpen ? "rotate-90" : ""}`}
               />
-              Escalate on failure
+              <span className="octo-label text-current">Escalate on failure</span>
               {(data.escalateModel || data.escalateEffort) && (
                 <span className="h-1 w-1 rounded-full bg-octo-brass" aria-label="Escalation configured" />
               )}
@@ -336,12 +341,12 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
                       aria-label="Clear escalation model"
                       title="No escalation model"
                       onClick={() => onPatch({ escalateModel: null })}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-octo-mute transition-colors duration-[150ms] hover:text-octo-ivory"
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-control text-octo-mute transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
                     >
-                      <X size={12} />
+                      <X size={13} aria-hidden />
                     </button>
                   ) : (
-                    <span className="font-mono text-[9px] text-octo-mute">— none —</span>
+                    <span className={HINT}>None</span>
                   )}
                 </div>
                 <EffortControl
@@ -361,22 +366,28 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
         {record && <TrackRecord record={record} onPatch={onPatch} />}
 
         {/* Execution group: substrate, approval, tools, max turns. */}
-        <div className="flex flex-col gap-4 border-t border-octo-hairline pt-4">
+        <div className="flex flex-col gap-3">
           {/* Substrate + gate */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex flex-col gap-1">
-              <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Substrate</span>
-              <SegmentedControl options={SUBSTRATE_OPTIONS} value={data.substrate} onChange={(v) => onPatch({ substrate: v })} ariaLabel="Execution substrate" />
+          <div className="flex items-end justify-between gap-2">
+            <div className="flex flex-col gap-1.5">
+              <span className={FIELD_LABEL}>Substrate</span>
+              <SegmentedControl size="sm" options={SUBSTRATE_OPTIONS} value={data.substrate} onChange={(v) => onPatch({ substrate: v })} ariaLabel="Execution substrate" />
             </div>
-            <div className="flex flex-col gap-1">
-              <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Approval</span>
-              <TogglePill on={data.checkpoint} onChange={(v) => onPatch({ checkpoint: v })} label="⟜ gate" ariaLabel="Approval gate" />
+            <div className="flex flex-col items-end gap-1.5">
+              <span className={FIELD_LABEL}>Approval</span>
+              <label className="flex h-[26px] cursor-pointer items-center gap-1.5 text-[12.5px] text-octo-sage" title="Pauses for your approval before the hand-off">
+                <span className="font-mono text-[12px] leading-none text-octo-brass" aria-hidden>
+                  ⟜
+                </span>
+                Gate
+                <Switch checked={data.checkpoint} onChange={(v) => onPatch({ checkpoint: v })} ariaLabel="Approval gate" />
+              </label>
             </div>
           </div>
 
           {/* Tools */}
           <div className="flex flex-col gap-1.5">
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Tools</span>
+            <span className={FIELD_LABEL}>Tools</span>
             <div className="flex flex-wrap gap-1.5" aria-disabled={isCli}>
               {TOOLS.map((t) => (
                 <button
@@ -387,17 +398,13 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
                   disabled={isCli}
                   title={t.hint}
                   onClick={() => toggleTool(t.id)}
-                  className={`rounded-sm border px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] transition-colors duration-[150ms] disabled:opacity-40 ${
-                    grantedSet.has(t.id)
-                      ? "border-[var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-brass"
-                      : "border-octo-border-strong text-octo-mute hover:text-octo-sage"
-                  }`}
+                  className={`${CHOICE_CHIP} ${grantedSet.has(t.id) ? CHOICE_CHIP_ON : CHOICE_CHIP_OFF}`}
                 >
                   {t.label}
                 </button>
               ))}
             </div>
-            {isCli && <span className="font-mono text-[9px] text-octo-mute">The CLI agent manages its own tools.</span>}
+            {isCli && <span className={HINT}>The CLI agent manages its own tools.</span>}
           </div>
 
           {/* MCP servers — opt-in per stage, API substrate only for now. */}
@@ -410,35 +417,38 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
 
           {/* Max turns */}
           <label className="flex items-center justify-between gap-2">
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Max turns</span>
+            <span className={FIELD_LABEL}>Max turns</span>
             <Stepper value={data.maxIterations} min={1} max={100} onChange={(v) => onPatch({ maxIterations: v })} ariaLabel="Max turns" />
           </label>
         </div>
 
-        {/* Instructions group */}
-        <div className="flex flex-col gap-4 border-t border-octo-hairline pt-4">
-          <label className="flex flex-col gap-1">
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Instructions</span>
-            <textarea
-              value={data.instructions ?? ""}
-              onChange={(e) => onPatch({ instructions: e.target.value })}
-              placeholder="Shape this stage in your own words…"
-              aria-label="Stage instructions"
-              rows={3}
-              className="w-full resize-y rounded-sm border border-octo-border-strong bg-octo-onyx px-2 py-1.5 font-mono text-[11px] leading-relaxed text-octo-ivory outline-none transition-colors duration-[150ms] placeholder:text-octo-mute focus:border-[var(--brass-dim)]"
-            />
-          </label>
-        </div>
+        {/* Instructions */}
+        <label className="flex flex-col gap-1.5">
+          <span className={FIELD_LABEL}>Instructions</span>
+          <textarea
+            value={data.instructions ?? ""}
+            onChange={(e) => onPatch({ instructions: e.target.value })}
+            placeholder="Shape this stage in your own words…"
+            aria-label="Stage instructions"
+            rows={3}
+            className={`${DIRECT_FIELD} w-full resize-y px-2.5 py-2 text-[12.5px] leading-relaxed`}
+          />
+        </label>
 
         {/* Loop — review archetypes only */}
         <Reveal open={a.canLoop}>
-          <div className="flex flex-col gap-2 border-t border-octo-hairline pt-3">
-            <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass">⟲ Loop</span>
-            <label className="flex flex-col gap-1">
-              <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute">Return to</span>
+          <div className="flex flex-col gap-2">
+            <span className="flex items-center gap-1.5">
+              <span className="font-mono text-[12px] leading-none text-octo-brass" aria-hidden>
+                ⟲
+              </span>
+              <span className={FIELD_LABEL}>Loop</span>
+            </span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] text-octo-sage">Return to</span>
               <Listbox
                 value={loop.target ?? ""}
-                options={[{ value: "", label: "— don't loop —" }, ...ancestors]}
+                options={[{ value: "", label: "Don't loop" }, ...ancestors]}
                 onChange={(v) =>
                   applyLoop(
                     v
@@ -446,18 +456,18 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
                       : { ...loop, target: null },
                   )
                 }
-                placeholder="— don't loop —"
+                placeholder="Don't loop"
                 ariaLabel="Loop target"
                 className="w-full"
               />
             </label>
             <Reveal open={loop.target !== null}>
               <div className="flex items-center justify-between gap-2 pt-1">
-                <label className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.14em] text-octo-mute">
-                  max ×
+                <label className="flex items-center gap-2 text-[12px] text-octo-sage">
+                  Up to ×
                   <Stepper value={loop.max} min={1} max={MAX_LOOP_ITERATIONS} onChange={(v) => applyLoop({ ...loop, max: v })} ariaLabel="Max loop-backs" />
                 </label>
-                <SegmentedControl options={MODE_OPTIONS} value={loop.mode} onChange={(v) => applyLoop({ ...loop, mode: v })} ariaLabel="Loop mode" />
+                <SegmentedControl size="sm" options={MODE_OPTIONS} value={loop.mode} onChange={(v) => applyLoop({ ...loop, mode: v })} ariaLabel="Loop mode" />
               </div>
             </Reveal>
           </div>

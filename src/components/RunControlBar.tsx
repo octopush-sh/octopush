@@ -28,6 +28,7 @@ import { findingLocation, holdSummary } from "../lib/secretGuard";
 import { commentCount, composeGateFeedback, gateKey, type GateComment } from "../lib/gateComments";
 import { useGateComments } from "../stores/gateCommentsStore";
 import { Button } from "./controls/Button";
+import { tourId } from "../lib/tour/ids";
 import { DIRECT_CARD, DIRECT_FIELD, DIRECT_SHEET, iconButtonClass, toneButtonClass } from "../lib/directStyles";
 
 interface LoopState {
@@ -335,14 +336,14 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
         <span className={DECISION_ACTIONS}>
           <Button
             variant="ghost"
-            tour="first-build-changes"
+            tour={tourId("first-build-changes")}
             aria-expanded={open}
             aria-controls="first-build-changes-editor"
             onClick={() => setOpen((v) => !v)}
           >
             Ask for changes
           </Button>
-          <Button variant="ink" tour="first-build-keep" onClick={end.onKeep} className={beacon ? "octo-stage-pulse" : ""}>
+          <Button variant="ink" tour={tourId("first-build-keep")} onClick={end.onKeep} className={beacon ? "octo-stage-pulse" : ""}>
             Keep it
           </Button>
         </span>
@@ -453,18 +454,18 @@ function FirstBuildBudgetBar({ run, end, beacon, onAbort }: { run: Run; end: Fir
         </Button>
         <span className="flex-1" />
         {end.looking ? (
-          <Button variant="ghost" tour="first-build-keep-what-exists" onClick={() => setConfirmKeep(true)}>
+          <Button variant="ghost" tour={tourId("first-build-keep-what-exists")} onClick={() => setConfirmKeep(true)}>
             Keep what exists
           </Button>
         ) : (
-          <Button variant="ghost" tour="first-build-stop-and-look" onClick={end.onStopAndLook}>
+          <Button variant="ghost" tour={tourId("first-build-stop-and-look")} onClick={end.onStopAndLook}>
             Stop and look at what exists
           </Button>
         )}
         <AmountField value={raise} onChange={setRaise} label="New budget, in dollars" />
         <Button
           variant="ink"
-          tour="first-build-raise"
+          tour={tourId("first-build-raise")}
           disabledReason={raiseTo == null ? "The new budget has to be more than the current one" : null}
           onClick={() => raiseTo != null && end.onRaiseAndContinue(raiseTo)}
           className={beacon && raiseTo != null ? "octo-stage-pulse" : ""}
@@ -772,7 +773,7 @@ function PlanWaitBar({
               variant="quiet"
               onClick={() => void cancelPlanResume(run.id).catch(console.error)}
               title="Keep it parked until you resume it yourself"
-              tour="direct-plan-wait-cancel"
+              tour={tourId("direct-plan-wait-cancel")}
             >
               Don&apos;t resume automatically
             </Button>
@@ -908,7 +909,7 @@ function DecisionBar({
                     <Button
                       variant="quiet"
                       onClick={() => onDropCall(turns)}
-                      tour="direct-halt-drop-call"
+                      tour={tourId("direct-halt-drop-call")}
                       title="Resume without the paused call: Claude gets an error as its result and carries on"
                     >
                       Drop the call and continue
@@ -928,7 +929,7 @@ function DecisionBar({
                       Re-run
                     </Button>
                   ) : (
-                    <Button variant="ghost" onClick={() => setMode("reject")} tour="direct-halt-rerun-feedback">
+                    <Button variant="ghost" onClick={() => setMode("reject")} tour={tourId("direct-halt-rerun-feedback")}>
                       Re-run with feedback
                     </Button>
                   )}

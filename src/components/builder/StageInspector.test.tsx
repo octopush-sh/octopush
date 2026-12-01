@@ -44,9 +44,9 @@ function renderInspector(over: Partial<StageNodeData>, onPatch = vi.fn()) {
 }
 
 describe("StageInspector — escalate on failure", () => {
-  it("shows '— none —' when no escalation model is set", () => {
+  it("shows 'None' when no escalation model is set", () => {
     renderInspector({ escalateModel: null });
-    expect(screen.getByText("— none —")).toBeTruthy();
+    expect(screen.getByText("None")).toBeTruthy();
   });
 
   it("clears the escalation model back to none", () => {
@@ -216,5 +216,44 @@ describe("StageInspector — escalation disclosure", () => {
     const toggle = screen.getByRole("button", { name: /escalate on failure/i });
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("StageInspector — Atelier, refined (#1352 PR 8)", () => {
+  it("names its fields in the label voice, never mono caps, and rests its inputs on border-strong", () => {
+    renderInspector({});
+    for (const name of ["Name", "Archetype", "Model", "Reasoning", "Substrate", "Approval", "Tools", "Max turns", "Instructions"]) {
+      const label = screen.getByText(name, { selector: "span" });
+      expect(label).toHaveClass("octo-label");
+      expect(label.className).not.toMatch(/font-mono|tracking-\[/);
+    }
+    expect(screen.getByLabelText("Stage name")).toHaveClass("border-octo-border-strong", "rounded-control");
+    expect(screen.getByLabelText("Stage name").className).not.toContain("font-serif");
+  });
+
+  it("gates the stage with a switch beside the ⟜ mark", () => {
+    const onPatch = renderInspector({ checkpoint: false });
+    const sw = screen.getByRole("switch", { name: "Approval gate" });
+    expect(sw.textContent).toBe("");
+    expect(sw.closest("label")).toHaveTextContent("⟜Gate");
+    fireEvent.click(sw);
+    expect(onPatch).toHaveBeenCalledWith({ checkpoint: true });
+  });
+
+  it("offers each tool as a 6px chip, on in the chosen-thing pattern, never in brass ink", () => {
+    renderInspector({ tools: ["read_file"] });
+    const read = screen.getByRole("switch", { name: "Read" });
+    const write = screen.getByRole("switch", { name: "Write" });
+    expect(read).toHaveAttribute("aria-checked", "true");
+    expect(read).toHaveClass("rounded-control", "font-mono", "border-[var(--brass-dim)]", "text-octo-ivory");
+    expect(read.className).not.toMatch(/uppercase|text-octo-brass/);
+    expect(write).toHaveClass("border-octo-border-strong", "text-octo-mute");
+  });
+
+  it("closes with a named 28px icon button", () => {
+    renderInspector({});
+    const close = screen.getByRole("button", { name: "Close inspector" });
+    expect(close).toHaveAttribute("title", "Close inspector");
+    expect(close).toHaveClass("h-7", "w-7");
   });
 });

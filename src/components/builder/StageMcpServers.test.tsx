@@ -92,7 +92,10 @@ describe("StageMcpServers", () => {
     const docs = screen.getByRole("switch", { name: /docs/ });
     expect(docs.className).toContain("border-octo-border-strong");
     expect(docs.className).toContain("duration-[var(--dur-quick)]");
-    expect(screen.getByRole("switch", { name: /tracker/ }).className).toContain("text-octo-brass");
+    // On: the chosen-thing pattern (brass-dim edge on brass-ghost), its ink ivory (#1352).
+    const tracker = screen.getByRole("switch", { name: /tracker/ });
+    expect(tracker.className).toContain("border-[var(--brass-dim)]");
+    expect(tracker.className).toContain("text-octo-ivory");
   });
 
   it("re-reads the list when the MCP config or status changes", async () => {

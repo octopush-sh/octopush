@@ -4,11 +4,13 @@ import { chipTone } from "../CompanionMcpScope";
 import { runsOnClaudeCode } from "../../lib/claudeCli";
 import type { McpServerStatus } from "../../lib/types";
 import { ipc, type AgentSubstrate } from "../../lib/ipc";
+import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON } from "../../lib/directStyles";
 
 // Stable empty, so `chosen` absent never makes a fresh array per render.
 const NONE: string[] = [];
 
 const EASE = "transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)]";
+const HINT = "text-[12px] leading-snug text-octo-mute";
 
 const FIELD_TITLE =
   "The MCP servers this stage may use, from Settings › Integrations only: a project's .claude/mcp.json isn't offered. " +
@@ -129,7 +131,7 @@ export function StageMcpServers({
 
   return (
     <div className="flex flex-col gap-1.5" data-tour="builder-stage-mcp">
-      <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-octo-mute" title={FIELD_TITLE}>
+      <span className="octo-label" title={FIELD_TITLE}>
         MCP servers
       </span>
       {chips.length > 0 && (
@@ -151,15 +153,11 @@ export function StageMcpServers({
                   disabled={isCli}
                   title={stageMcpChipTitle(name, s, active)}
                   onClick={() => toggle(name)}
-                  className={`octo-fade-in flex items-center gap-1 rounded-sm border px-2 py-1 font-mono text-[10px] ${EASE} disabled:opacity-40 ${
-                    active
-                      ? "border-[var(--brass-dim)] bg-[var(--brass-ghost)] text-octo-brass"
-                      : "border-octo-border-strong text-octo-mute hover:text-octo-sage"
-                  }`}
+                  className={`octo-fade-in ${CHOICE_CHIP} ${active ? CHOICE_CHIP_ON : CHOICE_CHIP_OFF}`}
                 >
                   {/* The icon carries the server's state whether the chip is on or off. */}
                   <Server
-                    size={10}
+                    size={11}
                     aria-hidden
                     data-testid="stage-mcp-icon"
                     className={`shrink-0 ${EASE} ${s && s !== "unknown" ? chipTone(s.state, false) : "text-octo-mute"}`}
@@ -171,9 +169,9 @@ export function StageMcpServers({
           </div>
         </div>
       )}
-      {note && <span className="octo-fade-in font-mono text-[9px] text-octo-mute">{note}</span>}
+      {note && <span className={`octo-fade-in ${HINT}`}>{note}</span>}
       {isCli && chips.length > 0 && (
-        <span className="font-mono text-[9px] text-octo-mute">The CLI agent brings its own MCP servers.</span>
+        <span className={HINT}>The CLI agent brings its own MCP servers.</span>
       )}
     </div>
   );
