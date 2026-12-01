@@ -209,7 +209,7 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
       {/* Header (Atelier, refined, #1352): the room's recipe, as Settings
           has it: the Octo, the label, then the fleet's counts and ledger, the
           dispatch and Close. The board carries no serif headline. */}
-      <header className="shrink-0 border-b border-octo-hairline-soft pb-3 pl-5 pr-4">
+      <header className="shrink-0 border-b border-octo-hairline-soft pl-5 pr-4">
         <div className="flex h-[52px] items-center gap-2.5">
           <OctoMark size={18} />
           <h1 className="octo-label shrink-0">Mission Control</h1>
@@ -247,14 +247,14 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
         {away && (
           <p
             data-tour="mission-control-away"
-            className="octo-rise-in -mt-1 text-[12.5px] text-octo-sage"
+            className="octo-rise-in -mt-1 pb-3 text-[12.5px] text-octo-sage"
             title="Runs that settled while Octopush was closed"
           >
             While you were away · <span className="octo-tabular font-mono text-[11.5px]">{away.count}</span> settled ·{" "}
             <span className="octo-tabular font-mono text-[11.5px]">{away.saved}</span>
           </p>
         )}
-        <ClaudeLoginNote tourId={tourId("mission-control-login-expiry")} className="mt-2" />
+        <ClaudeLoginNote tourId={tourId("mission-control-login-expiry")} className="mb-3" />
       </header>
 
       {isEmpty ? (
