@@ -78,8 +78,9 @@ interface Props {
 }
 
 /** Below this builder width the stage inspector docks under the flow, not
- *  beside it: 320px of dock plus a usable graph. */
-export const STACK_DOCK_BELOW = 720;
+ *  beside it: 320px of dock beside a graph narrower than this leaves it a
+ *  sliver (a 960px window with the rail and the Companion open). */
+export const STACK_DOCK_BELOW = 640;
 
 export function PipelineBuilder(props: Props) {
   // screenToFlowPosition / deleteElements need the provider context.
@@ -361,6 +362,9 @@ function BuilderInner({ pipeline, onClose }: Props) {
     ro.observe(row);
     return () => ro.disconnect();
   }, []);
+  // Stacked, the graph is half the height: the minimap yields its corner to
+  // the zoom controls, as it does on a narrow graph.
+  const showMiniMap = miniMapShown && !stacked;
 
   // The crew report card (#983) of the saved pipeline, read once per open.
   const savedId = pipeline?.pipeline.id ?? null;
@@ -567,7 +571,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
                 showInteractive={false}
                 position="bottom-right"
                 className={`octo-flow-controls !mr-4 transition-[margin] duration-[280ms] ${
-                  miniMapShown ? "!mb-[178px]" : "!mb-4"
+                  showMiniMap ? "!mb-[178px]" : "!mb-4"
                 }`}
               />
               <MiniMap
@@ -575,7 +579,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
                 zoomable
                 position="bottom-right"
                 className={`octo-flow-minimap !m-4 transition-opacity duration-[220ms] ${
-                  miniMapShown ? "" : "pointer-events-none opacity-0"
+                  showMiniMap ? "" : "pointer-events-none opacity-0"
                 }`}
               />
               <Panel position="top-left">

@@ -48,7 +48,7 @@ vi.mock("@xyflow/react", async () => {
     Background: () => null,
     BackgroundVariant: { Dots: "dots" },
     Controls: () => null,
-    MiniMap: () => null,
+    MiniMap: ({ className }: any) => React.createElement("div", { "data-testid": "minimap", className }),
     Panel: ({ children }: any) => React.createElement("div", null, children),
     MarkerType: { ArrowClosed: "arrowclosed" },
     Handle: () => null,
@@ -250,6 +250,8 @@ describe("stage dock", () => {
       expect(dock.className).toContain("border-t");
       expect(dock.className).not.toContain("w-[320px]");
       expect(within(dock).getByLabelText("Stage name")).toBeTruthy();
+      // Stacked, the graph is half the height: the minimap yields its corner.
+      expect(screen.getByTestId("minimap").className).toContain("opacity-0");
       unmount();
 
       at(1100);
@@ -258,6 +260,7 @@ describe("stage dock", () => {
       const wide = screen.getByTestId("stage-dock");
       expect(wide.parentElement).not.toHaveAttribute("data-stacked");
       expect(wide.className).toContain("w-[320px]");
+      expect(screen.getByTestId("minimap").className).not.toContain("opacity-0");
     } finally {
       if (original) Object.defineProperty(HTMLElement.prototype, "clientWidth", original);
     }
