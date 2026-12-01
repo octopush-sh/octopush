@@ -4,13 +4,12 @@
 // the same change (the website quotes this copy).
 import { useEffect, useState } from "react";
 import { ipc } from "../../lib/ipc";
-import { PaneHeader, SettingsCard, ToggleRow } from "./shared";
+import { PANE_SECTIONS, PaneHeader, ROW_PAD, SettingsCard, ToggleRow } from "./shared";
 import { tourId } from "../../lib/tour/ids";
 
-/** Inline file path inside body copy: plain content, so ivory mono on the
- *  onyx code chip (as in What's New) — never brass, which stays on the
- *  eyebrow and the active nav row. Exported for the test. */
-export const PATH_CHIP_CLASS = "rounded bg-octo-onyx px-0.5 font-mono text-[12px] text-octo-ivory";
+/** Inline file path inside body copy: data, so ivory mono on the chip's
+ *  `panel-2` ground — never brass. Exported for the test. */
+export const PATH_CHIP_CLASS = "rounded-control bg-octo-panel-2 px-1 font-mono text-[12px] text-octo-ivory";
 
 /** Every place this app sends traffic. Exported for the copy test. */
 export const OUTBOUND: readonly string[] = [
@@ -39,8 +38,9 @@ export const INVENTORY_LIST_CLASS =
   "list-disc space-y-2 pl-4 text-[13px] leading-[1.6] text-octo-sage";
 /** The outbound destinations: the same list, one level in. */
 export const OUTBOUND_LIST_CLASS = "mt-1 list-disc space-y-1 pl-4";
-/** Every item opens with its lead-in in the serif voice. */
-export const LEAD_IN_CLASS = "font-serif text-octo-ivory";
+/** Every item opens with its lead-in, in ivory sans at 500 (Atelier, refined,
+ *  #1352: serif is the pane's headline only). */
+export const LEAD_IN_CLASS = "font-medium text-octo-ivory";
 
 /** First-run setup (#1319): what detection looks at, and nothing else. Must
  *  stay exactly true of `connection::detect` (and of the connect panel's
@@ -76,6 +76,9 @@ export function PrivacyPane() {
         lead="Your work stays on this Mac, unless you turn on sync. Requests to AI providers go straight from this machine to the provider, never through Octopush."
       />
 
+      <div className={PANE_SECTIONS}>
+      <SettingsCard>
+      <div className={ROW_PAD}>
       <ul className={INVENTORY_LIST_CLASS} data-testid="privacy-inventory">
         <li>
           <span className={LEAD_IN_CLASS}>Stored on this Mac:</span> projects, workspaces, chats,
@@ -119,15 +122,18 @@ export function PrivacyPane() {
           {AGENT_CLI_NOTE.slice(AGENT_CLI_LEAD_IN.length)}
         </li>
       </ul>
+      </div>
+      </SettingsCard>
 
-      <div className="mt-8 space-y-2">
+      <div className="space-y-2">
         <QuietClaudeCodeRow />
         <p
-          className="text-[12px] leading-[1.55] text-octo-sage"
+          className="text-[12px] leading-[1.5] text-octo-sage"
           data-testid="privacy-quiet-off-note"
         >
           {QUIET_OFF_NOTE}
         </p>
+      </div>
       </div>
     </>
   );

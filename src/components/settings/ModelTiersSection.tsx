@@ -9,6 +9,8 @@ import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { ipc } from "../../lib/ipc";
 import { ModelPicker } from "../ModelPicker";
+import { IconAction } from "../controls/Button";
+import { SectionTitle, SettingRow, SettingsCard } from "./shared";
 
 export type ModelTier = "fast" | "balanced" | "strong";
 
@@ -67,46 +69,38 @@ export function ModelTiersSection() {
   }
 
   return (
-    <section data-testid="model-tiers" className="mt-8">
-      <div className="mb-1 font-mono text-[9px] uppercase tracking-[0.3em] text-octo-mute">Model tiers</div>
-      <p className="mb-3 text-[12px] leading-[1.55] text-octo-sage">
-        Provider-agnostic names a sub-agent can ask for. A Claude Code agent definition saying
-        <span className="font-mono"> model: haiku</span> and an Agent call saying
-        <span className="font-mono"> model: "fast"</span> both run on whatever you map here — so the same
-        skill works on any provider. Unmapped tiers fall back to a name match over your configured models.
-      </p>
-      <div className="flex flex-col gap-2">
+    <section data-testid="model-tiers">
+      <SectionTitle
+        help={
+          <>
+            Provider-agnostic names a sub-agent can ask for. A Claude Code agent definition saying
+            <span className="font-mono"> model: haiku</span> and an Agent call saying
+            <span className="font-mono"> model: "fast"</span> both run on whatever you map here — so the same
+            skill works on any provider. Unmapped tiers fall back to a name match over your configured models.
+          </>
+        }
+      >
+        Model tiers
+      </SectionTitle>
+      <SettingsCard>
         {MODEL_TIERS.map(({ tier, label, description }) => (
-          <div
+          <SettingRow
             key={tier}
-            data-testid={`tier-${tier}`}
-            className="flex items-center justify-between gap-4 rounded-lg px-4 py-3"
-            style={{ border: "1px solid var(--color-octo-hairline)", background: "var(--color-octo-panel)" }}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="font-serif text-[14px] leading-tight text-octo-ivory">{label}</div>
-              <div className="mt-1 text-[12px] leading-[1.55] text-octo-sage">
-                <TierDescription text={description} />
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <ModelPicker activeModel={tiers[tier] ?? ""} onSelectModel={(m) => setTier(tier, m)} />
-              {tiers[tier] && (
-                <button
-                  type="button"
-                  onClick={() => setTier(tier, null)}
-                  aria-label={`Clear ${label.toLowerCase()} tier`}
-                  title="Clear"
-                  className="flex h-6 w-6 items-center justify-center rounded text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-          </div>
+            testId={`tier-${tier}`}
+            title={label}
+            help={<TierDescription text={description} />}
+            control={
+              <>
+                <ModelPicker activeModel={tiers[tier] ?? ""} onSelectModel={(m) => setTier(tier, m)} />
+                {tiers[tier] && (
+                  <IconAction icon={X} label={`Clear ${label.toLowerCase()} tier`} onClick={() => setTier(tier, null)} />
+                )}
+              </>
+            }
+          />
         ))}
-      </div>
-      {saved && <div className="mt-1 font-mono text-[10px] text-octo-verdigris">Saved</div>}
+      </SettingsCard>
+      {saved && <div className="octo-fade-in mt-1.5 font-mono text-[11px] text-octo-verdigris">Saved</div>}
     </section>
   );
 }

@@ -144,12 +144,15 @@ describe("ModelsPane — model editing", () => {
     expect(within(dialog).getByText(/model id is required/i)).toBeInTheDocument();
   });
 
-  it("words its add CTAs as serif phrases with no plus glyph", async () => {
+  it("words its add actions as sans phrases, with the plus as an icon, not a glyph", async () => {
     await renderModelsPane();
     for (const name of [/bring in another model/i, /connect another provider/i]) {
       const btn = screen.getByRole("button", { name });
-      expect(btn).toHaveClass("font-serif");
-      expect(btn.querySelector("svg")).toBeNull();
+      // Atelier, refined (#1352): everyday actions are sans; only a CTA that
+      // starts something is serif.
+      expect(btn).toHaveClass("font-sans");
+      expect(btn).not.toHaveClass("font-serif");
+      expect(btn.querySelector("svg")).not.toBeNull();
       expect(btn.textContent).not.toMatch(/\+|^add\b/i);
     }
     expect(screen.queryByRole("button", { name: /^add a (model|provider)$/i })).not.toBeInTheDocument();
