@@ -141,6 +141,8 @@ function routine(fx, cmd, env = {}, args = []) {
       PATH: `${fx.bin}:${process.env.PATH}`,
       OCTOPUSH_ROUTINES_KEEP_PATH: "1",
       OCTOPUSH_ROUTINE_REPO: SLUG,
+      // The same whether or not the suite itself runs in GitHub Actions; a test sets it to say so.
+      GITHUB_ACTIONS: "false",
       OCTOPUSH_RELEASE_CI_POLL: "0",
       OCTOPUSH_RELEASE_CI_TIMEOUT: "0",
       STUB_LOG: fx.log,
