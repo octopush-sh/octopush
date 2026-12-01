@@ -11,6 +11,7 @@ import { pushToast } from "./Toasts";
 import { useVirtualRows } from "../lib/useVirtualRows";
 import { NO_LOCATE } from "../lib/locate";
 import { HighlightedLabel, matchRange } from "./primitives/HighlightedLabel";
+import { IconAction, ICON_BUTTON_CLASS } from "./controls/Button";
 
 /** Every row (node or placeholder) renders at exactly this height — the
  *  fixed-row contract the windowing math depends on. */
@@ -690,45 +691,30 @@ export function CompanionFileTree({
 
   return (
     <section className="flex h-full min-h-0 flex-col">
-      {/* Eyebrow — same height & padding as the canvas toolbar and the
-          left rail's CHANGES eyebrow so the three top bars form one row.
-          min-w-0 + overflow-hidden: however narrow the host panel, the
-          eyebrow never paints past its own edge into a neighbour's bar. */}
-      <div className="flex h-11 min-w-0 shrink-0 items-center justify-between gap-3 overflow-hidden border-b border-octo-hairline px-3">
-        {headerLeading ?? (
-          <h3 className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">Files</h3>
-        )}
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            aria-label="Filter files"
-            aria-pressed={filterOpen}
-            title="Filter files"
-            onClick={toggleFilter}
-            className={`flex items-center justify-center rounded p-1 transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-              filterOpen ? "text-octo-brass" : "text-octo-mute"
-            }`}
-          >
-            <Search size={12} />
-          </button>
+      {/* The list's heading (Atelier, refined, #1352): "Files" in the label
+          voice, with the filter and show-ignored icons at its right. Clipped
+          to its own box (min-w-0 + overflow-hidden), so however narrow the
+          navigator, it never paints past its own edge. */}
+      <div className="flex h-7 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden px-1 pt-1.5">
+        {headerLeading ?? <h3 className="octo-label m-0">Files</h3>}
+        <div className="flex shrink-0 items-center gap-0.5">
+          <IconAction icon={Search} label="Filter files" pressed={filterOpen} onClick={toggleFilter} />
           <button
             type="button"
             aria-label="Show ignored files"
             aria-pressed={showIgnored}
             title={showIgnored ? "Hide ignored files" : "Show ignored files"}
             onClick={() => toggleShowIgnored(rootPath)}
-            className={`flex items-center justify-center rounded p-1 transition hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass ${
-              showIgnored ? "text-octo-brass" : "text-octo-mute"
-            }`}
+            className={ICON_BUTTON_CLASS}
           >
-            {showIgnored ? <Eye size={12} /> : <EyeOff size={12} />}
+            {showIgnored ? <Eye size={15} aria-hidden /> : <EyeOff size={15} aria-hidden />}
           </button>
         </div>
       </div>
 
-      {/* Filter strip — appears below the eyebrow, calm rise-in. */}
+      {/* Filter field — appears under the heading, calm rise-in. */}
       {filterOpen && (
-        <div className="octo-rise-in shrink-0 border-b border-octo-hairline px-4 py-2">
+        <div className="octo-rise-in shrink-0 px-1 pb-1 pt-1.5">
           <input
             type="text"
             value={filterQuery}
@@ -751,10 +737,10 @@ export function CompanionFileTree({
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="off"
-            className="w-full bg-transparent font-mono text-[11px] text-octo-ivory outline-none placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute"
+            className="h-7 w-full rounded-control border border-octo-border-strong bg-octo-panel-2 px-2 font-mono text-[11.5px] text-octo-ivory outline-none transition-colors focus:border-octo-brass placeholder:font-sans placeholder:text-[12.5px] placeholder:text-octo-mute"
           />
           {filterActive && (
-            <p className="mt-1 font-mono text-[10px] text-octo-mute">
+            <p className="m-0 mt-1 px-0.5 font-mono text-[10.5px] text-octo-mute">
               {matchCount === 1 ? "1 match" : `${matchCount} matches`}
             </p>
           )}
@@ -765,7 +751,7 @@ export function CompanionFileTree({
         ref={treeRef}
         role="tree"
         aria-label="Workspace files"
-        className="min-h-0 flex-1 overflow-auto px-2 py-2"
+        className="min-h-0 flex-1 overflow-auto py-1.5"
       >
         <div className="w-max" style={{ minWidth: `max(100%, ${contentMinWidth}px)` }}>
         {topPad > 0 && <div aria-hidden="true" style={{ height: `${topPad}px` }} />}
@@ -959,7 +945,7 @@ function TreeRow({
 
       {/* Label */}
       {isRoot ? (
-        <span className="whitespace-nowrap font-serif text-[13px] text-octo-ivory">{label}</span>
+        <span className="whitespace-nowrap text-[12.5px] font-medium text-octo-ivory">{label}</span>
       ) : (
         <span className={`whitespace-nowrap font-mono text-[11px] ${depthColorClass(depth, isChanged)}`}>
           {match ? <HighlightedLabel label={label} match={match} /> : label}
@@ -973,7 +959,7 @@ function PlaceholderLine({ row }: { row: PlaceholderRow }) {
   const text = row.state === "loading" ? "loading…" : row.state === "error" ? "error reading directory." : "empty.";
   return (
     <div
-      className={`flex items-center whitespace-nowrap font-serif text-[11px] ${
+      className={`flex items-center whitespace-nowrap text-[11.5px] ${
         row.state === "error" ? "text-octo-rouge" : "text-octo-mute"
       }`}
       style={{ height: `${ROW_HEIGHT}px`, paddingLeft: `${row.depth * INDENT + 4}px` }}

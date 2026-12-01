@@ -5,31 +5,27 @@ import userEvent from "@testing-library/user-event";
 const { changesFocusSpy } = vi.hoisted(() => ({ changesFocusSpy: vi.fn() }));
 
 // Stub the heavy panels — we only test the sidebar's tab + collapse logic.
-// Each stub echoes the injected headerLeading so the tab switcher is reachable;
-// the ChangesPanel stub registers a focuser so we can exercise the `c` shortcut.
+// The head (the Changes|Files switch and the fold) is the sidebar's own; the
+// ChangesPanel stub registers a focuser so we can exercise the `c` shortcut.
 const treeLocateSpy = vi.fn();
 vi.mock("./ChangesPanel", () => ({
   ChangesPanel: ({
-    headerLeading,
     registerFocusCommit,
   }: {
-    headerLeading?: React.ReactNode;
     registerFocusCommit?: (fn: () => void) => void;
   }) => {
     registerFocusCommit?.(changesFocusSpy);
-    return <div data-testid="changes-panel">{headerLeading}</div>;
+    return <div data-testid="changes-panel" />;
   },
 }));
 vi.mock("./CompanionFileTree", () => ({
   CompanionFileTree: ({
-    headerLeading,
     registerLocate,
   }: {
-    headerLeading?: React.ReactNode;
     registerLocate?: (fn: (p: string) => void) => void;
   }) => {
     registerLocate?.(treeLocateSpy);
-    return <div data-testid="files-tree">{headerLeading}</div>;
+    return <div data-testid="files-tree" />;
   },
 }));
 
@@ -63,39 +59,56 @@ describe("ReviewSidebar", () => {
 
   it("switches to Files when the Files tab is clicked", async () => {
     render(<ReviewSidebar changedCount={3} {...baseProps} />);
-    await userEvent.click(screen.getByRole("button", { name: "Files" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Files" }));
     expect(await screen.findByTestId("files-tree")).toBeInTheDocument();
     // Persisted so a remount keeps the choice.
     expect(localStorage.getItem("reviewSidebarTab")).toBe("files");
   });
 
+  it("the head is a small segmented control (Changes · N / Files) and the fold, on the ground (#1352)", () => {
+    render(<ReviewSidebar changedCount={3} {...baseProps} />);
+    const group = screen.getByRole("radiogroup", { name: "Navigator" });
+    const changes = screen.getByRole("radio", { name: "Changes · 3" });
+    const files = screen.getByRole("radio", { name: "Files" });
+    expect(changes).toHaveAttribute("aria-checked", "true");
+    expect(files).toHaveAttribute("aria-checked", "false");
+    // The small size (22px) of the shared control; the chosen one is raised.
+    expect(changes).toHaveClass("h-[22px]", "bg-octo-panel", "shadow-[var(--lift-soft)]");
+    expect(group).toHaveClass("border-octo-border-strong");
+    const fold = screen.getByRole("button", { name: "Fold the navigator" });
+    expect(fold).toHaveAttribute("title", "Fold the navigator");
+    // No frame of its own: no panel ground, no right border.
+    const sidebar = screen.getByTestId("review-sidebar");
+    expect(sidebar.className).not.toMatch(/\bbg-octo-panel\b|\bborder-r\b/);
+  });
+
   it("the tab switcher shrinks inside a narrow sidebar instead of painting into the canvas", () => {
     // Visual audit #316: at 1024px the sidebar is squeezed below its content
     // width and the Changes|Files buttons drew over the canvas's Diff|Editor
-    // toggle. Every level must be shrinkable and the labels must truncate.
+    // toggle. The head clips, every level shrinks, and each segment fills an
+    // equal share and keeps its title.
     render(<ReviewSidebar changedCount={3} {...baseProps} />);
-    const changes = screen.getByRole("button", { name: /changes/i, pressed: true });
-    const files = screen.getByRole("button", { name: "Files" });
+    const head = screen.getByTestId("review-sidebar-head");
+    expect(head).toHaveClass("min-w-0", "overflow-hidden");
+    const changes = screen.getByRole("radio", { name: /changes/i });
+    const files = screen.getByRole("radio", { name: "Files" });
     for (const btn of [changes, files]) {
-      expect(btn).toHaveClass("min-w-0", "[&>svg]:shrink-0");
+      expect(btn).toHaveClass("min-w-0", "flex-1");
       expect(btn).toHaveAttribute("title");
-      const label = btn.querySelector("span.truncate");
-      expect(label).not.toBeNull();
-      expect(label).toHaveClass("min-w-0");
     }
-    const group = changes.parentElement!;
-    expect(group).toHaveClass("min-w-0", "overflow-hidden");
-    expect(group.parentElement).toHaveClass("min-w-0");
-    expect(screen.getByRole("button", { name: /collapse changes & files/i })).toHaveClass("shrink-0");
+    const group = screen.getByRole("radiogroup", { name: "Navigator" });
+    expect(group.parentElement).toHaveClass("min-w-0", "flex-1", "overflow-hidden");
+    expect(screen.getByRole("button", { name: "Fold the navigator" })).toHaveClass("shrink-0");
   });
 
   it("collapses to a slim strip and a strip icon re-expands to that tab", async () => {
     render(<ReviewSidebar changedCount={2} {...baseProps} />);
-    await userEvent.click(screen.getByRole("button", { name: /collapse changes & files/i }));
+    await userEvent.click(screen.getByRole("button", { name: "Fold the navigator" }));
 
-    // Panels are gone; the expand control + strip mode icons remain.
+    // Panels are gone; the show control + strip mode icons remain.
     expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /expand changes & files/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show the navigator" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Changes · 2" })).toBeInTheDocument();
 
     // Clicking the Files strip icon expands straight into the Files tab.
     await userEvent.click(screen.getByRole("button", { name: "Files" }));
@@ -103,13 +116,15 @@ describe("ReviewSidebar", () => {
     expect(localStorage.getItem("reviewSidebarCollapsed")).toBe("0");
   });
 
-  it("the active strip icon is a brass wash, not a brass outline (#398)", async () => {
+  it("the active strip icon is raised on panel, never brass, and has no outline (#398, #1352)", async () => {
     render(<ReviewSidebar changedCount={2} {...baseProps} />);
-    await userEvent.click(screen.getByRole("button", { name: /collapse changes & files/i }));
+    await userEvent.click(screen.getByRole("button", { name: "Fold the navigator" }));
     const active = screen
       .getByTestId("review-sidebar-strip")
       .querySelector<HTMLElement>('button[aria-pressed="true"]')!;
-    expect(active).toHaveClass("text-octo-brass");
+    expect(active).toHaveClass("bg-octo-panel", "text-octo-ivory", "shadow-[var(--lift-soft)]");
+    const atRest = active.className.split(/\s+/).filter((c) => !c.startsWith("focus-visible:")).join(" ");
+    expect(atRest).not.toMatch(/brass/);
     expect(active).not.toHaveClass("border");
     expect(active.style.borderColor).toBe("");
   });
@@ -236,11 +251,11 @@ describe("ReviewSidebar", () => {
     it("expanding while narrow is transient: it never overwrites the stored preference", async () => {
       localStorage.setItem("reviewSidebarCollapsed", "1");
       renderInArea(700);
-      await userEvent.click(screen.getByRole("button", { name: /expand changes & files/i }));
+      await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
       expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
       expect(localStorage.getItem("reviewSidebarCollapsed")).toBe("1");
 
-      await userEvent.click(screen.getByRole("button", { name: /collapse changes & files/i }));
+      await userEvent.click(screen.getByRole("button", { name: "Fold the navigator" }));
       expect(screen.getByTestId("review-sidebar-strip")).toBeInTheDocument();
       expect(localStorage.getItem("reviewSidebarCollapsed")).toBe("1");
     });
@@ -260,10 +275,11 @@ describe("ReviewSidebar", () => {
       render(<ReviewSidebar changedCount={0} {...baseProps} />);
       const sidebar = screen.getByTestId("review-sidebar");
       const handle = screen.getByRole("separator", { name: /resize changes & files/i });
-      expect(sidebar.style.width).toBe("280px");
+      // 232px by default (spec §4.5).
+      expect(sidebar.style.width).toBe("232px");
 
       act(() => {
-        handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: 280 }));
+        handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: 232 }));
         window.dispatchEvent(new MouseEvent("mousemove", { clientX: 400 }));
       });
       expect(sidebar.style.width).toBe("400px");
@@ -298,8 +314,8 @@ describe("ReviewSidebar", () => {
       const sidebar = screen.getByTestId("review-sidebar");
       expect(sidebar.style.width).toBe("420px");
       await userEvent.dblClick(screen.getByRole("separator", { name: /resize changes & files/i }));
-      expect(sidebar.style.width).toBe("280px");
-      expect(localStorage.getItem("reviewSidebarWidth")).toBe("280");
+      expect(sidebar.style.width).toBe("232px");
+      expect(localStorage.getItem("reviewSidebarWidth")).toBe("232");
     });
 
     it("resizes from the keyboard with the arrow keys", async () => {
@@ -307,7 +323,7 @@ describe("ReviewSidebar", () => {
       const handle = screen.getByRole("separator", { name: /resize changes & files/i });
       handle.focus();
       await userEvent.keyboard("{ArrowRight}{ArrowRight}");
-      expect(screen.getByTestId("review-sidebar").style.width).toBe("312px");
+      expect(screen.getByTestId("review-sidebar").style.width).toBe("264px");
       await userEvent.keyboard("{Home}");
       expect(screen.getByTestId("review-sidebar").style.width).toBe("200px");
     });

@@ -1,33 +1,35 @@
 /**
  * ReviewCanvas — diff-first canvas for the Review mode.
  *
- * Hosts the toolbar (Diff/Editor toggle, Inline/Split + whitespace toggles,
- * test runner, Accept-all), the DiffView, the reject-undo bar, and a
- * canvas-level "Why?" agent-origin drawer.
+ * Hosts the toolbar (Atelier, refined, #1352, spec §4.5: Diff / Editor and
+ * the diff's source as small segmented controls; the Side by side, Ignore
+ * whitespace, Tests and Commit history icons; the review pass; Accept all at
+ * the end, next to the diff), the DiffView with one card per file, the
+ * "Why?" agent-origin drawer under the hunk that asked, the reject-undo
+ * card and the test output.
  */
 
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import {
   Play,
   Loader2,
-  PenLine,
-  LayoutList,
-  CheckSquare,
   Columns2,
-  AlignJustify,
   FlaskConical,
-  Sparkles,
+  ScanSearch,
   X,
   Code,
   BookOpen,
   MoreHorizontal,
   Check,
   Lock,
+  Space,
+  History,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { ipc } from "../lib/ipc";
+import { tourId } from "../lib/tour/ids";
 import { pushToast } from "./Toasts";
-import { parseFullDiff } from "../lib/diffParser";
+import { parseFullDiff, hunkFingerprint, type DiffFile } from "../lib/diffParser";
 import { revealDiffTarget } from "../lib/diffJump";
 import type { ChatMessage, FileEdit, GitStatus, TestRunResult } from "../lib/types";
 import { useReviewPrefs } from "../stores/reviewPrefsStore";
@@ -38,6 +40,10 @@ import { isMarkdownFile } from "../lib/isMarkdownFile";
 import { DiffView } from "./review/DiffView";
 import { AiReviewPanel } from "./review/AiReviewPanel";
 import { TestDrawer } from "./review/TestDrawer";
+import { HistoryModal } from "./HistoryModal";
+import { Button, IconAction, ICON_BUTTON_CLASS } from "./controls/Button";
+import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedControl";
+import { LIFTED_GROUND } from "../lib/menuStyles";
 import { baseName, commitCount, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
 import { isStaleHunkError, type TurnReadState, type TurnScope } from "../lib/turnChanges";
 
@@ -53,7 +59,7 @@ export const REVIEWBAR_MORE_BELOW = 600;
 const MORE_ITEM = '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
 
 /** The three Markdown layouts, in the order the toolbar shows them and ⌥⌘M
- *  cycles them. Icon-only with tooltips, like the reading-mode pair beside it. */
+ *  cycles them. Icon-only with tooltips, in a small segmented control. */
 const MD_VIEWS: { value: MdView; Icon: LucideIcon; label: string; title: string }[] = [
   { value: "source", Icon: Code, label: "Markdown source only", title: "Source only · ⌥⌘M cycles" },
   { value: "split", Icon: Columns2, label: "Markdown split view", title: "Source and rendered document · ⌥⌘M cycles" },
@@ -106,6 +112,10 @@ interface Props {
   /** Keyboard request to focus the filter / commit affordances. */
   onFocusFilter?: () => void;
   onFocusCommit?: () => void;
+  /** Git couldn't read the working diff (the canvas says so, with a way to
+   *  read it again through `onRetryDiff`). */
+  diffError?: string | null;
+  onRetryDiff?: () => void;
 }
 
 // ─── ReviewCanvas ──────────────────────────────────────────────────
@@ -133,6 +143,8 @@ export function ReviewCanvas({
   onViewedChange,
   onFocusFilter,
   onFocusCommit,
+  diffError = null,
+  onRetryDiff,
 }: Props) {
   const [viewModeState, setViewModeState] = useState<ReviewViewMode>("diff");
   const viewMode = viewModeProp ?? viewModeState;
@@ -179,8 +191,12 @@ export function ReviewCanvas({
   // Reject-undo inline bar (error=true when applyHunk couldn't restore the change)
   const [undo, setUndo] = useState<{ rawText: string; error?: boolean } | null>(null);
 
-  // Why? drawer (canvas-level, keyed by file path)
-  const [whyFile, setWhyFile] = useState<string | null>(null);
+  // Why? drawer: opens under the header of the hunk that asked (spec §3.10).
+  // It remembers which diff it was asked in and the hunk's content, not just
+  // its index, so it can follow the hunk or close with it (`liveWhy` below).
+  const [why, setWhy] = useState<WhyTarget | null>(null);
+  // Commit history (the toolbar's history icon; it left the navigator).
+  const [showHistory, setShowHistory] = useState(false);
 
   // Test runner state — the command lives behind a compact popover so the
   // toolbar stays a single tidy row (it used to host an always-on input).
@@ -216,6 +232,26 @@ export function ReviewCanvas({
   // diff string actually changes, not on every unrelated re-render.
   const diffFiles = useMemo(() => parseFullDiff(gitDiff), [gitDiff]);
 
+  // Which diff is on screen: a source switch or another turn is a different
+  // diff (DiffView remounts on it), and so is another workspace. This turn
+  // (#1152) is `turnView`.
+  const turnView = source === "turn" && turn !== null;
+  const diffKey = turnView && turn ? `turn-${turn.threadId}-${turn.messageId}` : source;
+  const whyScope = `${workspaceId}\u0000${diffKey}`;
+  // The drawer as it stands in the diff on screen. Its hunk can leave (Accept,
+  // Reject, an agent edit), its file can leave, the view can turn to the
+  // editor or another diff: the drawer goes with it, and Escape is free again.
+  // A hunk that only moved (one above it was accepted) keeps its drawer.
+  const liveWhy = useMemo(
+    () => (viewMode === "diff" ? resolveWhy(why, whyScope, diffFiles) : null),
+    [why, whyScope, diffFiles, viewMode],
+  );
+  // Drop a drawer that no longer resolves, so it never comes back unasked
+  // (the same hunk returning, or another taking its index). Follow a move.
+  useEffect(() => {
+    if (why && liveWhy !== why) setWhy(liveWhy);
+  }, [why, liveWhy]);
+
   // Load file edits for this workspace
   useEffect(() => {
     if (!workspaceId) return;
@@ -241,7 +277,7 @@ export function ReviewCanvas({
       // drawer owns Escape while open, so leave it alone here. `active` gates
       // it for the same reason as ⌥⌘M — this canvas stays mounted under
       // ModeOverlay, and Escape from TALK must not reach invisible drawers.
-      if (!active || e.key !== "Escape" || whyFile) return;
+      if (!active || e.key !== "Escape" || liveWhy) return;
       if (moreOpen) { closeMore(); return; }
       if (testsOpen) { setTestsOpen(false); return; }
       if (aiOpen) { setAiOpen(false); return; }
@@ -249,7 +285,7 @@ export function ReviewCanvas({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, whyFile, moreOpen, testsOpen, aiOpen, closeMore]);
+  }, [active, liveWhy, moreOpen, testsOpen, aiOpen, closeMore]);
 
   // Auto-clear the reject-undo bar after 6s — but keep the error message
   // visible until the user dismisses it (don't let a failed undo vanish).
@@ -264,8 +300,8 @@ export function ReviewCanvas({
   // disagree with a missing toggle.
   const readOnly = source === "committed";
   // This turn (#1152): a record of what the turn did. Nothing to stage; `x`
-  // reverts a hunk in the working tree, only while it still applies.
-  const turnView = source === "turn" && turn !== null;
+  // reverts a hunk in the working tree, only while it still applies
+  // (`turnView`, above).
   const fileCount = readOnly || turnView ? diffFiles.length : gitStatus?.changedFiles.length ?? 0;
   useEffect(() => {
     if (fileCount === 0) setAiOpen(false);
@@ -399,7 +435,7 @@ export function ReviewCanvas({
         pushToast({
           level: "info",
           title: "This hunk can't be reverted with whitespace ignored.",
-          body: "Turn off ±WS and try again. The files were left as they are.",
+          body: "Turn off Ignore whitespace and try again. The files were left as they are.",
         });
       } else {
         pushToast({ level: "error", title: "Couldn't reject hunk", body: String(e) });
@@ -412,81 +448,89 @@ export function ReviewCanvas({
   const turnTitle = turn
     ? `What the turn “${turn.label}” changed · x reverts a hunk in the working tree`
     : "";
-  const workingOn = !readOnly && !turnView;
+
+  // The diff's source (#851, #1152): Working tree, Since base once there are
+  // commits ahead, This turn once a Talk turn was opened here.
+  const sourceOptions: SegmentedOption<ReviewSource>[] = [
+    {
+      value: "working",
+      label: "Working tree",
+      title:
+        workingCount > 0
+          ? `Uncommitted changes · ${workingCount} file${workingCount === 1 ? "" : "s"}`
+          : "Uncommitted changes · the working tree is clean",
+    },
+  ];
+  if (commitsAhead > 0) {
+    sourceOptions.push({
+      value: "committed",
+      // The toolbar's first rung (≤ 600px, `.octo-reviewbar`): the commit
+      // count sheds, "Since base" is the floor; the count stays in the
+      // accessible name and the lock's tooltip.
+      label: (
+        <>
+          Since base
+          <span className="octo-demote octo-demote-source-count" data-testid="review-source-count">
+            {`\u00a0· ${commitCount(commitsAhead)}`}
+          </span>
+        </>
+      ),
+      ariaLabel: sinceBaseLabel(commitsAhead),
+      title: sinceTitle,
+    });
+  }
+  if (turn !== null) {
+    sourceOptions.push({ value: "turn", label: "This turn", title: turnTitle, tour: tourId("review-diff-turn") });
+  }
+  const shownSource: ReviewSource = readOnly ? "committed" : turnView ? "turn" : "working";
+
+  // While the working diff is still on its way for this workspace (a switch,
+  // the first read on entering Review), or git couldn't read it.
+  const diffStatus: "loading" | "error" | undefined =
+    source !== "working"
+      ? undefined
+      : diffError
+        ? "error"
+        : diffWorkspaceId !== undefined && diffWorkspaceId !== workspaceId
+          ? "loading"
+          : undefined;
+
+  const sbs = readingMode === "sbs";
 
   return (
     // `isolate` keeps the toolbar's z-index local to this canvas, so it never
-    // competes with the ContextHeader (`.octo-header`) and its popovers.
+    // competes with the window bar (`.octo-bar`) and its popovers.
     <div className="isolate flex h-full min-h-0 flex-col overflow-hidden">
       {/* ── Toolbar ───────────────────────────────────────────────
-          One tidy row that never wraps: every control is shrink-0 +
-          whitespace-nowrap, and seldom-needed bits (the test command)
-          live behind a compact popover instead of an always-on field.
-          On a narrow canvas the secondary toggles shed into "More"
-          (`.octo-reviewbar` ladder) so AI and Accept all stay whole. */}
-      <header ref={toolbarRef} className="octo-reviewbar flex h-11 shrink-0 items-center gap-2 border-b border-octo-hairline bg-octo-panel px-3">
-        {/* Source — Working tree / Since base (#851) / This turn (#1152).
-            Since base only once the workspace has commits ahead of its base
-            (read-only); This turn only once a Talk turn was opened here. */}
+          One row on the canvas's ground that never wraps: every control is
+          shrink-0 + whitespace-nowrap, and seldom-needed bits (the test
+          command) live behind a compact popover. On a narrow canvas the
+          secondary icons shed into "More" (`.octo-reviewbar` ladder) so the
+          review pass and Accept all stay whole. */}
+      <header ref={toolbarRef} className="octo-reviewbar mb-2.5 flex h-8 shrink-0 items-center gap-2">
+        {/* View — Diff / Editor */}
+        <SegmentedControl<ReviewViewMode>
+          size="sm"
+          ariaLabel="View"
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: "diff", label: "Diff", ariaLabel: "Diff view", title: "The diff, hunk by hunk" },
+            { value: "editor", label: "Editor", ariaLabel: "Editor view", title: "The files, in the editor" },
+          ]}
+        />
+
+        {/* Source — Working tree / Since base (#851) / This turn (#1152). */}
         {viewMode === "diff" && (commitsAhead > 0 || turn !== null) && (
-          <div className="octo-fade-in flex min-w-0 items-center gap-2">
-            <div
-              role="group"
-              aria-label="Diff source"
-              data-tour="review-diff-source"
-              className="flex shrink-0 items-center overflow-hidden rounded-md border border-octo-hairline"
-            >
-              <button
-                onClick={() => onSourceChange?.("working")}
-                aria-pressed={workingOn}
-                title={
-                  workingCount > 0
-                    ? `Uncommitted changes · ${workingCount} file${workingCount === 1 ? "" : "s"}`
-                    : "Uncommitted changes · the working tree is clean"
-                }
-                className={`whitespace-nowrap px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                  workingOn ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                }`}
-                style={workingOn ? { background: "var(--brass-ghost)" } : undefined}
-              >
-                Working tree
-              </button>
-              {commitsAhead > 0 && (
-              <button
-                onClick={() => onSourceChange?.("committed")}
-                aria-pressed={readOnly}
-                // The count sheds on a narrow toolbar; the name keeps it.
-                aria-label={sinceBaseLabel(commitsAhead)}
-                title={sinceTitle}
-                className={`inline-flex items-center whitespace-nowrap border-l border-octo-hairline px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                  readOnly ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                }`}
-                style={readOnly ? { background: "var(--brass-ghost)" } : undefined}
-              >
-                {/* The toolbar's first rung (≤ 600px, `.octo-reviewbar`): the
-                    commit count sheds, "Since base" is the floor; the count
-                    stays in the aria-label and the lock's tooltip. */}
-                Since base
-                <span className="octo-demote octo-demote-source-count" data-testid="review-source-count">
-                  {`\u00a0· ${commitCount(commitsAhead)}`}
-                </span>
-              </button>
-              )}
-              {turn !== null && (
-                <button
-                  onClick={() => onSourceChange?.("turn")}
-                  aria-pressed={turnView}
-                  data-tour="review-diff-turn"
-                  title={turnTitle}
-                  className={`octo-fade-in whitespace-nowrap border-l border-octo-hairline px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                    turnView ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                  }`}
-                  style={turnView ? { background: "var(--brass-ghost)" } : undefined}
-                >
-                  This turn
-                </button>
-              )}
-            </div>
+          <div className="octo-fade-in flex min-w-0 items-center gap-1.5">
+            <SegmentedControl<ReviewSource>
+              size="sm"
+              ariaLabel="Diff source"
+              tour={tourId("review-diff-source")}
+              value={shownSource}
+              onChange={(next) => onSourceChange?.(next)}
+              options={sourceOptions}
+            />
             {readOnly && (
               <span
                 role="img"
@@ -495,143 +539,75 @@ export function ReviewCanvas({
                 title={`Read-only: ${commitCount(commitsAhead)} since ${baseName(base)}, already committed. Accept and Reject act on the working tree.`}
                 className="octo-pop-in flex shrink-0 items-center text-octo-mute"
               >
-                <Lock size={12} aria-hidden />
+                <Lock size={13} aria-hidden />
               </span>
             )}
           </div>
         )}
-        <div className="ml-auto flex items-center gap-2">
-          {/* View toggle — Diff / Editor */}
-          <div className="flex shrink-0 items-center overflow-hidden rounded-md border border-octo-hairline">
-            <button
-              onClick={() => setViewMode("diff")}
-              aria-label="Diff view"
-              className={`flex items-center gap-1 whitespace-nowrap px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                viewMode === "diff" ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-              }`}
-              style={viewMode === "diff" ? { background: "var(--brass-ghost)" } : undefined}
-            >
-              <LayoutList size={12} />
-              Diff
-            </button>
-            <button
-              onClick={() => setViewMode("editor")}
-              aria-label="Editor view"
-              className={`flex items-center gap-1 whitespace-nowrap border-l border-octo-hairline px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                viewMode === "editor" ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-              }`}
-              style={viewMode === "editor" ? { background: "var(--brass-ghost)" } : undefined}
-            >
-              <PenLine size={12} />
-              Editor
-            </button>
-          </div>
 
-          {/* Markdown layout — editor view, .md files only */}
-          {showMdViewControl && (
-            <div
-              role="group"
-              aria-label="Markdown view"
-              className="flex shrink-0 items-center overflow-hidden rounded-md border"
-              style={{ borderColor: "var(--brass-dim)" }}
-            >
-              {MD_VIEWS.map(({ value, Icon, label, title }, i) => (
-                <button
-                  key={value}
-                  onClick={() => setMdView(value)}
-                  aria-label={label}
-                  aria-pressed={mdView === value}
-                  title={title}
-                  className={`flex items-center justify-center px-2 py-1 transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                    i > 0 ? "border-l border-octo-hairline" : ""
-                  } ${mdView === value ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"}`}
-                  style={mdView === value ? { background: "var(--brass-ghost)" } : undefined}
-                >
-                  <Icon size={13} />
-                </button>
-              ))}
-            </div>
-          )}
+        {/* Markdown layout — editor view, .md files only */}
+        {showMdViewControl && (
+          <SegmentedControl<MdView>
+            size="sm"
+            ariaLabel="Markdown view"
+            value={mdView}
+            onChange={setMdView}
+            options={MD_VIEWS.map(({ value, Icon, label, title }) => ({ value, label: "", icon: Icon, ariaLabel: label, title }))}
+          />
+        )}
 
-          {/* Secondary toggles — the rung the narrow toolbar sheds. */}
+        <div className="ml-auto flex items-center gap-1">
+          {/* Secondary icons — the rung the narrow toolbar sheds. */}
           <div className="octo-demote octo-demote-secondary" data-testid="review-toolbar-secondary">
-          {/* Reading mode + whitespace — only meaningful in Diff view.
-              Icon-only with tooltips so the row stays compact. */}
-          {viewMode === "diff" && (
-            <>
-              <div className="flex shrink-0 items-center overflow-hidden rounded-md border border-octo-hairline">
-                <button
-                  onClick={() => setReadingMode("inline")}
-                  aria-label="Inline"
-                  title="Inline diff"
-                  className={`flex items-center justify-center px-2 py-1 transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                    readingMode === "inline" ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                  }`}
-                  style={readingMode === "inline" ? { background: "var(--brass-ghost)" } : undefined}
-                >
-                  <AlignJustify size={13} />
-                </button>
-                <button
-                  onClick={() => setReadingMode("sbs")}
-                  aria-label="Side by side"
-                  title="Side-by-side diff"
-                  className={`flex items-center justify-center border-l border-octo-hairline px-2 py-1 transition-colors focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-octo-brass ${
-                    readingMode === "sbs" ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                  }`}
-                  style={readingMode === "sbs" ? { background: "var(--brass-ghost)" } : undefined}
-                >
-                  <Columns2 size={13} />
-                </button>
-              </div>
-
-              {/* Whitespace toggle */}
+            <span className="flex items-center gap-0.5">
+              {/* Reading layout + whitespace — only meaningful in Diff view. */}
+              {viewMode === "diff" && (
+                <>
+                  <IconAction
+                    icon={Columns2}
+                    label="Side by side"
+                    pressed={sbs}
+                    onClick={() => setReadingMode(sbs ? "inline" : "sbs")}
+                  />
+                  <IconAction
+                    icon={Space}
+                    label="Ignore whitespace"
+                    pressed={ignoreWhitespace}
+                    onClick={() => setIgnoreWhitespace(!ignoreWhitespace)}
+                  />
+                </>
+              )}
+              {/* Test runner — icon button + popover */}
               <button
-                onClick={() => setIgnoreWhitespace(!ignoreWhitespace)}
-                aria-label="Ignore whitespace"
-                title="Hide whitespace-only changes (re-indents, trailing spaces, blank lines)"
-                className={`shrink-0 whitespace-nowrap rounded-md border border-octo-hairline px-2 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:ring-1 focus-visible:ring-octo-brass ${
-                  ignoreWhitespace ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                }`}
-                style={ignoreWhitespace ? { background: "var(--brass-ghost)" } : undefined}
+                type="button"
+                onClick={() => setTestsOpen((v) => !v)}
+                data-tests-trigger
+                aria-label="Tests"
+                aria-expanded={testsOpen}
+                title={testCommand ? `Run tests · ${testCommand}` : "Set a test command"}
+                className={ICON_BUTTON_CLASS}
               >
-                ±WS
+                {testRunning ? <Loader2 size={15} aria-hidden className="animate-spin" /> : <FlaskConical size={15} aria-hidden />}
               </button>
-            </>
-          )}
-
-          {/* Test runner — compact icon button + popover */}
-          <button
-            onClick={() => setTestsOpen((v) => !v)}
-            data-tests-trigger
-            aria-label="Tests"
-            aria-expanded={testsOpen}
-            title={testCommand ? `Run tests · ${testCommand}` : "Set a test command"}
-            className={`flex shrink-0 items-center gap-1 rounded-md border border-octo-border-strong px-2 py-1 transition-colors focus-visible:ring-1 focus-visible:ring-octo-brass ${
-              testsOpen ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-            }`}
-            style={testsOpen ? { background: "var(--brass-ghost)" } : undefined}
-          >
-            {testRunning ? <Loader2 size={13} className="animate-spin" /> : <FlaskConical size={13} />}
-          </button>
+              <IconAction icon={History} label="Commit history" onClick={() => setShowHistory(true)} />
+            </span>
           </div>
 
           {/* More — grows in only once the rung above has shed. */}
           <div className="octo-demote octo-reviewbar-more">
             <button
               ref={moreTriggerRef}
+              type="button"
               onClick={() => setMoreOpen((v) => !v)}
               data-more-trigger
               data-tour="review-toolbar-more"
               aria-label="More view options"
               aria-haspopup="menu"
               aria-expanded={moreOpen}
-              title="Diff layout, whitespace and tests"
-              className={`flex shrink-0 items-center rounded-md border border-octo-border-strong px-2 py-1 transition-colors focus-visible:ring-1 focus-visible:ring-octo-brass ${
-                moreOpen ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-              }`}
-              style={moreOpen ? { background: "var(--brass-ghost)" } : undefined}
+              title="Layout, whitespace, tests and history"
+              className={ICON_BUTTON_CLASS}
             >
-              {testRunning ? <Loader2 size={13} className="animate-spin" /> : <MoreHorizontal size={13} />}
+              {testRunning ? <Loader2 size={15} aria-hidden className="animate-spin" /> : <MoreHorizontal size={15} aria-hidden />}
             </button>
           </div>
 
@@ -641,32 +617,24 @@ export function ReviewCanvas({
               role="menu"
               aria-label="More view options"
               onKeyDown={onMoreKeyDown}
-              className="octo-menu-enter absolute right-3 top-[calc(100%+6px)] z-30 w-56 rounded-md border border-octo-hairline bg-octo-panel py-1 shadow-2xl"
+              className={`octo-menu-enter absolute right-0 top-[calc(100%+6px)] z-30 w-56 rounded-pop border border-octo-hairline p-1 ${LIFTED_GROUND}`}
+              style={{ transformOrigin: "top right" }}
             >
               {viewMode === "diff" && (
                 <>
                   <MoreItem
-                    role="menuitemradio"
-                    checked={readingMode === "inline"}
-                    Icon={AlignJustify}
-                    label="Inline diff"
-                    onSelect={() => { setReadingMode("inline"); closeMore(); }}
+                    role="menuitemcheckbox"
+                    checked={sbs}
+                    label="Side by side"
+                    onSelect={() => { setReadingMode(sbs ? "inline" : "sbs"); closeMore(); }}
                   />
-                  <MoreItem
-                    role="menuitemradio"
-                    checked={readingMode === "sbs"}
-                    Icon={Columns2}
-                    label="Side-by-side diff"
-                    onSelect={() => { setReadingMode("sbs"); closeMore(); }}
-                  />
-                  <div className="my-1 h-px bg-octo-hairline" aria-hidden />
                   <MoreItem
                     role="menuitemcheckbox"
                     checked={ignoreWhitespace}
                     label="Ignore whitespace"
                     onSelect={() => { setIgnoreWhitespace(!ignoreWhitespace); closeMore(); }}
                   />
-                  <div className="my-1 h-px bg-octo-hairline" aria-hidden />
+                  <div className="my-1 h-px bg-octo-hairline-soft" aria-hidden />
                 </>
               )}
               <MoreItem
@@ -675,82 +643,86 @@ export function ReviewCanvas({
                 label={testCommand ? `Tests · ${testCommand}` : "Set a test command"}
                 onSelect={() => { setMoreOpen(false); setTestsOpen(true); }}
               />
+              <MoreItem
+                role="menuitem"
+                Icon={History}
+                label="Commit history"
+                onSelect={() => { setMoreOpen(false); setShowHistory(true); }}
+              />
             </div>
           )}
 
-            {testsOpen && (
-              <div
-                ref={testsPopoverRef}
-                className="octo-menu-enter absolute right-3 top-[calc(100%+6px)] z-30 w-64 rounded-md border border-octo-hairline bg-octo-panel p-2 shadow-2xl"
-              >
-                <div className="mb-1.5 font-mono text-[9px] uppercase tracking-[0.25em] text-octo-mute">
-                  Test command
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    value={testCommand}
-                    onChange={(e) => setTestCommand(e.target.value)}
-                    onBlur={() => void saveTestCommand()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") { void saveTestCommand(); handleRunTests(); setTestsOpen(false); }
-                      if (e.key === "Escape") { e.stopPropagation(); setTestsOpen(false); }
-                    }}
-                    className="min-w-0 flex-1 rounded border border-octo-border-strong bg-octo-onyx px-2 py-1 font-mono text-[11px] text-octo-ivory outline-none focus:border-octo-brass placeholder:font-serif placeholder:not-italic placeholder:text-octo-mute"
-                    placeholder="npm test"
-                    autoFocus
-                  />
-                  <button
-                    onClick={() => { void saveTestCommand(); handleRunTests(); }}
-                    disabled={!testCommand.trim() || testRunning}
-                    aria-label="Run tests"
-                    title="Run tests"
-                    className="flex shrink-0 items-center justify-center rounded px-2 py-1 text-octo-brass transition-colors hover:bg-[var(--brass-ghost)] disabled:opacity-30 focus-visible:ring-1 focus-visible:ring-octo-brass"
-                    style={{ border: "1px solid var(--brass-dim)" }}
-                  >
-                    {testRunning ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
-                  </button>
-                </div>
+          {testsOpen && (
+            <div
+              ref={testsPopoverRef}
+              role="dialog"
+              aria-label="Test command"
+              className={`octo-menu-enter absolute right-0 top-[calc(100%+6px)] z-30 w-72 rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
+              style={{ transformOrigin: "top right" }}
+            >
+              <p className="octo-label m-0 mb-2 leading-none">Test command</p>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={testCommand}
+                  onChange={(e) => setTestCommand(e.target.value)}
+                  onBlur={() => void saveTestCommand()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") { void saveTestCommand(); handleRunTests(); setTestsOpen(false); }
+                    if (e.key === "Escape") { e.stopPropagation(); setTestsOpen(false); }
+                  }}
+                  aria-label="Test command"
+                  className="h-7 min-w-0 flex-1 rounded-control border border-octo-border-strong bg-octo-onyx px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors focus:border-octo-brass placeholder:text-octo-mute"
+                  placeholder="npm test"
+                  autoFocus
+                />
+                <Button
+                  variant="ghost"
+                  icon={Play}
+                  onClick={() => { void saveTestCommand(); handleRunTests(); }}
+                  disabledReason={testRunning ? "The tests are running" : !testCommand.trim() ? "Type a test command first" : null}
+                  aria-label="Run tests"
+                  title="Run tests"
+                >
+                  Run
+                </Button>
               </div>
-            )}
+            </div>
+          )}
 
-          {/* AI review + Accept all — diff view, with changes to act on */}
+          {/* The review pass + Accept all — diff view, with changes to act on */}
           {viewMode === "diff" && fileCount > 0 && (
             <>
               <button
+                type="button"
                 onClick={() => setAiOpen((v) => !v)}
                 data-tour="review-ai-pass"
-                aria-label="Review with AI"
+                aria-label="Review this change with a model"
                 aria-pressed={aiOpen}
-                title="Review this change with AI"
-                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-octo-border-strong px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.15em] transition-colors focus-visible:ring-1 focus-visible:ring-octo-brass ${
-                  aiOpen ? "text-octo-brass" : "text-octo-mute hover:text-octo-sage"
-                }`}
-                style={aiOpen ? { background: "var(--brass-ghost)" } : undefined}
+                title={
+                  aiFindingCount != null && aiFindingCount > 0
+                    ? `Review this change with a model · ${aiFindingCount} finding${aiFindingCount === 1 ? "" : "s"}`
+                    : "Review this change with a model"
+                }
+                className={`${ICON_BUTTON_CLASS} ${aiFindingCount != null && aiFindingCount > 0 ? "w-auto gap-1 px-1.5" : ""}`}
               >
-                <Sparkles size={12} />
-                AI
+                <ScanSearch size={15} aria-hidden />
                 {aiFindingCount != null && aiFindingCount > 0 && (
-                  <span className="rounded-full bg-octo-hairline px-1 text-[9px] octo-tabular">
-                    {aiFindingCount}
-                  </span>
+                  <span className="font-mono text-[11px] octo-tabular">{aiFindingCount}</span>
                 )}
               </button>
 
               {!readOnly && !turnView && (
-              <button
-                onClick={handleAcceptAll}
-                data-tour="review-accept-all"
-                aria-label="Accept all changes"
-                className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-octo-brass transition-colors focus-visible:ring-1 focus-visible:ring-octo-brass"
-                style={{
-                  background: "var(--brass-ghost)",
-                  border: "1px solid var(--brass-dim)",
-                }}
-                title="Stages every change. Commit from the left panel."
-              >
-                <CheckSquare size={12} />
-                Accept all
-              </button>
+                <Button
+                  variant="raised"
+                  icon={Check}
+                  onClick={handleAcceptAll}
+                  tour={tourId("review-accept-all")}
+                  aria-label="Accept all changes"
+                  title="Stage every change. Commit from the navigator."
+                  className="ml-1"
+                >
+                  Accept all
+                </Button>
               )}
             </>
           )}
@@ -764,7 +736,7 @@ export function ReviewCanvas({
           <DiffView
             // A source switch is a different diff: its viewed/collapsed marks
             // and focus start fresh rather than reading as "changed since viewed".
-            key={turnView && turn ? `turn-${turn.threadId}-${turn.messageId}` : source}
+            key={diffKey}
             active={active}
             files={diffFiles}
             workspacePath={workspacePath}
@@ -776,18 +748,34 @@ export function ReviewCanvas({
             // clean; a turn's side, only until something changes after it.
             diskContext={turnView ? false : !readOnly || workingCount === 0}
             empty={{ source, commitsAhead, base, workingCount, ignoreWhitespace, turnRead: turnView ? turnRead : null }}
+            status={diffStatus}
+            onRetry={onRetryDiff}
             onShowCommitted={() => onSourceChange?.("committed")}
             stagedCount={
               gitStatus?.changedFiles.filter((f) => f.staged).length ?? 0
             }
             onAccept={accept}
             onReject={reject}
-            onWhy={(filePath) => {
+            onWhy={(filePath, hunkIdx) => {
+              // A second Why? on the same hunk folds the drawer away.
+              if (liveWhy && liveWhy.filePath === filePath && liveWhy.hunkIdx === hunkIdx) {
+                setWhy(null);
+                return;
+              }
+              const hunk = diffFiles.find((f) => f.filePath === filePath)?.hunks[hunkIdx];
+              if (!hunk) return;
               // Refresh the edit→message links each time so the drawer reflects
               // edits the agent made after this canvas mounted (not a stale snapshot).
               ipc.listFileEdits(workspaceId).then(setFileEdits).catch(() => {});
-              setWhyFile(filePath);
+              setWhy({ filePath, hunkIdx, fingerprint: hunkFingerprint(hunk), scope: whyScope });
             }}
+            why={
+              liveWhy && {
+                filePath: liveWhy.filePath,
+                hunkIdx: liveWhy.hunkIdx,
+                drawer: <WhyDrawer filePath={liveWhy.filePath} fileEdits={fileEdits} onClose={() => setWhy(null)} />,
+              }
+            }
             onOpen={(filePath, line) => onOpenFileAtLine?.(filePath, line)}
             onViewedChange={onViewedChange}
             onFocusCommit={onFocusCommit}
@@ -800,13 +788,13 @@ export function ReviewCanvas({
           <div className="absolute inset-0 flex flex-col">{children}</div>
         )}
 
-        {/* AI review drawer — slides over the right of the diff. Clicking a
-            finding scrolls + flashes its line in the diff behind it; Edit opens
-            the file in the editor at the line. */}
+        {/* The review pass — a card that slides over the right of the diff.
+            Clicking a finding scrolls + flashes its line in the diff behind
+            it; Edit opens the file in the editor at the line. */}
         {viewMode === "diff" && aiOpen && (
           <aside
-            className="octo-fade-in absolute inset-y-0 right-0 z-20 flex w-[340px] flex-col border-l border-octo-hairline bg-octo-panel shadow-2xl"
-            aria-label="AI review"
+            className={`octo-fade-in absolute inset-y-0 right-0 z-20 flex w-[340px] max-w-full flex-col overflow-hidden rounded-card border border-octo-hairline ${LIFTED_GROUND}`}
+            aria-label="Review pass"
           >
             <AiReviewPanel
               embedded
@@ -820,24 +808,19 @@ export function ReviewCanvas({
         )}
       </div>
 
-      {/* ── Why? drawer (agent origin) ───────────────────────────── */}
-      {whyFile && (
-        <WhyDrawer
-          filePath={whyFile}
-          fileEdits={fileEdits}
-          onClose={() => setWhyFile(null)}
-        />
-      )}
-
-      {/* ── Reject-undo bar ──────────────────────────────────────── */}
+      {/* ── Reject-undo card ─────────────────────────────────────── */}
       {undo && (
-        <div className="octo-rise-in flex items-center gap-3 border-t border-octo-hairline bg-octo-panel px-4 py-2 font-mono text-[11px] text-octo-sage">
+        <div
+          role="status"
+          className="octo-rise-in mt-2 flex shrink-0 items-center gap-3 rounded-card border border-octo-hairline-soft bg-octo-panel py-1.5 pl-3.5 pr-1.5 text-[12.5px] text-octo-sage shadow-[var(--lift-soft)]"
+        >
           {undo.error ? (
-            <span className="text-octo-rouge">Couldn&apos;t undo automatically — the file changed since the hunk was rejected.</span>
+            <span className="text-octo-rouge">Couldn&apos;t undo automatically: the file changed since the hunk was rejected.</span>
           ) : (
             <>
               <span>{turnView ? "Hunk reverted in the working tree." : "Hunk rejected."}</span>
-              <button
+              <Button
+                variant="ghost"
                 onClick={async () => {
                   try {
                     await ipc.applyHunk(workspacePath, undo.rawText);
@@ -848,28 +831,28 @@ export function ReviewCanvas({
                     setUndo((u) => (u ? { ...u, error: true } : null));
                   }
                 }}
-                className="rounded px-2 py-0.5 text-octo-brass focus-visible:ring-1 focus-visible:ring-octo-brass"
-                style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
               >
                 Undo
-              </button>
+              </Button>
             </>
           )}
-          <button
-            onClick={() => setUndo(null)}
-            aria-label="Dismiss"
-            className="ml-auto text-octo-mute hover:text-octo-sage focus-visible:ring-1 focus-visible:ring-octo-brass"
-          >
-            ✕
-          </button>
+          <IconAction icon={X} label="Dismiss" onClick={() => setUndo(null)} className="ml-auto" />
         </div>
       )}
 
-      {/* ── Test result drawer ───────────────────────────────────── */}
+      {/* ── Test result card ─────────────────────────────────────── */}
       {testResult && (
-        <div className="shrink-0">
+        <div className="mt-2 shrink-0">
           <TestDrawer result={testResult} onClose={() => setTestResult(null)} />
         </div>
+      )}
+
+      {showHistory && (
+        <HistoryModal
+          projectPath={workspacePath}
+          onClose={() => setShowHistory(false)}
+          onRepoChanged={() => onDiffChange?.()}
+        />
       )}
     </div>
   );
@@ -897,12 +880,14 @@ function MoreItem({
       aria-checked={role === "menuitem" ? undefined : !!checked}
       onClick={onSelect}
       title={label}
-      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] transition-colors hover:bg-[var(--brass-ghost)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-octo-brass ${
-        checked ? "text-octo-brass" : "text-octo-sage hover:text-octo-ivory"
-      }`}
+      className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-[12.5px] text-octo-ivory transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 focus-visible:bg-octo-panel-2 focus-visible:outline-[1.5px] focus-visible:outline-offset-[-1.5px] focus-visible:outline-octo-brass"
     >
       <span className="flex w-3.5 shrink-0 justify-center">
-        {Icon ? <Icon size={13} /> : checked ? <Check size={13} /> : null}
+        {Icon ? (
+          <Icon size={14} aria-hidden className="text-octo-mute" />
+        ) : (
+          <Check size={14} aria-hidden className={`text-octo-brass ${checked ? "visible" : "invisible"}`} />
+        )}
       </span>
       <span className="min-w-0 truncate">{label}</span>
     </button>
@@ -915,6 +900,32 @@ interface WhyDrawerProps {
   filePath: string;
   fileEdits: FileEdit[];
   onClose: () => void;
+}
+
+/** The hunk a Why? was asked on: its file, its index then, its content, and
+ *  the diff it was asked in (workspace and source). */
+interface WhyTarget {
+  filePath: string;
+  hunkIdx: number;
+  fingerprint: string;
+  scope: string;
+}
+
+/** Where the Why? drawer stands in the diff on screen: `why` itself while its
+ *  hunk is still at its index, the same target at the hunk's new index if it
+ *  moved, or null once the hunk, its file or its diff is gone. */
+export function resolveWhy(
+  why: WhyTarget | null,
+  scope: string,
+  files: DiffFile[],
+): WhyTarget | null {
+  if (!why || why.scope !== scope) return null;
+  const file = files.find((f) => f.filePath === why.filePath);
+  if (!file) return null;
+  const at = file.hunks[why.hunkIdx];
+  if (at && hunkFingerprint(at) === why.fingerprint) return why;
+  const moved = file.hunks.findIndex((h) => hunkFingerprint(h) === why.fingerprint);
+  return moved < 0 ? null : { ...why, hunkIdx: moved };
 }
 
 function WhyDrawer({ filePath, fileEdits, onClose }: WhyDrawerProps) {
@@ -972,51 +983,37 @@ function WhyDrawer({ filePath, fileEdits, onClose }: WhyDrawerProps) {
   }, [filePath, fileEdits]);
 
   return (
-    <div className="octo-fade-in shrink-0 border-t border-octo-hairline bg-octo-onyx/60 px-4 py-3">
-      <div className="mb-2 flex items-center justify-between">
-        <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-octo-brass">
-          Agent origin
-        </span>
-        <button
-          onClick={onClose}
-          aria-label="Close"
-          className="flex h-6 w-6 items-center justify-center rounded text-octo-mute transition-colors hover:bg-octo-panel-2 hover:text-octo-sage focus-visible:ring-1 focus-visible:ring-octo-brass"
-        >
-          <X size={14} />
-        </button>
+    // Under the hunk's header (spec §3.10): the turn that wrote the change,
+    // then what it said. Esc or the close button folds it away.
+    <div
+      role="region"
+      aria-label="Agent origin"
+      data-testid="review-why-drawer"
+      className="octo-fade-in border-b border-octo-hairline-soft bg-octo-panel px-3 py-2.5 text-[12.5px] leading-[1.5] text-octo-sage"
+    >
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          {loading && <p className="m-0 text-octo-mute">Looking up the agent turn…</p>}
+          {error && <p className="m-0">{error}</p>}
+          {message && (
+            <>
+              <p className="m-0 font-semibold text-octo-ivory">
+                {[
+                  message.role === "assistant" ? "Agent turn" : message.role === "user" ? "Your message" : message.role,
+                  new Date(message.createdAt).toLocaleTimeString(),
+                  message.model,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              <p className="octo-selectable m-0 mt-0.5 max-h-32 overflow-y-auto whitespace-pre-wrap text-octo-sage">
+                {message.content.length > 800 ? message.content.slice(0, 800) + "…" : message.content}
+              </p>
+            </>
+          )}
+        </div>
+        <IconAction icon={X} label="Close (Esc)" onClick={onClose} />
       </div>
-      <div className="mb-1.5 font-mono text-[10px] text-octo-mute">{filePath}</div>
-      {loading && (
-        <div className="flex items-center gap-2 text-[11px] text-octo-sage">
-          <Loader2 size={12} className="animate-spin" />
-          Looking up agent message…
-        </div>
-      )}
-      {error && (
-        <p className="font-serif text-[12px] leading-[1.5] text-octo-sage">
-          {error}
-        </p>
-      )}
-      {message && (
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.18em] text-octo-mute">
-            <span className="text-octo-brass">{message.role}</span>
-            <span>·</span>
-            <span>{new Date(message.createdAt).toLocaleTimeString()}</span>
-            {message.model && (
-              <>
-                <span>·</span>
-                <span>{message.model}</span>
-              </>
-            )}
-          </div>
-          <p className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[12px] leading-[1.55] text-octo-ivory">
-            {message.content.length > 800
-              ? message.content.slice(0, 800) + "…"
-              : message.content}
-          </p>
-        </div>
-      )}
     </div>
   );
 }

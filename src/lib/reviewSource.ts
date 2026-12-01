@@ -60,3 +60,18 @@ export function isDiffTruncated(diff: string): boolean {
 export function baseName(base: string | null | undefined): string {
   return base && base.trim() ? base : "the base branch";
 }
+
+/**
+ * What Review's error state becomes once a git read for the canvas threw:
+ * the error, or `undefined` to leave the state alone. A cancelled read
+ * belongs to a workspace or a mode no longer on screen (the switch already
+ * cleared the error), so its failure must not land on the new one; outside
+ * Review nothing reads the diff, so there is nothing to report.
+ */
+export function reviewErrorAfterThrow(
+  e: unknown,
+  read: { cancelled: boolean; review: boolean },
+): string | undefined {
+  if (read.cancelled || !read.review) return undefined;
+  return String(e);
+}

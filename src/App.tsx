@@ -130,7 +130,7 @@ import { useCompanionFold } from "./hooks/useCompanionFold";
 import { useFoldSettle } from "./hooks/useFoldSettle";
 import { NAVIGATE_EVENT, type NavigateDetail } from "./lib/tour/surfaces";
 import { diffStat, modeMetaLabel, reviewTailParts, runTailState } from "./lib/modeMeta";
-import { diffFileCount, isDiffTruncated, resolveReviewSource } from "./lib/reviewSource";
+import { diffFileCount, isDiffTruncated, resolveReviewSource, reviewErrorAfterThrow } from "./lib/reviewSource";
 import {
   gitStatusSig,
   NO_CHANGE_STATS,
@@ -570,6 +570,11 @@ function App() {
   // Review's open comment draft wait instead of being read against another
   // workspace's diff (#1051).
   const [gitDiffWs, setGitDiffWs] = useState<string | null>(null);
+  // Review's working diff couldn't be read (git failed or timed out), and a
+  // way to read it again (#1352: the canvas says so instead of "nothing to
+  // review"). Bumping the nonce re-runs the refresh effect at once.
+  const [reviewDiffError, setReviewDiffError] = useState<string | null>(null);
+  const [reviewRetry, setReviewRetry] = useState(0);
   // Lines added and removed per uncommitted file, for Run's Companion
   // (Changes). Counted from the working diff the poll below reads while that
   // panel is open in Run; the diff itself is not kept, so the Review canvas
@@ -967,6 +972,7 @@ function App() {
     setGitStatus(null);
     setGitDiff("");
     setGitDiffWs(null);
+    setReviewDiffError(null);
     setRunChangeStats(NO_CHANGE_STATS);
     setRunAhead(null);
     setReviewAnswers(null);
@@ -1010,9 +1016,15 @@ function App() {
         // skip the (non-trivial) diff build in talk/run. Entering review
         // re-runs this effect (activeMode is a dep), fetching the diff then.
         const needDiff = activeMode === "review";
+        let diffFailed: string | null = null;
         const [s, d, reviewCommitted] = await Promise.all([
           ipc.getGitStatus(path),
-          needDiff ? ipc.getGitDiff(path, ignoreWs).catch(() => "") : Promise.resolve(""),
+          needDiff
+            ? ipc.getGitDiff(path, ignoreWs).catch((e: unknown) => {
+                diffFailed = String(e);
+                return "";
+              })
+            : Promise.resolve(""),
           // Review's "Since base" view (#851): what the workspace committed.
           needDiff && ws ? ipc.getCommittedDiff(ws.id, ignoreWs).catch(() => null) : Promise.resolve(undefined),
         ]);
@@ -1063,8 +1075,14 @@ function App() {
           setGitDiff(d);
         }
         setGitDiffWs(needDiff ? ws?.id ?? null : null);
-      } catch {
-        /* non-fatal */
+        setReviewDiffError(needDiff ? diffFailed : null);
+      } catch (e) {
+        // Non-fatal; Review says it couldn't read the worktree (a path that
+        // isn't a git repository, git timing out) rather than "nothing to review".
+        // A read the switch cancelled failed for the previous workspace: its
+        // error never reaches the new one.
+        const shown = reviewErrorAfterThrow(e, { cancelled, review: activeMode === "review" });
+        if (shown !== undefined) setReviewDiffError(shown);
       } finally {
         inFlight = false;
       }
@@ -1088,7 +1106,8 @@ function App() {
       if (id) clearInterval(id);
       window.removeEventListener("focus", onFocus);
     };
-  }, [activeWorkspaceId, workspaces, project, activeMode, ignoreWs, companionCollapsed]);
+    // `reviewRetry` is here so Review's "Read it again" re-runs this at once.
+  }, [activeWorkspaceId, workspaces, project, activeMode, ignoreWs, companionCollapsed, reviewRetry]);
 
   // ── Open-PR fetch ──
   // Fetch once per workspace switch and then every 60s. GitHub's
@@ -2752,11 +2771,12 @@ function App() {
                 </ErrorBoundary>
               </ModeOverlay>
 
-              {/* Review panel — only meaningful with an active workspace. */}
+              {/* Review panel — only meaningful with an active workspace. The
+                  navigator and the canvas sit 12px apart on the ground (#1352). */}
               <ModeOverlay active={!!activeWorkspace && activeMode === "review"}>
                 <ErrorBoundary surface="Review" resetKey={activeWorkspaceId}>
                 {activeWorkspace && (
-                  <div className="flex h-full min-h-0">
+                  <div className="flex h-full min-h-0 gap-3">
                     {/* Left: unified, collapsible Changes + Files navigator */}
                     <ReviewSidebar
                       changedCount={gitStatus?.changedFiles.length ?? 0}
@@ -2842,6 +2862,13 @@ function App() {
                         }}
                         initialTestCommand={activeWorkspace.testCommand ?? null}
                         onFocusCommit={() => focusCommitFn.current?.()}
+                        diffError={reviewDiffError}
+                        onRetryDiff={() => {
+                          // Reading again shows the loading card until it lands.
+                          setReviewDiffError(null);
+                          setGitDiffWs(null);
+                          setReviewRetry((n) => n + 1);
+                        }}
                       >
                         {/* Editor mode content */}
                         <EditorTabs workspaceId={activeWorkspaceId!} />
