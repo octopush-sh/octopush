@@ -26,6 +26,14 @@ interface Props {
  *   live in `TerminalHost` and are drawn over the panes' slots, rounding the
  *   card's bottom corners where they reach them (`paneCorners`).
  *
+ * The card itself has no entrance animation. A filled `.octo-fade-in` (or
+ * any entrance that keeps its opacity or transform) would make the card a
+ * stacking context, and the pane dividers' `z-10` would then rank inside it,
+ * under the `TerminalHost` frames, which paint in a later layer: their ±3px
+ * grip and its washes would be lost over the terminals, leaving a 1px target.
+ * The head fades in; the panes enter on their own (the frames fade, the
+ * captions rise).
+ *
  * There is no prompt line under the terminal (owner, 2026-11-30): a PTY has
  * its own input. Offline, one line above the card says what still works
  * (spec §4.2): sessions on this Mac do; agent CLIs can't reach their models.
@@ -49,11 +57,11 @@ export function RunCard({ workspaceId, onOpenSwitcher, onOpenBeside }: Props) {
       aria-label="Run"
       data-testid="run-card"
       data-tour={tourId("run-card")}
-      className="octo-fade-in flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-card border border-octo-border bg-octo-terminal-bg shadow-[var(--lift-soft)]"
+      className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-card border border-octo-border bg-octo-terminal-bg shadow-[var(--lift-soft)]"
     >
       <div
         data-testid="run-card-head"
-        className="flex h-[38px] shrink-0 items-center border-b border-octo-hairline-soft bg-octo-panel pl-2 pr-1.5"
+        className="octo-fade-in flex h-[38px] shrink-0 items-center border-b border-octo-hairline-soft bg-octo-panel pl-2 pr-1.5"
       >
         <SessionLine workspaceId={workspaceId} onOpenSwitcher={onOpenSwitcher} />
       </div>

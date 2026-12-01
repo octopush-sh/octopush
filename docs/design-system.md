@@ -1109,6 +1109,15 @@ is where you act, the Companion says what surrounds it (principle 1).
   (`paneCorners`: the card's bottom corners, `calc(var(--radius-card) - 1px)`,
   on the panes that reach them), and the host rounds the frame. Any new
   surface that hosts slots in a rounded card does the same.
+- **No entrance on the card itself.** A filled entrance (`.octo-fade-in`,
+  `.octo-pop-in`: anything that keeps its opacity or transform) makes an
+  element a stacking context, the rail's trap (see "A dragged block is a
+  lifted surface"). On the card, it would rank the pane dividers' `z-10`
+  inside the card, under the `TerminalHost` frames, so their ±3px grip and
+  its washes would be lost over the terminals, leaving a 1px target. The
+  head fades in; the panes enter on their own (the frames fade, the
+  captions rise). `RunCard.test.tsx` holds the dividers' ancestors free of
+  filled entrances.
 - **No prompt line under the terminal** (owner, 2026-11-30): a PTY has its
   own input.
 - **States.** *Empty:* the idle Octo, a serif headline, one sans line, an ink
