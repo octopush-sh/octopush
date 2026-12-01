@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, type LucideIcon } from "lucide-react";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { FOCUS_RING } from "../controls/Button";
@@ -62,6 +62,23 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
   const wrap = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const popId = useId();
+  const pop = useRef<HTMLDivElement>(null);
+  // The popover rises above the fact, aligned to its left edge; where that
+  // would run past the right edge of what clips it (a narrow canvas, the
+  // window), it slides left just enough to fit, never past the left edge.
+  const [shift, setShift] = useState(0);
+  useLayoutEffect(() => {
+    if (!open) {
+      setShift(0);
+      return;
+    }
+    const el = pop.current;
+    if (!el) return;
+    const box = el.getBoundingClientRect();
+    const clip = clipBox(el);
+    const over = box.right - (clip.right - CLIP_GAP);
+    if (over > 0) setShift(-Math.min(over, Math.max(0, box.left - (clip.left + CLIP_GAP))));
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -152,11 +169,12 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
       </button>
       {open && (
         <div
+          ref={pop}
           id={popId}
           role="dialog"
           aria-label={popLabel}
           className={`octo-menu-enter absolute bottom-full left-0 z-30 mb-2 ${wide ? "w-[340px]" : "w-[292px]"} max-w-[84vw] rounded-pop border border-octo-hairline p-3 ${LIFTED_GROUND}`}
-          style={{ transformOrigin: "bottom left" }}
+          style={{ transformOrigin: shift ? "bottom center" : "bottom left", left: shift || undefined }}
         >
           <p className="octo-label m-0 mb-2 leading-none">{popLabel}</p>
           {children}
@@ -164,4 +182,20 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
       )}
     </div>
   );
+}
+
+/** The room a popover keeps from the edge that clips it. */
+const CLIP_GAP = 8;
+
+/** The sides of the nearest ancestor that clips `el` sideways (a scrolling
+ *  canvas), else the window's. */
+function clipBox(el: HTMLElement): { left: number; right: number } {
+  for (let at = el.parentElement; at; at = at.parentElement) {
+    const x = getComputedStyle(at).overflowX;
+    if (x !== "visible" && x !== "") {
+      const r = at.getBoundingClientRect();
+      return { left: r.left, right: r.right };
+    }
+  }
+  return { left: 0, right: window.innerWidth };
 }
