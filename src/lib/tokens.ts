@@ -20,11 +20,11 @@ export const tokens = {
   // The surface ladder (owner, 2026-12-01): atelier's answers, derived per
   // theme by themeStore.deriveSurfaceLadder. Chrome is `bg` and the card is
   // `panel`; the well, the Companion and a card's head sit on the line
-  // between them (the well half a step deeper than the chrome on onyx).
+  // between them (the well a step deeper than the chrome on onyx).
   chrome: "#0c0a08",
-  companion: "#0a0907",
-  well: "#080706",
-  cardHead: "#0d0b09",
+  companion: "#080706",
+  well: "#040303",
+  cardHead: "#0a0907",
   card: "#14110d",
   cardEdge: "rgba(244, 236, 219, 0.065)",
 

@@ -55,10 +55,12 @@ const steps = (t: ThemeConfig) => {
 };
 
 /** The quietest step in the owner's reference (its well to its card head) is
- *  0.74 L*; every neighbouring step of ours is at least that perceptible. */
+ *  0.74 L*; every neighbouring step of ours is at least that perceptible,
+ *  the Companion's two included. */
 const MIN_STEP_L = 0.7;
-/** And none is loud: the reference's chrome-to-well, its largest, is 3.2. */
-const MAX_STEP_L = 5;
+/** And none is loud: the largest, a dark theme's head-to-card, stays under 6
+ *  (the reference's own largest, chrome to well, is 3.2 on paper). */
+const MAX_STEP_L = 6;
 
 describe("the surface ladder (owner, 2026-12-01)", () => {
   it("reads all eight built-in themes", () => {
@@ -71,14 +73,14 @@ describe("the surface ladder (owner, 2026-12-01)", () => {
     // The table in design-system.md §1.3 and the spec's §2.4.
     const want: Record<string, [string, string, string, string, string]> = {
       //                  chrome     companion  well       card-head  card
-      atelier: ["#0c0a08", "#0a0907", "#080706", "#0d0b09", "#14110d"],
+      atelier: ["#0c0a08", "#080706", "#040303", "#0a0907", "#14110d"],
       vellum: ["#f2efe9", "#f6f4f0", "#faf9f6", "#fcfbfa", "#ffffff"],
-      mossbank: ["#0a120c", "#08100a", "#060e08", "#0b130d", "#121b14"],
-      "porcelain-indigo": ["#0a0e1c", "#080c17", "#060912", "#0b0f1e", "#121830"],
-      ember: ["#100806", "#0e0705", "#0b0504", "#110906", "#1a0e0a"],
-      dark: ["#0a0a0b", "#090909", "#070707", "#0b0b0c", "#101013"],
-      midnight: ["#0d1117", "#0b0f15", "#090c12", "#0e1218", "#161b22"],
-      "solarized-dark": ["#002b36", "#002933", "#002630", "#032c37", "#073642"],
+      mossbank: ["#0a120c", "#060e08", "#020904", "#08100a", "#121b14"],
+      "porcelain-indigo": ["#0a0e1c", "#060912", "#020408", "#080c18", "#121830"],
+      ember: ["#100806", "#0b0504", "#060202", "#0e0705", "#1a0e0a"],
+      dark: ["#0a0a0b", "#070707", "#040403", "#090909", "#101013"],
+      midnight: ["#0d1117", "#090c12", "#04070c", "#0b0f15", "#161b22"],
+      "solarized-dark": ["#002b36", "#002630", "#00202a", "#032934", "#073642"],
     };
     for (const t of THEMES) {
       const s = steps(t);
@@ -94,11 +96,17 @@ describe("the surface ladder (owner, 2026-12-01)", () => {
     }
   });
 
-  it("keeps the four steps distinct, each neighbour a quiet but perceptible ΔL*", () => {
+  it("keeps the five grounds distinct, each neighbour a quiet but perceptible ΔL*", () => {
     for (const t of THEMES) {
       const s = steps(t);
       expect(new Set([s.chrome, s.well, s.head, s.card]).size, t.name).toBe(4);
+      expect(new Set([s.chrome, s.companion, s.well]).size, t.name).toBe(3);
+      // The Companion sits between the chrome and the well, so its two steps
+      // are neighbours too: at a half step on onyx it was one sRGB code off
+      // the chrome, and the rail, the canvas and the Companion read as one.
       for (const [a, b] of [
+        ["chrome", "companion"],
+        ["companion", "well"],
         ["chrome", "well"],
         ["well", "head"],
         ["head", "card"],
@@ -117,7 +125,7 @@ describe("the surface ladder (owner, 2026-12-01)", () => {
       expect(L("well"), t.name).toBeLessThan(L("head"));
       expect(L("head"), t.name).toBeLessThan(L("card"));
       if (isDarkBackground(t.bg)) {
-        // The card is raised; the well a touch deeper than the chrome.
+        // The card is raised; the well a step deeper than the chrome.
         expect(L("well"), t.name).toBeLessThan(L("chrome"));
         expect(L("chrome"), t.name).toBeLessThan(L("card"));
       } else {
@@ -243,6 +251,44 @@ describe("the ladder's copies outside the store", () => {
       card: tokens.card,
       cardEdge: tokens.cardEdge,
     }).toEqual({ ...ladderMirror(l), cardEdge: l["--color-octo-card-edge"] });
+  });
+
+  describe("the pre-paint script", () => {
+    // The inline script itself, run as the window would run it before React.
+    const script = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>/)![1];
+    const ground = () => {
+      const st = document.documentElement.style;
+      const v = (n: string) => st.getPropertyValue(`--color-octo-${n}`).trim();
+      return { chrome: v("chrome"), companion: v("companion"), well: v("well"), cardHead: v("card-head"), card: v("card") };
+    };
+    const run = (mirror: unknown, prefersDark = false) => {
+      document.documentElement.style.cssText = "";
+      localStorage.clear();
+      if (mirror !== undefined) localStorage.setItem("octo:theme", JSON.stringify(mirror));
+      vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("dark") ? prefersDark : !prefersDark }));
+      new Function(script)();
+      vi.unstubAllGlobals();
+      return ground();
+    };
+
+    it("paints the mirror's ladder when it has one", () => {
+      const t = { bg: vellum.bg, panel: vellum.panel, text: vellum.text, dark: false, ladder: ladderMirror(deriveSurfaceLadder(vellum)) };
+      expect(run(t)).toEqual(ladderMirror(deriveSurfaceLadder(vellum)));
+    });
+
+    it("falls back to the two grounds an older mirror has, never to onyx", () => {
+      // A mirror written before the ladder: bg, panel, text and dark only.
+      const old = { bg: "#f2ece0", panel: "#faf6ec", text: "#2a201a", dark: false };
+      expect(run(old)).toEqual({ chrome: old.bg, companion: old.bg, well: old.bg, cardHead: old.panel, card: old.panel });
+      // A ladder missing a key is treated the same way.
+      const partial = { ...old, ladder: { chrome: "#f2efe9", well: "#faf9f6" } };
+      expect(run(partial)).toEqual({ chrome: old.bg, companion: old.bg, well: old.bg, cardHead: old.panel, card: old.panel });
+    });
+
+    it("paints atelier's or Vellum's own ladder with no mirror, as the OS asks", () => {
+      expect(run(undefined, false)).toEqual(ladderMirror(deriveSurfaceLadder(vellum)));
+      expect(run(undefined, true)).toEqual(ladderMirror(deriveSurfaceLadder(atelier)));
+    });
   });
 
   it("index.html's pre-paint ladders match the derivation for atelier and vellum", () => {

@@ -68,9 +68,9 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 
 /* The surface ladder (owner, 2026-12-01) — derived per theme by themeStore.deriveSurfaceLadder (§1.3) */
 --color-octo-chrome:    #0c0a08;  /* window bar, rail, status bar = bg */
---color-octo-companion: #0a0907;  /* the Companion: halfway from the chrome to the well */
---color-octo-well:      #080706;  /* every mode's canvas, behind the cards */
---color-octo-card-head: #0d0b09;  /* the strip at the top of a card */
+--color-octo-companion: #080706;  /* the Companion: halfway from the chrome to the well */
+--color-octo-well:      #040303;  /* every mode's canvas, behind the cards */
+--color-octo-card-head: #0a0907;  /* the strip at the top of a card */
 --color-octo-card:      #14110d;  /* a card's body, the terminal = panel */
 --color-octo-card-edge: rgba(244, 236, 219, 0.065); /* a card's quiet edge: a 1.14 step on the card */
 --lift-card: 0 4px 20px rgba(0, 0, 0, 0.24), 0 1px 3px rgba(0, 0, 0, 0.18); /* a card's lift on the well */
@@ -150,24 +150,24 @@ The owner's feedback on v0.4.169: in Vellum everything shared one beige tone (ba
 | **card** | `--color-octo-card` | a card's body: the terminal (`terminal_bg`), Talk's composer and asks, Review's diff, Direct's focus pane, decision card, brief card and stage line, Settings' cards |
 
 **One formula** (`themeStore.deriveSurfaceLadder`), from the theme's own fields, so a hand-written `theme.json` gets a ladder too: chrome = `bg`, card = `panel`, and the rest on the straight sRGB line between them (`mixHex`, which extrapolates):
-- well = chrome + w · (card − chrome), with w = **0.6** on a light ground (toward the card) and **−0.5** on a dark one (half a step past the chrome, away from the card);
+- well = chrome + w · (card − chrome), with w = **0.6** on a light ground (toward the card) and **−1** on a dark one (as far below the chrome as the card is above it);
 - companion = halfway from the chrome to the well;
 - card-head = 40% of the way from the well to the card (the well washed over the card).
 
-So on paper the card is the lightest thing on the screen (white in Vellum) and the well a lighter desk under it; in the dark the card is **raised** and the well a touch deeper than the chrome. In every theme `well < card-head < card` in lightness; the chrome sits under the well on a light ground and between the well and the card on a dark one. A card's edge is `--color-octo-card-edge`: the theme's text at the alpha that makes a **1.14** step on the card (`CARD_EDGE_STEP`, the reference's 7% ink over white), so it is equally quiet in every theme and never louder than the soft hairline. A card's lift is `--lift-card`: `0 4px 20px` + `0 1px 3px` in the theme's ink at 4% / 3% on a light ground, black at 24% / 18% on a dark one. Use the card recipe as `border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]`; dividers inside a card keep `hairline-soft`, and a control's resting edge keeps `border-strong`.
+So on paper the card is the lightest thing on the screen (white in Vellum) and the well a lighter desk under it; in the dark the card is **raised** and the well a step deeper than the chrome. Near black a step has to be a whole one to read: at w = −0.5 (the first cut, reviewed on #1396) atelier's well sat 0.9 L* under its chrome and its Companion 0.3, one sRGB code, and the rail, the canvas and the Companion read as one black. In every theme `well < card-head < card` in lightness; the chrome sits under the well on a light ground and between the well and the card on a dark one. A card's edge is `--color-octo-card-edge`: the theme's text at the alpha that makes a **1.14** step on the card (`CARD_EDGE_STEP`, the reference's 7% ink over white), so it is equally quiet in every theme and never louder than the soft hairline. A card's lift is `--lift-card`: `0 4px 20px` + `0 1px 3px` in the theme's ink at 4% / 3% on a light ground, black at 24% / 18% on a dark one. Use the card recipe as `border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]`; dividers inside a card keep `hairline-soft`, and a control's resting edge keeps `border-strong`.
 
-| Theme | chrome | companion | well | card-head | card | edge α | ΔL* chrome→well / well→head / head→card |
-|---|---|---|---|---|---|---|---|
-| atelier | `#0c0a08` | `#0a0907` | `#080706` | `#0d0b09` | `#14110d` | 0.065 | −0.9 / +1.2 / +2.1 |
-| vellum | `#f2efe9` | `#f6f4f0` | `#faf9f6` | `#fcfbfa` | `#ffffff` | 0.07 | +3.4 / +0.7 / +1.3 |
-| mossbank | `#0a120c` | `#08100a` | `#060e08` | `#0b130d` | `#121b14` | 0.06 | −1.4 / +1.8 / +3.6 |
-| porcelain-indigo | `#0a0e1c` | `#080c17` | `#060912` | `#0b0f1e` | `#121830` | 0.06 | −1.7 / +2.1 / +4.4 |
-| ember | `#100806` | `#0e0705` | `#0b0504` | `#110906` | `#1a0e0a` | 0.065 | −1.0 / +1.3 / +2.1 |
-| dark | `#0a0a0b` | `#090909` | `#070707` | `#0b0b0c` | `#101013` | 0.065 | −0.8 / +1.1 / +1.7 |
-| midnight | `#0d1117` | `#0b0f15` | `#090c12` | `#0e1218` | `#161b22` | 0.065 | −1.7 / +2.1 / +4.2 |
-| solarized-dark | `#002b36` | `#002933` | `#002630` | `#032c37` | `#073642` | 0.105 | −2.2 / +2.8 / +4.4 |
+| Theme | chrome | companion | well | card-head | card | edge α | ΔL* chrome→companion, companion→well | well→head | head→card |
+|---|---|---|---|---|---|---|---|---|---|
+| atelier | `#0c0a08` | `#080706` | `#040303` | `#0a0907` | `#14110d` | 0.065 | −0.9, −1.1 | +1.6 | +2.7 |
+| vellum | `#f2efe9` | `#f6f4f0` | `#faf9f6` | `#fcfbfa` | `#ffffff` | 0.07 | +1.7, +1.7 | +0.7 | +1.3 |
+| mossbank | `#0a120c` | `#060e08` | `#020904` | `#08100a` | `#121b14` | 0.06 | −1.4, −1.4 | +2.1 | +4.7 |
+| porcelain-indigo | `#0a0e1c` | `#060912` | `#020408` | `#080c18` | `#121830` | 0.06 | −1.7, −1.4 | +2.4 | +5.5 |
+| ember | `#100806` | `#0b0504` | `#060202` | `#0e0705` | `#1a0e0a` | 0.065 | −1.0, −0.9 | +1.5 | +2.7 |
+| dark | `#0a0a0b` | `#070707` | `#040403` | `#090909` | `#101013` | 0.065 | −0.8, −0.8 | +1.4 | +2.3 |
+| midnight | `#0d1117` | `#090c12` | `#04070c` | `#0b0f15` | `#161b22` | 0.065 | −1.7, −1.4 | +2.4 | +5.3 |
+| solarized-dark | `#002b36` | `#002630` | `#00202a` | `#032934` | `#073642` | 0.105 | −2.2, −2.7 | +4.1 | +5.7 |
 
-**Quiet but perceptible.** The reference's own quietest step (its well to its card head) is 0.74 L*, its largest (chrome to well) 3.2. Every neighbouring step here is at least 0.7 and at most 5 (`surfaceLadder.test.ts`), which also pins the table, the ordering and AA: every text ink (text, text_dim, text_muted, accent; all eight inks in Vellum) clears 4.5:1 on every step in the seven AA-capable themes. **The terminal sits on the card:** every built-in theme sets `terminal_bg` = `panel` (`every_theme_paints_its_terminal_on_the_card`), except Solarized Dark, whose body text clears AA only on its own base03 (4.75:1 there, 4.11:1 on base02), so its terminal stays on `bg`. The other ground (PR 6b) is unchanged: `text` on `bg` reversed.
+**Quiet but perceptible.** The reference's own quietest step (its well to its card head) is 0.74 L*, its largest (chrome to well) 3.2. Every neighbouring step here, the Companion's two included, is at least 0.7 and under 6 (0.7 to 5.7; `surfaceLadder.test.ts`), which also pins the table, the ordering and AA: every text ink (text, text_dim, text_muted, accent; all eight inks in Vellum) clears 4.5:1 on every step in the seven AA-capable themes. **The terminal sits on the card:** every built-in theme sets `terminal_bg` = `panel` (`every_theme_paints_its_terminal_on_the_card`), except Solarized Dark, whose body text clears AA only on its own base03 (4.75:1 there, 4.11:1 on base02), so its terminal stays on `bg`. The other ground (PR 6b) is unchanged: `text` on `bg` reversed.
 
 **Getting it to people who already chose a theme.** `theme.json` holds a whole copy of the palette picked, so a stored *built-in* takes this release's palette (`resolveStored`: a built-in is chosen by name, as the Appearance grid marks it); a theme under any other name is the user's own and paints as written. The pre-paint script restores the five grounds from the mirror (`octo:theme` carries `ladder`; atelier's and Vellum's own when there is no mirror), so a Vellum window never shows onyx chrome before the store runs.
 
@@ -1468,7 +1468,7 @@ Atelier, refined (#1352 PR 8): on the run track and the builder's nodes the subs
 
 **Atelier form controls** (`src/components/controls/`) — `Button` and `IconAction` (the five castings, §4, #1352), `Chip`, `SegmentedControl` (restyled by #1352, §4), `Switch` (§4; `TogglePill` is retired), `Stepper`, `Sheet` (`SheetHead`, `SheetTitle`, `SheetFoot`; §4 "Sheets, dialogs and palettes"), `Listbox` (sans 13 with a `ChevronDown`, the list on `LIFTED_GROUND` at 10px, a brass `Check` on the chosen option and the inset brass edge on the keyboard's row; portal + fixed positioning; **keyboard-navigable — a full native-`<select>` replacement**: type-ahead, arrow/Home/End roving highlight via `aria-activedescendant`, Enter/Space select, Escape/Tab close, `triggerClassName` to match a form's sibling inputs), `IconButton`. **No production surface uses a native `<select>`, checkbox, or number spinner** — `grep -rn "<select" src --include='*.tsx' | grep -v .test.` returns nothing; new form UI must reach for these controls first.
 
-**The run view's grammar (Atelier, refined, #1352 PR 8, spec §4.4; classes in `src/lib/directStyles.ts`).** The run view sits on the canvas's ground (the well, §1.3; `DIRECT_CARD` is the ladder's card: `card`, `card-edge`, `--lift-card`, and the focus pane's stage header is on `card-head`), padded 12px 14px: the run header and the stage track are chrome, the focus pane is **the one card** where you act (`DIRECT_CARD`: `panel`, `hairline-soft`, 12px, `--lift-soft`), the ledger is a mono line, and the decision card appears only when the run waits on you or has ended. Nothing else is standing chrome: the panel bands under the header and the track are gone.
+**The run view's grammar (Atelier, refined, #1352 PR 8, spec §4.4; classes in `src/lib/directStyles.ts`).** The run view sits on the canvas's ground (the well, §1.3), padded 12px 14px: the run header and the stage track are chrome, the focus pane is **the one card** where you act (`DIRECT_CARD`: `card`, `card-edge`, 12px, `--lift-card`; its stage header on `card-head`), the ledger is a mono line, and the decision card appears only when the run waits on you or has ended. Nothing else is standing chrome: the panel bands under the header and the track are gone.
 
 **Run header** — `Stage 2 of 3` in the label voice, the brief in sans 13 ivory (truncated; a button that opens the full brief, its `Maximize2` icon shown under the pointer and on focus), then Pause / Stop stage / Abort as 28px icon buttons (`iconButtonClass`; always mounted, faded and natively disabled while not applicable, Abort rouge under the pointer). The brief here is a line, not the headline: the brief's 17px serif is the launcher's.
 

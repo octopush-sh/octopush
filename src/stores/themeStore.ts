@@ -212,10 +212,12 @@ export function deriveRefinedTokens(t: ThemeConfig): RefinedTokens {
  *
  *  - **well** (the canvas behind the cards) = chrome + w · (card − chrome),
  *    w = `WELL_STEP.light` (0.6, toward the card) on a light ground and
- *    `WELL_STEP.dark` (−0.5, half a step past the chrome, away from the card)
+ *    `WELL_STEP.dark` (−1, as far below the chrome as the card is above it)
  *    on a dark one. On paper the card is the lightest thing and the well a
  *    lighter desk under it; in the dark the card is raised and the well is a
- *    touch deeper than the chrome.
+ *    step deeper than the chrome. Near black a step has to be a whole one to
+ *    read: at −0.5 atelier's well sat 0.9 L* under its chrome and the
+ *    Companion 0.3, one sRGB code, and the three read as one black.
  *  - **companion** = halfway from the chrome to the well: a hair lighter than
  *    the chrome in a light theme, a hair deeper in a dark one.
  *  - **card-head** (the strip at the top of a card) = the well washed over
@@ -233,7 +235,7 @@ export function deriveRefinedTokens(t: ThemeConfig): RefinedTokens {
  *  white), and its lift a soft two-layer shadow in the theme's ink on a light
  *  ground, in black on a dark one. Tone and shadow separate a card from the
  *  well; the edge only finishes it. */
-export const WELL_STEP = { light: 0.6, dark: -0.5 } as const;
+export const WELL_STEP = { light: 0.6, dark: -1 } as const;
 export const COMPANION_STEP = 0.5;
 export const CARD_HEAD_STEP = 0.4;
 /** The contrast step a card's edge makes against the card itself: the
@@ -425,8 +427,10 @@ function applyThemeToDom(t: ThemeConfig, { following = false } = {}) {
   // to hold one constant step (see DIFF_TINT_TARGET). Consumed by
   // lib/diffLineStyle.ts, which used to return the literal rgba() values.
   //
-  // Solved against `bg`: DiffViewer's rows sit on an unpainted card that
-  // inherits the canvas ground, not on `panel`. Solving equalises the two
+  // Solved against `bg`, the theme's ground, which keeps every theme's alphas
+  // where they were. Review's rows sit on the card (`panel`), which is lighter
+  // than `bg` in every built-in theme; there the same alpha lands a hair above
+  // the target (a 1.11–1.14 step), never under it. Solving equalises the two
   // tints as a side effect — a flat 0.08 gave the addition and deletion rows
   // measurably different weights even on atelier, because verdigris and rouge
   // do not share a luminance.

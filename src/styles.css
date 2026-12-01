@@ -101,14 +101,14 @@
   /* ── The surface ladder (owner, 2026-12-01) — derived per theme by
      themeStore.deriveSurfaceLadder; these are atelier's answers, for first
      paint (index.html's pre-paint script restores a light theme's from the
-     mirror). Chrome is `bg`, the card is `panel`; the well sits half a step
-     deeper than the chrome on a dark ground (0.6 of the way to the card on a
-     light one), the Companion halfway from the chrome to the well, and a
+     mirror). Chrome is `bg`, the card is `panel`; the well sits as far below
+     the chrome as the card is above it on a dark ground (0.6 of the way to
+     the card on a light one), the Companion halfway from the chrome to the well, and a
      card's head 40% of the way from the well to the card. */
   --color-octo-chrome:    #0c0a08;  /* window bar, rail, status bar */
-  --color-octo-companion: #0a0907;  /* the Companion */
-  --color-octo-well:      #080706;  /* every mode's canvas, behind the cards */
-  --color-octo-card-head: #0d0b09;  /* the strip at the top of a card */
+  --color-octo-companion: #080706;  /* the Companion */
+  --color-octo-well:      #040303;  /* every mode's canvas, behind the cards */
+  --color-octo-card-head: #0a0907;  /* the strip at the top of a card */
   --color-octo-card:      #14110d;  /* a card's body, the terminal */
   /* A card's own edge: the ink at the alpha that makes a 1.14 step on the
      card (CARD_EDGE_STEP). Decorative only, never a control's resting edge. */

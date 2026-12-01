@@ -85,13 +85,13 @@ Every theme paints five grounds, derived in `themeStore.deriveSurfaceLadder` fro
 |---|---|---|
 | `--color-octo-chrome` | `bg` | The window bar, the rail, the status bar. |
 | `--color-octo-companion` | halfway from the chrome to the well | The Companion. |
-| `--color-octo-well` | chrome + w · (card − chrome); w = 0.6 light, −0.5 dark | Every mode's canvas, behind the cards. |
+| `--color-octo-well` | chrome + w · (card − chrome); w = 0.6 light, −1 dark | Every mode's canvas, behind the cards. |
 | `--color-octo-card-head` | 40% of the way from the well to the card | The strip at the top of a card: Run's session line, Review's file and hunk headers, Direct's stage header. |
 | `--color-octo-card` | `panel` | A card's body: the terminal, Talk's composer and asks, Review's diff, Direct's and Settings' cards. |
 | `--color-octo-card-edge` | `text` at the alpha that makes a 1.14 step on the card | A card's own edge. Decorative only. |
 | `--lift-card` | light: `0 4px 20px` text 4%, `0 1px 3px` text 3%; dark: the same in black at 24% / 18% | A card's lift on the well. |
 
-On paper the card is the lightest surface (white in Vellum); in the dark it is raised, and the well is a touch deeper than the chrome. Every built-in theme sets `terminal_bg` to `panel` so the terminal is the card, except Solarized Dark (its body text clears AA only on its base03). The per-theme values and the ΔL* between neighbours are in `docs/design-system.md` §1.3; `surfaceLadder.test.ts` pins them, the ordering and AA on every step.
+On paper the card is the lightest surface (white in Vellum); in the dark it is raised, and the well is a step deeper than the chrome (a whole one: at −0.5 the dark steps were too small to read). Every built-in theme sets `terminal_bg` to `panel` so the terminal is the card, except Solarized Dark (its body text clears AA only on its base03). The per-theme values and the ΔL* between neighbours are in `docs/design-system.md` §1.3; `surfaceLadder.test.ts` pins them, the ordering and AA on every step.
 
 Vellum, retuned toward the owner's reference: chrome `#f2efe9` (was `#f2ece0`, less yellow), card and terminal `#ffffff` (was `#faf6ec` / `#f2ece0`), `panel_2` `#eae7e1` (the ink at about 4% over the chrome), `border` `#e4e1db` (the ink at about 7%; was the strong `#c9ba95`). Its inks, accent included, are unchanged and clear AA on every surface (accent 4.94:1 on `panel_2`, its worst).
 
@@ -455,7 +455,7 @@ PRs 1–2 first and in order. 3–4 next. 5–12 are independent of each other.
 
 On 2026-12-01, after v0.4.169 (follow-up R1, the surface ladder):
 
-6. **Depth in every theme.** In Vellum everything shared one beige tone and the terminal was the darkest surface. Every theme now paints a surface ladder, chrome, Companion, well, card-head and card, each its own tone (§2.4). In light themes the card is the lightest; in dark themes it is raised and the well is a touch deeper than the chrome.
+6. **Depth in every theme.** In Vellum everything shared one beige tone and the terminal was the darkest surface. Every theme now paints a surface ladder, chrome, Companion, well, card-head and card, each its own tone (§2.4). In light themes the card is the lightest; in dark themes it is raised and the well is a step deeper than the chrome.
 7. **Vellum toward the owner's reference.** Less yellow and more white: chrome `#f2efe9`, a white card and terminal, a quiet hairline. This is a palette change made on the owner's word, so "no new colours without a spec update" is met here and in `docs/design-system.md` §1.3. The reference's typefaces, accent and colour names are not imported: Vellum keeps its own inks and our three voices.
 8. **Softer containers.** A card's border is a faint hairline (`card-edge`, about the reference's 7% ink) and a card takes a soft shadow (`--lift-card`): the separation comes from tone and shadow. The terminal card gives up the strong `border` it kept.
 
