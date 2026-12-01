@@ -1,4 +1,6 @@
 import { useState, useEffect } from "react";
+import { Button } from "./controls/Button";
+import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE, FIELD, FIELD_LABEL } from "../lib/sheetStyles";
 import { normalizeGlyph } from "../lib/monogram";
 import { TintSwatches } from "./TintSwatches";
 import type { TintName } from "../lib/types";
@@ -53,14 +55,12 @@ export function WorkspaceCustomizeMenu({
   return (
     <form
       onSubmit={handleSubmit}
-      className="w-[260px] rounded-xl border border-octo-hairline bg-octo-panel p-4 shadow-xl"
+      className={`${DIALOG_SHEET} w-[280px]`}
       aria-label="Customize workspace"
     >
-      <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-octo-brass">
-        Customize
-      </div>
+      <h2 className={DIALOG_TITLE}>Customize</h2>
 
-      <label htmlFor="glyph-input" className="mt-3 block font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">
+      <label htmlFor="glyph-input" className={`mt-4 ${FIELD_LABEL}`}>
         Glyph
       </label>
       <input
@@ -68,29 +68,19 @@ export function WorkspaceCustomizeMenu({
         value={glyph}
         onChange={(e) => setGlyph(e.target.value)}
         maxLength={2}
-        className="mt-1 w-full rounded-md border border-octo-border-strong bg-octo-onyx px-3 py-2 font-serif text-[18px] text-octo-ivory outline-none focus:border-octo-brass"
+        className={`${FIELD} h-9 font-mono text-[16px]`}
       />
 
-      <div className="mt-3 font-mono text-[8px] uppercase tracking-[0.25em] text-octo-mute">
-        Tint
-      </div>
+      <div className={`mt-3.5 ${FIELD_LABEL}`}>Tint</div>
       <TintSwatches value={tint} onChange={setTint} />
 
-      <div className="mt-4 flex items-center gap-2">
-        <button
-          type="submit"
-          className="rounded-md px-3 py-1.5 font-serif text-[12px] text-octo-brass"
-          style={{ background: "var(--brass-ghost)", border: "1px solid var(--brass-dim)" }}
-        >
-          Save
-        </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="rounded-md px-3 py-1.5 font-sans text-[12px] text-octo-mute hover:text-octo-sage"
-        >
+      <div className={DIALOG_ACTIONS}>
+        <Button variant="quiet" onClick={onCancel}>
           Cancel
-        </button>
+        </Button>
+        <Button variant="ink" type="submit">
+          Save
+        </Button>
       </div>
     </form>
   );
