@@ -126,7 +126,10 @@ function useMeasuredFloor(gridRef: RefObject<HTMLDivElement | null>, leftRef: Re
  * for its subtree. It is its own query container: its ladder (styles.css,
  * `.octo-bar`) sheds the project, the ticket key, the tail, the branch value,
  * the mode labels and the action's label as the window narrows, and the
- * measured room sheds the project, then the branch value, earlier still.
+ * measured room sheds earlier still, in the order `lib/barFloor.ts` keeps
+ * (`OPTIONAL_ORDER`, last kept first shed): the project, the ticket key,
+ * "unstaged" with the PR number, then the branch value. A shed tail takes no
+ * room in the right track (styles.css, `.octo-bar-tail`).
  */
 export function WindowBar({
   railCollapsed,

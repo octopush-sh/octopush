@@ -185,9 +185,11 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
  * spare as the window narrows: the project and the ticket key (≤ 1599px),
  * the word "unstaged" and the PR number (≤ 1439px), the branch value
  * (≤ 1340px). The window bar also measures the cluster (`lib/barFloor.ts`)
- * and sheds the project, then the branch value, earlier when the room left
- * can't hold them. The name (12ch), the Shield, the branch icon, the tree
- * count and the PR and CI glyphs are the floor.
+ * and sheds earlier when the room left can't hold them, in the same order
+ * (`OPTIONAL_ORDER`, last kept first shed): the project, then the ticket key,
+ * then "unstaged" with the PR number, then the branch value. The name (12ch),
+ * the Shield, the branch icon, the tree count and the PR and CI glyphs are
+ * the floor.
  */
 export function ContextHeader({
   workspaceName,

@@ -734,11 +734,15 @@
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
 /* The tail is the right track's elastic slot: it truncates in its own cell
-   (its title keeps the whole reading) and sheds whole at the first rung. */
+   (its title keeps the whole reading) and sheds whole at the first rung.
+   Shed, it takes nothing: its negative margin eats its own 6px margin and
+   the track's 4px gap after it (#1352 sweep: the 10px it left behind pushed
+   the fleet chip 3px into the grid gap at 960px in the heaviest bar). */
 .octo-bar-tail {
   display: flex; justify-content: flex-end; min-width: 0; flex: 1 1 auto;
   opacity: 1; visibility: visible;
   transition: opacity var(--dur-quick) var(--ease-octo),
+              margin-right var(--dur-standard) var(--ease-octo),
               visibility 0s linear var(--demote-vis-delay, 0s);
 }
 /* The branch value: the cluster's second elastic atom, after the name. A px
@@ -789,7 +793,7 @@
   .octo-bar-rung.octo-bar-ticket-key { max-width: 0; opacity: 0; margin-left: calc(-1 * var(--rung-gap, 0px)); visibility: hidden; --demote-vis-delay: var(--dur-standard); }
 }
 @container octo-bar (max-width: 1439px) {
-  .octo-bar-tail { flex: 0 0 0; max-width: 0; opacity: 0; overflow: hidden; visibility: hidden; --demote-vis-delay: var(--dur-quick); }
+  .octo-bar-tail { flex: 0 0 0; max-width: 0; margin-right: -4px; opacity: 0; overflow: hidden; visibility: hidden; --demote-vis-delay: var(--dur-quick); }
   .octo-bar-rung.octo-bar-rung-1439 { max-width: 0; opacity: 0; margin-left: calc(-1 * var(--rung-gap, 0px)); visibility: hidden; --demote-vis-delay: var(--dur-standard); }
 }
 @container octo-bar (max-width: 1340px) {
