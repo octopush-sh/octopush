@@ -189,6 +189,9 @@ export const radius = {
 export const bars = {
   bar: "44px",
   status: "24px",
+  /** The window controls' room (`--window-controls-w`, #1402): where content
+   *  at the top of the window starts, clear of the traffic lights. */
+  windowControls: "84px",
   /** The window bar's left track's fallback floor (`--bar-left-floor`); the
    *  bar measures the real one (`lib/barFloor.ts`). */
   leftFloor: "420px",

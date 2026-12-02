@@ -91,6 +91,7 @@ vi.mock("../components/editor/MarkdownPreview", () => ({
 }));
 
 import { QuickViewApp } from "./QuickViewApp";
+import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
 
 function openFile(path: string, content: string) {
   hoisted.ipc.quickviewPath.mockResolvedValue(path);
@@ -105,6 +106,38 @@ beforeEach(() => {
 });
 
 describe("QuickViewApp", () => {
+  it("heads with a bar-height line that leaves the traffic lights the main window's room on macOS (#1402)", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      openFile("/notes/plan.md", "# Plan");
+      const { container } = render(<QuickViewApp />);
+      await screen.findByTestId("md");
+      const header = container.querySelector("header")!;
+      const classes = header.className.split(/\s+/);
+      expect(classes).toContain("h-[var(--bar-h)]");
+      expect(classes).toContain(WINDOW_CONTROLS_ROOM);
+      // No other height or left padding of its own.
+      expect(classes.filter((c) => /^(h|min-h|py|pt|pb|pl|px)-/.test(c))).toEqual(["h-[var(--bar-h)]", WINDOW_CONTROLS_ROOM]);
+      expect(header).toHaveAttribute("data-tauri-drag-region");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("leaves no room for traffic lights off macOS", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    try {
+      openFile("/notes/plan.md", "# Plan");
+      const { container } = render(<QuickViewApp />);
+      await screen.findByTestId("md");
+      const header = container.querySelector("header")!;
+      expect(header).toHaveClass("h-[var(--bar-h)]", "pl-3");
+      expect(header).not.toHaveClass(WINDOW_CONTROLS_ROOM);
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("opens Markdown rendered, and switches to source", async () => {
     openFile("/notes/plan.md", "# Plan");
     render(<QuickViewApp />);

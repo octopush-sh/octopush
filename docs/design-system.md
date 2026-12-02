@@ -67,7 +67,7 @@ The owner approved a revision of the whole app: cleaner, more native to macOS, m
 - `--color-octo-terminal-alt-bg` / `-alt-fg`: `text` / `bg`, the terminal's other ground (PR 6b, the terminal ground toggle). A theme's own accent and muted inks fail on that ground, so xterm takes the **other-ground ink set** there (`lib/xtermTheme.ts` · `otherGroundPalette`). Each ANSI colour starts from the opposite ground's solved set (`tokens.terminalGroundInks`: Vellum's on a light ground, the Onyx set on a dark one) and is moved toward the ink only as far as it takes to clear 4.5:1 on that theme's ground. The cursor is held to 3:1, and the selection and scrollbar are washes of the ink over the ground. What `contrast.test.ts` asserts, in all eight themes read from theme.rs: **on the other ground**, every ANSI ink and the text on a selection clear 4.5:1, and the cursor 3:1; Solarized Dark, the one theme theme.rs exempts from AA (`NOT_AA_CAPABLE`), whose own text pair is under 7:1, has its inks solved to 3:1 instead, so its hues survive. The selection is not solved in any theme: it is a fixed wash (18% of the ink over the ground), and the test checks that the text on it reaches the same target, 4.5:1, or 3:1 in Solarized Dark. **On the theme's own ground** nothing is solved: xterm paints the theme's own inks. In the seven AA-capable themes every ANSI ink and the text on a selection clear 4.5:1 there, and the cursor 3:1. Solarized Dark keeps its exemption there: its text pair is 4.75:1, its cursor and the text on a selection clear 3:1, and its ANSI inks sit under AA, the lowest its `text_muted` at 2.79:1.
 - `--lift-float`: `0 18px 48px -18px`, black at 60% on a dark ground, the theme's text at 35% on a light one. What floats: popovers, menus, sheets (`LIFTED_GROUND`).
 - `--scrim`: the theme's `bg` at 55% on a dark ground, its text at 28% on a light one. A sheet's backdrop (`.octo-scrim`), under a 6px blur that is drawn only with `prefers-reduced-motion: no-preference`, so it drops under reduced motion. The blur is unmeasured in a real WebKit build. A follow-up (#1355) will read macOS "Reduce transparency" (`accessibilityDisplayShouldReduceTransparency`) into an attribute on the root element, because WKWebView doesn't support `prefers-reduced-transparency`.
-- `--bar-h: 44px` · `--status-h: 24px`: the window bar and the status bar. `--bar-left-floor`: the narrowest the bar's left track goes, measured by the bar (`lib/barFloor.ts`; the 420px in `:root` is only the fallback before that). `--bar-fact-min: 32px`: the branch fact's icon box. `--bar-project-max: 168px`: the most the project takes in the bar (static; `bars` in `tokens.ts`).
+- `--bar-h: 44px` · `--status-h: 24px`: the window bar and the status bar. `--bar-left-floor`: the narrowest the bar's left track goes, measured by the bar (`lib/barFloor.ts`; the 420px in `:root` is only the fallback before that). `--bar-fact-min: 32px`: the branch fact's icon box. `--bar-project-max: 168px`: the most the project takes in the bar (static; `bars` in `tokens.ts`). `--window-controls-w: 84px`: the window controls' room (#1402), where content at the top of the window starts, clear of the macOS traffic lights (`trafficLightPosition` 16 × 22: they end at 70px). Taken only through `WINDOW_CONTROLS_ROOM` (`lib/windowControls.ts`), as left padding: the window bar's left track, `RoomHeader`, Quick View's header. Never write the value, or a spacer, anywhere else.
 
 **Alpha utilities:**
 - `--brass-dim:   rgba(212, 165, 116, 0.4)` — borders on active fills
@@ -800,7 +800,7 @@ Don't add chrome outside these surfaces. If a feature needs something new, propo
 One 44px bar (`--bar-h`) on the chrome (`bg`, §1.3), a `hairline-soft` bottom edge, spanning the window. Source: `src/components/WindowBar.tsx`; spec `superpowers/specs/2026-11-30-atelier-refined.md` §4.1.
 
 - **Three tracks, `minmax(var(--bar-left-floor),1fr) auto minmax(0,1fr)`** (`.octo-bar-grid`, inside the bar: a container query styles only descendants), so the mode switcher sits at the window's centre whenever the centred share holds the left track's floor. **The floor is measured** (`lib/barFloor.ts`, run by `WindowBar` from a ResizeObserver on the track and each atom, a MutationObserver for atoms that mount or change text, and font loads; one pass a frame at most, before paint): the lights' room, the rail toggle and the cluster with every fixed atom whole, the name at 12ch, the branch fact at its icon box, a hover-revealed control at its full width (`data-bar-reserve`), and every optional atom left out. Layout widths, not bounding rects: an atom entering with `octo-pop-in` is scaled, and a transform never resizes the box. When the floor is wider than the centred share, the switcher moves off centre only as far as the floor needs, so nothing overlaps. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
-- **Left:** the traffic lights' room (80px; `trafficLightPosition` centres them in the bar), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
+- **Left:** the traffic lights' room (84px, the left track's padding, `WINDOW_CONTROLS_ROOM`, the class every room header takes, #1402; `trafficLightPosition` puts the lights in the bar's line: `y` sets the height of the title bar that holds them, button height + `y`, not their centre, so whether they look centred is checked on a real Mac; in macOS full-screen they are hidden and the room stays, in the bar and the rooms alike), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
 - **Centre:** the `ModeSwitcher`, only with a workspace open.
 - **Right:** the mode's status tail (mono 10.5px, mute, whole in its `title`) · the fleet chip (26px sans; `{n} needs you` on a brass-dim edge with a pulsing dot) · the mode's **one action**, a `raised` sans `Button` (Talk **New chat**, Direct **Import crew**; Review none — Accept all stays in its toolbar; Run none — its "New session" repeated the session tabs' `+`, owner feedback on v0.4.169) · Scratchpad · History · the Companion toggle (`PanelRight`, `aria-pressed`, "Hide the Companion ⌘\\"). Icons are `IconAction`s, each with a `title` and an `aria-label`.
 - **Drag region:** the bar carries `data-tauri-drag-region="deep"`, so the window drags from any empty point inside it, gaps and text included; Tauri leaves its clickable elements (buttons, links, inputs, tabs, anything with a `tabindex`) to their clicks. The mission popover is `"false"`: it paints over the canvas but is still inside the bar, and its rows are selectable text. No element inside the bar carries a bare or `"true"` value, which would stop the deep region for its subtree. Tested in `WindowBar.test.tsx`.
@@ -1606,8 +1606,24 @@ frames a destination, not an interruption. Rules:
   dialogs stacked on top at z-50; never hijacks Escape from a focused field).
   `<RoomClose>` is the canonical Close: a quiet `Button` reading `Esc` (mono,
   mute) and "Close", titled with its label and `(Esc)` (#1352 PR 13).
-- Header (Settings, Atelier, refined, #1352, spec §4.8): 52px; the Octo at
-  18px, the room's name in the label voice (`.octo-label`), and at the right a
+- **`<RoomHeader>`** (same file, #1402) is every room's header. A room covers
+  the window bar, so the traffic lights draw over its top-left corner; the
+  header does the bar's two jobs there: a `--bar-h` (44px) line, the line
+  the lights sit in, with the window controls' room on its left
+  (`WINDOW_CONTROLS_ROOM`, the class the bar's left track takes, so the two
+  can't drift), and `data-tauri-drag-region="deep"`, so the window drags from
+  any point of it but its controls. Callers pass their gap and right padding
+  only; never a left padding, a vertical padding or a height of their own
+  (`expectRoomHeader`, `primitives/roomHeaderExpect.ts`, refuses them). A
+  header that wraps (the Logbook, Mission Control) gives each item the bar's
+  height, so every line is a bar line and a narrow window drops the right
+  cluster to a second line instead of overprinting. Notes with selectable
+  text (Mission Control's sign-in command, `.octo-selectable`) go under the
+  header, outside the drag region. A popover inside a header closes on a
+  press in the capture phase, since a press that starts a window drag never
+  bubbles past Tauri's `document` listener (`genesis/Fact.tsx`).
+- Header (Settings, Atelier, refined, #1352, spec §4.8): a `RoomHeader`; the
+  Octo at 18px, the room's name in the label voice (`.octo-label`), and at the right a
   quiet `Button` reading `Esc` (mono, mute) + "Close". No serif headline in the
   header: each pane carries one. Mission Control and the Logbook take the
   same header since the sweep (PR 13): the Octo, the label, then their own

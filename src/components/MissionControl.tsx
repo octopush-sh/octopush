@@ -27,7 +27,8 @@ import { lastActivity } from "../lib/liveLine";
 import { claudeWaitReason, claudeWaitingCopy, type ClaudeWaitReason } from "../lib/claudeWaiting";
 import { stageTitle } from "../lib/stageMeta";
 import { formatUsd } from "../lib/cost";
-import { OverlayRoom, RoomClose } from "./primitives/OverlayRoom";
+import { OverlayRoom, RoomClose, RoomHeader } from "./primitives/OverlayRoom";
+import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
 import { Button, FOCUS_RING, IconAction } from "./controls/Button";
 import { OctoMark } from "./icons/OctoMark";
 import { StageDots } from "./direct/StageDots";
@@ -38,6 +39,9 @@ import { useCollisionStore } from "../stores/collisionStore";
 import { collisionSegment, collisionTooltip, worstSeverity } from "../lib/collisions";
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
 import { diffSizeKey, diffSizeLabel, diffSizeTitle, orderSettled, useDiffSizeStore } from "../stores/diffSizeStore";
+
+/** One line of the room's header: the window bar's height (#1402). */
+const HEADER_LINE = "h-[var(--bar-h)]";
 
 interface Props {
   open: boolean;
@@ -208,24 +212,33 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
     <OverlayRoom onClose={onClose} ariaLabel="Mission Control">
       {/* Header (Atelier, refined, #1352): the room's recipe, as Settings
           has it: the Octo, the label, then the fleet's counts and ledger, the
-          dispatch and Close. The board carries no serif headline. */}
-      <header className="shrink-0 border-b border-octo-hairline-soft pl-5 pr-4">
-        <div className="flex h-[52px] items-center gap-2.5">
-          <OctoMark size={18} />
-          <h1 className="octo-label shrink-0">Mission Control</h1>
-          <span className="ml-2 flex min-w-0 items-baseline gap-2 font-mono text-[11.5px]">
-            {counts
-              .filter((c) => c.n > 0)
-              .map((c, i) => (
-                <span key={c.label} className="flex items-baseline gap-2 whitespace-nowrap">
-                  {i > 0 && <span className="text-octo-mute">·</span>}
-                  <span className={`octo-tabular ${c.cls}`}>
-                    {c.n} {c.label}
+          dispatch and Close. The board carries no serif headline. The line is
+          a `RoomHeader` (the traffic lights' room, the window's drag region,
+          #1402). It wraps as the Logbook's does: the identity and counts
+          are one item, the ledger, dispatch and Close another, each a
+          `--bar-h` line, so on a narrow window (960px, a priced fleet) the
+          second drops to its own bar line instead of drawing over the
+          counts. The notes under it stay outside the drag region, so the
+          sign-in command (`.octo-selectable`) can be selected. */}
+      <div className="shrink-0 border-b border-octo-hairline-soft">
+        <RoomHeader className="flex-wrap gap-x-4 pr-4">
+          <span data-testid="mission-control-identity" className={`flex min-w-0 items-center gap-2.5 ${HEADER_LINE}`}>
+            <OctoMark size={18} />
+            <h1 className="octo-label shrink-0">Mission Control</h1>
+            <span className="ml-2 flex min-w-0 items-baseline gap-2 overflow-hidden font-mono text-[11.5px]">
+              {counts
+                .filter((c) => c.n > 0)
+                .map((c, i) => (
+                  <span key={c.label} className="flex items-baseline gap-2 whitespace-nowrap">
+                    {i > 0 && <span className="text-octo-mute">·</span>}
+                    <span className={`octo-tabular ${c.cls}`}>
+                      {c.n} {c.label}
+                    </span>
                   </span>
-                </span>
-              ))}
+                ))}
+            </span>
           </span>
-          <span className="ml-auto flex shrink-0 items-center gap-2">
+          <span data-testid="mission-control-ledger" className={`ml-auto flex shrink-0 items-center gap-2 ${HEADER_LINE}`}>
             {activeRuns.length > 0 && (
               <span
                 className="mr-1 hidden items-baseline gap-2 font-mono text-[11.5px] sm:flex"
@@ -243,19 +256,22 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
             <IconAction icon={Plus} label="Send out a crew" onClick={onDispatch} />
             <RoomClose onClose={onClose} label="Close Mission Control" />
           </span>
+        </RoomHeader>
+        {/* Under the line, aligned with the Octo. */}
+        <div className={`${WINDOW_CONTROLS_ROOM} pr-4`}>
+          {away && (
+            <p
+              data-tour="mission-control-away"
+              className="octo-rise-in pb-3 text-[12.5px] text-octo-sage"
+              title="Runs that settled while Octopush was closed"
+            >
+              While you were away · <span className="octo-tabular font-mono text-[11.5px]">{away.count}</span> settled ·{" "}
+              <span className="octo-tabular font-mono text-[11.5px]">{away.saved}</span>
+            </p>
+          )}
+          <ClaudeLoginNote tourId={tourId("mission-control-login-expiry")} className="mb-3" />
         </div>
-        {away && (
-          <p
-            data-tour="mission-control-away"
-            className="octo-rise-in -mt-1 pb-3 text-[12.5px] text-octo-sage"
-            title="Runs that settled while Octopush was closed"
-          >
-            While you were away · <span className="octo-tabular font-mono text-[11.5px]">{away.count}</span> settled ·{" "}
-            <span className="octo-tabular font-mono text-[11.5px]">{away.saved}</span>
-          </p>
-        )}
-        <ClaudeLoginNote tourId={tourId("mission-control-login-expiry")} className="mb-3" />
-      </header>
+      </div>
 
       {isEmpty ? (
         <div className="octo-fade-in flex flex-1 flex-col items-center justify-center gap-4 p-8">

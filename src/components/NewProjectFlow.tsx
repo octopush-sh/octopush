@@ -7,7 +7,7 @@ import { AlertTriangle, ArrowLeft, Download, Folder, FolderPlus, Globe, PenLine,
 import type { LucideIcon } from "lucide-react";
 import { GenesisPrompt } from "./GenesisPrompt";
 import { isModalOpen } from "./ModalShell";
-import { OverlayRoom } from "./primitives/OverlayRoom";
+import { OverlayRoom, RoomHeader } from "./primitives/OverlayRoom";
 import { Button, FOCUS_RING, IconAction, buttonClass } from "./controls/Button";
 import { Switch } from "./settings/shared";
 import { useProjectStore } from "../stores/projectStore";
@@ -391,13 +391,15 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
   return (
     <OverlayRoom onClose={onBack} ariaLabel="A new project" closeOnEscape={false}>
       <div ref={roomRef} className="relative flex min-h-0 flex-1 flex-col">
-        {/* Header (spec §4.7): Back · the step index · Close. */}
-        <header className="flex h-[52px] shrink-0 items-center gap-2.5 px-4" data-tauri-drag-region>
+        {/* Header (spec §4.7): Back · the step index · Close, on a
+            `RoomHeader` (the traffic lights' room, the window's drag region,
+            #1402). The step index sits at the window's centre, over the
+            column, whatever the lights' room puts on the left. */}
+        <RoomHeader className="relative gap-2.5 pr-4">
           <Button variant="quiet" icon={ArrowLeft} onClick={step === 2 ? goToTypes : onBack}>
             Back
           </Button>
-          <span className="flex-1" />
-          <ol aria-label="Steps" className="flex items-center gap-2.5 text-[12.5px]">
+          <ol aria-label="Steps" className="absolute left-1/2 flex -translate-x-1/2 items-center gap-2.5 text-[12.5px]">
             <li>
               <StepIndex n="1" label="Type" current={step === 1} done={step === 2} onClick={goToTypes} />
             </li>
@@ -405,9 +407,8 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
               <StepIndex n="2" label="Details" current={step === 2} done={false} onClick={() => setStep(2)} disabled={step === 1} />
             </li>
           </ol>
-          <span className="flex-1" />
-          <IconAction icon={X} label="Close (Esc)" onClick={onBack} />
-        </header>
+          <IconAction icon={X} label="Close (Esc)" onClick={onBack} className="ml-auto" />
+        </RoomHeader>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div key={step === 1 ? "type" : projectType} className="octo-fade-in mx-auto w-full max-w-[680px] px-5 pb-10 pt-[9vh]">

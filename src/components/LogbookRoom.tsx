@@ -1,7 +1,7 @@
 import { tourId } from "../lib/tour/ids";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, Lock } from "lucide-react";
-import { OverlayRoom, RoomClose } from "./primitives/OverlayRoom";
+import { OverlayRoom, RoomClose, RoomHeader } from "./primitives/OverlayRoom";
 import { Button } from "./controls/Button";
 import { SEGMENT_TRAY, segmentClass } from "./controls/SegmentedControl";
 import { OctoMark } from "./icons/OctoMark";
@@ -25,6 +25,9 @@ import {
 import type { LogbookMissionRow, ProjectInfo } from "../lib/types";
 
 const LOGBOOK_FEATURE = "logbook.reports";
+
+/** One line of the room's header: the window bar's height (#1402). */
+const LINE = "h-[var(--bar-h)]";
 
 type Scope = "project" | "global";
 
@@ -108,32 +111,39 @@ export function LogbookRoom({ open, onClose, project }: Props) {
     <OverlayRoom onClose={onClose} ariaLabel="Logbook">
       {/* Header (Atelier, refined, #1352): the room's recipe, as Settings
           has it: the Octo and the label, then the scope and the period as
-          small segmented controls, the totals, Copy and Close. */}
-      <header className="flex min-h-[52px] shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-octo-hairline-soft py-2.5 pl-5 pr-4">
-        <span className="flex shrink-0 items-center gap-2.5">
+          small segmented controls, the totals, Copy and Close. It wraps on a
+          narrow window; every item is a `--bar-h` line, so each line of the
+          header is one and the traffic lights stay on the first
+          (`RoomHeader`, #1402). */}
+      <RoomHeader className="flex-wrap gap-x-4 border-b border-octo-hairline-soft pr-4">
+        <span className={`flex shrink-0 items-center gap-2.5 ${LINE}`}>
           <OctoMark size={18} />
           <h1 className="octo-label">Logbook</h1>
         </span>
 
         {/* Scope switch — hidden when there is no project to scope to. */}
         {project && (
-          <Segmented
-            options={[
-              { key: "project", label: project.name, identifier: true },
-              { key: "global", label: "All missions" },
-            ]}
-            value={scope}
-            onChange={(k) => setScope(k as Scope)}
-          />
+          <span className={`flex items-center ${LINE}`}>
+            <Segmented
+              options={[
+                { key: "project", label: project.name, identifier: true },
+                { key: "global", label: "All missions" },
+              ]}
+              value={scope}
+              onChange={(k) => setScope(k as Scope)}
+            />
+          </span>
         )}
 
-        <Segmented
-          options={PERIODS.map((p) => ({ key: p.key, label: p.label }))}
-          value={period}
-          onChange={(k) => setPeriod(k as PeriodKey)}
-        />
+        <span className={`flex items-center ${LINE}`}>
+          <Segmented
+            options={PERIODS.map((p) => ({ key: p.key, label: p.label }))}
+            value={period}
+            onChange={(k) => setPeriod(k as PeriodKey)}
+          />
+        </span>
 
-        <span className="ml-auto flex shrink-0 items-center gap-2">
+        <span className={`ml-auto flex shrink-0 items-center gap-2 ${LINE}`}>
           {entitled && hasRows && (
             <>
               <span className="mr-1 flex items-baseline gap-3 font-mono text-[11.5px]">
@@ -165,7 +175,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
           )}
           <RoomClose onClose={onClose} label="Close Logbook" />
         </span>
-      </header>
+      </RoomHeader>
 
       <div className="flex-1 overflow-y-auto px-6 pb-8">
         {!entitled ? (
