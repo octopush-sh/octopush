@@ -184,13 +184,23 @@ may merge as the fix), and that pause is the same with the queue.
 conflict, a removal): each try by `automerge.mjs` is said in a comment on the PR ending in
 `<!-- octopush-queued:<sha> -->` ("Putting this in main's merge queue at …, try 1 of 2"),
 posted **before** the enqueue, so a try counts even if nothing can be posted after it. If that
-comment can't be posted, the PR isn't queued (a pause, retried next run). If GitHub refuses the
-enqueue, a second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try back;
-if that one can't be posted either, the try still counts (one fix round too early at worst,
-never an endless loop). GitHub refusing **3** times in a row at the same head (counted back from
-the last try; a try that went in starts the count again) parks the PR (`needs-owner`) with one
-comment, which names GitHub's last reason and still takes the try back, instead of two more
-comments every run; removing `needs-owner` buys one more try. Found again open, approved at that head and out of the queue, the PR is
+comment can't be posted, the PR isn't queued (a pause, retried next run). What follows a failed
+enqueue depends on whether GitHub refused it:
+- **GitHub refused it**: it answered the mutation with GraphQL errors about the PR (the reason in
+  gh's `gh: …` message, quoted in the comment). A second comment ending in
+  `<!-- octopush-queue-failed:<sha> -->` takes the try back. **3** refusals in a row at the same
+  head (counted back from the last try; a try that went in starts the count again) park the PR
+  (`needs-owner`) with one comment, posted instead of that refusal's, which names GitHub's last
+  reason and still takes the try back; removing `needs-owner` buys one more try. If the comment
+  or the label can't be posted, the run's log says so instead of "parked".
+- **GitHub didn't answer it**: an HTTP error (5xx, 429, a 403 rate limit), a rate limit or a
+  token-permission error in the answer, GitHub's own timeout, the network, or an answer without
+  a queue entry. A comment ending in `<!-- octopush-queue-paused:<sha> -->` takes the try back,
+  and it counts toward nothing, so an API incident can't park every approved PR. A pause,
+  retried next run.
+
+If the second comment can't be posted, the try still counts (one fix round too early at worst,
+never an endless loop). Found again open, approved at that head and out of the queue, the PR is
 queued once more, and the comment says it left before. After **2** tries at the same head it
 isn't queued again, and `automerge.mjs` asks GitHub how far the head is behind `main`:
 - **Behind `main`:** the `queue-red` label and a comment ending in
@@ -215,7 +225,7 @@ included. An entry is automerge's only when **both** hold:
 - GitHub's entry was enqueued by a bot (the App), not by a person: the owner's or anyone's
   *Merge when ready* never is;
 - the last queue marker at that head on the PR is automerge's own `octopush-queued` one, not a
-  later `octopush-queue-failed` or `octopush-pm-queued` (below).
+  later `octopush-queue-failed`, `octopush-queue-paused` or `octopush-pm-queued` (below).
 
 Such an entry that now meets a hard refusal (`needs-owner` added while it waited, say) is removed
 with `dequeuePullRequest`, with the workflow's token, as it is parked, and the comment says so; if
@@ -371,8 +381,10 @@ would never run and nothing could merge. Then:
      instead, remove it by hand and tell the PM: the dequeue then needs the App's token.
    - **An entry the App made reads back as a bot.** automerge treats an entry a person enqueued
      as theirs and never touches it, and tells them apart by `mergeQueueEntry.enqueuer`'s type.
-     pm-merge's *Put the PR in main's merge queue* step prints `enqueuer: Bot <the App's login>`
-     right after `queued #N …`. If it prints a `::warning` saying GitHub reports the entry as
+     pm-merge's *Put the PR in main's merge queue* step reads it back after the enqueue (up to
+     three looks, best effort: it never changes the outcome) and prints
+     `enqueuer: Bot <the App's login>` right after `queued #N …`; `enqueuer: not reported` means
+     GitHub hadn't listed the entry yet, so check the next one. If it prints a `::warning` saying GitHub reports the entry as
      enqueued by a `User`, automerge will treat its own entries as someone else's: still safe
      (it never dequeues, labels or comments on them), but parking no longer takes them out of
      the queue. The queue can stay on; until it is fixed, whoever adds `needs-owner` to a PR in

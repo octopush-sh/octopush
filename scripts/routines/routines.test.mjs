@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeGh, APP_REPO, WEB_REPO } from "./gh.mjs";
+import { makeGh, APP_REPO, WEB_REPO, ghReason, graphqlRefusal } from "./gh.mjs";
 import { parseAnswers, pending, applyAll, digestMap, newer } from "./answers.mjs";
 import { refusals, verdictFor, reviewRounds, marker, tryMerge, postReview, MAX_CHANGED_LINES } from "./automerge.mjs";
 import { validateIdeas, rank, digestBody, cmpVersion, localDate, canResurface, waitingItems } from "./ideas.mjs";
@@ -2864,7 +2864,7 @@ test("redaction: `token <hex>` (git's and gh's header form) is redacted; a word 
 
 // ---------------------------------------------------------------- main's merge queue (merge-queue.mjs)
 import { queueMode, REQUIRED_CHECKS, enqueue, enqueueRefusals, queueOutcome, waitForMerge, waitForEmpty, checkRefusals, enqueuerLine, ENQUEUE, DEQUEUE, MISSING_LOOKS } from "./merge-queue.mjs";
-import { queuedMarker, queueRedMarker, queueFailedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, queueRefusals, MAX_QUEUE_TRIES, MAX_QUEUE_REFUSALS, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
+import { queuedMarker, queueRedMarker, queueFailedMarker, queuePausedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, queueRefusals, MAX_QUEUE_TRIES, MAX_QUEUE_REFUSALS, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
 
 const QSHA = "a".repeat(40);
 /** A GitHub that also answers GraphQL: `state(body)` for a PR's state, `entries()` for the queue, `mutation(body)` for writes. Records every call. */
@@ -3090,9 +3090,39 @@ test("tryMerge: a try is recorded or not tried; an enqueue GitHub refuses takes 
   assert.ok(posted >= 2, "the stale label's removal was tried, and its failure ignored");
 });
 
-test(`tryMerge: GitHub refusing the enqueue ${MAX_QUEUE_REFUSALS} times in a row at one head parks the PR, with one comment`, () => {
-  const Q = (x = QSHA) => by(`try\n\n${queuedMarker(x)}`), F = (x = QSHA) => by(`no\n\n${queueFailedMarker(x)}`);
-  // Counting back from the last try: a try with no refusal after it went in, and ends the run.
+/** A failed `gh api` call as Node's execFileSync throws it: the command in the message, gh's words in stderr, a non-zero status. */
+const ghFail = (stderr, stdout = "") => Object.assign(new Error(`Command failed: gh api -X POST graphql --input -\n${stderr}`), { status: 1, stderr, stdout });
+const REFUSED = () => ghFail("gh: Pull request is in an unmergeable state\n", JSON.stringify({ data: { enqueuePullRequest: null }, errors: [{ type: "UNPROCESSABLE", message: "Pull request is in an unmergeable state" }] }));
+const NOT_ANSWERED = {
+  "HTTP 502": () => ghFail("gh: HTTP 502\n", "<html>bad gateway</html>"),
+  "HTTP 503 with a JSON body": () => ghFail("gh: Service Unavailable (HTTP 503)\n", JSON.stringify({ message: "Service Unavailable" })),
+  "HTTP 502 with a GraphQL errors body": () => ghFail("gh: Bad gateway (HTTP 502)\n", JSON.stringify({ errors: [{ message: "Bad gateway" }] })),
+  "a REST rate limit": () => ghFail("gh: API rate limit exceeded for installation ID 1. (HTTP 403)\n", JSON.stringify({ message: "API rate limit exceeded for installation ID 1." })),
+  "HTTP 429": () => ghFail("gh: Too Many Requests (HTTP 429)\n"),
+  "a GraphQL rate limit": () => ghFail("gh: API rate limit exceeded for installation ID 1.\n", JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded for installation ID 1." }] })),
+  "GitHub's own timeout": () => ghFail("gh: Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug.\n", JSON.stringify({ data: null, errors: [{ message: "Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug." }] })),
+  "the token's reach": () => ghFail("gh: Resource not accessible by integration\n", JSON.stringify({ errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] })),
+  "the network": () => ghFail('Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: i/o timeout\n'),
+};
+
+test("gh: a failed call's reason is gh's own message, and only a GraphQL answer with errors is a refusal", () => {
+  assert.equal(ghReason(REFUSED()), "Pull request is in an unmergeable state", "not 'Command failed: gh api …'");
+  assert.equal(ghReason(ghFail("gh: first\nsecond\n")), "first; second", "several GraphQL errors");
+  assert.equal(ghReason(NOT_ANSWERED["the network"]()), 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: i/o timeout');
+  assert.equal(ghReason(new Error("boom\nmore")), "boom");
+  assert.equal(graphqlRefusal(REFUSED()), true);
+  assert.equal(graphqlRefusal(ghFail("gh: Pull request is in an unmergeable state\n")), true, "gh's message without its body: still a GraphQL answer");
+  assert.equal(graphqlRefusal(Object.assign(new Error("GraphQL: x"), { graphqlErrors: [{ message: "x" }] })), true, "errors with exit 0 (makeGh)");
+  for (const [what, fail] of Object.entries(NOT_ANSWERED)) assert.equal(graphqlRefusal(fail()), false, what);
+  assert.equal(graphqlRefusal(new Error("boom")), false, "anything unplaced isn't a refusal");
+  // makeGh hands the GraphQL errors on.
+  assert.deepEqual((() => { try { makeGh(() => JSON.stringify({ errors: [{ message: "no" }] })).graphql("q"); } catch (e) { return e.graphqlErrors; } })(), [{ message: "no" }]);
+});
+
+test(`tryMerge: GitHub refusing the enqueue ${MAX_QUEUE_REFUSALS} times in a row at one head parks the PR, with one comment naming GitHub's reason`, () => {
+  const Q = (x = QSHA) => by(`try\n\n${queuedMarker(x)}`), F = (x = QSHA) => by(`no\n\n${queueFailedMarker(x)}`), P = (x = QSHA) => by(`down\n\n${queuePausedMarker(x)}`);
+  const strangerF = { user: { login: "stranger" }, body: queueFailedMarker(QSHA) };
+  // Counting back from the last try: a try with no outcome after it went in, and ends the run.
   assert.equal(queueRefusals([], QSHA, "octo-reviewer"), 0);
   assert.equal(queueRefusals([Q(), F()], QSHA, "octo-reviewer"), 1);
   assert.equal(queueRefusals([Q(), F(), Q(), F()], QSHA, "octo-reviewer"), 2);
@@ -3100,24 +3130,29 @@ test(`tryMerge: GitHub refusing the enqueue ${MAX_QUEUE_REFUSALS} times in a row
   assert.equal(queueRefusals([Q(), F(), Q(), Q(), F()], QSHA, "octo-reviewer"), 1, "a try that went in in between starts the count again");
   assert.equal(queueRefusals([F(), Q(), F()], QSHA, "octo-reviewer"), 1, "a refusal with no try before it is nothing");
   assert.equal(queueRefusals([Q(), F(), Q("b".repeat(40)), F("b".repeat(40)), Q(), F()], QSHA, "octo-reviewer"), 2, "another head's markers say nothing");
-  assert.equal(queueRefusals([Q(), { user: { login: "stranger" }, body: queueFailedMarker(QSHA) }, Q(), by(`${queueFailedMarker(QSHA)} quoted`)], QSHA, "octo-reviewer"), 0, "forged refusals don't count");
+  assert.equal(queueRefusals([Q(), F(), Q(), strangerF], QSHA, "octo-reviewer"), 0, "a stranger's refusal marker doesn't close the try");
+  assert.equal(queueRefusals([Q(), F(), Q(), by(`${queueFailedMarker(QSHA)} quoted`)], QSHA, "octo-reviewer"), 0, "nor a quoted one");
+  assert.equal(queueRefusals([Q(), F(), by(`quoting ${queuedMarker(QSHA)} here`)], QSHA, "octo-reviewer"), 1, "a quoted try marker isn't a try");
+  assert.equal(queueRefusals([Q(), F(), Q(), P(), Q(), F()], QSHA, "octo-reviewer"), 2, "a try GitHub didn't answer neither counts nor resets");
+  assert.equal(queueTries([Q(), F(), Q(), P()], QSHA, "octo-reviewer"), 0, "both take the try back");
 
-  const refusing = () => queueGh({ mutation: () => ({ errors: [{ message: "Pull request is in an unmergeable state" }] }) });
+  const refusing = () => queueGh({ mutation: () => { throw REFUSED(); } });
   const comments = (act) => act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
-  // The second refusal in a row: said, counted, not parked.
+  // The second refusal in a row: said with GitHub's words, counted, not parked.
   const act = fakeGh([]);
   const second = tryMerge(queueLane({ comments: [Q(), F()] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh });
-  assert.match(second.why.join(), /could not put it in the merge queue/);
-  assert.match(comments(act)[1], new RegExp(`refusal 2 of ${MAX_QUEUE_REFUSALS} in a row before it is parked`));
+  assert.match(second.why.join(), /^could not put it in the merge queue: GraphQL: Pull request is in an unmergeable state$/);
+  assert.equal(comments(act)[1], `It didn't go in the queue (refusal 2 of ${MAX_QUEUE_REFUSALS} in a row before it is parked): GraphQL: Pull request is in an unmergeable state\n\n${queueFailedMarker(QSHA)}`);
   assert.ok(!act.writes.some((w) => w.body.labels), "not parked yet");
   // The third: parked, and one comment instead of the refusal's (the try is still taken back).
   const act2 = fakeGh([]);
   const third = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh });
   assert.equal(third.parked, true, third.why.join());
-  assert.match(third.why.join(), /GitHub refused to put it in main's merge queue 3 times in a row at aaaaaaa: parked/);
+  assert.equal(third.why.join(), "GitHub refused to put it in main's merge queue 3 times in a row at aaaaaaa (last: GraphQL: Pull request is in an unmergeable state): parked");
   const said = comments(act2);
   assert.equal(said.length, 2, "the try, then the one park comment");
   assert.match(said[1], /^Not auto-merged — needs the owner:\n\n- GitHub refused to put this in main's merge queue 3 times in a row at `aaaaaaa` \(last: GraphQL: Pull request is in an unmergeable state\)\. Not tried again at this commit/);
+  assert.doesNotMatch(said[1], /Command failed/);
   assert.ok(said[1].endsWith(queueFailedMarker(QSHA)));
   assert.ok(act2.writes.some((w) => w.body.labels?.includes("needs-owner")));
   const after = [Q(), F(), Q(), F(), by(said[0]), by(said[1])];
@@ -3131,38 +3166,98 @@ test(`tryMerge: GitHub refusing the enqueue ${MAX_QUEUE_REFUSALS} times in a row
   const act4 = fakeGh([]);
   assert.equal(tryMerge(queueLane({ comments: after }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh }).parked, true);
   assert.match(comments(act4)[1], /4 times in a row/);
-  // The park comment can't be posted: no label without its reason, and not reported as parked.
+  // The park comment can't be posted: no label without its reason, and the log says it wasn't parked.
   const tried = [];
-  const flaky = makeGh((args) => { if (args[0] === "-X") { tried.push(args[2]); if (tried.length > 1) throw new Error("gh: HTTP 502"); } return "{}"; });
+  const flaky = makeGh((args) => { if (args[0] === "-X") { tried.push(args[2]); if (tried.length > 1) throw ghFail("gh: Server Error (HTTP 500)\n"); } return "{}"; });
   const lost = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, flaky, 7, ids, { waitMs: 1, queueGh: refusing().gh });
   assert.equal(lost.parked, false);
+  assert.match(lost.why.join(), /3 times in a row at aaaaaaa \(last: GraphQL: Pull request is in an unmergeable state\): not parked, the comment couldn't be posted \(Server Error \(HTTP 500\)\)/);
+  assert.doesNotMatch(lost.why.join(), /: parked/);
   assert.deepEqual(tried.map((p) => p.replace(/^.*\/issues\/7\//, "")), ["comments", "comments"], "the try, then the park comment, which failed: no label after it");
+  // The label can't be added: said so, not "parked".
+  const tried2 = [];
+  const noLabel = makeGh((args) => { if (args[0] === "-X") { tried2.push(args[2]); if (/labels$/.test(args[2])) throw ghFail("gh: Server Error (HTTP 500)\n"); } return "{}"; });
+  const half = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, noLabel, 7, ids, { waitMs: 1, queueGh: refusing().gh });
+  assert.equal(half.parked, false);
+  assert.match(half.why.join(), /: said on the PR, but the needs-owner label couldn't be added \(Server Error \(HTTP 500\)\)/);
 });
 
-test("merge queue: the enqueue reports who GitHub says enqueued, and warns when the App reads as a person", async () => {
-  assert.match(ENQUEUE, /mergeQueueEntry \{ state position enqueuer \{ __typename login \} \}/);
-  const reads = queueGh({ routes: [[/pulls\/7$/, openPr()]], state: () => queuedState({ mergeQueueEntry: null }) });
+test("tryMerge: an enqueue GitHub didn't answer (5xx, a rate limit, a timeout, the network) is a pause that never counts toward parking", () => {
+  const Q = () => by(`try\n\n${queuedMarker(QSHA)}`), F = () => by(`no\n\n${queueFailedMarker(QSHA)}`);
+  for (const [what, fail] of Object.entries(NOT_ANSWERED)) {
+    // Two refusals already: one more real refusal would park it; this doesn't.
+    const act = fakeGh([]);
+    const r = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh({ mutation: () => { throw fail(); } }).gh });
+    assert.equal(r.parked, undefined, what);
+    assert.match(r.why.join(), /^paused: couldn't put it in the merge queue \(GitHub didn't answer the enqueue \(not a refusal\): .+\), and GitHub didn't refuse it — retried next run$/, what);
+    assert.doesNotMatch(r.why.join(), /Command failed/, what);
+    assert.ok(!act.writes.some((w) => w.body.labels), `${what}: no label`);
+    const bodies = act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
+    assert.equal(bodies.length, 2, what);
+    assert.ok(bodies[1].endsWith(queuePausedMarker(QSHA)), `${what}: taken back, not a refusal`);
+    const next = [Q(), F(), Q(), F(), by(bodies[0]), by(bodies[1])];
+    assert.equal(queueRefusals(next, QSHA, "octo-reviewer"), 2, `${what}: still 2`);
+    assert.equal(queueTries(next, QSHA, "octo-reviewer"), 0, `${what}: no try spent`);
+  }
+  // GitHub answering without an entry, or the PR's head moving under the enqueue: not refusals either.
+  const act2 = fakeGh([]);
+  const empty = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: queueGh({ mutation: () => ({ data: { enqueuePullRequest: null } }) }).gh });
+  assert.match(empty.why.join(), /^paused: .*GitHub returned no queue entry for #7 \(not a refusal\)/);
+  assert.ok(!act2.writes.some((w) => w.body.labels));
+});
+
+test("merge queue: the enqueue's outcome never depends on reading who enqueued", () => {
+  assert.match(ENQUEUE, /mergeQueueEntry \{ state position \}\n/, "the mutation asks only for what decides it");
   const app = { __typename: "Bot", login: "some-app" };
-  const writes = queueGh({ mutation: () => ({ data: { enqueuePullRequest: { mergeQueueEntry: { state: "QUEUED", position: 2, enqueuer: app } } } }) });
-  assert.deepEqual(enqueue(reads.gh, writes.gh, APP_REPO, 7, QSHA).enqueuer, app);
-  assert.equal(enqueuerLine(app, true), "enqueuer: Bot some-app");
+  let reads = 0;
+  const states = (after) => () => (++reads === 1 ? queuedState({ mergeQueueEntry: null }) : after());
+  const read = (after) => { reads = 0; return queueGh({ routes: [[/pulls\/7$/, openPr()]], state: states(after) }); };
+  // Read back after the enqueue, through prState.
+  assert.deepEqual(enqueue(read(() => queuedState({ mergeQueueEntry: { state: "QUEUED", position: 1, enqueuer: app } })).gh, queueGh().gh, APP_REPO, 7, QSHA), { queued: true, already: false, state: "QUEUED", position: 1, enqueuer: app });
+  // That read failing, or not listing the entry yet: still queued, enqueuer unknown.
+  for (const after of [() => { throw ghFail("gh: HTTP 502\n"); }, () => queuedState({ mergeQueueEntry: null }), () => null]) {
+    const r = enqueue(read(after).gh, queueGh().gh, APP_REPO, 7, QSHA);
+    assert.deepEqual(r, { queued: true, already: false, state: "QUEUED", position: 1 });
+  }
+  // Up to `looks` reads, a short wait between them.
+  const waits = [];
+  let n = 0;
+  const late = queueGh({ routes: [[/pulls\/7$/, openPr()]], state: () => (++n <= 2 ? queuedState({ mergeQueueEntry: null }) : queuedState({ mergeQueueEntry: { state: "QUEUED", position: 1, enqueuer: app } })) });
+  assert.deepEqual(enqueue(late.gh, queueGh().gh, APP_REPO, 7, QSHA, { looks: 3, sleep: (s) => waits.push(s) }).enqueuer, app);
+  assert.deepEqual(waits, [2]);
+  // And through tryMerge: an unreadable enqueuer leaves a good enqueue a good enqueue.
+  let calls = 0;
+  const lane = queueLane();
+  // tryMerge's read and enqueue's own check succeed; the read after the mutation fails.
+  const gh = { ...lane.gh, graphql: (q, v) => { if (/pullRequest\(number/.test(q) && ++calls > 2) throw ghFail("gh: HTTP 502\n"); return lane.gh.graphql(q, v); } };
+  const act = fakeGh([]);
+  const res = tryMerge(gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(res.queued, true, res.why.join());
+  assert.equal(calls, 3, "the read after the enqueue was tried, and failed");
+  assert.ok(!act.writes.some((w) => /comments$/.test(w.path) && /queue-(failed|paused)/.test(w.body.body)), "not taken back");
+});
+
+test("merge queue: the CLI prints who GitHub says enqueued, and warns only when an entry the App just made reads as a person", async () => {
+  assert.equal(enqueuerLine({ __typename: "Bot", login: "some-app" }, true), "enqueuer: Bot some-app");
   assert.match(enqueuerLine({ __typename: "User", login: "some-app" }, true), /^::warning title=merge queue::GitHub reports this App-made entry as enqueued by User some-app, not a Bot: automerge will treat its own entries as someone else's/);
-  assert.equal(enqueuerLine({ __typename: "User", login: "a-person" }, false), "enqueuer: User a-person", "no warning for an entry the App didn't just make");
+  assert.equal(enqueuerLine({ __typename: "User", login: "a-person" }, false), "enqueuer: User a-person");
   assert.equal(enqueuerLine(null, true), "enqueuer: not reported", "nothing reported: automerge goes by its markers alone");
 
-  // The CLI prints it after the enqueue (pm-merge's and the release's logs carry the check).
   const { spawnSync } = await import("node:child_process");
   const { fileURLToPath } = await import("node:url");
   const { rmSync } = await import("node:fs");
   const dir = mkdtempSync(join(tmpdir(), "mq-"));
   try {
+    // The PR state shows an entry once the mutation ran (or from the start, with STUB_ALREADY).
     writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash
 shift
 if [ "$1" = "-X" ] && [ "$3" = "graphql" ]; then
   body="$(cat)"
   case "$body" in
-    *enqueuePullRequest*) echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"state":"QUEUED","position":1,"enqueuer":{"__typename":"'"$STUB_TYPE"'","login":"some-app"}}}}}' ;;
-    *) echo '{"data":{"repository":{"pullRequest":{"state":"OPEN","merged":false,"headRefOid":"${QSHA}","mergeCommit":null,"mergeQueueEntry":null}}}}' ;;
+    *enqueuePullRequest*) : > "${dir}/enqueued"; echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"state":"QUEUED","position":1}}}}' ;;
+    *)
+      if [ -e "${dir}/enqueued" ] || [ -n "$STUB_ALREADY" ]; then entry='{"state":"QUEUED","position":1,"enqueuer":{"__typename":"'"$STUB_TYPE"'","login":"some-app"}}'; else entry=null; fi
+      echo '{"data":{"repository":{"pullRequest":{"state":"OPEN","merged":false,"headRefOid":"${QSHA}","mergeCommit":null,"mergeQueueEntry":'"$entry"'}}}}' ;;
   esac
   exit 0
 fi
@@ -3171,15 +3266,28 @@ case "$1" in
   *) echo '[]' ;;
 esac
 `, { mode: 0o755 });
-    const cli = (type) => spawnSync(process.execPath, [fileURLToPath(new URL("./merge-queue.mjs", import.meta.url)), "enqueue", "7", QSHA], {
-      encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "app-token", OCTOPUSH_ROUTINE_REPO: APP_REPO, STUB_TYPE: type },
-    });
-    const bot = cli("Bot");
+    const cli = (env) => {
+      rmSync(join(dir, "enqueued"), { force: true });
+      return spawnSync(process.execPath, [fileURLToPath(new URL("./merge-queue.mjs", import.meta.url)), "enqueue", "7", QSHA], {
+        encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "app-token", OCTOPUSH_ROUTINE_REPO: APP_REPO, STUB_ALREADY: "", ...env },
+      });
+    };
+    const bot = cli({ STUB_TYPE: "Bot" });
     assert.equal(bot.status, 0, bot.stderr);
     assert.match(bot.stdout, /queued #7 at aaaaaaa in main's merge queue \(QUEUED, position 1\)\nenqueuer: Bot some-app\n/);
-    const user = cli("User");
+    const user = cli({ STUB_TYPE: "User" });
     assert.equal(user.status, 0, user.stderr);
     assert.match(user.stdout, /\n::warning title=merge queue::GitHub reports this App-made entry as enqueued by User some-app, not a Bot/);
+    // Already in the queue: someone else's entry, whoever it was; no warning about the App.
+    const already = cli({ STUB_TYPE: "User", STUB_ALREADY: "1" });
+    assert.equal(already.status, 0, already.stderr);
+    assert.match(already.stdout, /\(already there, QUEUED, position 1\)\nenqueuer: User some-app\n/);
+    assert.doesNotMatch(already.stdout, /::warning/);
+    // No App token (outside Actions, with the default gh login): not the App's entry; no warning.
+    const mine = cli({ STUB_TYPE: "User", GITHUB_ACTIONS: "false", OCTOPUSH_QUEUE_TOKEN: "" });
+    assert.equal(mine.status, 0, mine.stderr);
+    assert.match(mine.stdout, /\(QUEUED, position 1\)\nenqueuer: User some-app\n/);
+    assert.doesNotMatch(mine.stdout, /::warning/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

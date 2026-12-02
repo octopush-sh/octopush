@@ -30,7 +30,7 @@
 // mutation carries expectedHeadOid=<sha>, so GitHub refuses it if the head
 // moved in between.
 import { pathToFileURL } from "node:url";
-import { makeGh, ghRunAs, APP_REPO, ciStatus, reportFatal, openReleasePr } from "./gh.mjs";
+import { makeGh, ghRunAs, APP_REPO, ciStatus, reportFatal, openReleasePr, ghReason, graphqlRefusal } from "./gh.mjs";
 
 const SHA = /^[0-9a-f]{40}$/;
 const short = (s) => String(s ?? "?").slice(0, 7);
@@ -64,7 +64,7 @@ export const incompleteReason = (q) => `main's merge queue doesn't require ${q.m
 
 export const ENQUEUE = `mutation($id: ID!, $sha: GitObjectID!) {
   enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $sha }) {
-    mergeQueueEntry { state position enqueuer { __typename login } }
+    mergeQueueEntry { state position }
   }
 }`;
 
@@ -89,6 +89,8 @@ export const QUEUE_ENTRIES = `query($owner: String!, $name: String!) {
     }
   }
 }`;
+
+const sleepSec = (s) => { if (s > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s * 1000); };
 
 /** Why the PR (REST shape) must not be put in the queue at `sha` (pure). */
 export function enqueueRefusals(pr, sha) {
@@ -130,10 +132,15 @@ export function dequeue(gh, nodeId) {
  * App's token) sends the mutation. Already queued at that head counts as
  * queued (a retry must not fail on it). With `containsMain`, only a head that
  * already contains main is queued (the release: whatever lands below it must
- * be in its notes). Returns { queued, state, position, already[, enqueuer] }
- * or { queued: false, why }. Throws when GitHub refuses the mutation.
+ * be in its notes). Returns { queued, state, position, already[, enqueuer] };
+ * { queued: false, why } when a check here stops it; { queued: false,
+ * refused: true, why } when GitHub answers the mutation with GraphQL errors (a
+ * refusal, graphqlRefusal). Throws when GitHub doesn't answer it (HTTP 5xx, a
+ * rate limit, a timeout, the network) or answers without an entry: nothing
+ * says it refused. `enqueuer` (who GitHub says enqueued) is read afterwards,
+ * best effort, in up to `looks` reads; it never decides the outcome.
  */
-export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false } = {}) {
+export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false, looks = 1, sleep = sleepSec } = {}) {
   const pr = gh.get(`repos/${repo}/pulls/${n}`);
   const why = enqueueRefusals(pr, sha);
   if (why.length) return { queued: false, why };
@@ -143,12 +150,27 @@ export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false } = {}
     if (behind !== 0) return { queued: false, why: [Number.isInteger(behind) ? `main moved: ${short(sha)} is ${behind} commit(s) behind it` : "can't tell whether the head contains main"] };
   }
   const now = prState(gh, repo, n);
-  const withEnqueuer = (e) => (e.enqueuer ? { enqueuer: e.enqueuer } : {});
+  const withEnqueuer = (e) => (e?.enqueuer ? { enqueuer: e.enqueuer } : {});
   if (now.mergeQueueEntry && now.headRefOid === sha) return { queued: true, already: true, state: now.mergeQueueEntry.state, position: now.mergeQueueEntry.position, ...withEnqueuer(now.mergeQueueEntry) };
-  const res = queueGh.graphql(ENQUEUE, { id: pr.node_id, sha });
+  let res;
+  try {
+    res = queueGh.graphql(ENQUEUE, { id: pr.node_id, sha });
+  } catch (e) {
+    if (graphqlRefusal(e)) {
+      const msgs = Array.isArray(e?.graphqlErrors) ? e.graphqlErrors.map((x) => x?.message ?? "error").join("; ") : ghReason(e);
+      return { queued: false, refused: true, why: [`GraphQL: ${msgs}`] };
+    }
+    throw new Error(`GitHub didn't answer the enqueue (not a refusal): ${ghReason(e)}`);
+  }
   const entry = res?.data?.enqueuePullRequest?.mergeQueueEntry;
-  if (!entry) throw new Error(`GitHub returned no queue entry for #${n}`);
-  return { queued: true, already: false, state: entry.state, position: entry.position, ...withEnqueuer(entry) };
+  if (!entry) throw new Error(`GitHub returned no queue entry for #${n} (not a refusal)`);
+  // Who enqueued, read back as automerge reads it (prState), best effort: it never undoes the enqueue.
+  let enqueuer = null;
+  for (let i = 0; i < looks && !enqueuer; i++) {
+    if (i) sleep(2);
+    try { const after = prState(gh, repo, n); if (after.headRefOid === sha) enqueuer = after.mergeQueueEntry?.enqueuer ?? null; } catch { /* unread: reported as such */ }
+  }
+  return { queued: true, already: false, state: entry.state, position: entry.position, ...withEnqueuer({ enqueuer }) };
 }
 
 /**
@@ -171,7 +193,6 @@ export function queueOutcome(pr, sha, missing = MISSING_LOOKS) {
   return null;
 }
 
-const sleepSec = (s) => { if (s > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s * 1000); };
 
 /** Poll until the PR merges or leaves the queue. Returns { merged, sha } or { merged: false, why }. */
 export function waitForMerge(gh, repo, n, sha, { timeoutSec = 5400, pollSec = 30, sleep = sleepSec, now = () => Date.now() } = {}) {
@@ -294,7 +315,7 @@ function main(argv, env = process.env) {
       console.log(`not queued #${n}: OCTOPUSH_QUEUE_TOKEN is not set (the Octopush Cycle App's token; an enqueue with GITHUB_TOKEN would start no merge_group run)`);
       return 1;
     }
-    const r = enqueue(gh, token ? makeGh(ghRunAs(token)) : gh, opts.repo, n, sha, { containsMain: opts.containsMain });
+    const r = enqueue(gh, token ? makeGh(ghRunAs(token)) : gh, opts.repo, n, sha, { containsMain: opts.containsMain, looks: 3 });
     if (!r.queued) { console.log(`not queued #${n}:\n${r.why.map((w) => `  - ${w}`).join("\n")}`); return 1; }
     console.log(`queued #${n} at ${short(sha)} in main's merge queue (${r.already ? "already there, " : ""}${r.state}, position ${r.position})`);
     console.log(enqueuerLine(r.enqueuer, !!token && !r.already));
