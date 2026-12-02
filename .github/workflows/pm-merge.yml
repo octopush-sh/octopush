@@ -31,6 +31,7 @@ permissions:
   contents: read
   pull-requests: read
   actions: read   # CI on the head
+  issues: write   # the marker that says this entry is the PM's (automerge leaves it alone)
 
 concurrency:
   group: pm-merge-${{ inputs.pr }}
@@ -71,6 +72,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/routines/merge-queue.mjs check "$PR" "$SHA"
+
+      - name: Mark the entry as the PM's, before it exists
+        # automerge.mjs takes a PR out of the queue only when its last queue
+        # marker at that head is its own; this one says the entry is the PM's.
+        # Posted first, so the last marker at this head is the PM's even if a
+        # later step fails (an earlier automerge try may have left its own).
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="Putting this in main's merge queue at \`${SHA:0:7}\` for the PM (pm-merge.yml). Automerge leaves this entry alone.
+
+          <!-- octopush-pm-queued:$SHA -->" >/dev/null
 
       - name: Queue token (this repo only; used for the one enqueue)
         id: token

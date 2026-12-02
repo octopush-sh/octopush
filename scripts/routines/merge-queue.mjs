@@ -77,7 +77,7 @@ export const PR_STATE = `query($owner: String!, $name: String!, $n: Int!) {
     pullRequest(number: $n) {
       state merged headRefOid
       mergeCommit { oid }
-      mergeQueueEntry { state position }
+      mergeQueueEntry { state position enqueuer { __typename login } }
     }
   }
 }`;

@@ -32,7 +32,7 @@
 // Identities (owner / builder / reviewer) come from identity.mjs.
 import { readFileSync } from "node:fs";
 import { makeGh, ghRunAs, ghForRepo, APP_REPO, WEB_REPO, EPIKU_REPO, tokenEnvFor, markPrivate, safeError, ciStatus, mainCi, labelsOf, sanitize, reportFatal, openReleasePr } from "./gh.mjs";
-import { loadIdentities, requireIdentities, reviewerToken, assertActingAs, sameLogin, idsForRepo } from "./identity.mjs";
+import { loadIdentities, requireIdentities, reviewerToken, assertActingAs, sameLogin, idsForRepo, ACTIONS_BOT } from "./identity.mjs";
 import { queueMode, incompleteReason, enqueue, dequeue, prState, queueEntries } from "./merge-queue.mjs";
 
 export const MAX_CHANGED_LINES = 800;
@@ -473,17 +473,51 @@ export function parseVerdict(text, secrets = [], { dataClass = false } = {}) {
  * cost another full CI run per attempt and hold up the PRs behind it. Only
  * markers that end a comment of the reviewer account count (postReview's rule):
  * agent text is sanitized and can't carry one.
+ *
+ * The queued marker is posted before the enqueue, so a try counts even if
+ * nothing can be posted after it; an enqueue GitHub refuses is then marked
+ * `queueFailedMarker(sha)`, which takes that try back. (If that comment fails
+ * too, the try still counts: one fix round too early, never an endless loop.)
+ * pm-merge.yml marks its own enqueues `pmQueuedMarker(sha)`. A PR in the queue
+ * is automerge's to take out only when its last such marker at that head is
+ * automerge's own queued marker and no person enqueued it by hand: entries
+ * the PM, the owner or anyone else put there are left alone.
  */
 export const MAX_QUEUE_TRIES = 2;
 export const QUEUE_RED_LABEL = "queue-red";
 export const queuedMarker = (sha) => `<!-- octopush-queued:${sha} -->`;
+export const queueFailedMarker = (sha) => `<!-- octopush-queue-failed:${sha} -->`;
+export const pmQueuedMarker = (sha) => `<!-- octopush-pm-queued:${sha} -->`;
 export const queueRedMarker = (sha) => `<!-- octopush-queue-red:${sha} -->`;
 const endingWith = (comments, mark, by) => comments.filter((c) => sameLogin(c.user?.login, by) && (c.body ?? "").trimEnd().endsWith(mark)).length;
-export const queueTries = (comments, sha, by) => endingWith(comments, queuedMarker(sha), by);
+export const queueTries = (comments, sha, by) => Math.max(0, endingWith(comments, queuedMarker(sha), by) - endingWith(comments, queueFailedMarker(sha), by));
 export const isQueueRed = (comments, sha, by) => endingWith(comments, queueRedMarker(sha), by) > 0;
+/**
+ * Did automerge itself put the PR in the queue at `sha` (its queue entry `entry`)?
+ * A person's entry (the owner's or a collaborator's *Merge when ready*) never is;
+ * a bot's (the App enqueues for both automerge and pm-merge) is automerge's only
+ * when its last queue marker at that head is automerge's own.
+ */
+export function botQueued(comments, sha, by, entry, owner) {
+  if (!entry) return false;
+  const who = entry.enqueuer;
+  if (who && (who.__typename === "User" || sameLogin(who.login, owner))) return false;
+  let last = null;
+  for (const c of comments) {
+    const login = c.user?.login;
+    const body = (c.body ?? "").trimEnd();
+    // pm-merge.yml always posts as the workflow's bot, the reviewer account in
+    // Actions; it counts from there in a Mac setup too (it can only leave an entry alone).
+    if (body.endsWith(pmQueuedMarker(sha)) && (sameLogin(login, by) || sameLogin(login, ACTIONS_BOT))) { last = "pm"; continue; }
+    if (!sameLogin(login, by)) continue;
+    if (body.endsWith(queuedMarker(sha))) last = "bot";
+    else if (body.endsWith(queueFailedMarker(sha))) last = "failed";
+  }
+  return last === "bot";
+}
 
 /** "Not yet" reasons that shouldn't park a PR (paused, conflicts: a fix round). */
-const transient = (w) => /^CI is (pending|none)|^no approving review|^GitHub hasn't computed|^the beta channel isn't live|^paused: |^PR has merge conflicts|^could not put it in the merge queue|^left main's merge queue/.test(w);
+const transient = (w) => /^CI is (pending|none)|^no approving review|^GitHub hasn't computed|^the beta channel isn't live|^paused: |^PR has merge conflicts|^could not put it in the merge queue|^left main's merge queue|^in main's merge queue, put there by/.test(w);
 
 export function betaChannelLive(gh) {
   try { return !!gh.get(`repos/${APP_REPO}/contents/.github/workflows/promote.yml?ref=main`)?.sha; } catch { return false; }
@@ -562,10 +596,12 @@ export { RELEASE_BRANCH, RELEASE_PR_STALE_MS, openReleasePr } from "./gh.mjs";
  * Without a merge queue on main: a direct merge pinned to that head (`actGh`).
  * With one (docs/ROUTINES.md "The merge queue"): the PR goes in the queue at
  * that head with the App's token (`queueGh`; merge-queue.mjs), and the queue
- * merges it once CI passes on it on top of main. A queued PR that now meets a
- * hard refusal is taken out of the queue as it is parked; one that left the
- * queue unmerged MAX_QUEUE_TRIES times goes to a fix round instead of back in.
- * Returns { merged }, { queued }, { queueRed } or { merged: false, why }.
+ * merges it once CI passes on it on top of main. A PR automerge queued that now
+ * meets a hard refusal is taken out of the queue as it is parked; an entry the
+ * PM or a person queued is left alone (botQueued). One that left the queue
+ * unmerged MAX_QUEUE_TRIES times goes to a fix round instead of back in, or is
+ * parked when its head already contains main.
+ * Returns { merged }, { queued }, { queueRed[, parked] }, { leftAlone } or { merged: false, why }.
  */
 export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh = null } = {}) {
   // GitHub computes mergeability lazily (null right after main moves): ask again briefly.
@@ -582,13 +618,21 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
   try { release = openReleasePr(gh, APP_REPO); } catch { release = "error"; }
   try { const q = queueMode(gh, APP_REPO); queue = q.mode === "on" ? true : q.mode === "off" ? false : q; } catch { queue = "error"; }
   if (queue === true || queue?.mode === "incomplete") { try { state = prState(gh, APP_REPO, n); } catch { queueState = "error"; } }
+  const inQueue = !!state?.mergeQueueEntry && state.headRefOid === sha;
+  // Someone else's entry (pm-merge's, or a person's by hand): not automerge's to
+  // take out, label or comment on, whatever the rules below would say.
+  if (inQueue && !botQueued(comments, sha, ids.reviewer, state.mergeQueueEntry, ids.owner)) {
+    return { merged: false, leftAlone: true, why: ["in main's merge queue, put there by the PM or a person, not automerge: left alone"] };
+  }
   if (main.state === "red") { try { behind = gh.get(`repos/${APP_REPO}/compare/${main.sha}...${sha}`)?.behind_by ?? null; } catch { behind = null; } }
-  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh, queueState });
+  // Already queued at this head: no token is needed for it.
+  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh || inQueue, queueState });
   if (why.length) {
     let dequeued = null;
     if (why.some((w) => !transient(w))) {
-      // Parked while waiting in the queue: out of it too, or the queue would still merge it.
-      if (state?.mergeQueueEntry) { try { dequeue(actGh, pr.node_id); dequeued = true; } catch { dequeued = false; } }
+      // Parked while waiting in the queue where automerge put it: out of it too,
+      // or the queue would still merge it. (Others' entries returned above.)
+      if (inQueue) { try { dequeue(actGh, pr.node_id); dequeued = true; } catch { dequeued = false; } }
       const queueLine = dequeued === true ? "Taken out of main's merge queue.\n\n"
         : dequeued === false ? "**Still in main's merge queue:** it couldn't be taken out; use *Remove from queue* on this PR.\n\n" : "";
       actGh.send("POST", `repos/${APP_REPO}/issues/${n}/labels`, { labels: ["needs-owner"] });
@@ -602,30 +646,50 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
     // The queue tests the PR on top of main and merges that tested commit, so
     // nothing here needs the head to contain main (only the red-main pause above
     // asks for it). enqueue re-reads the PR and pins the mutation to this head.
-    if (state?.mergeQueueEntry && state.headRefOid === sha) return { merged: false, queued: true, already: true, state: state.mergeQueueEntry.state, why: [] };
+    if (inQueue) return { merged: false, queued: true, already: true, state: state.mergeQueueEntry.state, why: [] };
     const done = queueTries(comments, sha, ids.reviewer);
     if (done >= MAX_QUEUE_TRIES) {
-      if (!isQueueRed(comments, sha, ids.reviewer)) {
-        actGh.send("POST", `repos/${APP_REPO}/issues/${n}/labels`, { labels: [QUEUE_RED_LABEL] });
+      if (isQueueRed(comments, sha, ids.reviewer)) return { merged: false, queueRed: true, why: [`left main's merge queue ${done} times at ${sha.slice(0, 7)} without merging: sent to a fix round`] };
+      // A fix round merges main into the branch. When the head already contains
+      // main there is nothing to merge, and the builder's round would change no
+      // files: parked instead, for the PM or the owner to read the merge group's run.
+      let behindMain = null;
+      try { behindMain = gh.get(`repos/${APP_REPO}/compare/main...${sha}`)?.behind_by; } catch { behindMain = null; }
+      if (!Number.isInteger(behindMain)) return { merged: false, why: ["paused: can't tell whether the head contains main (it left the queue unmerged twice) — retried next run"] };
+      if (behindMain === 0) {
+        actGh.send("POST", `repos/${APP_REPO}/issues/${n}/labels`, { labels: ["needs-owner", QUEUE_RED_LABEL] });
         actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, {
-          body: `Left main's merge queue ${done} times at \`${sha.slice(0, 7)}\` without merging: its merge group's CI failed or didn't report in time on top of main (or it conflicted, or someone removed it). Not queued again at this commit. Sent to the builder for a fix round: main is merged into the branch, so this PR's own CI runs on what the queue tests.\n\n${queueRedMarker(sha)}`,
+          body: `Not auto-merged — needs the owner:\n\n- left main's merge queue ${done} times at \`${sha.slice(0, 7)}\` without merging, and this head already contains main, so a fix round would have nothing to merge: read its merge groups' failed CI runs (or the queue's reason) and decide.\n\n<!-- octopush-automerge:${sha}:refused -->`,
         });
+        return { merged: false, queueRed: true, parked: true, why: [`left main's merge queue ${done} times at ${sha.slice(0, 7)}, and the head already contains main: parked`] };
       }
+      actGh.send("POST", `repos/${APP_REPO}/issues/${n}/labels`, { labels: [QUEUE_RED_LABEL] });
+      actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, {
+        body: `Left main's merge queue ${done} times at \`${sha.slice(0, 7)}\` without merging: its merge group's CI failed or didn't report in time on top of main (or it conflicted, or someone removed it). Not queued again at this commit. Sent to the builder for a fix round: main, ${behindMain} commit(s) ahead of this branch, is merged in, so this PR's own CI runs on what the queue tests.\n\n${queueRedMarker(sha)}`,
+      });
       return { merged: false, queueRed: true, why: [`left main's merge queue ${done} times at ${sha.slice(0, 7)} without merging: sent to a fix round`] };
     }
+    // The try is recorded before the enqueue, so it counts even if nothing can be posted after it.
     try {
-      const q = enqueue(gh, queueGh, APP_REPO, n, sha);
-      if (!q.queued) return { merged: false, why: q.why.map((w) => `could not put it in the merge queue: ${w}`) };
-      if (!q.already) {
-        if (labelsOf(pr).includes(QUEUE_RED_LABEL)) { try { actGh.send("DELETE", `repos/${APP_REPO}/issues/${n}/labels/${QUEUE_RED_LABEL}`); } catch { /* a stale label only */ } }
-        actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, {
-          body: `Put in main's merge queue at \`${sha.slice(0, 7)}\` (try ${done + 1} of ${MAX_QUEUE_TRIES}${done ? "; it left the queue unmerged before" : ""}).\n\n${queuedMarker(sha)}`,
-        });
-      }
-      return { merged: false, queued: true, state: q.state, already: q.already, why: [] };
+      actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, {
+        body: `Putting this in main's merge queue at \`${sha.slice(0, 7)}\` (try ${done + 1} of ${MAX_QUEUE_TRIES}${done ? "; it left the queue unmerged before" : ""}).\n\n${queuedMarker(sha)}`,
+      });
     } catch (e) {
-      return { merged: false, why: [`could not put it in the merge queue: ${String(e?.message ?? e).split("\n")[0]}`] };
+      return { merged: false, why: [`paused: couldn't record the try on the PR, so it isn't queued (${String(e?.message ?? e).split("\n")[0]}) — retried next run`] };
     }
+    let q;
+    try {
+      q = enqueue(gh, queueGh, APP_REPO, n, sha);
+    } catch (e) {
+      q = { queued: false, why: [String(e?.message ?? e).split("\n")[0]] };
+    }
+    if (!q.queued) {
+      // Not in: that try is taken back (best effort; if this fails too, it still counts).
+      try { actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, { body: `It didn't go in the queue: ${sanitize(q.why.join("; "))}\n\n${queueFailedMarker(sha)}` }); } catch { /* counted: an early fix round at worst */ }
+      return { merged: false, why: q.why.map((w) => `could not put it in the merge queue: ${w}`) };
+    }
+    if (labelsOf(pr).includes(QUEUE_RED_LABEL)) { try { actGh.send("DELETE", `repos/${APP_REPO}/issues/${n}/labels/${QUEUE_RED_LABEL}`); } catch { /* a stale label only */ } }
+    return { merged: false, queued: true, state: q.state, already: q.already, why: [] };
   }
   const res = actGh.send("PUT", `repos/${APP_REPO}/pulls/${n}/merge`, { merge_method: "merge", sha });
   return { merged: !!res?.merged, why: res?.merged ? [] : [res?.message ?? "merge failed"] };
@@ -794,6 +858,7 @@ async function main() {
     if (r.merged) { console.log(`merged #${a}`); return 0; }
     if (r.queued) { console.log(`queued #${a} in main's merge queue (${r.already ? "already there, " : ""}${r.state})`); return 0; }
     if (r.queueRed) { console.log(`not queued #${a}: ${r.why[0]}`); return 1; }
+    if (r.leftAlone) { console.log(`left #${a} alone: ${r.why[0]}`); return 0; }
     console.log(`not merged #${a}:\n${r.why.map((w) => `  - ${w}`).join("\n")}`);
     return 1;
   }

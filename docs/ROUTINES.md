@@ -73,7 +73,8 @@ before the PR is parked:
   conflicted PR is not reviewed until then; `automerge.mjs` treats conflicts as "not yet", never
   as a park.
 - **The PR left main's merge queue twice at the same head** (`queue-red`, [The merge queue](#the-merge-queue)).
-  The round merges main into the branch, so the PR's own CI runs on what the queue tested.
+  The round merges main into the branch, so the PR's own CI runs on what the queue tested. A head
+  that already contains main gets no round (it would have nothing to merge): it is parked.
 - **Main moved past the fix for a red main.** See below.
 
 A missing changeset parks a PR only when the reviewer says users will notice the change: its
@@ -180,23 +181,46 @@ required the head to contain `main`, except while `main` is red (a PR whose head
 may merge as the fix), and that pause is the same with the queue.
 
 **A PR that leaves the queue unmerged** (its merge group failed or didn't report in time, a
-conflict, a removal): each enqueue by `automerge.mjs` is said in a comment on the PR ending in
-`<!-- octopush-queued:<sha> -->`. Found again open, approved at that head and out of the queue,
-it is queued once more, and the comment says it left before. After **2** tries at the same head
-it isn't queued again: it gets the `queue-red` label and a comment ending in
-`<!-- octopush-queue-red:<sha> -->`, which sends it to a **fix round** ([Fix rounds](#fix-rounds)):
-the builder merges `main` into the branch, so the PR's own CI now tests what the queue tested,
-and a real failure reaches the builder as red CI with its log. Two, because one failure can be a
-flake, a starved macOS runner or another entry's fault, while a second at the same head on a
-newer `main` is the PR itself; a third would spend another full CI run and hold up the PRs behind
-it. A new head starts the count again and drops the label.
+conflict, a removal): each try by `automerge.mjs` is said in a comment on the PR ending in
+`<!-- octopush-queued:<sha> -->` ("Putting this in main's merge queue at …, try 1 of 2"),
+posted **before** the enqueue, so a try counts even if nothing can be posted after it. If that
+comment can't be posted, the PR isn't queued (a pause, retried next run). If GitHub refuses the
+enqueue, a second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try back;
+if that one can't be posted either, the try still counts (one fix round too early at worst,
+never an endless loop). Found again open, approved at that head and out of the queue, the PR is
+queued once more, and the comment says it left before. After **2** tries at the same head it
+isn't queued again, and `automerge.mjs` asks GitHub how far the head is behind `main`:
+- **Behind `main`:** the `queue-red` label and a comment ending in
+  `<!-- octopush-queue-red:<sha> -->`, which sends it to a **fix round** ([Fix rounds](#fix-rounds)):
+  the builder merges `main` into the branch, so the PR's own CI now tests what the queue tested,
+  and a real failure reaches the builder as red CI with its log.
+- **Already contains `main`:** a fix round would have nothing to merge and would change no file,
+  so the PR is **parked** (`needs-owner` and `queue-red`), with a comment saying so: read its
+  merge groups' failed runs (or the reason the queue gave) and decide.
+- **Can't tell** (the compare failed): a pause, asked again next run.
 
-**Parking takes a PR out of the queue.** The `merge` job also rechecks the builder's PRs that are
-in the queue (`automerge.mjs queued`), parked ones included. One that now meets a hard refusal
-(`needs-owner` added while it waited, say) is removed with `dequeuePullRequest` as it is parked,
-and the comment says so; if that fails, the comment says it is still queued. Others' PRs in the
-queue (the PM's, the release's) are left alone. By hand: **Remove from queue** on the PR, or close
-it.
+Two tries, because one failure can be a flake, a starved macOS runner or another entry's fault,
+while a second at the same head on a newer `main` is the PR itself; a third would spend another
+full CI run and hold up the PRs behind it. A new head starts the count again and drops the label.
+Every marker counts only when it ends a comment of the reviewer account (`github-actions[bot]` in
+Actions): agent text is sanitized and can't carry one, and a quoted marker or someone else's
+comment counts for nothing.
+
+**Parking takes a PR out of the queue, only when `automerge.mjs` put it there.** The `merge` job
+also rechecks the builder's PRs that are in the queue (`automerge.mjs queued`), parked ones
+included. An entry is automerge's only when **both** hold:
+- GitHub's entry was enqueued by a bot (the App), not by a person: the owner's or anyone's
+  *Merge when ready* never is;
+- the last queue marker at that head on the PR is automerge's own `octopush-queued` one, not a
+  later `octopush-queue-failed` or `octopush-pm-queued` (below).
+
+Such an entry that now meets a hard refusal (`needs-owner` added while it waited, say) is removed
+with `dequeuePullRequest`, with the workflow's token, as it is parked, and the comment says so; if
+that fails, the comment says it is still queued. **Every other entry is left alone**: the PM's,
+the owner's, anyone's by hand and the release's get no dequeue, no label and no comment, whatever
+the rules would say (the run prints `left #N alone`); whoever queued it removes it. An entry
+automerge put there needs no queue token to be found again ("already queued"), so a run without
+one doesn't pause it. By hand: **Remove from queue** on the PR, or close it.
 
 **The PM's merges: `pm-merge.yml`.** The PM's session reaches GitHub through REST only, so it
 dispatches a workflow:
@@ -210,8 +234,10 @@ It runs only from `main` (from any other ref its first step fails, so the run is
 green run with a skipped job) and only when your account started it (the PM uses it; a workflow's
 token is refused). It refuses unless the PR is open, into `main`, not a draft, its head is exactly
 `sha`, CI is green on that commit, `main`'s queue requires CI's four checks, and no release PR is
-open (unless it is that release PR). Then it enqueues at `sha` with the App's token, revokes the
-token, and waits up to 85 min: the run passes when the PR merged at that head and fails when it
+open (unless it is that release PR). Then, before the token exists, it posts a comment on the PR
+ending in `<!-- octopush-pm-queued:<sha> -->`, as the workflow's bot (its one write permission,
+`issues: write`), which tells `automerge.mjs` the entry is the PM's. Then it enqueues at `sha`
+with the App's token, revokes the token, and waits up to 85 min: the run passes when the PR merged at that head and fails when it
 left the queue unmerged. The review rule is unchanged: an independent review must have approved
 that exact commit first (VISION.md §8).
 
@@ -333,6 +359,12 @@ would never run and nothing could merge. Then:
    - **An enqueue with a workflow's `GITHUB_TOKEN` starts no `merge_group` run** (why the App's
      token enqueues): nothing to do unless a `merge_group` run ever shows up for an entry no App or
      person enqueued.
+   - **`dequeuePullRequest` with the workflow's `GITHUB_TOKEN` works.** Parking takes automerge's
+     entries out with that token, not the App's. On a throwaway agent PR that automerge queued
+     (its comment says "Putting this in main's merge queue"), add `needs-owner` while it waits,
+     and see the next `nightly-review` `merge` job's comment say *Taken out of main's merge
+     queue* and the PR leave the queue. If the comment says *Still in main's merge queue*
+     instead, remove it by hand and tell the PM: the dequeue then needs the App's token.
    - Then the next `nightly-release`: its *Put the release PR in main's merge queue* and *Wait for
      the merge queue, then tag* steps, and the tag on the commit the queue landed.
 5. **To turn it off:** set the ruleset to **Disabled**. The scripts see no queue and merge

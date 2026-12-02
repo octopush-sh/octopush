@@ -2864,7 +2864,7 @@ test("redaction: `token <hex>` (git's and gh's header form) is redacted; a word 
 
 // ---------------------------------------------------------------- main's merge queue (merge-queue.mjs)
 import { queueMode, REQUIRED_CHECKS, enqueue, enqueueRefusals, queueOutcome, waitForMerge, waitForEmpty, checkRefusals, ENQUEUE, DEQUEUE, MISSING_LOOKS } from "./merge-queue.mjs";
-import { queuedMarker, queueRedMarker, MAX_QUEUE_TRIES, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
+import { queuedMarker, queueRedMarker, queueFailedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, MAX_QUEUE_TRIES, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
 
 const QSHA = "a".repeat(40);
 /** A GitHub that also answers GraphQL: `state(body)` for a PR's state, `entries()` for the queue, `mutation(body)` for writes. Records every call. */
@@ -3030,30 +3030,64 @@ test("merge queue: in Actions the CLI never enqueues with the workflow's own tok
 
 /** tryMerge in queue mode: the lane's reads, main's rules, the PR's place in the queue, and earlier comments. */
 const qPr = (over = {}) => basePr({ head: { sha: QSHA, repo: { full_name: APP_REPO }, ref: "agent/issue-7" }, node_id: "PR_7", ...over });
-const queueLane = ({ rules = QUEUE_ON, state = queuedState({ mergeQueueEntry: null }), comments = [], files, pr = qPr() } = {}) => {
-  const lane = laneRoutes({ pr, files, comment: marker(QSHA, "approve") }).filter(([re]) => !String(re).includes("issues\\/7\\/comments"));
+const queueLane = ({ rules = QUEUE_ON, state = queuedState({ mergeQueueEntry: null }), comments = [], files, pr = qPr(), behindMain = 3, open } = {}) => {
+  const lane = laneRoutes({ pr, files, comment: marker(QSHA, "approve"), ...(open ? { open } : {}) }).filter(([re]) => !String(re).includes("issues\\/7\\/comments"));
   return queueGh({
-    routes: [[/rules\/branches\/main$/, rules], [/issues\/7\/comments/, [{ user: { login: "octo-reviewer" }, body: marker(QSHA, "approve") }, ...comments]], ...lane, [new RegExp(`actions/runs\\?head_sha=${QSHA}`), { workflow_runs: [runOf("success")] }]],
+    routes: [[/rules\/branches\/main$/, rules], [/issues\/7\/comments/, [{ user: { login: "octo-reviewer" }, body: marker(QSHA, "approve") }, ...comments]], [new RegExp(`compare/main\\.\\.\\.${QSHA}$`), { behind_by: behindMain }], ...lane, [new RegExp(`actions/runs\\?head_sha=${QSHA}`), { workflow_runs: [runOf("success")] }]],
     state: () => state,
   });
 };
+/** In the queue at the head, put there by `login` (the App's bot for automerge and pm-merge, the owner by hand). */
+const entryBy = (login = "octopush-cycle", type = "Bot") => queuedState({ mergeQueueEntry: { state: "QUEUED", position: 1, enqueuer: { __typename: type, login } } });
 const by = (body) => ({ user: { login: "octo-reviewer" }, body });
 
-test("tryMerge: with a merge queue on main, the approved head goes in the queue with the App's token, never a direct merge, and says so", () => {
+test("tryMerge: with a merge queue on main, the approved head goes in the queue with the App's token, never a direct merge, and the try is said first", () => {
+  const order = [];
   const act = fakeGh([]);
+  const actSend = act.gh.send; act.gh.send = (...x) => { order.push("comment"); return actSend(...x); };
   const q = queueGh();
+  const qGraphql = q.gh.graphql; q.gh.graphql = (...x) => { order.push("enqueue"); return qGraphql(...x); };
   const res = tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1, queueGh: q.gh });
   assert.equal(res.queued, true, res.why.join());
   assert.deepEqual(mutations(q.calls).map((c) => c.body.variables), [{ id: "PR_7", sha: QSHA }]);
   assert.ok(!act.writes.some((w) => /\/merge$/.test(w.path) || w.body.labels), "no PUT …/merge, no label");
   const note = act.writes.find((w) => /comments$/.test(w.path));
-  assert.match(note.body.body, new RegExp(`Put in main's merge queue at \`aaaaaaa\` \\(try 1 of ${MAX_QUEUE_TRIES}\\)`));
+  assert.match(note.body.body, new RegExp(`Putting this in main's merge queue at \`aaaaaaa\` \\(try 1 of ${MAX_QUEUE_TRIES}\\)`));
   assert.ok(note.body.body.endsWith(queuedMarker(QSHA)));
+  assert.deepEqual(order, ["comment", "enqueue"], "the try is recorded before the enqueue, so it counts even if nothing can be posted after");
 
-  // Already in the queue at that head: nothing sent, nothing said.
-  const act2 = fakeGh([]), q2 = queueGh();
-  assert.equal(tryMerge(queueLane({ state: queuedState() }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: q2.gh }).already, true);
-  assert.equal(q2.calls.length + act2.writes.length, 0);
+  // Already in the queue at that head, put there by automerge: nothing sent, nothing said, and no token needed.
+  const act2 = fakeGh([]);
+  const mine = [by(`try\n\n${queuedMarker(QSHA)}`)];
+  const r2 = tryMerge(queueLane({ state: entryBy(), comments: mine }).gh, act2.gh, 7, ids, { waitMs: 1 });
+  assert.equal(r2.already, true, r2.why.join());
+  assert.equal(act2.writes.length, 0);
+});
+
+test("tryMerge: a try is recorded or not tried; an enqueue GitHub refuses takes its try back", () => {
+  // The marker can't be posted: no enqueue at all.
+  const failing = makeGh((args) => { if (args[0] === "-X") throw new Error("gh: HTTP 502"); return "{}"; });
+  const q = queueGh();
+  const res = tryMerge(queueLane().gh, failing, 7, ids, { waitMs: 1, queueGh: q.gh });
+  assert.match(res.why.join(), /paused: couldn't record the try on the PR, so it isn't queued/);
+  assert.equal(mutations(q.calls).length, 0);
+  // GitHub refuses the enqueue: a "not yet", and the try is taken back.
+  const act = fakeGh([]);
+  const refusing = queueGh({ mutation: () => ({ errors: [{ message: "Required status checks have not passed" }] }) });
+  const no = tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1, queueGh: refusing.gh });
+  assert.match(no.why.join(), /could not put it in the merge queue: GraphQL: Required status checks have not passed/);
+  const bodies = act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
+  assert.ok(bodies[0].endsWith(queuedMarker(QSHA)) && bodies[1].endsWith(queueFailedMarker(QSHA)), JSON.stringify(bodies));
+  assert.ok(!act.writes.some((w) => w.body.labels), "never parked for it");
+  assert.equal(queueTries([by(`a\n\n${queuedMarker(QSHA)}`), by(`b\n\n${queueFailedMarker(QSHA)}`)], QSHA, "octo-reviewer"), 0);
+  // The enqueue went in: never reported as a failure, even when every write after the try's comment fails.
+  let posted = 0;
+  const flakyAct = makeGh((args) => { if (args[0] === "-X" && posted++ > 0) throw new Error("gh: HTTP 502"); return "{}"; });
+  const ok = queueGh();
+  const went = tryMerge(queueLane({ pr: qPr({ labels: [{ name: "agent" }, { name: QUEUE_RED_LABEL }] }) }).gh, flakyAct, 7, ids, { waitMs: 1, queueGh: ok.gh });
+  assert.equal(went.queued, true, went.why.join());
+  assert.equal(mutations(ok.calls).length, 1);
+  assert.ok(posted >= 2, "the stale label's removal was tried, and its failure ignored");
 });
 
 test("tryMerge: no token, unreadable or incomplete rules, or an unreadable queue place: a pause, never a park or a GITHUB_TOKEN enqueue", () => {
@@ -3066,76 +3100,117 @@ test("tryMerge: no token, unreadable or incomplete rules, or an unreadable queue
   const flaky = queueGh({ routes: [[/rules\/branches\/main$/, QUEUE_ON], [/issues\/7\/comments/, [by(marker(QSHA, "approve"))]], ...laneRoutes({ pr: qPr(), comment: marker(QSHA, "approve") }), [new RegExp(`actions/runs\\?head_sha=${QSHA}`), { workflow_runs: [runOf("success")] }]], state: () => { throw new Error("boom"); } });
   assert.match(tryMerge(flaky.gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: can't read the PR's place in main's merge queue/);
   assert.equal(act.writes.length, 0);
-  // GitHub refusing the enqueue is a "not yet", retried next run.
-  const refusing = queueGh({ mutation: () => ({ errors: [{ message: "Required status checks have not passed" }] }) });
-  assert.match(tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1, queueGh: refusing.gh }).why.join(), /could not put it in the merge queue: GraphQL: Required status checks have not passed/);
-  assert.equal(act.writes.length, 0);
 });
 
-test(`tryMerge: a PR that left the queue unmerged is queued again once, then (after ${MAX_QUEUE_TRIES} tries) labelled and sent to a fix round`, () => {
+test(`tryMerge: a PR that left the queue unmerged is queued again once, then (after ${MAX_QUEUE_TRIES} tries) sent to a fix round, or parked when the head already contains main`, () => {
   // One earlier try at this head: the second, said as such.
   const act = fakeGh([]), q = queueGh();
   assert.equal(tryMerge(queueLane({ comments: [by(`Put in…\n\n${queuedMarker(QSHA)}`)] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: q.gh }).queued, true);
   assert.match(act.writes.find((w) => /comments$/.test(w.path)).body.body, /try 2 of 2; it left the queue unmerged before/);
-  // Two tries: not again; labelled, marked, and no mutation.
+  // Two tries, behind main: not again; labelled, marked for a fix round, no mutation.
   const tried = [by(`a\n\n${queuedMarker(QSHA)}`), by(`b\n\n${queuedMarker(QSHA)}`)];
   const act2 = fakeGh([]), q2 = queueGh();
-  const red = tryMerge(queueLane({ comments: tried }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: q2.gh });
+  const red = tryMerge(queueLane({ comments: tried, behindMain: 4 }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: q2.gh });
   assert.equal(red.queueRed, true);
   assert.equal(mutations(q2.calls).length, 0);
   assert.ok(act2.writes.some((w) => w.body.labels?.includes(QUEUE_RED_LABEL)));
   assert.ok(!act2.writes.some((w) => w.body.labels?.includes("needs-owner")), "not parked: the builder takes it");
-  assert.ok(act2.writes.find((w) => /comments$/.test(w.path)).body.body.endsWith(queueRedMarker(QSHA)));
+  const redNote = act2.writes.find((w) => /comments$/.test(w.path)).body.body;
+  assert.ok(redNote.endsWith(queueRedMarker(QSHA)));
+  assert.match(redNote, /main, 4 commit\(s\) ahead of this branch, is merged in/);
   // Said once: the next run stays quiet.
   const act3 = fakeGh([]);
   assert.equal(tryMerge(queueLane({ comments: [...tried, by(`c\n\n${queueRedMarker(QSHA)}`)] }).gh, act3.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queueRed, true);
   assert.equal(act3.writes.length, 0);
-  // Markers from someone else, or not at the end of a comment, don't count.
+  // Two tries, and the head already contains main: a fix round would change nothing, so parked with that reason.
   const act4 = fakeGh([]);
-  const forged = [{ user: { login: "stranger" }, body: queuedMarker(QSHA) }, by(`${queuedMarker(QSHA)} and more`)];
-  assert.equal(tryMerge(queueLane({ comments: forged }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queued, true);
+  const parked = tryMerge(queueLane({ comments: tried, behindMain: 0 }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(parked.parked, true);
+  assert.ok(act4.writes.some((w) => w.body.labels?.includes("needs-owner") && w.body.labels.includes(QUEUE_RED_LABEL)));
+  const parkNote = act4.writes.find((w) => /comments$/.test(w.path)).body.body;
+  assert.match(parkNote, /this head already contains main, so a fix round would have nothing to merge/);
+  assert.ok(!parkNote.endsWith(queueRedMarker(QSHA)), "no fix round marker");
+  // Can't tell: wait.
+  assert.match(tryMerge(queueLane({ comments: tried, behindMain: null }).gh, fakeGh([]).gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: can't tell whether the head contains main/);
   // A new head starts over, and drops the label.
   const act5 = fakeGh([]);
   assert.equal(tryMerge(queueLane({ comments: [by(`a\n\n${queuedMarker("b".repeat(40))}`), by(`b\n\n${queuedMarker("b".repeat(40))}`)], pr: qPr({ labels: [{ name: "agent" }, { name: QUEUE_RED_LABEL }] }) }).gh, act5.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queued, true);
   assert.ok(act5.writes.some((w) => w.method === "DELETE" && w.path.endsWith(`/labels/${QUEUE_RED_LABEL}`)));
 });
 
+test("tryMerge: markers count only from the reviewer account and only at the end of its comment", () => {
+  const forged = [
+    { user: { login: "stranger" }, body: `a\n\n${queuedMarker(QSHA)}` },
+    { user: { login: ids.owner }, body: queuedMarker(QSHA) },
+    by(`> quoted: ${queuedMarker(QSHA)}\n\nand then more text`),
+    by(`${queuedMarker(QSHA)} and more`),
+  ];
+  assert.equal(queueTries(forged, QSHA, "octo-reviewer"), 0);
+  const act = fakeGh([]);
+  assert.equal(tryMerge(queueLane({ comments: [...forged, ...forged] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queued, true, "never queue-red from forged markers");
+  assert.match(act.writes.find((w) => /comments$/.test(w.path)).body.body, /try 1 of 2\)/);
+  assert.equal(isQueueRed([{ user: { login: "stranger" }, body: queueRedMarker(QSHA) }, by(`${queueRedMarker(QSHA)} more`)], QSHA, "octo-reviewer"), false);
+  // Ownership reads the same way: a forged automerge marker never makes an entry automerge's,
+  // and a stranger's PM marker never takes one away from it.
+  assert.equal(botQueued(forged, QSHA, "octo-reviewer", entryBy().mergeQueueEntry, ids.owner), false);
+  const mine = [by(`try\n\n${queuedMarker(QSHA)}`)];
+  assert.equal(botQueued([...mine, { user: { login: "stranger" }, body: pmQueuedMarker(QSHA) }, by(`${pmQueuedMarker(QSHA)} quoted`)], QSHA, "octo-reviewer", entryBy().mergeQueueEntry, ids.owner), true);
+  assert.equal(botQueued([...mine, by(`old head\n\n${pmQueuedMarker("b".repeat(40))}`)], QSHA, "octo-reviewer", entryBy().mergeQueueEntry, ids.owner), true, "another head's marker says nothing about this entry");
+});
+
 test("jobs: a PR marked queue-red at its head gets a fix round (main merged in, CI on what the queue tests)", () => {
   const pr = { number: 7, title: "t", body: "Closes #1", labels: [{ name: "agent" }], user: { login: "octo-builder" }, head: { sha: QSHA, ref: "agent/issue-1", repo: { full_name: APP_REPO } }, base: { ref: "main" }, created_at: new Date().toISOString() };
-  const routes = (comments) => [
-    [/pulls\?state=open/, [pr]], [/issues\/7\/comments/, comments], [/issues\/7\/events/, []], [/issues\/7$/, { labels: [] }],
-    [/pulls\/7$/, { ...pr, mergeable: true }], [/actions\/runs\?head_sha=/, { workflow_runs: [runOf("success")] }],
+  const routes = (comments, p = pr) => [
+    [/pulls\?state=open/, [p]], [/issues\/7\/comments/, comments], [/issues\/7\/events/, []], [/issues\/7$/, { labels: [] }],
+    [/pulls\/7$/, { ...p, mergeable: true }], [/actions\/runs\?head_sha=/, { workflow_runs: [runOf("success")] }],
   ];
-  const jobs = (comments) => fixJobs(fakeGh(routes(comments)).gh, APP_REPO, ids, Date.now());
+  const jobs = (comments, p) => fixJobs(fakeGh(routes(comments, p)).gh, APP_REPO, ids, Date.now());
   assert.deepEqual(jobs([by(`x\n\n${queueRedMarker(QSHA)}`)]).map((j) => j.reason), ["queue-red"]);
   assert.deepEqual(jobs([]).map((j) => j.reason), [], "nothing to fix otherwise");
   assert.deepEqual(jobs([by(`x\n\n${queueRedMarker("b".repeat(40))}`)]).map((j) => j.reason), [], "an older head's mark is spent");
+  assert.deepEqual(jobs([by(`x\n\n${queueRedMarker(QSHA)}`)], { ...pr, labels: [{ name: "agent" }, { name: "needs-owner" }] }), [], "parked (the head already contained main): no round");
 });
 
-test("tryMerge: a queued PR that now meets a hard refusal is taken out of the queue as it is parked", () => {
-  // needs-owner added while it waited in the queue.
+test("tryMerge: a queued PR that now meets a hard refusal is taken out of the queue only if automerge put it there", () => {
+  const parkedLabels = { labels: [{ name: "agent" }, { name: "needs-owner" }] };
+  const mine = [by(`try\n\n${queuedMarker(QSHA)}`)];
+  // Automerge's entry, now labelled needs-owner: out, with the workflow's token, and said.
   const act = fakeGh([]);
-  const res = tryMerge(queueLane({ state: queuedState(), pr: qPr({ labels: [{ name: "agent" }, { name: "needs-owner" }] }) }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  const res = tryMerge(queueLane({ state: entryBy(), comments: mine, pr: qPr(parkedLabels) }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
   assert.equal(res.dequeued, true);
-  const actCalls = act.writes;
-  assert.ok(actCalls.some((w) => w.path === "graphql" && w.body.query === DEQUEUE && w.body.variables.id === "PR_7"), "dequeuePullRequest, with the workflow's token");
-  assert.match(actCalls.find((w) => /comments$/.test(w.path)).body.body, /Taken out of main's merge queue\./);
+  assert.ok(act.writes.some((w) => w.path === "graphql" && w.body.query === DEQUEUE && w.body.variables.id === "PR_7"), "dequeuePullRequest, with the workflow's token");
+  assert.match(act.writes.find((w) => /comments$/.test(w.path)).body.body, /Taken out of main's merge queue\./);
+  // The PM's entry (pm-merge marked it after automerge's old try), parked and oversized: left untouched.
+  for (const [comments, state, who] of [
+    [[...mine, by(`pm\n\n${pmQueuedMarker(QSHA)}`)], entryBy(), "pm-merge"],
+    [[by(`pm\n\n${pmQueuedMarker(QSHA)}`)], entryBy(), "pm-merge, no earlier try"],
+    [[...mine, { user: { login: "github-actions[bot]" }, body: `pm\n\n${pmQueuedMarker(QSHA)}` }], entryBy(), "pm-merge as the workflow's bot, with a reviewer account set apart (a Mac setup)"],
+    [mine, entryBy(ids.owner, "User"), "the owner's Merge when ready"],
+    [mine, entryBy("a-collaborator", "User"), "a collaborator's Merge when ready"],
+    [mine, entryBy(ids.owner), "the owner, however GitHub types the actor"],
+    [[], entryBy(), "no marker at all"],
+    [[...mine, by(`no\n\n${queueFailedMarker(QSHA)}`)], entryBy(), "automerge's last try failed: the entry isn't its"],
+  ]) {
+    const act2 = fakeGh([]);
+    const r = tryMerge(queueLane({ state, comments, pr: qPr({ ...parkedLabels, additions: 5000 }) }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+    assert.equal(r.leftAlone, true, who);
+    assert.equal(act2.writes.length, 0, `${who}: no dequeue, no label, no comment`);
+  }
   // Not in the queue: parked as before, nothing to dequeue.
-  const act2 = fakeGh([]);
-  const off = tryMerge(queueLane({ pr: qPr({ labels: [{ name: "agent" }, { name: "needs-owner" }] }) }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
-  assert.equal(off.dequeued, undefined);
-  assert.ok(!act2.writes.some((w) => w.path === "graphql"));
-  // A transient pause leaves a queued PR where it is.
-  const rel = { number: 12, head: { ref: "release/v0.4.151", repo: { full_name: APP_REPO } }, base: { ref: "main" }, updated_at: new Date().toISOString() };
-  const paused = queueGh({ routes: [[/pulls\?state=open/, [rel]], [/rules\/branches\/main$/, QUEUE_ON], [/issues\/7\/comments/, [by(marker(QSHA, "approve"))]], ...laneRoutes({ pr: qPr(), comment: marker(QSHA, "approve") }), [new RegExp(`actions/runs\\?head_sha=${QSHA}`), { workflow_runs: [runOf("success")] }]], state: () => queuedState() });
   const act3 = fakeGh([]);
-  assert.match(tryMerge(paused.gh, act3.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: release PR #12/);
-  assert.equal(act3.writes.length, 0);
+  const off = tryMerge(queueLane({ pr: qPr(parkedLabels) }).gh, act3.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(off.dequeued, undefined);
+  assert.ok(!act3.writes.some((w) => w.path === "graphql"));
+  // A transient pause leaves automerge's queued PR where it is.
+  const rel = { number: 12, head: { ref: "release/v0.4.151", repo: { full_name: APP_REPO } }, base: { ref: "main" }, updated_at: new Date().toISOString() };
+  const act4 = fakeGh([]);
+  assert.match(tryMerge(queueLane({ state: entryBy(), comments: mine, open: [rel] }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: release PR #12/);
+  assert.equal(act4.writes.length, 0);
   // When the dequeue fails, the comment says it is still queued.
   const failing = makeGh((args) => { if (args[2] === "graphql") throw new Error("gh: HTTP 502"); return "{}"; });
-  const res4 = tryMerge(queueLane({ state: queuedState(), pr: qPr({ labels: [{ name: "agent" }, { name: "needs-owner" }] }) }).gh, failing, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
-  assert.equal(res4.dequeued, false);
-  assert.ok(res4.why.some((w) => /needs-owner/.test(w)));
+  const res5 = tryMerge(queueLane({ state: entryBy(), comments: mine, pr: qPr(parkedLabels) }).gh, failing, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(res5.dequeued, false);
+  assert.ok(res5.why.some((w) => /needs-owner/.test(w)));
 });
 
 test("queued builder PRs: only the builder's own agent PRs in main's queue are rechecked; others' are left alone", () => {
@@ -3220,6 +3295,11 @@ test("workflows: the merge queue is entered only with the App's token, pinned, m
   const p = (s) => { const i = pm.indexOf(s); assert.ok(i > 0, s); return i; };
   assert.ok(p("GITHUB_REF") < p("merge-queue.mjs check") && p("merge-queue.mjs check") < p("create-github-app-token") && p("create-github-app-token") < p("merge-queue.mjs enqueue") && p("merge-queue.mjs enqueue") < p("name: Revoke the queue token") && p("name: Revoke the queue token") < p("merge-queue.mjs wait"));
   revoke(pm, "token");
-  assert.match(pm, /\npermissions:\n  contents: read\n  pull-requests: read\n  actions: read/);
+  assert.match(pm, /\npermissions:\n  contents: read\n  pull-requests: read\n  actions: read[^\n]*\n  issues: write[^\n]*\n\n/, "issues: write only for the PM's marker");
+  // The PM's marker goes up before the token exists and before the enqueue: the last queue marker at this head is the PM's.
+  assert.ok(p("merge-queue.mjs check") < p("octopush-pm-queued:$SHA") && p("octopush-pm-queued:$SHA") < p("create-github-app-token"));
+  const markStep = pm.slice(pm.lastIndexOf("\n      - ", p("octopush-pm-queued:$SHA")), pm.indexOf("\n      - ", p("octopush-pm-queued:$SHA")));
+  assert.match(markStep, /GH_TOKEN: \$\{\{ github\.token \}\}/, "posted as the workflow's bot");
+  assert.match(markStep, /\n\s+<!-- octopush-pm-queued:\$SHA -->" >\/dev\/null\n/, "the marker ends the comment");
   for (const block of pm.split(/\n\s+run: /).slice(1)) assert.doesNotMatch(block.split(/\n\s+- /)[0], /\$\{\{/, "inputs reach the shell only through env");
 });
