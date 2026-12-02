@@ -3,4 +3,4 @@ title: An agent's terminal no longer jumps every few seconds
 kind: fix
 area: app
 ---
-In a Run session running an agent such as Claude Code, the line naming the agent above the terminal folded and reopened every few seconds while the agent waited at its prompt, and the terminal jumped each time. It now stays until the agent exits, and showing or folding it moves the terminal once.
+The line naming an agent such as Claude Code above its Run terminal folded and reopened every few seconds while the agent waited, and the terminal jumped each time. It now stays until the agent exits. If you update while terminals are open, the line stays hidden in every terminal until the Mac restarts, or until no terminal has been open for an hour.

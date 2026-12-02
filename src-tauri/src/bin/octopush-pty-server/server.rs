@@ -122,28 +122,13 @@ pub fn run_accept_loop(
                         if sess.check_attention(fg) {
                             sess.emit_attention();
                         }
-                        // Continuous "a command is running" signal for the rail.
-                        // The argv lookup happens only on the transition into
-                        // busy — once per command, not once per tick. `fg` is a
-                        // process GROUP id, read here as a pid: the shell makes
-                        // each job's leader its own group, so they coincide —
-                        // the same assumption `proc_total_cpu_ns(fg)` above
-                        // already relies on.
-                        //
-                        // `held` (a child owns the PTY, working or quiet) rides
-                        // on the same event, which is also sent when it alone
-                        // flips: an agent CLI parked at its prompt reads idle
-                        // but still holds the terminal, and the app's session
-                        // header must tell the two apart.
-                        let busy_flip = sess.check_foreground(fg);
-                        let held_flip = sess.check_held(fg);
-                        if busy_flip.is_some() || held_flip.is_some() {
-                            let command = if busy_flip == Some(true) {
-                                fg.and_then(crate::session::foreground_command)
-                            } else {
-                                None
-                            };
-                            sess.emit_foreground(sess.fg_busy(), command, sess.fg_held());
+                        // The rail's "a command is running" signal and the
+                        // foreground job (what holds the terminal, working or
+                        // not), in one event: see `Session::foreground_tick`.
+                        if let Some(event) =
+                            sess.foreground_tick(fg, crate::session::foreground_command)
+                        {
+                            sess.send_event(event);
                         }
                     }
                 }
@@ -288,6 +273,7 @@ fn dispatch(
         RequestPayload::Version => ResponsePayload::Version {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: crate::protocol::DAEMON_PROTOCOL_VERSION,
+            features: crate::protocol::DAEMON_FEATURES.iter().map(|f| f.to_string()).collect(),
         },
     };
     Response::with_reqid(inner, reqid)

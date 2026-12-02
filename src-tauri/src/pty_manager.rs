@@ -71,10 +71,11 @@ struct PtyForegroundEvent {
     /// ("npm run dev"). `None` on the way back to idle, and wherever the
     /// platform can't resolve it.
     command: Option<String>,
-    /// Whether a non-shell child owns the PTY at all, working or quiet: an
-    /// agent CLI parked at its prompt is not busy but still holds it. `None`
-    /// (null) from a daemon that predates it. The session header follows it.
-    held: Option<bool>,
+    /// The PTY's foreground job (`{pgid, shell, command}`), working or quiet:
+    /// an agent CLI parked at its prompt is not busy but is still the job.
+    /// `None` (null) from a daemon that predates it. The session header
+    /// follows it.
+    job: Option<crate::pty_client::ForegroundJob>,
 }
 
 /// Event payload for `pty://restarted` — emitted when a terminal of a
@@ -296,6 +297,15 @@ impl PtyManager {
         self.client.remove(id)
     }
 
+    /// Whether the daemon's `foreground` events carry the foreground job
+    /// (`DaemonClient::daemon_features`). False for a daemon left running from
+    /// a build that predates it, and when it can't be asked.
+    pub fn reports_foreground_job(&self) -> bool {
+        self.client
+            .daemon_features()
+            .is_ok_and(|f| f.iter().any(|x| x == crate::pty_client::FEATURE_FOREGROUND_JOB))
+    }
+
     /// Query the daemon for all live PTY sessions.
     ///
     /// Used by [`crate::commands::list_pty_sessions`] to reconcile DB-persisted
@@ -412,14 +422,14 @@ fn start_reader_thread(
                             },
                         );
                     }
-                    Ok(TermEvent::Foreground { busy, command, held }) => {
+                    Ok(TermEvent::Foreground { busy, command, job }) => {
                         let _ = app.emit(
                             "pty://foreground",
                             PtyForegroundEvent {
                                 session_id: id.clone(),
                                 busy,
                                 command,
-                                held,
+                                job,
                             },
                         );
                     }

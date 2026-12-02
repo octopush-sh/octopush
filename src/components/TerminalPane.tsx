@@ -21,7 +21,7 @@ import type {
 import { useAttentionStore } from "../stores/attentionStore";
 import { clearsWait, nextShownWaiting, type ShownWaitingEvent } from "../lib/attentionFocus";
 import { claudeWaitReason, notifyClaudeWaiting } from "../lib/claudeWaiting";
-import { useTerminalsStore } from "../stores/terminalsStore";
+import { sessionAgent, useTerminalsStore } from "../stores/terminalsStore";
 import { useTerminalPrefs, type TerminalGround, type TerminalPrefs } from "../stores/terminalPrefsStore";
 import { ptySizeHeld, useTerminalLayoutStore } from "../stores/terminalLayoutStore";
 import { getXtermTheme, xtermMinimumContrast } from "../lib/xtermTheme";
@@ -55,11 +55,23 @@ function prefOptions(prefs: TerminalPrefs, fontSize = prefs.fontSize) {
  *  (280ms), so its line leaves with the fold. */
 const HEADER_LEAVE_MS = 400;
 
-/** How long the pane holds its rows while the session header glides: the
- *  standard clock the Reveal runs on (280ms) and two frames, so the one
- *  refit lands on the settled box. Nothing under Reduce motion, where the
- *  glide is instant. */
+/** When the pane first checks that the session header's glide is over, if
+ *  its `transitionend` hasn't said so: the standard clock the Reveal runs on
+ *  (280ms) and two frames. At once under Reduce motion, where the glide is
+ *  instant. A glide still running then (it started late) is checked again
+ *  every `HEADER_GLIDE_RECHECK_MS`, at most `HEADER_GLIDE_RECHECKS` times. */
 export const HEADER_GLIDE_MS = 320;
+const HEADER_GLIDE_RECHECK_MS = 80;
+const HEADER_GLIDE_RECHECKS = 8;
+
+/** Whether `el`'s own height glide (its `grid-template-rows` transition) is
+ *  still running. False where the platform can't say. */
+function glideRunning(el: HTMLElement | null): boolean {
+  const animations = el?.getAnimations?.() ?? [];
+  return animations.some(
+    (a) => (a as { transitionProperty?: string }).transitionProperty === "grid-template-rows" && a.playState === "running",
+  );
+}
 
 /** The prefs fields that change xterm's own options (the ground and the
  *  density change the theme and the stylesheet instead). */
@@ -181,16 +193,15 @@ export function TerminalPane({
   // the zoom, xterm's own rounding and its refusal of rows shorter than the
   // face all show in it. The session header's room rule counts in it.
   const [cellHeight, setCellHeight] = useState<number | null>(null);
-  // The agent CLI holding this session's PTY, if any (`agentHold`): from the
-  // busy tick that names it until the shell has the terminal back or the
-  // session ends. Not `busy`, which drops whenever the agent waits at its
-  // prompt: a header that followed it folded and reopened every few seconds,
-  // and each fold resized the PTY, so the agent redrew, read busy again and
-  // reopened it. A primitive, so the pane re-renders only when that changes.
-  const agentCommand = useTerminalsStore((s) => {
-    const t = s.terminalsByWs[workspaceId]?.find((x) => x.id === terminalId);
-    return t?.agentHold ?? null;
-  });
+  // The agent CLI holding this session, if any (`sessionAgent`): while the
+  // PTY's foreground job, as the daemon reports it, is an agent CLI. Not
+  // `busy`, which drops whenever the agent waits at its prompt: a header
+  // that followed it folded and reopened every few seconds, and each fold
+  // resized the PTY, so the agent redrew, read busy again and reopened it.
+  // A primitive, so the pane re-renders only when that changes.
+  const agentCommand = useTerminalsStore((s) =>
+    sessionAgent(s.terminalsByWs[workspaceId]?.find((x) => x.id === terminalId)),
+  );
   // The last agent the header named, kept while it folds away so its line
   // leaves with it instead of blanking first, then let go: a folded header
   // for an agent that has left reads nothing more.
@@ -681,11 +692,12 @@ export function TerminalPane({
         busyOffTimerRef.current = undefined;
       }
       const wsId = workspaceIdRef.current;
-      // Who holds the terminal applies at once, never lingered: a later busy
-      // tick cancels the linger below, and a release lost with it would
-      // leave an agent holding a session it has left.
-      if (typeof ev.payload.held === "boolean") {
-        useTerminalsStore.getState().setHeld(wsId, ptyId, ev.payload.held);
+      // The foreground job applies at once, never lingered: a later busy tick
+      // cancels the linger below, and a job change lost with it would leave
+      // the header naming an agent that has left.
+      const job = ev.payload.job;
+      if (job) {
+        useTerminalsStore.getState().setJob(wsId, ptyId, job.shell ? null : (job.command ?? null));
       }
       if (ev.payload.busy) {
         // `command` is the daemon's argv summary; it feeds the session's role
@@ -722,7 +734,7 @@ export function TerminalPane({
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
       // A fresh shell holds the terminal: no agent from before holds it.
-      useTerminalsStore.getState().setHeld(workspaceIdRef.current, ev.payload.sessionId, false);
+      useTerminalsStore.getState().setJob(workspaceIdRef.current, ev.payload.sessionId, null);
     }).then((u) => {
       unlistenRestarted = u;
     });
@@ -804,9 +816,15 @@ export function TerminalPane({
     // never a raw error line inside the terminal.
     const spawn = () => {
       ipc.spawnOrAttachTerminal(terminalId, workspacePath, label).then(
-        () => {
+        (result) => {
           if (cancelled) return;
           setSpawnError(null);
+          // Whether this daemon reports the foreground job, learned as the
+          // pane attaches: one left running from an older build doesn't, and
+          // the session header then stays off (`sessionAgent`).
+          useTerminalsStore
+            .getState()
+            .setJobReported(workspaceIdRef.current, terminalId, result?.foregroundJob === true);
           // onReattach is fired by the pty://reattached event listener above,
           // which the backend emits before the first data chunk.
           onSpawnRef.current?.();
@@ -950,25 +968,39 @@ export function TerminalPane({
 
   // The header glides open or shut: hold the rows (see `headerGlideRef`) for
   // the glide, then fit once on the settled box, so a show or a fold is one
-  // smooth glide and one resize, never a refit on its frames. A layout
-  // effect, so the hold is in place before the browser lays out the glide's
-  // first frame and its ResizeObserver reports it.
+  // smooth glide and one resize, never a refit on its frames. The glide's
+  // own `transitionend` ends the hold; a timer stands in when none comes (a
+  // hidden pane runs no transition), and waits on for a glide that started
+  // late rather than fit in the middle of it. A layout effect, so the hold is
+  // in place before the browser lays out the glide's first frame and its
+  // ResizeObserver reports it.
+  const revealRef = useRef<HTMLDivElement>(null);
   const headerShownRef = useRef(headerOpen);
   const glideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const endHeaderGlide = useCallback(() => {
+    if (!headerGlideRef.current) return;
+    clearTimeout(glideTimerRef.current);
+    glideTimerRef.current = undefined;
+    headerGlideRef.current = false;
+    syncSize();
+  }, [syncSize]);
   useLayoutEffect(() => {
     if (headerShownRef.current === headerOpen) return;
     headerShownRef.current = headerOpen;
     headerGlideRef.current = true;
     clearTimeout(glideTimerRef.current);
+    const check = (rechecks: number) => {
+      if (rechecks > 0 && glideRunning(revealRef.current)) {
+        glideTimerRef.current = setTimeout(() => check(rechecks - 1), HEADER_GLIDE_RECHECK_MS);
+        return;
+      }
+      endHeaderGlide();
+    };
     glideTimerRef.current = setTimeout(
-      () => {
-        glideTimerRef.current = undefined;
-        headerGlideRef.current = false;
-        syncSize();
-      },
+      () => check(HEADER_GLIDE_RECHECKS),
       prefersReducedMotion() ? 0 : HEADER_GLIDE_MS,
     );
-  }, [headerOpen, syncSize]);
+  }, [headerOpen, endHeaderGlide]);
   useEffect(() => () => clearTimeout(glideTimerRef.current), []);
 
   return (
@@ -979,7 +1011,7 @@ export function TerminalPane({
       style={{ display: shown ? "block" : "none" }}
     >
       <div className="flex h-full w-full flex-col">
-        <Reveal open={headerOpen} className="shrink-0">
+        <Reveal ref={revealRef} open={headerOpen} onGlideEnd={endHeaderGlide} className="shrink-0">
           {/* The slot is the header's height whatever it holds, so its
               content arriving (the version, the model) or leaving after a
               fold never moves the terminal below it. */}
