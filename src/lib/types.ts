@@ -360,6 +360,23 @@ export interface PtyForegroundEvent {
    *  platform could resolve it — `lib/sessionRole.ts` turns it into the
    *  session's role, and its absence simply means "unknown". */
   command?: string | null;
+  /** The PTY's foreground job, working or quiet: its process group, whether
+   *  that is the session's shell, and its leader's argv summary. `busy` also
+   *  needs recent output, so an agent CLI parked at its prompt reads idle
+   *  while it is still the job. Sent with every event, and the event also
+   *  arrives whenever the foreground group changes. Null or absent from a
+   *  daemon that predates it. */
+  job?: PtyForegroundJob | null;
+}
+
+/** The PTY's foreground job (`PtyForegroundEvent.job`). */
+export interface PtyForegroundJob {
+  pgid: number;
+  /** It is the session's shell: nothing else holds the terminal. */
+  shell: boolean;
+  /** Argv summary of its leader ("claude"); absent for the shell or when
+   *  the platform can't answer. */
+  command?: string | null;
 }
 
 // ─── Chat ─────────────────────────────────────────────────────────

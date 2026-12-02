@@ -1,6 +1,6 @@
 //! Per-PTY session state: ring buffer, log file, seq counter, attached client.
 
-use crate::protocol::Event;
+use crate::protocol::{Event, ForegroundJob};
 use crate::storage::{append_pty_log, open_pty_log};
 use base64::Engine as _;
 use portable_pty::{Child, MasterPty, PtySize};
@@ -114,6 +114,13 @@ pub struct Session {
     /// rail's "processing" bar reflects reality immediately; the daemon
     /// emits `Event::Foreground` only when this flips.
     fg_busy: bool,
+    /// The PTY's foreground job as last reported to the attached client:
+    /// its process group, whether that is the shell, and its leader's argv
+    /// summary. Independent of output: an agent CLI parked at its prompt
+    /// makes none, so it reads idle (`fg_busy`), yet it is still the job; the
+    /// app's session header follows this. `None` until the current
+    /// attachment has heard it (see `on_attach`).
+    fg_job: Option<ForegroundJob>,
 }
 
 /// Output-quiet window before considering the byte stream "calm"
@@ -169,6 +176,7 @@ impl Session {
             attention_grace_until: None,
             saw_fg_activity: false,
             fg_busy: false,
+            fg_job: None,
         }
     }
 
@@ -288,6 +296,9 @@ impl Session {
         // the rail would show an idle shell while a build runs. Clearing the
         // latch makes the next tick report the true state, with its command.
         self.fg_busy = false;
+        // The same for the foreground job: the next determinate tick reports
+        // it to the new attachment, whatever it is.
+        self.fg_job = None;
     }
 
     /// Wipe the live attention baselines — byte counter, CPU sample,
@@ -524,18 +535,89 @@ impl Session {
         }
     }
 
-    /// Emit an `Event::Foreground` to the attached client, if any.
+    /// Note the PTY's foreground job: `true` when its process group changed
+    /// (a job took the terminal, left it to the next one or back to the
+    /// shell), or when the current attachment hasn't heard it yet. `resolve`
+    /// reads the new group leader's argv summary (`foreground_command`); it
+    /// runs only on a change, and never for the shell. An indeterminate
+    /// reading, or a session that has exited, changes nothing.
     ///
-    /// `command` is only meaningful on the transition into busy; the caller
-    /// resolves it (see `foreground_command`) so the syscall happens once per
-    /// state change rather than on every one-second tick.
-    pub fn emit_foreground(&self, busy: bool, command: Option<String>) {
+    /// Unlike [`Self::check_foreground`] this reads no output: an agent CLI
+    /// parked at its prompt, silent for minutes, is still the job. What it
+    /// runs stays in its process group and doesn't change the job either; a
+    /// new group is a different job (a nested shell's next command, the
+    /// second command of `claude; npm run dev`).
+    pub fn check_job(&mut self, fg_pgroup: Option<i32>, resolve: impl Fn(i32) -> Option<String>) -> bool {
+        if !self.running {
+            return false;
+        }
+        let (Some(fg), Some(shell)) = (fg_pgroup, self.shell_pid) else {
+            return false;
+        };
+        if fg <= 0 || self.fg_job.as_ref().is_some_and(|j| j.pgid == fg) {
+            return false;
+        }
+        let is_shell = fg == shell;
+        self.fg_job = Some(ForegroundJob {
+            pgid: fg,
+            shell: is_shell,
+            command: if is_shell { None } else { resolve(fg) },
+        });
+        true
+    }
+
+    /// The job's leader read again as the job turns busy (`command`, already
+    /// resolved for the busy transition): the first reading can fall between
+    /// the shell's fork and the program's exec and name the shell's copy.
+    /// `true` when it changed what the job says.
+    fn refresh_job_command(&mut self, fg_pgroup: Option<i32>, command: &str) -> bool {
+        match self.fg_job.as_mut() {
+            Some(job) if !job.shell && Some(job.pgid) == fg_pgroup && job.command.as_deref() != Some(command) => {
+                job.command = Some(command.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// One tick of the foreground signals for `fg_pgroup`: the event to send,
+    /// when `busy` flipped or the job changed (else `None`). Every event
+    /// carries the current job; `command` is the busy transition's (only on
+    /// the way into busy), as before.
+    ///
+    /// `fg_pgroup` is a process GROUP id, read as a pid by `resolve`: the shell
+    /// makes each job's leader its own group, so they coincide, the same
+    /// assumption `proc_total_cpu_ns(fg)` relies on. The argv lookups happen
+    /// only on a change, not once per tick.
+    pub fn foreground_tick(
+        &mut self,
+        fg_pgroup: Option<i32>,
+        resolve: impl Fn(i32) -> Option<String>,
+    ) -> Option<Event> {
+        let busy_flip = self.check_foreground(fg_pgroup);
+        let mut job_changed = self.check_job(fg_pgroup, &resolve);
+        let command = if busy_flip == Some(true) {
+            fg_pgroup.and_then(&resolve)
+        } else {
+            None
+        };
+        if let Some(c) = command.as_deref() {
+            job_changed |= self.refresh_job_command(fg_pgroup, c);
+        }
+        if busy_flip.is_none() && !job_changed {
+            return None;
+        }
+        Some(Event::Foreground {
+            id: self.id.clone(),
+            busy: self.fg_busy,
+            command,
+            job: self.fg_job.clone(),
+        })
+    }
+
+    /// Send an event to the attached client, if any.
+    pub fn send_event(&self, event: Event) {
         if let Some(ref tx) = self.attached {
-            let event = Event::Foreground {
-                id: self.id.clone(),
-                busy,
-                command,
-            };
             let _ = tx.send(event.to_line());
         }
     }
@@ -899,6 +981,156 @@ mod tests {
         sess.last_data_at = Instant::now();
         sess.attention_grace_until = Some(Instant::now() + Duration::from_secs(60));
         assert_eq!(sess.check_foreground(Some(200)), Some(true));
+    }
+
+    /// A stand-in for `foreground_command`: argv summaries by pid.
+    fn argv(pid: i32) -> Option<String> {
+        match pid {
+            200 => Some("bash".into()),
+            300 => Some("claude".into()),
+            400 => Some("npm run dev".into()),
+            _ => None,
+        }
+    }
+
+    /// The job each tick's event reports, if it sent one.
+    fn job_of(ev: Option<Event>) -> Option<Option<ForegroundJob>> {
+        match ev {
+            Some(Event::Foreground { job, .. }) => Some(job),
+            Some(_) => panic!("not a foreground event"),
+            None => None,
+        }
+    }
+
+    fn job(pgid: i32, command: Option<&str>) -> Option<ForegroundJob> {
+        Some(ForegroundJob { pgid, shell: false, command: command.map(str::to_string) })
+    }
+
+    fn shell_job() -> Option<ForegroundJob> {
+        Some(ForegroundJob { pgid: 100, shell: true, command: None })
+    }
+
+    /// The job is ownership alone: an agent that parks at its prompt (busy
+    /// drops) is still the job, and that change alone sends nothing about
+    /// the job; the shell taking the terminal back does.
+    #[test]
+    fn foreground_job_ignores_output() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now();
+
+        // The first determinate reading is always reported: the shell.
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), Some(shell_job()));
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), None);
+        // The agent takes the terminal, writing as it starts.
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), Some(job(300, Some("claude"))));
+        // It parks: busy drops (that is sent), the job is unchanged.
+        sess.last_data_at = Instant::now() - Duration::from_millis(FG_BUSY_QUIET_MS + 500);
+        match sess.foreground_tick(Some(300), argv) {
+            Some(Event::Foreground { busy, job: j, .. }) => {
+                assert!(!busy);
+                assert_eq!(j, job(300, Some("claude")));
+            }
+            other => panic!("expected the busy flip, got {other:?}"),
+        }
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), None);
+        // Indeterminate readings change nothing.
+        assert_eq!(job_of(sess.foreground_tick(None, argv)), None);
+        assert_eq!(job_of(sess.foreground_tick(Some(0), argv)), None);
+        // The shell takes the terminal back: a job-only change, sent.
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), Some(shell_job()));
+    }
+
+    /// A nested shell: its own next command is a new job, and quitting the
+    /// agent hands the terminal back to the nested shell, which is not the
+    /// agent, though the session's own shell never got it back.
+    #[test]
+    fn foreground_job_follows_a_nested_shell() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now() - Duration::from_secs(60); // quiet throughout
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), Some(shell_job()));
+        assert_eq!(job_of(sess.foreground_tick(Some(200), argv)), Some(job(200, Some("bash"))));
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), Some(job(300, Some("claude"))));
+        assert_eq!(job_of(sess.foreground_tick(Some(200), argv)), Some(job(200, Some("bash"))));
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), Some(shell_job()));
+    }
+
+    /// `claude; npm run dev`: one job straight after the other, never the
+    /// shell in between, and no busy flip either (both write).
+    #[test]
+    fn foreground_job_follows_chained_commands() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now();
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), Some(job(300, Some("claude"))));
+        assert_eq!(job_of(sess.foreground_tick(Some(400), argv)), Some(job(400, Some("npm run dev"))));
+    }
+
+    /// A reading that fell between the shell's fork and the program's exec
+    /// named the shell's copy; the job is read again when it turns busy.
+    #[test]
+    fn foreground_job_is_read_again_when_it_turns_busy() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now() - Duration::from_secs(60);
+        let before_exec = |_: i32| Some("-zsh".to_string());
+        assert_eq!(job_of(sess.foreground_tick(Some(300), before_exec)), Some(job(300, Some("-zsh"))));
+        sess.last_data_at = Instant::now();
+        match sess.foreground_tick(Some(300), argv) {
+            Some(Event::Foreground { busy, command, job: j, .. }) => {
+                assert!(busy);
+                assert_eq!(command.as_deref(), Some("claude"));
+                assert_eq!(j, job(300, Some("claude")));
+            }
+            other => panic!("expected the busy flip, got {other:?}"),
+        }
+    }
+
+    /// A new attachment hears the job on the next tick, even when nothing
+    /// changed: it has no other way to learn it. An exited session reports
+    /// nothing (the app clears it on `exit`).
+    #[test]
+    fn foreground_job_is_reported_again_after_attach() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now() - Duration::from_secs(60);
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), Some(job(300, Some("claude"))));
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), None);
+        sess.on_attach();
+        assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), Some(job(300, Some("claude"))));
+        sess.running = false;
+        assert!(!sess.check_job(Some(100), argv));
+    }
+
+    /// The tick sends a busy-only change and a job-only change, with the
+    /// current state of the other, and nothing when neither changed.
+    #[test]
+    fn foreground_tick_sends_each_kind_of_change() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now() - Duration::from_secs(60);
+        sess.foreground_tick(Some(300), argv);
+        // Busy only: the job is the same agent.
+        sess.last_data_at = Instant::now();
+        match sess.foreground_tick(Some(300), argv) {
+            Some(Event::Foreground { busy, command, job: j, .. }) => {
+                assert!(busy);
+                assert_eq!(command.as_deref(), Some("claude"));
+                assert_eq!(j, job(300, Some("claude")));
+            }
+            other => panic!("expected a busy-only event, got {other:?}"),
+        }
+        // Job only: still busy, a new group.
+        match sess.foreground_tick(Some(400), argv) {
+            Some(Event::Foreground { busy, command, job: j, .. }) => {
+                assert!(busy);
+                assert_eq!(command, None);
+                assert_eq!(j, job(400, Some("npm run dev")));
+            }
+            other => panic!("expected a job-only event, got {other:?}"),
+        }
+        assert!(sess.foreground_tick(Some(400), argv).is_none());
     }
 
     /// A dead session is never busy.

@@ -71,6 +71,19 @@ export interface TerminalState {
   agentCli?: string | null;
   /** The command currently running, or null at the prompt. */
   command: string | null;
+  /** The command of this PTY's foreground job, as the daemon last reported
+   *  it (`pty://foreground`'s `job`): null while the shell holds the
+   *  terminal or when the job's leader can't be named. Unlike `busy`, which
+   *  needs recent output, it stays while an agent CLI waits at its prompt,
+   *  and it changes the moment another job takes the terminal (a nested
+   *  shell's prompt, the next command of `claude; npm run dev`). Absent
+   *  until reported. Live state, like `busy`. */
+  job?: string | null;
+  /** The daemon this session is attached to reports its foreground job
+   *  (`spawnOrAttachTerminal`'s `foregroundJob`). False or absent under a
+   *  daemon left running from a build that predates it: then nothing says
+   *  when an agent has left, and the session header stays off. */
+  jobReported?: boolean;
   /** When this session last ended a build (#1321): its PTY exited after it
    *  ran, or an agent CLI in it left the foreground. Run's result card shows
    *  from then. Absent: it hasn't. */
@@ -91,6 +104,18 @@ export function runBuildEndedAt(terminals: readonly TerminalState[] | undefined)
   let at: number | null = null;
   for (const t of terminals) if (t.endedAt != null && (at == null || t.endedAt > at)) at = t.endedAt;
   return at;
+}
+
+/**
+ * The agent CLI holding a session, for its header: its foreground job's
+ * command while that job is an agent CLI, else null. Null under a daemon
+ * that doesn't report the job, which can't say when an agent has left: an
+ * agent waiting at its prompt makes no output and reads idle, exactly like a
+ * shell at its prompt. Pure, for the tests.
+ */
+export function sessionAgent(t: Pick<TerminalState, "job" | "jobReported"> | undefined): string | null {
+  if (!t?.jobReported || !t.job) return null;
+  return agentCliForCommand(t.job) ? t.job : null;
 }
 
 // Stable empty list — returning a new array per call would bust React memo.
@@ -238,6 +263,12 @@ interface TerminalsStore {
     busy: boolean,
     command?: string | null,
   ) => void;
+  /** Record the terminal's foreground job (`pty://foreground`'s `job`):
+   *  its command, or null for the shell or a job that can't be named. */
+  setJob: (workspaceId: string, id: string, job: string | null) => void;
+  /** Record whether the daemon reports this terminal's foreground job, as
+   *  learned when the pane attached (`spawnOrAttachTerminal`). */
+  setJobReported: (workspaceId: string, id: string, reported: boolean) => void;
   /** Clear the transient `restored` badge for a given terminal. */
   clearRestored: (workspaceId: string, id: string) => void;
   /** A workspace's setup script just started in terminal `id`; it becomes the
@@ -315,6 +346,8 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
             failed: t.failed ?? false,
             starting: t.starting ?? false,
             exited: t.exited ?? false,
+            job: t.job,
+            jobReported: t.jobReported,
           },
         ]),
       );
@@ -356,6 +389,10 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
           role: live?.role ?? ("shell" as SessionRole),
           agentCli: live?.agentCli ?? null,
           command: live?.command ?? null,
+          // A live session's foreground job is live state too: a workspace
+          // switch must not fold an agent's session header.
+          ...(running && live?.job !== undefined ? { job: live.job } : {}),
+          ...(running && live?.jobReported !== undefined ? { jobReported: live.jobReported } : {}),
         };
       });
 
@@ -596,6 +633,8 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
                   exited: running ? false : t.running ? true : t.exited,
                   busy: running ? t.busy : false,
                   command: running ? t.command : null,
+                  // A dead session runs no job, and its agent has left.
+                  job: running ? t.job : null,
                   // A session that ran and exited ended a build (#1321).
                   endedAt: !running && t.running ? Date.now() : t.endedAt,
                 }
@@ -614,7 +653,7 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
           [workspaceId]: prev.map((t) =>
             t.id === id
               ? failed
-                ? { ...t, failed: true, running: false, busy: false, command: null }
+                ? { ...t, failed: true, running: false, busy: false, command: null, job: null }
                 : { ...t, failed: false }
               : t,
           ),
@@ -680,6 +719,32 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
                 }
               : t,
           ),
+        },
+      };
+    }),
+
+  setJob: (workspaceId, id, job) =>
+    set((s) => {
+      const prev = s.terminalsByWs[workspaceId] ?? EMPTY_TERMINALS;
+      const target = prev.find((t) => t.id === id);
+      if (!target || target.job === job) return s;
+      return {
+        terminalsByWs: {
+          ...s.terminalsByWs,
+          [workspaceId]: prev.map((t) => (t.id === id ? { ...t, job } : t)),
+        },
+      };
+    }),
+
+  setJobReported: (workspaceId, id, reported) =>
+    set((s) => {
+      const prev = s.terminalsByWs[workspaceId] ?? EMPTY_TERMINALS;
+      const target = prev.find((t) => t.id === id);
+      if (!target || target.jobReported === reported) return s;
+      return {
+        terminalsByWs: {
+          ...s.terminalsByWs,
+          [workspaceId]: prev.map((t) => (t.id === id ? { ...t, jobReported: reported } : t)),
         },
       };
     }),

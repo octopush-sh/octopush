@@ -18,6 +18,14 @@ use std::collections::HashMap;
 ///     exited sessions now release their PTY fds and log handle eagerly.
 pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
+/// What this daemon does beyond its protocol version, reported by `version`.
+/// Additions that keep the protocol compatible are named here, so an app
+/// talking to a daemon left running from an older build (it is reused while
+/// the protocol matches) can tell, when it attaches, what to expect.
+///
+/// - `foreground_job`: `Event::Foreground` carries `job`.
+pub const DAEMON_FEATURES: &[&str] = &["foreground_job"];
+
 // ---------------------------------------------------------------------------
 // Requests
 // ---------------------------------------------------------------------------
@@ -155,8 +163,13 @@ pub enum ResponsePayload {
     Error { message: String },
     /// `version` → the daemon's compile-time version string + wire-protocol
     /// version. The app compares `protocol_version` (not `version`) to decide
-    /// whether a running daemon is compatible.
-    Version { version: String, protocol_version: u32 },
+    /// whether a running daemon is compatible. `features` lists the
+    /// compatible additions it has (`DAEMON_FEATURES`); older daemons omit it.
+    Version {
+        version: String,
+        protocol_version: u32,
+        features: Vec<String>,
+    },
     /// Sentinel: the handler already sent its own response via the tx channel.
     /// `handle_connection` must NOT send this to the wire.
     #[serde(skip)]
@@ -176,6 +189,20 @@ pub struct TerminalInfo {
     /// Absent when unknown; older clients ignore it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+}
+
+/// The PTY's foreground job, as `Event::Foreground` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ForegroundJob {
+    /// The foreground process group (`tcgetpgrp`).
+    pub pgid: i32,
+    /// The group is the session's shell's: nothing else holds the terminal.
+    pub shell: bool,
+    /// Argv summary of the group's leader ("claude", "npm run dev"), read
+    /// when the group took the foreground and again when it turns busy.
+    /// Absent for the shell and wherever the platform can't answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// Streaming events pushed to an attached client.
@@ -214,11 +241,22 @@ pub enum Event {
     /// (`lib/sessionRole.ts`) to pick the session's icon. Absent whenever the
     /// platform can't answer, which the frontend treats as "unknown role"
     /// rather than as an error.
+    ///
+    /// `job` is the PTY's foreground job, whatever it is doing: its process
+    /// group, whether that is the session's shell, and the argv summary of
+    /// its leader. It is sent with every event, and the event is also sent
+    /// whenever the foreground group changes (back to the shell included,
+    /// and from one job straight to the next, as in `claude; npm run dev`),
+    /// independent of output: an agent CLI parked at its prompt is not busy
+    /// but is still the job. Absent from daemons that predate it (see
+    /// `DAEMON_FEATURES`).
     Foreground {
         id: String,
         busy: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        job: Option<ForegroundJob>,
     },
     /// Sent once per `attach`, after the last replayed scrollback chunk:
     /// every `Data` event the attachment receives after it is live output.
@@ -270,6 +308,7 @@ mod tests {
             ResponsePayload::Version {
                 version: "9.9.9".into(),
                 protocol_version: DAEMON_PROTOCOL_VERSION,
+                features: DAEMON_FEATURES.iter().map(|f| f.to_string()).collect(),
             },
             Some(1),
         )
@@ -278,6 +317,7 @@ mod tests {
         assert!(s.contains("\"type\":\"version\""), "got: {s}");
         assert!(s.contains(&format!("\"protocol_version\":{DAEMON_PROTOCOL_VERSION}")), "got: {s}");
         assert!(s.contains("\"version\":\"9.9.9\""), "got: {s}");
+        assert!(s.contains("\"features\":[\"foreground_job\"]"), "got: {s}");
     }
 
     #[test]
@@ -286,6 +326,7 @@ mod tests {
             id: "term-1".into(),
             busy: true,
             command: Some("npm run dev".into()),
+            job: Some(ForegroundJob { pgid: 200, shell: false, command: Some("npm run dev".into()) }),
         }
         .to_line();
         let s = String::from_utf8(line).unwrap();
@@ -293,7 +334,26 @@ mod tests {
         assert!(s.contains("\"id\":\"term-1\""), "got: {s}");
         assert!(s.contains("\"busy\":true"), "got: {s}");
         assert!(s.contains("\"command\":\"npm run dev\""), "got: {s}");
+        assert!(
+            s.contains("\"job\":{\"pgid\":200,\"shell\":false,\"command\":\"npm run dev\"}"),
+            "got: {s}"
+        );
         assert!(s.ends_with('\n'), "expected newline-terminated line");
+    }
+
+    /// The shell's own job carries no command.
+    #[test]
+    fn foreground_event_reports_the_shell_as_the_job() {
+        let line = Event::Foreground {
+            id: "term-1".into(),
+            busy: false,
+            command: None,
+            job: Some(ForegroundJob { pgid: 100, shell: true, command: None }),
+        }
+        .to_line();
+        let s = String::from_utf8(line).unwrap();
+        assert!(s.contains("\"busy\":false"), "got: {s}");
+        assert!(s.contains("\"job\":{\"pgid\":100,\"shell\":true}"), "got: {s}");
     }
 
     /// An unresolvable command is omitted from the wire rather than sent as
@@ -304,9 +364,11 @@ mod tests {
             id: "term-1".into(),
             busy: false,
             command: None,
+            job: None,
         }
         .to_line();
         let s = String::from_utf8(line).unwrap();
         assert!(!s.contains("command"), "got: {s}");
+        assert!(!s.contains("job"), "got: {s}");
     }
 }

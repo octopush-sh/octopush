@@ -57,7 +57,7 @@ vi.mock("../components/Toasts", () => ({
 let modalOpen = false;
 vi.mock("../components/ModalShell", () => ({ isModalOpen: () => modalOpen }));
 
-const { useTerminalsStore, runBuildEndedAt } = await import("./terminalsStore");
+const { useTerminalsStore, runBuildEndedAt, sessionAgent } = await import("./terminalsStore");
 const { useAttentionStore } = await import("./attentionStore");
 const { useTerminalLayoutStore } = await import("./terminalLayoutStore");
 
@@ -932,6 +932,93 @@ describe("session roles", () => {
     const t = useTerminalsStore.getState().getTerminals(ws)[0];
     expect(t.command).toBe("npm run dev");
     expect(t.role).toBe("dev");
+  });
+});
+
+// ─── The agent holding a session (the session header) ─────────────
+
+describe("the agent holding a session", () => {
+  const ws = "ws-hold";
+  const seed = () =>
+    useTerminalsStore.setState({
+      terminalsByWs: {
+        [ws]: [{ id: "t1", label: "agent", position: 0, running: true, busy: false, restored: false, role: "shell" as const, command: null }],
+      },
+      activeByWs: { [ws]: "t1" },
+    });
+  const store = () => useTerminalsStore.getState();
+  const agent = () => sessionAgent(store().getTerminals(ws)[0]);
+
+  it("is the foreground job while it is an agent CLI, whatever busy says", () => {
+    seed();
+    store().setJobReported(ws, "t1", true);
+    store().setBusy(ws, "t1", true, "claude");
+    store().setJob(ws, "t1", "claude");
+    expect(agent()).toBe("claude");
+    // The agent waits at its prompt: no output, so the daemon calls it idle.
+    store().setBusy(ws, "t1", false);
+    expect(agent()).toBe("claude");
+    // Back at the shell's prompt.
+    store().setJob(ws, "t1", null);
+    expect(agent()).toBeNull();
+  });
+
+  it("follows a nested shell: quitting the agent gives the terminal to the shell it ran from", () => {
+    seed();
+    store().setJobReported(ws, "t1", true);
+    store().setJob(ws, "t1", "bash");
+    expect(agent()).toBeNull();
+    store().setJob(ws, "t1", "claude");
+    expect(agent()).toBe("claude");
+    store().setBusy(ws, "t1", true, "bash");
+    store().setJob(ws, "t1", "bash");
+    expect(agent()).toBeNull();
+  });
+
+  it("follows chained commands: claude; npm run dev", () => {
+    seed();
+    store().setJobReported(ws, "t1", true);
+    store().setJob(ws, "t1", "claude");
+    expect(agent()).toBe("claude");
+    store().setJob(ws, "t1", "npm run dev");
+    expect(agent()).toBeNull();
+  });
+
+  it("is never named under a daemon that doesn't report the foreground job", () => {
+    seed();
+    store().setBusy(ws, "t1", true, "claude");
+    store().setJob(ws, "t1", "claude");
+    expect(agent()).toBeNull();
+    store().setJobReported(ws, "t1", false);
+    expect(agent()).toBeNull();
+    store().setJobReported(ws, "t1", true);
+    expect(agent()).toBe("claude");
+  });
+
+  it("ends with the session, and outlives a workspace reload while it lives", async () => {
+    seed();
+    store().setJobReported(ws, "t1", true);
+    store().setBusy(ws, "t1", true, "claude");
+    store().setJob(ws, "t1", "claude");
+    mockIpc.listTerminals.mockResolvedValueOnce([{ id: "t1", workspaceId: ws, label: "agent", position: 0, createdAt: 0 }]);
+    mockIpc.listPtySessions.mockResolvedValueOnce([]);
+    await store().loadTerminals(ws);
+    const t = store().getTerminals(ws)[0];
+    // The reload drops `busy`; the job is not `busy`.
+    expect([t.busy, t.job, t.jobReported]).toEqual([false, "claude", true]);
+    store().markRunning(ws, "t1", false);
+    expect(store().getTerminals(ws)[0].job).toBeNull();
+    expect(agent()).toBeNull();
+  });
+
+  it("decides purely", () => {
+    expect(sessionAgent(undefined)).toBeNull();
+    expect(sessionAgent({ jobReported: true, job: "claude --resume" })).toBe("claude --resume");
+    expect(sessionAgent({ jobReported: true, job: "npx codex" })).toBe("npx codex");
+    expect(sessionAgent({ jobReported: true, job: "npm run dev" })).toBeNull();
+    expect(sessionAgent({ jobReported: true, job: null })).toBeNull();
+    expect(sessionAgent({ jobReported: false, job: "claude" })).toBeNull();
+    expect(sessionAgent({ job: "claude" })).toBeNull();
   });
 });
 

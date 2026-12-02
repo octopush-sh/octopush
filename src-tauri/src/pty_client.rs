@@ -42,15 +42,57 @@ pub enum TermEvent {
     /// `command` is a short summary of that child's argv ("npm run dev"),
     /// present only on the transition into busy and only where the platform
     /// can answer. The frontend turns it into the session's role icon.
+    ///
+    /// `job` is the PTY's foreground job, working or quiet (an agent CLI
+    /// parked at its prompt is not busy but is still the job), sent with every
+    /// event and whenever the foreground group changes; `None` from a daemon
+    /// that predates it (`DaemonClient::daemon_features`). The session header
+    /// follows it.
     Foreground {
         busy: bool,
         command: Option<String>,
+        job: Option<ForegroundJob>,
     },
     /// The daemon finished replaying scrollback for this attachment: every
     /// `Data` after this is live output. Daemons that predate the marker never
     /// send it — see `pty_manager::start_reader_thread` for the fail-safe.
     ReplayDone,
 }
+
+/// The PTY's foreground job, as the daemon reports it on `foreground`
+/// events (`ForegroundJob` in the daemon's protocol). Serialized as is into
+/// `pty://foreground`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ForegroundJob {
+    /// The foreground process group.
+    pub pgid: i32,
+    /// It is the session's shell: nothing else holds the terminal.
+    pub shell: bool,
+    /// Argv summary of its leader; absent for the shell or when unknown.
+    pub command: Option<String>,
+}
+
+/// Read a `foreground` event's `job`, if the daemon sent one.
+fn parse_foreground_job(v: &Value) -> Option<ForegroundJob> {
+    let j = v.get("job").filter(|j| j.is_object())?;
+    Some(ForegroundJob {
+        pgid: j["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()).unwrap_or(0),
+        shell: j["shell"].as_bool().unwrap_or(false),
+        command: j["command"].as_str().map(str::to_string),
+    })
+}
+
+/// The compatible additions a `version` response lists; none for a daemon
+/// that predates the list.
+fn parse_features(resp: &Value) -> Vec<String> {
+    resp["features"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// The daemon feature that puts `job` on `foreground` events.
+pub const FEATURE_FOREGROUND_JOB: &str = "foreground_job";
 
 /// Minimal terminal descriptor returned by `list_terminals`.
 #[derive(Debug, Clone)]
@@ -200,6 +242,15 @@ impl DaemonClient {
             })
             .collect();
         Ok(infos)
+    }
+
+    /// The compatible additions the daemon reports (`version`'s `features`,
+    /// such as [`FEATURE_FOREGROUND_JOB`]); empty for a daemon left running
+    /// from a build that predates the list. Asked when a session attaches, so
+    /// the app knows what that daemon's events carry.
+    pub fn daemon_features(&self) -> AppResult<Vec<String>> {
+        let resp = self.send_request(serde_json::json!({"method": "version"}))?;
+        Ok(parse_features(&resp))
     }
 
     /// Spawn a new PTY in the daemon.  Returns the OS pid.
@@ -515,7 +566,9 @@ fn run_reader(
                 Some("foreground") => {
                     let busy = v["busy"].as_bool().unwrap_or(false);
                     let command = v["command"].as_str().map(str::to_string);
-                    TermEvent::Foreground { busy, command }
+                    // Absent from daemons that predate it.
+                    let job = parse_foreground_job(&v);
+                    TermEvent::Foreground { busy, command, job }
                 }
                 Some("replay_done") => TermEvent::ReplayDone,
                 _ => continue,
@@ -801,6 +854,89 @@ mod tests {
         daemon.kill().ok();
         assert!(found_hi, "expected 'hi' in PTY output");
         assert!(found_exit, "expected exit event after shell exits");
+    }
+
+    /// `job` and `features` as a daemon that has them sends them, and as one
+    /// that predates them doesn't.
+    #[test]
+    fn parses_the_foreground_job_and_the_daemon_features() {
+        let ev = serde_json::json!({"event": "foreground", "id": "t", "busy": false,
+            "job": {"pgid": 300, "shell": false, "command": "claude"}});
+        assert_eq!(
+            parse_foreground_job(&ev),
+            Some(ForegroundJob { pgid: 300, shell: false, command: Some("claude".into()) })
+        );
+        let shell = serde_json::json!({"job": {"pgid": 100, "shell": true}});
+        assert_eq!(parse_foreground_job(&shell), Some(ForegroundJob { pgid: 100, shell: true, command: None }));
+        assert_eq!(parse_foreground_job(&serde_json::json!({"busy": true})), None);
+        assert_eq!(parse_foreground_job(&serde_json::json!({"job": null})), None);
+
+        let v = serde_json::json!({"type": "version", "protocol_version": 2, "features": ["foreground_job"]});
+        assert_eq!(parse_features(&v), vec![FEATURE_FOREGROUND_JOB.to_string()]);
+        let old = serde_json::json!({"type": "version", "protocol_version": 2, "version": "0.4.171"});
+        assert!(parse_features(&old).is_empty());
+    }
+
+    /// The bundled daemon says it reports the foreground job, and does: the
+    /// shell first, a command's own job while it runs, the shell again; in a
+    /// nested shell, chained commands one after the other and then the
+    /// nested shell, which is a job of its own, not the session's shell.
+    #[test]
+    #[serial]
+    fn daemon_reports_the_foreground_job() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let base = home.join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock_path = base.join("pty-server.sock");
+
+        let mut daemon = start_daemon_process(home);
+        assert!(
+            wait_for_socket(&sock_path, Duration::from_secs(5)),
+            "daemon socket did not appear"
+        );
+        let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
+        let features = client.daemon_features().expect("version");
+        assert!(features.iter().any(|f| f == FEATURE_FOREGROUND_JOB), "features: {features:?}");
+
+        let env = HashMap::new();
+        client.spawn("tc-job", "/tmp", &env, Some("/bin/sh"), 24, 80).expect("spawn");
+        let rx = client.attach("tc-job", 0).expect("attach");
+
+        // Waits for the next `foreground` event whose job satisfies `want`.
+        let next_job = |want: &dyn Fn(&ForegroundJob) -> bool, secs: u64| -> Option<ForegroundJob> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                if let Ok(TermEvent::Foreground { job: Some(job), .. }) = rx.recv_timeout(Duration::from_millis(200)) {
+                    if want(&job) {
+                        return Some(job);
+                    }
+                }
+            }
+            None
+        };
+
+        let first = next_job(&|j| j.shell, 5);
+        assert!(first.is_some(), "expected the shell as the first job");
+        client.write("tc-job", b"sleep 4\n").expect("write");
+        let sleeping = next_job(&|j| !j.shell, 6).expect("expected the command's own job");
+        assert!(
+            sleeping.command.as_deref().is_some_and(|c| c.starts_with("sleep")),
+            "job: {sleeping:?}"
+        );
+        assert!(next_job(&|j| j.shell, 8).is_some(), "expected the shell back as the job");
+
+        // A nested shell, then `sleep 3; sleep 4` in it, then its prompt.
+        client.write("tc-job", b"/bin/sh -i\n").expect("write");
+        let nested = next_job(&|j| !j.shell, 6).expect("expected the nested shell as the job");
+        client.write("tc-job", b"sleep 3; sleep 4\n").expect("write");
+        let second = next_job(&|j| j.command.as_deref() == Some("sleep 4"), 10);
+        assert!(second.is_some(), "expected the second command as the job");
+        let back = next_job(&|j| j.pgid == nested.pgid, 8).expect("expected the nested shell back");
+        assert!(!back.shell, "the nested shell is not the session's shell: {back:?}");
+        client.write("tc-job", b"exit\n").expect("write");
+        assert!(next_job(&|j| j.shell, 8).is_some(), "expected the session's shell back");
+        daemon.kill().ok();
     }
 
     #[test]

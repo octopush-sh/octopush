@@ -1905,8 +1905,14 @@ export const ipc = {
    * Spawn a PTY for `id`, or reattach if the daemon already has a running
    * session for that id (e.g. after an Octopush restart).
    */
+  /** `foregroundJob`: the daemon reports this session's foreground job on
+   *  `pty://foreground` (false for one left running from a build that
+   *  predates it). */
   spawnOrAttachTerminal: (id: string, cwd: string, label: string) =>
-    invoke<{ mode: "Spawned"; pid: number } | { mode: "Reattached" }>(
+    invoke<
+      | { mode: "Spawned"; pid: number; foregroundJob?: boolean }
+      | { mode: "Reattached"; foregroundJob?: boolean }
+    >(
       "spawn_or_attach_terminal",
       { id, cwd, label },
     ),

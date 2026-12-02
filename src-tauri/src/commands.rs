@@ -4626,9 +4626,21 @@ pub struct PtySession {
 #[serde(rename_all = "camelCase", tag = "mode")]
 pub enum SpawnOrAttachResult {
     /// A fresh shell was started for this terminal id.
-    Spawned { pid: u32 },
+    Spawned {
+        pid: u32,
+        /// The daemon reports this session's foreground job (see below).
+        #[serde(rename = "foregroundJob")]
+        foreground_job: bool,
+    },
     /// The terminal was already alive in the daemon; scrollback replayed.
-    Reattached,
+    Reattached {
+        /// The daemon's `pty://foreground` events carry the foreground job
+        /// (`PtyManager::reports_foreground_job`); false for a daemon left
+        /// running from a build that predates it, which the session header
+        /// then stays off for.
+        #[serde(rename = "foregroundJob")]
+        foreground_job: bool,
+    },
 }
 
 /// Spawn a PTY for the given terminal record id, or reattach if one is already
@@ -4647,9 +4659,10 @@ pub async fn spawn_or_attach_terminal(
     use crate::pty_manager::SpawnMode;
 
     let mode = spawn_terminal_session(app, state.inner(), id, cwd, label, std::collections::HashMap::new(), None)?;
+    let foreground_job = state.pty.lock().reports_foreground_job();
     Ok(match mode {
-        SpawnMode::Spawned { pid } => SpawnOrAttachResult::Spawned { pid },
-        SpawnMode::Reattached => SpawnOrAttachResult::Reattached,
+        SpawnMode::Spawned { pid } => SpawnOrAttachResult::Spawned { pid, foreground_job },
+        SpawnMode::Reattached => SpawnOrAttachResult::Reattached { foreground_job },
     })
 }
 
