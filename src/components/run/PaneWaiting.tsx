@@ -3,9 +3,9 @@ import { claudeWaitingCopy } from "../../lib/claudeWaiting";
 import { FadeSwap } from "../primitives/FadeSwap";
 
 /**
- * A pane caption's quiet "· waiting on permission" for a session on screen
+ * A pane label's quiet "· waiting on permission" for a session on screen
  * that Claude Code's hooks say is blocked on the user (`waitingByTerminal`).
- * Mute mono with one static brass dot — the caption's only brass, no pulse.
+ * Mute mono with one static brass dot — the label's only brass, no pulse.
  * Fades in and out with the mark.
  */
 export function PaneWaiting({
@@ -15,7 +15,7 @@ export function PaneWaiting({
 }: {
   terminalId: string | null;
   tour?: string;
-  /** The 10px meta size of Run's pane captions (Talk's seat keeps 11px). */
+  /** The 10px meta size of Run's split pane labels (Talk's seat keeps 11px). */
   compact?: boolean;
 }) {
   const reason = useAttentionStore((s) => (terminalId ? s.waitingByTerminal[terminalId] : undefined));

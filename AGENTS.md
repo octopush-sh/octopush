@@ -141,7 +141,7 @@ These complement the design rules above and govern all new surfaces:
 | `node scripts/check-agents-md.mjs` | Checks `AGENTS.md` still mirrors this file |
 | `node scripts/whats-new.mjs check` | Validates `whats-new/` changesets ([`docs/WHATS-NEW.md`](docs/WHATS-NEW.md)) |
 
-CI (`.github/workflows/ci.yml`) runs typecheck + Vitest (Linux), `cargo test` + `cargo clippy` (macOS) and the `AGENTS.md` mirror check on every pull request. **When you edit this file, copy it over `AGENTS.md`** (keep that file's line 3).
+CI (`.github/workflows/ci.yml`) runs typecheck + Vitest (Linux) and the `AGENTS.md` mirror check on every pull request and merge group, and `cargo test` + `cargo clippy` (macOS) on every push to `main`, every manual run (Run workflow, which is how the nightly builder starts its CI), every pull request into another branch, and a pull request into `main` or a merge group that changes something the Rust build reads (`scripts/ci-changes.mjs`, `docs/ROUTINES.md` "CI"). **When you edit this file, copy it over `AGENTS.md`** (keep that file's line 3).
 
 ---
 

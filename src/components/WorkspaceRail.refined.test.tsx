@@ -107,14 +107,27 @@ describe("the lines", () => {
     expect(line.querySelector("[data-rail-project-line]")).toHaveClass("octo-rail-primary");
   });
 
-  it("indents the missions 10px under their project line, the state edge inside the card", () => {
+  it("indents the missions 10px under their project line, a short brass edge inside the raised card", () => {
     render(<Rail activeWorkspaceId="a" />);
     const row = screen.getByLabelText("Alpha").parentElement!;
-    expect(row).toHaveClass("ml-2.5", "pl-2.5");
+    expect(row).toHaveClass("ml-2.5", "pl-2.5", "bg-octo-panel", "shadow-[var(--lift-soft)]");
     const edge = row.querySelector<HTMLElement>(".bg-octo-brass")!;
-    expect(edge).toHaveClass("absolute", "left-0", "w-[2px]");
-    expect(edge.style.top).toBe("7px");
-    expect(edge.style.bottom).toBe("7px");
+    // Inset from the card's own left edge and rounded, so it reads as part of
+    // the card (owner feedback on v0.4.169): 4px in, a 16px bar.
+    expect(edge).toHaveClass("absolute", "w-[2px]", "rounded-full");
+    expect(edge).not.toHaveClass("left-0");
+    expect(edge.style.left).toBe("4px");
+    expect(edge.style.top).toBe("8px");
+    expect(edge.style.bottom).toBe("8px");
+  });
+
+  it("insets the marching edge of a working row the same way", () => {
+    render(<Rail activeWorkspaceId="a" runningByWs={{ a: true }} />);
+    const bar = document.querySelector<HTMLElement>("[data-running-bar]")!;
+    expect(bar).toHaveClass("rail-bar-running", "rounded-full");
+    expect(bar.style.left).toBe("4px");
+    expect(bar.style.top).toBe("8px");
+    expect(bar.style.bottom).toBe("8px");
   });
 
   it("sets the monogram in mono, in its tint", () => {
@@ -176,6 +189,19 @@ describe("the slim rail", () => {
     const fly = screen.getByTestId("rail-flyout-b");
     expect(fly.textContent).toContain("⌘2");
     expect(fly.querySelector(".font-serif")).toBeNull();
+  });
+
+  it("sets the active cell's brass edge inside the cell, clear of the monogram box", () => {
+    render(<Rail isCollapsed />);
+    const active = screen.getByLabelText("Alpha");
+    const edge = active.querySelector<HTMLElement>(".bg-octo-brass")!;
+    // The 24px monogram box starts 4px into the 32px cell: the 2px bar sits
+    // 2px in, so it ends where the box begins.
+    expect(edge.style.left).toBe("2px");
+    expect(edge).toHaveClass("w-[2px]", "rounded-full");
+    expect(edge.style.top).toBe("8px");
+    const box = Array.from(active.querySelectorAll("span")).find((el) => el.textContent === "A")!;
+    expect(box).toHaveClass("h-6", "w-6");
   });
 
   it("keeps Add a project at the head", () => {

@@ -11,7 +11,7 @@ import { claudeWaitingCopy, type ClaudeWaitReason } from "../../lib/claudeWaitin
 import { useCloseSession } from "./useCloseSession";
 
 /** What a session is waiting on, for ordering: `since` is null when the wait
- *  started on screen (a pane caption's mark keeps no start time). */
+ *  started on screen (the on-screen mark keeps no start time). */
 export interface SessionWait {
   reason: ClaudeWaitReason;
   since: number | null;
@@ -64,7 +64,7 @@ interface Props {
 /**
  * ⌘⌥K — the session switcher.
  *
- * The session line answers "which sessions are there" at a glance; this answers "which
+ * The session tabs answer "which sessions are there" at a glance; this answers "which
  * one do I want" when four icons aren't enough. It is the CommandPalette
  * pattern scoped to terminals: search across label, role and running command,
  * arrow to move, ⏎ to switch, ⌫ to close a session, and a last row that opens
@@ -134,7 +134,7 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
-    // The number is the session's address on the session line (⌘⌥N), also when pairing
+    // The number is the session's address in the session tabs (⌘⌥N), also when pairing
     // leaves some sessions out.
     const rows = terminals.map((t) => ({ t, index: allTerminals.indexOf(t) }));
     const found = q
@@ -282,7 +282,7 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
                   <span className={SWITCHER_META}>
                     <span className="min-w-0 truncate">{state}</span>
                     {wait && (
-                      // The pane caption's suffix: mute mono, one static brass dot.
+                      // The pane label's suffix: mute mono, one static brass dot.
                       <span
                         data-testid={`session-switcher-waiting-${t.id}`}
                         // Waiting rows sort first, so row 0 is the oldest wait.

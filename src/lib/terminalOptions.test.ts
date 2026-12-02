@@ -1,7 +1,8 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   CURSOR_BAR_WIDTH,
   FALLBACK_FACE_EM,
+  measureFaceHeight,
   faceFamily,
   fallbackFor,
   familyAvailable,
@@ -70,6 +71,30 @@ describe("xtermLineHeight: the setting is a multiple of the font size, in every 
   it("assumes a 1.2em face where nothing can be measured", () => {
     expect(xtermLineHeight(1.5, 13, null)).toBeCloseTo(1.5 / FALLBACK_FACE_EM, 3);
     expect(xtermLineHeight(1.5, 13, 0)).toBeCloseTo(1.5 / FALLBACK_FACE_EM, 3);
+  });
+});
+
+describe("measureFaceHeight", () => {
+  it("keeps a measurement only once the face has loaded, never one of a fallback", () => {
+    let loaded = false;
+    let height = 15;
+    const ctx = { font: "", measureText: () => ({ width: 7.8, fontBoundingBoxAscent: height, fontBoundingBoxDescent: 0 }) };
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    Object.defineProperty(document, "fonts", { configurable: true, value: { check: () => loaded } });
+    try {
+      // Still loading: measured, not kept, so the next call measures again.
+      expect(measureFaceHeight(13, '"Face Under Test"')).toBe(15);
+      height = 17;
+      expect(measureFaceHeight(13, '"Face Under Test"')).toBe(17);
+      // Loaded: kept, whatever the canvas says next.
+      loaded = true;
+      expect(measureFaceHeight(13, '"Face Under Test"')).toBe(17);
+      height = 99;
+      expect(measureFaceHeight(13, '"Face Under Test"')).toBe(17);
+    } finally {
+      canvas.mockRestore();
+      delete (document as unknown as { fonts?: unknown }).fonts;
+    }
   });
 });
 
