@@ -684,6 +684,9 @@ export function TerminalPane({
     // bursts) doesn't flicker the bar off and back on — a re-busy within the
     // window cancels the pending idle.
     let unlistenForeground: UnlistenFn | undefined;
+    // An event of this attachment carried the foreground job: the daemon
+    // reports it, whatever the attach-time answer was (it can fail).
+    let jobSeen = false;
     listen<PtyForegroundEvent>("pty://foreground", (ev) => {
       const ptyId = ptySessionIdRef.current;
       if (!ptyId || ev.payload.sessionId !== ptyId) return;
@@ -697,6 +700,10 @@ export function TerminalPane({
       // the header naming an agent that has left.
       const job = ev.payload.job;
       if (job) {
+        // Only a daemon that reports the job sends one, so this is proof of
+        // it even when asking at attach time failed.
+        jobSeen = true;
+        useTerminalsStore.getState().setJobReported(wsId, ptyId, true);
         useTerminalsStore.getState().setJob(wsId, ptyId, job.shell ? null : (job.command ?? null));
       }
       if (ev.payload.busy) {
@@ -815,16 +822,19 @@ export function TerminalPane({
     // failure. A rejection shows the designed error state over the canvas,
     // never a raw error line inside the terminal.
     const spawn = () => {
+      jobSeen = false;
       ipc.spawnOrAttachTerminal(terminalId, workspacePath, label).then(
         (result) => {
           if (cancelled) return;
           setSpawnError(null);
           // Whether this daemon reports the foreground job, learned as the
           // pane attaches: one left running from an older build doesn't, and
-          // the session header then stays off (`sessionAgent`).
+          // the session header then stays off (`sessionAgent`). A job seen
+          // on an event already answered it, and a failed ask (false) never
+          // undoes that.
           useTerminalsStore
             .getState()
-            .setJobReported(workspaceIdRef.current, terminalId, result?.foregroundJob === true);
+            .setJobReported(workspaceIdRef.current, terminalId, result?.foregroundJob === true || jobSeen);
           // onReattach is fired by the pty://reattached event listener above,
           // which the backend emits before the first data chunk.
           onSpawnRef.current?.();

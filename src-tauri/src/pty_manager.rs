@@ -297,15 +297,6 @@ impl PtyManager {
         self.client.remove(id)
     }
 
-    /// Whether the daemon's `foreground` events carry the foreground job
-    /// (`DaemonClient::daemon_features`). False for a daemon left running from
-    /// a build that predates it, and when it can't be asked.
-    pub fn reports_foreground_job(&self) -> bool {
-        self.client
-            .daemon_features()
-            .is_ok_and(|f| f.iter().any(|x| x == crate::pty_client::FEATURE_FOREGROUND_JOB))
-    }
-
     /// Query the daemon for all live PTY sessions.
     ///
     /// Used by [`crate::commands::list_pty_sessions`] to reconcile DB-persisted

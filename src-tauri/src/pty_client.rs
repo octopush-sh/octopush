@@ -94,6 +94,33 @@ fn parse_features(resp: &Value) -> Vec<String> {
 /// The daemon feature that puts `job` on `foreground` events.
 pub const FEATURE_FOREGROUND_JOB: &str = "foreground_job";
 
+/// The features one daemon connection answered with, kept for as long as
+/// that connection lasts: a daemon's features never change while it runs,
+/// and a reconnect (which may reach another daemon) starts the cache over.
+/// Keyed by the reader generation, which every reconnect bumps.
+#[derive(Debug, Default)]
+struct FeatureCache(Option<(u64, Vec<String>)>);
+
+impl FeatureCache {
+    /// The cached features, if they were read on connection `generation`.
+    fn get(&self, generation: u64) -> Option<Vec<String>> {
+        match &self.0 {
+            Some((g, f)) if *g == generation => Some(f.clone()),
+            _ => None,
+        }
+    }
+
+    /// Keep an answer, only when the connection didn't change while it was
+    /// asked (`before` and `after` are the generations around the request):
+    /// otherwise it can't be said which daemon gave it, and the next ask
+    /// reads it again. A failed ask is never kept.
+    fn put(&mut self, before: u64, after: u64, features: Vec<String>) {
+        if before == after {
+            self.0 = Some((after, features));
+        }
+    }
+}
+
 /// Minimal terminal descriptor returned by `list_terminals`.
 #[derive(Debug, Clone)]
 pub struct TerminalInfo {
@@ -148,6 +175,8 @@ pub struct DaemonClient {
     /// it is still the CURRENT generation — a reader woken by the reconnect's
     /// `shutdown()` must not poison the fresh connection's shared state.
     reader_generation: Arc<AtomicU64>,
+    /// The daemon's features, read once per connection (`daemon_features`).
+    features: Mutex<FeatureCache>,
 }
 
 impl DaemonClient {
@@ -177,6 +206,7 @@ impl DaemonClient {
             }),
             next_reqid: AtomicU64::new(1),
             reader_generation: Arc::new(AtomicU64::new(0)),
+            features: Mutex::new(FeatureCache::default()),
         })
     }
 
@@ -203,6 +233,7 @@ impl DaemonClient {
             }),
             next_reqid: AtomicU64::new(1),
             reader_generation: Arc::clone(&reader_generation),
+            features: Mutex::new(FeatureCache::default()),
         });
 
         // Start reader thread (generation 0 — the value the counter holds).
@@ -246,11 +277,27 @@ impl DaemonClient {
 
     /// The compatible additions the daemon reports (`version`'s `features`,
     /// such as [`FEATURE_FOREGROUND_JOB`]); empty for a daemon left running
-    /// from a build that predates the list. Asked when a session attaches, so
-    /// the app knows what that daemon's events carry.
+    /// from a build that predates the list. Asked once per daemon connection
+    /// (`FeatureCache`); a failed ask is asked again next time.
     pub fn daemon_features(&self) -> AppResult<Vec<String>> {
+        let before = self.reader_generation.load(Ordering::SeqCst);
+        if let Some(features) = self.features.lock().get(before) {
+            return Ok(features);
+        }
         let resp = self.send_request(serde_json::json!({"method": "version"}))?;
-        Ok(parse_features(&resp))
+        let features = parse_features(&resp);
+        let after = self.reader_generation.load(Ordering::SeqCst);
+        self.features.lock().put(before, after, features.clone());
+        Ok(features)
+    }
+
+    /// Whether this daemon's `foreground` events carry the foreground job
+    /// ([`FEATURE_FOREGROUND_JOB`]). False for a daemon left running from a
+    /// build that predates it, and when it can't be asked right now; the
+    /// app also learns it from the first event that carries a job.
+    pub fn reports_foreground_job(&self) -> bool {
+        self.daemon_features()
+            .is_ok_and(|f| f.iter().any(|x| x == FEATURE_FOREGROUND_JOB))
     }
 
     /// Spawn a new PTY in the daemon.  Returns the OS pid.
@@ -877,6 +924,25 @@ mod tests {
         assert!(parse_features(&old).is_empty());
     }
 
+    /// A connection's features are kept for that connection only, and only
+    /// when the answer came from it; a failed ask (never `put`) is asked
+    /// again.
+    #[test]
+    fn keeps_the_daemon_features_per_connection() {
+        let mut cache = FeatureCache::default();
+        assert_eq!(cache.get(0), None);
+        cache.put(0, 0, vec![FEATURE_FOREGROUND_JOB.to_string()]);
+        assert_eq!(cache.get(0), Some(vec![FEATURE_FOREGROUND_JOB.to_string()]));
+        // A reconnect may have reached another daemon.
+        assert_eq!(cache.get(1), None);
+        // An answer from a connection that changed while it was asked is not kept.
+        cache.put(1, 2, vec![]);
+        assert_eq!(cache.get(2), None);
+        assert_eq!(cache.get(0), Some(vec![FEATURE_FOREGROUND_JOB.to_string()]));
+        cache.put(2, 2, vec![]);
+        assert_eq!(cache.get(2), Some(vec![]));
+    }
+
     /// The bundled daemon says it reports the foreground job, and does: the
     /// shell first, a command's own job while it runs, the shell again; in a
     /// nested shell, chained commands one after the other and then the
@@ -898,6 +964,8 @@ mod tests {
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
         let features = client.daemon_features().expect("version");
         assert!(features.iter().any(|f| f == FEATURE_FOREGROUND_JOB), "features: {features:?}");
+        // Asked again on the same connection: the kept answer.
+        assert!(client.reports_foreground_job());
 
         let env = HashMap::new();
         client.spawn("tc-job", "/tmp", &env, Some("/bin/sh"), 24, 80).expect("spawn");
