@@ -31,6 +31,7 @@ const {
   MAX_CELLS,
   NAMED_FRAME_PX,
   CHEVRON_PX,
+  TAB_HOVER_MIX,
   LINE_FLOOR_PX,
   LINE_LAST_PX,
   LINE_PAD_PX,
@@ -224,8 +225,9 @@ describe("SessionTabs — the tabs", () => {
     expect(box("a").className).toContain("shadow-[var(--lift-soft)]");
     expect(tab("b").className).toContain("text-octo-ivory");
     expect(tab("c").className).toContain("text-octo-mute");
-    expect(box("c").className).not.toContain("bg-octo-card");
-    expect(box("c").className).toContain("hover:bg-octo-panel-2");
+    expect(box("c").className.split(/\s+/)).not.toContain("bg-octo-card");
+    expect(box("c").className).toContain("hover:bg-octo-card/50");
+    expect(box("c").className).not.toContain("panel-2");
     // Shown is aria-current; selected is the focused pane's session alone.
     expect(tab("a")).toHaveAttribute("aria-current", "true");
     expect(tab("b")).toHaveAttribute("aria-current", "true");
@@ -260,6 +262,45 @@ describe("SessionTabs — the tabs", () => {
     renderTabs();
     expect(tab("a").className).not.toMatch(/text-octo-brass/);
     expect(tab("b").className).not.toMatch(/text-octo-brass/);
+  });
+});
+
+describe("SessionTabs — hover stays below the shown tab (the surface ladder)", () => {
+  it("puts a hovered tab half the head-to-card step up, under a shown tab, in every built-in theme", async () => {
+    const { default: themeRs } = await import("../../../src-tauri/src/theme.rs?raw");
+    const { deriveSurfaceLadder } = await import("../../stores/themeStore");
+    const { composite, hexToRgb, luminance } = await import("../../lib/contrast");
+    const lstar = (rgb: [number, number, number]) => {
+      const y = luminance(rgb);
+      return y > 216 / 24389 ? 116 * Math.cbrt(y) - 16 : (y * 24389) / 27;
+    };
+    const names = [...themeRs.matchAll(/^\s*name: "([a-z-]+)"\.into\(\),/gm)].map((m) => m[1]);
+    expect(names).toHaveLength(8);
+    expect(TAB_HOVER_MIX).toBe(0.5);
+    for (const name of names) {
+      const start = themeRs.indexOf(`name: "${name}".into(),`);
+      const block = themeRs.slice(start, themeRs.indexOf("},", start));
+      const field = (k: string) => block.match(new RegExp(`\\b${k}: "(#[0-9a-fA-F]{6})"`))![1];
+      const ladder = deriveSurfaceLadder({ name, bg: field("bg"), panel: field("panel"), text: field("text"), border: field("border") } as never);
+      const head = hexToRgb(ladder["--color-octo-card-head"])!;
+      const card = hexToRgb(ladder["--color-octo-card"])!;
+      // `hover:bg-octo-card/50`: the card's ground at 50% over the head.
+      const hover = composite(card, TAB_HOVER_MIX, head);
+      const [lHead, lHover, lShown] = [lstar(head), lstar(hover), lstar(card)];
+      // A visible step up from the head, and a visible step under a shown
+      // tab (which in a light theme also carries the soft lift).
+      expect(lHover - lHead, `${name}: head to hover`).toBeGreaterThan(0.5);
+      expect(lShown - lHover, `${name}: hover to shown`).toBeGreaterThan(0.5);
+    }
+  });
+
+  it("casts a shown tab on the card and a hovered one on half of it, never panel-2", () => {
+    seed([{ id: "a", label: "a" }, { id: "b", label: "b" }]);
+    renderTabs();
+    expect(box("a").className).toContain("bg-octo-card");
+    expect(box("a").className).not.toContain("hover:");
+    expect(box("b").className).toContain("hover:bg-octo-card/50");
+    expect(box("b").className).not.toMatch(/panel-2/);
   });
 });
 
@@ -484,23 +525,18 @@ describe("SessionTabs — the session menu", () => {
     seed([{ id: "a", label: "a" }, { id: "b", label: "b" }]);
     renderTabs();
     expect(chevron("a").className).toContain("opacity-100");
-    expect(chevron("a").className).toContain("max-w-4");
     expect(chevron("a")).toHaveAttribute("data-shown", "always");
-    // Hidden, it takes no room (no gap after the dot), and its width glides
-    // open under the pointer or with the keyboard in the tab.
+    // Hidden, it keeps its slot and fades in by opacity alone under the
+    // pointer or with the keyboard in the tab (no fade under reduced motion).
     expect(chevron("b").className).toContain("opacity-0");
-    expect(chevron("b").className).toMatch(/(^| )max-w-0( |$)/);
-    expect(chevron("b").className).toMatch(/(^| )mr-0( |$)/);
-    expect(chevron("b").className).toContain("overflow-hidden");
+    expect(chevron("b").className).toMatch(/(^| )w-4( |$)/);
+    expect(chevron("b").className).toMatch(/(^| )mr-1( |$)/);
     for (const how of ["group-hover/tab", "group-focus-within/tab"]) {
       expect(chevron("b").className).toContain(`${how}:opacity-100`);
-      expect(chevron("b").className).toContain(`${how}:max-w-4`);
     }
-    expect(chevron("b").className).toContain("transition-[max-width,margin,opacity");
+    expect(chevron("b").className).toContain("transition-[opacity,color,background-color]");
     expect(chevron("b").className).toContain("motion-reduce:transition-none");
     expect(chevron("b")).not.toHaveAttribute("data-shown");
-    // The tab's padding is even on both sides while it is hidden.
-    expect(tab("b").className).toContain("px-2");
     // Inside the tab's box, so the chevron is part of the tab and its ground.
     expect(box("b").contains(chevron("b"))).toBe(true);
     expect(box("b").className).toContain("group/tab");
@@ -514,6 +550,29 @@ describe("SessionTabs — the session menu", () => {
     // Released tours that pointed at Open beside land on the focused tab's.
     expect(chevron("a")).toHaveAttribute("data-tour", "run-open-beside");
     expect(chevron("b")).not.toHaveAttribute("data-tour");
+  });
+
+  it("never moves a tab on hover or focus: no width, padding or margin class toggles", () => {
+    seed([{ id: "a", label: "zsh" }, { id: "b", label: "claude" }, { id: "c", label: "tests" }], ["a"]);
+    renderTabs();
+    // Every class anywhere in a tab (its box, the tab, the chevron, the dot,
+    // the underline) that only applies under the pointer or with focus.
+    const STATE = /^(hover|focus|focus-visible|focus-within|group-hover\/tab|group-focus-within\/tab|has-\[[^\]]*\]):/;
+    // Utilities that change a box's size or place.
+    const LAYOUT = /^-?(w|min-w|max-w|h|min-h|max-h|size|p|px|py|pl|pr|pt|pb|m|mx|my|ml|mr|mt|mb|gap|gap-x|inset|left|right|top|bottom|translate-x|translate-y|scale|basis|grow|shrink|flex|hidden|block|inline|contents)(-|$)/;
+    for (const id of ["a", "b", "c"]) {
+      const classes = [box(id), ...Array.from(box(id).querySelectorAll<HTMLElement>("*"))].flatMap((el) =>
+        (el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean),
+      );
+      const stateful = classes.filter((c) => STATE.test(c)).map((c) => c.replace(/^(?:[^:]*:)+/, ""));
+      expect(stateful.filter((u) => LAYOUT.test(u)), `tab ${id}`).toEqual([]);
+    }
+    // The chevron's slot is there before anything reveals it: the same width
+    // and margin on the hidden chevron as on the focused tab's shown one.
+    const sizeOf = (el: HTMLElement) =>
+      el.className.split(/\s+/).filter((c) => !c.includes(":") && LAYOUT.test(c)).sort().join(" ");
+    expect(sizeOf(chevron("b"))).toBe(sizeOf(chevron("a")));
+    expect(tab("b").className).toBe(tab("c").className);
   });
 
   it("opens from the chevron, toggles, and gives the keyboard back to the tab", () => {
@@ -1284,20 +1343,19 @@ describe("SessionTabs — a narrow card", () => {
     expect(LINE_LAST_PX).toBe(28 + 2 * 4);
   });
 
-  it("measures a named tab without its hidden chevron, and keeps room for the chevrons that can show", () => {
-    // 8px in, the 13px icon, a 6px gap, the name, a 6px gap, the 6px dot, 8px out.
-    expect(NAMED_FRAME_PX).toBe(8 + 13 + 6 + 6 + 6 + 8);
-    // A shown chevron: 16px, tucked 4px into the padding, 4px after it.
-    expect(CHEVRON_PX).toBe(16);
+  it("measures a named tab with its chevron's slot, shown or not", () => {
+    // The chevron's slot: 16px and 4px after it, kept on every named tab.
+    expect(CHEVRON_PX).toBe(16 + 4);
+    // 8px in, the 13px icon, a 6px gap, the name, a 6px gap, the 6px dot, 4px,
+    // then the chevron's slot.
+    expect(NAMED_FRAME_PX).toBe(8 + 13 + 6 + 6 + 6 + 4 + CHEVRON_PX);
     expect(namedCellWidth("dev")).toBe(Math.ceil(NAMED_FRAME_PX + 3 * 6.9));
     expect(namedCellWidth("x".repeat(40))).toBe(namedCellWidth("x".repeat(16)));
-    // Every tab named: the focused tab's chevron and one more the pointer or
-    // the keyboard opens. Only the focused one named: its chevron alone.
-    const tabs = (labels: string[]) => labels.reduce((sum, l) => sum + namedCellWidth(l), 0);
+    // The strip is its tabs and its controls: no room set aside for a chevron
+    // that grows, since none does.
     const fixed = lineWidth(0, false); // +, the ground toggle, the layout button
-    expect(namedLineWidth(["ab", "cd"])).toBe(tabs(["ab", "cd"]) + 2 * 2 + fixed + 2 * CHEVRON_PX);
-    expect(namedLineWidth(["ab", "cd"], false, 0)).toBe(namedCellWidth("ab") + 26 + 2 * 2 + fixed + CHEVRON_PX);
-    expect(namedLineWidth(["ab"])).toBe(namedCellWidth("ab") + 2 + fixed + CHEVRON_PX);
+    expect(namedLineWidth(["ab", "cd"])).toBe(namedCellWidth("ab") + namedCellWidth("cd") + 2 * 2 + fixed);
+    expect(namedLineWidth(["ab", "cd"], false, 0)).toBe(namedCellWidth("ab") + 26 + 2 * 2 + fixed);
     // The named strip is never narrower than the icon strip it sheds to.
     expect(namedLineWidth(["a"])).toBeGreaterThan(lineWidth(1, false));
     expect(namedLineWidth(["a", "b"], false, 0)).toBeLessThan(namedLineWidth(["a", "b"]));

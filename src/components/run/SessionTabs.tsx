@@ -68,13 +68,14 @@ export const LINE_PAD_PX = 4;
 const NAME_MAX_CH = 16;
 /** One character of a name in mono 11.5px: JetBrains Mono's advance is 0.6em. */
 const NAME_CH_PX = 6.9;
-/** A named tab around its name, its chevron hidden: 8px in, the 13px icon, a
- *  6px gap, the name, a 6px gap, the 6px status dot, 8px out. */
-export const NAMED_FRAME_PX = 8 + 13 + 6 + 6 + 6 + 8;
-/** What a shown chevron adds to its tab: its 16px, pulled 4px into the tab's
- *  padding, and 4px after it. Hidden, it takes no room (owner review: the
- *  slot it kept read as an uneven gap after every other tab). */
-export const CHEVRON_PX = 16 - 4 + 4;
+/** The chevron's slot in a named tab: its 16px and 4px after it. Every named
+ *  tab keeps it, shown or not, so revealing the chevron (opacity only) never
+ *  moves a tab: a tab that widened under the pointer slid its neighbours and
+ *  `+` out from under it. */
+export const CHEVRON_PX = 16 + 4;
+/** A named tab around its name: 8px in, the 13px icon, a 6px gap, the name,
+ *  a 6px gap, the 6px status dot, 4px, then the chevron's slot. */
+export const NAMED_FRAME_PX = 8 + 13 + 6 + 6 + 6 + 4 + CHEVRON_PX;
 
 /**
  * The sessions that get a tab, in session order. Up to `capacity` all do;
@@ -125,15 +126,12 @@ export function lineWidth(cells: number, hasMore: boolean): number {
 }
 
 /** The strip's width with a named tab for each of `labels`, or, given
- *  `onlyIndex`, a named tab for that one and icon tabs for the rest. It keeps
- *  room for the chevrons that can show at once: the focused tab's, always,
- *  and, among named tabs, one more opened by the pointer or the keyboard (an
- *  icon tab has none), so revealing one never pushes the controls out of the
- *  head's clip. */
+ *  `onlyIndex`, a named tab for that one and icon tabs for the rest. A named
+ *  tab's width holds its chevron's slot (`NAMED_FRAME_PX`), so nothing it
+ *  reveals can push the controls out of the head's clip. */
 export function namedLineWidth(labels: readonly string[], hasMore = false, onlyIndex = -1): number {
   const tabs = labels.map((l, i) => (onlyIndex === -1 || i === onlyIndex ? namedCellWidth(l) : CELL_PX));
-  const chevrons = onlyIndex === -1 && labels.length > 1 ? 2 : 1;
-  return row(...tabs, ...(hasMore ? [MORE_PX] : []), CONTROL_PX, ...TAIL_PX) + chevrons * CHEVRON_PX;
+  return row(...tabs, ...(hasMore ? [MORE_PX] : []), CONTROL_PX, ...TAIL_PX);
 }
 
 /**
@@ -373,6 +371,11 @@ const DOT: Record<SessionDotTone, string> = {
   off: "border border-octo-mute",
   rest: "bg-octo-mute",
 };
+
+/** How much of the card's ground an off-screen tab takes under the pointer:
+ *  `hover:bg-octo-card/50`, half the head-to-card step a shown tab takes, so
+ *  hover always sits below the shown tab. Keep the class and this in step. */
+export const TAB_HOVER_MIX = 0.5;
 
 /** A menu row's right-hand hint: a shortcut, or how else to get there. */
 const MENU_HINT = "ml-auto shrink-0 pl-3 text-[10.5px] text-octo-mute";
@@ -777,9 +780,13 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
               // On screen, the tab takes the card's ground and the soft lift
               // (a light theme's only; none on a dark one): the session in a
               // pane reads as part of the card under the head (the surface
-              // ladder's next step up from `card-head`, in every theme).
+              // ladder's next step up from `card-head`, in every theme). Under
+              // the pointer, an off-screen tab takes half that step, the
+              // card's ground at 50% over the head: always a visible step,
+              // always quieter than a shown tab, in every theme
+              // (`TAB_HOVER_MIX`; SessionTabs.test.tsx holds the order).
               className={`${named ? "" : "w-[26px]"} ${
-                shown ? "bg-octo-card shadow-[var(--lift-soft)]" : "hover:bg-octo-panel-2"
+                shown ? "bg-octo-card shadow-[var(--lift-soft)]" : "hover:bg-octo-card/50"
               }`}
               onMouseEnter={(el) => {
                 if (!named) label.show(t.id, el);
@@ -896,7 +903,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                     label.hide(t.id);
                   }}
                   className={`flex h-full min-w-0 items-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] focus-visible:outline-none ${
-                    named ? "gap-1.5 px-2" : "w-[26px] justify-center"
+                    named ? "gap-1.5 pl-2 pr-1" : "w-[26px] justify-center"
                   } ${ink}`}
                 >
                   {glyph}
@@ -914,12 +921,12 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
 
               {/* The chevron: the pointer's way into the session's menu, shown
                   on the focused session's tab, and on any named tab under the
-                  pointer or with the keyboard in it. Hidden, it takes no room:
-                  its width glides open (none of it under reduced motion) and
-                  it tucks 4px into the tab's padding. Not a tab stop (a
-                  tablist holds tabs): the keyboard opens the same menu from
-                  the tab with ⇧F10 or the context-menu key, and focusing the
-                  tab reveals the chevron as the pointer does. */}
+                  pointer or with the keyboard in it. Its slot is always kept
+                  and it fades in by opacity alone (no fade under reduced
+                  motion), so revealing it never moves a tab. Not a tab stop
+                  (a tablist holds tabs): the keyboard opens the same menu
+                  from the tab with ⇧F10 or the context-menu key, and focusing
+                  the tab reveals the chevron as the pointer does. */}
               {named && !renaming && (
                 <span
                   aria-hidden
@@ -943,10 +950,10 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                   data-shown={focused || menuOpen ? "always" : undefined}
-                  className={`flex h-[18px] w-4 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-control text-octo-mute transition-[max-width,margin,opacity,color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory motion-reduce:transition-none ${
+                  className={`mr-1 flex h-[18px] w-4 shrink-0 cursor-pointer items-center justify-center rounded-control text-octo-mute transition-[opacity,color,background-color] duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:bg-octo-panel-2 hover:text-octo-ivory motion-reduce:transition-none ${
                     focused || menuOpen
-                      ? "-ml-1 mr-1 max-w-4 opacity-100"
-                      : "ml-0 mr-0 max-w-0 opacity-0 group-focus-within/tab:-ml-1 group-focus-within/tab:mr-1 group-focus-within/tab:max-w-4 group-focus-within/tab:opacity-100 group-hover/tab:-ml-1 group-hover/tab:mr-1 group-hover/tab:max-w-4 group-hover/tab:opacity-100"
+                      ? "opacity-100"
+                      : "opacity-0 group-focus-within/tab:opacity-100 group-hover/tab:opacity-100"
                   }`}
                 >
                   <ChevronDown size={12} strokeWidth={1.75} />

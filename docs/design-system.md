@@ -1336,9 +1336,13 @@ The rules, reusable wherever a set of live things needs a compact switcher:
 - **One channel per fact.** Two facts on one channel fight: a focused session
   that was busy could only show one of them. So:
   - the tab's **ink and ground are presence** — ivory on the card's ground
-    and `--lift-soft` in a pane (the surface ladder's step above `card-head`, so the session
-    on screen reads as part of the card under it), mute off screen. Never brass: five busy sessions must not put five brass icons
-    on screen (§7, "no status in brass");
+    and `--lift-soft` in a pane (the surface ladder's step above
+    `card-head`, so the session on screen reads as part of the card under
+    it), mute off screen. Under the pointer an off-screen tab takes half
+    that step (`hover:bg-octo-card/50`): a hover is always quieter than a
+    shown tab, in every theme, never a `panel-2` wash that outweighs it.
+    Never brass: five busy sessions must not put five brass icons on screen
+    (§7, "no status in brass");
   - the underline's **colour is focus** — a reserved 2px slot under the tab,
     brass under the focused pane's session and nowhere else. It no longer
     marches: work is the dot's;
@@ -1357,11 +1361,12 @@ The rules, reusable wherever a set of live things needs a compact switcher:
     "at rest".
 - **The chevron is the pointer's way in; the keyboard has its own.** It
   shows under the pointer, on focus within the tab and always on the focused
-  session's tab. Hidden, it takes no room: a slot kept for it read as an
-  uneven gap after every other tab's dot (owner review), so its width glides
-  open instead (`max-width`, margin and opacity on the house curve, none of
-  it under reduced motion), tucked 4px into the tab's even 8px padding. The
-  ladder keeps room for the two that can show at once. It is not a tab stop
+  session's tab. Every named tab keeps its slot, shown or not, and the
+  chevron fades in by opacity alone (none under reduced motion): revealing it
+  never moves a tab. (A review round tried collapsing the hidden slot to
+  even out the gap after each dot; the next review sent it back, because a
+  tab that widened under the pointer slid its neighbours and `+` out from
+  under it. A constant width wins over an even gap.) It is not a tab stop
   (a `tablist` holds tabs): the tab carries `aria-haspopup="menu"` and
   `aria-keyshortcuts="Shift+F10"`, focusing it reveals the chevron, and
   `⇧F10` or the context-menu key opens the same menu. The one focus ring is
