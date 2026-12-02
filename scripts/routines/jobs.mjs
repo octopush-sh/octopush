@@ -28,7 +28,7 @@
 import { execFileSync } from "node:child_process";
 import { makeGh, ghForRepo, APP_REPO, WEB_REPO, isPrivateLane, markPrivate, ciStatus, labelsOf, reportFatal } from "./gh.mjs";
 import { loadIdentities, requireIdentities, assertActingAs, sameLogin, idsForRepo } from "./identity.mjs";
-import { verdictFor, reviewRounds, MAX_REVIEW_ROUNDS } from "./automerge.mjs";
+import { verdictFor, reviewRounds, MAX_REVIEW_ROUNDS, isQueueRed } from "./automerge.mjs";
 import { mainCi, headIsRed, findMainRedIssue, syncMainRed, takeable } from "./main-health.mjs";
 
 export const CLAIM_TTL_MS = 24 * 3600e3;
@@ -80,12 +80,15 @@ export function fixJobs(gh, repo, ids, now) {
     if (reviewRounds(comments, ids.reviewer) >= MAX_REVIEW_ROUNDS) continue; // the reviewer parks these
     const sentBack = verdictFor(comments, p.head.sha, ids.reviewer) === "changes";
     const red = ciStatus(gh, repo, p.head.sha) === "failure";
+    // Left main's merge queue unmerged too often at this head (automerge.mjs MAX_QUEUE_TRIES):
+    // merging main in makes the PR's own CI test what the queue tests.
+    const queueRed = repo === APP_REPO && isQueueRed(comments, p.head.sha, ids.reviewer);
     const rounds = comments.filter((c) => sameLogin(c.user?.login, ids.builder) && (c.body ?? "").trimEnd().endsWith(UPDATE_MARK)).length;
     // Only the app's builder workflow merges main before a fix round; the other lanes don't.
     let conflicts = false;
-    if (!sentBack && !red && repo === APP_REPO) { try { conflicts = gh.get(`repos/${repo}/pulls/${p.number}`)?.mergeable === false; } catch { conflicts = false; } }
-    if (sentBack || red || conflicts) {
-      out.push({ pr: p, reason: sentBack ? "changes" : red ? "red-ci" : "conflicts", stale: rounds >= MAX_FIX_ROUNDS || (red && now - Date.parse(p.created_at) > RED_CI_MAX_AGE_MS) });
+    if (!sentBack && !red && !queueRed && repo === APP_REPO) { try { conflicts = gh.get(`repos/${repo}/pulls/${p.number}`)?.mergeable === false; } catch { conflicts = false; } }
+    if (sentBack || red || queueRed || conflicts) {
+      out.push({ pr: p, reason: sentBack ? "changes" : red ? "red-ci" : queueRed ? "queue-red" : "conflicts", stale: rounds >= MAX_FIX_ROUNDS || (red && now - Date.parse(p.created_at) > RED_CI_MAX_AGE_MS) });
     }
   }
   return out;

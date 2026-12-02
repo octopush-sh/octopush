@@ -1,0 +1,119 @@
+# Put one PR in main's merge queue at exactly one commit, for the PM
+# (VISION.md §8: the PM merges a PR once CI is green on its head and an
+# independent review approved that exact commit; docs/ROUTINES.md "The merge
+# queue"). The PM's session reaches GitHub through REST only, and the queue is
+# reached through GraphQL; and an enqueue made with this workflow's own
+# GITHUB_TOKEN would start no merge_group run. So the "Octopush Cycle" App's
+# token enqueues, minted for this repo alone and revoked right after.
+#
+#   gh api repos/octopush-sh/octopush/actions/workflows/pm-merge.yml/dispatches \
+#     -f ref=main -f 'inputs[pr]=<number>' -f 'inputs[sha]=<the reviewed head, 40 hex>'
+#
+# Refuses unless the owner's account (the PM's) started it from main, the PR is
+# open, into main and not a draft, its head is exactly `sha`, CI is green on
+# that commit, main has a merge queue that requires CI's checks, and no release
+# PR is open (the release pause every merge path keeps). The mutation is pinned to `sha` too
+# (expectedHeadOid), so a push in between makes GitHub refuse it. The run then
+# waits for the merge: it fails if the PR leaves the queue unmerged.
+name: pm-merge
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+      sha:
+        description: The reviewed head commit (all 40 hex characters)
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read   # CI on the head
+  issues: write   # the marker that says this entry is the PM's (automerge leaves it alone)
+
+concurrency:
+  group: pm-merge-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  enqueue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      PR: ${{ inputs.pr }}
+      SHA: ${{ inputs.sha }}
+      OWNER: ${{ vars.OCTOPUSH_OWNER_LOGIN }}
+      ACTOR: ${{ github.triggering_actor }}
+      OCTOPUSH_ROUTINE_REPO: ${{ github.repository }}
+    steps:
+      - name: Only from main, only the owner's account, and well-formed inputs
+        # From any other ref the run fails here, loudly, rather than show a
+        # green run with a skipped job. Workflows can dispatch workflows with
+        # their own token: this one is for the PM's merges, never a routine's.
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::run from $GITHUB_REF: pm-merge runs only from main (ref=main), whose copy of the scripts is the reviewed one"; exit 1; }
+          [ -n "$OWNER" ] || { echo "::error::the repository variable OCTOPUSH_OWNER_LOGIN is not set"; exit 1; }
+          [ "${ACTOR,,}" = "${OWNER,,}" ] || { echo "::error::started by $ACTOR: only the owner's account may put a PR in the queue through this workflow"; exit 1; }
+          [[ "$PR" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pr must be a pull request number"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be the full 40-character head commit"; exit 1; }
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Check the PR, CI on that head and main's queue (reads only, no App token yet)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/routines/merge-queue.mjs check "$PR" "$SHA"
+
+      - name: Mark the entry as the PM's, before it exists
+        # automerge.mjs takes a PR out of the queue only when its last queue
+        # marker at that head is its own; this one says the entry is the PM's.
+        # Posted first, so the last marker at this head is the PM's even if a
+        # later step fails (an earlier automerge try may have left its own).
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="Putting this in main's merge queue at \`${SHA:0:7}\` for the PM (pm-merge.yml). Automerge leaves this entry alone.
+
+          <!-- octopush-pm-queued:$SHA -->" >/dev/null
+
+      - name: Queue token (this repo only; used for the one enqueue)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: octopush
+          skip-token-revoke: true   # revoked right after the enqueue
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Put the PR in main's merge queue at exactly that head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_QUEUE_TOKEN: ${{ steps.token.outputs.token }}
+        run: node scripts/routines/merge-queue.mjs enqueue "$PR" "$SHA"
+
+      - name: Revoke the queue token
+        if: always() && steps.token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning::could not revoke the queue token (it expires within the hour)"
+
+      - name: Wait for the merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          merge="$(node scripts/routines/merge-queue.mjs wait "$PR" "$SHA" --timeout-sec 5100)"
+          echo "#$PR merged through main's merge queue at head $SHA, as $merge" | tee -a "$GITHUB_STEP_SUMMARY"

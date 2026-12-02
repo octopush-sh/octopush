@@ -13,7 +13,8 @@ All of it follows [`VISION.md`](../VISION.md) §8: agents write code, reviews an
 tested scripts in `scripts/routines/` do every merge, release and GitHub write the routines make,
 after re-checking the rules; human-only areas stay `proposal` issues. Outside the routines, the PM
 (Claude in your PM conversation) may also merge any PR once CI is green and an independent review
-has approved its exact head (VISION.md §8), and you still can. Production deploys of the website
+has approved its exact head (VISION.md §8), and you still can; with the merge queue on, the PM
+merges through `pm-merge.yml` ([The merge queue](#the-merge-queue)). Production deploys of the website
 and API are separate routines in those repos (`scripts/deploy-if-ready.sh`, see their READMEs).
 
 ---
@@ -28,16 +29,78 @@ You approve ideas; everything else runs continuously (VISION.md §8–§9): the 
 | 00:49 | [`web-audit.yml`](../.github/workflows/web-audit.yml) | builds octopush-web's `main`, renders every page in **Chromium** at 1440×900, 1024×700 and 390×844 and runs the layout checks plus website ones (content past the window edge on mobile, placeholder copy, retired glyphs, italics, missing title/description/social tags, broken internal links and anchors); new defects become `visual` issues **in octopush-web**, the first two `ready` for the web builder, never on legal/pricing pages ([scripts/web-audit/](../scripts/web-audit/README.md)) |
 | every 2 h (odd hours, :07) | [`nightly-build.yml`](../.github/workflows/nightly-build.yml) | each run takes one job — the cycle's "main is red" issue while main's CI fails, else a PR the review sent back, whose CI is red or that conflicts with main, else the oldest `ready` issue — and a Claude agent builds it (first, CI runs whose jobs never got a macOS runner are re-run — `rerun-starved.sh`, also before each review — so they don't read as red, and so is the newest `release.yml` build, so a starved beta still ships; a PR job first gets main merged in, with any conflicts left for the agent to resolve, and the failed CI jobs' log excerpt — see [Fix rounds](#fix-rounds)); the workflow opens or updates the PR (label `agent`) and starts CI |
 | every 2 h (odd hours, :37) | [`web-build.yml`](../.github/workflows/web-build.yml) | the website's builder: one job per run — a web PR the web review sent back or whose CI is red, else the oldest `ready` octopush-web issue, else the oldest app-repo issue labelled `area:web` + `ready` (not `area:app`: that is app work) — built by a Claude agent in a checkout of octopush-web (its CLAUDE.md, checks via `octo-check build\|check\|consistency`, the app's stable `FEATURES.md` as the truth reference); the workflow opens or updates the PR in octopush-web (label `agent`) and, for an app-repo issue, comments the link there |
-| every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner` |
+| every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (in a separate job; with a merge queue on `main`, puts them in it at that commit — [The merge queue](#the-merge-queue)) (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner` |
 | every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N` |
-| 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge, tag → `release.yml` publishes a **beta** |
+| 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
 | 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot. Nothing is posted anywhere: you approve each draft in your PM chat |
 | any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment you comment on the digest, your answers are applied and confirmed in a reply |
+| any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
 | odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). See [The Epiku lane](#the-epiku-lane) |
 | even hours, :22 | [`epiku-review.yml`](../.github/workflows/epiku-review.yml) | an independent, **adversarial** Claude reviewer judges each green Epiku PR (up to 3) against Epiku's data-safety and tenant-isolation rules and classifies it `none` / `additive` / `breaking`; then, in a separate job on a fresh runner, `automerge.mjs --repo octopush-sh/epiku merge` re-checks every rule on that exact commit and merges it, or parks it as `needs-owner`. A dry run unless the repository variable `EPIKU_AUTOMERGE` is `true` |
 
 Every workflow also has **Run workflow** (Actions tab) for a manual run. Schedules sit off the hour on purpose: GitHub delays (and sometimes drops) scheduled runs at :00 under load.
+
+### CI
+
+[`ci.yml`](../.github/workflows/ci.yml) runs on pull requests, on merge groups (`merge_group`, for a
+merge queue on `main`), on every push to `main` and on **Run workflow**. Its jobs: `frontend`
+(typecheck and Vitest, Linux), `backend` (`cargo build --bins`, `cargo test`, `cargo clippy` on a
+macOS runner: 7–14 minutes, plus the wait for one), `repo-rules` (the `AGENTS.md` mirror,
+changesets and the scripts' `node --test` suites) and `sandbox-end`; on `main` also `main-red`,
+and on an agent branch `review-next`.
+
+**When the backend runs.** A first job, `changes` (Linux, a few seconds), decides:
+
+- **Push to `main` and Run workflow: always.** Every merge is built and tested in full on `main`, so
+  a wrong skip earlier still turns `main` red ([When main is red](#when-main-is-red)). The nightly
+  builder starts CI on its `agent/…` branches with Run workflow (its pushes start nothing), so the
+  PRs it builds always run the backend. An `agent/…` branch that someone else pushes (the PM, say)
+  gets `pull_request` runs, which follow the next rule.
+- **Pull request into `main`, and merge group: only when a changed path is one the Rust build or
+  its tests read.** `scripts/ci-changes.mjs` holds the list: all of `src-tauri/`; any
+  `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`, `clippy.toml`, `.clippy.toml`, `rustfmt.toml`,
+  `.rustfmt.toml`, `.gitattributes` (an `eol` or encoding rule rewrites what Rust reads) or
+  `.cargo/` anywhere; `ci.yml` and the classifier itself; and the files outside `src-tauri/` that
+  Rust includes or reads (`src/styles.css`, a few `src/lib/` JSON and TS files,
+  `scripts/record-claude-fixtures.sh`). Paths are compared as the macOS runner's file system
+  compares them (case, Unicode normalization, full case folding: `ß` is `ss`). A pull request is
+  diffed from its merge base with `main` (`base...head`); a merge group as a whole, from its merge
+  base with `main` (`origin/main...head_sha`), not only its last entry, so the queue's grouping
+  doesn't matter.
+- **The list is checked against the crate.** `scripts/ci-changes.test.mjs` scans every `.rs` file
+  of `src-tauri/`:
+  - an `include_str!` / `include_bytes!` (raw strings too) or a
+    `Path::new(env!("CARGO_MANIFEST_DIR")).join("…")` that reaches outside `src-tauri/` fails CI
+    until its file is listed;
+  - any other use of `CARGO_MANIFEST_DIR` fails unless its whole statement is on the test's
+    allowlist, with its reason, and appears exactly once in its file, so a second use or an edited
+    one fails. build.rs binds the crate's root itself (`manifest_dir`), so each of its uses is
+    pinned the same way;
+  - a string that is or holds a `..` path (`..`, `../x`, `src/../x`) is counted per file against
+    the test's list, since cargo test runs in `src-tauri/`: a new one fails until it is classified.
+
+  Its limits, stated plainly: it reads how `CARGO_MANIFEST_DIR` and `..` are spelled, not where
+  values flow, so a value bound by an allowed or resolved statement and reused later
+  (`script.parent()`) isn't followed (build.rs's `manifest_dir` aside), nor is a path built at run
+  time (`std::env::current_dir()?.parent()`); and a per-file count can be traded, one string
+  removed and another added, which takes intent and shows in the diff the review reads.
+- **Pull request or merge group into any other branch (a stacked PR): always.** Push CI certifies
+  only `main`, that branch's classifier belongs to another PR, and retargeting a PR to `main` later
+  is an `edited` event, which starts no new run.
+- **Any doubt runs it.** The backend is skipped only when `changes` succeeded and answered exactly
+  `false`; a git error, a missing sha or ref, an odd answer or a failed `changes` job runs it. A
+  skipped job counts as passed for a required check, which is why every doubt goes that way.
+- **What a PR can and can't change.** The classifier that runs is the base's copy (the PR's base
+  commit; for a merge group, the head of its branch, `origin/main`, since its `base_sha` is only the
+  entry ahead in the queue), never the PR's, so a PR can't change how its own paths are classified. But on `pull_request` and
+  `merge_group` GitHub runs the PR's own `ci.yml`, so a PR that edits `ci.yml` could change the job
+  itself: that is why `ci.yml` is on the list (its own run then includes the backend), why
+  `.github/` is a human-only area agents can't touch, and why such a PR is reviewed before it
+  merges. The push to `main` that follows the merge runs `main`'s `ci.yml` in full.
+
+A run that skipped the backend says nothing about Rust. The run shows `backend` as skipped, and its
+summary says why, with the path that decided: backend runs: `src-tauri/src/lib.rs (src-tauri/)`.
 
 ### Fix rounds
 
@@ -70,6 +133,9 @@ before the PR is parked:
   aborted and the PR is parked whatever the agent writes. The new head is reviewed again. A
   conflicted PR is not reviewed until then; `automerge.mjs` treats conflicts as "not yet", never
   as a park.
+- **The PR left main's merge queue twice at the same head** (`queue-red`, [The merge queue](#the-merge-queue)).
+  The round merges main into the branch, so the PR's own CI runs on what the queue tested. A head
+  that already contains main gets no round (it would have nothing to merge): it is parked.
 - **Main moved past the fix for a red main.** See below.
 
 A missing changeset parks a PR only when the reviewer says users will notice the change: its
@@ -81,8 +147,11 @@ posting step shows in the comment and signs next to the verdict, for that commit
 
 ### When main is red
 
-When CI fails on `main` (a merge of two PRs that were each green, say), every PR that merges main
-goes red too, and no beta goes out (the release waits for a green main). So:
+When CI fails on `main` (a merge of two PRs that were each green, say), no beta goes out (the
+release waits for a green main), and every PR that merges main goes red too **if its CI runs the
+failing job**. A pull request or merge group that changes nothing Rust reads skips the backend
+([CI](#ci)), so it can be green while `main`'s Rust is red: its green says nothing about the
+failure. So:
 
 - **"Red"** is the newest verdict on main's first-parent line within 5 commits: a head whose CI is
   still running or never ran (a release merge) inherits its parent's, so red lasts until a newer
@@ -99,14 +168,274 @@ goes red too, and no beta goes out (the release waits for a green main). So:
 - **Red-CI fix rounds wait** while main's head is red (main is the likelier cause), except on the
   PR that closes the main-red issue. Review and conflict rounds go on.
 - **Auto-merge pauses** while main is red, except for a PR whose head already contains main's head
-  — its green CI then proves the fix, and merging it is how main turns green. A lookup that fails
-  (main's CI, the compare) counts as paused.
+  — its green CI then proves the fix, and merging it is how main turns green. That proof holds for
+  the builder's PRs, whose CI is dispatched and always runs the backend. A `pull_request` run that
+  skipped the backend proves nothing about a red backend: before merging such a PR by hand while
+  `main`'s backend is red, run CI on its branch (**Run workflow**, which always runs the backend).
+  A lookup that fails (main's CI, the compare) counts as paused.
 - **No deadlock.** If something lands on main meanwhile, the fix PR no longer contains main's head
   and would wait forever: while main is red, the PR that closes the main-red issue gets a
   "behind-main" round when it is behind main (the workflow merges main in; a round that is only
   that merge is pushed as is), under the same round limit.
 - **Right away, not at the next cron:** `ci.yml`'s `main-red` job starts the builder when a job of
   main's CI fails (push or dispatch on `main`, never a PR run).
+
+### The merge queue
+
+GitHub's merge queue on `main` (#1399). Without one, every merge forces every other open PR to
+take `main` again and re-run CI before it may merge, one at a time. A queue tests each PR on top
+of `main` and of the PRs ahead of it, in a **merge group** (`ci.yml` runs on `merge_group`; its
+`changes` job diffs the whole group against `main`, from their merge base, and skips the macOS
+backend only when nothing in it is read by Rust), and moves `main` to that tested commit. Every merge stays **pinned to the reviewed head**:
+nothing enters the queue except at the exact commit CI and the review approved.
+
+**How each path merges.** Every merge into this repo's `main`, and what changes with the queue.
+The scripts read `main`'s rules (`GET /repos/…/rules/branches/main`) on each run
+(`merge-queue.mjs mode`): with a `merge_queue` rule **and** a required-status-checks rule naming
+`frontend`, `backend`, `repo-rules` and `sandbox-end` they enqueue; without a queue they merge
+directly as before; with a queue that doesn't require those four, or rules they can't read, they
+pause and say why (a queue waits only for required checks, so it would merge untested). The queue
+can be turned on and off without touching the code. **Use a ruleset only, never classic branch
+protection:** a merge queue required through Settings → Branches doesn't show in that endpoint,
+so the scripts would take `main` for unqueued and try direct merges that the queue refuses.
+
+| Path | Actor and token | Method | Without a queue | With the queue |
+|---|---|---|---|---|
+| Agent PRs: `automerge.mjs merge`, in `nightly-review.yml`'s `merge` job | `github-actions[bot]` (`GITHUB_TOKEN`) | merge | `PUT …/pulls/N/merge` with `sha` = the approved head | every rule re-checked on that head, then `enqueuePullRequest` with `expectedHeadOid` = that head, with the App's token; reads, labels, comments and a dequeue stay `GITHUB_TOKEN`'s (below: tries, parking) |
+| The release PR: `release-beta.sh`, in `nightly-release.yml` | `github-actions[bot]` (`GITHUB_TOKEN`) | merge | `PUT …/merge` once CI is green and the head contains `main`; else cut again | once CI is green, the queue has emptied and the head still contains `main` (else cut again), enqueued at that head with the App's token; `land` waits for the merge and tags the landed commit (docs/RELEASING.md) |
+| The PM | your account, REST only | merge (squash at times) | `PUT …/pulls/N/merge -f sha=<head>` | `pm-merge.yml`, dispatched with `pr` and `sha`; it waits while a release PR is open (below) |
+| You, on GitHub | your account | any | the merge button | **Merge when ready** |
+| `npm run release` (local, `scripts/release.mjs`) | your git credentials | pushes the bump to `main` | direct push | refused: land the bump through a PR and push only the tag, or disable the ruleset for it (docs/RELEASING.md) |
+
+Unchanged, because they don't merge into this repo's `main`: `merge web#N` / `merge api#N`
+(`answers.mjs`, other repos), Epiku's auto-merge (`automerge.mjs --repo octopush-sh/epiku`, which
+keeps its "head contains `main`" rule), `promote.yml` (edits the release, opens a PR in
+octopush-web, pushes the Homebrew tap), the release's `v*`, `abandoned/v*` tags and
+`release-check/v*` branches (the ruleset covers `main` only), and the builder's `merge-main.sh`
+(merges `main` into an agent branch).
+
+**Enqueue, not auto-merge.** Every path uses GraphQL `enqueuePullRequest` with
+`expectedHeadOid` (`scripts/routines/merge-queue.mjs`), never `enablePullRequestAutoMerge`:
+- an enqueue happens now or fails now with GitHub's reason; auto-merge waits, armed, and stays
+  armed when someone with write access pushes again, so a head nobody reviewed could merge;
+- the head is pinned twice: `merge-queue.mjs` refuses unless the PR's head is that commit, and
+  GitHub refuses the mutation if it moved in between;
+- it needs no "Allow auto-merge" in the repo settings (off today).
+
+Every caller already waits for CI to be green on the head first, which the queue requires anyway.
+
+**The App's token enqueues.** An enqueue made with a workflow's `GITHUB_TOKEN` starts no
+`merge_group` run (GitHub starts no workflow runs for that token's events), so the entry would wait
+for its checks until the queue timed it out. The "Octopush Cycle" App's installation token, scoped
+to this repo with Contents and Pull requests write, is minted only for the enqueue and revoked
+right after: in `nightly-review.yml`'s `merge` job (a fresh runner, after the reviewer agent, and
+only when `main` has a queue and an approved PR waits to go in it), in `nightly-release.yml`
+between the cut and the landing, and in `pm-merge.yml`. The action that mints it is pinned to a
+commit, as in the Epiku lane. `merge-queue.mjs enqueue` refuses to run in Actions without it. The queue's own
+merge is then pushed by GitHub's merge-queue bot, which starts `ci.yml` on `main` (the full
+backend) like any push; the review workflow dispatches CI on `main` only after a direct merge.
+
+**The release keeps "head contains `main`"; only the merge's tree check goes.** The queue tests
+the PR on top of `main` and lands that tested commit, so the release no longer checks the merge's
+tree against its head. It still cuts again when `main` moved while its CI ran, or anything that
+landed below it would be in the tag without being in its notes (its changeset left in
+`unreleased/`, a PR without one never listed). So, in order: CI green on the head; wait (≤ 30
+min, `OCTOPUSH_RELEASE_QUEUE_DRAIN`) for the queue to empty, letting what was queued before the
+release PR opened land; fetch `main`; cut again if it moved (once, as before); then enqueue with
+`--contains-main`, which refuses if `main` moved since. While the release PR is open, auto-merge
+and `pm-merge.yml` both wait (the same pause). Epiku keeps its own rule. Agent auto-merge never
+required the head to contain `main`, except while `main` is red (a PR whose head contains `main`
+may merge as the fix), and that pause is the same with the queue.
+
+**A PR that leaves the queue unmerged** (its merge group failed or didn't report in time, a
+conflict, a removal): each try by `automerge.mjs` is said in a comment on the PR ending in
+`<!-- octopush-queued:<sha> -->` ("Putting this in main's merge queue at …, try 1 of 2"),
+posted **before** the enqueue, so a try counts even if nothing can be posted after it. If that
+comment can't be posted, the PR isn't queued (a pause, retried next run). If GitHub refuses the
+enqueue, a second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try back;
+if that one can't be posted either, the try still counts (one fix round too early at worst,
+never an endless loop). Found again open, approved at that head and out of the queue, the PR is
+queued once more, and the comment says it left before. After **2** tries at the same head it
+isn't queued again, and `automerge.mjs` asks GitHub how far the head is behind `main`:
+- **Behind `main`:** the `queue-red` label and a comment ending in
+  `<!-- octopush-queue-red:<sha> -->`, which sends it to a **fix round** ([Fix rounds](#fix-rounds)):
+  the builder merges `main` into the branch, so the PR's own CI now tests what the queue tested,
+  and a real failure reaches the builder as red CI with its log.
+- **Already contains `main`:** a fix round would have nothing to merge and would change no file,
+  so the PR is **parked** (`needs-owner` and `queue-red`), with a comment saying so: read its
+  merge groups' failed runs (or the reason the queue gave) and decide.
+- **Can't tell** (the compare failed): a pause, asked again next run.
+
+Two tries, because one failure can be a flake, a starved macOS runner or another entry's fault,
+while a second at the same head on a newer `main` is the PR itself; a third would spend another
+full CI run and hold up the PRs behind it. A new head starts the count again and drops the label.
+Every marker counts only when it ends a comment of the reviewer account (`github-actions[bot]` in
+Actions): agent text is sanitized and can't carry one, and a quoted marker or someone else's
+comment counts for nothing.
+
+**Parking takes a PR out of the queue, only when `automerge.mjs` put it there.** The `merge` job
+also rechecks the builder's PRs that are in the queue (`automerge.mjs queued`), parked ones
+included. An entry is automerge's only when **both** hold:
+- GitHub's entry was enqueued by a bot (the App), not by a person: the owner's or anyone's
+  *Merge when ready* never is;
+- the last queue marker at that head on the PR is automerge's own `octopush-queued` one, not a
+  later `octopush-queue-failed` or `octopush-pm-queued` (below).
+
+Such an entry that now meets a hard refusal (`needs-owner` added while it waited, say) is removed
+with `dequeuePullRequest`, with the workflow's token, as it is parked, and the comment says so; if
+that fails, the comment says it is still queued. **Every other entry is left alone**: the PM's,
+the owner's, anyone's by hand and the release's get no dequeue, no label and no comment, whatever
+the rules would say (the run prints `left #N alone`); whoever queued it removes it. An entry
+automerge put there needs no queue token to be found again ("already queued"), so a run without
+one doesn't pause it. By hand: **Remove from queue** on the PR, or close it.
+
+**The PM's merges: `pm-merge.yml`.** The PM's session reaches GitHub through REST only, so it
+dispatches a workflow:
+
+```
+gh api repos/octopush-sh/octopush/actions/workflows/pm-merge.yml/dispatches \
+  -f ref=main -f 'inputs[pr]=<number>' -f 'inputs[sha]=<the reviewed head, 40 hex>'
+```
+
+It runs only from `main` (from any other ref its first step fails, so the run is red, never a
+green run with a skipped job) and only when your account started it (the PM uses it; a workflow's
+token is refused). It refuses unless the PR is open, into `main`, not a draft, its head is exactly
+`sha`, CI is green on that commit, `main`'s queue requires CI's four checks, and no release PR is
+open (unless it is that release PR). Then, before the token exists, it posts a comment on the PR
+ending in `<!-- octopush-pm-queued:<sha> -->`, as the workflow's bot (its one write permission,
+`issues: write`), which tells `automerge.mjs` the entry is the PM's. Then it enqueues at `sha`
+with the App's token, revokes the token, and waits up to 85 min: the run passes when the PR merged at that head and fails when it
+left the queue unmerged. The review rule is unchanged: an independent review must have approved
+that exact commit first (VISION.md §8).
+
+**Merge method: merge commits.** A queue has one merge method for every PR. Use **Merge**: the
+bots already merge that way; the release depends on it (a merge-queue merge is found by its second
+parent, the release commit; `merge_tested` compares a merge with that parent; squashing would also
+drop the reviewed commit from `main`'s history); and with merge commits the very commit the review
+approved is an ancestor of `main`, so every verdict marker points at history. The PM's occasional
+squash merges become merge commits.
+
+**The ruleset** (Settings → Rules → Rulesets, on `main`). Its JSON, for **Import a ruleset** or
+`gh api -X POST repos/octopush-sh/octopush/rulesets --input main-merge-queue.json`:
+
+```json
+{
+  "name": "main: merge queue",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "bypass_actors": [],
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "merge_queue",
+      "parameters": {
+        "merge_method": "MERGE",
+        "grouping_strategy": "ALLGREEN",
+        "max_entries_to_build": 3,
+        "min_entries_to_merge": 1,
+        "max_entries_to_merge": 5,
+        "min_entries_to_merge_wait_minutes": 5,
+        "check_response_timeout_minutes": 60
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          { "context": "frontend", "integration_id": 15368 },
+          { "context": "backend", "integration_id": 15368 },
+          { "context": "repo-rules", "integration_id": 15368 },
+          { "context": "sandbox-end", "integration_id": 15368 }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Why these values:
+- **`ALLGREEN`**: every entry's own merge group must pass, so every commit the queue lands on
+  `main` had a green CI run of its own; the release tags one of them. (`HEADGREEN` would land an
+  entry whose own group failed when a later group passed.)
+- **Build concurrency 3**: at most three merge groups build at once, so at most three macOS
+  backend jobs (fewer, since a group that touches no Rust skips it), leaving macOS runners for
+  `release.yml` and the visual audit.
+- **Group size 1–5, no waiting**: a lone PR merges as soon as its group is green; up to five green
+  groups merge together. The 5-minute wait only applies with a minimum above 1, so it does nothing
+  here.
+- **Check timeout 60 min**: the backend's 45-minute limit plus a wait for a macOS runner. A group
+  whose checks don't report by then fails and its PR leaves the queue: auto-merge puts it back
+  once, then sends it to a fix round (above), and the release's `land` (which waits up to 80 min)
+  closes its PR for the next run.
+- **Required checks**: the four jobs that run on every pull request and merge group, from GitHub
+  Actions (`integration_id` 15368, so a commit status of the same name from elsewhere doesn't
+  count). The scripts treat the queue as on only when all four are required. A skipped `backend`
+  passes, which is what lets a group that touches no Rust skip it; `changes` diffs the group
+  against `main`, so that holds whatever the grouping. `changes` isn't required: when it fails,
+  `backend` runs. Not "up to date before merging": the queue is what tests a PR on top of `main`.
+- **No bypass actors.** Your role would also cover the PM, which works with your account, so a
+  bypass would quietly reopen the direct merge the queue replaces; the workflows' tokens and the
+  App never get one. In an emergency (the queue stuck, a required check renamed), set the ruleset
+  to **Disabled**, do the one thing, and set it back to **Active**. Every script falls back to a
+  direct, pinned merge while it is disabled.
+- **Block force pushes and deletions** of `main` come with every new ruleset; nothing here needs
+  either.
+
+**Turning it on.** Keep the queue off until #1399's two PRs are on `main` (the `merge_group`
+trigger and the backend skip in `ci.yml`, then the enqueue paths): before that, the queue's checks
+would never run and nothing could merge. Then:
+
+1. **The App on this repo.** Organization settings → GitHub Apps → *Octopush Cycle* →
+   **Configure** → *Repository access*: make sure `octopush` is included ("All repositories", or
+   add it under "Only select repositories"). Its permissions already include Contents and Pull
+   requests read and write (Setup step 4). No new secret: `OCTOPUSH_APP_ID` and
+   `OCTOPUSH_APP_PRIVATE_KEY` are already here.
+2. **Merge commits allowed.** Settings → General → *Pull Requests*: **Allow merge commits** stays
+   checked (it is today).
+3. **The ruleset.** Settings → Rules → Rulesets → **New ruleset** → **Import a ruleset**, and
+   choose the JSON above saved as a file. Or **New branch ruleset** by hand:
+   - *Ruleset name*: `main: merge queue`; *Enforcement status*: **Active**; *Bypass list*: empty.
+   - *Target branches*: **Add target** → **Include default branch**.
+   - *Rules*: **Restrict deletions** and **Block force pushes** (checked by default).
+   - **Require merge queue**: *Merge method* **Merge**; *Build concurrency* **3**; *Minimum group
+     size* **1**; *Maximum group size* **5**; *Wait time to meet minimum group size* **5**;
+     **Require all queue entries to pass required checks** checked; *Status check timeout* **60**.
+   - **Require status checks to pass**: leave *Require branches to be up to date before merging*
+     unchecked; **Add checks** → `frontend`, `backend`, `repo-rules`, `sandbox-end`, each with the
+     source **GitHub Actions**.
+   - **Create**.
+4. **Watch the first merges, and check what the design assumes.** Have the PM merge one small,
+   approved PR through `pm-merge.yml`, and confirm each of these. If one doesn't hold, set the
+   ruleset to **Disabled** and tell the PM which.
+   - A `CI` run with the event `merge_group` starts on the group, the PR merges at its head, and a
+     `CI` run with the event `push` follows on `main` (the full-backend backstop).
+   - The commit on `main` is the merge group's commit (the same sha as that `merge_group` run).
+   - **Its subject reads `Merge pull request #N from <owner>/<branch>`, with the PR title in the
+     body.** The release notes' maintenance list (`whats-new.mjs`, `mergedPrs` and its changeset
+     check) and `release-beta.sh`'s release-bump filter read merges by that subject; with another
+     one, PRs would drop out of the notes.
+   - **An agent PR whose CI ran only by `workflow_dispatch`** (the builder's, on its `agent/…`
+     branch) can be enqueued: those check runs on its head satisfy the required checks. Watch the
+     next `nightly-review` `merge` job print `queued #N in main's merge queue`.
+   - **A push to a queued PR takes it out of the queue.** On a throwaway PR: enqueue it, push a
+     commit to its branch, and see it leave the queue.
+   - **An enqueue with a workflow's `GITHUB_TOKEN` starts no `merge_group` run** (why the App's
+     token enqueues): nothing to do unless a `merge_group` run ever shows up for an entry no App or
+     person enqueued.
+   - **`dequeuePullRequest` with the workflow's `GITHUB_TOKEN` works.** Parking takes automerge's
+     entries out with that token, not the App's. On a throwaway agent PR that automerge queued
+     (its comment says "Putting this in main's merge queue"), add `needs-owner` while it waits,
+     and see the next `nightly-review` `merge` job's comment say *Taken out of main's merge
+     queue* and the PR leave the queue. If the comment says *Still in main's merge queue*
+     instead, remove it by hand and tell the PM: the dequeue then needs the App's token.
+   - Then the next `nightly-release`: its *Put the release PR in main's merge queue* and *Wait for
+     the merge queue, then tag* steps, and the tag on the commit the queue landed.
+5. **To turn it off:** set the ruleset to **Disabled**. The scripts see no queue and merge
+   directly, pinned to the head, as before.
 
 ### Answering the digest
 
@@ -253,7 +582,9 @@ trusted:
   while its head contains the current `main` (else it is cut again from the new `main` and
   re-tested, once, then it stops), and the merge commit must have that head's exact tree — or CI
   runs on the merge itself (branch `release-check/v<version>`), and a red one is abandoned
-  (`abandoned/v<version>`, never a `v*` tag). A version whose build failed, or that was abandoned,
+  (`abandoned/v<version>`, never a `v*` tag). With the merge queue on, the release is still cut
+  again when `main` moved, then the queue tests it on top of `main` and lands that tested commit,
+  which is tagged once its merge group's run (or CI on it) passed ([The merge queue](#the-merge-queue)). A version whose build failed, or that was abandoned,
   is carried into the next release's notes (docs/RELEASING.md).
 - **Agents read GitHub only through `read.mjs`**, which shows text by you and the routines and
   never anyone else's — an outsider can edit their issue after you approve it, so when you mark an
@@ -264,12 +595,16 @@ trusted:
   user-visible changes (as the review judges it, else by path — [Fix rounds](#fix-rounds)), no
   conflicts, and the beta channel live. They also **pause**, without parking anything, while
   main's CI is red ([When main is red](#when-main-is-red)) and while a release PR is open (so the
-  release merges the main its CI tested, docs/RELEASING.md; one untouched for 4 hours was left by
-  a killed run and pauses nothing). Merges reach the **beta** channel
-  only; stable needs your approval.
+  release merges the main its CI tested, docs/RELEASING.md; one untouched for 6 hours was left by
+  a killed run and pauses nothing). With the merge queue on, "merge" means putting the PR in the
+  queue at that commit, with the App's token ([The merge queue](#the-merge-queue)). Merges reach
+  the **beta** channel only; stable needs your approval.
 - **Identities:** your account (`OCTOPUSH_OWNER_LOGIN`) is the only one whose answers count; the
   workflows act as `github-actions[bot]` (this repo) and the "Octopush Cycle" App's bot
-  (octopush-web) and can never act as you.
+  (octopush-web) and can never act as you. In this repo the App's token does one thing: put a PR
+  in `main`'s merge queue at a given commit ([The merge queue](#the-merge-queue)), minted for this
+  repo alone with Contents and Pull requests write, never in a job where an agent ran before it,
+  and revoked right after.
 - **The website lane uses a GitHub App, not a stored token.** octopush-web is private, so a
   workflow's own token can't reach it. The "Octopush Cycle" App (secrets `OCTOPUSH_APP_ID`,
   `OCTOPUSH_APP_PRIVATE_KEY`) is used only by `actions/create-github-app-token` to mint an
