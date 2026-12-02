@@ -814,7 +814,7 @@ Don't add chrome outside these surfaces. If a feature needs something new, propo
 One 44px bar (`--bar-h`) on the chrome (`bg`, §1.3), a `hairline-soft` bottom edge, spanning the window. Source: `src/components/WindowBar.tsx`; spec `superpowers/specs/2026-11-30-atelier-refined.md` §4.1.
 
 - **Three tracks, `minmax(var(--bar-left-floor),1fr) auto minmax(0,1fr)`** (`.octo-bar-grid`, inside the bar: a container query styles only descendants), so the mode switcher sits at the window's centre whenever the centred share holds the left track's floor. **The floor is measured** (`lib/barFloor.ts`, run by `WindowBar` from a ResizeObserver on the track and each atom, a MutationObserver for atoms that mount or change text, and font loads; one pass a frame at most, before paint): the lights' room, the rail toggle and the cluster with every fixed atom whole, the name at 12ch, the branch fact at its icon box, a hover-revealed control at its full width (`data-bar-reserve`), and every optional atom left out. Layout widths, not bounding rects: an atom entering with `octo-pop-in` is scaled, and a transform never resizes the box. When the floor is wider than the centred share, the switcher moves off centre only as far as the floor needs, so nothing overlaps. The tracks carry the bar's side padding, not the bar: the bar is a query container, which reads its content box, and the ladder's rungs are window widths.
-- **Left:** the traffic lights' room (84px, the left track's padding, `WINDOW_CONTROLS_ROOM`, the class every room header takes, #1402; `trafficLightPosition` centres the lights in the bar; in macOS full-screen they are hidden and the room stays, in the bar and the rooms alike), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
+- **Left:** the traffic lights' room (84px, the left track's padding, `WINDOW_CONTROLS_ROOM`, the class every room header takes, #1402; `trafficLightPosition` puts the lights in the bar's line: `y` sets the height of the title bar that holds them, button height + `y`, not their centre, so whether they look centred is checked on a real Mac; in macOS full-screen they are hidden and the room stays, in the bar and the rooms alike), the rail toggle (`PanelLeft`, "Fold the rail" / "Unfold the rail"), then the identity cluster (`ContextHeader`).
 - **Centre:** the `ModeSwitcher`, only with a workspace open.
 - **Right:** the mode's status tail (mono 10.5px, mute, whole in its `title`) · the fleet chip (26px sans; `{n} needs you` on a brass-dim edge with a pulsing dot) · the mode's **one action**, a `raised` sans `Button` (Run **New session**, Talk **New chat**, Direct **Import crew**; Review none — Accept all stays in its toolbar) · Scratchpad · History · the Companion toggle (`PanelRight`, `aria-pressed`, "Hide the Companion ⌘\\"). Icons are `IconAction`s, each with a `title` and an `aria-label`.
 - **Drag region:** the bar carries `data-tauri-drag-region="deep"`, so the window drags from any empty point inside it, gaps and text included; Tauri leaves its clickable elements (buttons, links, inputs, tabs, anything with a `tabindex`) to their clicks. The mission popover is `"false"`: it paints over the canvas but is still inside the bar, and its rows are selectable text. No element inside the bar carries a bare or `"true"` value, which would stop the deep region for its subtree. Tested in `WindowBar.test.tsx`.
@@ -1574,16 +1574,20 @@ frames a destination, not an interruption. Rules:
   mute) and "Close", titled with its label and `(Esc)` (#1352 PR 13).
 - **`<RoomHeader>`** (same file, #1402) is every room's header. A room covers
   the window bar, so the traffic lights draw over its top-left corner; the
-  header does the bar's two jobs there: a `--bar-h` (44px) line, where the
-  lights sit centred, with the window controls' room on its left
+  header does the bar's two jobs there: a `--bar-h` (44px) line, the line
+  the lights sit in, with the window controls' room on its left
   (`WINDOW_CONTROLS_ROOM`, the class the bar's left track takes, so the two
   can't drift), and `data-tauri-drag-region="deep"`, so the window drags from
   any point of it but its controls. Callers pass their gap and right padding
-  only; never a left padding or a height of their own. A header that wraps
-  (the Logbook) gives each item the bar's height, so every line is a bar line.
-  Selectable text (Mission Control's sign-in command) goes under the header,
-  outside the drag region. Tests use `expectRoomHeader`
-  (`primitives/roomHeaderExpect.ts`).
+  only; never a left padding, a vertical padding or a height of their own
+  (`expectRoomHeader`, `primitives/roomHeaderExpect.ts`, refuses them). A
+  header that wraps (the Logbook, Mission Control) gives each item the bar's
+  height, so every line is a bar line and a narrow window drops the right
+  cluster to a second line instead of overprinting. Notes with selectable
+  text (Mission Control's sign-in command, `.octo-selectable`) go under the
+  header, outside the drag region. A popover inside a header closes on a
+  press in the capture phase, since a press that starts a window drag never
+  bubbles past Tauri's `document` listener (`genesis/Fact.tsx`).
 - Header (Settings, Atelier, refined, #1352, spec §4.8): a `RoomHeader`; the
   Octo at 18px, the room's name in the label voice (`.octo-label`), and at the right a
   quiet `Button` reading `Esc` (mono, mute) + "Close". No serif headline in the

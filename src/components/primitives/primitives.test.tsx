@@ -663,6 +663,22 @@ describe("RoomHeader — the window controls' room (#1402)", () => {
     // Its control is left to Tauri's own skip: no drag attribute of its own.
     expect(screen.getByRole("button", { name: "Close" })).not.toHaveAttribute("data-tauri-drag-region");
   });
+
+  it("is refused a height or vertical padding of the caller's own", async () => {
+    const { OverlayRoom, RoomHeader } = await import("./OverlayRoom");
+    const { expectRoomHeader } = await import("./roomHeaderExpect");
+    for (const extra of ["h-14 py-2", "h-[52px]", "pt-1", "pb-2", "pl-5"]) {
+      const { unmount } = render(
+        <OverlayRoom onClose={vi.fn()} ariaLabel="Room">
+          <RoomHeader className={`gap-2.5 pr-4 ${extra}`}>
+            <h1>Room</h1>
+          </RoomHeader>
+        </OverlayRoom>,
+      );
+      expect(() => expectRoomHeader(screen.getByRole("region", { name: "Room" })), extra).toThrow();
+      unmount();
+    }
+  });
 });
 
 describe("OverlayRoom — Escape", () => {

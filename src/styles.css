@@ -171,7 +171,9 @@
      70px, and the rest is the bar's own 14px of air. The window bar's left
      track, every room header and Quick View's header take it as their left
      padding (`WINDOW_CONTROLS_ROOM`, lib/windowControls.ts), so they can't
-     drift apart. The lights sit centred on a `--bar-h` line. */
+     drift apart. They sit inside a `--bar-h` line: tao makes the title bar
+     that holds them `button height + y` tall (≤ 38px), so `y` is not their
+     centre; that they look centred is checked on a Mac. */
   --window-controls-w: 84px;
   /* The window bar's left track never goes under this (`.octo-bar-grid`).
      The bar measures the real floor and sets it on the grid

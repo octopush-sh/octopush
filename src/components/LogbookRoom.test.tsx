@@ -55,7 +55,7 @@ describe("LogbookRoom", () => {
     const header = expectRoomHeader(screen.getByRole("region", { name: "Logbook" }));
     expect(header).toHaveClass("flex-wrap");
     // Each item is a `--bar-h` line, so a wrapped header's lines are too and
-    // the lights stay centred on the first; no row gap or vertical padding
+    // the lights stay on the first; no row gap or vertical padding
     // moves them off it.
     expect(header.children.length).toBe(4);
     for (const item of Array.from(header.children)) expect(item).toHaveClass("h-[var(--bar-h)]");

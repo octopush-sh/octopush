@@ -113,7 +113,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
           has it: the Octo and the label, then the scope and the period as
           small segmented controls, the totals, Copy and Close. It wraps on a
           narrow window; every item is a `--bar-h` line, so each line of the
-          header is one and the traffic lights stay centred on the first
+          header is one and the traffic lights stay on the first
           (`RoomHeader`, #1402). */}
       <RoomHeader className="flex-wrap gap-x-4 border-b border-octo-hairline-soft pr-4">
         <span className={`flex shrink-0 items-center gap-2.5 ${LINE}`}>

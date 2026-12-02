@@ -87,7 +87,8 @@ export function OverlayRoom({ onClose, ariaLabel, children, closeOnEscape = true
  *  takes the bar's place at the top of the window and does the bar's two
  *  jobs there: it leaves the traffic lights their room on the left
  *  (`WINDOW_CONTROLS_ROOM`, the class the bar's left track takes) on a
- *  `--bar-h` line, where the lights sit centred, and it drags the window from
+ *  `--bar-h` line, which holds the lights (see lib/windowControls.ts for
+ *  what their position guarantees), and it drags the window from
  *  any point but its controls (`data-tauri-drag-region="deep"`: Tauri leaves
  *  buttons, links, inputs, tabs and focusable elements to their clicks).
  *  Nothing inside may carry a bare or `"true"` value, which would stop the
@@ -96,7 +97,7 @@ export function OverlayRoom({ onClose, ariaLabel, children, closeOnEscape = true
  *
  *  A flex row; callers add their gap and right padding. A header that wraps
  *  (`flex-wrap`) keeps each line at `--bar-h` by giving its items that
- *  height, so the lights stay centred on the first. */
+ *  height, so its first line is the bar's line, the one the lights are on. */
 export function RoomHeader({ className = "", children }: { className?: string; children: React.ReactNode }) {
   return (
     <header

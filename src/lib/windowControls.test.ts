@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { TRAFFIC_LIGHTS_SPAN, WINDOW_CONTROLS_ROOM } from "./windowControls";
+import { TRAFFIC_LIGHTS_SPAN, TRAFFIC_LIGHT_MAX_H, WINDOW_CONTROLS_ROOM } from "./windowControls";
 import { bars } from "./tokens";
 
 /** The main window's config, where the traffic lights are placed. */
@@ -15,13 +15,17 @@ describe("the window controls' room (#1402)", () => {
     expect(WINDOW_CONTROLS_ROOM).toBe("pl-[var(--window-controls-w)]");
   });
 
-  it("fits where tauri.conf.json puts the traffic lights: clear of them, and centred on a bar-height line", async () => {
+  it("holds the traffic lights where tauri.conf.json puts them: clear of the room, inside the bar's line", async () => {
     const main = await mainWindow();
     expect(main.titleBarStyle).toBe("Overlay");
     const { x, y } = main.trafficLightPosition as { x: number; y: number };
-    // The lights end before the room does, with air to spare.
+    // `x` is the close button's left edge: the lights end before the room
+    // does, with air to spare.
     expect(x + TRAFFIC_LIGHTS_SPAN).toBeLessThanOrEqual(parseFloat(bars.windowControls) - 8);
-    // Centred on the bar (and on every room header, which is `--bar-h`).
-    expect(2 * y).toBe(parseFloat(bars.bar));
+    // `y` is not their centre: tao makes the title bar that holds them
+    // `button height + y` tall (`inset_traffic_lights`). That band fits
+    // inside the bar's line, and every room header is that line. Whether
+    // they look centred on it is a check on a real Mac.
+    expect(TRAFFIC_LIGHT_MAX_H + y).toBeLessThanOrEqual(parseFloat(bars.bar));
   });
 });

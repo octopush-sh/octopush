@@ -22,18 +22,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tauri::utils::config::WindowConfig;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 /// Label prefix of every Quick View window (also matched by the capability).
 pub const QUICKVIEW_PREFIX: &str = "quickview-";
 /// How long to wait after `Ready` for a launch-time file before showing main.
 pub const MAIN_GRACE_MS: u64 = 400;
-/// Where Quick View puts the traffic lights: the main window's
-/// `trafficLightPosition` (tauri.conf.json), so they sit centred on its
-/// bar-height header, clear of the room its content leaves them (#1402).
-/// A test keeps the two equal.
-#[cfg(any(target_os = "macos", test))]
-pub const TRAFFIC_LIGHTS: (f64, f64) = (16.0, 22.0);
 
 /// Tauri-managed registry: which file each Quick View window shows.
 #[derive(Default)]
@@ -212,18 +207,10 @@ pub fn open_quickview(app: &AppHandle, path: PathBuf) -> AppResult<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Quick View".to_string());
 
-    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-        .title(&title)
-        .inner_size(960.0, 720.0)
-        .min_inner_size(520.0, 360.0)
-        .resizable(true);
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(TRAFFIC_LIGHTS.0, TRAFFIC_LIGHTS.1));
-
-    if let Err(e) = builder.build() {
+    let main = app.config().app.windows.iter().find(|w| w.label == "main");
+    let config = quickview_window_config(main, &label, &title);
+    let built = WebviewWindowBuilder::from_config(app, &config).and_then(|b| b.build());
+    if let Err(e) = built {
         views.forget(&label);
         return Err(AppError::Other(format!("open quick view: {e}")));
     }
@@ -231,6 +218,30 @@ pub fn open_quickview(app: &AppHandle, path: PathBuf) -> AppResult<()> {
     // must not leave an invisible process behind.
     views.opened_any.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+/// Quick View's window, as data (#1402). The builder takes it whole
+/// (`WebviewWindowBuilder::from_config`, the path tauri.conf.json's own
+/// windows take), so a test reads what the window gets. On macOS it has the
+/// overlay title bar with the traffic lights where the main window has them
+/// (its `trafficLightPosition`, copied, never a second number): Quick View's
+/// header leaves them the main window's room (`WINDOW_CONTROLS_ROOM` in the
+/// frontend). Off macOS the title-bar fields do nothing.
+pub(crate) fn quickview_window_config(main: Option<&WindowConfig>, label: &str, title: &str) -> WindowConfig {
+    WindowConfig {
+        label: label.to_string(),
+        url: WebviewUrl::App("index.html".into()),
+        title: title.to_string(),
+        width: 960.0,
+        height: 720.0,
+        min_width: Some(520.0),
+        min_height: Some(360.0),
+        resizable: true,
+        title_bar_style: tauri::TitleBarStyle::Overlay,
+        hidden_title: true,
+        traffic_light_position: main.and_then(|m| m.traffic_light_position.clone()),
+        ..WindowConfig::default()
+    }
 }
 
 /// Open every path, logging (not failing) individual errors.
@@ -426,18 +437,34 @@ mod tests {
         }
     }
 
+    /// The main window as tauri.conf.json declares it.
+    fn main_window_config() -> WindowConfig {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json parses");
+        let main = conf["app"]["windows"]
+            .as_array()
+            .and_then(|ws| ws.iter().find(|w| w["label"] == "main"))
+            .expect("tauri.conf.json declares the main window")
+            .clone();
+        serde_json::from_value(main).expect("the main window is a WindowConfig")
+    }
+
     #[test]
     fn quick_view_places_the_traffic_lights_where_the_main_window_does() {
         // The frontend's window-controls room (`--window-controls-w`) and the
-        // bar-height header are sized for this position, in both windows.
-        let conf: serde_json::Value =
-            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json parses");
-        let main = &conf["app"]["windows"][0];
-        assert_eq!(main["label"], "main");
-        assert_eq!(main["titleBarStyle"], "Overlay");
-        let pos = &main["trafficLightPosition"];
-        assert_eq!(pos["x"].as_f64(), Some(TRAFFIC_LIGHTS.0));
-        assert_eq!(pos["y"].as_f64(), Some(TRAFFIC_LIGHTS.1));
+        // bar-height header are sized for this position, in both windows
+        // (#1402). This is the config the window is built from.
+        let main = main_window_config();
+        assert_eq!(main.title_bar_style, tauri::TitleBarStyle::Overlay);
+        assert!(main.traffic_light_position.is_some(), "the main window places its lights");
+        let qv = quickview_window_config(Some(&main), "quickview-1", "notes.md");
+        assert_eq!(qv.traffic_light_position, main.traffic_light_position);
+        assert_eq!(qv.title_bar_style, tauri::TitleBarStyle::Overlay);
+        assert!(qv.hidden_title);
+        assert_eq!((qv.label.as_str(), qv.title.as_str()), ("quickview-1", "notes.md"));
+        assert_eq!((qv.width, qv.height, qv.min_width, qv.min_height), (960.0, 720.0, Some(520.0), Some(360.0)));
+        assert!(qv.resizable && qv.visible && qv.decorations);
+        assert_eq!(qv.url, WebviewUrl::App("index.html".into()));
     }
 
     #[test]
