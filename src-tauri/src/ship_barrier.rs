@@ -1865,13 +1865,23 @@ mod tests {
         let sub = std::fs::canonicalize(&sub).unwrap();
         let old = client.spawn("term-1", sub.to_str().unwrap(), &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
         // The daemon names the shell as it forks it: wait until it runs there.
+        // A busy CI runner can take seconds to get there (#1409), so the
+        // ceiling is generous and each wait is asserted where it ends.
         let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !done() && std::time::Instant::now() < deadline {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            true
         };
-        settle(&|| crate::talk_shell::process_cwd(old).is_some_and(|c| std::fs::canonicalize(c).ok().as_deref() == Some(sub.as_path())));
+        assert!(
+            settle(&|| crate::talk_shell::process_cwd(old).is_some_and(|c| std::fs::canonicalize(c).ok().as_deref() == Some(sub.as_path()))),
+            "the old shell never settled in {}",
+            sub.display()
+        );
         let env = r.barrier.terminal_env(&r.path);
         let bin = r.barrier.bin().to_string_lossy().into_owned();
         assert!(!started_behind(old, &bin));
@@ -1880,8 +1890,7 @@ mod tests {
         let (pid, cwd) = restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap().expect("restarted");
         assert_ne!(pid, old);
         assert_eq!(std::fs::canonicalize(&cwd).unwrap(), sub, "where the old shell sat");
-        settle(&|| started_behind(pid, &bin));
-        assert!(started_behind(pid, &bin), "the new shell starts behind the barrier");
+        assert!(settle(&|| started_behind(pid, &bin)), "the new shell starts behind the barrier");
         assert_eq!(restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap(), None, "a shell behind the barrier stays");
         // The app's own path takes it from there.
         let commands = include_str!("commands.rs");

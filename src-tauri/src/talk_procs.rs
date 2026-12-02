@@ -2089,7 +2089,8 @@ pub(crate) mod e2e {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn daemon");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Generous: a busy CI runner can be slow to start it (#1409).
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !(sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok()) {
             assert!(Instant::now() < deadline, "daemon socket did not appear");
             std::thread::sleep(Duration::from_millis(50));
