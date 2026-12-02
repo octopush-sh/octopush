@@ -26,8 +26,9 @@ export function looksLikeFilePath(s: string): boolean {
 }
 
 // Markdown renderers using Onyx & Brass design tokens: the whole answer's
-// body (the serif key phrase is retired, #1352). Chat-tuned (h3 is a brass
-// eyebrow); REVIEW's document-grade map lives in lib/markdownComponents.tsx.
+// body (the serif key phrase is retired, #1352). Chat-tuned (h3 and the
+// table header are the label voice in sage, #1393: the old brass mono eyebrow
+// is retired); REVIEW's document-grade map lives in lib/markdownComponents.tsx.
 export function makeMarkdownComponents(
   onOpenInEditor?: (path: string) => void,
 ): Components {
@@ -122,7 +123,7 @@ export function makeMarkdownComponents(
   },
   h3({ children }) {
     return (
-      <h3 className="mb-1.5 mt-3 font-mono text-[10px] uppercase tracking-[0.25em] text-octo-brass first:mt-0">
+      <h3 className="octo-label mb-1.5 mt-3 text-octo-sage first:mt-0">
         {children}
       </h3>
     );
@@ -171,7 +172,7 @@ export function makeMarkdownComponents(
   },
   th({ children }) {
     return (
-      <th className="sticky top-0 z-[1] border-b border-octo-hairline bg-octo-panel px-3 py-2 text-left font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">
+      <th className="sticky top-0 z-[1] border-b border-octo-hairline bg-octo-panel px-3 py-2 text-left octo-label text-octo-sage">
         {children}
       </th>
     );

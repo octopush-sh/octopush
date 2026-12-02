@@ -34,6 +34,13 @@ describe("AiFindingCard", () => {
     fireEvent.click(getByRole("button", { name: /open in editor/i }));
     expect(onEdit).toHaveBeenCalledWith("a.rs", 12);
   });
+  it("casts Edit in the label voice, ivory on hover (#1393)", () => {
+    const { getByRole } = render(<AiFindingCard finding={f} onJump={() => {}} onEdit={() => {}} />);
+    const edit = getByRole("button", { name: /open in editor/i });
+    expect(edit.className).toContain("octo-label");
+    expect(edit.className).toContain("hover:text-octo-ivory");
+    expect(edit.className).not.toMatch(/font-mono|hover:text-octo-brass/);
+  });
   it("renders no Edit action for a finding without a file", () => {
     const { queryByRole } = render(<AiFindingCard finding={noFile} onJump={() => {}} onEdit={() => {}} />);
     expect(queryByRole("button", { name: /open in editor/i })).toBeNull();
