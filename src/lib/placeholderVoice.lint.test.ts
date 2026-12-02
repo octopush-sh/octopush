@@ -257,8 +257,10 @@ describe("placeholder voice", () => {
     // the PR composer.
     for (const f of ["src/components/ConfirmDialog.tsx", "src/components/CrewImportSheet.tsx", "src/components/PrComposer.tsx"])
       expect(flagged("src/lib/sheetStyles.ts")).toContain(f);
-    // New project's FIELD (the token), New mission's (its setup script),
-    // Direct's (a decision), Settings' row.
+    // New project's FIELD (the token), Direct's (a decision), Settings' row.
+    // New mission is flagged only because the strip takes the sans off its
+    // setup script too, which writes its own and isn't built on FIELD; the
+    // test below is what pins FIELD.
     expect(flagged("src/components/NewProjectFlow.tsx")).toContain("src/components/NewProjectFlow.tsx");
     expect(flagged("src/components/MissionCreator.tsx")).toContain("src/components/MissionCreator.tsx");
     expect(flagged("src/lib/directStyles.ts")).toContain("src/components/RunControlBar.tsx");
