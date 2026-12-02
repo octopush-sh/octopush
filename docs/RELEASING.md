@@ -172,6 +172,32 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
 
   Auto-merge of agent PRs pauses while a release PR is open
   ([`ROUTINES.md`](ROUTINES.md)), so `main` rarely moves in the first place.
+- **With a merge queue on `main`** ([`ROUTINES.md`](ROUTINES.md) "The merge
+  queue"), the release PR merges through the queue instead of a direct merge.
+  The queue tests the PR on top of `main`, in a merge group, and moves `main` to
+  that tested commit, so the merge's tree check goes. The "main moved → cut
+  again" check stays: once CI is green on the head, `run` waits (≤ 30 min,
+  `OCTOPUSH_RELEASE_QUEUE_DRAIN`) for the queue to empty, letting PRs queued
+  before the release PR opened land, then cuts again if `main` moved, so
+  whatever lands below the release is in its notes. Then it writes
+  `<pr> <head> <version>` to `OCTOPUSH_RELEASE_HANDOFF` and stops;
+  `nightly-release.yml` mints the Octopush Cycle App's token, puts the PR in the
+  queue pinned to that head (`merge-queue.mjs enqueue --contains-main`, which
+  refuses if `main` moved since; `expectedHeadOid`), revokes the token, and runs
+  `release-beta.sh land <pr> <head> <version>`. That waits for the merge (≤ 80
+  min, `OCTOPUSH_RELEASE_QUEUE_TIMEOUT`), then tags the commit the queue landed:
+  at once when its merge group's CI run passed (the push to `main` starts a
+  second run on the same commit, which may still be running), otherwise once CI
+  on that commit passes (as above, abandoned if red). Its whole budget
+  (`OCTOPUSH_RELEASE_LAND_BUDGET`, 130 min in Actions) sits under its step limit
+  (135 min): what it can't verify in time stays merged and untagged, and the
+  next run's resume verifies and tags it. If the PR leaves the queue unmerged (a
+  red merge group, a check timeout, a removal), nothing is tagged and the PR is
+  commented on and closed. Off Actions (no handoff file), `run` enqueues with
+  your own `gh` login and lands it in the same call. A merged-but-untagged
+  release is found by its release commit (the merge's second parent), whatever
+  message the queue gave the merge. A queue whose ruleset doesn't require CI's
+  four checks stops the run before anything is cut.
 - **A failed build's notes are not lost.** `--since` is the newest `v*` tag with
   a published GitHub release. Every collected version on `main`
   (`whats-new/X.Y.Z/`) after it that was never published — its tagged build
@@ -183,9 +209,10 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
 - On any failure it stops, leaves no tag behind, and comments on and closes the
   PR. Re-running is safe: an open PR is reused, and a release that merged but
   never got its tag is only tagged, once CI passed on that tree. The cut step
-  has its own time limit (180 min); a later step of `nightly-release.yml`
-  closes a release PR that a timed-out or cancelled run left open, so the
-  auto-merge pause doesn't hold.
+  has its own time limit (180 min), and so has the queue's landing (135 min); a
+  later step of `nightly-release.yml` closes a release PR that a timed-out,
+  cancelled or failed run left open (which also takes it out of the queue), so
+  the auto-merge pause doesn't hold.
 
 ### The updater endpoint (host indirection)
 
@@ -230,7 +257,11 @@ npm run release -- 0.4.51 --channel stable   # straight to stable — emergencie
 ```
 
 Manual releases are beta-first too: without `--channel stable` the result is a
-prerelease you promote with `promote.yml`. It will, in order: verify the tree is clean and on `main` → bump the version in
+prerelease you promote with `promote.yml`. It pushes its bump commit straight
+to `main`, which a merge queue on `main` refuses (no one bypasses it,
+[`ROUTINES.md`](ROUTINES.md) "The merge queue"): with the queue on, land the
+bump through a PR and use the CI release below, or set the ruleset to
+*Disabled* for that release and back to *Active* after. It will, in order: verify the tree is clean and on `main` → bump the version in
 `package.json`, `Cargo.toml`, `tauri.conf.json` → build the universal bundle
 (updater-signed; Apple-signed + notarized if secrets present) → verify the
 sidecars are bundled → generate `latest.json` → commit, tag `v0.4.51`, push →
@@ -255,7 +286,9 @@ sidecars are bundled → generate `latest.json` → commit, tag `v0.4.51`, push 
 4. Promote it when it's good: `gh workflow run promote.yml -f version=0.4.51`.
 
 Prefer landing the bump through a PR (as the nightly routine does) to pushing to
-`main` directly.
+`main` directly. With a merge queue on `main` it is the only way: the bump
+merges through the queue, then push only the tag (`git push origin v0.4.51`) on
+the commit the queue landed.
 
 ---
 

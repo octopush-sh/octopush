@@ -23,6 +23,25 @@
 #           v*): the next release takes the number after it and carries its
 #           notes. On failure: no tag is left behind and the PR gets a comment
 #           and is closed.
+#           With a merge queue on main (docs/ROUTINES.md "The merge queue") the
+#           PR merges through it instead: the queue tests it on top of main and
+#           merges exactly the commit it tested, so the merge's tree check goes.
+#           The "main moved → cut again" check stays, after the queue has
+#           emptied: whatever lands below the release is in its notes. Once CI
+#           is green on a head that contains main, `run` puts the PR in the
+#           queue (only while its head still contains main) and lands it — or,
+#           with OCTOPUSH_RELEASE_HANDOFF set (nightly-release.yml), writes
+#           "<pr> <head> <version>" there and stops: the workflow enqueues with
+#           the App's token (a GITHUB_TOKEN enqueue starts no merge_group run),
+#           then runs `land`.
+#   land <pr> <head> <version>
+#           wait for the queue to merge the release PR at <head>, then tag the
+#           commit it landed as once CI passed on it: its merge group's run, or
+#           else CI on that commit (as above). If the PR leaves the queue
+#           unmerged: no tag, the PR is commented and closed. With
+#           OCTOPUSH_RELEASE_LAND_BUDGET (seconds) it never runs longer: what
+#           can't be verified in time is left merged and untagged, and the next
+#           run's resume verifies and tags it.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
@@ -33,7 +52,16 @@ CI_TIMEOUT="${OCTOPUSH_RELEASE_CI_TIMEOUT:-2700}"   # seconds (45 min)
 CI_POLL="${OCTOPUSH_RELEASE_CI_POLL:-30}"           # seconds
 CI_STARVED_RETRIES="${OCTOPUSH_RELEASE_CI_STARVED_RETRIES:-3}"   # re-runs of a CI that only lost its runner
 # Times the release is cut again because main moved while CI ran on it (then it stops).
+# Direct merges only: through a merge queue nothing is cut again.
 RECUTS="${OCTOPUSH_RELEASE_RECUTS:-1}"
+# How long `land` waits for the merge queue to merge the release PR (80 min).
+QUEUE_TIMEOUT="${OCTOPUSH_RELEASE_QUEUE_TIMEOUT:-4800}"
+# How long `run` waits for main's merge queue to empty before it checks main (30 min).
+QUEUE_DRAIN="${OCTOPUSH_RELEASE_QUEUE_DRAIN:-1800}"
+# `land`'s whole budget in seconds, 0 for none (nightly-release.yml sets it under its step limit).
+LAND_BUDGET="${OCTOPUSH_RELEASE_LAND_BUDGET:-0}"
+# A deadline (in $SECONDS) verify_merge gives up at, with no verdict; 0 for none.
+VERIFY_DEADLINE=0
 # Tags walked back looking for the last published release (failed builds in between are carried).
 CARRY_MAX=5
 # How long the check waits for main's CI to settle (default the smaller of the
@@ -73,6 +101,25 @@ latest_tag() {
 # Subjects since $1 that are not a release bump (its commit or its PR merge).
 real_changes() {
   g log --format=%s "$1..origin/main" | grep -vE '^chore: release v[0-9]|^Merge pull request #[0-9]+ from [^ ]+/release/v[0-9]' || true
+}
+
+# on | off | incomplete (a queue that doesn't require CI's checks): merge-queue.mjs
+# decides, the one place that knows which checks those are. Non-zero when unreadable.
+queue_mode() {
+  local m
+  m="$(node "$ROOT/scripts/routines/merge-queue.mjs" --repo "$REPO" mode)" || return 1
+  case "$m" in on|off|incomplete) echo "$m" ;; *) return 1 ;; esac
+}
+
+# Did the merge queue's own CI (a completed, green merge_group run) test this
+# exact commit? The queue moves main to the commit its group tested, and the
+# push that follows starts a new run on the same commit, so the newest run on
+# it may still be running while the group's has passed.
+merge_group_green() {
+  local ok
+  ok="$(gh api "repos/$REPO/actions/runs?event=merge_group&head_sha=$1&per_page=50" \
+    --jq 'any(.workflow_runs[]; .name == "CI" and .status == "completed" and .conclusion == "success")')" || return 1
+  [[ "$ok" == true ]]
 }
 
 release_in_progress() {
@@ -234,7 +281,7 @@ do_run() {
     prev="$next"; next="$(next_after "$next")"
   elif [[ "$main_version" == "$next" ]]; then
     # Resume: the bump for <next> already merged but the tag never got pushed.
-    merge="$(g log --merges --format='%H %s' "v$prev..origin/main" | grep -E "/release/v$next\$" | head -n 1 | cut -d' ' -f1 || true)"
+    merge="$(release_merge "$next" "v$prev" || true)"
     [[ -n "$merge" ]] || die "main is already at $next but has no release/v$next merge — tag it by hand"
     if tested="$(merge_tested "$merge")"; then
       echo "v$next already merged ($merge; $tested) — tagging only"
@@ -253,6 +300,10 @@ do_run() {
     return 0
   fi
   [[ "$main_version" == "$prev" ]] || die "main's package.json is $main_version but the latest tag is v$prev — reconcile by hand"
+  local queue
+  queue="$(queue_mode)" || die "can't tell whether main has a merge queue"
+  echo "main's merge queue: $queue"
+  [[ "$queue" != incomplete ]] || die "main's merge queue doesn't require CI's checks (frontend, backend, repo-rules, sandbox-end): fix the ruleset (docs/ROUTINES.md \"The merge queue\")"
 
   BRANCH="release/v$next"
   WT="$(mktemp -d "${TMPDIR:-/tmp}/octopush-release.XXXXXX")"
@@ -268,8 +319,17 @@ do_run() {
     head="$HEAD_SHA"
     echo "waiting for CI on $head (≤ $((CI_TIMEOUT / 60)) min)"
     wait_for_ci "$head"
-    # The PR merges with a merge commit: unless its head still contains main,
-    # that commit — the one tagged — is a tree CI never built (#1063).
+    if [[ "$queue" == on ]]; then
+      # PRs queued before the release PR opened (auto-merge and pm-merge wait
+      # while it is open) land first: let them, then check main, so whatever
+      # sits below the release is in its notes.
+      node "$ROOT/scripts/routines/merge-queue.mjs" --repo "$REPO" wait-empty --timeout-sec "$QUEUE_DRAIN" --poll-sec "$CI_POLL" \
+        || fail "main's merge queue didn't empty within $((QUEUE_DRAIN / 60)) min — the next run starts over"
+    fi
+    # Without a queue the PR merges with a merge commit: unless its head still
+    # contains main, that commit — the one tagged — is a tree CI never built
+    # (#1063). With one, the queue tests the commit that lands, but a release
+    # cut from an older main would ship changes its notes don't list.
     g fetch --quiet origin main || fail "git fetch origin failed"
     main_now="$(g rev-parse origin/main)"
     if g merge-base --is-ancestor "$main_now" "$head"; then break; fi
@@ -283,6 +343,11 @@ do_run() {
     if ! git -C "$WT" diff --quiet "$base" HEAD -- package-lock.json; then install_deps; fi
     base="$(git -C "$WT" rev-parse HEAD)"
   done
+
+  if [[ "$queue" == on ]]; then
+    to_queue "$PR" "$head" "$next"
+    return 0
+  fi
 
   merge="$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=merge -f sha="$head" --jq .sha)" \
     || fail "could not merge PR #$PR"
@@ -310,6 +375,68 @@ do_run() {
   cat "$WT/whats-new/$next/notes.md" 2>/dev/null || echo "(no notes.md)"
 }
 
+# The release PR goes in main's merge queue at <head>, CI being green on it.
+to_queue() { # <pr> <head> <version>
+  local pr="$1" head="$2" version="$3"
+  if [[ -n "${OCTOPUSH_RELEASE_HANDOFF:-}" ]]; then
+    printf '%s %s %s\n' "$pr" "$head" "$version" > "$OCTOPUSH_RELEASE_HANDOFF" || fail "could not write $OCTOPUSH_RELEASE_HANDOFF"
+    echo "CI green on $head: PR #$pr is ready for main's merge queue (handed to the next steps: enqueue, then \`land\`)"
+    PR=""   # stays open for those steps; a later failure there closes it
+    return 0
+  fi
+  node "$ROOT/scripts/routines/merge-queue.mjs" --repo "$REPO" enqueue "$pr" "$head" --contains-main || fail "could not put PR #$pr in main's merge queue"
+  do_land "$pr" "$head" "$version"
+}
+
+# Wait for the queue to merge the release PR at <head>, then tag what landed.
+do_land() { # <pr> <head> <version>
+  local pr="$1" head="$2" version="$3" merge tested rc wait_for="$QUEUE_TIMEOUT"
+  [[ "$pr" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "usage: release-beta.sh land <pr> <head-sha> <version>"
+  if (( LAND_BUDGET > 0 )); then
+    VERIFY_DEADLINE=$((SECONDS + LAND_BUDGET))
+    (( wait_for <= LAND_BUDGET )) || wait_for="$LAND_BUDGET"
+  fi
+  PR="$pr"
+  echo "waiting for main's merge queue to merge PR #$pr at $head (≤ $((wait_for / 60)) min)"
+  merge="$(node "$ROOT/scripts/routines/merge-queue.mjs" --repo "$REPO" wait "$pr" "$head" --timeout-sec "$wait_for" --poll-sec "$CI_POLL")" \
+    || fail "PR #$pr did not merge through main's merge queue"
+  [[ "$merge" =~ ^[0-9a-f]{40}$ ]] || fail "the merge queue reported no commit for PR #$pr"
+  echo "merged PR #$pr as $merge (main's merge queue)"
+  PR=""   # from here on a failure must not close a merged PR
+  g fetch --quiet --tags --force origin main || fail "git fetch origin failed"
+  # The queue moves main to the very commit its merge_group CI tested; checked
+  # like every other merge before it is tagged.
+  if tested="$(merge_tested "$merge")"; then
+    echo "$tested"
+  else
+    echo "$tested — running CI on that commit"
+    verify_merge "$version" "$merge" && rc=0 || rc=$?
+    case "$rc" in
+      0) echo "CI green on the merge $merge" ;;
+      1) abandon "$version" "$merge"
+         fail "v$version abandoned: CI failed on its merge $merge. The next run releases v$(next_after "$version") from main once main is green" ;;
+      *) fail "CI on the merge $merge did not give a verdict (timeout or no runner): not tagged — the next run checks it again" ;;
+    esac
+  fi
+  tag_and_push "$version" "$merge"
+  gh api -X DELETE "repos/$REPO/git/refs/heads/release/v$version" >/dev/null 2>&1 || true
+  echo "PR:      https://github.com/$REPO/pull/$pr"
+  print_notes "$version"
+}
+
+# The merge on main of release/v<next> since <since>, whatever its message (a
+# direct merge's or the merge queue's): the merge on main's first-parent line
+# whose second parent is the release commit.
+release_merge() { # <next> <since>
+  local m p2
+  while read -r m p2; do
+    [[ -n "$p2" ]] || continue
+    if [[ "$(g log -1 --format=%s "$p2")" == "chore: release v$1" ]]; then echo "$m"; return 0; fi
+  done <<< "$(g log --first-parent --merges --format='%H %P' "$2..origin/main" | awk '{ print $1, $3 }')"
+  return 1
+}
+
 # CI on one exact commit, the release PR's merge: pushed as its own branch
 # (release-check/v<version>, so no other dispatch on main can cancel it) and
 # waited for. Only runs on that branch count. Returns 0 green, 1 red, 2 no
@@ -335,6 +462,8 @@ verify_merge() {
         break ;;
     esac
     if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then rc=2; break; fi
+    # `land`'s budget: no verdict rather than a step killed mid-way (the next run verifies it).
+    if (( VERIFY_DEADLINE > 0 && SECONDS >= VERIFY_DEADLINE )); then echo "out of time waiting for CI on $ref" >&2; rc=2; break; fi
     sleep "$CI_POLL"; waited=$((waited + CI_POLL))
   done
   g "${PUSH_AUTH[@]}" push --quiet origin ":refs/heads/$ref" >/dev/null 2>&1 || true
@@ -368,6 +497,7 @@ abandon() {
 # passed on that head. Prints the CI status that decided; returns 1 if untested.
 merge_tested() {
   local merge="$1" head ci
+  if merge_group_green "$merge"; then echo "the merge queue's CI passed on $merge"; return 0; fi
   ci="$(ci_status_for "$REPO" "$merge" || echo error)"
   if [[ "$ci" == success ]]; then echo "CI green on the merge $merge"; return 0; fi
   head="$(g rev-parse --verify --quiet "$merge^2" || true)"
@@ -487,5 +617,6 @@ case "${1:-}" in
     should_release
     ;;
   run) do_run ;;
-  *) echo "usage: $0 check|run" >&2; exit 64 ;;
+  land) trap cleanup EXIT; do_land "${2:-}" "${3:-}" "${4:-}" ;;
+  *) echo "usage: $0 check|run|land <pr> <head-sha> <version>" >&2; exit 64 ;;
 esac
