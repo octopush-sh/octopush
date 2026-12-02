@@ -5,6 +5,7 @@ import { AppWindow, Braces, Code2, Eye, FolderOpen, Save } from "lucide-react";
 import { ipc, type WorkspaceMatch } from "../lib/ipc";
 import { langForExtension, type LangId } from "../lib/editorLang";
 import { isMac, modKeyLabel, revealLabel } from "../lib/platform";
+import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
 import { useThemeStore } from "../stores/themeStore";
 import { OctoMark } from "../components/icons/OctoMark";
 import { IconButton } from "../components/controls/IconButton";
@@ -344,11 +345,14 @@ export function QuickViewApp() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-octo-onyx text-octo-ivory">
-      {/* Header — draggable; 78px reserves the macOS traffic lights. */}
+      {/* Header — draggable. On macOS it leaves the traffic lights the room
+          the main window's bar and rooms leave them, on a bar-height line
+          (`WINDOW_CONTROLS_ROOM`; file_open.rs places the lights as
+          tauri.conf.json does, #1402). */}
       <header
         data-tauri-drag-region
-        className={`flex h-10 shrink-0 items-center gap-2 border-b border-octo-hairline bg-octo-panel pr-3 ${
-          isMac() ? "pl-[78px]" : "pl-3"
+        className={`flex h-[var(--bar-h)] shrink-0 items-center gap-2 border-b border-octo-hairline bg-octo-panel pr-3 ${
+          isMac() ? WINDOW_CONTROLS_ROOM : "pl-3"
         }`}
       >
         <OctoMark size={16} state={saving ? "working" : "static"} />

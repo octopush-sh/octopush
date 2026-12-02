@@ -102,11 +102,15 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
     node?.addEventListener("focusout", onFocusOut);
     // Capture, so Escape closes the popover before anything behind it.
     document.addEventListener("keydown", onKey, true);
-    document.addEventListener("mousedown", onDown);
+    // Capture too, so a press that starts a window drag still closes it: a
+    // press on a drag region (New project's header, #1402) is taken by
+    // Tauri's own `document` listener, which stops it before any bubble
+    // listener after it. A capture listener has already run by then.
+    document.addEventListener("mousedown", onDown, true);
     return () => {
       node?.removeEventListener("focusout", onFocusOut);
       document.removeEventListener("keydown", onKey, true);
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("mousedown", onDown, true);
     };
   }, [open, onClose]);
 
