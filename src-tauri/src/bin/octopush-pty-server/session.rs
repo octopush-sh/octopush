@@ -109,10 +109,12 @@ pub struct Session {
     /// produces a busy tick, so it never alerts on open. Reset on
     /// every attach.
     saw_fg_activity: bool,
-    /// Whether a non-shell child currently owns the PTY (a command is
-    /// running). Tracked independently of the attention latches so the
-    /// rail's "processing" bar reflects reality immediately; the daemon
-    /// emits `Event::Foreground` only when this flips.
+    /// Whether a non-shell child owns the PTY and has written something in
+    /// the last [`FG_BUSY_QUIET_MS`] (a command is at work; see
+    /// `check_foreground`). Tracked independently of the attention latches
+    /// so the rail's "processing" bar reflects reality immediately. The
+    /// daemon emits `Event::Foreground` when this flips and when the
+    /// foreground job changes (`fg_job`); see `foreground_tick`.
     fg_busy: bool,
     /// The PTY's foreground job as last reported to the attached client:
     /// its process group, whether that is the shell, and its leader's argv
@@ -1101,6 +1103,22 @@ mod tests {
         assert_eq!(job_of(sess.foreground_tick(Some(300), argv)), Some(job(300, Some("claude"))));
         sess.running = false;
         assert!(!sess.check_job(Some(100), argv));
+    }
+
+    /// The shell as the job never turns busy, so nothing but the job tells a
+    /// client attaching to a session at its prompt whose the terminal is: it
+    /// must still hear "shell" (an app that last saw an agent there would
+    /// otherwise keep its header).
+    #[test]
+    fn a_reattaching_client_hears_the_shell_is_the_job() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        // Fresh output: a prompt redraw is still the shell's, never busy.
+        sess.last_data_at = Instant::now();
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), Some(shell_job()));
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), None);
+        sess.on_attach();
+        assert_eq!(job_of(sess.foreground_tick(Some(100), argv)), Some(shell_job()));
     }
 
     /// The tick sends a busy-only change and a job-only change, with the

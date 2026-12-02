@@ -1608,6 +1608,36 @@ describe("TerminalPane — the session header follows the foreground job", () =>
     expect(container.querySelector('[data-testid="session-header"]')).toBeNull();
   });
 
+  it("learns the daemon reports the job from an event when asking at attach failed", async () => {
+    // The ask at attach failed (it reads as "not reported").
+    mockIpc.spawnOrAttachTerminal.mockResolvedValue({ mode: "Spawned", pid: 12345, foregroundJob: false } as never);
+    seedShell("job-heal");
+    const { container } = await mount("job-heal");
+    foreground("job-heal", { busy: true, command: "claude", job: CLAUDE });
+    expect(headerOpen(container)).toBe(true);
+    expect(useTerminalsStore.getState().getTerminals("ws")[0].jobReported).toBe(true);
+  });
+
+  it("never lets a failed ask that answers late undo a job already seen", async () => {
+    let answer: (r: unknown) => void = () => {};
+    mockIpc.spawnOrAttachTerminal.mockImplementation(
+      () => new Promise((resolve) => { answer = resolve; }) as never,
+    );
+    seedShell("job-late-ask");
+    const r = render(<TerminalPane terminalId="job-late-ask" workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
+    await wait(50);
+    // The first tick's event arrives before the attach answers.
+    foreground("job-late-ask", { busy: false, job: CLAUDE });
+    expect(useTerminalsStore.getState().getTerminals("ws")[0].jobReported).toBe(true);
+    await act(async () => {
+      answer({ mode: "Reattached", foregroundJob: false });
+      await Promise.resolve();
+    });
+    expect(useTerminalsStore.getState().getTerminals("ws")[0].jobReported).toBe(true);
+    expect(useTerminalsStore.getState().getTerminals("ws")[0].job).toBe("claude");
+    r.unmount();
+  });
+
   it("glides with the rows held, then refits once and resizes the PTY once", async () => {
     seedShell("job-glide");
     const { container, fit, hostIs } = await mount("job-glide");

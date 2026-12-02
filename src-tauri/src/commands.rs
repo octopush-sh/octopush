@@ -4635,7 +4635,7 @@ pub enum SpawnOrAttachResult {
     /// The terminal was already alive in the daemon; scrollback replayed.
     Reattached {
         /// The daemon's `pty://foreground` events carry the foreground job
-        /// (`PtyManager::reports_foreground_job`); false for a daemon left
+        /// (`DaemonClient::reports_foreground_job`); false for a daemon left
         /// running from a build that predates it, which the session header
         /// then stays off for.
         #[serde(rename = "foregroundJob")]
@@ -4659,7 +4659,10 @@ pub async fn spawn_or_attach_terminal(
     use crate::pty_manager::SpawnMode;
 
     let mode = spawn_terminal_session(app, state.inner(), id, cwd, label, std::collections::HashMap::new(), None)?;
-    let foreground_job = state.pty.lock().reports_foreground_job();
+    // Asked outside the manager's lock: at most one `version` round trip per
+    // daemon connection (`DaemonClient::daemon_features` keeps the answer).
+    let client = std::sync::Arc::clone(&state.pty.lock().client);
+    let foreground_job = client.reports_foreground_job();
     Ok(match mode {
         SpawnMode::Spawned { pid } => SpawnOrAttachResult::Spawned { pid, foreground_job },
         SpawnMode::Reattached => SpawnOrAttachResult::Reattached { foreground_job },
