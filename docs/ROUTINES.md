@@ -61,30 +61,44 @@ and on an agent branch `review-next`.
   `.rustfmt.toml`, `.gitattributes` (an `eol` or encoding rule rewrites what Rust reads) or
   `.cargo/` anywhere; `ci.yml` and the classifier itself; and the files outside `src-tauri/` that
   Rust includes or reads (`src/styles.css`, a few `src/lib/` JSON and TS files,
-  `scripts/record-claude-fixtures.sh`). `scripts/ci-changes.test.mjs` scans the crate: an
-  `include_str!` / `include_bytes!` (raw strings too) or a `Path::new(env!("CARGO_MANIFEST_DIR"))`
-  join outside `src-tauri/` fails CI until its file is listed, and any other use of
-  `CARGO_MANIFEST_DIR`, or a new string starting with `../` (cargo test runs in `src-tauri/`), fails
-  until it resolves or is added to the test's allowlist with its reason. Paths are compared as the
-  macOS runner's file system compares them (case, Unicode normalization, full case folding: `ß` is
-  `ss`). A pull request is diffed from its merge base with `main` (`base...head`); a merge group as
-  a whole, from its merge base with `main` (`origin/main...head_sha`), not only its last entry, so
-  the queue's grouping doesn't matter.
-- **Pull request into any other branch (a stacked PR): always.** Push CI certifies only `main`,
-  that branch's classifier belongs to the parent PR, and retargeting the PR to `main` later is an
-  `edited` event, which starts no new run.
+  `scripts/record-claude-fixtures.sh`). Paths are compared as the macOS runner's file system
+  compares them (case, Unicode normalization, full case folding: `ß` is `ss`). A pull request is
+  diffed from its merge base with `main` (`base...head`); a merge group as a whole, from its merge
+  base with `main` (`origin/main...head_sha`), not only its last entry, so the queue's grouping
+  doesn't matter.
+- **The list is checked against the crate.** `scripts/ci-changes.test.mjs` scans every `.rs` file
+  of `src-tauri/`:
+  - an `include_str!` / `include_bytes!` (raw strings too) or a
+    `Path::new(env!("CARGO_MANIFEST_DIR")).join("…")` that reaches outside `src-tauri/` fails CI
+    until its file is listed;
+  - any other use of `CARGO_MANIFEST_DIR` fails unless its whole statement is on the test's
+    allowlist, with its reason, and appears exactly once in its file, so a second use or an edited
+    one fails. build.rs binds the crate's root itself (`manifest_dir`), so each of its uses is
+    pinned the same way;
+  - a string that is or holds a `..` path (`..`, `../x`, `src/../x`) is counted per file against
+    the test's list, since cargo test runs in `src-tauri/`: a new one fails until it is classified.
+
+  Its limits, stated plainly: it reads how `CARGO_MANIFEST_DIR` and `..` are spelled, not where
+  values flow, so a value bound by an allowed or resolved statement and reused later
+  (`script.parent()`) isn't followed (build.rs's `manifest_dir` aside), nor is a path built at run
+  time (`std::env::current_dir()?.parent()`); and a per-file count can be traded, one string
+  removed and another added, which takes intent and shows in the diff the review reads.
+- **Pull request or merge group into any other branch (a stacked PR): always.** Push CI certifies
+  only `main`, that branch's classifier belongs to another PR, and retargeting a PR to `main` later
+  is an `edited` event, which starts no new run.
 - **Any doubt runs it.** The backend is skipped only when `changes` succeeded and answered exactly
   `false`; a git error, a missing sha or ref, an odd answer or a failed `changes` job runs it. A
   skipped job counts as passed for a required check, which is why every doubt goes that way.
-- **What a PR can and can't change.** The classifier that runs is the base commit's copy, never the
-  PR's, so a PR can't change how its own paths are classified. But on `pull_request` and
+- **What a PR can and can't change.** The classifier that runs is the base's copy (the PR's base
+  commit; for a merge group, the head of its branch, `origin/main`, since its `base_sha` is only the
+  entry ahead in the queue), never the PR's, so a PR can't change how its own paths are classified. But on `pull_request` and
   `merge_group` GitHub runs the PR's own `ci.yml`, so a PR that edits `ci.yml` could change the job
   itself: that is why `ci.yml` is on the list (its own run then includes the backend), why
   `.github/` is a human-only area agents can't touch, and why such a PR is reviewed before it
   merges. The push to `main` that follows the merge runs `main`'s `ci.yml` in full.
 
 A run that skipped the backend says nothing about Rust. The run shows `backend` as skipped, and its
-summary says why, with the path that decided (`backend runs: src-tauri/src/lib.rs (src-tauri/)`).
+summary says why, with the path that decided: backend runs: `src-tauri/src/lib.rs (src-tauri/)`.
 
 ### Fix rounds
 

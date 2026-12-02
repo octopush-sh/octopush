@@ -11,14 +11,15 @@
 //   read. Into any other branch (a stacked PR): always true. Push CI certifies
 //   only main, the base branch's copy of this file belongs to the parent PR,
 //   and retargeting the PR later is an `edited` event, which starts no run.
-// - merge_group: the same, for everything the group would add to its base
-//   branch (origin/<base_ref>...head_sha, from their merge base), not only
-//   the last entry's changes, whatever the queue's grouping.
+// - merge_group into the default branch: the same, for everything the group
+//   would add to it (origin/<base_ref>...head_sha, from their merge base),
+//   not only the last entry's changes, whatever the queue's grouping. Into
+//   any other branch: always true, as for a stacked PR.
 //
 // A false "skip" is the only real risk, so every doubt answers true: a git
-// error, a missing sha or ref, an unknown event. ci.yml runs the base commit's
-// copy of this file, never the PR's, so a PR can't change how its own paths
-// are classified, and this file is on the list, so a PR that edits it runs the
+// error, a missing sha or ref, an unknown event. ci.yml runs the base's copy
+// of this file (the PR's base commit; for a merge group, the branch's head),
+// never the PR's, so a PR can't change how its own paths are classified, and this file is on the list, so a PR that edits it runs the
 // backend. (The PR's own ci.yml does run on pull_request and merge_group:
 // that file is on the list too, and .github/ is a human-only area.)
 //
@@ -32,8 +33,8 @@ import { fileURLToPath } from "node:url";
  * prefixes. Found by reading build.rs, tauri.conf.json, every include_str! /
  * include_bytes! and every CARGO_MANIFEST_DIR join. ci-changes.test.mjs scans
  * the crate again and fails on a read outside src-tauri/ that isn't listed
- * here, and on any CARGO_MANIFEST_DIR use or `../` path it can't resolve
- * unless it is on that test's allowlist with a reason.
+ * here, on any CARGO_MANIFEST_DIR use it can't resolve unless its whole
+ * statement is on that test's allowlist (once), and on a new `..` path.
  */
 export const BACKEND_PATHS = [
   // The crate: sources, Cargo.toml/.lock, build.rs, tauri.conf.json (which
@@ -130,6 +131,7 @@ export function decide(eventName, event, changed) {
     const baseRef = String(event?.merge_group?.base_ref ?? "").replace(/^refs\/heads\//, "");
     to = event?.merge_group?.head_sha;
     if (!BRANCH.test(baseRef) || baseRef.includes("..") || !SHA.test(to ?? "")) return { rust: true, reason: "merge_group: no base branch or head sha in the event" };
+    if (!defaultBranch || baseRef !== defaultBranch) return { rust: true, reason: `merge_group into ${baseRef}, not ${defaultBranch || "the default branch"}: the backend always runs` };
     // The whole group against its branch: base_sha is only the entry ahead.
     from = `refs/remotes/origin/${baseRef}`;
   } else {
@@ -166,7 +168,8 @@ function main() {
     event = null;
   }
   const result = event ? decide(eventName, event, gitChanged(process.cwd())) : { rust: true, reason: "no event payload" };
-  process.stderr.write(`backend ${result.rust ? "runs" : "skipped"}: ${summaryLine(result.reason)}\n`);
+  // The reason alone: ci.yml prints "backend runs|skipped: <reason>" in the log and the summary.
+  process.stderr.write(`${summaryLine(result.reason)}\n`);
   process.stdout.write(`rust=${result.rust}\n`);
 }
 

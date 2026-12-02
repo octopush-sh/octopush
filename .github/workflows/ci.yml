@@ -65,42 +65,53 @@ jobs:
           node-version: 22
       - id: classify
         shell: bash
-        # The base commit's classifier runs, never the PR's own: a PR can't
-        # change how its own paths are classified (and one that edits the
-        # classifier runs the backend). This file is the PR's own copy on
-        # pull_request and merge_group, which is why it is on the list too.
-        # A PR into another branch (stacked) always runs the backend: push CI
-        # certifies only main, and that branch's classifier is the parent PR's.
-        # Anything but an explicit `rust=false` runs the backend: a base without
-        # the classifier, a git error, an odd answer.
+        # The base's classifier runs, never the PR's own: the PR's base commit,
+        # or for a merge group the head of its branch (origin/<base_ref>; its
+        # base_sha is only the entry ahead in the queue). So a PR can't change
+        # how its own paths are classified, and one that edits the classifier
+        # runs the backend. This file is the PR's own copy on pull_request and
+        # merge_group, which is why it is on the list too. A PR or merge group
+        # into another branch always runs the backend: push CI certifies only
+        # main, and that branch's classifier belongs to another PR. Anything
+        # but exactly `rust=false` runs the backend: a base without the
+        # classifier, a git error, an odd answer.
         run: |
           set -uo pipefail
           rust=true
           why="$GITHUB_EVENT_NAME: the backend always runs"
-          base=""
+          from=""
+          default="$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")"
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               into="$(jq -r '.pull_request.base.ref // empty' "$GITHUB_EVENT_PATH")"
-              if [ -n "$into" ] && [ "$into" = "$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")" ]; then
-                base="$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")"
+              if [ -n "$into" ] && [ "$into" = "$default" ]; then
+                from="$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")"
               else
                 why="pull_request into ${into:-an unknown branch}, not the default branch: the backend always runs"
               fi ;;
-            merge_group) base="$(jq -r '.merge_group.base_sha // empty' "$GITHUB_EVENT_PATH")" ;;
+            merge_group)
+              into="$(jq -r '.merge_group.base_ref // empty' "$GITHUB_EVENT_PATH")"
+              into="${into#refs/heads/}"
+              if [ -n "$into" ] && [ "$into" = "$default" ]; then
+                from="refs/remotes/origin/$into"
+              else
+                why="merge_group into ${into:-an unknown branch}, not the default branch: the backend always runs"
+              fi ;;
           esac
-          if [ -n "$base" ]; then
-            if git show "$base:scripts/ci-changes.mjs" > "$RUNNER_TEMP/ci-changes.mjs"; then
+          if [ -n "$from" ]; then
+            if git show "$from:scripts/ci-changes.mjs" > "$RUNNER_TEMP/ci-changes.mjs"; then
               out="$(node "$RUNNER_TEMP/ci-changes.mjs" 2> "$RUNNER_TEMP/ci-changes.why")" && [ "$out" = "rust=false" ] && rust=false
               why="$(cat "$RUNNER_TEMP/ci-changes.why")"
             else
-              why="no scripts/ci-changes.mjs at the base ($base): the backend runs"
+              why="no scripts/ci-changes.mjs at the base ($from): the backend runs"
             fi
           fi
           # The deciding path is PR data: one line, no control characters or backticks.
           why="$(printf '%s' "$why" | tr -d '\000-\037`' | head -c 400)"
-          echo "$why"
+          state="$([ "$rust" = true ] && echo runs || echo skipped)"
+          echo "backend $state: $why"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          printf 'backend %s: `%s`\n' "$([ "$rust" = true ] && echo runs || echo skipped)" "$why" >> "$GITHUB_STEP_SUMMARY"
+          printf 'backend %s: `%s`\n' "$state" "$why" >> "$GITHUB_STEP_SUMMARY"
 
   backend:
     # Keychain, the seatbelt sandbox and PTY code are macOS-only.
