@@ -75,8 +75,8 @@ describe("WindowBar (#1352)", () => {
   });
 
   it("drags the window from anywhere in the bar but its controls (#1354 review)", () => {
-    const action: ModeAction = { label: "New session", title: "Open a new session", icon: Plus, onClick: vi.fn(), tour: "bar-new-session" };
-    renderBar({ action });
+    const action: ModeAction = { label: "New chat", title: "Start a new conversation ⌘⌥N", icon: Plus, onClick: vi.fn(), tour: "bar-new-chat" };
+    renderBar({ mode: "talk", action });
     const bar = document.querySelector('[data-tour="window-bar"]')!;
     // `deep`: every descendant drags, unless it is interactive (Tauri skips
     // buttons, links, tabs and focusable elements) or marked "false".
@@ -117,8 +117,8 @@ describe("WindowBar (#1352)", () => {
   });
 
   it("holds, left to right: the rail toggle, the identity; the switcher; the tail, fleet, action, Scratchpad, History, Companion", () => {
-    const action: ModeAction = { label: "New session", title: "Open a new session", icon: Plus, onClick: vi.fn(), tour: "bar-new-session" };
-    renderBar({ action });
+    const action: ModeAction = { label: "New chat", title: "Start a new conversation ⌘⌥N", icon: Plus, onClick: vi.fn(), tour: "bar-new-chat" };
+    renderBar({ mode: "talk", action });
     const bar = document.querySelector('[data-tour="window-bar"]')!;
     const [left, , right] = Array.from(bar.firstElementChild!.children);
     expect(left.querySelector('[data-tour="bar-rail-toggle"]')).not.toBeNull();
@@ -129,7 +129,7 @@ describe("WindowBar (#1352)", () => {
     expect(order.filter((x, i) => order.indexOf(x) === i)).toEqual([
       "bar-tail",
       "1 needs you",
-      "bar-new-session",
+      "bar-new-chat",
       "bar-scratchpad",
       "bar-history",
       "bar-companion-toggle",

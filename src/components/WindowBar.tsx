@@ -13,9 +13,10 @@ import { tourId } from "../lib/tour/ids";
 import { measureBar } from "../lib/barFloor";
 import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
 
-/** The mode's one action on the bar (spec §4.1): Run `New session`, Talk
- *  `New chat`, Direct `Import crew`. Review has none: Accept all stays in its
- *  own toolbar, next to the diff (owner, 2026-11-30). */
+/** The mode's one action on the bar (spec §4.1): Talk `New chat`, Direct
+ *  `Import crew`. Review has none: Accept all stays in its own toolbar, next
+ *  to the diff (owner, 2026-11-30). Run has none since the owner's feedback
+ *  on v0.4.169: the session tabs' `+` is its one "New session". */
 export interface ModeAction {
   label: string;
   /** What it does, and its key when it has one. */

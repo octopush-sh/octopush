@@ -15,20 +15,21 @@ import { RAIL_HOVER, RAIL_ICON_BTN, RAIL_LINE, RAIL_PRIMARY } from "../lib/railS
  * A mission group in the workspace rail: a folder inside one project
  * (design-system §8, "Workspace rail — the index", rule 8).
  *
- * Its signature is two marks and nothing else: a chevron that is always
- * visible, standing in the monogram column, and a 1px guide beside its
- * members, which are indented 14px. The guide starts under the chevron and
- * stops at the last member, so where the group ends is drawn, and the next
- * loose mission returns to the outer alignment. The group's tint colours
- * those two marks only. A mission's monogram is never recoloured, and the
- * rows' 2px state edge stays at the left of their cards, outside the guide.
- * Its name is sans 12.5/500 (Atelier, refined, #1352): a name, not data, and
- * not the caps label a project group wears.
+ * Its signature is one mark and the indent: a chevron that is always
+ * visible, standing in the monogram column, and its members indented 14px,
+ * their cards with them. Where the group ends is where the indent ends: the
+ * next loose mission returns to the outer alignment. There is no guide line
+ * beside the members (owner feedback on v0.4.169): it ran through the
+ * selected row's card and its brass bar. The group's tint colours the
+ * chevron only; a mission's monogram is never recoloured. Its name is sans
+ * 12.5/500 (Atelier, refined, #1352): a name, not data, and not the caps
+ * label a project group wears.
  */
 
 const EASE = "ease-[cubic-bezier(0.2,0.8,0.3,1)]";
 
-/** The colour of a group's two marks: its tint, or `fallback` when it has none.
+/** The colour of a group's mark (its chevron, at both rail widths): its tint,
+ *  or `fallback` when it has none.
  *  A pale tint goes through its per-theme ink, which stays visible on a light
  *  ground (`PALE_TINTS`). */
 export function groupMarkColor(group: Pick<Group, "tint">, fallback: string): string {
@@ -146,7 +147,6 @@ export function RailMissionGroup({
 
   const empty = memberCount === 0;
   const markColor = groupMarkColor(group, "var(--color-octo-mute)");
-  const guideColor = groupMarkColor(group, "var(--color-octo-border-strong)");
   const hit = matchRange(group.name, q);
   const startRename = () => useRailGroupUi.getState().startRename(group.id);
   const openMenuAtHeader = () => {
@@ -311,18 +311,6 @@ export function RailMissionGroup({
         <div className="min-h-0 overflow-hidden">
           <div data-tour={empty ? undefined : tourId("rail-group-members")} className="relative flex flex-col">
             {children}
-            {/* The guide: after the rows, so it is drawn over their hover and
-                active grounds, under the chevron's centre (the row inset 10,
-                its padding 10, half the 20px chevron). It stops 5px short of
-                the last row's foot. */}
-            {!empty && (
-              <span
-                aria-hidden
-                data-testid="rail-group-guide"
-                className="pointer-events-none absolute bottom-[5px] left-[30px] top-0 w-px opacity-50"
-                style={{ backgroundColor: guideColor }}
-              />
-            )}
           </div>
         </div>
       </div>

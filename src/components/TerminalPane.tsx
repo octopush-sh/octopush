@@ -35,6 +35,7 @@ import { isTypedInput } from "../lib/xtermReports";
 import { isMac } from "../lib/platform";
 import { describeSpawnFailure, spawnErrorDetail } from "../lib/spawnFailure";
 import { SETUP_EXIT_OSC, parseSetupExit } from "../lib/setupRun";
+import { remeasureOnFontLoad } from "../lib/xtermFontLoad";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
 import { Button, FOCUS_RING } from "./controls/Button";
@@ -239,7 +240,7 @@ export function TerminalPane({
       const current = store.waitingByTerminal[terminalId] ?? null;
       const next = nextShownWaiting(current, event);
       if (next !== current) store.setShownWaiting(terminalId, next);
-      // The same answers end the wait the session line marks while it is off screen.
+      // The same answers end the wait the session tabs mark while it is off screen.
       if (clearsWait(event)) store.clearWait(terminalId);
     },
     [terminalId],
@@ -625,7 +626,7 @@ export function TerminalPane({
       if (waiting) notifyClaudeWaiting(workspaceIdRef.current, waiting, shownRef.current);
       applyShownWaiting({ type: "attention", reason, shown: shownRef.current });
       if (shownRef.current) return;
-      // Carry the terminal id so Run's session line can mark the session that rang
+      // Carry the terminal id so Run's session tabs can mark the session that rang
       // rather than the whole workspace.
       useAttentionStore
         .getState()
@@ -830,7 +831,7 @@ export function TerminalPane({
       // Note: we intentionally do NOT kill the PTY here — the daemon owns it
       // and it should survive this TerminalPane unmounting (e.g. workspace
       // switch, Octopush restart).  The user explicitly kills a terminal via
-      // Close session item of its pane caption's menu (or ⌘⌥K), which calls
+      // Close session item of its tab's menu (a middle-click, or ⌘⌥K), which calls
       // ipc.deleteTerminal.
       ptySessionIdRef.current = null;
     };
@@ -838,6 +839,25 @@ export function TerminalPane({
     // workspacePath + label intentionally not in deps: only used at spawn time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId]);
+
+  // The terminal's face is a bundled web font (JetBrains Mono, styles.css):
+  // once it has loaded, the options taken from the face are applied again
+  // (the line height is converted with the face's own height, which a pane
+  // opened before the face arrived measured on a fallback), xterm measures
+  // its cell again and the pane refits (lib/xtermFontLoad.ts). Declared after
+  // the effect that creates the terminal, so the terminal exists when this
+  // runs.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    return remeasureOnFontLoad(
+      term,
+      () => {
+        if (termRef.current === term) syncSize();
+      },
+      { apply: () => Object.assign(term.options, prefOptions(useTerminalPrefs.getState(), fontSizeRef.current)) },
+    );
+  }, [terminalId, syncSize]);
 
   // Refit when shown; take keyboard focus only as the focused pane.
   const takesFocus = shown && focused;
@@ -857,8 +877,9 @@ export function TerminalPane({
     }
   }, [shown, takesFocus, syncSize]);
 
-  // Focusing the pane is answering its caption's "waiting on …"; leaving the
-  // screen drops it (the session line flags whatever the session asks for next).
+  // Focusing the pane is answering its "waiting on …" (its tab's brass dot, its
+  // label's suffix in a split); leaving the screen drops it (the session tabs
+  // flag whatever the session asks for next).
   useEffect(() => {
     if (!shown) applyShownWaiting({ type: "hidden" });
     else if (takesFocus) applyShownWaiting({ type: "focus" });
