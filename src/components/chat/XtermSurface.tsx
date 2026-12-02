@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { XTERM_FONT_FAMILY, getXtermTheme } from "../../lib/xtermTheme";
 import { legacyAltArrowSequence } from "../../lib/xtermAltArrow";
 import { isMac } from "../../lib/platform";
+import { remeasureOnFontLoad } from "../../lib/xtermFontLoad";
 
 /** Buffered terminal output: `total` counts every character ever appended,
  *  `text` keeps the tail, so a view writes only what it hasn't shown. */
@@ -102,8 +103,12 @@ export function XtermSurface({ output, sessionKey, onInput, onResize, className,
     safeFit();
     const ro = new ResizeObserver(safeFit);
     ro.observe(el);
+    // The face is a bundled web font: once it has loaded, xterm measures its
+    // cell again and the surface refits (lib/xtermFontLoad.ts).
+    const cancelFontLoad = remeasureOnFontLoad(term, safeFit);
 
     return () => {
+      cancelFontLoad();
       onData.dispose();
       ro.disconnect();
       window.removeEventListener("octo:theme", onThemeChange);

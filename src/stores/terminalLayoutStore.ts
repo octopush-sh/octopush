@@ -141,7 +141,7 @@ export function leave(layout: RunLayout, slot: number): RunLayout {
 }
 
 /**
- * The user leaving a pane (the caption's minus, *Leave the view*). Like `leave`, except that
+ * The user leaving a pane (a split pane label's minus, *Leave the view*). Like `leave`, except that
  * leaving a session beside nothing but empty seats drops the seats instead:
  * the view returns to one pane showing that session, never to a blank Run
  * while the session still exists. (`prune` keeps using `leave`.)
@@ -177,7 +177,7 @@ export function setRatios(layout: RunLayout, ratios: number[]): RunLayout {
 
 // ─── Pane count (the layout button) ───────────────────────────────
 
-/** The layouts the session line's layout button offers. */
+/** The layouts the session tabs' layout button offers. */
 export type PaneLayout = "one" | "two-side" | "two-stacked" | "three" | "four";
 
 export const PANE_LAYOUT_COUNT: Record<PaneLayout, number> = {

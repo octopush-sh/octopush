@@ -168,6 +168,30 @@ export function otherGroundPalette(ground: string, ink: string): OtherGroundPale
   };
 }
 
+/**
+ * xterm's `minimumContrastRatio` for a ground: the contrast every ANSI ink of
+ * ours already clears there (4.5:1, or 3:1 where the text pair itself is under
+ * 7:1, Solarized Dark's case, the same rule as `otherGroundPalette`). In the
+ * seven AA-capable themes our own inks therefore pass through untouched
+ * (Solarized's `text_muted`, 2.79:1, is lifted to 3:1); what xterm lifts is
+ * what a program brings of its own — truecolor and 256-colour inks picked for
+ * another ground, and ANSI black, which is the ground itself here. Dim text
+ * (SGR 2) gets half of it from xterm, so it stays quieter than the text
+ * around it. `contrast.test.ts` holds both halves.
+ */
+export function minimumContrastFor(foreground: string, background: string): number {
+  const f = hexToRgb(foreground);
+  const b = hexToRgb(background);
+  const pair = f && b ? contrastRatio(f, b) : 21;
+  return pair >= 7 ? OTHER_GROUND_INK_TARGET : MARK_INK_TARGET;
+}
+
+/** The live `minimumContrastRatio` for the ground the terminals are on. */
+export function xtermMinimumContrast(ground: TerminalGround = "theme"): number {
+  const t = getXtermTheme(ground);
+  return minimumContrastFor(t.foreground ?? FALLBACK.ivory, t.background ?? FALLBACK.terminalBg);
+}
+
 /** Build the live xterm.js theme from the active Octopush theme tokens, on
  *  the theme's own terminal ground (the default) or on its other ground.
  *  Call again — and reassign `terminal.options.theme` — whenever the

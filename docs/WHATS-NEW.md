@@ -63,7 +63,7 @@ Current anchors:
 |---|---|---|
 | `rail` | The workspace rail | `WorkspaceRail.tsx` |
 | `rail-search` | Rail head: the find field (placeholder "Find a project or mission"; title "Find a project, group or mission") | `WorkspaceRail.tsx` |
-| `rail-group-header` · `rail-group-members` | Rail, only in a project with a mission group: the first group's header line (chevron, name; folded, its count) · its run of indented missions beside the guide (only while the group has missions) | `RailMissionGroup.tsx` via `WorkspaceRail.tsx` |
+| `rail-group-header` · `rail-group-members` | Rail, only in a project with a mission group: the first group's header line (chevron, name; folded, its count) · its run of indented missions (only while the group has missions) | `RailMissionGroup.tsx` via `WorkspaceRail.tsx` |
 | `rail-section-header` · `rail-section-projects` | Rail, only with a project group: the first group's header line (its name as a label; folded, its count) · its run of projects (only while the group has projects) | `RailProjectSection.tsx` via `WorkspaceRail.tsx` |
 | `rail-add-project` | Rail head: the "Add a project" button | `WorkspaceRail.tsx` |
 | `rail-project-new-mission` | Rail, on a project line (revealed on hover and focus): its "New mission in …" `+` | `WorkspaceRail.tsx` |
@@ -72,7 +72,7 @@ Current anchors:
 | `rail-merged-archive` | Rail row meta: "merged · archive?" (only on an idle mission whose PR is merged and worktree clean) | `WorkspaceRail.tsx` |
 | `window-bar` | The window bar (the 44px bar at the top: identity, modes, the mode's action) | `WindowBar.tsx` |
 | `bar-rail-toggle` · `bar-tail` · `bar-scratchpad` · `bar-history` · `bar-companion-toggle` | Window bar: the rail toggle · the mode's status tail (only with something to report, shed at ≤ 1439px) · Scratchpad · History · the Companion toggle | `WindowBar.tsx` |
-| `bar-new-session` · `bar-new-chat` · `bar-import-crew` | Window bar: the mode's one action — Run's **New session** · Talk's **New chat** · Direct's **Import crew** (each only in its mode; Review has none) | `App.tsx` via `WindowBar.tsx` |
+| `bar-new-chat` · `bar-import-crew` | Window bar: the mode's one action — Talk's **New chat** · Direct's **Import crew** (each only in its mode; Review and Run have none) | `App.tsx` via `WindowBar.tsx` |
 | `rail-settings` | Rail foot, at its right: the Settings gear (`⌘,`) | `WorkspaceRail.tsx` |
 | `status-identity` | Status bar, left: the live Octo and `Octopush · project` | `PerfMonitorBar.tsx` |
 | `mode-switcher` | The mode switcher (whole control; the window bar's centre) | `ModeSwitcher.tsx` |
@@ -138,16 +138,17 @@ Current anchors:
 | `builder-stage-mcp` | Pipeline builder, Stage inspector: the "MCP servers" field (one toggle chip per server, all off by default; disabled on a CLI stage) | `builder/StageMcpServers.tsx` via `StageInspector.tsx` |
 | `builder-stage-track-record` | Pipeline builder, Stage inspector of a saved stage: the Track record section (its toggle, the record, the micro-history and suggestions) | `builder/TrackRecord.tsx` via `StageInspector.tsx` |
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
-| `run-card` | Run, with a session: the terminal card (the session line in its head, the panes under their captions in its body) | `run/RunCard.tsx` |
+| `run-session-header` | Run canvas, a pane running an agent CLI with room for it: the session header (the agent, its version and model where known, the worktree) | `run/SessionHeader.tsx` via `TerminalPane.tsx` |
+| `run-card` | Run, with a session: the terminal card (the session tabs in its head, the panes in its body) | `run/RunCard.tsx` |
 | `run-empty-open` | Run, with no session: the empty state's ink **Open terminal** | `run/RunEmptyState.tsx` |
 | `run-offline` | Run, only while offline: the line above the card, "You're offline. Sessions on this Mac keep working; …" | `run/RunCard.tsx` |
-| `run-terminal-ground` | The Run card's head, before the layout button: the terminal ground toggle (Moon / Sun) | `run/SessionLine.tsx` |
-| `run-session-line` · `run-session-cell` | The Run card's head: the session line (session cells, `+`, the layout button at the right end) · the focused session's cell (hover or keyboard focus opens its instant label) | `run/SessionLine.tsx` |
-| `run-layout` · `run-layout-two` | Session line: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionLine.tsx` |
-| `run-setup-session` | Session line: the cell of a workspace's setup terminal (only while the workspace has one) | `run/SessionLine.tsx` |
-| `run-pane-caption` · `run-open-beside` | Run canvas: the first pane's caption (a lone pane has one too) · its `⋯` "Session actions" button, whose menu holds "Open beside…" (tours from before the session line, which pointed at the rail flyout's Open beside, land here) | `run/RunPanes.tsx` |
+| `run-terminal-ground` | The Run card's head, before the layout button: the terminal ground toggle (Moon / Sun) | `run/SessionTabs.tsx` |
+| `run-session-line` · `run-session-cell` · `run-new-session` | The Run card's head: the session tabs (the tabs, `+`, the ground toggle and the layout button at the right end) · the focused session's tab (its name, status dot and chevron; an icon tab opens its instant label on hover or keyboard focus) · the one `+`, *New session* | `run/SessionTabs.tsx` |
+| `run-layout` · `run-layout-two` | Session tabs: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionTabs.tsx` |
+| `run-setup-session` | Session tabs: the tab of a workspace's setup terminal (only while the workspace has one) | `run/SessionTabs.tsx` |
+| `run-pane-caption` · `run-open-beside` | Run canvas, only with two or more panes: the first pane's label (a lone pane has none since the session tabs, owner feedback on v0.4.169) · the focused session tab's chevron, whose menu holds "Open beside" (tours that pointed at the old caption's `⋯`, or before it at the rail flyout's Open beside, land here) | `run/RunPanes.tsx` · `run/SessionTabs.tsx` |
 | `run-pane-divider` · `run-empty-seat` | Run canvas, only with two or more panes: the first (main) divider · the empty seat (only while there is one) | `run/RunPanes.tsx` |
-| `run-pane-waiting` | Run canvas: the first pane's caption suffix "· waiting on permission" / "· waiting on your input" (only while Claude Code's hooks say that session waits on you) | `run/PaneWaiting.tsx` via `run/RunPanes.tsx` |
+| `run-pane-waiting` | Run canvas, only with two or more panes: the first pane's label suffix "· waiting on permission" / "· waiting on your input" (only while Claude Code's hooks say that session waits on you) | `run/PaneWaiting.tsx` via `run/RunPanes.tsx` |
 | `talk-process-panel` | Talk: the live process panel under the conversation (only while it has a live process, a background process, a notice or an error to show) | `chat/LiveProcessPanel.tsx` |
 | `talk-process-row` · `talk-process-status` | Talk live process panel: a background process the agent started, one row each with who started it, its id, command, port, status, output toggle and Stop, its workspace, conversation and uptime under it (only while one runs or ended in the last 10 minutes; a tour finds the first) · its status (`running`, `exit 1`, `stopped`) | `chat/BackgroundProcessRow.tsx` via `chat/LiveProcessPanel.tsx` |
 | `talk-process-port` · `talk-process-output` · `talk-process-stop` | Talk live process panel, on a process's row: its port, which opens in the browser (only while it serves one) · the toggle of its output view · its Stop (only while it runs) | `chat/BackgroundProcessRow.tsx` |
@@ -182,7 +183,7 @@ Current anchors:
 | `talk-mention-chats` · `talk-mention-symbols` | Talk composer, `@` popover: the Conversations group (the workspace's other conversations; only while one is listed) · the Definitions group (where the identifier typed is defined; only once the search found one) | `chat/MentionPopover.tsx` via `chat/Composer.tsx` |
 | `talk-context-cap` | Talk composer, at the end of the context chips: "10 at most · 2 more sent as text" (only while the draft names more than 10 mentions) | `chat/ContextChips.tsx` |
 | `talk-composer-estimate` | Talk composer: the cost estimate beside Send ("≈ $0.02 · 3k tokens"; only once there is something to estimate) | `chat/ComposerEstimate.tsx` |
-| `run-session-waiting` | Session line: the brass dot of the first session Claude Code's hooks say waits on you while it isn't in focus: on its cell, or on the `+N` / `N sessions` button when it has no cell (only while one does) | `run/SessionLine.tsx` |
+| `run-session-waiting` | Session tabs: the brass status dot of the first session Claude Code's hooks say waits on you while it isn't in focus: on its tab, or on the `+N` / `N sessions` button when it has no tab (only while one does) | `run/SessionTabs.tsx` |
 | `run-switcher-waiting` | ⌘⌥K switcher (or Open beside), while open: the first row's "· waiting on permission" / "· waiting on your input" (only while a listed session waits) | `run/SessionSwitcher.tsx` |
 | `run-pair-input` · `run-pair-pick` | Pairing switcher (Open beside), while open: its query input · its first session row (only when a session is off screen) | `run/SessionSwitcher.tsx` |
 | `run-spawn-failed` · `run-spawn-retry` | Run canvas, only when a session didn't start: the rouge label · "Try the shell again" | `TerminalPane.tsx` |
@@ -251,7 +252,8 @@ Current anchors:
 | `secret-guard-preview` | The secret guard's confirm, with one finding that has a masked preview: the mono `sk-ant-…9fQ2` line under the lead | `SecretGuardDialog.tsx` |
 | `talk-secret-approval` | Talk timeline, only while the secret guard holds an agent's commit, push or `gh pr create`: the inline "Possible secret" card ("Leave it out" · "Run regardless") | `chat/ApprovalCard.tsx` via `chat/ChatCanvas.tsx` |
 | `direct-secret-hold` | Direct run bar, on an Action stage held by the secret guard: "Held before Pull request: possible secret · …" | `RunControlBar.tsx` |
-| `settings-appearance-terminal-ground` | Settings › Appearance: the Terminal section with the **Terminal ground** row (Theme · Other) | `settings/AppearancePane.tsx` |
+| `settings-appearance-terminal-ground` | Settings › Appearance: the Terminal section (the **Terminal ground** row, Theme · Other, then the terminal options and the preview) | `settings/AppearancePane.tsx` |
+| `settings-terminal-font` · `settings-terminal-density` · `settings-terminal-preview` | Settings › Appearance › Terminal: the **Font** row · the **Density** row (Compact · Comfortable · Roomy) · the preview at the card's foot | `settings/TerminalOptions.tsx` |
 | `settings-appearance-legacy` | Settings › Appearance: the Legacy theme group (Dark, Midnight, Solarized Dark; only when the theme list has any) | `settings/AppearancePane.tsx` |
 | `about-whats-new` | Settings › About: "What's in this version" | `settings/AboutPane.tsx` |
 | `whats-new-digest` · `whats-new-digest-fixes` · `whats-new-digest-walk` · `whats-new-digest-changelog` | What's new dialog, only on the digest page of an upgrade with more than 12 tips: the list of feature and improvement titles · "and 21 fixes" (only with a fix) · "Walk through them" · "Read the changelog" (the dialog steps aside while a tour runs and no surface opens it, so no step points at these yet) | `WhatsNewModal.tsx` |

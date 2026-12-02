@@ -1633,7 +1633,7 @@ export const ipc = {
     invoke<TerminalRecord>("create_terminal", { workspaceId, label }),
   renameTerminal: (id: string, label: string) =>
     invoke<void>("rename_terminal", { id, label }),
-  /** Persist the session line's order: `ids[i]` takes position `i`. */
+  /** Persist the session tabs' order: `ids[i]` takes position `i`. */
   reorderTerminals: (workspaceId: string, ids: string[]) =>
     invoke<void>("reorder_terminals", { workspaceId, ids }),
   deleteTerminal: (id: string) =>

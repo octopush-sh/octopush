@@ -17,9 +17,9 @@ import { RAIL_HOVER, RAIL_LINE, RAIL_PRIMARY } from "../lib/railStyles";
  *
  * Its signature is a label (`.octo-label`: sans caps, the label voice of
  * Atelier, refined, #1352) with air above it, and nothing else: its projects
- * are not indented and it draws no guide, so it can never be read as a
- * mission group (an always-visible chevron, a sans name and an indented run
- * beside a guide). The section's end is drawn by whatever follows it: the
+ * are not indented, so it can never be read as a mission group (an
+ * always-visible chevron, a sans name and an indented run). The section's
+ * end is drawn by whatever follows it: the
  * next section's label, or the closing hairline a loose project takes when it
  * comes right after a section (`WorkspaceRail`), the one line the rail draws
  * between blocks.
