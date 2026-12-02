@@ -7,6 +7,8 @@ import { useClaudeLoginStore } from "../stores/claudeLoginStore";
 import { loginNote } from "../lib/claudeLogin";
 import { ageLabel } from "../lib/claudePlan";
 
+/** The command a person runs to sign in again. Selectable (`.octo-selectable`;
+ *  the app's body is `user-select: none`), since it is there to be copied. */
 export const CLAUDE_LOGIN_COMMAND = "claude auth login";
 
 export function ClaudeLoginNote({ tourId, className = "" }: { tourId: string; className?: string }) {
@@ -30,7 +32,7 @@ export function ClaudeLoginNote({ tourId, className = "" }: { tourId: string; cl
       className={`octo-rise-in font-mono text-[11px] ${tone} ${className}`}
       title={`From the last Claude Code run, ${ageLabel(login.seenAt, now)}`}
     >
-      {note.text} · <span className="text-octo-ivory">{CLAUDE_LOGIN_COMMAND}</span>
+      {note.text} · <span className="octo-selectable text-octo-ivory">{CLAUDE_LOGIN_COMMAND}</span>
     </p>
   );
 }

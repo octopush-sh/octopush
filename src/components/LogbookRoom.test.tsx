@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { LogbookRoom, optionLabelFits } from "./LogbookRoom";
 import { MidTruncate } from "./primitives/MidTruncate";
+import { expectRoomHeader } from "./primitives/roomHeaderExpect";
 import type { ProjectInfo } from "../lib/types";
 import { useEntitlementStore } from "../stores/entitlementStore";
 
@@ -45,6 +46,21 @@ describe("LogbookRoom", () => {
     expect(cta.className).not.toContain("font-serif");
     expect(cta.className).not.toMatch(/(^|\s)bg-octo-brass(\s|$)/);
     expect(screen.queryByText("Upgrade to Pro")).not.toBeInTheDocument();
+  });
+
+  it("heads the room with a RoomHeader whose every wrapped line is a bar-height line (#1402)", async () => {
+    setPlan(["logbook.reports"]);
+    render(<LogbookRoom open onClose={vi.fn()} project={{ id: "p1", name: "sample-project" } as ProjectInfo} />);
+    await waitFor(() => expect(logbookSummaryMock).toHaveBeenCalled());
+    const header = expectRoomHeader(screen.getByRole("region", { name: "Logbook" }));
+    expect(header).toHaveClass("flex-wrap");
+    // Each item is a `--bar-h` line, so a wrapped header's lines are too and
+    // the lights stay on the first; no row gap or vertical padding
+    // moves them off it.
+    expect(header.children.length).toBe(4);
+    for (const item of Array.from(header.children)) expect(item).toHaveClass("h-[var(--bar-h)]");
+    expect(header.className).not.toMatch(/(^|\s)(py|pt|pb|gap-y)-|(^|\s)gap-\d/);
+    expect(header).toContainElement(screen.getByRole("button", { name: "Close Logbook" }));
   });
 
   it("fetches the global scope for a Pro user", async () => {
