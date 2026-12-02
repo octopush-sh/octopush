@@ -11,8 +11,8 @@ import { TERMINAL_FACE_KEYS, terminalFaces, type TerminalFaceKey } from "../lib/
  * paints it on the theme's other ground — its text as the ground and its
  * background as the ink, light under a dark theme and dark under a light one —
  * with an ink set solved for that ground (`lib/xtermTheme.ts` ·
- * `otherGroundPalette`). It changes xterm alone: the Run card's head and the
- * pane captions stay on the theme.
+ * `otherGroundPalette`). It changes xterm alone: the Run card's head and a
+ * split's pane labels stay on the theme.
  *
  * **The type, the cursor and the density** (terminal polish, follow-up to
  * #1352): Settings › Appearance › Terminal. The font is one of a curated list

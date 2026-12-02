@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { sessionDoing } from "./sessionDoing";
+import { sessionDoing, sessionDotTone } from "./sessionDoing";
 
 const session = {
   role: "shell" as const,
@@ -46,5 +46,44 @@ describe("sessionDoing", () => {
   it("says so when the shell is still starting, or never started", () => {
     expect(sessionDoing({ ...session, starting: true })).toEqual({ text: "starting", tone: "quiet" });
     expect(sessionDoing({ ...session, failed: true, running: false })).toEqual({ text: "didn't start", tone: "failed" });
+  });
+
+  it("says exited only when the PTY ended, not before a shell first spawns", () => {
+    expect(sessionDoing({ ...session, running: false, exited: true })).toEqual({ text: "exited", tone: "quiet" });
+    // Loaded from the database, not spawned yet: it never ran, so never ended.
+    expect(sessionDoing({ ...session, running: false }).text).toBe("shell at the prompt");
+    // Running again (a respawn clears the flag, but running alone decides).
+    expect(sessionDoing({ ...session, exited: true }).text).toBe("shell at the prompt");
+  });
+});
+
+describe("sessionDotTone", () => {
+  it("is mute at rest and verdigris while a command or the setup runs", () => {
+    expect(sessionDotTone(session)).toBe("rest");
+    expect(sessionDotTone({ ...session, busy: true, command: "npm test" })).toBe("live");
+    expect(sessionDotTone(session, { setup: { workspaceId: "ws", exitCode: null, status: "running" } })).toBe("live");
+  });
+
+  it("is brass when Claude Code waits there or it rang, even while it runs", () => {
+    const busy = { ...session, busy: true, command: "claude", role: "agent" as const };
+    expect(sessionDotTone(busy, { wait: "permission" })).toBe("attention");
+    expect(sessionDotTone(session, { rang: true })).toBe("attention");
+  });
+
+  it("is rouge when the shell didn't start (over any wait) or the setup failed (unless Claude Code waits there)", () => {
+    // A shell that didn't start has nothing that could wait in it.
+    expect(sessionDotTone({ ...session, failed: true, running: false }, { wait: "input" })).toBe("failed");
+    const failedSetup = { workspaceId: "ws", exitCode: 1, status: "failed" as const };
+    expect(sessionDotTone(session, { setup: failedSetup })).toBe("failed");
+    // A failed setup leaves a working shell, and a wait in it is the thing to
+    // answer now (the failure already raised its toast): brass wins, as the
+    // words do in `sessionDoing`.
+    expect(sessionDotTone(session, { setup: failedSetup, wait: "permission" })).toBe("attention");
+    expect(sessionDoing(session, { setup: failedSetup, wait: "permission" }).text).toBe("waiting on permission");
+  });
+
+  it("is a hollow ring while nothing lives in it: starting, or exited", () => {
+    expect(sessionDotTone({ ...session, starting: true })).toBe("off");
+    expect(sessionDotTone({ ...session, running: false, exited: true }, { rang: true })).toBe("off");
   });
 });
