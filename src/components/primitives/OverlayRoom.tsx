@@ -5,9 +5,12 @@
 // wash, z-40 beneath ModalShell's z-50 so dialogs stack on top) and the
 // capture-phase Escape handling with its two subtleties: defer to any
 // ModalShell stacked on top, and never hijack Escape from a focused field.
+// Its header is `RoomHeader` (below): the window controls' room and the
+// window's drag region, as the window bar has them (#1402).
 import { useEffect } from "react";
 import { Button } from "../controls/Button";
 import { isModalOpen } from "../ModalShell";
+import { WINDOW_CONTROLS_ROOM } from "../../lib/windowControls";
 
 interface Props {
   onClose: () => void;
@@ -77,6 +80,33 @@ export function OverlayRoom({ onClose, ariaLabel, children, closeOnEscape = true
     >
       {children}
     </div>
+  );
+}
+
+/** A room's header line (#1402). A room covers the window bar, so its header
+ *  takes the bar's place at the top of the window and does the bar's two
+ *  jobs there: it leaves the traffic lights their room on the left
+ *  (`WINDOW_CONTROLS_ROOM`, the class the bar's left track takes) on a
+ *  `--bar-h` line, which holds the lights (see lib/windowControls.ts for
+ *  what their position guarantees), and it drags the window from
+ *  any point but its controls (`data-tauri-drag-region="deep"`: Tauri leaves
+ *  buttons, links, inputs, tabs and focusable elements to their clicks).
+ *  Nothing inside may carry a bare or `"true"` value, which would stop the
+ *  deep region for its subtree; selectable text (a command to copy) goes
+ *  below the header, not in it.
+ *
+ *  A flex row; callers add their gap and right padding. A header that wraps
+ *  (`flex-wrap`) keeps each line at `--bar-h` by giving its items that
+ *  height, so its first line is the bar's line, the one the lights are on. */
+export function RoomHeader({ className = "", children }: { className?: string; children: React.ReactNode }) {
+  return (
+    <header
+      data-tauri-drag-region="deep"
+      data-room-header=""
+      className={`flex min-h-[var(--bar-h)] shrink-0 items-center ${WINDOW_CONTROLS_ROOM} ${className}`}
+    >
+      {children}
+    </header>
   );
 }
 
