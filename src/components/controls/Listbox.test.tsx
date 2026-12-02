@@ -24,6 +24,28 @@ describe("Listbox", () => {
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
+  it("closes on a press that starts a window drag, which Tauri stops at the document", () => {
+    render(
+      <div>
+        <header data-testid="drag" data-tauri-drag-region="deep" />
+        <Listbox value="plan" options={OPTIONS} onChange={() => {}} ariaLabel="Stage role" />
+      </div>,
+    );
+    // A stand-in for Tauri's drag handler: it stops the press at the document.
+    const stop = (e: MouseEvent) => {
+      if ((e.target as Element).closest?.("[data-tauri-drag-region]")) e.stopImmediatePropagation();
+    };
+    document.addEventListener("mousedown", stop);
+    try {
+      fireEvent.click(screen.getByRole("combobox", { name: "Stage role" }));
+      expect(screen.getByRole("listbox")).toBeInTheDocument();
+      fireEvent.mouseDown(screen.getByTestId("drag"));
+      expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    } finally {
+      document.removeEventListener("mousedown", stop);
+    }
+  });
+
   it("shows the placeholder when value is null", () => {
     render(<Listbox value={null} options={OPTIONS} onChange={() => {}} placeholder="— linear —" ariaLabel="Loop target" />);
     expect(screen.getByRole("combobox", { name: "Loop target" })).toHaveTextContent("— linear —");

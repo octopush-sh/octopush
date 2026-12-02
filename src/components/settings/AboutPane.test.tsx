@@ -116,6 +116,39 @@ describe("AboutPane — reference links (#560)", () => {
   });
 });
 
+describe("AboutPane — acknowledgements (#1403)", () => {
+  it("lists each bundled font with its copyright notice", () => {
+    const { container } = render(<AboutPane />);
+    const section = container.querySelector('[data-tour="about-acknowledgements"]')!;
+    expect(section).not.toBeNull();
+    expect(screen.getByRole("heading", { name: "Acknowledgements" })).toBeInTheDocument();
+    for (const name of ["Spectral", "JetBrains Mono", "Fraunces"]) expect(section.textContent).toContain(name);
+    expect(section.textContent).toContain("Copyright 2020 The JetBrains Mono Project Authors");
+    expect(section.textContent).toContain("Copyright 2017 The Spectral Project Authors");
+  });
+
+  it("folds the full license text until asked, then shows it", () => {
+    render(<AboutPane />);
+    const buttons = screen.getAllByRole("button", { name: "Read the license" });
+    expect(buttons).toHaveLength(3);
+    const mono = screen.getByLabelText("JetBrains Mono license");
+    expect(mono.textContent).toContain("SIL OPEN FONT LICENSE Version 1.1");
+    // The fold is the Reveal primitive: the button controls it, it hides and inerts the text.
+    const fold = mono.closest("[aria-hidden]")!;
+    expect(fold.id).not.toBe("");
+    const toggle = buttons.find((b) => b.getAttribute("aria-controls") === fold.id)!;
+    expect(toggle).toBeDefined();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(fold).toHaveAttribute("aria-hidden", "true");
+    expect(mono.parentElement).toHaveAttribute("inert");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("Hide the license");
+    expect(fold).toHaveAttribute("aria-hidden", "false");
+    expect(mono.parentElement).not.toHaveAttribute("inert");
+  });
+});
+
 describe("AboutPane — last checked (#876)", () => {
   it("says when it last checked once, beside the status line", () => {
     useUpdaterStore.setState({ phase: "no-update", currentVersion: "1.3.0", lastCheckedAt: Date.now() });

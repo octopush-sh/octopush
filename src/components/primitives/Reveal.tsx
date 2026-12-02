@@ -4,6 +4,8 @@ import type { ReactNode, Ref } from "react";
 interface Props {
   open: boolean;
   className?: string;
+  /** For a disclosure button's `aria-controls`. */
+  id?: string;
   children: ReactNode;
   /** The glide's element, for a caller that has to read its transitions. */
   ref?: Ref<HTMLDivElement>;
@@ -15,10 +17,11 @@ interface Props {
 /** Stability rule S4 — height changes are animated. Expand/collapse on the
  *  sanctioned grid-rows 0fr↔1fr idiom (design-system §6). Content stays
  *  mounted; the closed state is inert so nothing inside is interactive. */
-export function Reveal({ open, className = "", children, ref, onGlideEnd }: Props) {
+export function Reveal({ open, className = "", id, children, ref, onGlideEnd }: Props) {
   return (
     <div
       ref={ref}
+      id={id}
       aria-hidden={!open}
       className={`grid ${className}`}
       style={{

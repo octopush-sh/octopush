@@ -1,5 +1,5 @@
 // Settings → About — installed version and the in-app updater flow.
-import { useEffect, useMemo } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Download, RefreshCw, CheckCircle, Loader2 } from "lucide-react";
 import { useUpdaterStore, type UpdateChannel } from "../../stores/updaterStore";
 import { PANE_SECTIONS, PaneHeader, ROW_HELP, ROW_PAD, ROW_TITLE, SectionTitle, SegmentedRow, SettingsCard, formatRelative } from "./shared";
@@ -9,6 +9,8 @@ import { OctoMark } from "../icons/OctoMark";
 import { openWhatsNewForCurrentVersion } from "../../lib/whatsNewLaunch";
 import { ReleaseNotes } from "../ReleaseNotes";
 import { installedNotes } from "../../lib/releaseNotes";
+import { BUNDLED_FONTS, copyrightNotice, type Acknowledgement } from "../../lib/acknowledgements";
+import { Reveal } from "../primitives/Reveal";
 
 /** Reference links are plain content: sage ink, a quiet underline that turns
  *  ivory on hover. Never brass. Exported for the test. */
@@ -173,6 +175,18 @@ export function AboutPane() {
           </section>
         )}
 
+        {/* Notices for the third-party assets the app bundles (#1403) */}
+        <section data-tour="about-acknowledgements">
+          <SectionTitle help="The fonts Octopush ships, each with its copyright notice and the license it comes under.">
+            Acknowledgements
+          </SectionTitle>
+          <SettingsCard>
+            {BUNDLED_FONTS.map((font) => (
+              <AcknowledgementRow key={font.name} item={font} />
+            ))}
+          </SettingsCard>
+        </section>
+
         {/* Reference info */}
         <ul className="space-y-1.5 text-[12.5px] leading-[1.55] text-octo-sage">
           <li>
@@ -199,5 +213,43 @@ export function AboutPane() {
         </ul>
       </div>
     </>
+  );
+}
+
+/** One bundled asset: its name, what it's for, its copyright notice, and the
+ *  full license text, folded until asked for. */
+function AcknowledgementRow({ item }: { item: Acknowledgement }) {
+  const [open, setOpen] = useState(false);
+  const textId = useId();
+  return (
+    <div className={ROW_PAD}>
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <div className={ROW_TITLE}>
+            {item.name}{" "}
+            <span className="font-mono text-[11px] font-normal text-octo-mute">{item.license}</span>
+          </div>
+          <div className={ROW_HELP}>{item.use}</div>
+          <p className="octo-selectable mt-1 text-[12px] leading-[1.5] text-octo-mute">{copyrightNotice(item.text)}</p>
+        </div>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={textId}
+          onClick={() => setOpen((o) => !o)}
+          className={buttonClass("quiet")}
+        >
+          {open ? "Hide the license" : "Read the license"}
+        </button>
+      </div>
+      <Reveal open={open} id={textId} className="grid-cols-[minmax(0,1fr)]">
+        <pre
+          aria-label={`${item.name} license`}
+          className="octo-selectable mt-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-control bg-octo-panel-2 p-3 font-mono text-[11px] leading-[1.55] text-octo-sage"
+        >
+          {item.text.trim()}
+        </pre>
+      </Reveal>
+    </div>
   );
 }

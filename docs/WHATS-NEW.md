@@ -256,6 +256,7 @@ Current anchors:
 | `settings-terminal-font` · `settings-terminal-density` · `settings-terminal-preview` | Settings › Appearance › Terminal: the **Font** row · the **Density** row (Compact · Comfortable · Roomy) · the preview at the card's foot | `settings/TerminalOptions.tsx` |
 | `settings-appearance-legacy` | Settings › Appearance: the Legacy theme group (Dark, Midnight, Solarized Dark; only when the theme list has any) | `settings/AppearancePane.tsx` |
 | `about-whats-new` | Settings › About: "What's in this version" | `settings/AboutPane.tsx` |
+| `about-acknowledgements` | Settings › About: the Acknowledgements section (each bundled font, its copyright notice and "Read the license") | `settings/AboutPane.tsx` |
 | `whats-new-digest` · `whats-new-digest-fixes` · `whats-new-digest-walk` · `whats-new-digest-changelog` | What's new dialog, only on the digest page of an upgrade with more than 12 tips: the list of feature and improvement titles · "and 21 fixes" (only with a fix) · "Walk through them" · "Read the changelog" (the dialog steps aside while a tour runs and no surface opens it, so no step points at these yet) | `WhatsNewModal.tsx` |
 | `palette-input` | Command palette input | `CommandPalette.tsx` |
 | `palette-models` | Command palette: the Models group | `CommandPalette.tsx` |

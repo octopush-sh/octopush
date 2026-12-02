@@ -37,6 +37,8 @@ const { useMissionsStore } = await import("../stores/missionsStore");
 const { useGroupsStore } = await import("../stores/groupsStore");
 const { ipc } = await import("../lib/ipc");
 const { useDiffSizeStore, resetDiffSizeQueueForTests } = await import("../stores/diffSizeStore");
+const { expectRoomHeader } = await import("./primitives/roomHeaderExpect");
+const { WINDOW_CONTROLS_ROOM } = await import("../lib/windowControls");
 
 const mkRun = (id: string, status: RunStatus, over: Partial<Run> = {}): Run => ({
   id,
@@ -451,6 +453,60 @@ describe("MissionControl", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Dismiss from the board" })[0]);
     expect(useRunsStore.getState().settledAt).toEqual({ z: expect.any(Number) });
     expect(container.querySelector('[data-tour="mission-control-away"]')).toBeNull();
+  });
+
+  it("heads the room with a RoomHeader; the away line stays under it, out of the drag region (#1402)", () => {
+    useRunsStore.setState({
+      runsByWs: { "ws-x": [mkRun("x", "completed", { costUsd: 0.4, baselineUsd: 2 })] },
+      settledAt: { x: 1 },
+      awayRunIds: ["x"],
+      awayStatus: "loaded",
+    });
+    renderRoom();
+    const header = expectRoomHeader(screen.getByRole("region", { name: "Mission Control" }));
+    expect(header).toContainElement(screen.getByRole("heading", { level: 1, name: "Mission Control" }));
+    expect(header).toContainElement(screen.getByRole("button", { name: "Close Mission Control" }));
+    // Notes under the line (the away line, and the sign-in note whose
+    // command is `.octo-selectable`) sit outside the deep drag region, where
+    // a press selects rather than drags, aligned with the Octo.
+    const away = document.querySelector('[data-tour="mission-control-away"]')!;
+    expect(header).not.toContainElement(away as HTMLElement);
+    expect(away.closest("[data-tauri-drag-region]")?.getAttribute("data-tauri-drag-region") ?? null).not.toBe("deep");
+    expect(away.parentElement).toHaveClass(WINDOW_CONTROLS_ROOM);
+  });
+
+  it("wraps its header in bar-height lines, so a priced fleet at 960px never draws the ledger over the counts (#1404 review)", () => {
+    // The review's case: 3 need you, 4 in flight, 2 settled and a priced
+    // fleet. At 960px the identity, the counts and the ledger don't fit one
+    // line beside the lights' room: the ledger, dispatch and Close drop to
+    // their own 44px line instead of overprinting "2 settled".
+    useRunsStore.setState({
+      runsByWs: {
+        "ws-a": [mkRun("a", "paused"), mkRun("b", "paused"), mkRun("c", "paused")],
+        "ws-r": ["r1", "r2", "r3", "r4"].map((id) => mkRun(id, "running", { costUsd: 0.7, baselineUsd: 3.2 })),
+        "ws-s": [mkRun("s1", "completed"), mkRun("s2", "completed")],
+      },
+      settledAt: { s1: Date.now() - 1000, s2: Date.now() - 2000 },
+    });
+    renderRoom();
+    const header = expectRoomHeader(screen.getByRole("region", { name: "Mission Control" }));
+    expect(header).toHaveClass("flex-wrap");
+    expect(header.className).not.toMatch(/(^|\s)(gap-y|gap)-\d/);
+    const [identity, ledger, ...rest] = Array.from(header.children);
+    expect(rest).toHaveLength(0);
+    // Each item is a bar line, so a wrapped header is two bar lines.
+    for (const item of [identity, ledger]) expect(item).toHaveClass("h-[var(--bar-h)]");
+    expect(identity).toContainElement(screen.getByRole("heading", { level: 1, name: "Mission Control" }));
+    expect(identity).toHaveTextContent("Mission Control3 need you·4 in flight·2 settled");
+    // The identity may shrink, and its counts clip inside it rather than
+    // spilling under the ledger; the ledger keeps its width and its side.
+    expect(identity).toHaveClass("min-w-0");
+    const countsLine = screen.getByText("3 need you").closest("span.font-mono")!;
+    expect(countsLine).toHaveClass("min-w-0", "overflow-hidden");
+    expect(ledger).toHaveClass("ml-auto", "shrink-0");
+    expect(ledger).toHaveTextContent(/saved \$.*under all-premium ·spent \$/);
+    expect(ledger).toContainElement(screen.getByRole("button", { name: "Send out a crew" }));
+    expect(ledger).toContainElement(screen.getByRole("button", { name: "Close Mission Control" }));
   });
 
   it("has no away line while loading, when nothing settled, or for session-only settles", () => {

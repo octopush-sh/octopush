@@ -27,11 +27,7 @@ on:
         description: The reviewed head commit (all 40 hex characters)
         required: true
 
-permissions:
-  contents: read
-  pull-requests: read
-  actions: read   # CI on the head
-  issues: write   # the marker that says this entry is the PM's (automerge leaves it alone)
+permissions: {}   # each job says what it needs
 
 concurrency:
   group: pm-merge-${{ inputs.pr }}
@@ -41,6 +37,10 @@ jobs:
   enqueue:
     runs-on: ubuntu-24.04
     timeout-minutes: 100
+    permissions:
+      contents: read         # the scripts; no merge with this token
+      pull-requests: write   # the PM's marker comment (on a PR, issues: write alone can be refused)
+      actions: read          # CI on the head
     env:
       PR: ${{ inputs.pr }}
       SHA: ${{ inputs.sha }}
@@ -78,6 +78,7 @@ jobs:
         # marker at that head is its own; this one says the entry is the PM's.
         # Posted first, so the last marker at this head is the PM's even if a
         # later step fails (an earlier automerge try may have left its own).
+        # Commenting on a PR is the job's one write (pull-requests: write).
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

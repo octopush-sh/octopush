@@ -3,6 +3,7 @@ import { formatTokenCount } from "../../lib/cost";
 import { blockBody, type SentContextBlock } from "../../lib/sentContext";
 import { quoteToken } from "../../lib/talkContext";
 import { tourId } from "../../lib/tour/ids";
+import { FOCUS_RING } from "../controls/Button";
 import { Reveal } from "../primitives/Reveal";
 import { ICON, WHAT } from "./ContextChips";
 
@@ -91,7 +92,7 @@ export function SentContext({ content, blocks }: { content: string; blocks: Sent
             <button
               type="button"
               onClick={() => setFull((f) => !f)}
-              className="mt-1 font-mono text-[9px] uppercase tracking-[0.2em] text-octo-mute transition-colors hover:text-octo-brass"
+              className={`octo-label mt-1 rounded-control transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
             >
               {full ? "Show less" : "Show full block"}
             </button>

@@ -34,6 +34,14 @@ describe("EditorBreadcrumb", () => {
     expect(onReveal).toHaveBeenCalledWith(path);
   });
 
+  it("speaks in the label voice and spends no brass on hover (#1393)", () => {
+    render(<EditorBreadcrumb path={`${ROOT}/a.ts`} rootPath={ROOT} onReveal={() => {}} />);
+    const button = screen.getByRole("button", { name: /reveal in the file tree/i });
+    expect(button.className).toContain("octo-label");
+    expect(button.className).toContain("hover:text-octo-ivory");
+    expect(button.className).not.toMatch(/font-mono|brass-ghost|hover:text-octo-brass/);
+  });
+
   it("omits the reveal control when no tree is listening", () => {
     render(<EditorBreadcrumb path={`${ROOT}/a.ts`} rootPath={ROOT} />);
     expect(screen.queryByRole("button", { name: /reveal/i })).not.toBeInTheDocument();

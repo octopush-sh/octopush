@@ -85,12 +85,55 @@ export function makeGh(run = ghRun) {
      */
     graphql(query, variables = {}) {
       const res = parse(run(["-X", "POST", "graphql", "--input", "-"], JSON.stringify({ query, variables })));
-      if (Array.isArray(res?.errors) && res.errors.length) throw new Error(`GraphQL: ${res.errors.map((e) => e?.message ?? "error").join("; ")}`);
+      if (Array.isArray(res?.errors) && res.errors.length) {
+        throw Object.assign(new Error(`GraphQL: ${res.errors.map((e) => e?.message ?? "error").join("; ")}`), { graphqlErrors: res.errors });
+      }
       return res;
     },
     viewer: () => gh.get("user").login,
   };
   return gh;
+}
+
+/**
+ * The reason a failed `gh api` call gives. Node's error message starts with
+ * "Command failed: gh api …"; gh's own message is in stderr, from its first
+ * `gh: ` line on (a GraphQL answer with several errors continues on the next
+ * lines; a later `gh: ` line can be a hint). Falls back to stderr's last line,
+ * then to the message's first.
+ */
+export function ghReason(e) {
+  const lines = String(e?.stderr ?? "").split("\n").map((l) => l.trim());
+  const at = lines.findIndex((l) => l.startsWith("gh: "));
+  if (at >= 0) return lines.slice(at).filter(Boolean).map((l) => l.replace(/^gh: /, "")).join("; ");
+  // No gh message (a network error, say): stderr's last line, else the error's first.
+  return lines.filter(Boolean).pop() ?? String(e?.message ?? e).split("\n")[0];
+}
+
+// GraphQL error types and messages that say GitHub couldn't serve the call at
+// all (limits, its own failures), not that it refused this request.
+// FORBIDDEN (the App's access) is not among them: it won't heal on its own, so it counts.
+const SYSTEMIC_TYPES = /^(RATE_LIMITED|INTERNAL|SERVICE_UNAVAILABLE|TIMEOUT)$/i;
+const SYSTEMIC_TEXT = /rate limit|timed? ?out|timeout|something went wrong|try again later|abuse/i;
+
+/**
+ * Did GitHub answer a GraphQL call with errors about the request itself (a
+ * refusal), rather than fail to answer it (an HTTP error status such as 5xx,
+ * 429 or 403, a timeout, a rate limit, the network)? A GraphQL FORBIDDEN (the
+ * App's access) is a refusal: it won't heal on its own. `gh api`
+ * exits 1 on both; only an answer with GraphQL `errors` and no HTTP error is a
+ * refusal. Anything it can't place is not one.
+ */
+export function graphqlRefusal(e) {
+  const stderr = String(e?.stderr ?? "");
+  let errors = Array.isArray(e?.graphqlErrors) ? e.graphqlErrors : null;
+  if (!errors) { try { const body = JSON.parse(String(e?.stdout ?? "")); if (Array.isArray(body?.errors)) errors = body.errors; } catch { /* not a JSON answer */ } }
+  // gh printed its message but not the body: a `gh: ` line with no HTTP status is a GraphQL answer.
+  if (!errors && /^gh: /m.test(stderr) && !/\bHTTP \d{3}\b/.test(stderr)) errors = [{ message: ghReason(e) }];
+  if (!errors?.length) return false;
+  if (/\bHTTP \d{3}\b/.test(stderr)) return false;
+  if (errors.some((x) => SYSTEMIC_TYPES.test(String(x?.type ?? "")) || SYSTEMIC_TEXT.test(String(x?.message ?? "")))) return false;
+  return !SYSTEMIC_TEXT.test(stderr);
 }
 
 /** success | pending | failure | none — latest "CI" workflow run for a commit. */

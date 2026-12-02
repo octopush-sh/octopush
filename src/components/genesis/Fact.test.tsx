@@ -147,4 +147,35 @@ describe("Fact popover placement", () => {
     fireEvent.focusOut(inside, { relatedTarget: screen.getByRole("button", { name: "elsewhere" }) });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("closes on a press that starts a window drag, which Tauri stops at the document (#1402)", () => {
+    // Tauri's drag script: a `document` bubble listener, registered before
+    // the app, that takes a press on a drag region and stops it there
+    // (`stopImmediatePropagation`), as on New project's header.
+    const tauriDrag = (e: MouseEvent) => {
+      const target = e.target as Element;
+      if (!target.closest("button") && target.closest('[data-tauri-drag-region="deep"]')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    document.addEventListener("mousedown", tauriDrag);
+    try {
+      const onClose = vi.fn();
+      render(
+        <header data-tauri-drag-region="deep">
+          <Fact {...base} open onClose={onClose} icon={Cpu} label="Model" keyless value="Claude Sonnet 5.5">
+            <button type="button">inside</button>
+          </Fact>
+          <span data-testid="blank">blank space</span>
+        </header>,
+      );
+      fireEvent.mouseDown(screen.getByRole("button", { name: "inside" }));
+      expect(onClose).not.toHaveBeenCalled();
+      fireEvent.mouseDown(screen.getByTestId("blank"));
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener("mousedown", tauriDrag);
+    }
+  });
 });
