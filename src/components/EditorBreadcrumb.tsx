@@ -1,4 +1,5 @@
 import { Crosshair } from "lucide-react";
+import { FOCUS_RING } from "./controls/Button";
 
 interface Props {
   /** Absolute path of the file open in the editor, or null when none is. */
@@ -49,7 +50,7 @@ export function EditorBreadcrumb({ path, rootPath, onReveal }: Props) {
           onClick={() => onReveal(path)}
           title="Reveal in the file tree (⌘⇧E)"
           aria-label="Reveal in the file tree"
-          className="ml-auto flex shrink-0 items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute transition-colors hover:bg-[var(--brass-ghost)] hover:text-octo-brass focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+          className={`octo-label ml-auto flex shrink-0 items-center gap-1.5 rounded-control px-1.5 py-0.5 transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
         >
           <Crosshair size={11} aria-hidden />
           Reveal

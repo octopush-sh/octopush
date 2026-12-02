@@ -41,6 +41,16 @@ describe("ChatMessage — GFM in assistant prose", () => {
     expect(container.textContent).not.toContain("|---------|");
   });
 
+  it("sets a small heading and a table header in the label voice, not a brass mono eyebrow (#1393)", () => {
+    const { container } = render(
+      <ChatMessage message={{ role: "assistant", content: `### Results\n\n${TABLE}`, model: "m" }} />,
+    );
+    for (const el of [container.querySelector("h3")!, container.querySelector("th")!]) {
+      expect(el).toHaveClass("octo-label", "text-octo-sage");
+      expect(el.className).not.toMatch(/font-mono|text-octo-brass/);
+    }
+  });
+
   it("renders strikethrough and task-list checkboxes", () => {
     const { container } = render(
       <ChatMessage message={{ role: "assistant", content: TABLE, model: "m" }} />,
@@ -307,7 +317,11 @@ describe("ChatMessage — an ask sent with @ context (#1150)", () => {
     expect(region.textContent).toContain("line 19");
     const pre = region.querySelector("pre")!;
     expect(pre).toHaveClass("max-h-[256px]");
-    fireEvent.click(within(region).getByRole("button", { name: "Show full block" }));
+    const showFull = within(region).getByRole("button", { name: "Show full block" });
+    // The label voice, ivory on hover: no mono caps, no brass (#1393).
+    expect(showFull).toHaveClass("octo-label", "hover:text-octo-ivory");
+    expect(showFull.className).not.toMatch(/font-mono|hover:text-octo-brass/);
+    fireEvent.click(showFull);
     expect(pre).not.toHaveClass("max-h-[256px]");
     fireEvent.click(chip);
     expect(chip).toHaveAttribute("aria-expanded", "false");
