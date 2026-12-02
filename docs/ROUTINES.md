@@ -72,6 +72,8 @@ before the PR is parked:
   aborted and the PR is parked whatever the agent writes. The new head is reviewed again. A
   conflicted PR is not reviewed until then; `automerge.mjs` treats conflicts as "not yet", never
   as a park.
+- **The PR left main's merge queue twice at the same head** (`queue-red`, [The merge queue](#the-merge-queue)).
+  The round merges main into the branch, so the PR's own CI runs on what the queue tested.
 - **Main moved past the fix for a red main.** See below.
 
 A missing changeset parks a PR only when the reviewer says users will notice the change: its
@@ -114,21 +116,26 @@ goes red too, and no beta goes out (the release waits for a green main). So:
 
 GitHub's merge queue on `main` (#1399). Without one, every merge forces every other open PR to
 take `main` again and re-run CI before it may merge, one at a time. A queue tests each PR on top
-of `main` and of the PRs ahead of it, in a **merge group** (`ci.yml` runs on `merge_group`, and
-its `changes` job skips the macOS backend when the group changes nothing Rust reads), and moves
-`main` to that tested commit. Every merge stays **pinned to the reviewed head**:
+of `main` and of the PRs ahead of it, in a **merge group** (`ci.yml` runs on `merge_group`; its
+`changes` job diffs the whole group against `main`, from their merge base, and skips the macOS
+backend only when nothing in it is read by Rust), and moves `main` to that tested commit. Every merge stays **pinned to the reviewed head**:
 nothing enters the queue except at the exact commit CI and the review approved.
 
 **How each path merges.** Every merge into this repo's `main`, and what changes with the queue.
-The scripts read `main`'s rules (`GET /repos/…/rules/branches/main`) on each run: with a
-`merge_queue` rule they enqueue, without one they merge directly as before, and if the rules
-can't be read they pause. The queue can be turned on and off without touching the code.
+The scripts read `main`'s rules (`GET /repos/…/rules/branches/main`) on each run
+(`merge-queue.mjs mode`): with a `merge_queue` rule **and** a required-status-checks rule naming
+`frontend`, `backend`, `repo-rules` and `sandbox-end` they enqueue; without a queue they merge
+directly as before; with a queue that doesn't require those four, or rules they can't read, they
+pause and say why (a queue waits only for required checks, so it would merge untested). The queue
+can be turned on and off without touching the code. **Use a ruleset only, never classic branch
+protection:** a merge queue required through Settings → Branches doesn't show in that endpoint,
+so the scripts would take `main` for unqueued and try direct merges that the queue refuses.
 
 | Path | Actor and token | Method | Without a queue | With the queue |
 |---|---|---|---|---|
-| Agent PRs: `automerge.mjs merge`, in `nightly-review.yml`'s `merge` job | `github-actions[bot]` (`GITHUB_TOKEN`) | merge | `PUT …/pulls/N/merge` with `sha` = the approved head | every rule re-checked on that head, then `enqueuePullRequest` with `expectedHeadOid` = that head, with the App's token; reads, labels and comments stay `GITHUB_TOKEN`'s |
-| The release PR: `release-beta.sh`, in `nightly-release.yml` | `github-actions[bot]` (`GITHUB_TOKEN`) | merge | `PUT …/merge` once CI is green and the head contains `main`; else cut again | once CI is green on the head, enqueued there with the App's token; `land` waits for the merge and tags the landed commit (docs/RELEASING.md) |
-| The PM | your account, REST only | merge (squash at times) | `PUT …/pulls/N/merge -f sha=<head>` | `pm-merge.yml`, dispatched with `pr` and `sha` (below) |
+| Agent PRs: `automerge.mjs merge`, in `nightly-review.yml`'s `merge` job | `github-actions[bot]` (`GITHUB_TOKEN`) | merge | `PUT …/pulls/N/merge` with `sha` = the approved head | every rule re-checked on that head, then `enqueuePullRequest` with `expectedHeadOid` = that head, with the App's token; reads, labels, comments and a dequeue stay `GITHUB_TOKEN`'s (below: tries, parking) |
+| The release PR: `release-beta.sh`, in `nightly-release.yml` | `github-actions[bot]` (`GITHUB_TOKEN`) | merge | `PUT …/merge` once CI is green and the head contains `main`; else cut again | once CI is green, the queue has emptied and the head still contains `main` (else cut again), enqueued at that head with the App's token; `land` waits for the merge and tags the landed commit (docs/RELEASING.md) |
+| The PM | your account, REST only | merge (squash at times) | `PUT …/pulls/N/merge -f sha=<head>` | `pm-merge.yml`, dispatched with `pr` and `sha`; it waits while a release PR is open (below) |
 | You, on GitHub | your account | any | the merge button | **Merge when ready** |
 | `npm run release` (local, `scripts/release.mjs`) | your git credentials | pushes the bump to `main` | direct push | refused: land the bump through a PR and push only the tag, or disable the ruleset for it (docs/RELEASING.md) |
 
@@ -154,16 +161,42 @@ Every caller already waits for CI to be green on the head first, which the queue
 for its checks until the queue timed it out. The "Octopush Cycle" App's installation token, scoped
 to this repo with Contents and Pull requests write, is minted only for the enqueue and revoked
 right after: in `nightly-review.yml`'s `merge` job (a fresh runner, after the reviewer agent, and
-only when `main` has a queue), in `nightly-release.yml` between the cut and the landing, and in
-`pm-merge.yml`. `merge-queue.mjs enqueue` refuses to run in Actions without it. The queue's own
+only when `main` has a queue and an approved PR waits to go in it), in `nightly-release.yml`
+between the cut and the landing, and in `pm-merge.yml`. The action that mints it is pinned to a
+commit, as in the Epiku lane. `merge-queue.mjs enqueue` refuses to run in Actions without it. The queue's own
 merge is then pushed by GitHub's merge-queue bot, which starts `ci.yml` on `main` (the full
 backend) like any push; the review workflow dispatches CI on `main` only after a direct merge.
 
-**"Head contains `main`" relaxes only for the queue.** The queue tests the PR on top of `main` and
-merges that tested commit, so the release no longer cuts again when `main` moves while its CI
-runs. The direct paths keep the rule: the release without a queue (cut again, then the merge's
-tree check) and Epiku. Agent auto-merge never required it, except while `main` is red (a PR whose
-head contains `main` may merge as the fix), and that pause is the same with the queue.
+**The release keeps "head contains `main`"; only the merge's tree check goes.** The queue tests
+the PR on top of `main` and lands that tested commit, so the release no longer checks the merge's
+tree against its head. It still cuts again when `main` moved while its CI ran, or anything that
+landed below it would be in the tag without being in its notes (its changeset left in
+`unreleased/`, a PR without one never listed). So, in order: CI green on the head; wait (≤ 30
+min, `OCTOPUSH_RELEASE_QUEUE_DRAIN`) for the queue to empty, letting what was queued before the
+release PR opened land; fetch `main`; cut again if it moved (once, as before); then enqueue with
+`--contains-main`, which refuses if `main` moved since. While the release PR is open, auto-merge
+and `pm-merge.yml` both wait (the same pause). Epiku keeps its own rule. Agent auto-merge never
+required the head to contain `main`, except while `main` is red (a PR whose head contains `main`
+may merge as the fix), and that pause is the same with the queue.
+
+**A PR that leaves the queue unmerged** (its merge group failed or didn't report in time, a
+conflict, a removal): each enqueue by `automerge.mjs` is said in a comment on the PR ending in
+`<!-- octopush-queued:<sha> -->`. Found again open, approved at that head and out of the queue,
+it is queued once more, and the comment says it left before. After **2** tries at the same head
+it isn't queued again: it gets the `queue-red` label and a comment ending in
+`<!-- octopush-queue-red:<sha> -->`, which sends it to a **fix round** ([Fix rounds](#fix-rounds)):
+the builder merges `main` into the branch, so the PR's own CI now tests what the queue tested,
+and a real failure reaches the builder as red CI with its log. Two, because one failure can be a
+flake, a starved macOS runner or another entry's fault, while a second at the same head on a
+newer `main` is the PR itself; a third would spend another full CI run and hold up the PRs behind
+it. A new head starts the count again and drops the label.
+
+**Parking takes a PR out of the queue.** The `merge` job also rechecks the builder's PRs that are
+in the queue (`automerge.mjs queued`), parked ones included. One that now meets a hard refusal
+(`needs-owner` added while it waited, say) is removed with `dequeuePullRequest` as it is parked,
+and the comment says so; if that fails, the comment says it is still queued. Others' PRs in the
+queue (the PM's, the release's) are left alone. By hand: **Remove from queue** on the PR, or close
+it.
 
 **The PM's merges: `pm-merge.yml`.** The PM's session reaches GitHub through REST only, so it
 dispatches a workflow:
@@ -173,13 +206,14 @@ gh api repos/octopush-sh/octopush/actions/workflows/pm-merge.yml/dispatches \
   -f ref=main -f 'inputs[pr]=<number>' -f 'inputs[sha]=<the reviewed head, 40 hex>'
 ```
 
-It runs only from `main` and only when your account started it (the PM uses it; a workflow's
+It runs only from `main` (from any other ref its first step fails, so the run is red, never a
+green run with a skipped job) and only when your account started it (the PM uses it; a workflow's
 token is refused). It refuses unless the PR is open, into `main`, not a draft, its head is exactly
-`sha`, CI is green on that commit and `main` has a queue. Then it enqueues at `sha` with the App's
-token, revokes the token, and waits up to 85 min: the run passes when the PR merged at that head
-and fails when it left the queue unmerged. The review rule is unchanged: an independent review must
-have approved that exact commit first (VISION.md §8). To take a PR out of the queue: **Remove from
-queue** on the PR (or close it).
+`sha`, CI is green on that commit, `main`'s queue requires CI's four checks, and no release PR is
+open (unless it is that release PR). Then it enqueues at `sha` with the App's token, revokes the
+token, and waits up to 85 min: the run passes when the PR merged at that head and fails when it
+left the queue unmerged. The review rule is unchanged: an independent review must have approved
+that exact commit first (VISION.md §8).
 
 **Merge method: merge commits.** A queue has one merge method for every PR. Use **Merge**: the
 bots already merge that way; the release depends on it (a merge-queue merge is found by its second
@@ -241,13 +275,15 @@ Why these values:
   groups merge together. The 5-minute wait only applies with a minimum above 1, so it does nothing
   here.
 - **Check timeout 60 min**: the backend's 45-minute limit plus a wait for a macOS runner. A group
-  whose checks don't report by then fails and its PR leaves the queue: auto-merge re-enqueues it on
-  its next run, and the release's `land` (which waits 80 min) closes its PR for the next run.
+  whose checks don't report by then fails and its PR leaves the queue: auto-merge puts it back
+  once, then sends it to a fix round (above), and the release's `land` (which waits up to 80 min)
+  closes its PR for the next run.
 - **Required checks**: the four jobs that run on every pull request and merge group, from GitHub
   Actions (`integration_id` 15368, so a commit status of the same name from elsewhere doesn't
-  count). A skipped `backend` passes, which is what lets a group that touches no Rust skip it.
-  `changes` isn't required: when it fails, `backend` runs. Not "up to date before merging": the
-  queue is what tests a PR on top of `main`.
+  count). The scripts treat the queue as on only when all four are required. A skipped `backend`
+  passes, which is what lets a group that touches no Rust skip it; `changes` diffs the group
+  against `main`, so that holds whatever the grouping. `changes` isn't required: when it fails,
+  `backend` runs. Not "up to date before merging": the queue is what tests a PR on top of `main`.
 - **No bypass actors.** Your role would also cover the PM, which works with your account, so a
   bypass would quietly reopen the direct merge the queue replaces; the workflows' tokens and the
   App never get one. In an emergency (the queue stuck, a required check renamed), set the ruleset
@@ -279,11 +315,26 @@ would never run and nothing could merge. Then:
      unchecked; **Add checks** → `frontend`, `backend`, `repo-rules`, `sandbox-end`, each with the
      source **GitHub Actions**.
    - **Create**.
-4. **Watch the first merges.** Have the PM merge one small, approved PR through `pm-merge.yml`.
-   In Actions you should see a `CI` run with the event `merge_group`, the PR merged at its head,
-   then a `CI` run with the event `push` on `main`. Then watch the next `nightly-review` (its
-   `merge` job prints `queued #N in main's merge queue`) and the next `nightly-release` (its
-   *Put the release PR in main's merge queue* and *Wait for the merge queue, then tag* steps).
+4. **Watch the first merges, and check what the design assumes.** Have the PM merge one small,
+   approved PR through `pm-merge.yml`, and confirm each of these. If one doesn't hold, set the
+   ruleset to **Disabled** and tell the PM which.
+   - A `CI` run with the event `merge_group` starts on the group, the PR merges at its head, and a
+     `CI` run with the event `push` follows on `main` (the full-backend backstop).
+   - The commit on `main` is the merge group's commit (the same sha as that `merge_group` run).
+   - **Its subject reads `Merge pull request #N from <owner>/<branch>`, with the PR title in the
+     body.** The release notes' maintenance list (`whats-new.mjs`, `mergedPrs` and its changeset
+     check) and `release-beta.sh`'s release-bump filter read merges by that subject; with another
+     one, PRs would drop out of the notes.
+   - **An agent PR whose CI ran only by `workflow_dispatch`** (the builder's, on its `agent/…`
+     branch) can be enqueued: those check runs on its head satisfy the required checks. Watch the
+     next `nightly-review` `merge` job print `queued #N in main's merge queue`.
+   - **A push to a queued PR takes it out of the queue.** On a throwaway PR: enqueue it, push a
+     commit to its branch, and see it leave the queue.
+   - **An enqueue with a workflow's `GITHUB_TOKEN` starts no `merge_group` run** (why the App's
+     token enqueues): nothing to do unless a `merge_group` run ever shows up for an entry no App or
+     person enqueued.
+   - Then the next `nightly-release`: its *Put the release PR in main's merge queue* and *Wait for
+     the merge queue, then tag* steps, and the tag on the commit the queue landed.
 5. **To turn it off:** set the ruleset to **Disabled**. The scripts see no queue and merge
    directly, pinned to the head, as before.
 
@@ -432,9 +483,9 @@ trusted:
   while its head contains the current `main` (else it is cut again from the new `main` and
   re-tested, once, then it stops), and the merge commit must have that head's exact tree — or CI
   runs on the merge itself (branch `release-check/v<version>`), and a red one is abandoned
-  (`abandoned/v<version>`, never a `v*` tag). With the merge queue on, the queue tests the PR on
-  top of `main` and lands that tested commit, which is checked the same way before it is tagged
-  ([The merge queue](#the-merge-queue)). A version whose build failed, or that was abandoned,
+  (`abandoned/v<version>`, never a `v*` tag). With the merge queue on, the release is still cut
+  again when `main` moved, then the queue tests it on top of `main` and lands that tested commit,
+  which is tagged once its merge group's run (or CI on it) passed ([The merge queue](#the-merge-queue)). A version whose build failed, or that was abandoned,
   is carried into the next release's notes (docs/RELEASING.md).
 - **Agents read GitHub only through `read.mjs`**, which shows text by you and the routines and
   never anyone else's — an outsider can edit their issue after you approve it, so when you mark an

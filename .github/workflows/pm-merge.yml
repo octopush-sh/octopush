@@ -11,7 +11,8 @@
 #
 # Refuses unless the owner's account (the PM's) started it from main, the PR is
 # open, into main and not a draft, its head is exactly `sha`, CI is green on
-# that commit and main has a merge queue. The mutation is pinned to `sha` too
+# that commit, main has a merge queue that requires CI's checks, and no release
+# PR is open (the release pause every merge path keeps). The mutation is pinned to `sha` too
 # (expectedHeadOid), so a push in between makes GitHub refuse it. The run then
 # waits for the merge: it fails if the PR leaves the queue unmerged.
 name: pm-merge
@@ -37,7 +38,6 @@ concurrency:
 
 jobs:
   enqueue:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     env:
@@ -47,11 +47,13 @@ jobs:
       ACTOR: ${{ github.triggering_actor }}
       OCTOPUSH_ROUTINE_REPO: ${{ github.repository }}
     steps:
-      - name: Only the owner's account, and well-formed inputs
-        # Workflows can dispatch workflows with their own token: this one is
-        # for the PM's merges, never a routine's.
+      - name: Only from main, only the owner's account, and well-formed inputs
+        # From any other ref the run fails here, loudly, rather than show a
+        # green run with a skipped job. Workflows can dispatch workflows with
+        # their own token: this one is for the PM's merges, never a routine's.
         run: |
           set -euo pipefail
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::run from $GITHUB_REF: pm-merge runs only from main (ref=main), whose copy of the scripts is the reviewed one"; exit 1; }
           [ -n "$OWNER" ] || { echo "::error::the repository variable OCTOPUSH_OWNER_LOGIN is not set"; exit 1; }
           [ "${ACTOR,,}" = "${OWNER,,}" ] || { echo "::error::started by $ACTOR: only the owner's account may put a PR in the queue through this workflow"; exit 1; }
           [[ "$PR" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pr must be a pull request number"; exit 1; }
@@ -72,7 +74,7 @@ jobs:
 
       - name: Queue token (this repo only; used for the one enqueue)
         id: token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.OCTOPUSH_APP_ID }}
           private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}

@@ -183,6 +183,24 @@ export function mainCi(gh, repo = APP_REPO) {
 /** Did CI fail on main's head commit itself (not inherited from its parent)? */
 export const headIsRed = (health) => health?.state === "red" && !!health.sha && health.redSha === health.sha;
 
+/**
+ * The open release PR (release-beta.sh's `release/vX.Y.Z` branch of this repo
+ * into main), by number, or null. While one is open, auto-merge waits: a merge
+ * would make the release PR's merge commit a main its CI never tested (#1063).
+ */
+export const RELEASE_BRANCH = /^release\/v\d+\.\d+\.\d+$/;
+/**
+ * A release run lasts at most nightly-release.yml's job timeout (355 min). A release
+ * PR untouched for longer was left by a run that was killed: it no longer pauses
+ * anything (the next release run reuses or closes it).
+ */
+export const RELEASE_PR_STALE_MS = 6 * 3600e3;
+export function openReleasePr(gh, repo = APP_REPO, now = Date.now()) {
+  return gh.list(`repos/${repo}/pulls?state=open`)
+    .find((p) => RELEASE_BRANCH.test(p.head?.ref ?? "") && p.head?.repo?.full_name === repo && p.base?.ref === "main"
+      && !(now - Date.parse(p.updated_at) > RELEASE_PR_STALE_MS))?.number ?? null;
+}
+
 export const labelsOf = (issueOrPr) => (issueOrPr.labels ?? []).map((l) => (typeof l === "string" ? l : l.name));
 
 /**

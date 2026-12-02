@@ -157,15 +157,36 @@ jobs:
           echo "main's merge queue: $mode"
           echo "queue=$mode" >> "$GITHUB_OUTPUT"
 
+      - name: What to merge
+        # The PRs approved on their head, and the builder's PRs already in the
+        # queue (rechecked: a hard refusal takes one out, even once parked).
+        # Only the approved ones not in the queue yet need the App's token.
+        id: todo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE: ${{ steps.mode.outputs.queue }}
+        run: |
+          set -uo pipefail
+          node scripts/routines/automerge.mjs approved | grep -E '^[0-9]+$' | sort -u > "$RUNNER_TEMP/approved.txt" || true
+          : > "$RUNNER_TEMP/queued.txt"
+          if [ "$QUEUE" = on ] || [ "$QUEUE" = incomplete ]; then
+            node scripts/routines/automerge.mjs queued | grep -E '^[0-9]+$' | sort -u > "$RUNNER_TEMP/queued.txt" || echo "::warning::could not list main's merge queue"
+          fi
+          sort -u "$RUNNER_TEMP/approved.txt" "$RUNNER_TEMP/queued.txt" > "$RUNNER_TEMP/merge.txt"
+          enqueue="$(comm -23 "$RUNNER_TEMP/approved.txt" "$RUNNER_TEMP/queued.txt" | wc -l | tr -d ' ')"
+          echo "approved: $(wc -l < "$RUNNER_TEMP/approved.txt" | tr -d ' '), queued: $(wc -l < "$RUNNER_TEMP/queued.txt" | tr -d ' '), to put in the queue: $enqueue"
+          echo "enqueue=$enqueue" >> "$GITHUB_OUTPUT"
+
       - name: Queue token (this repo only; only to put approved PRs in main's merge queue)
         # A GITHUB_TOKEN enqueue would start no merge_group run, so the entry
         # would wait for checks until the queue timed it out. Minted only when
-        # main has a queue; without it (the App not installed here, say) the
-        # merges pause with a reason instead of failing the run.
+        # main has a queue and an approved PR waits to go in it; without it
+        # (the App not installed here, say) the merges pause with a reason
+        # instead of failing the run.
         id: queue-token
-        if: steps.mode.outputs.queue == 'on'
+        if: steps.mode.outputs.queue == 'on' && steps.todo.outputs.enqueue != '0'
         continue-on-error: true
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.OCTOPUSH_APP_ID }}
           private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
@@ -186,7 +207,7 @@ jobs:
           OCTOPUSH_QUEUE_TOKEN: ${{ steps.queue-token.outputs.token }}
         run: |
           set -uo pipefail
-          node scripts/routines/automerge.mjs approved | while read -r num; do
+          while read -r num; do
             [[ "$num" =~ ^[0-9]+$ ]] || continue
             out="$(OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node scripts/routines/automerge.mjs merge "$num")" && rc=0 || rc=$?
             echo "$out"
@@ -196,7 +217,7 @@ jobs:
             if [ "$rc" = 0 ] && [[ "$out" == "merged #"* ]]; then
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" -f ref=main >/dev/null || true
             fi
-          done
+          done < "$RUNNER_TEMP/merge.txt"
 
       - name: Revoke the queue token
         if: always() && steps.queue-token.outputs.token != ''

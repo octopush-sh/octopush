@@ -30,7 +30,17 @@ args="$*"
 case "$args" in
   *"actions/runs?head_sha="*) echo "\${STUB_CI:-success}" ;;
   *"actions/workflows/release.yml/runs"*) echo "\${STUB_RELEASE_BUSY:-0}" ;;
-  *"rules/branches/main"*) echo "\${STUB_QUEUE:-false}" ;;
+  *"actions/runs?event=merge_group&head_sha="*) echo "\${STUB_MQ_CI:-false}" ;;
+  *"rules/branches/main"*)
+    case "\${STUB_QUEUE:-false}" in
+      true) echo '[{"type":"deletion"},{"type":"merge_queue","parameters":{"merge_method":"MERGE"}},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"frontend"},{"context":"backend"},{"context":"repo-rules"},{"context":"sandbox-end"}]}}]' ;;
+      partial) echo '[{"type":"merge_queue","parameters":{"merge_method":"MERGE"}}]' ;;
+      false) echo '[]' ;;
+      *) echo 'not json' ;;
+    esac ;;
+  *"compare/main..."*)
+    s="$(echo "$args" | sed -nE 's#.*compare/main\\.\\.\\.([0-9a-f]{40}).*#\\1#p')"
+    printf '{"behind_by":%s}\\n' "$(git -C "$STUB_ORIGIN" rev-list --count "$s..main")" ;;
   "api repos/${SLUG}/pulls/42")
     h="$(git -C "$STUB_ORIGIN" rev-parse "refs/heads/$STUB_BRANCH")"
     printf '{"number":42,"state":"open","draft":false,"node_id":"PR_42","base":{"ref":"main"},"head":{"sha":"%s"}}\\n' "$h" ;;
@@ -41,6 +51,11 @@ case "$args" in
         echo "enqueue $body" >> "$STUB_LOG"
         printf '%s' "$body" | sed -nE 's/.*"sha":"([0-9a-f]{40})".*/\\1/p' > "$STUB_LOG.queued"
         echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"state":"QUEUED","position":1}}}}' ;;
+      *"mergeQueue(branch"*)
+        # Main's queue: each look takes the next line of $STUB_LOG.entries (PR numbers), then it is empty.
+        e=""; if [ -s "$STUB_LOG.entries" ]; then e="$(head -n 1 "$STUB_LOG.entries")"; sed -i '1d' "$STUB_LOG.entries"; fi
+        nodes="$(for n in $e; do printf '{"pullRequest":{"number":%s}},' "$n"; done)"
+        printf '{"data":{"repository":{"mergeQueue":{"entries":{"nodes":[%s]}}}}}\\n' "\${nodes%,}" ;;
       *)
         q="$(cat "$STUB_LOG.queued" 2>/dev/null || true)"
         if [ -z "$q" ]; then
@@ -551,28 +566,33 @@ test("after an abandon, a releases API that fails still gives --since a real tag
 // ── main's merge queue (docs/ROUTINES.md "The merge queue") ──────────────────
 
 const enqueues = (r) => r.calls.filter((c) => c.startsWith("enqueue "));
+const queueEnv = (fx) => ({ ...process.env, PATH: `${fx.bin}:${process.env.PATH}`, STUB_LOG: fx.log, STUB_ORIGIN: fx.origin, STUB_BRANCH: "release/v0.4.90", STUB_QUEUE: "true", GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "app-token" });
+/** The workflow's enqueue step: merge-queue.mjs with the App's token, `--contains-main`. */
+const workflowEnqueue = (fx, head, extra = {}) => spawnSync(process.execPath, [join(fx.ws, "scripts/routines/merge-queue.mjs"), "--repo", SLUG, "enqueue", "42", head, "--contains-main"], { encoding: "utf8", env: { ...queueEnv(fx), ...extra } });
+/** `run` with a handoff, the workflow's enqueue, then `land`. */
+function handedOver(fx, env = {}) {
+  const handoff = join(fx.dir, "handoff");
+  const r = routine(fx, "run", { STUB_QUEUE: "true", OCTOPUSH_RELEASE_HANDOFF: handoff, ...env });
+  assert.equal(r.code, 0, r.out);
+  const [pr, head, version] = readFileSync(handoff, "utf8").trim().split(" ");
+  return { r, pr, head, version };
+}
 
 test("queue: in Actions the run stops once CI is green on the head and hands the PR over; `land` waits for the queue and tags what it merged", () => {
   const fx = fixture();
-  const handoff = join(fx.dir, "handoff");
-  const r = routine(fx, "run", { STUB_QUEUE: "true", OCTOPUSH_RELEASE_HANDOFF: handoff });
-  assert.equal(r.code, 0, r.out);
+  const { r, head } = handedOver(fx);
   assert.match(r.out, /main's merge queue: on/);
-  const head = git(fx.origin, "rev-parse", "refs/heads/release/v0.4.90");
-  assert.equal(readFileSync(handoff, "utf8"), `42 ${head} 0.4.90\n`);
+  assert.equal(head, git(fx.origin, "rev-parse", "refs/heads/release/v0.4.90"));
   assert.ok(!r.calls.some((c) => /\/merge\b/.test(c)), "no direct merge");
   assert.equal(enqueues(r).length, 0, "the workflow enqueues, with the App's token, in its own step");
   assert.ok(!r.calls.some((c) => /pulls\/42 -f state=closed/.test(c)), "the PR stays open for the next steps");
   assert.equal(originTags(fx), "v0.4.89");
 
-  // The workflow's enqueue step (merge-queue.mjs with the App's token), then `land`.
-  const q = spawnSync(process.execPath, [join(fx.ws, "scripts/routines/merge-queue.mjs"), "--repo", SLUG, "enqueue", "42", head], {
-    encoding: "utf8", env: { ...process.env, PATH: `${fx.bin}:${process.env.PATH}`, STUB_LOG: fx.log, STUB_ORIGIN: fx.origin, STUB_BRANCH: "release/v0.4.90", GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "app-token" },
-  });
+  const q = workflowEnqueue(fx, head);
   assert.equal(q.status, 0, q.stdout + q.stderr);
   assert.match(q.stdout, /queued #42 at [0-9a-f]{7} in main's merge queue/);
   writeFileSync(fx.log, "");
-  const land = routine(fx, "land", { STUB_QUEUE: "true" }, ["42", head, "0.4.90"]);
+  const land = routine(fx, "land", { STUB_QUEUE: "true", STUB_MQ_CI: "true" }, ["42", head, "0.4.90"]);
   assert.equal(land.code, 0, land.out);
   const merge = git(fx.origin, "rev-parse", "main");
   assert.equal(git(fx.origin, "rev-parse", "main^2"), head, "the queue merged exactly the queued head");
@@ -583,23 +603,88 @@ test("queue: in Actions the run stops once CI is green on the head and hands the
   rmSync(fx.dir, { recursive: true, force: true });
 });
 
+test("queue: the merge group's green run counts even while the push it caused is still running on the same commit", () => {
+  const fx = fixture();
+  const { head } = handedOver(fx);
+  assert.equal(workflowEnqueue(fx, head).status, 0);
+  // Newest run on the landed commit: the push to main, still running. The group's run: green.
+  const land = routine(fx, "land", { STUB_QUEUE: "true", STUB_MQ_CI: "true", STUB_CI: "pending" }, ["42", head, "0.4.90"]);
+  assert.equal(land.code, 0, land.out);
+  assert.match(land.out, /the merge queue's CI passed on [0-9a-f]{40}/);
+  assert.equal(checkRuns(land).length, 0, "no third CI");
+  assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), git(fx.origin, "rev-parse", "main"));
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
+test("queue: a landed commit with no green CI of its own is verified first: green → tagged, red → abandoned", () => {
+  for (const [verdict, code] of [["success", 0], ["failure", 2]]) {
+    const fx = fixture();
+    writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, PER_SHA_CI));
+    const { head } = handedOver(fx);
+    assert.equal(workflowEnqueue(fx, head).status, 0);
+    const land = routine(fx, "land", { STUB_QUEUE: "true", STUB_MQ_CI: "false", STUB_CI: "none", STUB_CHECK_CI: verdict }, ["42", head, "0.4.90"]);
+    assert.equal(land.code, code, land.out);
+    assert.match(land.out, /running CI on that commit/);
+    assert.equal(checkRuns(land).length, 1, land.calls.join("\n"));
+    const merge = git(fx.origin, "rev-parse", "main");
+    if (verdict === "success") assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), merge);
+    else {
+      assert.match(land.out, /v0\.4\.90 abandoned/);
+      assert.deepEqual(originTags(fx).split("\n").sort(), ["abandoned/v0.4.90", "v0.4.89"]);
+    }
+    assert.ok(!land.calls.some((c) => /pulls\/42 -f state=closed/.test(c)), "a merged PR is never closed");
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("queue: out of budget, `land` stops with no verdict instead of being killed: merged, untagged, and the next run tags it", () => {
+  const fx = fixture();
+  writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, PER_SHA_CI));
+  const { head } = handedOver(fx);
+  assert.equal(workflowEnqueue(fx, head).status, 0);
+  // The check CI never reports (STUB_CHECK_CI pending) and the budget is spent at once.
+  const land = routine(fx, "land", { STUB_QUEUE: "true", STUB_CI: "none", STUB_CHECK_CI: "pending", OCTOPUSH_RELEASE_LAND_BUDGET: "1", OCTOPUSH_RELEASE_CI_TIMEOUT: "3600" }, ["42", head, "0.4.90"]);
+  assert.equal(land.code, 2, land.out);
+  assert.match(land.out, /out of time waiting for CI on release-check\/v0\.4\.90/);
+  assert.match(land.out, /did not give a verdict \(timeout or no runner\): not tagged — the next run checks it again/);
+  assert.equal(originTags(fx), "v0.4.89", "neither tagged nor abandoned");
+  assert.doesNotMatch(branches(fx), /release-check/, "the check branch is removed");
+  // The next run: merged but untagged → verified and tagged.
+  writeFileSync(fx.log, "");
+  const next = routine(fx, "run", { STUB_QUEUE: "true", STUB_CI: "none", STUB_MQ_CI: "true" });
+  assert.equal(next.code, 0, next.out);
+  assert.match(next.out, /v0\.4\.90 already merged/);
+  assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), git(fx.origin, "rev-parse", "main"));
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
 test("queue: in Actions an enqueue without the App's token is refused (a GITHUB_TOKEN enqueue starts no merge_group run)", () => {
   const fx = fixture();
-  const handoff = join(fx.dir, "handoff");
-  assert.equal(routine(fx, "run", { STUB_QUEUE: "true", OCTOPUSH_RELEASE_HANDOFF: handoff }).code, 0);
-  const [, head] = readFileSync(handoff, "utf8").split(" ");
-  const q = spawnSync(process.execPath, [join(fx.ws, "scripts/routines/merge-queue.mjs"), "--repo", SLUG, "enqueue", "42", head], {
-    encoding: "utf8", env: { ...process.env, PATH: `${fx.bin}:${process.env.PATH}`, STUB_LOG: fx.log, STUB_ORIGIN: fx.origin, STUB_BRANCH: "release/v0.4.90", GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "" },
-  });
+  const { head } = handedOver(fx);
+  const q = workflowEnqueue(fx, head, { OCTOPUSH_QUEUE_TOKEN: "" });
   assert.equal(q.status, 1);
   assert.match(q.stdout, /OCTOPUSH_QUEUE_TOKEN is not set/);
   assert.ok(!readFileSync(fx.log, "utf8").includes("enqueue "), "no mutation was sent");
   rmSync(fx.dir, { recursive: true, force: true });
 });
 
+test("queue: main moving after the hand-over keeps the release out of the queue (its notes would miss what landed)", () => {
+  const fx = fixture();
+  const { head } = handedOver(fx);
+  const seed = join(fx.dir, "seed");
+  git(seed, "pull", "--quiet", "origin", "main");
+  writeFileSync(join(seed, "late.txt"), "late"); git(seed, "add", "-A"); git(seed, "commit", "--quiet", "-m", "Merge pull request #9 from octo/late");
+  git(seed, "push", "--quiet", "origin", "main");
+  const q = workflowEnqueue(fx, head);
+  assert.equal(q.status, 1);
+  assert.match(q.stdout, /main moved: [0-9a-f]{7} is 1 commit\(s\) behind it/);
+  assert.ok(!readFileSync(fx.log, "utf8").includes("enqueue "));
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
 test("queue: outside Actions (no handoff) the run enqueues itself, pinned to the head CI passed on, and lands it", () => {
   const fx = fixture();
-  const r = routine(fx, "run", { STUB_QUEUE: "true" });
+  const r = routine(fx, "run", { STUB_QUEUE: "true", STUB_MQ_CI: "true" });
   assert.equal(r.code, 0, r.out);
   const head = git(fx.origin, "rev-parse", "main^2");
   const sent = enqueues(r);
@@ -608,21 +693,41 @@ test("queue: outside Actions (no handoff) the run enqueues itself, pinned to the
   assert.deepEqual(body.variables, { id: "PR_42", sha: head }, "expectedHeadOid is the tested head");
   assert.match(body.query, /expectedHeadOid: \$sha/);
   assert.ok(!r.calls.some((c) => /-X PUT/.test(c)), "never a direct merge");
+  assert.ok(r.calls.some((c) => /compare\/main\.\.\.[0-9a-f]{40}/.test(c)), "only while the head contains main");
   assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), git(fx.origin, "rev-parse", "main"));
   rmSync(fx.dir, { recursive: true, force: true });
 });
 
-test("queue: main moving while CI runs is no reason to cut again: the queue tests the PR on top of the new main", () => {
+test("queue: main moving while CI runs cuts the release again, so its notes list what landed", () => {
   const fx = fixture();
   moveMainOnCi(fx);
-  const r = routine(fx, "run", { STUB_QUEUE: "true" });
+  const r = routine(fx, "run", { STUB_QUEUE: "true", STUB_MQ_CI: "true" });
   assert.equal(r.code, 0, r.out);
-  assert.doesNotMatch(r.out, /cutting v0\.4\.90 again/);
-  assert.equal(r.calls.filter((c) => /-f title=chore: release/.test(c)).length, 1);
-  const merge = git(fx.origin, "rev-parse", "main");
-  assert.match(git(fx.origin, "log", "--format=%s", "main^1", "-1"), /Merge pull request #8 from octo\/landed-meanwhile-1/, "what landed meanwhile sits below the release merge");
-  assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), merge);
+  assert.match(r.out, /main moved to [0-9a-f]{40} while CI ran on [0-9a-f]{40} — cutting v0\.4\.90 again from it \(1 of 1\)/);
+  assert.match(git(fx.origin, "show", "main:whats-new/0.4.90/notes.md"), /Landed meanwhile/);
+  assert.equal(enqueues(r).length, 1, "enqueued once, after the second cut");
+  assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), git(fx.origin, "rev-parse", "main"));
   rmSync(fx.dir, { recursive: true, force: true });
+});
+
+test("queue: PRs already in the queue land first; the release waits for it to empty, then checks main", () => {
+  const fx = fixture();
+  writeFileSync(`${fx.log}.entries`, "77 78\n78\n");
+  const r = routine(fx, "run", { STUB_QUEUE: "true", STUB_MQ_CI: "true" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(readFileSync(`${fx.log}.entries`, "utf8"), "", "it looked until the queue was empty");
+  assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), git(fx.origin, "rev-parse", "main"));
+  // A queue that doesn't empty in time: no enqueue, the PR is closed, the next run starts over.
+  const stuck = fixture();
+  writeFileSync(`${stuck.log}.entries`, "77\n".repeat(50));
+  const s = routine(stuck, "run", { STUB_QUEUE: "true", OCTOPUSH_RELEASE_QUEUE_DRAIN: "0" });
+  assert.equal(s.code, 2, s.out);
+  assert.match(s.out, /main's merge queue didn't empty within 0 min/);
+  assert.match(s.out, /still holds #77/);
+  assert.equal(enqueues(s).length, 0);
+  assert.ok(s.calls.some((c) => /-X PATCH repos\/octo\/app\/pulls\/42 -f state=closed/.test(c)));
+  rmSync(fx.dir, { recursive: true, force: true });
+  rmSync(stuck.dir, { recursive: true, force: true });
 });
 
 test("queue: a PR that leaves the queue unmerged is not tagged; it is commented and closed", () => {
@@ -638,11 +743,11 @@ test("queue: a PR that leaves the queue unmerged is not tagged; it is commented 
 
 test("queue: a merged-but-untagged release is found by its release commit, whatever the queue's merge message", () => {
   const fx = fixture();
-  assert.equal(routine(fx, "run", { STUB_QUEUE: "true" }).code, 0);
+  assert.equal(routine(fx, "run", { STUB_QUEUE: "true", STUB_MQ_CI: "true" }).code, 0);
   assert.equal(git(fx.origin, "log", "-1", "--format=%s", "main"), "Merged by the queue");
   git(fx.origin, "tag", "-d", "v0.4.90"); git(fx.ws, "tag", "-d", "v0.4.90");
   writeFileSync(fx.log, "");
-  const r = routine(fx, "run", { STUB_QUEUE: "true" });
+  const r = routine(fx, "run", { STUB_QUEUE: "true", STUB_MQ_CI: "true" });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /v0\.4\.90 already merged/);
   assert.equal(git(fx.origin, "rev-parse", "v0.4.90^{commit}"), git(fx.origin, "rev-parse", "main"));
@@ -650,11 +755,13 @@ test("queue: a merged-but-untagged release is found by its release commit, whate
   rmSync(fx.dir, { recursive: true, force: true });
 });
 
-test("queue: rules that can't be read stop the run before anything is cut", () => {
-  const fx = fixture();
-  const r = routine(fx, "run", { STUB_QUEUE: "maybe" });
-  assert.equal(r.code, 2, r.out);
-  assert.match(r.out, /can't tell whether main has a merge queue/);
-  assert.ok(!r.calls.some((c) => /-f title=/.test(c)), "no PR opened");
-  rmSync(fx.dir, { recursive: true, force: true });
+test("queue: rules that can't be read, or a queue that doesn't require CI's checks, stop the run before anything is cut", () => {
+  for (const [rules, re] of [["maybe", /can't tell whether main has a merge queue/], ["partial", /doesn't require CI's checks/]]) {
+    const fx = fixture();
+    const r = routine(fx, "run", { STUB_QUEUE: rules });
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, re);
+    assert.ok(!r.calls.some((c) => /-f title=/.test(c)), "no PR opened");
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
 });

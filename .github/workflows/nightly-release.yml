@@ -32,8 +32,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The check waits up to 30 min for main's CI; the cut and the landing have
     # their own limits below, and the job leaves room after them for the
-    # clean-up step. (automerge.mjs RELEASE_PR_STALE_MS outlasts this.)
-    timeout-minutes: 320
+    # clean-up step: 30 + 180 + 135 + a few minutes, under GitHub's 360-minute
+    # cap. (gh.mjs RELEASE_PR_STALE_MS outlasts it.)
+    timeout-minutes: 355
     env:
       OCTOPUSH_DISPATCH: "1"
       OCTOPUSH_SKIP_CLIPS: "1"
@@ -72,8 +73,8 @@ jobs:
         # release PR (≤ 45 min, longer with starved re-runs), again after a
         # re-cut, and CI on the merge itself when main slipped in: a step
         # limit, so a run that overruns still gets the clean-up below. With a
-        # merge queue on main it stops once CI is green on the PR's head and
-        # hands the PR to the steps below.
+        # merge queue on main it stops once CI is green on a head that contains
+        # main (after the queue emptied) and hands the PR to the steps below.
         timeout-minutes: 180
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,7 +94,7 @@ jobs:
         # would wait for checks until the queue timed it out.
         id: queue-token
         if: steps.cut.outputs.pr != ''
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.OCTOPUSH_APP_ID }}
           private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
@@ -111,7 +112,9 @@ jobs:
           OCTOPUSH_QUEUE_TOKEN: ${{ steps.queue-token.outputs.token }}
           PR: ${{ steps.cut.outputs.pr }}
           PR_HEAD: ${{ steps.cut.outputs.head }}
-        run: node scripts/routines/merge-queue.mjs enqueue "$PR" "$PR_HEAD"
+        # --contains-main: main moving since the cut would put changes in the
+        # tag that the notes don't list; the run fails and the next one cuts again.
+        run: node scripts/routines/merge-queue.mjs enqueue "$PR" "$PR_HEAD" --contains-main
 
       - name: Revoke the queue token
         if: always() && steps.queue-token.outputs.token != ''
@@ -121,10 +124,14 @@ jobs:
 
       - name: Wait for the merge queue, then tag
         if: steps.enqueue.outcome == 'success'
-        # The queue's CI (a merge group) and its place in line; a step limit,
-        # so the clean-up below still runs.
-        timeout-minutes: 90
+        # The queue's CI (a merge group) and its place in line (≤ 80 min), then
+        # CI on the landed commit only if its merge group's run isn't there
+        # (≤ 45 min). The script stops itself within its budget, under the step
+        # limit, so it is never killed half way: what it can't verify in time
+        # stays merged and untagged, and the next run's resume tags it.
+        timeout-minutes: 135
         env:
+          OCTOPUSH_RELEASE_LAND_BUDGET: "7800"
           GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.cut.outputs.pr }}
           PR_HEAD: ${{ steps.cut.outputs.head }}

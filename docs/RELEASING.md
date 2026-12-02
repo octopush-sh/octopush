@@ -174,21 +174,30 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   ([`ROUTINES.md`](ROUTINES.md)), so `main` rarely moves in the first place.
 - **With a merge queue on `main`** ([`ROUTINES.md`](ROUTINES.md) "The merge
   queue"), the release PR merges through the queue instead of a direct merge.
-  The queue tests the PR on top of whatever `main` is by then, in a merge group,
-  and moves `main` to that tested commit, so the head no longer has to contain
-  `main` and nothing is cut again. Once CI is green on the head, `run` writes
+  The queue tests the PR on top of `main`, in a merge group, and moves `main` to
+  that tested commit, so the merge's tree check goes. The "main moved → cut
+  again" check stays: once CI is green on the head, `run` waits (≤ 30 min,
+  `OCTOPUSH_RELEASE_QUEUE_DRAIN`) for the queue to empty, letting PRs queued
+  before the release PR opened land, then cuts again if `main` moved, so
+  whatever lands below the release is in its notes. Then it writes
   `<pr> <head> <version>` to `OCTOPUSH_RELEASE_HANDOFF` and stops;
   `nightly-release.yml` mints the Octopush Cycle App's token, puts the PR in the
-  queue pinned to that head (`merge-queue.mjs enqueue`, `expectedHeadOid`),
-  revokes the token, and runs `release-beta.sh land <pr> <head> <version>`. That
-  waits for the merge (≤ 80 min, `OCTOPUSH_RELEASE_QUEUE_TIMEOUT`; its step has
-  90), then tags the commit the queue landed, once CI passed on it (the merge
-  group's run; otherwise CI runs on it as above). If the PR leaves the queue
-  unmerged (a red merge group, a check timeout, a removal), nothing is tagged
-  and the PR is commented on and closed. Off Actions (no handoff file), `run`
-  enqueues with your own `gh` login and lands it in the same call. A
-  merged-but-untagged release is found by its release commit (the merge's
-  second parent), whatever message the queue gave the merge.
+  queue pinned to that head (`merge-queue.mjs enqueue --contains-main`, which
+  refuses if `main` moved since; `expectedHeadOid`), revokes the token, and runs
+  `release-beta.sh land <pr> <head> <version>`. That waits for the merge (≤ 80
+  min, `OCTOPUSH_RELEASE_QUEUE_TIMEOUT`), then tags the commit the queue landed:
+  at once when its merge group's CI run passed (the push to `main` starts a
+  second run on the same commit, which may still be running), otherwise once CI
+  on that commit passes (as above, abandoned if red). Its whole budget
+  (`OCTOPUSH_RELEASE_LAND_BUDGET`, 130 min in Actions) sits under its step limit
+  (135 min): what it can't verify in time stays merged and untagged, and the
+  next run's resume verifies and tags it. If the PR leaves the queue unmerged (a
+  red merge group, a check timeout, a removal), nothing is tagged and the PR is
+  commented on and closed. Off Actions (no handoff file), `run` enqueues with
+  your own `gh` login and lands it in the same call. A merged-but-untagged
+  release is found by its release commit (the merge's second parent), whatever
+  message the queue gave the merge. A queue whose ruleset doesn't require CI's
+  four checks stops the run before anything is cut.
 - **A failed build's notes are not lost.** `--since` is the newest `v*` tag with
   a published GitHub release. Every collected version on `main`
   (`whats-new/X.Y.Z/`) after it that was never published — its tagged build
@@ -200,7 +209,7 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
 - On any failure it stops, leaves no tag behind, and comments on and closes the
   PR. Re-running is safe: an open PR is reused, and a release that merged but
   never got its tag is only tagged, once CI passed on that tree. The cut step
-  has its own time limit (180 min), and so has the queue's landing (90 min); a
+  has its own time limit (180 min), and so has the queue's landing (135 min); a
   later step of `nightly-release.yml` closes a release PR that a timed-out,
   cancelled or failed run left open (which also takes it out of the queue), so
   the auto-merge pause doesn't hold.

@@ -4,9 +4,14 @@
 // lane's auto-merge (automerge.mjs), the nightly release (release-beta.sh,
 // nightly-release.yml) and the PM's merges (pm-merge.yml) all go through it.
 //
-//   merge-queue.mjs [--repo o/r] mode               on | off; exit 2 when the rules can't be read
-//   merge-queue.mjs [--repo o/r] check <pr> <sha>   would an enqueue at <sha> be accepted? (reads only)
-//   merge-queue.mjs [--repo o/r] enqueue <pr> <sha> put the PR in main's queue at exactly <sha>
+//   merge-queue.mjs [--repo o/r] mode               on | off | incomplete; exit 2 when the rules can't be read
+//   merge-queue.mjs [--repo o/r] entries            the PRs in main's queue, one number per line
+//   merge-queue.mjs [--repo o/r] wait-empty [--timeout-sec N] [--poll-sec N]
+//                                                   until main's queue is empty; exit 1 if it isn't by then
+//   merge-queue.mjs [--repo o/r] check <pr> <sha>   would the PM's enqueue at <sha> be accepted? (reads only)
+//   merge-queue.mjs [--repo o/r] enqueue <pr> <sha> [--contains-main]
+//                                                   put the PR in main's queue at exactly <sha>
+//                                                   (--contains-main: only if <sha> contains main)
 //   merge-queue.mjs [--repo o/r] wait <pr> <sha> [--timeout-sec N] [--poll-sec N]
 //                                                   until it merges: prints the commit it landed as;
 //                                                   exit 1 when it left the queue unmerged, was
@@ -25,28 +30,46 @@
 // mutation carries expectedHeadOid=<sha>, so GitHub refuses it if the head
 // moved in between.
 import { pathToFileURL } from "node:url";
-import { makeGh, ghRunAs, APP_REPO, ciStatus, reportFatal } from "./gh.mjs";
+import { makeGh, ghRunAs, APP_REPO, ciStatus, reportFatal, openReleasePr } from "./gh.mjs";
 
 const SHA = /^[0-9a-f]{40}$/;
 const short = (s) => String(s ?? "?").slice(0, 7);
 
 /**
- * The merge queue's settings among `branch`'s active rules (REST, readable with
- * any token), `{}` when the rule carries none, or null when the branch has no
- * merge queue. Throws when the rules can't be read: callers decide what
- * "can't tell" means (the merge paths pause).
+ * The checks the queue must wait for: ci.yml's jobs that run on every pull
+ * request and merge group. A queue that requires fewer would merge a group
+ * without them (it waits only for required checks), so it doesn't count as on.
  */
-export function queueRule(gh, repo = APP_REPO, branch = "main") {
+export const REQUIRED_CHECKS = ["frontend", "backend", "repo-rules", "sandbox-end"];
+
+/**
+ * Main's merge queue from its active rules (REST, readable with any token):
+ * { mode: "on" } with a merge_queue rule and a required_status_checks rule
+ * naming every REQUIRED_CHECKS context; { mode: "incomplete", missing } with
+ * the queue but not those checks; { mode: "off" } without a queue. Throws when
+ * the rules can't be read: callers decide what "can't tell" means (the merge
+ * paths pause). A queue required through classic branch protection is not
+ * among these rules: docs/ROUTINES.md says to use a ruleset only.
+ */
+export function queueMode(gh, repo = APP_REPO, branch = "main") {
   const rules = gh.get(`repos/${repo}/rules/branches/${encodeURIComponent(branch)}`);
   if (!Array.isArray(rules)) throw new Error(`could not read the rules of ${repo}@${branch}`);
-  const rule = rules.find((r) => r?.type === "merge_queue");
-  return rule ? rule.parameters ?? {} : null;
+  if (!rules.some((r) => r?.type === "merge_queue")) return { mode: "off" };
+  const required = new Set(rules.filter((r) => r?.type === "required_status_checks")
+    .flatMap((r) => r.parameters?.required_status_checks ?? []).map((c) => c?.context));
+  const missing = REQUIRED_CHECKS.filter((c) => !required.has(c));
+  return missing.length ? { mode: "incomplete", missing } : { mode: "on" };
 }
+export const incompleteReason = (q) => `main's merge queue doesn't require ${q.missing.join(", ")} (its ruleset must require ${REQUIRED_CHECKS.join(", ")}), so a merge group could merge without them`;
 
 export const ENQUEUE = `mutation($id: ID!, $sha: GitObjectID!) {
   enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $sha }) {
     mergeQueueEntry { state position }
   }
+}`;
+
+export const DEQUEUE = `mutation($id: ID!) {
+  dequeuePullRequest(input: { id: $id }) { mergeQueueEntry { state } }
 }`;
 
 export const PR_STATE = `query($owner: String!, $name: String!, $n: Int!) {
@@ -55,6 +78,14 @@ export const PR_STATE = `query($owner: String!, $name: String!, $n: Int!) {
       state merged headRefOid
       mergeCommit { oid }
       mergeQueueEntry { state position }
+    }
+  }
+}`;
+
+export const QUEUE_ENTRIES = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    mergeQueue(branch: "main") {
+      entries(first: 100) { nodes { pullRequest { number } } }
     }
   }
 }`;
@@ -72,26 +103,45 @@ export function enqueueRefusals(pr, sha) {
   return r;
 }
 
+const ownerName = (repo) => { const [owner, name] = repo.split("/"); return { owner, name }; };
+
 /** The PR's queue state through GraphQL: { state, merged, headRefOid, mergeCommit, mergeQueueEntry }. */
 export function prState(gh, repo, n) {
-  const [owner, name] = repo.split("/");
-  const res = gh.graphql(PR_STATE, { owner, name, n: Number(n) });
+  const res = gh.graphql(PR_STATE, { ...ownerName(repo), n: Number(n) });
   const pr = res?.data?.repository?.pullRequest;
   if (!pr) throw new Error(`#${n} can't be read`);
   return pr;
 }
 
+/** The numbers of the PRs in main's queue, in order. Throws when it can't be read. */
+export function queueEntries(gh, repo) {
+  const repoNode = gh.graphql(QUEUE_ENTRIES, ownerName(repo))?.data?.repository;
+  if (!repoNode) throw new Error("main's merge queue can't be read");
+  return (repoNode.mergeQueue?.entries?.nodes ?? []).map((e) => e?.pullRequest?.number).filter(Number.isInteger);
+}
+
+/** Take a PR out of main's queue. No workflow run follows from it, so any write token will do. */
+export function dequeue(gh, nodeId) {
+  return gh.graphql(DEQUEUE, { id: nodeId });
+}
+
 /**
  * Put PR `n` in main's queue at exactly `sha`. `gh` reads; `queueGh` (the
  * App's token) sends the mutation. Already queued at that head counts as
- * queued (a retry must not fail on it). Returns { queued, state, position,
- * already } or { queued: false, why }. Throws when GitHub refuses the
- * mutation (its message says why).
+ * queued (a retry must not fail on it). With `containsMain`, only a head that
+ * already contains main is queued (the release: whatever lands below it must
+ * be in its notes). Returns { queued, state, position, already } or
+ * { queued: false, why }. Throws when GitHub refuses the mutation.
  */
-export function enqueue(gh, queueGh, repo, n, sha) {
+export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false } = {}) {
   const pr = gh.get(`repos/${repo}/pulls/${n}`);
   const why = enqueueRefusals(pr, sha);
   if (why.length) return { queued: false, why };
+  if (containsMain) {
+    let behind = null;
+    try { behind = gh.get(`repos/${repo}/compare/main...${sha}`)?.behind_by; } catch { behind = null; }
+    if (behind !== 0) return { queued: false, why: [Number.isInteger(behind) ? `main moved: ${short(sha)} is ${behind} commit(s) behind it` : "can't tell whether the head contains main"] };
+  }
   const now = prState(gh, repo, n);
   if (now.mergeQueueEntry && now.headRefOid === sha) return { queued: true, already: true, state: now.mergeQueueEntry.state, position: now.mergeQueueEntry.position };
   const res = queueGh.graphql(ENQUEUE, { id: pr.node_id, sha });
@@ -140,32 +190,54 @@ export function waitForMerge(gh, repo, n, sha, { timeoutSec = 5400, pollSec = 30
   }
 }
 
-/** The reads `check` makes before a token is minted: the PR, CI on that head, and main's queue. */
+/** Poll until main's queue is empty. Returns { empty: true } or { empty: false, why }. */
+export function waitForEmpty(gh, repo, { timeoutSec = 2700, pollSec = 30, sleep = sleepSec, now = () => Date.now() } = {}) {
+  const deadline = now() + timeoutSec * 1000;
+  for (;;) {
+    let left = null;
+    try { left = queueEntries(gh, repo); } catch { left = null; }
+    if (Array.isArray(left) && left.length === 0) return { empty: true };
+    if (now() >= deadline) return { empty: false, why: Array.isArray(left) ? `main's merge queue still holds ${left.map((n) => `#${n}`).join(", ")}` : "main's merge queue can't be read" };
+    sleep(pollSec);
+  }
+}
+
+/**
+ * The reads `check` makes before a token is minted (the PM's path): the PR,
+ * CI on that head, main's queue, and the release pause every merge path keeps
+ * (no merge while a release PR is open, except that release PR itself).
+ */
 export function checkRefusals(gh, repo, n, sha) {
   const why = enqueueRefusals(gh.get(`repos/${repo}/pulls/${n}`), sha);
   if (!why.length) {
     const ci = ciStatus(gh, repo, sha);
     if (ci !== "success") why.push(`CI is ${ci} on ${short(sha)}`);
   }
-  let rule;
-  try { rule = queueRule(gh, repo); } catch { rule = undefined; }
-  if (rule === undefined) why.push("can't tell whether main has a merge queue");
-  else if (rule === null) why.push("main has no merge queue: merge it directly (PUT …/pulls/<n>/merge with sha=<head>)");
+  let q;
+  try { q = queueMode(gh, repo); } catch { q = null; }
+  if (!q) why.push("can't tell whether main has a merge queue");
+  else if (q.mode === "off") why.push("main has no merge queue: merge it directly (PUT …/pulls/<n>/merge with sha=<head>)");
+  else if (q.mode === "incomplete") why.push(incompleteReason(q));
+  let release;
+  try { release = openReleasePr(gh, repo); } catch { release = "error"; }
+  if (release === "error") why.push("can't tell whether a release PR is open");
+  else if (release != null && release !== Number(n)) why.push(`release PR #${release} is open: merges wait until it lands, so the release ships what its notes list`);
   return why;
 }
 
 function parseArgs(argv) {
-  const opts = { repo: process.env.OCTOPUSH_ROUTINE_REPO || APP_REPO, timeoutSec: 5400, pollSec: 30 };
+  const opts = { repo: process.env.OCTOPUSH_ROUTINE_REPO || APP_REPO, timeoutSec: null, pollSec: 30, containsMain: false };
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--repo") opts.repo = argv[++i];
     else if (a === "--timeout-sec") opts.timeoutSec = Number(argv[++i]);
     else if (a === "--poll-sec") opts.pollSec = Number(argv[++i]);
+    else if (a === "--contains-main") opts.containsMain = true;
     else pos.push(a);
   }
   if (!/^[\w.-]+\/[\w.-]+$/.test(opts.repo ?? "")) throw new Error("--repo is owner/name");
-  if (!Number.isFinite(opts.timeoutSec) || opts.timeoutSec < 0 || !Number.isFinite(opts.pollSec) || opts.pollSec < 0) throw new Error("--timeout-sec and --poll-sec are seconds");
+  if ((opts.timeoutSec != null && (!Number.isFinite(opts.timeoutSec) || opts.timeoutSec < 0)) || !Number.isFinite(opts.pollSec) || opts.pollSec < 0) throw new Error("--timeout-sec and --poll-sec are seconds");
   return { opts, pos };
 }
 
@@ -175,15 +247,23 @@ function main(argv, env = process.env) {
   const gh = makeGh();
   if (cmd === "mode") {
     try {
-      console.log(queueRule(gh, opts.repo) ? "on" : "off");
+      const q = queueMode(gh, opts.repo);
+      if (q.mode === "incomplete") console.error(`merge-queue: ${incompleteReason(q)}`);
+      console.log(q.mode);
       return 0;
     } catch (e) {
       console.error(`merge-queue: can't tell whether main has a merge queue: ${String(e?.message ?? e).split("\n")[0]}`);
       return 2;
     }
   }
+  if (cmd === "entries") { for (const e of queueEntries(gh, opts.repo)) console.log(e); return 0; }
+  if (cmd === "wait-empty") {
+    const r = waitForEmpty(gh, opts.repo, { timeoutSec: opts.timeoutSec ?? 2700, pollSec: opts.pollSec });
+    if (!r.empty) { console.error(`merge-queue: ${r.why}`); return 1; }
+    return 0;
+  }
   if (!["check", "enqueue", "wait"].includes(cmd) || !/^[1-9]\d{0,6}$/.test(n ?? "") || !SHA.test(sha ?? "")) {
-    console.error("usage: merge-queue.mjs [--repo o/r] mode | check <pr> <sha> | enqueue <pr> <sha> | wait <pr> <sha> [--timeout-sec N] [--poll-sec N]");
+    console.error("usage: merge-queue.mjs [--repo o/r] mode | entries | wait-empty | check <pr> <sha> | enqueue <pr> <sha> [--contains-main] | wait <pr> <sha> [--timeout-sec N] [--poll-sec N]");
     return 64;
   }
   if (cmd === "check") {
@@ -198,12 +278,12 @@ function main(argv, env = process.env) {
       console.log(`not queued #${n}: OCTOPUSH_QUEUE_TOKEN is not set (the Octopush Cycle App's token; an enqueue with GITHUB_TOKEN would start no merge_group run)`);
       return 1;
     }
-    const r = enqueue(gh, token ? makeGh(ghRunAs(token)) : gh, opts.repo, n, sha);
+    const r = enqueue(gh, token ? makeGh(ghRunAs(token)) : gh, opts.repo, n, sha, { containsMain: opts.containsMain });
     if (!r.queued) { console.log(`not queued #${n}:\n${r.why.map((w) => `  - ${w}`).join("\n")}`); return 1; }
     console.log(`queued #${n} at ${short(sha)} in main's merge queue (${r.already ? "already there, " : ""}${r.state}, position ${r.position})`);
     return 0;
   }
-  const r = waitForMerge(gh, opts.repo, n, sha, { timeoutSec: opts.timeoutSec, pollSec: opts.pollSec });
+  const r = waitForMerge(gh, opts.repo, n, sha, { timeoutSec: opts.timeoutSec ?? 5400, pollSec: opts.pollSec });
   if (!r.merged) { console.error(`#${n} did not merge: ${r.why}`); return 1; }
   console.log(r.sha);
   return 0;
