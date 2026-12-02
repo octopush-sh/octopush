@@ -1,7 +1,7 @@
 /**
  * Run's one card (Atelier, refined, #1352, spec §3.11 / §4.2): the session
- * line in its head, the captioned panes in its body, and the empty state
- * when the workspace has no session.
+ * tabs in its head, the panes in its body (labelled in a split view only),
+ * and the empty state when the workspace has no session.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act, within } from "@testing-library/react";
@@ -67,14 +67,14 @@ describe("RunCard", () => {
     expect(card.className).not.toMatch(/\bborder-octo-border\b/);
   });
 
-  it("holds the session line in its 38px head, on the card's head ground, over the captioned panes", () => {
+  it("holds the session tabs in its 38px head, on the card's head ground, and names each session once", () => {
     seed(["a", "b"], ["a"]);
     render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
     const head = screen.getByTestId("run-card-head");
     expect(head.className).toContain("h-[38px]");
     expect(head.className).toContain("bg-octo-card-head");
     expect(head.className).toContain("border-octo-card-edge");
-    // The line, its cells, + and the layout button are all in the head.
+    // The tabs, + and the layout button are all in the head.
     const line = within(head).getByTestId("session-line");
     expect(line).toHaveAttribute("data-tour", "run-session-line");
     expect(within(head).getAllByRole("tab")).toHaveLength(2);
@@ -84,10 +84,22 @@ describe("RunCard", () => {
     // then the layout button.
     expect(within(head).getByTestId("session-ground").className).toContain("ml-auto");
     expect(within(head).getByTestId("session-ground").nextElementSibling).toBe(within(head).getByTestId("session-layout"));
-    // The pane's caption is under the head, inside the card.
-    const caption = screen.getByTestId("run-pane-caption-0");
-    expect(head.contains(caption)).toBe(false);
-    expect(screen.getByTestId("run-card").contains(caption)).toBe(true);
+    // A lone pane has no line of its own under the tabs: the name shows once,
+    // in its tab (owner feedback on v0.4.169).
+    expect(screen.queryByTestId("run-pane-caption-0")).toBeNull();
+    expect(screen.getAllByText("Label a")).toHaveLength(1);
+    expect(head.contains(screen.getByText("Label a"))).toBe(true);
+    // One "+": the strip's (the window bar has no New session any more).
+    expect(screen.getAllByRole("button", { name: "New session" })).toHaveLength(1);
+  });
+
+  it("labels each pane of a split view under the head, inside the card", () => {
+    seed(["a", "b"], ["a", "b"]);
+    render(<RunCard workspaceId={WS} onOpenSwitcher={noop} onOpenBeside={noop} />);
+    const head = screen.getByTestId("run-card-head");
+    const label = screen.getByTestId("run-pane-caption-0");
+    expect(head.contains(label)).toBe(false);
+    expect(screen.getByTestId("run-card").contains(label)).toBe(true);
   });
 
   it("keeps the pane dividers' grip above the terminal frames: no filled entrance on their ancestors", () => {
@@ -116,7 +128,7 @@ describe("RunCard", () => {
     expect(card.querySelector("textarea, input")).toBeNull();
   });
 
-  it("opens the switcher from the folded line's button", () => {
+  it("opens the switcher from the folded strip's button", () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(200);
     seed(["a", "b", "c", "d", "e", "f"], ["a"]);
     const onOpenSwitcher = vi.fn();

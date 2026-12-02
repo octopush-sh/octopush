@@ -163,40 +163,38 @@ describe("mission group: the folder signature", () => {
     expect(header("PR reviews").querySelector("svg")!.parentElement!.style.color).toBe("var(--color-octo-mute)");
   });
 
-  it("inks a pale tint's chevron and guide through the theme's solved mark ink", () => {
+  it("inks a pale tint's chevron through the theme's solved mark ink", () => {
     seed([{ ...FIXES, tint: "bone" }, { ...REVIEWS, tint: "smoke" }]);
     render(<Rail />);
     const ink = (name: string) => `var(--tint-mark-${name}, ${TINTS[name as "bone" | "smoke"].accent})`;
     expect(header("Vulnerability fixes").querySelector("svg")!.parentElement!.style.color).toBe(ink("bone"));
-    expect(within(groupEl(FIXES.id)).getByTestId("rail-group-guide").style.backgroundColor).toBe(ink("bone"));
     expect(header("PR reviews").querySelector("svg")!.parentElement!.style.color).toBe(ink("smoke"));
     // A mission's monogram keeps its own tint.
     expect(glyph("fix-parser")).toHaveStyle({ color: TINTS.verdigris.accent });
   });
 
-  it("indents the members beside a guide, and returns the next loose mission to the outer level", () => {
-    render(<Rail />);
+  it("indents the members by indent alone, card and all, and returns the next loose mission to the outer level", () => {
+    render(<Rail active="w-parser" />);
     const fixes = groupEl(FIXES.id);
     // Members sit inside the group, indented.
     for (const name of ["fix-parser", "fix-codec"]) {
       const row = rowOf(name);
       expect(fixes).toContainElement(row);
       expect(row).toHaveAttribute("data-rail-row", "member");
-      // The card keeps the loose rows' inset (its edge stays left of the
-      // guide); only its padding indents the content, 14px more.
-      expect(row.className).toMatch(/\bml-2\.5\b/);
-      expect(row.className).toMatch(/\bpl-6\b/);
+      // The card itself is indented 14px more than a loose row's, so the
+      // selected member is a nested card; its content keeps the loose rows'
+      // padding (owner feedback on v0.4.169).
+      expect(row.className).toMatch(/\bml-6\b/);
+      expect(row.className).toMatch(/\bpl-2\.5\b/);
+      expect(row.className).not.toMatch(/\bml-2\.5\b|\bpl-6\b/);
     }
-    // The guide belongs to the group and carries its tint; untinted, the strong border.
-    const guide = within(fixes).getByTestId("rail-group-guide");
-    expect(guide).toHaveStyle({ backgroundColor: TINTS.rouge.accent });
-    expect(guide.className).toMatch(/\bw-px\b/);
-    expect(guide.className).toMatch(/opacity-50/);
-    // Under the chevron's centre, which stands in the loose rows' monogram column.
-    expect(guide.className).toMatch(/left-\[30px\]/);
-    expect(within(groupEl(REVIEWS.id)).getByTestId("rail-group-guide").style.backgroundColor).toBe(
-      "var(--color-octo-border-strong)",
-    );
+    // No guide line runs beside the members, in any group: nothing crosses
+    // the selected member's card or its brass edge.
+    expect(document.querySelector('[data-testid="rail-group-guide"]')).toBeNull();
+    const active = rowOf("fix-parser");
+    const edge = active.querySelector<HTMLElement>(".bg-octo-brass")!;
+    expect(edge.style.left).toBe("4px");
+    expect(active.className).toContain("bg-octo-panel");
     // The loose mission that follows is outside every group, at the outer indent.
     const loose = rowOf("release-notes");
     expect(fixes).not.toContainElement(loose);
@@ -204,7 +202,7 @@ describe("mission group: the folder signature", () => {
     expect(loose).toHaveAttribute("data-rail-row", "loose");
     expect(loose.className).toMatch(/\bml-2\.5\b/);
     expect(loose.className).toMatch(/\bpl-2\.5\b/);
-    expect(loose.className).not.toMatch(/\bpl-6\b/);
+    expect(loose.className).not.toMatch(/\bml-6\b/);
   });
 
   it("places groups between the loose missions without reordering them", () => {
@@ -505,7 +503,7 @@ describe("mission group: the header menu", () => {
     expect(screen.getByRole("textbox", { name: "Group name" })).toHaveValue("PR reviews");
   });
 
-  it("Tint recolours the chevron and the guide, and keeps the menu open", () => {
+  it("Tint recolours the chevron, and keeps the menu open", () => {
     render(<Rail />);
     const menu = openMenu("PR reviews");
     expect(within(menu).getByRole("menuitemradio", { name: "No tint" })).toHaveAttribute("aria-checked", "true");
@@ -517,9 +515,6 @@ describe("mission group: the header menu", () => {
       "true",
     );
     expect(header("PR reviews").querySelector("svg")!.parentElement!).toHaveStyle({ color: TINTS.indigo.accent });
-    expect(within(groupEl(REVIEWS.id)).getByTestId("rail-group-guide")).toHaveStyle({
-      backgroundColor: TINTS.indigo.accent,
-    });
     // The member's monogram is untouched (untinted: mute ink).
     expect(glyph("review-billing").style.color).toBe("var(--color-octo-mute)");
 
@@ -696,7 +691,7 @@ describe("the beacon walks up to the fold that hides it", () => {
 });
 
 describe("mission group: the slim rail (44px)", () => {
-  it("keeps the guide beside the monograms and turns the header into a tinted chevron that folds", () => {
+  it("turns the header into a tinted chevron that folds, with air around the group and no guide", () => {
     render(<Rail collapsed />);
     const fixes = groupEl(FIXES.id);
     expect(fixes.className).toMatch(/\bmy-1\.5\b/); // 6px of air above and below
@@ -705,7 +700,7 @@ describe("mission group: the slim rail (44px)", () => {
     expect(chevron).toHaveAttribute("aria-expanded", "true");
     expect(chevron.querySelector("svg")!.parentElement!).toHaveStyle({ color: TINTS.rouge.accent });
     expect(chevron.querySelector("svg")).toHaveAttribute("width", "12");
-    expect(within(fixes).getByTestId("rail-group-guide")).toHaveStyle({ backgroundColor: TINTS.rouge.accent });
+    expect(within(fixes).queryByTestId("rail-group-guide")).toBeNull();
     expect(fixes).toContainElement(glyph("fix-parser"));
     expect(fixes).not.toContainElement(glyph("release-notes"));
 

@@ -4,7 +4,7 @@ import { NewProjectFlow } from "./components/NewProjectFlow";
 import { WorkspaceRail } from "./components/WorkspaceRail";
 import { PerfMonitorBar } from "./components/PerfMonitorBar";
 import { WindowBar, type ModeAction } from "./components/WindowBar";
-import { FileUp, MessageSquarePlus, Plus } from "lucide-react";
+import { FileUp, MessageSquarePlus } from "lucide-react";
 import { tourId } from "./lib/tour/ids";
 import { useScratchpadStore } from "./stores/scratchpadStore";
 import { usePerfStore } from "./stores/perfStore";
@@ -1536,9 +1536,9 @@ function App() {
   // band costs no extra IPC. The diff stat is only non-zero in review mode —
   // that is the only mode this component fetches `gitDiff` for — which is
   // also the only mode whose tail reads it.
-  // ⌘⌥K — the session switcher (Run mode). Opened from the session line too
-  // (its `+N` cell, or the one button a narrow band folds the cells into);
-  // "pair" is its Open beside mode (⌘D, a pane caption's menu, an empty seat).
+  // ⌘⌥K — the session switcher (Run mode). Opened from the session tabs too
+  // (their `+N` tab, or the one button a narrow card folds the tabs into);
+  // "pair" is its Open beside mode (⌘D, a session's menu, an empty seat).
   // "talk" is the same pairing, for Talk's seat.
   const [sessionSwitcher, setSessionSwitcher] = useState<"switch" | "pair" | "talk" | null>(null);
   // ⌘⌥K in Talk — the conversation switcher.
@@ -1620,8 +1620,8 @@ function App() {
 
   // The window bar's status tail (#1352). In Review it is a demotion ladder
   // rather than one truncating line, so a narrow slot sheds whole atoms
-  // instead of ending on "· …". Run's session line is not a tail any more: it
-  // heads the Run canvas, over the panes it switches.
+  // instead of ending on "· …". Run's session tabs are not a tail any more:
+  // they head the Run canvas, over the panes they switch.
   const reviewParts = useMemo(
     () => reviewTailParts(reviewChangedCount, reviewDiffStat, reviewCountPartial),
     [reviewChangedCount, reviewDiffStat, reviewCountPartial],
@@ -2579,30 +2579,22 @@ function App() {
   })();
 
   // The mode's one action on the window bar (#1352, spec §4.1). Review has
-  // none: Accept all stays in its own toolbar, next to the diff.
+  // none: Accept all stays in its own toolbar, next to the diff. Run has none
+  // either (owner feedback on v0.4.169): its "New session" repeated the `+`
+  // in the session tabs, which is the one way left.
   const modeAction: ModeAction | null = !activeWorkspace
     ? null
-    : activeMode === "run"
-      ? {
-          label: "New session",
-          title: "Open a new session",
-          icon: Plus,
-          tour: tourId("bar-new-session"),
-          onClick: () => {
-            if (activeWorkspaceId) createTerminal(activeWorkspaceId).catch(console.error);
-          },
-        }
-      : activeMode === "talk"
-        ? { label: "New chat", title: "Start a new conversation ⌘⌥N", icon: MessageSquarePlus, tour: tourId("bar-new-chat"), onClick: handleNewChat }
-        : activeMode === "direct"
-          ? {
-              label: "Import crew",
-              title: "Import a crew — a .octocrew.json file or pasted JSON. You review it before anything is saved.",
-              icon: FileUp,
-              tour: tourId("bar-import-crew"),
-              onClick: () => useCrewImportStore.getState().show(),
-            }
-          : null;
+    : activeMode === "talk"
+      ? { label: "New chat", title: "Start a new conversation ⌘⌥N", icon: MessageSquarePlus, tour: tourId("bar-new-chat"), onClick: handleNewChat }
+      : activeMode === "direct"
+        ? {
+            label: "Import crew",
+            title: "Import a crew — a .octocrew.json file or pasted JSON. You review it before anything is saved.",
+            icon: FileUp,
+            tour: tourId("bar-import-crew"),
+            onClick: () => useCrewImportStore.getState().show(),
+          }
+        : null;
 
   return (
     <div className="flex flex-col h-screen w-screen bg-octo-bg text-octo-ivory">
@@ -2737,7 +2729,7 @@ function App() {
               </ModeOverlay>
 
               {/* Run panel — one terminal card (#1352, spec §3.11): the
-                  session line in its head, the captioned slots the sessions'
+                  session tabs in its head, the slots the sessions'
                   panes are drawn over in its body. The panes themselves live
                   in the TerminalHost below, so they survive project switches,
                   new-project creation and a crash here. Switching session
@@ -3137,7 +3129,7 @@ function App() {
         ) : null;
       })()}
 
-      {/* Session switcher (⌘⌥K / the session line). Available with zero
+      {/* Session switcher (⌘⌥K / the session tabs). Available with zero
           sessions too — its last row opens one, which is exactly what an empty
           workspace needs. */}
       {sessionSwitcher && activeWorkspaceId && (

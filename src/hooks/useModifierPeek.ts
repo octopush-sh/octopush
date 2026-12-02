@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 /**
- * True while ⌥ is held — the moment the Run session line swaps its icons for
+ * True while ⌥ is held — the moment Run's session tabs swap their icons for
  * jump numbers. The hint arrives exactly when the hand is already on the
  * modifier, and window blur resets it so a Cmd-Tab away can't leave the line
  * stuck.
