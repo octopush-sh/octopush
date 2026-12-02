@@ -41,16 +41,17 @@ jobs:
       - run: npm test
 
   changes:
-    # Does this run need the macOS backend? Only a pull request or a merge group
-    # that changes something the Rust build or its tests read does
-    # (scripts/ci-changes.mjs lists those paths). Pushes to main and manual runs
-    # always run it, so every merge is still built and tested in full on main.
+    # Does this run need the macOS backend? Only a pull request into main or a
+    # merge group that changes something the Rust build or its tests read does
+    # (scripts/ci-changes.mjs lists those paths). Pushes to main, manual runs
+    # and pull requests into any other branch always run it, so every merge is
+    # still built and tested in full on main.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
     steps:
-      # Full history, without file contents: the PR's merge base must be
+      # Full history, without file contents: the merge base with main must be
       # reachable. Only the classifier itself is checked out.
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -64,27 +65,42 @@ jobs:
           node-version: 22
       - id: classify
         shell: bash
-        # The base commit's classifier runs, never the PR's own: a change can't
-        # decide its own skip (and one that edits the classifier runs the
-        # backend). Anything but an explicit `rust=false` runs the backend: a
-        # base without the classifier, a git error, an odd answer.
+        # The base commit's classifier runs, never the PR's own: a PR can't
+        # change how its own paths are classified (and one that edits the
+        # classifier runs the backend). This file is the PR's own copy on
+        # pull_request and merge_group, which is why it is on the list too.
+        # A PR into another branch (stacked) always runs the backend: push CI
+        # certifies only main, and that branch's classifier is the parent PR's.
+        # Anything but an explicit `rust=false` runs the backend: a base without
+        # the classifier, a git error, an odd answer.
         run: |
           set -uo pipefail
           rust=true
+          why="$GITHUB_EVENT_NAME: the backend always runs"
+          base=""
           case "$GITHUB_EVENT_NAME" in
-            pull_request) base="$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")" ;;
+            pull_request)
+              into="$(jq -r '.pull_request.base.ref // empty' "$GITHUB_EVENT_PATH")"
+              if [ -n "$into" ] && [ "$into" = "$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")" ]; then
+                base="$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")"
+              else
+                why="pull_request into ${into:-an unknown branch}, not the default branch: the backend always runs"
+              fi ;;
             merge_group) base="$(jq -r '.merge_group.base_sha // empty' "$GITHUB_EVENT_PATH")" ;;
-            *) base="" ; echo "$GITHUB_EVENT_NAME: the backend always runs" ;;
           esac
           if [ -n "$base" ]; then
             if git show "$base:scripts/ci-changes.mjs" > "$RUNNER_TEMP/ci-changes.mjs"; then
-              out="$(node "$RUNNER_TEMP/ci-changes.mjs")" && [ "$out" = "rust=false" ] && rust=false
+              out="$(node "$RUNNER_TEMP/ci-changes.mjs" 2> "$RUNNER_TEMP/ci-changes.why")" && [ "$out" = "rust=false" ] && rust=false
+              why="$(cat "$RUNNER_TEMP/ci-changes.why")"
             else
-              echo "no scripts/ci-changes.mjs at the base ($base): the backend runs"
+              why="no scripts/ci-changes.mjs at the base ($base): the backend runs"
             fi
           fi
+          # The deciding path is PR data: one line, no control characters or backticks.
+          why="$(printf '%s' "$why" | tr -d '\000-\037`' | head -c 400)"
+          echo "$why"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "backend: $([ "$rust" = true ] && echo runs || echo "skipped, no change the Rust build reads")" >> "$GITHUB_STEP_SUMMARY"
+          printf 'backend %s: `%s`\n' "$([ "$rust" = true ] && echo runs || echo skipped)" "$why" >> "$GITHUB_STEP_SUMMARY"
 
   backend:
     # Keychain, the seatbelt sandbox and PTY code are macOS-only.

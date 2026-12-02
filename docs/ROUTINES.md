@@ -51,25 +51,40 @@ and on an agent branch `review-next`.
 **When the backend runs.** A first job, `changes` (Linux, a few seconds), decides:
 
 - **Push to `main` and Run workflow: always.** Every merge is built and tested in full on `main`, so
-  a wrong skip earlier still turns `main` red ([When main is red](#when-main-is-red)). The builder
-  starts CI on its `agent/…` branches with Run workflow (its pushes start nothing), so agent PRs
-  always run the backend too.
-- **Pull request and merge group: only when a changed path is one the Rust build or its tests
-  read.** `scripts/ci-changes.mjs` holds the list: all of `src-tauri/`; any `Cargo.toml`,
-  `Cargo.lock`, `rust-toolchain*`, `clippy.toml` or `.cargo/` anywhere; `ci.yml` and the classifier
-  itself; and the files outside `src-tauri/` that Rust includes or reads (`src/styles.css`, a few
-  `src/lib/` JSON and TS files, `scripts/record-claude-fixtures.sh`). `scripts/ci-changes.test.mjs`
-  scans the crate for `include_str!`, `include_bytes!` and `CARGO_MANIFEST_DIR` joins, so a new one
-  fails CI until it is listed. Paths are compared without case, as the macOS runner's file system
-  compares them. A pull request is diffed from its merge base (`base...head`), a merge group from
-  its own base (`base_sha..head_sha`: the queue already tested what sits below it).
-- **Any doubt runs it.** The base commit's copy of the classifier runs, never the PR's, so a change
-  can't decide its own skip. The backend is skipped only when `changes` succeeded and answered
-  exactly `false`; a git error, a missing sha or a failed `changes` job runs it. A skipped job counts
-  as passed for a required check, which is why every doubt goes that way.
+  a wrong skip earlier still turns `main` red ([When main is red](#when-main-is-red)). The nightly
+  builder starts CI on its `agent/…` branches with Run workflow (its pushes start nothing), so the
+  PRs it builds always run the backend. An `agent/…` branch that someone else pushes (the PM, say)
+  gets `pull_request` runs, which follow the next rule.
+- **Pull request into `main`, and merge group: only when a changed path is one the Rust build or
+  its tests read.** `scripts/ci-changes.mjs` holds the list: all of `src-tauri/`; any
+  `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`, `clippy.toml`, `.clippy.toml`, `rustfmt.toml`,
+  `.rustfmt.toml`, `.gitattributes` (an `eol` or encoding rule rewrites what Rust reads) or
+  `.cargo/` anywhere; `ci.yml` and the classifier itself; and the files outside `src-tauri/` that
+  Rust includes or reads (`src/styles.css`, a few `src/lib/` JSON and TS files,
+  `scripts/record-claude-fixtures.sh`). `scripts/ci-changes.test.mjs` scans the crate: an
+  `include_str!` / `include_bytes!` (raw strings too) or a `Path::new(env!("CARGO_MANIFEST_DIR"))`
+  join outside `src-tauri/` fails CI until its file is listed, and any other use of
+  `CARGO_MANIFEST_DIR`, or a new string starting with `../` (cargo test runs in `src-tauri/`), fails
+  until it resolves or is added to the test's allowlist with its reason. Paths are compared as the
+  macOS runner's file system compares them (case, Unicode normalization, full case folding: `ß` is
+  `ss`). A pull request is diffed from its merge base with `main` (`base...head`); a merge group as
+  a whole, from its merge base with `main` (`origin/main...head_sha`), not only its last entry, so
+  the queue's grouping doesn't matter.
+- **Pull request into any other branch (a stacked PR): always.** Push CI certifies only `main`,
+  that branch's classifier belongs to the parent PR, and retargeting the PR to `main` later is an
+  `edited` event, which starts no new run.
+- **Any doubt runs it.** The backend is skipped only when `changes` succeeded and answered exactly
+  `false`; a git error, a missing sha or ref, an odd answer or a failed `changes` job runs it. A
+  skipped job counts as passed for a required check, which is why every doubt goes that way.
+- **What a PR can and can't change.** The classifier that runs is the base commit's copy, never the
+  PR's, so a PR can't change how its own paths are classified. But on `pull_request` and
+  `merge_group` GitHub runs the PR's own `ci.yml`, so a PR that edits `ci.yml` could change the job
+  itself: that is why `ci.yml` is on the list (its own run then includes the backend), why
+  `.github/` is a human-only area agents can't touch, and why such a PR is reviewed before it
+  merges. The push to `main` that follows the merge runs `main`'s `ci.yml` in full.
 
-A run that skipped the backend says nothing about Rust: the run shows `backend` as skipped, and its
-summary says why.
+A run that skipped the backend says nothing about Rust. The run shows `backend` as skipped, and its
+summary says why, with the path that decided (`backend runs: src-tauri/src/lib.rs (src-tauri/)`).
 
 ### Fix rounds
 
@@ -113,8 +128,11 @@ posting step shows in the comment and signs next to the verdict, for that commit
 
 ### When main is red
 
-When CI fails on `main` (a merge of two PRs that were each green, say), every PR that merges main
-goes red too, and no beta goes out (the release waits for a green main). So:
+When CI fails on `main` (a merge of two PRs that were each green, say), no beta goes out (the
+release waits for a green main), and every PR that merges main goes red too **if its CI runs the
+failing job**. A pull request or merge group that changes nothing Rust reads skips the backend
+([CI](#ci)), so it can be green while `main`'s Rust is red: its green says nothing about the
+failure. So:
 
 - **"Red"** is the newest verdict on main's first-parent line within 5 commits: a head whose CI is
   still running or never ran (a release merge) inherits its parent's, so red lasts until a newer
@@ -131,8 +149,11 @@ goes red too, and no beta goes out (the release waits for a green main). So:
 - **Red-CI fix rounds wait** while main's head is red (main is the likelier cause), except on the
   PR that closes the main-red issue. Review and conflict rounds go on.
 - **Auto-merge pauses** while main is red, except for a PR whose head already contains main's head
-  — its green CI then proves the fix, and merging it is how main turns green. A lookup that fails
-  (main's CI, the compare) counts as paused.
+  — its green CI then proves the fix, and merging it is how main turns green. That proof holds for
+  the builder's PRs, whose CI is dispatched and always runs the backend. A `pull_request` run that
+  skipped the backend proves nothing about a red backend: before merging such a PR by hand while
+  `main`'s backend is red, run CI on its branch (**Run workflow**, which always runs the backend).
+  A lookup that fails (main's CI, the compare) counts as paused.
 - **No deadlock.** If something lands on main meanwhile, the fix PR no longer contains main's head
   and would wait forever: while main is red, the PR that closes the main-red issue gets a
   "behind-main" round when it is behind main (the workflow merges main in; a round that is only

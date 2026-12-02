@@ -6,15 +6,21 @@
 //
 // - push (main), workflow_dispatch and any other event: always true. A push to
 //   main is the backstop: every merge runs the full backend there.
-// - pull_request: true when a file the PR changes (base...head, from the
-//   merge base) is one the Rust build or its tests read.
-// - merge_group: the same, for base_sha..head_sha (the group's own changes:
-//   the queue tested what sits below it, and drops the group if that fails).
+// - pull_request into the default branch: true when a file the PR changes
+//   (base...head, from the merge base) is one the Rust build or its tests
+//   read. Into any other branch (a stacked PR): always true. Push CI certifies
+//   only main, the base branch's copy of this file belongs to the parent PR,
+//   and retargeting the PR later is an `edited` event, which starts no run.
+// - merge_group: the same, for everything the group would add to its base
+//   branch (origin/<base_ref>...head_sha, from their merge base), not only
+//   the last entry's changes, whatever the queue's grouping.
 //
 // A false "skip" is the only real risk, so every doubt answers true: a git
-// error, a missing sha, an unknown event. ci.yml runs the base commit's copy
-// of this file, never the PR's, so a change can't decide its own skip; and
-// this file is on the list, so a PR that edits it runs the backend.
+// error, a missing sha or ref, an unknown event. ci.yml runs the base commit's
+// copy of this file, never the PR's, so a PR can't change how its own paths
+// are classified, and this file is on the list, so a PR that edits it runs the
+// backend. (The PR's own ci.yml does run on pull_request and merge_group:
+// that file is on the list too, and .github/ is a human-only area.)
 //
 // Imports only node: builtins, so ci.yml can run a copy outside the checkout.
 import { execFileSync } from "node:child_process";
@@ -24,9 +30,10 @@ import { fileURLToPath } from "node:url";
 /**
  * Paths the Rust build or its tests read, as repo-relative files or `dir/`
  * prefixes. Found by reading build.rs, tauri.conf.json, every include_str! /
- * include_bytes! and every CARGO_MANIFEST_DIR join; ci-changes.test.mjs scans
- * the crate again, so a new include outside src-tauri/ fails CI until it is
- * listed here.
+ * include_bytes! and every CARGO_MANIFEST_DIR join. ci-changes.test.mjs scans
+ * the crate again and fails on a read outside src-tauri/ that isn't listed
+ * here, and on any CARGO_MANIFEST_DIR use or `../` path it can't resolve
+ * unless it is on that test's allowlist with a reason.
  */
 export const BACKEND_PATHS = [
   // The crate: sources, Cargo.toml/.lock, build.rs, tauri.conf.json (which
@@ -55,21 +62,27 @@ export const BACKEND_PATHS = [
 /**
  * File and folder names that change a Cargo build wherever they sit: Cargo
  * reads `.cargo/config.toml` in every ancestor of the crate, and a root
- * manifest or toolchain file would take over the build.
+ * manifest or toolchain file would take over the build. A `.gitattributes`
+ * anywhere can rewrite, on the macOS checkout, the very files Rust reads (an
+ * `eol` or `working-tree-encoding` rule), so it counts too.
  */
 export const BACKEND_NAMES = [
   "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
   "clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml",
+  ".gitattributes",
 ];
 export const BACKEND_DIRS = [".cargo"];
 
 /**
- * Compared case-folded and NFKC-normalized: the backend runs on macOS, whose
- * file system ignores case, so `SRC-TAURI/src/lib.rs` (or a `ſ` for the `s`)
- * would land in src-tauri/ there. Folding more than the file system does only
- * runs the backend more often.
+ * A name as a case-insensitive APFS volume compares it, or wider: the backend
+ * runs on macOS, which matches names after Unicode normalization and full case
+ * folding (src-tauri/src/name_fold.rs), so `SRC-TAURI/src/lib.rs`, a `ſ` for
+ * an `s` or `styles.cß` would land on the files Rust reads. NFKC covers the
+ * long s, the Kelvin sign and the ligatures; the sharp s (ß, ẞ) folds to `ss`
+ * only under full folding, which toLowerCase doesn't do. Folding more than the
+ * file system does only runs the backend more often.
  */
-const fold = (p) => String(p).normalize("NFKC").toLowerCase();
+export const fold = (p) => String(p).normalize("NFKC").toLowerCase().replace(/\u00DF/g, "ss").normalize("NFKC");
 
 /** The reason `path` needs the backend, or null. */
 export function backendReason(path) {
@@ -95,42 +108,54 @@ export function classify(paths) {
 }
 
 const SHA = /^[0-9a-f]{40}$/;
+const BRANCH = /^[A-Za-z0-9._/-]+$/;
 
 /**
- * The decision for an event. `changed(from, to, mergeBase)` lists the paths
- * that differ (git, in the CLI); it may throw, which answers true.
+ * The decision for an event. `changed(from, to)` lists the paths that differ
+ * between `to` and its merge base with `from` (git, in the CLI); it may throw,
+ * which answers true.
  */
 export function decide(eventName, event, changed) {
-  let from, to, mergeBase;
+  let from, to;
+  const defaultBranch = event?.repository?.default_branch;
   if (eventName === "pull_request") {
+    const baseRef = event?.pull_request?.base?.ref;
+    if (!defaultBranch || baseRef !== defaultBranch) {
+      return { rust: true, reason: `pull_request into ${baseRef || "an unknown branch"}, not ${defaultBranch || "the default branch"}: the backend always runs` };
+    }
     from = event?.pull_request?.base?.sha;
     to = event?.pull_request?.head?.sha;
-    mergeBase = true;
+    if (!SHA.test(from ?? "") || !SHA.test(to ?? "")) return { rust: true, reason: "pull_request: no base or head sha in the event" };
   } else if (eventName === "merge_group") {
-    from = event?.merge_group?.base_sha;
+    const baseRef = String(event?.merge_group?.base_ref ?? "").replace(/^refs\/heads\//, "");
     to = event?.merge_group?.head_sha;
-    mergeBase = false;
+    if (!BRANCH.test(baseRef) || baseRef.includes("..") || !SHA.test(to ?? "")) return { rust: true, reason: "merge_group: no base branch or head sha in the event" };
+    // The whole group against its branch: base_sha is only the entry ahead.
+    from = `refs/remotes/origin/${baseRef}`;
   } else {
     return { rust: true, reason: `${eventName || "unknown event"}: the backend always runs` };
   }
-  if (!SHA.test(from ?? "") || !SHA.test(to ?? "")) return { rust: true, reason: `${eventName}: no base or head sha in the event` };
   try {
-    return classify(changed(from, to, mergeBase));
+    return classify(changed(from, to));
   } catch (e) {
     return { rust: true, reason: `${eventName}: could not list the changed paths (${String(e?.message ?? e).split("\n")[0]})` };
   }
 }
 
-/** Paths that differ between two commits, from git in `cwd`. */
+/** Paths that differ between `to` and its merge base with `from`, from git in `cwd`. */
 export function gitChanged(cwd) {
-  return (from, to, mergeBase) => {
-    // --no-renames lists both sides of a rename. -z keeps odd names unquoted.
-    const out = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", mergeBase ? `${from}...${to}` : `${from}..${to}`], {
+  return (from, to) => {
+    // --no-renames lists both sides of a rename (a move out of src-tauri/
+    // counts). -z keeps odd names unquoted (a quoted name would match nothing).
+    const out = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${from}...${to}`], {
       cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
     });
     return out.split("\0").filter(Boolean);
   };
 }
+
+/** One printable line for the run's summary: the reason, without control characters or backticks. */
+export const summaryLine = (reason) => String(reason).replace(/[\u0000-\u001f\u007f-\u009f`\u2028\u2029]/g, "?").slice(0, 300);
 
 function main() {
   const eventName = process.env.GITHUB_EVENT_NAME ?? "";
@@ -141,7 +166,7 @@ function main() {
     event = null;
   }
   const result = event ? decide(eventName, event, gitChanged(process.cwd())) : { rust: true, reason: "no event payload" };
-  process.stderr.write(`backend ${result.rust ? "runs" : "skipped"}: ${result.reason}\n`);
+  process.stderr.write(`backend ${result.rust ? "runs" : "skipped"}: ${summaryLine(result.reason)}\n`);
   process.stdout.write(`rust=${result.rust}\n`);
 }
 

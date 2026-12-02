@@ -7,14 +7,16 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKEND_PATHS, backendReason, classify, decide } from "./ci-changes.mjs";
+import { BACKEND_PATHS, backendReason, classify, decide, fold, summaryLine } from "./ci-changes.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(ROOT, "scripts", "ci-changes.mjs");
 const A = "a".repeat(40), B = "b".repeat(40);
+const REPO = { default_branch: "main" };
+const pr = (base, head, ref = "main") => ({ repository: REPO, pull_request: { base: { sha: base, ref }, head: { sha: head } } });
 
 test("frontend, docs and changesets alone skip the backend", () => {
-  const r = classify(["src/components/Rail.tsx", "src/stores/fleet.ts", "docs/FEATURES.md", "whats-new/unreleased/x.md", "package.json", "package-lock.json", ".github/workflows/nightly-build.yml", "scripts/routines/automerge.mjs", "src-tauri-notes.md"]);
+  const r = classify(["src/components/Rail.tsx", "src/stores/fleet.ts", "docs/FEATURES.md", "whats-new/unreleased/x.md", "package.json", "package-lock.json", ".github/workflows/nightly-build.yml", "scripts/routines/automerge.mjs", "src-tauri-notes.md", "docs/rustfmt.md"]);
   assert.equal(r.rust, false);
   assert.equal(classify([]).rust, false, "an empty diff changes nothing the backend reads");
 });
@@ -24,7 +26,9 @@ test("anything the Rust build or its tests read runs the backend", () => {
     "src-tauri/src/lib.rs", "src-tauri/Cargo.lock", "src-tauri/Cargo.toml", "src-tauri/build.rs", "src-tauri/tauri.conf.json",
     "src-tauri/capabilities/default.json", "src-tauri/icons/icon.icns", "src-tauri/templates/cli-tool.octotemplate.json",
     "src-tauri/tests/fixtures/codex/0.172.0/x.jsonl",
-    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", "clippy.toml",
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", "nested/.cargo/config",
+    "clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml", "deep/dir/rustfmt.toml",
+    ".gitattributes", "src/.gitattributes", "src-tauri/.gitattributes",
     ".github/workflows/ci.yml", "scripts/ci-changes.mjs",
     "src/lib/codexEffortLevels.json", "src/styles.css", "src/lib/needsYou.fixtures.json", "src/lib/genesis.ts",
     "scripts/record-claude-fixtures.sh", "dist/index.html",
@@ -34,10 +38,16 @@ test("anything the Rust build or its tests read runs the backend", () => {
   assert.match(r.reason, /src-tauri\/src\/theme\.rs/);
 });
 
-test("matching ignores case and folds look-alikes, as the macOS runner's file system does", () => {
-  for (const p of ["SRC-TAURI/src/lib.rs", "Src-Tauri/Cargo.toml", "src/Styles.CSS", "ſrc-tauri/src/lib.rs", ".Cargo/config.toml", "CARGO.LOCK", ".GitHub/Workflows/CI.yml"]) {
-    assert.ok(backendReason(p), p);
-  }
+test("matching folds names as the macOS runner's file system does: case, NFKC look-alikes and the sharp s", () => {
+  for (const p of [
+    "SRC-TAURI/src/lib.rs", "Src-Tauri/Cargo.toml", "src/Styles.CSS", "ſrc-tauri/src/lib.rs", ".Cargo/config.toml",
+    "CARGO.LOCK", ".GitHub/Workflows/CI.yml", ".GitAttributes",
+    "src/styles.c\u00DF", "src/STYLES.C\u1E9E", "\u017Fcripts/ci-changes.mjs", "src/lib/transientHalt.\uFB01xtures.json",
+    "sr\uFF43-tauri/src/lib.rs", ".git\uFB00".replace("\uFB00", "attributes"),
+  ]) assert.ok(backendReason(p), p);
+  assert.equal(fold("Stra\u00DFe"), fold("STRASSE"));
+  assert.equal(fold("\u1E9E"), "ss");
+  assert.equal(fold("tas\u212As"), "tasks");
 });
 
 test("push, manual runs and unknown events always run the backend; doubts answer true", () => {
@@ -46,65 +56,172 @@ test("push, manual runs and unknown events always run the backend; doubts answer
   assert.equal(decide("workflow_dispatch", {}, never).rust, true);
   assert.equal(decide("schedule", {}, never).rust, true);
   assert.equal(decide("", {}, never).rust, true);
-  assert.equal(decide("pull_request", { pull_request: { base: { sha: A }, head: { sha: "main" } } }, never).rust, true, "not a sha");
-  assert.equal(decide("merge_group", { merge_group: { base_sha: A } }, never).rust, true, "no head");
+  assert.equal(decide("pull_request", pr(A, "main"), never).rust, true, "not a sha");
+  assert.equal(decide("merge_group", { repository: REPO, merge_group: { base_ref: "refs/heads/main" } }, never).rust, true, "no head");
+  assert.equal(decide("merge_group", { repository: REPO, merge_group: { base_ref: "refs/heads/../x", head_sha: B } }, never).rust, true, "an odd branch");
   const boom = () => { throw new Error("fatal: bad revision"); };
-  const r = decide("pull_request", { pull_request: { base: { sha: A }, head: { sha: B } } }, boom);
+  const r = decide("pull_request", pr(A, B), boom);
   assert.equal(r.rust, true);
   assert.match(r.reason, /bad revision/);
 });
 
-test("a pull request is diffed from the merge base, a merge group from its base", () => {
-  const calls = [];
-  const changed = (...args) => { calls.push(args); return ["src/App.tsx"]; };
-  assert.equal(decide("pull_request", { pull_request: { base: { sha: A }, head: { sha: B } } }, changed).rust, false);
-  assert.equal(decide("merge_group", { merge_group: { base_sha: A, head_sha: B } }, changed).rust, false);
-  assert.deepEqual(calls, [[A, B, true], [A, B, false]]);
+test("a stacked PR (into a branch other than the default) always runs the backend, without a diff", () => {
+  const never = () => assert.fail("a stacked PR is never diffed");
+  const r = decide("pull_request", pr(A, B, "agent/parent"), never);
+  assert.equal(r.rust, true);
+  assert.match(r.reason, /into agent\/parent, not main/);
+  assert.equal(decide("pull_request", { pull_request: { base: { sha: A, ref: "main" }, head: { sha: B } } }, never).rust, true, "no default branch in the payload");
 });
 
-/** Every path outside src-tauri/ that the crate includes or reads through CARGO_MANIFEST_DIR. */
-function rustReadsOutsideCrate() {
-  const crate = join(ROOT, "src-tauri");
-  const found = new Map();
-  const walk = (dir) => {
+test("a pull request is diffed from its merge base with its base; a merge group as a whole against its branch", () => {
+  const calls = [];
+  const changed = (...args) => { calls.push(args); return ["src/App.tsx"]; };
+  assert.equal(decide("pull_request", pr(A, B), changed).rust, false);
+  assert.equal(decide("merge_group", { repository: REPO, merge_group: { base_sha: A, base_ref: "refs/heads/main", head_sha: B } }, changed).rust, false);
+  assert.deepEqual(calls, [[A, B], ["refs/remotes/origin/main", B]], "never base_sha, the entry ahead in the queue");
+});
+
+test("the summary line is one printable line", () => {
+  assert.equal(summaryLine("src-tauri/a`b\nc\u0007.rs (src-tauri/)"), "src-tauri/a?b?c?.rs (src-tauri/)");
+  assert.equal(summaryLine("x".repeat(400)).length, 300);
+});
+
+// ── The crate scan: every read outside src-tauri/ is listed, and nothing escapes it ──
+
+/**
+ * Reads the scan can't resolve, each with why it is safe. A new
+ * CARGO_MANIFEST_DIR use or `../` path in the crate fails the test below
+ * until it resolves to a listed path or is added here with its reason.
+ */
+const MANIFEST_DIR_ALLOWED = [
+  { file: "build.rs", has: 'PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")', why: "the build script stages the sidecar binaries inside src-tauri/ (it writes there and reads target/)" },
+  { file: "src/test_support.rs", has: '.join("target").join("debug").join(name)', why: "the built sidecar binaries under src-tauri/target/" },
+  { file: "src/test_support.rs", has: 'Rejected: [{}]",\n        env!("CARGO_MANIFEST_DIR"),', why: "only printed in a panic message" },
+  { file: "src/connection.rs", has: '.join("tests/fixtures").join(rel)', why: "fixture(rel): every caller passes a literal name under src-tauri/tests/fixtures/" },
+  { file: "src/tests.rs", has: '.join("tests/fixtures/sync-api").join(name)', why: "fixture(name): callers pass literal names under src-tauri/tests/fixtures/sync-api/" },
+];
+/**
+ * String literals that start with `../` (or `./../`), per file: in these
+ * files every one is a path inside a temporary directory or a fake repo that
+ * a test builds (path-escape, symlink and worktree checks), never a file of
+ * this repo. cargo test runs in src-tauri/, so a real `../` read would reach
+ * outside the crate: a new one fails the test until it is classified.
+ */
+const DOTDOT_ALLOWED = {
+  "src/chat_attachments.rs": 1, "src/chat_engine.rs": 2, "src/claude_hooks.rs": 2, "src/codex_trust.rs": 1,
+  "src/orchestrator/first_build/tests.rs": 6, "src/permissions.rs": 4, "src/project_template.rs": 3,
+  "src/run_recipe/grammar.rs": 2, "src/talk_guard.rs": 6, "src/talk_procs.rs": 1, "src/talk_shell.rs": 1,
+  "src/tests.rs": 14, "src/worktree_share.rs": 2,
+};
+
+/** A Rust source's comments, strings (normal, byte, raw) and char literals, in order. */
+const TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|b?r(#*)"([\s\S]*?)"\1|b?"((?:[^"\\]|\\[\s\S])*)"|'(?:[^'\\\n]|\\[^\n]{1,10})'/g;
+
+/** Every path the crate reads outside src-tauri/, and every use it can't resolve. */
+export function scanCrate(crateDir) {
+  const reads = new Map(), unresolved = [], dotdot = {};
+  const walk = (dir, top) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
-      if (e.name === "target" || e.name === "gen") continue;
+      if (top && (e.name === "target" || e.name === "gen")) continue; // Cargo's output and tauri's generated schemas, at the crate's top only
       const p = join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.name.endsWith(".rs")) {
-        const text = readFileSync(p, "utf8");
-        const add = (base, rel) => {
-          const repoRel = relative(ROOT, join(base, rel)).split(sep).join(posix.sep);
-          if (!repoRel.startsWith("src-tauri/")) found.set(repoRel, relative(ROOT, p));
-        };
-        // include_str!/include_bytes!/include! resolve against the file's own folder.
-        for (const m of text.matchAll(/\binclude(?:_str|_bytes)?!\s*\(\s*"([^"]+)"/g)) add(dirname(p), m[1]);
-        // Path::new(env!("CARGO_MANIFEST_DIR")).join("…"), on one line or several.
-        for (const m of text.matchAll(/env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)?\s*\.join\(\s*"([^"]+)"/g)) add(crate, m[1]);
-        // concat!(env!("CARGO_MANIFEST_DIR"), "/…")
-        for (const m of text.matchAll(/concat!\(\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"\/?([^"]+)"/g)) add(crate, m[1]);
-      }
+      if (e.isDirectory()) walk(p, false);
+      else if (e.name.endsWith(".rs")) scanFile(p);
     }
   };
-  walk(crate);
-  return found;
+  const scanFile = (file) => {
+    const rel = relative(crateDir, file).split(sep).join(posix.sep);
+    const text = readFileSync(file, "utf8");
+    // Comments out (same length, newlines kept), strings kept as they are.
+    const strings = [];
+    const code = text.replace(TOKEN, (m, hashes, raw, plain, offset) => {
+      if (m.startsWith("//") || m.startsWith("/*")) return m.replace(/[^\n]/g, " ");
+      if (m.startsWith("'")) return m;
+      strings.push({ at: offset, end: offset + m.length, value: raw ?? plain });
+      return m;
+    });
+    const used = new Set();
+    const add = (base, lit, at) => {
+      const repoRel = relative(join(crateDir, ".."), join(base, lit)).split(sep).join(posix.sep);
+      if (!repoRel.startsWith("src-tauri/")) reads.set(repoRel, `src-tauri/${rel}`);
+      used.add(at);
+    };
+    const stringAt = (i) => strings.find((s) => s.at === i);
+    const skipWs = (i) => { while (/\s/.test(code[i] ?? "")) i++; return i; };
+    // include!/include_str!/include_bytes!: a literal (raw too) resolves against the file's folder.
+    for (const m of code.matchAll(/\binclude(?:_str|_bytes)?!\s*\(/g)) {
+      const i = skipWs(m.index + m[0].length);
+      const s = stringAt(i) ?? stringAt(i - 1); // b"…"/r"…" start one char later than the quote
+      if (s) { add(dirname(file), s.value, s.at); continue; }
+      const c = /^concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"([^"]*)"\s*\)/.exec(code.slice(i));
+      if (c) { add(crateDir, c[1].replace(/^\//, ""), stringAt(i + c[0].lastIndexOf(`"${c[1]}"`))?.at); continue; }
+      unresolved.push({ file: rel, what: code.slice(m.index, m.index + 80) });
+    }
+    // CARGO_MANIFEST_DIR: only Path::new(env!(..)).join("lit")[.join("lit")…] resolves.
+    for (const m of code.matchAll(/CARGO_MANIFEST_DIR/g)) {
+      if (strings.some((s) => s.at < m.index - 1 && m.index < s.end - 1 && s.value !== "CARGO_MANIFEST_DIR")) continue; // inside other text
+      const before = code.slice(Math.max(0, m.index - 80), m.index);
+      if (/concat!\s*\(\s*env!\s*\(\s*"$/.test(before) && /\binclude(?:_str|_bytes)?!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"$/.test(before)) continue; // resolved above
+      const head = /(?:std::path::)?(?:Path::new|PathBuf::from)\(\s*env!\(\s*"$/.exec(before);
+      const after = code.slice(m.index + "CARGO_MANIFEST_DIR".length);
+      const chain = head && /^"\s*\)\s*\)((?:\s*\.join\(\s*"[^"]*"\s*\))+)(?!\s*\.join\()/.exec(after);
+      if (chain) {
+        const lits = [...chain[1].matchAll(/"([^"]*)"/g)];
+        const offset = m.index + "CARGO_MANIFEST_DIR".length + chain[0].indexOf(chain[1]);
+        lits.forEach((l, k) => { const at = offset + chain[1].indexOf(`"${l[1]}"`, k ? chain[1].indexOf(`"${lits[k - 1][1]}"`) + 1 : 0); used.add(at); });
+        add(crateDir, posix.join(...lits.map((l) => l[1])), -1);
+        continue;
+      }
+      const around = code.slice(Math.max(0, m.index - 60), m.index + 120);
+      const flat = (t) => t.replace(/\s+/g, "");
+      if (MANIFEST_DIR_ALLOWED.some((a) => a.file === rel && flat(around).includes(flat(a.has)))) continue;
+      unresolved.push({ file: rel, what: around.trim().split("\n").slice(0, 3).join(" ") });
+    }
+    // `../` paths: a cwd-relative read from src-tauri/ would leave the crate.
+    for (const s of strings) if (!used.has(s.at) && /^(\.\/)?\.\.\//.test(s.value)) dotdot[rel] = (dotdot[rel] ?? 0) + 1;
+  };
+  walk(crateDir, true);
+  return { reads, unresolved, dotdot };
 }
 
-test("every file the crate reads from outside src-tauri/ is on the list (a new include fails here)", () => {
-  const found = rustReadsOutsideCrate();
+test("every file the crate reads from outside src-tauri/ is on the list, and nothing it can't resolve goes unexplained", () => {
+  const { reads, unresolved, dotdot } = scanCrate(join(ROOT, "src-tauri"));
   // The scan must see the reads this list was built from, or it proves nothing.
-  for (const known of ["src/styles.css", "src/lib/codexEffortLevels.json", "scripts/record-claude-fixtures.sh"]) assert.ok(found.has(known), `scan finds ${known}`);
-  for (const [path, from] of found) {
+  for (const known of ["src/styles.css", "src/lib/codexEffortLevels.json", "scripts/record-claude-fixtures.sh", "src/lib/genesis.ts"]) assert.ok(reads.has(known), `scan finds ${known}`);
+  for (const [path, from] of reads) {
     assert.ok(existsSync(join(ROOT, path)), `${path} (read by ${from}) exists`);
     assert.ok(backendReason(path), `${path}, read by ${from}, must be in BACKEND_PATHS (scripts/ci-changes.mjs)`);
   }
+  assert.deepEqual(unresolved, [], "a CARGO_MANIFEST_DIR use or include the scan can't resolve: make it Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"…\"), or add it to MANIFEST_DIR_ALLOWED with why");
+  assert.deepEqual(dotdot, DOTDOT_ALLOWED, "a new `../` path in the crate: if a test reads a repo file through it, list that file in BACKEND_PATHS; else update DOTDOT_ALLOWED");
+});
+
+test("the crate scan catches the reads it once missed", () => {
+  const crate = mkdtempSync(join(tmpdir(), "crate-"));
+  const rs = (rel, text) => { mkdirSync(dirname(join(crate, rel)), { recursive: true }); writeFileSync(join(crate, rel), text); };
+  rs("src/a.rs", `const A: &str = include_str!(r"../../src/raw.json");\nconst B: &[u8] = include_bytes!(r#"../../src/rawhash.bin"#);\n`);
+  rs("src/b.rs", `fn f() { let p = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("src/x"); }\n`);
+  rs("src/c.rs", `fn f() { let p = format!("{}/../src/y", env!("CARGO_MANIFEST_DIR")); }\n`);
+  rs("src/d.rs", `fn f() { let d = std::env::var("CARGO_MANIFEST_DIR").unwrap(); }\n`);
+  rs("src/e.rs", `const FIX: &str = "../src/z.json";\nfn f() { std::fs::read_to_string(FIX).unwrap(); }\n`);
+  rs("src/nested/target/f.rs", `const C: &str = include_str!("../../../../src/deep.json");\n`);
+  rs("src/g.rs", `// include_str!("../../not/read.json") in a comment\nconst S: &str = "a \\"CARGO_MANIFEST_DIR\\" in text";\n`);
+  rs("src/h.rs", `fn f() { Path::new(env!("CARGO_MANIFEST_DIR"))\n    .join("../scripts/run.sh"); }\n`);
+  const { reads, unresolved, dotdot } = scanCrate(crate);
+  const repo = (p) => posix.join(posix.basename(dirname(crate)) === "" ? "" : "", p);
+  void repo;
+  const found = [...reads.keys()].map((k) => k.replace(/^.*?(src|scripts)\//, "$1/"));
+  for (const p of ["src/raw.json", "src/rawhash.bin", "src/deep.json", "scripts/run.sh"]) assert.ok(found.includes(p), `raw strings, nested target/ dirs and multi-line joins: ${p}`);
+  assert.ok(!found.includes("not/read.json"), "comments are not reads");
+  assert.deepEqual(unresolved.map((u) => u.file).sort(), ["src/b.rs", "src/c.rs", "src/d.rs"], ".parent(), format! and std::env::var can't be resolved");
+  assert.deepEqual(dotdot, { "src/e.rs": 1 }, "a `../` constant read later");
 });
 
 test("every listed file exists (a typo would never match)", () => {
   for (const p of BACKEND_PATHS) if (!p.endsWith("/")) assert.ok(existsSync(join(ROOT, p)), p);
 });
 
-test("the CLI diffs real commits, from a copy outside the checkout, and prints one rust= line", () => {
+/** A throwaway repo with `main`, and the CLI run from a copy outside the checkout, as ci.yml does. */
+function cliRepo() {
   const dir = mkdtempSync(join(tmpdir(), "ci-changes-"));
   const repo = join(dir, "repo");
   mkdirSync(repo);
@@ -112,17 +229,8 @@ test("the CLI diffs real commits, from a copy outside the checkout, and prints o
   const git = (...a) => execFileSync("git", a, { cwd: repo, encoding: "utf8", env }).trim();
   const write = (p, s) => { mkdirSync(dirname(join(repo, p)), { recursive: true }); writeFileSync(join(repo, p), s); };
   git("init", "-q", "-b", "main");
-  write("src/App.tsx", "a\n"); write("src-tauri/src/lib.rs", "a\n");
+  write("src/App.tsx", "a\n"); write("src-tauri/src/lib.rs", "a\n".repeat(20)); write("docs/a.md", "a\n");
   git("add", "."); git("commit", "-qm", "base");
-  const base = git("rev-parse", "HEAD");
-  git("checkout", "-qb", "ui"); write("src/App.tsx", "b\n"); git("commit", "-qam", "ui");
-  const ui = git("rev-parse", "HEAD");
-  git("checkout", "-q", "main"); git("checkout", "-qb", "rs"); git("mv", "src-tauri/src/lib.rs", "src-tauri/src/core.rs"); git("commit", "-qm", "rs");
-  const rs = git("rev-parse", "HEAD");
-  // main moves on with a Rust change: a PR from the old base must not inherit it.
-  git("checkout", "-q", "main"); write("src-tauri/src/lib.rs", "main\n"); git("commit", "-qam", "main moves");
-  const main = git("rev-parse", "HEAD");
-
   const copy = join(dir, "elsewhere", "ci-changes.mjs");
   mkdirSync(dirname(copy));
   copyFileSync(SCRIPT, copy);
@@ -133,16 +241,52 @@ test("the CLI diffs real commits, from a copy outside the checkout, and prints o
     assert.equal(r.status, 0, r.stderr);
     return r.stdout;
   };
-  const pr = (b, h) => ({ pull_request: { base: { sha: b }, head: { sha: h } } });
+  const branch = (name, fn) => { git("checkout", "-q", "main"); git("checkout", "-qb", name); fn(); git("add", "-A"); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
+  return { dir, git, write, run, branch, copy, env, repo };
+}
+
+test("the CLI diffs real commits, from a copy outside the checkout, and prints one rust= line", () => {
+  const { git, write, run, branch, dir, copy, env, repo } = cliRepo();
+  const base = git("rev-parse", "HEAD");
+  const ui = branch("ui", () => write("src/App.tsx", "b\n"));
+  const rs = branch("rs", () => git("mv", "src-tauri/src/lib.rs", "src-tauri/src/core.rs"));
+  // A move out of src-tauri/: with rename detection, --name-only would list only docs/.
+  const out = branch("out", () => git("mv", "src-tauri/src/lib.rs", "docs/lib.rs"));
+  // A name git would quote without -z.
+  const odd = branch("odd", () => write("src-tauri/src/\u00FCn\u00EF.rs", "x\n"));
+  git("checkout", "-q", "main"); write("src-tauri/src/lib.rs", "main\n".repeat(20)); git("commit", "-qam", "main moves");
+  const main = git("rev-parse", "HEAD");
+  // The ref a merge group is diffed against, as actions/checkout leaves it.
+  git("update-ref", "refs/remotes/origin/main", main);
+  assert.equal(git("diff", "--name-only", `${main}...${out}`), "docs/lib.rs", "git alone would see only the new side");
+
   assert.equal(run("pull_request", pr(main, ui)), "rust=false\n", "only the PR's own changes count, from the merge base");
   assert.equal(run("pull_request", pr(main, rs)), "rust=true\n", "a rename inside src-tauri/");
-  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: ui } }), "rust=false\n");
-  assert.equal(run("merge_group", { merge_group: { base_sha: ui, head_sha: main } }), "rust=true\n", "two dots: everything between base and head");
+  assert.equal(run("pull_request", pr(main, out)), "rust=true\n", "a move out of src-tauri/ (--no-renames)");
+  assert.equal(run("pull_request", pr(main, odd)), "rust=true\n", "a name git quotes (-z)");
+  assert.equal(run("pull_request", pr(main, ui, "rs")), "rust=true\n", "stacked: into another branch");
   assert.equal(run("pull_request", pr(main, "c".repeat(40))), "rust=true\n", "an unknown commit");
+  // A merge group whose entry ahead touched Rust: the group as a whole counts, not just the last entry.
+  git("checkout", "-q", "-b", "group", main); git("merge", "-q", "--no-ff", "--no-edit", rs); const ahead = git("rev-parse", "HEAD");
+  git("merge", "-q", "--no-ff", "--no-edit", ui); const group = git("rev-parse", "HEAD");
+  const mg = (baseSha, head) => ({ repository: REPO, merge_group: { base_sha: baseSha, base_ref: "refs/heads/main", head_sha: head } });
+  assert.equal(run("merge_group", mg(ahead, group)), "rust=true\n", "base_sha..head_sha alone would say false");
+  git("checkout", "-q", "-b", "uionly", main); git("merge", "-q", "--no-ff", "--no-edit", ui);
+  assert.equal(run("merge_group", mg(main, git("rev-parse", "HEAD"))), "rust=false\n");
   assert.equal(run("push", {}), "rust=true\n");
   const r = spawnSync(process.execPath, [copy], { cwd: repo, encoding: "utf8", env: { ...env, GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: join(dir, "missing.json") } });
   assert.equal(r.stdout, "rust=true\n", "no event payload");
+  void base;
 });
+
+/** ci.yml's `changes` job: its classify step's script, run as the runner would. */
+function classifyStep(ci) {
+  const i = ci.indexOf("      - id: classify\n");
+  const block = ci.slice(i, ci.indexOf("\n\n", i));
+  const lines = block.split("\n");
+  const start = lines.findIndex((l) => l.trim() === "run: |");
+  return lines.slice(start + 1).map((l) => l.slice(10)).join("\n");
+}
 
 test("ci.yml: backend is skipped only on an explicit false from the base's classifier", () => {
   const ci = readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
@@ -160,10 +304,40 @@ test("ci.yml: backend is skipped only on an explicit false from the base's class
   assert.match(backend, /\n    if: \$\{\{ !cancelled\(\) && !\(needs\.changes\.result == 'success' && needs\.changes\.outputs\.rust == 'false'\) \}\}\n/,
     "a failed or odd classifier runs the backend");
   const changes = live(job("changes"));
-  assert.match(changes, /git show "\$base:scripts\/ci-changes\.mjs" > "\$RUNNER_TEMP\/ci-changes\.mjs"/, "the base's copy, never the PR's");
-  assert.doesNotMatch(changes, /node scripts\/ci-changes\.mjs/);
-  assert.match(changes, /\[ "\$out" = "rust=false" \] && rust=false/);
-  assert.match(changes, /echo "rust=\$rust" >> "\$GITHUB_OUTPUT"/);
   assert.match(changes, /fetch-depth: 0/, "the merge base is reachable");
   assert.doesNotMatch(changes, /\$\{\{\s*github\.event\./, "event fields reach the script through the payload file, not the shell");
+});
+
+test("ci.yml: the classify step reads the BASE's classifier, skips stacked PRs, and writes the reason to the summary", () => {
+  const ci = readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
+  const script = classifyStep(ci);
+  // Run the step for real against a repo whose base and head carry different classifiers.
+  const { git, write, dir, repo, env } = cliRepo();
+  mkdirSync(join(repo, "scripts"), { recursive: true });
+  // The base's classifier says false; a head that rewrites it to say false for Rust must not be the one run.
+  write("scripts/ci-changes.mjs", 'process.stderr.write("base copy\\n"); process.stdout.write("rust=false\\n");\n');
+  git("add", "-A"); git("commit", "-qm", "base classifier"); const base = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "head");
+  write("scripts/ci-changes.mjs", 'process.stderr.write("head copy\\n"); process.stdout.write("rust=bogus\\n");\n');
+  git("add", "-A"); git("commit", "-qm", "head classifier"); const head = git("rev-parse", "HEAD");
+  const step = (eventName, payload) => {
+    const ev = join(dir, `ev-${Math.random()}.json`), out = join(dir, `out-${Math.random()}`), sum = join(dir, `sum-${Math.random()}`);
+    writeFileSync(ev, JSON.stringify(payload)); writeFileSync(out, ""); writeFileSync(sum, "");
+    const r = spawnSync("bash", ["-e", "-c", script], { cwd: repo, encoding: "utf8", env: { ...env, GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: ev, GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: sum, RUNNER_TEMP: dir } });
+    assert.equal(r.status, 0, r.stderr);
+    return { out: readFileSync(out, "utf8"), sum: readFileSync(sum, "utf8"), log: r.stdout };
+  };
+  const p = step("pull_request", pr(base, head));
+  assert.equal(p.out, "rust=false\n", "the base's copy answered (the head's would have said rust=bogus → true)");
+  assert.match(p.sum, /^backend skipped: `base copy`\n$/);
+  const g = step("merge_group", { repository: REPO, merge_group: { base_sha: base, base_ref: "refs/heads/main", head_sha: head } });
+  assert.equal(g.out, "rust=false\n", "merge_group: the copy at base_sha");
+  const stacked = step("pull_request", pr(base, head, "agent/parent"));
+  assert.equal(stacked.out, "rust=true\n");
+  assert.match(stacked.sum, /backend runs: `pull_request into agent\/parent, not the default branch: the backend always runs`/);
+  const push = step("push", {});
+  assert.equal(push.out, "rust=true\n");
+  const before = step("pull_request", pr(git("rev-list", "--max-parents=0", "HEAD"), head));
+  assert.equal(before.out, "rust=true\n", "a base without the classifier");
+  assert.match(before.sum, /no scripts\/ci-changes\.mjs at the base/);
 });
