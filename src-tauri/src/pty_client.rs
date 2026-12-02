@@ -42,9 +42,15 @@ pub enum TermEvent {
     /// `command` is a short summary of that child's argv ("npm run dev"),
     /// present only on the transition into busy and only where the platform
     /// can answer. The frontend turns it into the session's role icon.
+    ///
+    /// `held` is whether a non-shell child owns the PTY at all, working or
+    /// quiet (an agent CLI parked at its prompt is not busy but still holds
+    /// it); `None` from a daemon that predates it. The session header follows
+    /// it.
     Foreground {
         busy: bool,
         command: Option<String>,
+        held: Option<bool>,
     },
     /// The daemon finished replaying scrollback for this attachment: every
     /// `Data` after this is live output. Daemons that predate the marker never
@@ -515,7 +521,9 @@ fn run_reader(
                 Some("foreground") => {
                     let busy = v["busy"].as_bool().unwrap_or(false);
                     let command = v["command"].as_str().map(str::to_string);
-                    TermEvent::Foreground { busy, command }
+                    // Absent from daemons that predate it: not reported.
+                    let held = v["held"].as_bool();
+                    TermEvent::Foreground { busy, command, held }
                 }
                 Some("replay_done") => TermEvent::ReplayDone,
                 _ => continue,

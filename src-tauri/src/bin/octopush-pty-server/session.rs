@@ -114,6 +114,13 @@ pub struct Session {
     /// rail's "processing" bar reflects reality immediately; the daemon
     /// emits `Event::Foreground` only when this flips.
     fg_busy: bool,
+    /// Whether a non-shell child owns the PTY at all, working or quiet, as
+    /// last reported to the attached client: `fg_busy` without its output
+    /// condition. An agent CLI parked at its prompt makes no output, so it
+    /// reads idle, yet it still holds the terminal; the app's session header
+    /// follows this, so it doesn't fold every time the agent waits. `None`
+    /// until the current attachment has heard it (see `on_attach`).
+    fg_held: Option<bool>,
 }
 
 /// Output-quiet window before considering the byte stream "calm"
@@ -169,6 +176,7 @@ impl Session {
             attention_grace_until: None,
             saw_fg_activity: false,
             fg_busy: false,
+            fg_held: None,
         }
     }
 
@@ -288,6 +296,9 @@ impl Session {
         // the rail would show an idle shell while a build runs. Clearing the
         // latch makes the next tick report the true state, with its command.
         self.fg_busy = false;
+        // The same for who holds the terminal: the next determinate tick
+        // reports it to the new attachment, whatever it is.
+        self.fg_held = None;
     }
 
     /// Wipe the live attention baselines — byte counter, CPU sample,
@@ -524,17 +535,59 @@ impl Session {
         }
     }
 
+    /// Whether a command is "actively working" (see `check_foreground`).
+    pub fn fg_busy(&self) -> bool {
+        self.fg_busy
+    }
+
+    /// Update whether a non-shell child owns the PTY, working or not, and
+    /// return `Some(new_state)` when it changes, or when the current
+    /// attachment hasn't heard it yet (else `None`).
+    ///
+    /// The same readings as [`Self::check_foreground`] without its output
+    /// condition: an agent CLI parked at its prompt, silent for minutes, still
+    /// holds the terminal, and so does anything it runs in its own process
+    /// group. Only the shell taking the terminal back (the child exited or was
+    /// suspended) or the session ending makes it false. An indeterminate
+    /// reading changes nothing.
+    pub fn check_held(&mut self, fg_pgroup: Option<i32>) -> Option<bool> {
+        let held = if self.running {
+            let (Some(fg), Some(shell)) = (fg_pgroup, self.shell_pid) else {
+                return None;
+            };
+            if fg <= 0 {
+                return None;
+            }
+            fg != shell
+        } else {
+            false
+        };
+        if self.fg_held == Some(held) {
+            None
+        } else {
+            self.fg_held = Some(held);
+            Some(held)
+        }
+    }
+
+    /// Whether a child holds the terminal, as last reported (`check_held`).
+    pub fn fg_held(&self) -> Option<bool> {
+        self.fg_held
+    }
+
     /// Emit an `Event::Foreground` to the attached client, if any.
     ///
     /// `command` is only meaningful on the transition into busy; the caller
     /// resolves it (see `foreground_command`) so the syscall happens once per
-    /// state change rather than on every one-second tick.
-    pub fn emit_foreground(&self, busy: bool, command: Option<String>) {
+    /// state change rather than on every one-second tick. `held` is
+    /// [`Self::check_held`]'s state, sent with every event.
+    pub fn emit_foreground(&self, busy: bool, command: Option<String>, held: Option<bool>) {
         if let Some(ref tx) = self.attached {
             let event = Event::Foreground {
                 id: self.id.clone(),
                 busy,
                 command,
+                held,
             };
             let _ = tx.send(event.to_line());
         }
@@ -899,6 +952,51 @@ mod tests {
         sess.last_data_at = Instant::now();
         sess.attention_grace_until = Some(Instant::now() + Duration::from_secs(60));
         assert_eq!(sess.check_foreground(Some(200)), Some(true));
+    }
+
+    /// Held is ownership alone: a child that parks at its prompt (busy drops)
+    /// still holds the terminal; only the shell taking it back, or the
+    /// session ending, lets go. An indeterminate reading changes nothing.
+    #[test]
+    fn foreground_held_ignores_output_and_follows_ownership() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        sess.last_data_at = Instant::now();
+
+        // The first determinate reading is always reported.
+        assert_eq!(sess.check_held(Some(100)), Some(false));
+        assert_eq!(sess.check_held(Some(100)), None);
+        // A child takes the terminal.
+        assert_eq!(sess.check_held(Some(200)), Some(true));
+        assert_eq!(sess.check_foreground(Some(200)), Some(true));
+        // It parks at its prompt: busy drops, held doesn't.
+        sess.last_data_at = Instant::now() - Duration::from_millis(FG_BUSY_QUIET_MS + 500);
+        assert_eq!(sess.check_foreground(Some(200)), Some(false));
+        assert_eq!(sess.check_held(Some(200)), None);
+        assert_eq!(sess.fg_held(), Some(true));
+        // Indeterminate readings leave it alone.
+        assert_eq!(sess.check_held(None), None);
+        assert_eq!(sess.check_held(Some(0)), None);
+        assert_eq!(sess.fg_held(), Some(true));
+        // The shell takes the terminal back.
+        assert_eq!(sess.check_held(Some(100)), Some(false));
+        // A dead session holds nothing.
+        assert_eq!(sess.check_held(Some(200)), Some(true));
+        sess.running = false;
+        assert_eq!(sess.check_held(Some(200)), Some(false));
+    }
+
+    /// A new attachment hears who holds the terminal on the next tick, even
+    /// when nothing changed: it has no other way to learn it.
+    #[test]
+    fn foreground_held_is_reported_again_after_attach() {
+        let mut sess = new_sess();
+        sess.shell_pid = Some(100);
+        assert_eq!(sess.check_held(Some(200)), Some(true));
+        assert_eq!(sess.check_held(Some(200)), None);
+        sess.on_attach();
+        assert_eq!(sess.fg_held(), None);
+        assert_eq!(sess.check_held(Some(200)), Some(true));
     }
 
     /// A dead session is never busy.

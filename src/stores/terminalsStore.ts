@@ -71,6 +71,24 @@ export interface TerminalState {
   agentCli?: string | null;
   /** The command currently running, or null at the prompt. */
   command: string | null;
+  /** Whether a process other than the shell owns this PTY, working or quiet,
+   *  as the daemon reports it (`pty://foreground`'s `held`). Unlike `busy`,
+   *  which needs recent output, it stays true while an agent CLI waits at
+   *  its prompt; it turns false only when the shell takes the terminal back.
+   *  Absent until a daemon that reports it has (older daemons never do).
+   *  Live state, like `busy`. */
+  held?: boolean;
+  /**
+   * The agent CLI holding this session (its command as the daemon summarised
+   * it, `claude`), from the busy tick that names it until it really leaves:
+   * the shell takes the terminal back (`held` false), another command takes
+   * the foreground (only decided this way under a daemon that doesn't report
+   * `held`), or the PTY stops. `busy` going false never clears it: an agent
+   * waiting at its prompt makes no output, reads idle, and still holds the
+   * session. The session header shows while it is set. Absent is the same as
+   * null.
+   */
+  agentHold?: string | null;
   /** When this session last ended a build (#1321): its PTY exited after it
    *  ran, or an agent CLI in it left the foreground. Run's result card shows
    *  from then. Absent: it hasn't. */
@@ -91,6 +109,32 @@ export function runBuildEndedAt(terminals: readonly TerminalState[] | undefined)
   let at: number | null = null;
   for (const t of terminals) if (t.endedAt != null && (at == null || t.endedAt > at)) at = t.endedAt;
   return at;
+}
+
+/**
+ * The agent a session's busy tick leaves holding it (`agentHold`). Pure, for
+ * the tests.
+ *
+ * - A tick naming an agent CLI: that agent holds the session.
+ * - Idle, or a tick that names nothing: unchanged. The daemon calls a
+ *   session busy only while its foreground program has written something in
+ *   the last two seconds, so an agent waiting at its prompt reads idle; that
+ *   says nothing about whether it is still there.
+ * - A tick naming another command: under a daemon that reports `held`, the
+ *   shell hasn't had the terminal back since the agent took it (that would
+ *   have released it, `setHeld`), so this runs inside the agent's job (a
+ *   child that took the foreground) and the agent still holds the session.
+ *   Under an older daemon, which can't say, another command has replaced it.
+ */
+export function nextHold(
+  target: Pick<TerminalState, "held" | "agentHold">,
+  busy: boolean,
+  command: string | null,
+): string | null {
+  const current = target.agentHold ?? null;
+  if (!busy || !command) return current;
+  if (agentCliForCommand(command)) return command;
+  return target.held === true ? current : null;
 }
 
 // Stable empty list — returning a new array per call would bust React memo.
@@ -238,6 +282,10 @@ interface TerminalsStore {
     busy: boolean,
     command?: string | null,
   ) => void;
+  /** Record whether a process other than the shell owns the terminal's PTY
+   *  (`pty://foreground`'s `held`). False means the shell has the terminal
+   *  back, so an agent that held the session has left it. */
+  setHeld: (workspaceId: string, id: string, held: boolean) => void;
   /** Clear the transient `restored` badge for a given terminal. */
   clearRestored: (workspaceId: string, id: string) => void;
   /** A workspace's setup script just started in terminal `id`; it becomes the
@@ -315,6 +363,8 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
             failed: t.failed ?? false,
             starting: t.starting ?? false,
             exited: t.exited ?? false,
+            held: t.held,
+            agentHold: t.agentHold ?? null,
           },
         ]),
       );
@@ -356,6 +406,10 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
           role: live?.role ?? ("shell" as SessionRole),
           agentCli: live?.agentCli ?? null,
           command: live?.command ?? null,
+          // Who holds a live session's PTY is live state too: a workspace
+          // switch must not fold an agent's session header.
+          ...(running && live?.held !== undefined ? { held: live.held } : {}),
+          ...(running && live?.agentHold ? { agentHold: live.agentHold } : {}),
         };
       });
 
@@ -596,6 +650,9 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
                   exited: running ? false : t.running ? true : t.exited,
                   busy: running ? t.busy : false,
                   command: running ? t.command : null,
+                  // Nothing holds a dead session, and its agent has left.
+                  held: running ? t.held : undefined,
+                  agentHold: running ? (t.agentHold ?? null) : null,
                   // A session that ran and exited ended a build (#1321).
                   endedAt: !running && t.running ? Date.now() : t.endedAt,
                 }
@@ -614,7 +671,7 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
           [workspaceId]: prev.map((t) =>
             t.id === id
               ? failed
-                ? { ...t, failed: true, running: false, busy: false, command: null }
+                ? { ...t, failed: true, running: false, busy: false, command: null, held: undefined, agentHold: null }
                 : { ...t, failed: false }
               : t,
           ),
@@ -656,11 +713,13 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
           ? agentCliForCommand(command)
           : null
         : (target.agentCli ?? null);
+      const nextAgentHold = nextHold(target, busy, command ?? null);
       if (
         target.busy === busy &&
         target.command === nextCommand &&
         target.role === nextRole &&
-        (target.agentCli ?? null) === nextAgentCli
+        (target.agentCli ?? null) === nextAgentCli &&
+        (target.agentHold ?? null) === nextAgentHold
       ) {
         return s;
       }
@@ -675,11 +734,29 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
                   command: nextCommand,
                   role: nextRole,
                   agentCli: nextAgentCli,
+                  agentHold: nextAgentHold,
                   // An agent CLI left the foreground: its build ended (#1321).
                   endedAt: !busy && t.busy && t.role === "agent" ? Date.now() : t.endedAt,
                 }
               : t,
           ),
+        },
+      };
+    }),
+
+  setHeld: (workspaceId, id, held) =>
+    set((s) => {
+      const prev = s.terminalsByWs[workspaceId] ?? EMPTY_TERMINALS;
+      const target = prev.find((t) => t.id === id);
+      if (!target) return s;
+      // The shell has the terminal back: whatever agent held it has left. A
+      // child that holds it keeps the agent (if any) it already had.
+      const nextAgentHold = held ? (target.agentHold ?? null) : null;
+      if (target.held === held && (target.agentHold ?? null) === nextAgentHold) return s;
+      return {
+        terminalsByWs: {
+          ...s.terminalsByWs,
+          [workspaceId]: prev.map((t) => (t.id === id ? { ...t, held, agentHold: nextAgentHold } : t)),
         },
       };
     }),

@@ -172,6 +172,12 @@ const mockIpc = {
   killSession: vi.fn(() => Promise.resolve()),
   resizeSession: vi.fn(() => Promise.resolve()),
   writeTextToSession: vi.fn(() => Promise.resolve()),
+  // What a Claude Code session header reads: its version and its usage.
+  claudeCliVersion: vi.fn(() => Promise.resolve(null)),
+  getSessionUsage: vi.fn(() => Promise.resolve(null)),
+  onClaudeSessionChanged: vi.fn(() => Promise.resolve(() => {})),
+  onPtySettled: vi.fn(() => Promise.resolve(() => {})),
+  onSpendIngested: vi.fn(() => Promise.resolve(() => {})),
 };
 
 vi.mock("../lib/ipc", () => ({ ipc: mockIpc }));
@@ -190,7 +196,7 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 
 // ─── Import component after mocks ─────────────────────────────────
 
-const { TerminalPane, RESTARTED_NOTE } = await import("./TerminalPane");
+const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS } = await import("./TerminalPane");
 const { useTerminalPrefs, TERMINAL_DEFAULTS } = await import("../stores/terminalPrefsStore");
 const { useTerminalsStore } = await import("../stores/terminalsStore");
 
@@ -1234,7 +1240,7 @@ describe("TerminalPane — the terminal prefs, live (terminal polish)", () => {
 });
 
 describe("TerminalPane — the session header (terminal polish)", () => {
-  /** One session in the store: an agent CLI in the foreground, or a shell. */
+  /** One session in the store: an agent CLI holding it, or a shell. */
   function seed(id: string, command: string | null) {
     useTerminalsStore.setState({
       terminalsByWs: {
@@ -1249,6 +1255,7 @@ describe("TerminalPane — the session header (terminal polish)", () => {
             role: command ? "agent" : "shell",
             agentCli: command,
             command,
+            agentHold: command,
           },
         ],
       },
@@ -1347,6 +1354,8 @@ describe("TerminalPane — the session header (terminal polish)", () => {
     const { container } = await mount("th-zoom");
     paneIs(container, 560);
     expect(headerOpen(container)).toBe(true);
+    // Its glide holds the rows (no fit, so no zoom refit either) until it settles.
+    await act(async () => { await new Promise((r) => setTimeout(r, HEADER_GLIDE_MS + 30)); });
     const term = xtermHoisted.last! as unknown as { attachCustomKeyEventHandler: ReturnType<typeof vi.fn> };
     const handler = term.attachCustomKeyEventHandler.mock.calls[0][0] as (e: Partial<KeyboardEvent>) => boolean;
     // Two steps up: xterm lays out 23px rows, and 24 of them no longer fit.
@@ -1356,6 +1365,8 @@ describe("TerminalPane — the session header (terminal polish)", () => {
       handler({ type: "keydown", metaKey: true, key: "=", preventDefault: vi.fn() });
     });
     expect(headerOpen(container)).toBe(false);
+    // The fold's glide holds the rows: nothing refits until it settles.
+    await act(async () => { await new Promise((r) => setTimeout(r, HEADER_GLIDE_MS + 30)); });
     // ⌘0: back to 19px rows, and it returns.
     xtermHoisted.cellHeight = 19;
     act(() => {
@@ -1383,6 +1394,208 @@ describe("TerminalPane — the session header (terminal polish)", () => {
     expect(container.querySelector('[data-testid="session-header"]')).not.toBeNull();
     await act(async () => { await new Promise((r) => setTimeout(r, 450)); });
     expect(container.querySelector('[data-testid="session-header"]')).toBeNull();
+  });
+
+  it("keeps its slot at the header's height whatever the slot holds", async () => {
+    seed("th-slot", "codex");
+    const { container } = await mount("th-slot");
+    paneIs(container, 900);
+    const slot = container.querySelector('[data-testid="session-header-slot"]') as HTMLElement;
+    expect(slot.className).toContain("h-[var(--session-header-h)]");
+    expect(slot.querySelector('[data-testid="session-header"]')).not.toBeNull();
+    // Folded and emptied, the slot is still the same box inside the closed glide.
+    act(() => seed("th-slot", null));
+    await act(async () => { await new Promise((r) => setTimeout(r, 450)); });
+    const after = container.querySelector('[data-testid="session-header-slot"]') as HTMLElement;
+    expect(after).toBe(slot);
+    expect(after.className).toContain("h-[var(--session-header-h)]");
+    expect(after.childElementCount).toBe(0);
+  });
+});
+
+// ─── The session header holds while the agent does ────────────────
+//
+// The daemon calls a session busy only while its foreground program has
+// written something in the last two seconds, so an agent CLI waiting at its
+// prompt reads idle every few seconds. A header that followed `busy` folded,
+// the fold resized the PTY, the agent redrew, read busy again, and the header
+// reopened: the terminal jumped every few seconds for as long as the session
+// stayed open. These tests drive the pane through its own `pty://foreground`
+// listener, as the daemon does.
+
+describe("TerminalPane — the session header holds while the agent does", () => {
+  const LINGER = 1500; // the pane's busy-off linger (BUSY_OFF_LINGER_MS)
+
+  function seedShell(id: string) {
+    useTerminalsStore.setState({
+      terminalsByWs: {
+        ws: [{ id, label: "L", position: 0, running: true, busy: false, restored: false, role: "shell", command: null }],
+      },
+    });
+  }
+
+  type Fg = { busy: boolean; command?: string | null; held?: boolean | null };
+  function foreground(id: string, p: Fg) {
+    act(() => emitEvent("pty://foreground", { sessionId: id, ...p }));
+  }
+
+  const wait = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+
+  /** The header's glide element, found by where it sits (above the terminal). */
+  const reveal = (container: HTMLElement) =>
+    container.querySelector(".xterm-container")!.previousElementSibling as HTMLElement;
+  const headerOpen = (container: HTMLElement) => reveal(container).getAttribute("aria-hidden") === "false";
+
+  let spies: { mockRestore: () => void }[] = [];
+  let observer: MutationObserver | null = null;
+  beforeEach(() => {
+    spies = [
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800),
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600),
+    ];
+  });
+  afterEach(() => {
+    spies.forEach((s) => s.mockRestore());
+    observer?.disconnect();
+    observer = null;
+    useTerminalsStore.setState({ terminalsByWs: {} });
+  });
+
+  /**
+   * Mount a pane on a tall pane and play the browser's part, which jsdom
+   * can't: whenever the header opens or folds, the box xterm opens in changes
+   * and its ResizeObserver reports it; a fit lays out two rows fewer under an
+   * open header. Returns the fit spy.
+   */
+  async function mount(id: string) {
+    const r = render(<TerminalPane terminalId={id} workspaceId="ws" workspacePath="/Users/sample-person/app" label="L" shown focused />);
+    await wait(250);
+    const term = xtermHoisted.last! as unknown as LiveTerm & { rows?: number; cols?: number };
+    const host = term.open.mock.calls[0][0] as HTMLElement;
+    const fit = fitOf(term).fit;
+    fit.mockImplementation(() => {
+      term.rows = headerOpen(r.container) ? 28 : 30;
+      term.cols = 100;
+    });
+    const hostIs = (height: number) =>
+      roCallbacks[0]([{ target: host, contentRect: { height } } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    observer = new MutationObserver(() => {
+      if (!r.container.querySelector(".xterm-container")) return; // unmounted
+      hostIs(headerOpen(r.container) ? 546 : 576);
+    });
+    observer.observe(reveal(r.container), { attributes: true, attributeFilter: ["aria-hidden", "style"] });
+    const wrapper = r.container.firstChild as HTMLElement;
+    act(() => roCallbacks[0]([{ target: wrapper, contentRect: { height: 900 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
+    await wait(250);
+    return { ...r, fit, hostIs };
+  }
+
+  it("never folds for an agent waiting at its prompt or a child it runs: no refit, no PTY resize", async () => {
+    seedShell("hold-child");
+    const { container, fit } = await mount("hold-child");
+    foreground("hold-child", { busy: true, command: "claude", held: true });
+    expect(headerOpen(container)).toBe(true);
+    await wait(HEADER_GLIDE_MS + 150);
+    fit.mockClear();
+    mockIpc.resizeSession.mockClear();
+
+    // The agent waits at its prompt: idle to the daemon, the terminal still its.
+    foreground("hold-child", { busy: false, held: true });
+    await wait(LINGER + 150);
+    expect(headerOpen(container)).toBe(true);
+    // It runs a child that takes the foreground in a group of its own.
+    foreground("hold-child", { busy: true, command: "git status", held: true });
+    expect(headerOpen(container)).toBe(true);
+    // A brief quiet, and the agent is back at work.
+    foreground("hold-child", { busy: false, held: true });
+    foreground("hold-child", { busy: true, command: "claude", held: true });
+    expect(headerOpen(container)).toBe(true);
+
+    await wait(HEADER_GLIDE_MS + 150);
+    expect(headerOpen(container)).toBe(true);
+    expect(fit).not.toHaveBeenCalled();
+    expect(mockIpc.resizeSession).not.toHaveBeenCalled();
+  });
+
+  it("never folds for an agent's quiet spells under a daemon that doesn't say who holds the terminal", async () => {
+    seedShell("hold-legacy");
+    const { container, fit } = await mount("hold-legacy");
+    foreground("hold-legacy", { busy: true, command: "claude" });
+    expect(headerOpen(container)).toBe(true);
+    await wait(HEADER_GLIDE_MS + 150);
+    fit.mockClear();
+    mockIpc.resizeSession.mockClear();
+
+    foreground("hold-legacy", { busy: false });
+    await wait(LINGER + 150);
+    expect(headerOpen(container)).toBe(true);
+    foreground("hold-legacy", { busy: true, command: "claude" });
+    expect(fit).not.toHaveBeenCalled();
+    expect(mockIpc.resizeSession).not.toHaveBeenCalled();
+
+    // Another command in the foreground is all such a daemon can say: the
+    // agent has left.
+    foreground("hold-legacy", { busy: false });
+    foreground("hold-legacy", { busy: true, command: "npm test" });
+    expect(headerOpen(container)).toBe(false);
+  });
+
+  it("folds when the agent really leaves: the shell has the terminal back, or the session ends", async () => {
+    seedShell("hold-leave");
+    const { container } = await mount("hold-leave");
+    foreground("hold-leave", { busy: true, command: "claude", held: true });
+    expect(headerOpen(container)).toBe(true);
+    foreground("hold-leave", { busy: false, held: true });
+    await wait(LINGER + 150);
+    expect(headerOpen(container)).toBe(true);
+    // Back at the shell's prompt: the release applies at once, linger or not.
+    foreground("hold-leave", { busy: false, held: false });
+    expect(headerOpen(container)).toBe(false);
+    // And it stays folded while the shell keeps the terminal.
+    await wait(LINGER + 150);
+    expect(headerOpen(container)).toBe(false);
+
+    // A new agent, then the session exits.
+    foreground("hold-leave", { busy: true, command: "codex", held: true });
+    expect(headerOpen(container)).toBe(true);
+    act(() => useTerminalsStore.getState().markRunning("ws", "hold-leave", false));
+    expect(headerOpen(container)).toBe(false);
+  });
+
+  it("glides with the rows held, then refits once and resizes the PTY once", async () => {
+    seedShell("hold-glide");
+    const { container, fit, hostIs } = await mount("hold-glide");
+    fit.mockClear();
+    mockIpc.resizeSession.mockClear();
+
+    foreground("hold-glide", { busy: true, command: "claude", held: true });
+    expect(headerOpen(container)).toBe(true);
+    // The glide's frames, as a busy WebView paints them: further apart than
+    // the ResizeObserver's debounce.
+    await wait(130);
+    act(() => hostIs(560));
+    await wait(130);
+    act(() => hostIs(550));
+    expect(fit).not.toHaveBeenCalled();
+    expect(mockIpc.resizeSession).not.toHaveBeenCalled();
+    // Settled: one fit, one resize, to the rows under the header.
+    await wait(HEADER_GLIDE_MS);
+    expect(fit).toHaveBeenCalledTimes(1);
+    expect(mockIpc.resizeSession).toHaveBeenCalledTimes(1);
+    expect(mockIpc.resizeSession).toHaveBeenLastCalledWith("hold-glide", 28, 100);
+
+    // The fold is the same: rows held, then one fit and one resize.
+    fit.mockClear();
+    mockIpc.resizeSession.mockClear();
+    foreground("hold-glide", { busy: false, held: false });
+    expect(headerOpen(container)).toBe(false);
+    await wait(130);
+    act(() => hostIs(560));
+    expect(fit).not.toHaveBeenCalled();
+    await wait(HEADER_GLIDE_MS);
+    expect(fit).toHaveBeenCalledTimes(1);
+    expect(mockIpc.resizeSession).toHaveBeenCalledTimes(1);
+    expect(mockIpc.resizeSession).toHaveBeenLastCalledWith("hold-glide", 30, 100);
   });
 });
 

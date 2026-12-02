@@ -214,11 +214,21 @@ pub enum Event {
     /// (`lib/sessionRole.ts`) to pick the session's icon. Absent whenever the
     /// platform can't answer, which the frontend treats as "unknown role"
     /// rather than as an error.
+    ///
+    /// `held` is whether a non-shell child owns the PTY at all, working or
+    /// quiet: `busy` without its recent-output condition. An agent CLI parked
+    /// at its prompt makes no output and reads `busy: false`, yet it still
+    /// holds the terminal; only the shell taking the terminal back (the child
+    /// exited or was suspended) makes `held` false. The event is also sent
+    /// when `held` alone flips, carrying the unchanged `busy`. Absent from
+    /// daemons that predate it, which the app treats as "not reported".
     Foreground {
         id: String,
         busy: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        held: Option<bool>,
     },
     /// Sent once per `attach`, after the last replayed scrollback chunk:
     /// every `Data` event the attachment receives after it is live output.
@@ -286,6 +296,7 @@ mod tests {
             id: "term-1".into(),
             busy: true,
             command: Some("npm run dev".into()),
+            held: Some(true),
         }
         .to_line();
         let s = String::from_utf8(line).unwrap();
@@ -293,7 +304,23 @@ mod tests {
         assert!(s.contains("\"id\":\"term-1\""), "got: {s}");
         assert!(s.contains("\"busy\":true"), "got: {s}");
         assert!(s.contains("\"command\":\"npm run dev\""), "got: {s}");
+        assert!(s.contains("\"held\":true"), "got: {s}");
         assert!(s.ends_with('\n'), "expected newline-terminated line");
+    }
+
+    /// A parked child: not busy, still holding the terminal.
+    #[test]
+    fn foreground_event_carries_held_apart_from_busy() {
+        let line = Event::Foreground {
+            id: "term-1".into(),
+            busy: false,
+            command: None,
+            held: Some(true),
+        }
+        .to_line();
+        let s = String::from_utf8(line).unwrap();
+        assert!(s.contains("\"busy\":false"), "got: {s}");
+        assert!(s.contains("\"held\":true"), "got: {s}");
     }
 
     /// An unresolvable command is omitted from the wire rather than sent as
@@ -304,9 +331,11 @@ mod tests {
             id: "term-1".into(),
             busy: false,
             command: None,
+            held: None,
         }
         .to_line();
         let s = String::from_utf8(line).unwrap();
         assert!(!s.contains("command"), "got: {s}");
+        assert!(!s.contains("held"), "got: {s}");
     }
 }

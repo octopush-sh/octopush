@@ -71,6 +71,10 @@ struct PtyForegroundEvent {
     /// ("npm run dev"). `None` on the way back to idle, and wherever the
     /// platform can't resolve it.
     command: Option<String>,
+    /// Whether a non-shell child owns the PTY at all, working or quiet: an
+    /// agent CLI parked at its prompt is not busy but still holds it. `None`
+    /// (null) from a daemon that predates it. The session header follows it.
+    held: Option<bool>,
 }
 
 /// Event payload for `pty://restarted` — emitted when a terminal of a
@@ -408,13 +412,14 @@ fn start_reader_thread(
                             },
                         );
                     }
-                    Ok(TermEvent::Foreground { busy, command }) => {
+                    Ok(TermEvent::Foreground { busy, command, held }) => {
                         let _ = app.emit(
                             "pty://foreground",
                             PtyForegroundEvent {
                                 session_id: id.clone(),
                                 busy,
                                 command,
+                                held,
                             },
                         );
                     }

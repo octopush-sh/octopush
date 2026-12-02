@@ -57,7 +57,7 @@ vi.mock("../components/Toasts", () => ({
 let modalOpen = false;
 vi.mock("../components/ModalShell", () => ({ isModalOpen: () => modalOpen }));
 
-const { useTerminalsStore, runBuildEndedAt } = await import("./terminalsStore");
+const { useTerminalsStore, runBuildEndedAt, nextHold } = await import("./terminalsStore");
 const { useAttentionStore } = await import("./attentionStore");
 const { useTerminalLayoutStore } = await import("./terminalLayoutStore");
 
@@ -932,6 +932,79 @@ describe("session roles", () => {
     const t = useTerminalsStore.getState().getTerminals(ws)[0];
     expect(t.command).toBe("npm run dev");
     expect(t.role).toBe("dev");
+  });
+});
+
+// ─── Who holds a session (the session header) ─────────────────────
+
+describe("an agent holding a session", () => {
+  const ws = "ws-hold";
+  const seed = () =>
+    useTerminalsStore.setState({
+      terminalsByWs: {
+        [ws]: [{ id: "t1", label: "agent", position: 0, running: true, busy: false, restored: false, role: "shell" as const, command: null }],
+      },
+      activeByWs: { [ws]: "t1" },
+    });
+  const hold = () => useTerminalsStore.getState().getTerminals(ws)[0].agentHold ?? null;
+
+  it("is taken by a busy tick naming an agent CLI, and kept through every idle tick", () => {
+    seed();
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    expect(hold()).toBe("claude");
+    // The agent waits at its prompt: no output, so the daemon calls it idle.
+    useTerminalsStore.getState().setBusy(ws, "t1", false);
+    expect(hold()).toBe("claude");
+    useTerminalsStore.getState().setBusy(ws, "t1", true, null);
+    expect(hold()).toBe("claude");
+  });
+
+  it("is kept while a child holds the terminal, and released when the shell has it back", () => {
+    seed();
+    useTerminalsStore.getState().setHeld(ws, "t1", true);
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    useTerminalsStore.getState().setBusy(ws, "t1", false);
+    // A child of the agent took the foreground: the shell never had it back.
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "git status");
+    expect(hold()).toBe("claude");
+    useTerminalsStore.getState().setHeld(ws, "t1", true);
+    expect(hold()).toBe("claude");
+    useTerminalsStore.getState().setHeld(ws, "t1", false);
+    expect(hold()).toBeNull();
+    expect(useTerminalsStore.getState().getTerminals(ws)[0].held).toBe(false);
+  });
+
+  it("is replaced by another command under a daemon that doesn't report who holds the terminal", () => {
+    seed();
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "codex");
+    expect(hold()).toBe("codex");
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "npm test");
+    expect(hold()).toBeNull();
+  });
+
+  it("ends with the session, and outlives a workspace reload while it lives", async () => {
+    seed();
+    useTerminalsStore.getState().setHeld(ws, "t1", true);
+    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    mockIpc.listTerminals.mockResolvedValueOnce([{ id: "t1", workspaceId: ws, label: "agent", position: 0, createdAt: 0 }]);
+    mockIpc.listPtySessions.mockResolvedValueOnce([]);
+    await useTerminalsStore.getState().loadTerminals(ws);
+    const t = useTerminalsStore.getState().getTerminals(ws)[0];
+    // The reload drops `busy`; the hold is not `busy`.
+    expect([t.busy, t.held, t.agentHold]).toEqual([false, true, "claude"]);
+    useTerminalsStore.getState().markRunning(ws, "t1", false);
+    expect(hold()).toBeNull();
+    expect(useTerminalsStore.getState().getTerminals(ws)[0].held).toBeUndefined();
+  });
+
+  it("decides each tick purely", () => {
+    expect(nextHold({}, true, "claude --resume")).toBe("claude --resume");
+    expect(nextHold({ agentHold: "claude" }, false, null)).toBe("claude");
+    expect(nextHold({ agentHold: "claude" }, true, null)).toBe("claude");
+    expect(nextHold({ agentHold: "claude", held: true }, true, "node tool.js")).toBe("claude");
+    expect(nextHold({ agentHold: "claude" }, true, "node tool.js")).toBeNull();
+    expect(nextHold({ held: true }, true, "npm run dev")).toBeNull();
   });
 });
 

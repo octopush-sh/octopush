@@ -1,4 +1,4 @@
-import { useEffect, useRef, useCallback, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useCallback, useState } from "react";
 import { ChevronRight, RotateCcw } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -28,7 +28,6 @@ import { getXtermTheme, xtermMinimumContrast } from "../lib/xtermTheme";
 import { xtermPrefOptions } from "../lib/terminalOptions";
 import { sessionHeaderFits } from "../lib/sessionHeader";
 import { terminalPad } from "../lib/tokens";
-import { agentCliForCommand } from "../lib/sessionRole";
 import { prefersReducedMotion } from "../lib/motion";
 import { legacyAltArrowSequence } from "../lib/xtermAltArrow";
 import { isTypedInput } from "../lib/xtermReports";
@@ -55,6 +54,12 @@ function prefOptions(prefs: TerminalPrefs, fontSize = prefs.fontSize) {
 /** How long a folding session header stays mounted: past the standard clock
  *  (280ms), so its line leaves with the fold. */
 const HEADER_LEAVE_MS = 400;
+
+/** How long the pane holds its rows while the session header glides: the
+ *  standard clock the Reveal runs on (280ms) and two frames, so the one
+ *  refit lands on the settled box. Nothing under Reduce motion, where the
+ *  glide is instant. */
+export const HEADER_GLIDE_MS = 320;
 
 /** The prefs fields that change xterm's own options (the ground and the
  *  density change the theme and the stylesheet instead). */
@@ -176,12 +181,15 @@ export function TerminalPane({
   // the zoom, xterm's own rounding and its refusal of rows shorter than the
   // face all show in it. The session header's room rule counts in it.
   const [cellHeight, setCellHeight] = useState<number | null>(null);
-  // The agent CLI holding this session's PTY right now, if any: its command
-  // while one is in the foreground, else null. A primitive, so the pane
-  // re-renders only when that changes.
+  // The agent CLI holding this session's PTY, if any (`agentHold`): from the
+  // busy tick that names it until the shell has the terminal back or the
+  // session ends. Not `busy`, which drops whenever the agent waits at its
+  // prompt: a header that followed it folded and reopened every few seconds,
+  // and each fold resized the PTY, so the agent redrew, read busy again and
+  // reopened it. A primitive, so the pane re-renders only when that changes.
   const agentCommand = useTerminalsStore((s) => {
     const t = s.terminalsByWs[workspaceId]?.find((x) => x.id === terminalId);
-    return t?.busy && agentCliForCommand(t.command) ? t.command : null;
+    return t?.agentHold ?? null;
   });
   // The last agent the header named, kept while it folds away so its line
   // leaves with it instead of blanking first, then let go: a folded header
@@ -201,6 +209,11 @@ export function TerminalPane({
   const [paneHeight, setPaneHeight] = useState(0);
   const resizingRef = useRef(resizing);
   resizingRef.current = resizing;
+  // True while the session header glides open or shut (HEADER_GLIDE_MS).
+  // The pane neither fits nor resizes the PTY meanwhile: xterm keeps its
+  // rows and the box clips them, then one fit and at most one PTY resize land
+  // once the glide has settled (see the effect after `headerOpen`).
+  const headerGlideRef = useRef(false);
   const workspaceIdRef = useRef(workspaceId);
   workspaceIdRef.current = workspaceId;
   // Outer wrapper — the pane's stable box, observed by ResizeObserver.
@@ -251,6 +264,10 @@ export function TerminalPane({
     const term = termRef.current;
     const ptyId = ptySessionIdRef.current;
     if (!fit || !term || !ptyId) return;
+    // The session header is gliding: a fit now would step xterm's rows on
+    // frames of it and send the agent a resize mid-glide, each one a full
+    // redraw. The glide's end fits once, on the settled box.
+    if (headerGlideRef.current) return;
     // Don't fit if the container is hidden (0×0).
     const wrapper = wrapperRef.current;
     if (!wrapper || wrapper.clientWidth === 0 || wrapper.clientHeight === 0) return;
@@ -555,9 +572,10 @@ export function TerminalPane({
     // Debounced ResizeObserver — observe the WRAPPER (the pane's stable outer
     // box) and the HOST xterm opens in, whose box changes without the
     // wrapper's when the session header folds or the density's padding moves
-    // (both on the standard clock: the debounce refits once they settle).
-    // Neither box shifts as content flows. While a divider is dragged it
-    // refits once per animation frame instead.
+    // (both on the standard clock: the debounce refits once they settle; the
+    // header's glide refits on its own, once, at its end). Neither box shifts
+    // as content flows. While a divider is dragged it refits once per
+    // animation frame instead.
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     let resizeFrame = 0;
     let framePending = false;
@@ -569,6 +587,8 @@ export function TerminalPane({
         if (entry.target === wrapperRef.current && h > 0) setPaneHeight(h);
       }
       if (resizeTimer) clearTimeout(resizeTimer);
+      // The session header is gliding: its end refits.
+      if (headerGlideRef.current) return;
       if (resizingRef.current) {
         if (!framePending) {
           framePending = true;
@@ -661,6 +681,12 @@ export function TerminalPane({
         busyOffTimerRef.current = undefined;
       }
       const wsId = workspaceIdRef.current;
+      // Who holds the terminal applies at once, never lingered: a later busy
+      // tick cancels the linger below, and a release lost with it would
+      // leave an agent holding a session it has left.
+      if (typeof ev.payload.held === "boolean") {
+        useTerminalsStore.getState().setHeld(wsId, ptyId, ev.payload.held);
+      }
       if (ev.payload.busy) {
         // `command` is the daemon's argv summary; it feeds the session's role
         // icon (lib/sessionRole.ts) and is absent when the platform can't
@@ -695,6 +721,8 @@ export function TerminalPane({
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
+      // A fresh shell holds the terminal: no agent from before holds it.
+      useTerminalsStore.getState().setHeld(workspaceIdRef.current, ev.payload.sessionId, false);
     }).then((u) => {
       unlistenRestarted = u;
     });
@@ -914,11 +942,34 @@ export function TerminalPane({
     spawnRef.current();
   }, []);
 
-  // The session header shows for an agent CLI in the foreground, and only
+  // The session header shows while an agent CLI holds the session, and only
   // while the pane keeps a full screen of rows beneath it.
   const padY = parseFloat(terminalPad[density].y);
   const headerOpen = agentCommand !== null && cellHeight !== null && sessionHeaderFits(paneHeight, cellHeight, padY);
   const headerCommand = agentCommand ?? leaving;
+
+  // The header glides open or shut: hold the rows (see `headerGlideRef`) for
+  // the glide, then fit once on the settled box, so a show or a fold is one
+  // smooth glide and one resize, never a refit on its frames. A layout
+  // effect, so the hold is in place before the browser lays out the glide's
+  // first frame and its ResizeObserver reports it.
+  const headerShownRef = useRef(headerOpen);
+  const glideTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (headerShownRef.current === headerOpen) return;
+    headerShownRef.current = headerOpen;
+    headerGlideRef.current = true;
+    clearTimeout(glideTimerRef.current);
+    glideTimerRef.current = setTimeout(
+      () => {
+        glideTimerRef.current = undefined;
+        headerGlideRef.current = false;
+        syncSize();
+      },
+      prefersReducedMotion() ? 0 : HEADER_GLIDE_MS,
+    );
+  }, [headerOpen, syncSize]);
+  useEffect(() => () => clearTimeout(glideTimerRef.current), []);
 
   return (
     <div
@@ -929,14 +980,19 @@ export function TerminalPane({
     >
       <div className="flex h-full w-full flex-col">
         <Reveal open={headerOpen} className="shrink-0">
-          {headerCommand && (
-            <SessionHeader
-              command={headerCommand}
-              terminalId={terminalId}
-              workspacePath={workspacePath}
-              ground={ground}
-            />
-          )}
+          {/* The slot is the header's height whatever it holds, so its
+              content arriving (the version, the model) or leaving after a
+              fold never moves the terminal below it. */}
+          <div data-testid="session-header-slot" className="h-[var(--session-header-h)]">
+            {headerCommand && (
+              <SessionHeader
+                command={headerCommand}
+                terminalId={terminalId}
+                workspacePath={workspacePath}
+                ground={ground}
+              />
+            )}
+          </div>
         </Reveal>
         <div
           ref={containerRef}

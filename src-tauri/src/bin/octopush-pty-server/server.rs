@@ -129,13 +129,21 @@ pub fn run_accept_loop(
                         // each job's leader its own group, so they coincide —
                         // the same assumption `proc_total_cpu_ns(fg)` above
                         // already relies on.
-                        if let Some(busy) = sess.check_foreground(fg) {
-                            let command = if busy {
+                        //
+                        // `held` (a child owns the PTY, working or quiet) rides
+                        // on the same event, which is also sent when it alone
+                        // flips: an agent CLI parked at its prompt reads idle
+                        // but still holds the terminal, and the app's session
+                        // header must tell the two apart.
+                        let busy_flip = sess.check_foreground(fg);
+                        let held_flip = sess.check_held(fg);
+                        if busy_flip.is_some() || held_flip.is_some() {
+                            let command = if busy_flip == Some(true) {
                                 fg.and_then(crate::session::foreground_command)
                             } else {
                                 None
                             };
-                            sess.emit_foreground(busy, command);
+                            sess.emit_foreground(sess.fg_busy(), command, sess.fg_held());
                         }
                     }
                 }
