@@ -13,7 +13,10 @@ import { describe, it, expect } from "vitest";
  * The scan reads whole elements: every `<input>` and `<textarea>` with a
  * placeholder, its `className` expression with the constants it names
  * resolved (in its own file, or through an import), so a class that comes
- * from a shared constant counts as if it were written on the element.
+ * from a shared constant counts as if it were written on the element. A
+ * wrapper that hands its `placeholder` and `className` props to its own field
+ * (WRAPPERS below, such as Direct's brief) is read at every place it is used,
+ * as if it were the field; a test keeps that list whole.
  */
 
 type Sources = Record<string, string>;
@@ -86,10 +89,19 @@ function makeResolver(src: Sources) {
   return expand;
 }
 
-/** Every `<input …>` / `<textarea …>` opening tag, and the line it starts on. */
+/** The components that hand their `placeholder` and `className` props to
+ *  their own `<input>` or `<textarea>`, keyed by name, with the file that
+ *  defines them. The field inside reads `className={className}`, which says
+ *  nothing, so the scan reads each place the wrapper is used instead. */
+const WRAPPERS: Record<string, string> = {
+  RichPromptTextarea: "src/components/direct/RichPromptTextarea.tsx",
+};
+
+/** Every `<input …>` / `<textarea …>` opening tag, or a wrapper's, and the
+ *  line it starts on. */
 function fieldTags(text: string): { tag: string; line: number }[] {
   const out: { tag: string; line: number }[] = [];
-  const re = /<(input|textarea)\b/g;
+  const re = new RegExp(`<(${["input", "textarea", ...Object.keys(WRAPPERS)].join("|")})\\b`, "g");
   for (let m = re.exec(text); m; m = re.exec(text)) {
     let depth = 0;
     let quote: string | null = null;
@@ -171,6 +183,7 @@ const SOURCES: Sources = Object.fromEntries(
  *  source writes it. */
 const SERIF_FIELDS: Record<string, string> = {
   "src/components/GenesisPrompt.tsx": "the Welcome desk's brief",
+  "src/components/PipelineSetup.tsx": "Direct's brief, a RichPromptTextarea",
   "src/components/PipelineBuilder.tsx": "the crew's name, the builder's headline",
   "src/components/RoleEditor.tsx": "the role's name, the sheet's headline",
 };
@@ -196,6 +209,14 @@ export function F() {
     const local = 'const CLS = `${BASE} font-mono`;\nconst BASE = "border";\n<textarea placeholder="Say it" className={CLS} />';
     expect(scanPlaceholders({ "src/components/G.tsx": local })).toHaveLength(1);
     expect(scanPlaceholders({ "src/components/H.tsx": '<input placeholder="Say it" className="border" />' })).toEqual([]);
+  });
+
+  it("reads a wrapper's field where the wrapper is used", () => {
+    const brief = (cls: string) => `<RichPromptTextarea value={task} onChange={setTask} placeholder={"Say it"} className="${cls}" />`;
+    expect(scanPlaceholders({ "src/components/B.tsx": brief("font-mono text-[12px]") })).toEqual([
+      { file: "src/components/B.tsx", line: 1, voice: "mono", placeholder: '"Say it"' },
+    ]);
+    expect(scanPlaceholders({ "src/components/B.tsx": brief("font-mono placeholder:font-sans") })).toEqual([]);
   });
 });
 
@@ -237,8 +258,45 @@ describe("placeholder voice", () => {
     for (const f of ["src/components/ConfirmDialog.tsx", "src/components/CrewImportSheet.tsx", "src/components/PrComposer.tsx"])
       expect(flagged("src/lib/sheetStyles.ts")).toContain(f);
     // New project's FIELD (the token), Direct's (a decision), Settings' row.
+    // New mission is flagged only because the strip takes the sans off its
+    // setup script too, which writes its own and isn't built on FIELD; the
+    // test below is what pins FIELD.
     expect(flagged("src/components/NewProjectFlow.tsx")).toContain("src/components/NewProjectFlow.tsx");
+    expect(flagged("src/components/MissionCreator.tsx")).toContain("src/components/MissionCreator.tsx");
     expect(flagged("src/lib/directStyles.ts")).toContain("src/components/RunControlBar.tsx");
     expect(flagged("src/components/settings/shared.tsx")).toContain("src/components/settings/McpServerForm.tsx");
+  });
+
+  it("every shared field constant gives the placeholder sans", () => {
+    // Pinned on the constant itself: a constant no mono field with a
+    // placeholder is built on yet (New mission's FIELD today) would lose the
+    // sans unseen by the sweep above until one is.
+    const shared: [string, string][] = [
+      ["src/lib/sheetStyles.ts", "FIELD"],
+      ["src/components/settings/shared.tsx", "ROW_INPUT"],
+      ["src/lib/directStyles.ts", "DIRECT_FIELD"],
+      ["src/components/NewProjectFlow.tsx", "FIELD"],
+      ["src/components/MissionCreator.tsx", "FIELD"],
+    ];
+    for (const [file, name] of shared) {
+      const value = constantsOf(SOURCES[file]).get(name);
+      expect(value, `${file} defines ${name}`).toBeDefined();
+      expect(value!.split(/\s+/), `${file}'s ${name}`).toContain("placeholder:font-sans");
+    }
+  });
+
+  it("reads Direct's brief through its wrapper", () => {
+    const brief = scanPlaceholders(SOURCES).filter((f) => f.file === "src/components/PipelineSetup.tsx");
+    expect(brief.map((f) => f.voice)).toEqual(["serif"]);
+  });
+
+  it("knows every wrapper that hands its className to a field with a placeholder", () => {
+    const passing = new Set<string>();
+    for (const [file, text] of Object.entries(SOURCES))
+      for (const { tag } of fieldTags(text)) {
+        if (!/^<(input|textarea)\b/.test(tag) || attr(tag, "placeholder") === null) continue;
+        if (/(^|[^.\w$])className\b/.test(attr(tag, "className") ?? "")) passing.add(file);
+      }
+    expect([...passing].sort(), "add the component to WRAPPERS so its uses are read").toEqual(Object.values(WRAPPERS).sort());
   });
 });
