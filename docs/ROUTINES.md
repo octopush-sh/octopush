@@ -251,9 +251,29 @@ may merge as the fix), and that pause is the same with the queue.
 conflict, a removal): each try by `automerge.mjs` is said in a comment on the PR ending in
 `<!-- octopush-queued:<sha> -->` ("Putting this in main's merge queue at …, try 1 of 2"),
 posted **before** the enqueue, so a try counts even if nothing can be posted after it. If that
-comment can't be posted, the PR isn't queued (a pause, retried next run). If GitHub refuses the
-enqueue, a second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try back;
-if that one can't be posted either, the try still counts (one fix round too early at worst,
+comment can't be posted, the PR isn't queued (a pause, retried next run). What follows a failed
+enqueue depends on whether GitHub refused it. First, after any failure that isn't a refusal,
+`automerge.mjs` looks at the PR once: a timeout or a 5xx can come back after GitHub queued it,
+and a PR in the queue at that head is reported queued (the try counts, nothing is taken back).
+- **GitHub refused it**: it answered the mutation with GraphQL errors about the PR, a
+  `FORBIDDEN` one included (the App's access: a missing permission, the repo not selected, an
+  IP allow list; it won't heal on its own). The reason, from gh's `gh: …` message, is quoted in
+  the comment. A second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try
+  back. **3** refusals in a row at the same head (counted back from the last try; a try that
+  went in starts the count again, a pause neither counts nor ends it) park the PR.
+- **GitHub didn't answer it**: an HTTP error (5xx, 429, a 403 rate limit), a rate limit in the
+  answer, GitHub's own timeout, the network, or an answer without a queue entry. A comment
+  ending in `<!-- octopush-queue-paused:<sha> -->` takes the try back, and it is not a refusal,
+  so an incident can't park every approved PR at once. But one that doesn't heal still ends:
+  **6** pauses in a row at the same head (a refusal or a try that went in starts the count
+  again), or the first of them **24 h** old, park the PR too.
+
+Parking here is `needs-owner` and one comment, posted instead of that run's refusal or pause
+comment: it says how many times and since when, names GitHub's last reason, and still takes the
+try back. Removing `needs-owner` buys one more try (parked again if it fails again). If the
+comment or the label can't be posted, the run's log says so instead of "parked".
+
+If the second comment can't be posted, the try still counts (one fix round too early at worst,
 never an endless loop). Found again open, approved at that head and out of the queue, the PR is
 queued once more, and the comment says it left before. After **2** tries at the same head it
 isn't queued again, and `automerge.mjs` asks GitHub how far the head is behind `main`:
@@ -279,7 +299,7 @@ included. An entry is automerge's only when **both** hold:
 - GitHub's entry was enqueued by a bot (the App), not by a person: the owner's or anyone's
   *Merge when ready* never is;
 - the last queue marker at that head on the PR is automerge's own `octopush-queued` one, not a
-  later `octopush-queue-failed` or `octopush-pm-queued` (below).
+  later `octopush-queue-failed`, `octopush-queue-paused` or `octopush-pm-queued` (below).
 
 Such an entry that now meets a hard refusal (`needs-owner` added while it waited, say) is removed
 with `dequeuePullRequest`, with the workflow's token, as it is parked, and the comment says so; if
@@ -302,8 +322,9 @@ green run with a skipped job) and only when your account started it (the PM uses
 token is refused). It refuses unless the PR is open, into `main`, not a draft, its head is exactly
 `sha`, CI is green on that commit, `main`'s queue requires CI's four checks, and no release PR is
 open (unless it is that release PR). Then, before the token exists, it posts a comment on the PR
-ending in `<!-- octopush-pm-queued:<sha> -->`, as the workflow's bot (its one write permission,
-`issues: write`), which tells `automerge.mjs` the entry is the PM's. Then it enqueues at `sha`
+ending in `<!-- octopush-pm-queued:<sha> -->`, as the workflow's bot (the job's one write
+permission, `pull-requests: write`: a workflow token can be refused a comment on a PR with
+`issues: write` alone), which tells `automerge.mjs` the entry is the PM's. Then it enqueues at `sha`
 with the App's token, revokes the token, and waits up to 85 min: the run passes when the PR merged at that head and fails when it
 left the queue unmerged. The review rule is unchanged: an independent review must have approved
 that exact commit first (VISION.md §8).
@@ -432,6 +453,17 @@ would never run and nothing could merge. Then:
      and see the next `nightly-review` `merge` job's comment say *Taken out of main's merge
      queue* and the PR leave the queue. If the comment says *Still in main's merge queue*
      instead, remove it by hand and tell the PM: the dequeue then needs the App's token.
+   - **An entry the App made reads back as a bot.** automerge treats an entry a person enqueued
+     as theirs and never touches it, and tells them apart by `mergeQueueEntry.enqueuer`'s type.
+     pm-merge's *Put the PR in main's merge queue* step reads it back after the enqueue (up to
+     three looks, best effort: it never changes the outcome) and prints
+     `enqueuer: Bot <the App's login>` right after `queued #N …`; `enqueuer: not reported` means
+     GitHub hadn't listed the entry yet, so check the next one. If it prints a `::warning` saying GitHub reports the entry as
+     enqueued by a `User`, automerge will treat its own entries as someone else's: still safe
+     (it never dequeues, labels or comments on them), but parking no longer takes them out of
+     the queue. The queue can stay on; until it is fixed, whoever adds `needs-owner` to a PR in
+     the queue also clicks **Remove from queue** on it. Tell the PM, so automerge recognises the
+     App by its login instead.
    - Then the next `nightly-release`: its *Put the release PR in main's merge queue* and *Wait for
      the merge queue, then tag* steps, and the tag on the commit the queue landed.
 5. **To turn it off:** set the ruleset to **Disabled**. The scripts see no queue and merge
