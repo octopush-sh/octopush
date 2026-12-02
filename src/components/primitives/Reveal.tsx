@@ -4,15 +4,18 @@ import type { ReactNode } from "react";
 interface Props {
   open: boolean;
   className?: string;
+  /** For a disclosure button's `aria-controls`. */
+  id?: string;
   children: ReactNode;
 }
 
 /** Stability rule S4 — height changes are animated. Expand/collapse on the
  *  sanctioned grid-rows 0fr↔1fr idiom (design-system §6). Content stays
  *  mounted; the closed state is inert so nothing inside is interactive. */
-export function Reveal({ open, className = "", children }: Props) {
+export function Reveal({ open, className = "", id, children }: Props) {
   return (
     <div
+      id={id}
       aria-hidden={!open}
       className={`grid ${className}`}
       style={{
