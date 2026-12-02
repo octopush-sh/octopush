@@ -185,19 +185,26 @@ conflict, a removal): each try by `automerge.mjs` is said in a comment on the PR
 `<!-- octopush-queued:<sha> -->` ("Putting this in main's merge queue at …, try 1 of 2"),
 posted **before** the enqueue, so a try counts even if nothing can be posted after it. If that
 comment can't be posted, the PR isn't queued (a pause, retried next run). What follows a failed
-enqueue depends on whether GitHub refused it:
-- **GitHub refused it**: it answered the mutation with GraphQL errors about the PR (the reason in
-  gh's `gh: …` message, quoted in the comment). A second comment ending in
-  `<!-- octopush-queue-failed:<sha> -->` takes the try back. **3** refusals in a row at the same
-  head (counted back from the last try; a try that went in starts the count again) park the PR
-  (`needs-owner`) with one comment, posted instead of that refusal's, which names GitHub's last
-  reason and still takes the try back; removing `needs-owner` buys one more try. If the comment
-  or the label can't be posted, the run's log says so instead of "parked".
-- **GitHub didn't answer it**: an HTTP error (5xx, 429, a 403 rate limit), a rate limit or a
-  token-permission error in the answer, GitHub's own timeout, the network, or an answer without
-  a queue entry. A comment ending in `<!-- octopush-queue-paused:<sha> -->` takes the try back,
-  and it counts toward nothing, so an API incident can't park every approved PR. A pause,
-  retried next run.
+enqueue depends on whether GitHub refused it. First, after any failure that isn't a refusal,
+`automerge.mjs` looks at the PR once: a timeout or a 5xx can come back after GitHub queued it,
+and a PR in the queue at that head is reported queued (the try counts, nothing is taken back).
+- **GitHub refused it**: it answered the mutation with GraphQL errors about the PR, a
+  `FORBIDDEN` one included (the App's access: a missing permission, the repo not selected, an
+  IP allow list; it won't heal on its own). The reason, from gh's `gh: …` message, is quoted in
+  the comment. A second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try
+  back. **3** refusals in a row at the same head (counted back from the last try; a try that
+  went in starts the count again, a pause neither counts nor ends it) park the PR.
+- **GitHub didn't answer it**: an HTTP error (5xx, 429, a 403 rate limit), a rate limit in the
+  answer, GitHub's own timeout, the network, or an answer without a queue entry. A comment
+  ending in `<!-- octopush-queue-paused:<sha> -->` takes the try back, and it is not a refusal,
+  so an incident can't park every approved PR at once. But one that doesn't heal still ends:
+  **6** pauses in a row at the same head (a refusal or a try that went in starts the count
+  again), or the first of them **24 h** old, park the PR too.
+
+Parking here is `needs-owner` and one comment, posted instead of that run's refusal or pause
+comment: it says how many times and since when, names GitHub's last reason, and still takes the
+try back. Removing `needs-owner` buys one more try (parked again if it fails again). If the
+comment or the label can't be posted, the run's log says so instead of "parked".
 
 If the second comment can't be posted, the try still counts (one fix round too early at worst,
 never an endless loop). Found again open, approved at that head and out of the queue, the PR is

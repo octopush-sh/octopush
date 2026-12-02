@@ -97,29 +97,30 @@ export function makeGh(run = ghRun) {
 
 /**
  * The reason a failed `gh api` call gives. Node's error message starts with
- * "Command failed: gh api …"; gh's own message is in stderr, from its last
+ * "Command failed: gh api …"; gh's own message is in stderr, from its first
  * `gh: ` line on (a GraphQL answer with several errors continues on the next
- * lines). Falls back to stderr's last line, then to the message's first.
+ * lines; a later `gh: ` line can be a hint). Falls back to stderr's last line,
+ * then to the message's first.
  */
 export function ghReason(e) {
   const lines = String(e?.stderr ?? "").split("\n").map((l) => l.trim());
-  let at = -1;
-  lines.forEach((l, i) => { if (l.startsWith("gh: ")) at = i; });
-  if (at >= 0) return lines.slice(at).filter(Boolean).join("; ").replace(/^gh: /, "");
+  const at = lines.findIndex((l) => l.startsWith("gh: "));
+  if (at >= 0) return lines.slice(at).filter(Boolean).map((l) => l.replace(/^gh: /, "")).join("; ");
   // No gh message (a network error, say): stderr's last line, else the error's first.
   return lines.filter(Boolean).pop() ?? String(e?.message ?? e).split("\n")[0];
 }
 
-// GraphQL error types and messages that say GitHub couldn't or wouldn't serve
-// the call at all (limits, its own failures, the token's reach), not that it
-// refused this request on its merits.
-const SYSTEMIC_TYPES = /^(RATE_LIMITED|FORBIDDEN|INTERNAL|SERVICE_UNAVAILABLE|TIMEOUT)$/i;
+// GraphQL error types and messages that say GitHub couldn't serve the call at
+// all (limits, its own failures), not that it refused this request.
+// FORBIDDEN (the App's access) is not among them: it won't heal on its own, so it counts.
+const SYSTEMIC_TYPES = /^(RATE_LIMITED|INTERNAL|SERVICE_UNAVAILABLE|TIMEOUT)$/i;
 const SYSTEMIC_TEXT = /rate limit|timed? ?out|timeout|something went wrong|try again later|abuse/i;
 
 /**
  * Did GitHub answer a GraphQL call with errors about the request itself (a
  * refusal), rather than fail to answer it (an HTTP error status such as 5xx,
- * 429 or 403, a timeout, a rate limit, the token's reach, the network)? `gh api`
+ * 429 or 403, a timeout, a rate limit, the network)? A GraphQL FORBIDDEN (the
+ * App's access) is a refusal: it won't heal on its own. `gh api`
  * exits 1 on both; only an answer with GraphQL `errors` and no HTTP error is a
  * refusal. Anything it can't place is not one.
  */

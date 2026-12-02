@@ -137,7 +137,8 @@ export function dequeue(gh, nodeId) {
  * refused: true, why } when GitHub answers the mutation with GraphQL errors (a
  * refusal, graphqlRefusal). Throws when GitHub doesn't answer it (HTTP 5xx, a
  * rate limit, a timeout, the network) or answers without an entry: nothing
- * says it refused. `enqueuer` (who GitHub says enqueued) is read afterwards,
+ * says it refused. Before either, one look at the PR: in the queue at `sha`
+ * after all, it is { queued: true, recovered: true }. `enqueuer` (who GitHub says enqueued) is read afterwards,
  * best effort, in up to `looks` reads; it never decides the outcome.
  */
 export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false, looks = 1, sleep = sleepSec } = {}) {
@@ -152,6 +153,13 @@ export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false, looks
   const now = prState(gh, repo, n);
   const withEnqueuer = (e) => (e?.enqueuer ? { enqueuer: e.enqueuer } : {});
   if (now.mergeQueueEntry && now.headRefOid === sha) return { queued: true, already: true, state: now.mergeQueueEntry.state, position: now.mergeQueueEntry.position, ...withEnqueuer(now.mergeQueueEntry) };
+  // A timeout or a 5xx can come back after GitHub queued it: one look before calling it a failure.
+  const queuedAnyway = (failure) => {
+    let st = null;
+    try { st = prState(gh, repo, n); } catch { /* unread: the failure stands */ }
+    if (st?.mergeQueueEntry && st.headRefOid === sha) return { queued: true, already: false, recovered: true, state: st.mergeQueueEntry.state, position: st.mergeQueueEntry.position, ...withEnqueuer(st.mergeQueueEntry) };
+    throw new Error(failure);
+  };
   let res;
   try {
     res = queueGh.graphql(ENQUEUE, { id: pr.node_id, sha });
@@ -160,10 +168,10 @@ export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false, looks
       const msgs = Array.isArray(e?.graphqlErrors) ? e.graphqlErrors.map((x) => x?.message ?? "error").join("; ") : ghReason(e);
       return { queued: false, refused: true, why: [`GraphQL: ${msgs}`] };
     }
-    throw new Error(`GitHub didn't answer the enqueue (not a refusal): ${ghReason(e)}`);
+    return queuedAnyway(`GitHub didn't answer the enqueue (not a refusal): ${ghReason(e)}`);
   }
   const entry = res?.data?.enqueuePullRequest?.mergeQueueEntry;
-  if (!entry) throw new Error(`GitHub returned no queue entry for #${n} (not a refusal)`);
+  if (!entry) return queuedAnyway(`GitHub returned no queue entry for #${n} (not a refusal)`);
   // Who enqueued, read back as automerge reads it (prState), best effort: it never undoes the enqueue.
   let enqueuer = null;
   for (let i = 0; i < looks && !enqueuer; i++) {
