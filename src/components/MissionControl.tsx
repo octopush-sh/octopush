@@ -40,6 +40,9 @@ import { collisionSegment, collisionTooltip, worstSeverity } from "../lib/collis
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
 import { diffSizeKey, diffSizeLabel, diffSizeTitle, orderSettled, useDiffSizeStore } from "../stores/diffSizeStore";
 
+/** One line of the room's header: the window bar's height (#1402). */
+const HEADER_LINE = "h-[var(--bar-h)]";
+
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -211,25 +214,31 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
           has it: the Octo, the label, then the fleet's counts and ledger, the
           dispatch and Close. The board carries no serif headline. The line is
           a `RoomHeader` (the traffic lights' room, the window's drag region,
-          #1402); the notes under it stay outside the drag region, so the
-          sign-in command can be selected. */}
+          #1402). It wraps as the Logbook's does: the identity and counts
+          are one item, the ledger, dispatch and Close another, each a
+          `--bar-h` line, so on a narrow window (960px, a priced fleet) the
+          second drops to its own bar line instead of drawing over the
+          counts. The notes under it stay outside the drag region, so the
+          sign-in command (`.octo-selectable`) can be selected. */}
       <div className="shrink-0 border-b border-octo-hairline-soft">
-        <RoomHeader className="gap-2.5 pr-4">
-          <OctoMark size={18} />
-          <h1 className="octo-label shrink-0">Mission Control</h1>
-          <span className="ml-2 flex min-w-0 items-baseline gap-2 font-mono text-[11.5px]">
-            {counts
-              .filter((c) => c.n > 0)
-              .map((c, i) => (
-                <span key={c.label} className="flex items-baseline gap-2 whitespace-nowrap">
-                  {i > 0 && <span className="text-octo-mute">·</span>}
-                  <span className={`octo-tabular ${c.cls}`}>
-                    {c.n} {c.label}
+        <RoomHeader className="flex-wrap gap-x-4 pr-4">
+          <span data-testid="mission-control-identity" className={`flex min-w-0 items-center gap-2.5 ${HEADER_LINE}`}>
+            <OctoMark size={18} />
+            <h1 className="octo-label shrink-0">Mission Control</h1>
+            <span className="ml-2 flex min-w-0 items-baseline gap-2 overflow-hidden font-mono text-[11.5px]">
+              {counts
+                .filter((c) => c.n > 0)
+                .map((c, i) => (
+                  <span key={c.label} className="flex items-baseline gap-2 whitespace-nowrap">
+                    {i > 0 && <span className="text-octo-mute">·</span>}
+                    <span className={`octo-tabular ${c.cls}`}>
+                      {c.n} {c.label}
+                    </span>
                   </span>
-                </span>
-              ))}
+                ))}
+            </span>
           </span>
-          <span className="ml-auto flex shrink-0 items-center gap-2">
+          <span data-testid="mission-control-ledger" className={`ml-auto flex shrink-0 items-center gap-2 ${HEADER_LINE}`}>
             {activeRuns.length > 0 && (
               <span
                 className="mr-1 hidden items-baseline gap-2 font-mono text-[11.5px] sm:flex"
