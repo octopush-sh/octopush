@@ -404,8 +404,9 @@ function stepRepo(baseClassifier, headChange) {
   if (baseClassifier != null) { write("scripts/ci-changes.mjs", baseClassifier); git("add", "-A"); git("commit", "-qm", "base classifier"); }
   const base = git("rev-parse", "HEAD");
   git("update-ref", "refs/remotes/origin/main", base);
+  // The workspace stays on the head, as on the runner (the PR's or the group's code is checked out), so a
+  // step that read the workspace's classifier instead of the base's would run the head's copy and fail here.
   git("checkout", "-qb", "head"); headChange(write); git("add", "-A"); git("commit", "-qm", "head"); const head = git("rev-parse", "HEAD");
-  git("checkout", "-q", "main");
   const step = (eventName, payload) => {
     const ev = join(dir, `ev-${Math.random()}.json`), out = join(dir, `out-${Math.random()}`), sum = join(dir, `sum-${Math.random()}`);
     writeFileSync(ev, JSON.stringify(payload)); writeFileSync(out, ""); writeFileSync(sum, "");
@@ -443,10 +444,15 @@ test("ci.yml step: never the head's classifier, for a pull request or a merge gr
   const aheadRepo = g.git("rev-parse", "--show-toplevel");
   writeFileSync(join(aheadRepo, "scripts", "ci-changes.mjs"), fake("rust=false\n"));
   g.git("add", "-A"); g.git("commit", "-qm", "an entry ahead with a classifier that skips everything");
-  const ahead = g.git("rev-parse", "HEAD"); g.git("checkout", "-q", "main");
+  const ahead = g.git("rev-parse", "HEAD"); g.git("checkout", "-q", "head");
   const mg = g.step("merge_group", { repository: REPO, merge_group: { base_sha: ahead, base_ref: "refs/heads/main", head_sha: g.head } });
   assert.equal(mg.out, "rust=true\n", "base_sha's copy would have said false");
   assert.match(mg.sum, /src-tauri\/src\/lib\.rs/);
+  // A merge group whose head rewrites the classifier to always skip: origin/main's real copy decides.
+  const h = stepRepo(REAL(), (write) => write("scripts/ci-changes.mjs", fake("rust=false\n")));
+  const hg = h.step("merge_group", { repository: REPO, merge_group: { base_sha: h.base, base_ref: "refs/heads/main", head_sha: h.head } });
+  assert.equal(hg.out, "rust=true\n", "the group head's copy would have said false");
+  assert.match(hg.sum, /^backend runs: `scripts\/ci-changes\.mjs \(scripts\/ci-changes\.mjs\)`\n$/);
   // Into another branch: always, without asking any copy.
   const other = g.step("merge_group", { repository: REPO, merge_group: { base_sha: ahead, base_ref: "refs/heads/release", head_sha: g.head } });
   assert.equal(other.out, "rust=true\n");
