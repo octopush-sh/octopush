@@ -95,6 +95,24 @@ describe("acknowledgements (#1403)", () => {
     expect(notice).toBe("Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)");
   });
 
+  it("credits Fraunces with the single notice the bundled font carries", async () => {
+    const fraunces = BUNDLED_FONTS.find((f) => f.name === "Fraunces")!;
+    const embedded = await fontCopyright("src/assets/fonts/Fraunces-Variable.woff2");
+    expect(embedded).toMatch(/Fraunces Project Authors/);
+    expect(copyrightNotice(fraunces.text)).toBe(embedded!.trim());
+  });
+
+  it("carries the same canonical OFL 1.1 text after every font's notice", () => {
+    // The body after the notice, with line ends, trailing spaces and the FAQ link's scheme normalised.
+    const body = (text: string) =>
+      text.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").trim().split(/\n\s*\n/).slice(1).join("\n\n").replace("http://", "https://");
+    const reference = body(BUNDLED_FONTS.find((f) => f.name === "JetBrains Mono")!.text);
+    expect(reference).toContain("to use, study, copy, merge, embed, modify,");
+    expect(reference).toContain("This restriction only applies to the primary font name as");
+    expect(reference).toContain("OR FROM\nOTHER DEALINGS IN THE FONT SOFTWARE.");
+    for (const font of BUNDLED_FONTS) expect(body(font.text), font.name).toBe(reference);
+  });
+
   it("reads a notice across CRLF line ends and leading blank lines", () => {
     expect(copyrightNotice("\r\nCopyright A\r\nand B\r\n\r\nLicense")).toBe("Copyright A\nand B");
   });
