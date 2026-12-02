@@ -484,6 +484,8 @@ export function parseVerdict(text, secrets = [], { dataClass = false } = {}) {
  * the PM, the owner or anyone else put there are left alone.
  */
 export const MAX_QUEUE_TRIES = 2;
+/** GitHub refusals in a row at one head before the PR is parked (each costs two comments, every run). */
+export const MAX_QUEUE_REFUSALS = 3;
 export const QUEUE_RED_LABEL = "queue-red";
 export const queuedMarker = (sha) => `<!-- octopush-queued:${sha} -->`;
 export const queueFailedMarker = (sha) => `<!-- octopush-queue-failed:${sha} -->`;
@@ -492,6 +494,22 @@ export const queueRedMarker = (sha) => `<!-- octopush-queue-red:${sha} -->`;
 const endingWith = (comments, mark, by) => comments.filter((c) => sameLogin(c.user?.login, by) && (c.body ?? "").trimEnd().endsWith(mark)).length;
 export const queueTries = (comments, sha, by) => Math.max(0, endingWith(comments, queuedMarker(sha), by) - endingWith(comments, queueFailedMarker(sha), by));
 export const isQueueRed = (comments, sha, by) => endingWith(comments, queueRedMarker(sha), by) > 0;
+/**
+ * How many of automerge's tries at `sha` GitHub refused in a row, counting back
+ * from the last: a try is its queued marker, a refusal the failed marker right
+ * after it. A try with no failed marker after it went in (or its refusal
+ * couldn't be posted), and ends the run of refusals.
+ */
+export function queueRefusals(comments, sha, by) {
+  let refused = 0, open = false;
+  for (const c of comments) {
+    if (!sameLogin(c.user?.login, by)) continue;
+    const body = (c.body ?? "").trimEnd();
+    if (body.endsWith(queuedMarker(sha))) { if (open) refused = 0; open = true; }
+    else if (body.endsWith(queueFailedMarker(sha)) && open) { refused++; open = false; }
+  }
+  return open ? 0 : refused;
+}
 /**
  * Did automerge itself put the PR in the queue at `sha` (its queue entry `entry`)?
  * A person's entry (the owner's or a collaborator's *Merge when ready*) never is;
@@ -600,7 +618,8 @@ export { RELEASE_BRANCH, RELEASE_PR_STALE_MS, openReleasePr } from "./gh.mjs";
  * meets a hard refusal is taken out of the queue as it is parked; an entry the
  * PM or a person queued is left alone (botQueued). One that left the queue
  * unmerged MAX_QUEUE_TRIES times goes to a fix round instead of back in, or is
- * parked when its head already contains main.
+ * parked when its head already contains main; one GitHub refuses to enqueue
+ * MAX_QUEUE_REFUSALS times in a row at one head is parked.
  * Returns { merged }, { queued }, { queueRed[, parked] }, { leftAlone } or { merged: false, why }.
  */
 export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh = null } = {}) {
@@ -685,7 +704,23 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
     }
     if (!q.queued) {
       // Not in: that try is taken back (best effort; if this fails too, it still counts).
-      try { actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, { body: `It didn't go in the queue: ${sanitize(q.why.join("; "))}\n\n${queueFailedMarker(sha)}` }); } catch { /* counted: an early fix round at worst */ }
+      // GitHub refusing again and again at one head would cost two comments every
+      // run without end: after MAX_QUEUE_REFUSALS in a row, parked instead, with
+      // one comment that still takes the try back (removing needs-owner buys one more).
+      const refused = queueRefusals(comments, sha, ids.reviewer) + 1;
+      const reason = sanitize(q.why.join("; ")).replace(/\s+/g, " ").trim();
+      if (refused >= MAX_QUEUE_REFUSALS) {
+        let noted = true;
+        try {
+          // The comment first: it takes the try back even if the label fails (then the next refusal parks it).
+          actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, {
+            body: `Not auto-merged — needs the owner:\n\n- GitHub refused to put this in main's merge queue ${refused} times in a row at \`${sha.slice(0, 7)}\` (last: ${reason}). Not tried again at this commit: fix what GitHub names, or remove \`needs-owner\` for one more try.\n\n${queueFailedMarker(sha)}`,
+          });
+          actGh.send("POST", `repos/${APP_REPO}/issues/${n}/labels`, { labels: ["needs-owner"] });
+        } catch { noted = false; /* without the comment the try counts as one that went in: MAX_QUEUE_TRIES still bounds it */ }
+        return { merged: false, parked: noted, why: [`GitHub refused to put it in main's merge queue ${refused} times in a row at ${sha.slice(0, 7)}: parked (last: ${q.why.join("; ")})`] };
+      }
+      try { actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, { body: `It didn't go in the queue (refusal ${refused} of ${MAX_QUEUE_REFUSALS} in a row before it is parked): ${reason}\n\n${queueFailedMarker(sha)}` }); } catch { /* counted: an early fix round at worst */ }
       return { merged: false, why: q.why.map((w) => `could not put it in the merge queue: ${w}`) };
     }
     if (labelsOf(pr).includes(QUEUE_RED_LABEL)) { try { actGh.send("DELETE", `repos/${APP_REPO}/issues/${n}/labels/${QUEUE_RED_LABEL}`); } catch { /* a stale label only */ } }

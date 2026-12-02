@@ -64,7 +64,7 @@ export const incompleteReason = (q) => `main's merge queue doesn't require ${q.m
 
 export const ENQUEUE = `mutation($id: ID!, $sha: GitObjectID!) {
   enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $sha }) {
-    mergeQueueEntry { state position }
+    mergeQueueEntry { state position enqueuer { __typename login } }
   }
 }`;
 
@@ -130,8 +130,8 @@ export function dequeue(gh, nodeId) {
  * App's token) sends the mutation. Already queued at that head counts as
  * queued (a retry must not fail on it). With `containsMain`, only a head that
  * already contains main is queued (the release: whatever lands below it must
- * be in its notes). Returns { queued, state, position, already } or
- * { queued: false, why }. Throws when GitHub refuses the mutation.
+ * be in its notes). Returns { queued, state, position, already[, enqueuer] }
+ * or { queued: false, why }. Throws when GitHub refuses the mutation.
  */
 export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false } = {}) {
   const pr = gh.get(`repos/${repo}/pulls/${n}`);
@@ -143,11 +143,12 @@ export function enqueue(gh, queueGh, repo, n, sha, { containsMain = false } = {}
     if (behind !== 0) return { queued: false, why: [Number.isInteger(behind) ? `main moved: ${short(sha)} is ${behind} commit(s) behind it` : "can't tell whether the head contains main"] };
   }
   const now = prState(gh, repo, n);
-  if (now.mergeQueueEntry && now.headRefOid === sha) return { queued: true, already: true, state: now.mergeQueueEntry.state, position: now.mergeQueueEntry.position };
+  const withEnqueuer = (e) => (e.enqueuer ? { enqueuer: e.enqueuer } : {});
+  if (now.mergeQueueEntry && now.headRefOid === sha) return { queued: true, already: true, state: now.mergeQueueEntry.state, position: now.mergeQueueEntry.position, ...withEnqueuer(now.mergeQueueEntry) };
   const res = queueGh.graphql(ENQUEUE, { id: pr.node_id, sha });
   const entry = res?.data?.enqueuePullRequest?.mergeQueueEntry;
   if (!entry) throw new Error(`GitHub returned no queue entry for #${n}`);
-  return { queued: true, already: false, state: entry.state, position: entry.position };
+  return { queued: true, already: false, state: entry.state, position: entry.position, ...withEnqueuer(entry) };
 }
 
 /**
@@ -225,6 +226,21 @@ export function checkRefusals(gh, repo, n, sha) {
   return why;
 }
 
+/**
+ * How GitHub reports who enqueued: automerge.mjs (botQueued) treats an entry
+ * a `User` enqueued as a person's and never touches it. An entry the App made
+ * must read back as a `Bot`, or parking can't take automerge's own entries out
+ * (docs/ROUTINES.md, "Watch the first merges").
+ */
+export function enqueuerLine(enqueuer, byApp) {
+  if (!enqueuer) return "enqueuer: not reported";
+  const who = `${enqueuer.__typename ?? "unknown type"} ${enqueuer.login ?? "(no login)"}`;
+  if (byApp && enqueuer.__typename === "User") {
+    return `::warning title=merge queue::GitHub reports this App-made entry as enqueued by ${who}, not a Bot: automerge will treat its own entries as someone else's (it leaves them alone, so parking won't take them out of the queue). See docs/ROUTINES.md, "Watch the first merges".`;
+  }
+  return `enqueuer: ${who}`;
+}
+
 function parseArgs(argv) {
   const opts = { repo: process.env.OCTOPUSH_ROUTINE_REPO || APP_REPO, timeoutSec: null, pollSec: 30, containsMain: false };
   const pos = [];
@@ -281,6 +297,7 @@ function main(argv, env = process.env) {
     const r = enqueue(gh, token ? makeGh(ghRunAs(token)) : gh, opts.repo, n, sha, { containsMain: opts.containsMain });
     if (!r.queued) { console.log(`not queued #${n}:\n${r.why.map((w) => `  - ${w}`).join("\n")}`); return 1; }
     console.log(`queued #${n} at ${short(sha)} in main's merge queue (${r.already ? "already there, " : ""}${r.state}, position ${r.position})`);
+    console.log(enqueuerLine(r.enqueuer, !!token && !r.already));
     return 0;
   }
   const r = waitForMerge(gh, opts.repo, n, sha, { timeoutSec: opts.timeoutSec ?? 5400, pollSec: opts.pollSec });

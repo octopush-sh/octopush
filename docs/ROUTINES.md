@@ -187,7 +187,10 @@ posted **before** the enqueue, so a try counts even if nothing can be posted aft
 comment can't be posted, the PR isn't queued (a pause, retried next run). If GitHub refuses the
 enqueue, a second comment ending in `<!-- octopush-queue-failed:<sha> -->` takes the try back;
 if that one can't be posted either, the try still counts (one fix round too early at worst,
-never an endless loop). Found again open, approved at that head and out of the queue, the PR is
+never an endless loop). GitHub refusing **3** times in a row at the same head (counted back from
+the last try; a try that went in starts the count again) parks the PR (`needs-owner`) with one
+comment, which names GitHub's last reason and still takes the try back, instead of two more
+comments every run; removing `needs-owner` buys one more try. Found again open, approved at that head and out of the queue, the PR is
 queued once more, and the comment says it left before. After **2** tries at the same head it
 isn't queued again, and `automerge.mjs` asks GitHub how far the head is behind `main`:
 - **Behind `main`:** the `queue-red` label and a comment ending in
@@ -235,8 +238,9 @@ green run with a skipped job) and only when your account started it (the PM uses
 token is refused). It refuses unless the PR is open, into `main`, not a draft, its head is exactly
 `sha`, CI is green on that commit, `main`'s queue requires CI's four checks, and no release PR is
 open (unless it is that release PR). Then, before the token exists, it posts a comment on the PR
-ending in `<!-- octopush-pm-queued:<sha> -->`, as the workflow's bot (its one write permission,
-`issues: write`), which tells `automerge.mjs` the entry is the PM's. Then it enqueues at `sha`
+ending in `<!-- octopush-pm-queued:<sha> -->`, as the workflow's bot (the job's one write
+permission, `pull-requests: write`: a workflow token can be refused a comment on a PR with
+`issues: write` alone), which tells `automerge.mjs` the entry is the PM's. Then it enqueues at `sha`
 with the App's token, revokes the token, and waits up to 85 min: the run passes when the PR merged at that head and fails when it
 left the queue unmerged. The review rule is unchanged: an independent review must have approved
 that exact commit first (VISION.md §8).
@@ -365,6 +369,15 @@ would never run and nothing could merge. Then:
      and see the next `nightly-review` `merge` job's comment say *Taken out of main's merge
      queue* and the PR leave the queue. If the comment says *Still in main's merge queue*
      instead, remove it by hand and tell the PM: the dequeue then needs the App's token.
+   - **An entry the App made reads back as a bot.** automerge treats an entry a person enqueued
+     as theirs and never touches it, and tells them apart by `mergeQueueEntry.enqueuer`'s type.
+     pm-merge's *Put the PR in main's merge queue* step prints `enqueuer: Bot <the App's login>`
+     right after `queued #N …`. If it prints a `::warning` saying GitHub reports the entry as
+     enqueued by a `User`, automerge will treat its own entries as someone else's: still safe
+     (it never dequeues, labels or comments on them), but parking no longer takes them out of
+     the queue. The queue can stay on; until it is fixed, whoever adds `needs-owner` to a PR in
+     the queue also clicks **Remove from queue** on it. Tell the PM, so automerge recognises the
+     App by its login instead.
    - Then the next `nightly-release`: its *Put the release PR in main's merge queue* and *Wait for
      the merge queue, then tag* steps, and the tag on the commit the queue landed.
 5. **To turn it off:** set the ruleset to **Disabled**. The scripts see no queue and merge

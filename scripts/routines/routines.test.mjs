@@ -2863,8 +2863,8 @@ test("redaction: `token <hex>` (git's and gh's header form) is redacted; a word 
 });
 
 // ---------------------------------------------------------------- main's merge queue (merge-queue.mjs)
-import { queueMode, REQUIRED_CHECKS, enqueue, enqueueRefusals, queueOutcome, waitForMerge, waitForEmpty, checkRefusals, ENQUEUE, DEQUEUE, MISSING_LOOKS } from "./merge-queue.mjs";
-import { queuedMarker, queueRedMarker, queueFailedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, MAX_QUEUE_TRIES, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
+import { queueMode, REQUIRED_CHECKS, enqueue, enqueueRefusals, queueOutcome, waitForMerge, waitForEmpty, checkRefusals, enqueuerLine, ENQUEUE, DEQUEUE, MISSING_LOOKS } from "./merge-queue.mjs";
+import { queuedMarker, queueRedMarker, queueFailedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, queueRefusals, MAX_QUEUE_TRIES, MAX_QUEUE_REFUSALS, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
 
 const QSHA = "a".repeat(40);
 /** A GitHub that also answers GraphQL: `state(body)` for a PR's state, `entries()` for the queue, `mutation(body)` for writes. Records every call. */
@@ -3090,6 +3090,101 @@ test("tryMerge: a try is recorded or not tried; an enqueue GitHub refuses takes 
   assert.ok(posted >= 2, "the stale label's removal was tried, and its failure ignored");
 });
 
+test(`tryMerge: GitHub refusing the enqueue ${MAX_QUEUE_REFUSALS} times in a row at one head parks the PR, with one comment`, () => {
+  const Q = (x = QSHA) => by(`try\n\n${queuedMarker(x)}`), F = (x = QSHA) => by(`no\n\n${queueFailedMarker(x)}`);
+  // Counting back from the last try: a try with no refusal after it went in, and ends the run.
+  assert.equal(queueRefusals([], QSHA, "octo-reviewer"), 0);
+  assert.equal(queueRefusals([Q(), F()], QSHA, "octo-reviewer"), 1);
+  assert.equal(queueRefusals([Q(), F(), Q(), F()], QSHA, "octo-reviewer"), 2);
+  assert.equal(queueRefusals([Q(), F(), Q(), F(), Q()], QSHA, "octo-reviewer"), 0, "the last try went in");
+  assert.equal(queueRefusals([Q(), F(), Q(), Q(), F()], QSHA, "octo-reviewer"), 1, "a try that went in in between starts the count again");
+  assert.equal(queueRefusals([F(), Q(), F()], QSHA, "octo-reviewer"), 1, "a refusal with no try before it is nothing");
+  assert.equal(queueRefusals([Q(), F(), Q("b".repeat(40)), F("b".repeat(40)), Q(), F()], QSHA, "octo-reviewer"), 2, "another head's markers say nothing");
+  assert.equal(queueRefusals([Q(), { user: { login: "stranger" }, body: queueFailedMarker(QSHA) }, Q(), by(`${queueFailedMarker(QSHA)} quoted`)], QSHA, "octo-reviewer"), 0, "forged refusals don't count");
+
+  const refusing = () => queueGh({ mutation: () => ({ errors: [{ message: "Pull request is in an unmergeable state" }] }) });
+  const comments = (act) => act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
+  // The second refusal in a row: said, counted, not parked.
+  const act = fakeGh([]);
+  const second = tryMerge(queueLane({ comments: [Q(), F()] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh });
+  assert.match(second.why.join(), /could not put it in the merge queue/);
+  assert.match(comments(act)[1], new RegExp(`refusal 2 of ${MAX_QUEUE_REFUSALS} in a row before it is parked`));
+  assert.ok(!act.writes.some((w) => w.body.labels), "not parked yet");
+  // The third: parked, and one comment instead of the refusal's (the try is still taken back).
+  const act2 = fakeGh([]);
+  const third = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh });
+  assert.equal(third.parked, true, third.why.join());
+  assert.match(third.why.join(), /GitHub refused to put it in main's merge queue 3 times in a row at aaaaaaa: parked/);
+  const said = comments(act2);
+  assert.equal(said.length, 2, "the try, then the one park comment");
+  assert.match(said[1], /^Not auto-merged — needs the owner:\n\n- GitHub refused to put this in main's merge queue 3 times in a row at `aaaaaaa` \(last: GraphQL: Pull request is in an unmergeable state\)\. Not tried again at this commit/);
+  assert.ok(said[1].endsWith(queueFailedMarker(QSHA)));
+  assert.ok(act2.writes.some((w) => w.body.labels?.includes("needs-owner")));
+  const after = [Q(), F(), Q(), F(), by(said[0]), by(said[1])];
+  assert.equal(queueTries(after, QSHA, "octo-reviewer"), 0, "refusals never count as tries");
+  assert.equal(queueRefusals(after, QSHA, "octo-reviewer"), 3);
+  // A try that went in and left resets the count: no park on the next refusal.
+  const act3 = fakeGh([]);
+  assert.equal(tryMerge(queueLane({ comments: [Q(), F(), Q(), F(), Q()] }).gh, act3.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh }).parked, undefined);
+  assert.ok(!act3.writes.some((w) => w.body.labels));
+  // The owner removed needs-owner: one more try, and parked again if GitHub still refuses.
+  const act4 = fakeGh([]);
+  assert.equal(tryMerge(queueLane({ comments: after }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: refusing().gh }).parked, true);
+  assert.match(comments(act4)[1], /4 times in a row/);
+  // The park comment can't be posted: no label without its reason, and not reported as parked.
+  const tried = [];
+  const flaky = makeGh((args) => { if (args[0] === "-X") { tried.push(args[2]); if (tried.length > 1) throw new Error("gh: HTTP 502"); } return "{}"; });
+  const lost = tryMerge(queueLane({ comments: [Q(), F(), Q(), F()] }).gh, flaky, 7, ids, { waitMs: 1, queueGh: refusing().gh });
+  assert.equal(lost.parked, false);
+  assert.deepEqual(tried.map((p) => p.replace(/^.*\/issues\/7\//, "")), ["comments", "comments"], "the try, then the park comment, which failed: no label after it");
+});
+
+test("merge queue: the enqueue reports who GitHub says enqueued, and warns when the App reads as a person", async () => {
+  assert.match(ENQUEUE, /mergeQueueEntry \{ state position enqueuer \{ __typename login \} \}/);
+  const reads = queueGh({ routes: [[/pulls\/7$/, openPr()]], state: () => queuedState({ mergeQueueEntry: null }) });
+  const app = { __typename: "Bot", login: "some-app" };
+  const writes = queueGh({ mutation: () => ({ data: { enqueuePullRequest: { mergeQueueEntry: { state: "QUEUED", position: 2, enqueuer: app } } } }) });
+  assert.deepEqual(enqueue(reads.gh, writes.gh, APP_REPO, 7, QSHA).enqueuer, app);
+  assert.equal(enqueuerLine(app, true), "enqueuer: Bot some-app");
+  assert.match(enqueuerLine({ __typename: "User", login: "some-app" }, true), /^::warning title=merge queue::GitHub reports this App-made entry as enqueued by User some-app, not a Bot: automerge will treat its own entries as someone else's/);
+  assert.equal(enqueuerLine({ __typename: "User", login: "a-person" }, false), "enqueuer: User a-person", "no warning for an entry the App didn't just make");
+  assert.equal(enqueuerLine(null, true), "enqueuer: not reported", "nothing reported: automerge goes by its markers alone");
+
+  // The CLI prints it after the enqueue (pm-merge's and the release's logs carry the check).
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { rmSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "mq-"));
+  try {
+    writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash
+shift
+if [ "$1" = "-X" ] && [ "$3" = "graphql" ]; then
+  body="$(cat)"
+  case "$body" in
+    *enqueuePullRequest*) echo '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"state":"QUEUED","position":1,"enqueuer":{"__typename":"'"$STUB_TYPE"'","login":"some-app"}}}}}' ;;
+    *) echo '{"data":{"repository":{"pullRequest":{"state":"OPEN","merged":false,"headRefOid":"${QSHA}","mergeCommit":null,"mergeQueueEntry":null}}}}' ;;
+  esac
+  exit 0
+fi
+case "$1" in
+  repos/*/pulls/7) echo '{"number":7,"state":"open","draft":false,"node_id":"PR_7","base":{"ref":"main"},"head":{"sha":"${QSHA}"}}' ;;
+  *) echo '[]' ;;
+esac
+`, { mode: 0o755 });
+    const cli = (type) => spawnSync(process.execPath, [fileURLToPath(new URL("./merge-queue.mjs", import.meta.url)), "enqueue", "7", QSHA], {
+      encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "app-token", OCTOPUSH_ROUTINE_REPO: APP_REPO, STUB_TYPE: type },
+    });
+    const bot = cli("Bot");
+    assert.equal(bot.status, 0, bot.stderr);
+    assert.match(bot.stdout, /queued #7 at aaaaaaa in main's merge queue \(QUEUED, position 1\)\nenqueuer: Bot some-app\n/);
+    const user = cli("User");
+    assert.equal(user.status, 0, user.stderr);
+    assert.match(user.stdout, /\n::warning title=merge queue::GitHub reports this App-made entry as enqueued by User some-app, not a Bot/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("tryMerge: no token, unreadable or incomplete rules, or an unreadable queue place: a pause, never a park or a GITHUB_TOKEN enqueue", () => {
   const act = fakeGh([]);
   assert.match(tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1 }).why.join(), /paused: main has a merge queue and this run has no token/);
@@ -3295,7 +3390,13 @@ test("workflows: the merge queue is entered only with the App's token, pinned, m
   const p = (s) => { const i = pm.indexOf(s); assert.ok(i > 0, s); return i; };
   assert.ok(p("GITHUB_REF") < p("merge-queue.mjs check") && p("merge-queue.mjs check") < p("create-github-app-token") && p("create-github-app-token") < p("merge-queue.mjs enqueue") && p("merge-queue.mjs enqueue") < p("name: Revoke the queue token") && p("name: Revoke the queue token") < p("merge-queue.mjs wait"));
   revoke(pm, "token");
-  assert.match(pm, /\npermissions:\n  contents: read\n  pull-requests: read\n  actions: read[^\n]*\n  issues: write[^\n]*\n\n/, "issues: write only for the PM's marker");
+  // Permissions: none by default; the one job reads, and writes only PR comments (the PM's marker).
+  const perms = (block) => Object.fromEntries([...block.matchAll(/^\s+([a-z-]+): (read|write|none)\b/gm)].map((m) => [m[1], m[2]]));
+  assert.match(pm, /\npermissions: \{\}/, "nothing for the workflow as a whole");
+  assert.equal((pm.match(/^\s*permissions:/gm) ?? []).length, 2, "the workflow's {} and the one job's");
+  const jobPerms = /\n  enqueue:\n(?:    [^\n]*\n)*?    permissions:\n((?:      [a-z-]+: [^\n]*\n)+)/.exec(pm);
+  assert.ok(jobPerms, "the enqueue job lists its permissions");
+  assert.deepEqual(perms(jobPerms[1]), { contents: "read", "pull-requests": "write", actions: "read" }, "a comment on a PR needs pull-requests: write; no contents: write, so this token can't merge");
   // The PM's marker goes up before the token exists and before the enqueue: the last queue marker at this head is the PM's.
   assert.ok(p("merge-queue.mjs check") < p("octopush-pm-queued:$SHA") && p("octopush-pm-queued:$SHA") < p("create-github-app-token"));
   const markStep = pm.slice(pm.lastIndexOf("\n      - ", p("octopush-pm-queued:$SHA")), pm.indexOf("\n      - ", p("octopush-pm-queued:$SHA")));
