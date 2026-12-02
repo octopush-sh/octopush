@@ -10,6 +10,7 @@ import { openWhatsNewForCurrentVersion } from "../../lib/whatsNewLaunch";
 import { ReleaseNotes } from "../ReleaseNotes";
 import { installedNotes } from "../../lib/releaseNotes";
 import { BUNDLED_FONTS, copyrightNotice, type Acknowledgement } from "../../lib/acknowledgements";
+import { Reveal } from "../primitives/Reveal";
 
 /** Reference links are plain content: sage ink, a quiet underline that turns
  *  ivory on hover. Never brass. Exported for the test. */
@@ -241,20 +242,14 @@ function AcknowledgementRow({ item }: { item: Acknowledgement }) {
           {open ? "Hide the license" : "Read the license"}
         </button>
       </div>
-      <div
-        className="grid transition-[grid-template-rows] duration-[var(--dur-standard)] ease-[var(--ease-octo)] motion-reduce:transition-none"
-        style={{ gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: open ? "1fr" : "0fr" }}
-      >
-        <div className="min-h-0 overflow-hidden" inert={!open} aria-hidden={!open}>
-          <pre
-            id={textId}
-            aria-label={`${item.name} license`}
-            className="octo-selectable mt-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-control bg-octo-panel-2 p-3 font-mono text-[11px] leading-[1.55] text-octo-sage"
-          >
-            {item.text.trim()}
-          </pre>
-        </div>
-      </div>
+      <Reveal open={open} id={textId} className="grid-cols-[minmax(0,1fr)]">
+        <pre
+          aria-label={`${item.name} license`}
+          className="octo-selectable mt-2.5 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words rounded-control bg-octo-panel-2 p-3 font-mono text-[11px] leading-[1.55] text-octo-sage"
+        >
+          {item.text.trim()}
+        </pre>
+      </Reveal>
     </div>
   );
 }

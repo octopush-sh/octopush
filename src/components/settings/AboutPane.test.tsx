@@ -124,6 +124,7 @@ describe("AboutPane — acknowledgements (#1403)", () => {
     expect(screen.getByRole("heading", { name: "Acknowledgements" })).toBeInTheDocument();
     for (const name of ["Spectral", "JetBrains Mono", "Fraunces"]) expect(section.textContent).toContain(name);
     expect(section.textContent).toContain("Copyright 2020 The JetBrains Mono Project Authors");
+    expect(section.textContent).toContain("Copyright 2017 The Spectral Project Authors");
   });
 
   it("folds the full license text until asked, then shows it", () => {
@@ -132,13 +133,19 @@ describe("AboutPane — acknowledgements (#1403)", () => {
     expect(buttons).toHaveLength(3);
     const mono = screen.getByLabelText("JetBrains Mono license");
     expect(mono.textContent).toContain("SIL OPEN FONT LICENSE Version 1.1");
-    const toggle = buttons.find((b) => b.getAttribute("aria-controls") === mono.id)!;
+    // The fold is the Reveal primitive: the button controls it, it hides and inerts the text.
+    const fold = mono.closest("[aria-hidden]")!;
+    expect(fold.id).not.toBe("");
+    const toggle = buttons.find((b) => b.getAttribute("aria-controls") === fold.id)!;
+    expect(toggle).toBeDefined();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(mono.parentElement).toHaveAttribute("aria-hidden", "true");
+    expect(fold).toHaveAttribute("aria-hidden", "true");
+    expect(mono.parentElement).toHaveAttribute("inert");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(toggle).toHaveTextContent("Hide the license");
-    expect(mono.parentElement).toHaveAttribute("aria-hidden", "false");
+    expect(fold).toHaveAttribute("aria-hidden", "false");
+    expect(mono.parentElement).not.toHaveAttribute("inert");
   });
 });
 
