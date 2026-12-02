@@ -1,5 +1,6 @@
 import { PenLine } from "lucide-react";
 import type { AiFinding } from "../../lib/aiReview";
+import { FOCUS_RING } from "../controls/Button";
 
 /** Severity speaks through color, not brass: rouge = high, warning = medium,
  *  mute = low. Brass stays reserved for the jump glyph and active states. */
@@ -54,7 +55,7 @@ export function AiFindingCard({
               onClick={() => onEdit(finding.file!, finding.line)}
               aria-label="Open in editor"
               title="Open in editor to fix"
-              className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-[0.12em] text-octo-mute transition-colors hover:text-octo-sage focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-octo-brass"
+              className={`octo-label flex items-center gap-1 rounded-control transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
             >
               <PenLine size={11} /> Edit
             </button>

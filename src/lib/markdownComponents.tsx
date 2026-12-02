@@ -15,9 +15,10 @@ function lineAttr(node: PositionedNode): { "data-md-line"?: number } {
 }
 
 /** Document-grade renderers for the REVIEW Markdown preview, styled with
- *  Onyx & Brass tokens. Separate from ChatMessage's chat-tuned map (which
- *  renders h3 as a brass eyebrow; both maps render hr as a solid hairline —
- *  the brass gradient rule is retired). */
+ *  Onyx & Brass tokens. Separate from ChatMessage's chat-tuned map (both
+ *  maps render their small headings and table headers in the label voice,
+ *  #1393, and hr as a solid hairline — the brass mono eyebrow and the brass
+ *  gradient rule are retired). */
 /** True for an image source that would be fetched from the network. */
 export function isRemoteSrc(src: string): boolean {
   return /^(https?:)?\/\//i.test(src.trim());
@@ -38,10 +39,10 @@ export function markdownComponents(opts: { blockRemoteImages?: boolean } = {}): 
       <h4 {...lineAttr(node)} className="mb-1.5 mt-4 font-serif text-[13px] text-octo-ivory first:mt-0">{children}</h4>
     ),
     h5: ({ children, node }) => (
-      <h5 {...lineAttr(node)} className="mb-1.5 mt-3 font-mono text-[10px] uppercase tracking-[0.22em] text-octo-brass first:mt-0">{children}</h5>
+      <h5 {...lineAttr(node)} className="octo-label mb-1.5 mt-3 text-octo-sage first:mt-0">{children}</h5>
     ),
     h6: ({ children, node }) => (
-      <h6 {...lineAttr(node)} className="mb-1.5 mt-3 font-mono text-[9px] uppercase tracking-[0.22em] text-octo-mute first:mt-0">{children}</h6>
+      <h6 {...lineAttr(node)} className="octo-label mb-1.5 mt-3 first:mt-0">{children}</h6>
     ),
     p: ({ children, node }) => (
       <p {...lineAttr(node)} className="mb-3 font-sans text-[13px] leading-[1.6] text-octo-sage last:mb-0">{children}</p>
@@ -107,7 +108,7 @@ export function markdownComponents(opts: { blockRemoteImages?: boolean } = {}): 
     ),
     tr: ({ children, node }) => <tr {...lineAttr(node)}>{children}</tr>,
     th: ({ children }) => (
-      <th className="border-b border-octo-hairline bg-octo-panel px-3 py-2 text-left font-mono text-[9px] uppercase tracking-[0.25em] text-octo-brass">{children}</th>
+      <th className="border-b border-octo-hairline bg-octo-panel px-3 py-2 text-left octo-label text-octo-sage">{children}</th>
     ),
     td: ({ children }) => (
       <td className="border-b border-octo-hairline px-3 py-2 text-octo-sage">{children}</td>
