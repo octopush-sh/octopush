@@ -2395,7 +2395,7 @@ test("tryMerge pauses while main is red — except for a head that contains main
   assert.equal(openReleasePr(fakeGh([[/pulls\?state=open/, [rel]]]).gh), 12);
   const now = Date.parse("2026-11-26T12:00:00Z");
   assert.equal(openReleasePr(fakeGh([[/pulls\?state=open/, [{ ...rel, updated_at: "2026-11-26T10:30:00Z" }]]]).gh, APP_REPO, now), 12, "a release in flight pauses");
-  assert.equal(openReleasePr(fakeGh([[/pulls\?state=open/, [{ ...rel, updated_at: "2026-11-26T07:00:00Z" }]]]).gh, APP_REPO, now), null, "one a killed run left behind doesn't pause forever");
+  assert.equal(openReleasePr(fakeGh([[/pulls\?state=open/, [{ ...rel, updated_at: "2026-11-26T05:00:00Z" }]]]).gh, APP_REPO, now), null, "one a killed run left behind doesn't pause forever");
 });
 
 test("mainCi: green, red, a failed job in a running CI, the parent's verdict for a head without one", () => {
@@ -2860,4 +2860,446 @@ test("redaction: `token <hex>` (git's and gh's header form) is redacted; a word 
   assert.equal(redact("TOKEN ABCDEF0123456789ABCD"), "TOKEN [redacted]");
   assert.equal(redact("the token cache expired"), "the token cache expired");
   assert.equal(redact("token 0123456789abc"), "token 0123456789abc", "under 20 hex digits: an ordinary number");
+});
+
+// ---------------------------------------------------------------- main's merge queue (merge-queue.mjs)
+import { queueMode, REQUIRED_CHECKS, enqueue, enqueueRefusals, queueOutcome, waitForMerge, waitForEmpty, checkRefusals, ENQUEUE, DEQUEUE, MISSING_LOOKS } from "./merge-queue.mjs";
+import { queuedMarker, queueRedMarker, queueFailedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, MAX_QUEUE_TRIES, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
+
+const QSHA = "a".repeat(40);
+/** A GitHub that also answers GraphQL: `state(body)` for a PR's state, `entries()` for the queue, `mutation(body)` for writes. Records every call. */
+function queueGh({ routes = [], state = () => null, entries = () => [], mutation = () => ({ data: { enqueuePullRequest: { mergeQueueEntry: { state: "QUEUED", position: 1 } } } }) } = {}) {
+  const calls = [];
+  const run = (args, input) => {
+    if (args[0] === "-X" && args[2] === "graphql") {
+      const body = JSON.parse(input);
+      calls.push({ graphql: true, body });
+      if (/^mutation/.test(body.query.trim())) return JSON.stringify(mutation(body));
+      if (/mergeQueue\(branch/.test(body.query)) return JSON.stringify({ data: { repository: { mergeQueue: { entries: { nodes: entries().map((number) => ({ pullRequest: { number } })) } } } } });
+      return JSON.stringify({ data: { repository: { pullRequest: state(body) } } });
+    }
+    if (args[0] === "-X") { calls.push({ method: args[1], path: args[2], body: JSON.parse(input ?? "{}") }); return JSON.stringify({ merged: true }); }
+    const path = args[0].replace(/[?&]per_page=100&page=\d+$/, "");
+    calls.push({ get: path });
+    for (const [re, val] of routes) if (re.test(path)) return JSON.stringify(typeof val === "function" ? val(path) : val);
+    return "[]";
+  };
+  return { gh: makeGh(run), calls };
+}
+const openPr = (over = {}) => ({ number: 7, state: "open", draft: false, node_id: "PR_7", base: { ref: "main" }, head: { sha: QSHA }, ...over });
+const queuedState = (over = {}) => ({ state: "OPEN", merged: false, headRefOid: QSHA, mergeCommit: null, mergeQueueEntry: { state: "QUEUED", position: 1 }, ...over });
+const checksRule = (contexts = REQUIRED_CHECKS) => ({ type: "required_status_checks", parameters: { strict_required_status_checks_policy: false, required_status_checks: contexts.map((context) => ({ context, integration_id: 15368 })) } });
+const QUEUE_ON = [{ type: "deletion" }, { type: "merge_queue", parameters: { merge_method: "MERGE" } }, checksRule()];
+const mutations = (calls) => calls.filter((c) => c.graphql && /^mutation/.test(c.body.query.trim()));
+
+test("merge queue: 'on' only with the queue AND every CI check required; unreadable rules are not 'off'", () => {
+  const rules = (val) => queueGh({ routes: [[/rules\/branches\/main$/, val]] }).gh;
+  assert.deepEqual(queueMode(rules([])), { mode: "off" });
+  assert.deepEqual(queueMode(rules([{ type: "deletion" }, checksRule()])), { mode: "off" });
+  assert.deepEqual(queueMode(rules(QUEUE_ON)), { mode: "on" });
+  assert.deepEqual(queueMode(rules([{ type: "merge_queue", parameters: {} }])), { mode: "incomplete", missing: REQUIRED_CHECKS });
+  assert.deepEqual(queueMode(rules([{ type: "merge_queue", parameters: {} }, checksRule(["frontend", "repo-rules"])])), { mode: "incomplete", missing: ["backend", "sandbox-end"] });
+  assert.deepEqual(queueMode(rules([{ type: "merge_queue", parameters: {} }, checksRule(["frontend-x", "backend2", "repo-rules", "sandbox-end"])])).missing, ["frontend", "backend"], "names match exactly, never as substrings");
+  assert.deepEqual(queueMode(rules([{ type: "merge_queue", parameters: {} }, checksRule(["frontend", "backend"]), checksRule(["repo-rules", "sandbox-end"])])), { mode: "on" }, "checks from two rules add up");
+  assert.throws(() => queueMode(rules({ message: "Not Found" })), /could not read the rules/);
+  assert.throws(() => queueMode(makeGh(() => { throw new Error("gh: HTTP 502"); })));
+});
+
+test("merge queue: the required checks are ci.yml jobs that run on every PR and merge group", async () => {
+  const { readFileSync } = await import("node:fs");
+  const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  for (const c of REQUIRED_CHECKS) {
+    const i = ci.indexOf(`\n  ${c}:\n`);
+    assert.ok(i >= 0, `ci.yml has a job ${c}`);
+    const job = ci.slice(i + 1, ci.slice(i + 1).search(/\n  [a-z-]+:\n/) + i + 1);
+    assert.doesNotMatch(job, /\n    if: .*(refs\/heads\/main|event_name ==)/, `${c} isn't limited to some events`);
+  }
+});
+
+test("merge queue: GraphQL errors throw even with HTTP 200", () => {
+  const gh = makeGh(() => JSON.stringify({ errors: [{ message: "Pull request is not mergeable" }] }));
+  assert.throws(() => gh.graphql("query { viewer { login } }"), /GraphQL: Pull request is not mergeable/);
+});
+
+test("merge queue: an enqueue re-reads the PR, refuses any other head, and pins the mutation to the reviewed one", () => {
+  const reads = queueGh({ routes: [[/pulls\/7$/, openPr()]], state: () => queuedState({ mergeQueueEntry: null }) });
+  const writes = queueGh();
+  const r = enqueue(reads.gh, writes.gh, APP_REPO, 7, QSHA);
+  assert.deepEqual(r, { queued: true, already: false, state: "QUEUED", position: 1 });
+  assert.equal(writes.calls.length, 1, "the mutation goes out with the queue token's client, and only that");
+  assert.equal(writes.calls[0].body.query, ENQUEUE);
+  assert.match(ENQUEUE, /expectedHeadOid: \$sha/);
+  assert.deepEqual(writes.calls[0].body.variables, { id: "PR_7", sha: QSHA });
+  assert.equal(mutations(reads.calls).length, 0, "the reading client never enqueues");
+
+  for (const [pr, re] of [
+    [openPr({ head: { sha: "b".repeat(40) } }), /head is bbbbbbb, not aaaaaaa/],
+    [openPr({ state: "closed" }), /not open/],
+    [openPr({ draft: true }), /draft/],
+    [openPr({ base: { ref: "release" } }), /targets release, not main/],
+  ]) {
+    const w = queueGh();
+    const res = enqueue(queueGh({ routes: [[/pulls\/7$/, pr]] }).gh, w.gh, APP_REPO, 7, QSHA);
+    assert.equal(res.queued, false);
+    assert.match(res.why.join(), re);
+    assert.equal(w.calls.length, 0, "nothing is sent");
+  }
+  assert.match(enqueueRefusals(openPr(), "abc").join(), /not a full commit id/);
+});
+
+test("merge queue: --contains-main queues only a head that contains main (the release's notes)", () => {
+  const at = (behind) => queueGh({ routes: [[/pulls\/7$/, openPr()], [/compare\/main\.\.\.a{40}$/, behind]], state: () => queuedState({ mergeQueueEntry: null }) });
+  const w = queueGh();
+  assert.match(enqueue(at({ behind_by: 2 }).gh, w.gh, APP_REPO, 7, QSHA, { containsMain: true }).why.join(), /main moved: aaaaaaa is 2 commit\(s\) behind it/);
+  assert.match(enqueue(at({ message: "error" }).gh, w.gh, APP_REPO, 7, QSHA, { containsMain: true }).why.join(), /can't tell whether the head contains main/);
+  assert.equal(w.calls.length, 0);
+  assert.equal(enqueue(at({ behind_by: 0 }).gh, w.gh, APP_REPO, 7, QSHA, { containsMain: true }).queued, true);
+});
+
+test("merge queue: a PR already queued at that head is not enqueued twice", () => {
+  const reads = queueGh({ routes: [[/pulls\/7$/, openPr()]], state: () => queuedState() });
+  const writes = queueGh();
+  assert.deepEqual(enqueue(reads.gh, writes.gh, APP_REPO, 7, QSHA), { queued: true, already: true, state: "QUEUED", position: 1 });
+  assert.equal(writes.calls.length, 0);
+});
+
+test("merge queue: waiting ends merged only at the queued head; a closed PR, a moved head or a lost entry end it unmerged", () => {
+  const m = "c".repeat(40);
+  assert.deepEqual(queueOutcome(queuedState({ merged: true, state: "MERGED", mergeCommit: { oid: m }, mergeQueueEntry: null }), QSHA), { done: "merged", sha: m });
+  assert.equal(queueOutcome(queuedState({ merged: true, state: "MERGED", mergeCommit: null }), QSHA), null, "merged, its commit not reported yet: look again");
+  assert.match(queueOutcome(queuedState({ merged: true, headRefOid: "d".repeat(40), mergeCommit: { oid: m } }), QSHA).why, /merged at head ddddddd, not the queued aaaaaaa/);
+  assert.match(queueOutcome(queuedState({ state: "CLOSED" }), QSHA).why, /closed/);
+  assert.match(queueOutcome(queuedState({ headRefOid: "d".repeat(40) }), QSHA).why, /head moved/);
+  assert.equal(queueOutcome(queuedState(), QSHA), null, "still queued");
+  assert.equal(queueOutcome(queuedState({ mergeQueueEntry: null }), QSHA, 1), null, "an entry missing once may not be listed yet");
+  assert.match(queueOutcome(queuedState({ mergeQueueEntry: null }), QSHA, MISSING_LOOKS).why, /left the merge queue/);
+
+  let looks = 0;
+  const seq = queueGh({ state: () => (++looks < 3 ? queuedState() : queuedState({ merged: true, state: "MERGED", mergeCommit: { oid: m }, mergeQueueEntry: null })) });
+  assert.deepEqual(waitForMerge(seq.gh, APP_REPO, 7, QSHA, { pollSec: 0, sleep: () => {} }), { merged: true, sha: m });
+  const dropped = queueGh({ state: () => queuedState({ mergeQueueEntry: null }) });
+  assert.match(waitForMerge(dropped.gh, APP_REPO, 7, QSHA, { pollSec: 0, sleep: () => {} }).why, /left the merge queue/);
+  assert.equal(dropped.calls.length, MISSING_LOOKS);
+  let t = 0;
+  const slow = queueGh({ state: () => queuedState() });
+  assert.match(waitForMerge(slow.gh, APP_REPO, 7, QSHA, { timeoutSec: 60, pollSec: 30, sleep: (s) => { t += s * 1000; }, now: () => t }).why, /not merged within 1 min/);
+  t = 0;
+  assert.equal(waitForMerge(makeGh(() => { throw new Error("gh: HTTP 502"); }), APP_REPO, 7, QSHA, { timeoutSec: 60, pollSec: 30, sleep: (s) => { t += s * 1000; }, now: () => t }).merged, false);
+});
+
+test("merge queue: waiting for the queue to empty (the release lets what was queued before it land first)", () => {
+  let left = [3, 4];
+  const gh = queueGh({ entries: () => { const now = left; left = left.slice(1); return now; } }).gh;
+  assert.deepEqual(waitForEmpty(gh, APP_REPO, { pollSec: 0, sleep: () => {} }), { empty: true });
+  let t = 0;
+  const stuck = queueGh({ entries: () => [9] }).gh;
+  assert.match(waitForEmpty(stuck, APP_REPO, { timeoutSec: 60, pollSec: 30, sleep: (s) => { t += s * 1000; }, now: () => t }).why, /still holds #9/);
+});
+
+test("merge queue: the PM's check reads the PR, CI on that head, main's queue and the release pause before any token exists", () => {
+  const rel = { number: 12, head: { ref: "release/v0.4.151", repo: { full_name: APP_REPO } }, base: { ref: "main" }, updated_at: new Date().toISOString() };
+  const routes = (o = {}) => [
+    [/pulls\?state=open/, o.open ?? []],
+    [/pulls\/7$/, openPr(o.pr)],
+    [/rules\/branches\/main$/, o.rules ?? QUEUE_ON],
+    [/actions\/runs\?head_sha=/, { workflow_runs: [{ name: "CI", created_at: "1", status: "completed", conclusion: o.ci ?? "success" }] }],
+  ];
+  const why = (o) => checkRefusals(queueGh({ routes: routes(o) }).gh, APP_REPO, 7, QSHA).join(" | ");
+  assert.equal(why({}), "");
+  assert.match(why({ ci: "failure" }), /CI is failure on aaaaaaa/);
+  assert.match(why({ rules: [] }), /main has no merge queue/);
+  assert.match(why({ rules: [{ type: "merge_queue", parameters: {} }, checksRule(["frontend"])] }), /doesn't require backend, repo-rules, sandbox-end/);
+  assert.match(why({ pr: { head: { sha: "b".repeat(40) } } }), /not aaaaaaa/);
+  assert.match(why({ open: [rel] }), /release PR #12 is open: merges wait/);
+  assert.equal(checkRefusals(queueGh({ routes: routes({ open: [{ ...rel, number: 7 }] }) }).gh, APP_REPO, 7, QSHA).length, 0, "the release PR itself may go");
+});
+
+test("merge queue: in Actions the CLI never enqueues with the workflow's own token", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { existsSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "mq-"));
+  writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash\necho "gh $*" >> "${join(dir, "log")}"\necho '[]'\n`, { mode: 0o755 });
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./merge-queue.mjs", import.meta.url)), "enqueue", "7", QSHA], {
+    encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "" },
+  });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stdout, /OCTOPUSH_QUEUE_TOKEN is not set/);
+  assert.ok(!existsSync(join(dir, "log")), "no call at all");
+});
+
+/** tryMerge in queue mode: the lane's reads, main's rules, the PR's place in the queue, and earlier comments. */
+const qPr = (over = {}) => basePr({ head: { sha: QSHA, repo: { full_name: APP_REPO }, ref: "agent/issue-7" }, node_id: "PR_7", ...over });
+const queueLane = ({ rules = QUEUE_ON, state = queuedState({ mergeQueueEntry: null }), comments = [], files, pr = qPr(), behindMain = 3, open } = {}) => {
+  const lane = laneRoutes({ pr, files, comment: marker(QSHA, "approve"), ...(open ? { open } : {}) }).filter(([re]) => !String(re).includes("issues\\/7\\/comments"));
+  return queueGh({
+    routes: [[/rules\/branches\/main$/, rules], [/issues\/7\/comments/, [{ user: { login: "octo-reviewer" }, body: marker(QSHA, "approve") }, ...comments]], [new RegExp(`compare/main\\.\\.\\.${QSHA}$`), { behind_by: behindMain }], ...lane, [new RegExp(`actions/runs\\?head_sha=${QSHA}`), { workflow_runs: [runOf("success")] }]],
+    state: () => state,
+  });
+};
+/** In the queue at the head, put there by `login` (the App's bot for automerge and pm-merge, the owner by hand). */
+const entryBy = (login = "octopush-cycle", type = "Bot") => queuedState({ mergeQueueEntry: { state: "QUEUED", position: 1, enqueuer: { __typename: type, login } } });
+const by = (body) => ({ user: { login: "octo-reviewer" }, body });
+
+test("tryMerge: with a merge queue on main, the approved head goes in the queue with the App's token, never a direct merge, and the try is said first", () => {
+  const order = [];
+  const act = fakeGh([]);
+  const actSend = act.gh.send; act.gh.send = (...x) => { order.push("comment"); return actSend(...x); };
+  const q = queueGh();
+  const qGraphql = q.gh.graphql; q.gh.graphql = (...x) => { order.push("enqueue"); return qGraphql(...x); };
+  const res = tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1, queueGh: q.gh });
+  assert.equal(res.queued, true, res.why.join());
+  assert.deepEqual(mutations(q.calls).map((c) => c.body.variables), [{ id: "PR_7", sha: QSHA }]);
+  assert.ok(!act.writes.some((w) => /\/merge$/.test(w.path) || w.body.labels), "no PUT …/merge, no label");
+  const note = act.writes.find((w) => /comments$/.test(w.path));
+  assert.match(note.body.body, new RegExp(`Putting this in main's merge queue at \`aaaaaaa\` \\(try 1 of ${MAX_QUEUE_TRIES}\\)`));
+  assert.ok(note.body.body.endsWith(queuedMarker(QSHA)));
+  assert.deepEqual(order, ["comment", "enqueue"], "the try is recorded before the enqueue, so it counts even if nothing can be posted after");
+
+  // Already in the queue at that head, put there by automerge: nothing sent, nothing said, and no token needed.
+  const act2 = fakeGh([]);
+  const mine = [by(`try\n\n${queuedMarker(QSHA)}`)];
+  const r2 = tryMerge(queueLane({ state: entryBy(), comments: mine }).gh, act2.gh, 7, ids, { waitMs: 1 });
+  assert.equal(r2.already, true, r2.why.join());
+  assert.equal(act2.writes.length, 0);
+});
+
+test("tryMerge: a try is recorded or not tried; an enqueue GitHub refuses takes its try back", () => {
+  // The marker can't be posted: no enqueue at all.
+  const failing = makeGh((args) => { if (args[0] === "-X") throw new Error("gh: HTTP 502"); return "{}"; });
+  const q = queueGh();
+  const res = tryMerge(queueLane().gh, failing, 7, ids, { waitMs: 1, queueGh: q.gh });
+  assert.match(res.why.join(), /paused: couldn't record the try on the PR, so it isn't queued/);
+  assert.equal(mutations(q.calls).length, 0);
+  // GitHub refuses the enqueue: a "not yet", and the try is taken back.
+  const act = fakeGh([]);
+  const refusing = queueGh({ mutation: () => ({ errors: [{ message: "Required status checks have not passed" }] }) });
+  const no = tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1, queueGh: refusing.gh });
+  assert.match(no.why.join(), /could not put it in the merge queue: GraphQL: Required status checks have not passed/);
+  const bodies = act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
+  assert.ok(bodies[0].endsWith(queuedMarker(QSHA)) && bodies[1].endsWith(queueFailedMarker(QSHA)), JSON.stringify(bodies));
+  assert.ok(!act.writes.some((w) => w.body.labels), "never parked for it");
+  assert.equal(queueTries([by(`a\n\n${queuedMarker(QSHA)}`), by(`b\n\n${queueFailedMarker(QSHA)}`)], QSHA, "octo-reviewer"), 0);
+  // The enqueue went in: never reported as a failure, even when every write after the try's comment fails.
+  let posted = 0;
+  const flakyAct = makeGh((args) => { if (args[0] === "-X" && posted++ > 0) throw new Error("gh: HTTP 502"); return "{}"; });
+  const ok = queueGh();
+  const went = tryMerge(queueLane({ pr: qPr({ labels: [{ name: "agent" }, { name: QUEUE_RED_LABEL }] }) }).gh, flakyAct, 7, ids, { waitMs: 1, queueGh: ok.gh });
+  assert.equal(went.queued, true, went.why.join());
+  assert.equal(mutations(ok.calls).length, 1);
+  assert.ok(posted >= 2, "the stale label's removal was tried, and its failure ignored");
+});
+
+test("tryMerge: no token, unreadable or incomplete rules, or an unreadable queue place: a pause, never a park or a GITHUB_TOKEN enqueue", () => {
+  const act = fakeGh([]);
+  assert.match(tryMerge(queueLane().gh, act.gh, 7, ids, { waitMs: 1 }).why.join(), /paused: main has a merge queue and this run has no token/);
+  assert.match(tryMerge(queueLane({ rules: { message: "Server Error" } }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: can't tell whether main has a merge queue/);
+  const q = queueGh();
+  assert.match(tryMerge(queueLane({ rules: [{ type: "merge_queue", parameters: {} }, checksRule(["frontend"])] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: q.gh }).why.join(), /paused: main's merge queue doesn't require backend, repo-rules, sandbox-end/);
+  assert.equal(mutations(q.calls).length, 0, "an incomplete queue gets nothing");
+  const flaky = queueGh({ routes: [[/rules\/branches\/main$/, QUEUE_ON], [/issues\/7\/comments/, [by(marker(QSHA, "approve"))]], ...laneRoutes({ pr: qPr(), comment: marker(QSHA, "approve") }), [new RegExp(`actions/runs\\?head_sha=${QSHA}`), { workflow_runs: [runOf("success")] }]], state: () => { throw new Error("boom"); } });
+  assert.match(tryMerge(flaky.gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: can't read the PR's place in main's merge queue/);
+  assert.equal(act.writes.length, 0);
+});
+
+test(`tryMerge: a PR that left the queue unmerged is queued again once, then (after ${MAX_QUEUE_TRIES} tries) sent to a fix round, or parked when the head already contains main`, () => {
+  // One earlier try at this head: the second, said as such.
+  const act = fakeGh([]), q = queueGh();
+  assert.equal(tryMerge(queueLane({ comments: [by(`Put in…\n\n${queuedMarker(QSHA)}`)] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: q.gh }).queued, true);
+  assert.match(act.writes.find((w) => /comments$/.test(w.path)).body.body, /try 2 of 2; it left the queue unmerged before/);
+  // Two tries, behind main: not again; labelled, marked for a fix round, no mutation.
+  const tried = [by(`a\n\n${queuedMarker(QSHA)}`), by(`b\n\n${queuedMarker(QSHA)}`)];
+  const act2 = fakeGh([]), q2 = queueGh();
+  const red = tryMerge(queueLane({ comments: tried, behindMain: 4 }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: q2.gh });
+  assert.equal(red.queueRed, true);
+  assert.equal(mutations(q2.calls).length, 0);
+  assert.ok(act2.writes.some((w) => w.body.labels?.includes(QUEUE_RED_LABEL)));
+  assert.ok(!act2.writes.some((w) => w.body.labels?.includes("needs-owner")), "not parked: the builder takes it");
+  const redNote = act2.writes.find((w) => /comments$/.test(w.path)).body.body;
+  assert.ok(redNote.endsWith(queueRedMarker(QSHA)));
+  assert.match(redNote, /main, 4 commit\(s\) ahead of this branch, is merged in/);
+  // Said once: the next run stays quiet.
+  const act3 = fakeGh([]);
+  assert.equal(tryMerge(queueLane({ comments: [...tried, by(`c\n\n${queueRedMarker(QSHA)}`)] }).gh, act3.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queueRed, true);
+  assert.equal(act3.writes.length, 0);
+  // Two tries, and the head already contains main: a fix round would change nothing, so parked with that reason.
+  const act4 = fakeGh([]);
+  const parked = tryMerge(queueLane({ comments: tried, behindMain: 0 }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(parked.parked, true);
+  assert.ok(act4.writes.some((w) => w.body.labels?.includes("needs-owner") && w.body.labels.includes(QUEUE_RED_LABEL)));
+  const parkNote = act4.writes.find((w) => /comments$/.test(w.path)).body.body;
+  assert.match(parkNote, /this head already contains main, so a fix round would have nothing to merge/);
+  assert.ok(!parkNote.endsWith(queueRedMarker(QSHA)), "no fix round marker");
+  // Can't tell: wait.
+  assert.match(tryMerge(queueLane({ comments: tried, behindMain: null }).gh, fakeGh([]).gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: can't tell whether the head contains main/);
+  // A new head starts over, and drops the label.
+  const act5 = fakeGh([]);
+  assert.equal(tryMerge(queueLane({ comments: [by(`a\n\n${queuedMarker("b".repeat(40))}`), by(`b\n\n${queuedMarker("b".repeat(40))}`)], pr: qPr({ labels: [{ name: "agent" }, { name: QUEUE_RED_LABEL }] }) }).gh, act5.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queued, true);
+  assert.ok(act5.writes.some((w) => w.method === "DELETE" && w.path.endsWith(`/labels/${QUEUE_RED_LABEL}`)));
+});
+
+test("tryMerge: markers count only from the reviewer account and only at the end of its comment", () => {
+  const forged = [
+    { user: { login: "stranger" }, body: `a\n\n${queuedMarker(QSHA)}` },
+    { user: { login: ids.owner }, body: queuedMarker(QSHA) },
+    by(`> quoted: ${queuedMarker(QSHA)}\n\nand then more text`),
+    by(`${queuedMarker(QSHA)} and more`),
+  ];
+  assert.equal(queueTries(forged, QSHA, "octo-reviewer"), 0);
+  const act = fakeGh([]);
+  assert.equal(tryMerge(queueLane({ comments: [...forged, ...forged] }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).queued, true, "never queue-red from forged markers");
+  assert.match(act.writes.find((w) => /comments$/.test(w.path)).body.body, /try 1 of 2\)/);
+  assert.equal(isQueueRed([{ user: { login: "stranger" }, body: queueRedMarker(QSHA) }, by(`${queueRedMarker(QSHA)} more`)], QSHA, "octo-reviewer"), false);
+  // Ownership reads the same way: a forged automerge marker never makes an entry automerge's,
+  // and a stranger's PM marker never takes one away from it.
+  assert.equal(botQueued(forged, QSHA, "octo-reviewer", entryBy().mergeQueueEntry, ids.owner), false);
+  const mine = [by(`try\n\n${queuedMarker(QSHA)}`)];
+  assert.equal(botQueued([...mine, { user: { login: "stranger" }, body: pmQueuedMarker(QSHA) }, by(`${pmQueuedMarker(QSHA)} quoted`)], QSHA, "octo-reviewer", entryBy().mergeQueueEntry, ids.owner), true);
+  assert.equal(botQueued([...mine, by(`old head\n\n${pmQueuedMarker("b".repeat(40))}`)], QSHA, "octo-reviewer", entryBy().mergeQueueEntry, ids.owner), true, "another head's marker says nothing about this entry");
+});
+
+test("jobs: a PR marked queue-red at its head gets a fix round (main merged in, CI on what the queue tests)", () => {
+  const pr = { number: 7, title: "t", body: "Closes #1", labels: [{ name: "agent" }], user: { login: "octo-builder" }, head: { sha: QSHA, ref: "agent/issue-1", repo: { full_name: APP_REPO } }, base: { ref: "main" }, created_at: new Date().toISOString() };
+  const routes = (comments, p = pr) => [
+    [/pulls\?state=open/, [p]], [/issues\/7\/comments/, comments], [/issues\/7\/events/, []], [/issues\/7$/, { labels: [] }],
+    [/pulls\/7$/, { ...p, mergeable: true }], [/actions\/runs\?head_sha=/, { workflow_runs: [runOf("success")] }],
+  ];
+  const jobs = (comments, p) => fixJobs(fakeGh(routes(comments, p)).gh, APP_REPO, ids, Date.now());
+  assert.deepEqual(jobs([by(`x\n\n${queueRedMarker(QSHA)}`)]).map((j) => j.reason), ["queue-red"]);
+  assert.deepEqual(jobs([]).map((j) => j.reason), [], "nothing to fix otherwise");
+  assert.deepEqual(jobs([by(`x\n\n${queueRedMarker("b".repeat(40))}`)]).map((j) => j.reason), [], "an older head's mark is spent");
+  assert.deepEqual(jobs([by(`x\n\n${queueRedMarker(QSHA)}`)], { ...pr, labels: [{ name: "agent" }, { name: "needs-owner" }] }), [], "parked (the head already contained main): no round");
+});
+
+test("tryMerge: a queued PR that now meets a hard refusal is taken out of the queue only if automerge put it there", () => {
+  const parkedLabels = { labels: [{ name: "agent" }, { name: "needs-owner" }] };
+  const mine = [by(`try\n\n${queuedMarker(QSHA)}`)];
+  // Automerge's entry, now labelled needs-owner: out, with the workflow's token, and said.
+  const act = fakeGh([]);
+  const res = tryMerge(queueLane({ state: entryBy(), comments: mine, pr: qPr(parkedLabels) }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(res.dequeued, true);
+  assert.ok(act.writes.some((w) => w.path === "graphql" && w.body.query === DEQUEUE && w.body.variables.id === "PR_7"), "dequeuePullRequest, with the workflow's token");
+  assert.match(act.writes.find((w) => /comments$/.test(w.path)).body.body, /Taken out of main's merge queue\./);
+  // The PM's entry (pm-merge marked it after automerge's old try), parked and oversized: left untouched.
+  for (const [comments, state, who] of [
+    [[...mine, by(`pm\n\n${pmQueuedMarker(QSHA)}`)], entryBy(), "pm-merge"],
+    [[by(`pm\n\n${pmQueuedMarker(QSHA)}`)], entryBy(), "pm-merge, no earlier try"],
+    [[...mine, { user: { login: "github-actions[bot]" }, body: `pm\n\n${pmQueuedMarker(QSHA)}` }], entryBy(), "pm-merge as the workflow's bot, with a reviewer account set apart (a Mac setup)"],
+    [mine, entryBy(ids.owner, "User"), "the owner's Merge when ready"],
+    [mine, entryBy("a-collaborator", "User"), "a collaborator's Merge when ready"],
+    [mine, entryBy(ids.owner), "the owner, however GitHub types the actor"],
+    [[], entryBy(), "no marker at all"],
+    [[...mine, by(`no\n\n${queueFailedMarker(QSHA)}`)], entryBy(), "automerge's last try failed: the entry isn't its"],
+  ]) {
+    const act2 = fakeGh([]);
+    const r = tryMerge(queueLane({ state, comments, pr: qPr({ ...parkedLabels, additions: 5000 }) }).gh, act2.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+    assert.equal(r.leftAlone, true, who);
+    assert.equal(act2.writes.length, 0, `${who}: no dequeue, no label, no comment`);
+  }
+  // Not in the queue: parked as before, nothing to dequeue.
+  const act3 = fakeGh([]);
+  const off = tryMerge(queueLane({ pr: qPr(parkedLabels) }).gh, act3.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(off.dequeued, undefined);
+  assert.ok(!act3.writes.some((w) => w.path === "graphql"));
+  // A transient pause leaves automerge's queued PR where it is.
+  const rel = { number: 12, head: { ref: "release/v0.4.151", repo: { full_name: APP_REPO } }, base: { ref: "main" }, updated_at: new Date().toISOString() };
+  const act4 = fakeGh([]);
+  assert.match(tryMerge(queueLane({ state: entryBy(), comments: mine, open: [rel] }).gh, act4.gh, 7, ids, { waitMs: 1, queueGh: queueGh().gh }).why.join(), /paused: release PR #12/);
+  assert.equal(act4.writes.length, 0);
+  // When the dequeue fails, the comment says it is still queued.
+  const failing = makeGh((args) => { if (args[2] === "graphql") throw new Error("gh: HTTP 502"); return "{}"; });
+  const res5 = tryMerge(queueLane({ state: entryBy(), comments: mine, pr: qPr(parkedLabels) }).gh, failing, 7, ids, { waitMs: 1, queueGh: queueGh().gh });
+  assert.equal(res5.dequeued, false);
+  assert.ok(res5.why.some((w) => /needs-owner/.test(w)));
+});
+
+test("queued builder PRs: only the builder's own agent PRs in main's queue are rechecked; others' are left alone", () => {
+  const mk = (n, o) => ({ number: n, labels: [{ name: "agent" }], user: { login: "octo-builder" }, head: { ref: `agent/issue-${n}`, repo: { full_name: APP_REPO } }, ...o });
+  const gh = queueGh({ entries: () => [1, 2, 3, 4], routes: [
+    [/pulls\/1$/, mk(1)],
+    [/pulls\/2$/, mk(2, { head: { ref: "release/v0.4.200", repo: { full_name: APP_REPO } }, labels: [{ name: "release" }] })],
+    [/pulls\/3$/, mk(3, { user: { login: "johnatan" }, labels: [] })],
+    [/pulls\/4$/, mk(4, { labels: [{ name: "agent" }, { name: "needs-owner" }] })],
+  ] }).gh;
+  assert.deepEqual(queuedBuilderPrs(gh, ids), [1, 4]);
+});
+
+test("tryMerge: without a merge queue on main, the direct merge pinned to the head is unchanged", () => {
+  const m = merge({});
+  assert.ok(merged(m));
+  assert.deepEqual(m.writes.find((w) => /\/merge$/.test(w.path)).body, { merge_method: "merge", sha: "s1" });
+});
+
+test("workflows: the merge queue is entered only with the App's token, pinned, minted after any agent ran, only when needed, and revoked at once", async () => {
+  const { readFileSync } = await import("node:fs");
+  const wf = (f) => readFileSync(new URL(`../../.github/workflows/${f}`, import.meta.url), "utf8");
+  const code = (text) => text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const job = (text, name) => { const i = text.indexOf(`\n  ${name}:\n`); assert.ok(i >= 0, name); const rest = text.slice(i + 1); const j = rest.search(/\n  [a-z-]+:\n/); return j < 0 ? rest : rest.slice(0, j); };
+  const mint = /uses: actions\/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3\.4\.0\n\s+with:\n\s+app-id: \$\{\{ secrets\.OCTOPUSH_APP_ID \}\}\n\s+private-key: \$\{\{ secrets\.OCTOPUSH_APP_PRIVATE_KEY \}\}\n\s+owner: octopush-sh\n\s+repositories: octopush\n\s+skip-token-revoke: true[^\n]*\n\s+permission-contents: write\n\s+permission-pull-requests: write\n/;
+  const revoke = (text, id) => {
+    const i = text.indexOf("name: Revoke the queue token");
+    assert.ok(i > 0, "a revoke step");
+    const block = text.slice(i, text.indexOf("\n      - ", i));
+    assert.match(block, new RegExp(`\\n\\s+if: always\\(\\) && steps\\.${id}\\.outputs\\.token != ''\\n`), "revoked whatever happened before");
+    assert.match(block, new RegExp(`GH_TOKEN: \\$\\{\\{ steps\\.${id}\\.outputs\\.token \\}\\}`));
+    assert.match(block, /gh api -X DELETE installation\/token/);
+  };
+
+  for (const f of ["nightly-review.yml", "nightly-release.yml", "pm-merge.yml"]) {
+    const t = code(wf(f));
+    assert.equal((t.match(/create-github-app-token@/g) ?? []).length, 1, `${f}: one mint`);
+    assert.match(t, mint, `${f}: pinned to a commit, this repo only, the least it needs`);
+    assert.doesNotMatch(t, /create-github-app-token@v\d/, `${f}: never a moving tag`);
+  }
+
+  // nightly-review: the reviewer agent's job never sees the App's key; the merge job does, after it, and only when needed.
+  const review = code(wf("nightly-review.yml"));
+  assert.doesNotMatch(job(review, "review"), /OCTOPUSH_APP_PRIVATE_KEY|OCTOPUSH_QUEUE_TOKEN|automerge\.mjs" merge|automerge\.mjs merge/, "no merge and no App key where the agent runs");
+  const merging = job(review, "merge");
+  assert.match(merging, /needs: review\n/);
+  assert.match(merging, /if: steps\.mode\.outputs\.queue == 'on' && steps\.todo\.outputs\.enqueue != '0'/, "minted only with a queue on and an approved PR to put in it");
+  assert.match(merging, /automerge\.mjs queued/, "queued builder PRs are rechecked too");
+  assert.match(merging, /OCTOPUSH_QUEUE_TOKEN: \$\{\{ steps\.queue-token\.outputs\.token \}\}/);
+  revoke(merging, "queue-token");
+  assert.match(merging, /\[\[ "\$out" == "merged #"\* \]\]/, "CI is started on main only after a direct merge");
+
+  // nightly-release: the token exists between the cut (CI green) and the enqueue, then is revoked.
+  const rel = code(wf("nightly-release.yml"));
+  const at = (s) => { const i = rel.indexOf(s); assert.ok(i > 0, s); return i; };
+  assert.ok(at("name: Cut the beta") < at("id: queue-token") && at("id: queue-token") < at("merge-queue.mjs enqueue") && at("merge-queue.mjs enqueue") < at("name: Revoke the queue token") && at("name: Revoke the queue token") < at("release-beta.sh land"));
+  assert.match(rel, /merge-queue\.mjs enqueue "\$PR" "\$PR_HEAD" --contains-main/);
+  revoke(rel, "queue-token");
+  assert.doesNotMatch(rel.slice(at("name: Wait for the merge queue")), /OCTOPUSH_QUEUE_TOKEN/, "the wait and the tag use the workflow's own token");
+  // The landing stops itself within its budget, under its step limit, under the job's.
+  const landStep = rel.slice(at("name: Wait for the merge queue"), rel.indexOf("\n      - ", at("name: Wait for the merge queue")));
+  const stepMin = Number(/timeout-minutes: (\d+)/.exec(landStep)[1]);
+  const budget = Number(/OCTOPUSH_RELEASE_LAND_BUDGET: "(\d+)"/.exec(landStep)[1]);
+  assert.ok(budget / 60 + 5 <= stepMin, "the budget leaves the step time to tag and print");
+  assert.ok(budget >= 4800 + 2700, "room for the queue (80 min) and one CI on the landed commit (45 min)");
+  const jobMin = Number(/\n    timeout-minutes: (\d+)/.exec(rel)[1]);
+  const cutMin = Number(/name: Cut the beta[\s\S]*?timeout-minutes: (\d+)/.exec(rel)[1]);
+  assert.ok(jobMin <= 360, "GitHub's job cap");
+  assert.ok(30 + cutMin + stepMin + 5 <= jobMin, "check + cut + landing + the clean-up fit the job");
+  const { RELEASE_PR_STALE_MS } = await import("./gh.mjs");
+  assert.ok(RELEASE_PR_STALE_MS > jobMin * 60e3, "a release PR counts as left behind only after the longest run");
+
+  // pm-merge: from main and the owner's account only, failing loudly otherwise; reads before the token; no input text in a shell.
+  const pm = code(wf("pm-merge.yml"));
+  assert.match(pm, /\non:\n  workflow_dispatch:\n/);
+  assert.doesNotMatch(pm, /\n  (push|pull_request|schedule|workflow_run|issue_comment|repository_dispatch):/);
+  assert.doesNotMatch(pm, /\n    if: /, "no job-level condition: a skipped job would show green");
+  assert.match(pm, /\[ "\$GITHUB_REF" = refs\/heads\/main \] \|\| \{ echo "::error::[^"]*"; exit 1; \}/);
+  assert.match(pm, /ACTOR: \$\{\{ github\.triggering_actor \}\}/);
+  assert.match(pm, /\[ "\$\{ACTOR,,\}" = "\$\{OWNER,,\}" \]/);
+  assert.match(pm, /\[\[ "\$SHA" =~ \^\[0-9a-f\]\{40\}\$ \]\]/);
+  const p = (s) => { const i = pm.indexOf(s); assert.ok(i > 0, s); return i; };
+  assert.ok(p("GITHUB_REF") < p("merge-queue.mjs check") && p("merge-queue.mjs check") < p("create-github-app-token") && p("create-github-app-token") < p("merge-queue.mjs enqueue") && p("merge-queue.mjs enqueue") < p("name: Revoke the queue token") && p("name: Revoke the queue token") < p("merge-queue.mjs wait"));
+  revoke(pm, "token");
+  assert.match(pm, /\npermissions:\n  contents: read\n  pull-requests: read\n  actions: read[^\n]*\n  issues: write[^\n]*\n\n/, "issues: write only for the PM's marker");
+  // The PM's marker goes up before the token exists and before the enqueue: the last queue marker at this head is the PM's.
+  assert.ok(p("merge-queue.mjs check") < p("octopush-pm-queued:$SHA") && p("octopush-pm-queued:$SHA") < p("create-github-app-token"));
+  const markStep = pm.slice(pm.lastIndexOf("\n      - ", p("octopush-pm-queued:$SHA")), pm.indexOf("\n      - ", p("octopush-pm-queued:$SHA")));
+  assert.match(markStep, /GH_TOKEN: \$\{\{ github\.token \}\}/, "posted as the workflow's bot");
+  assert.match(markStep, /\n\s+<!-- octopush-pm-queued:\$SHA -->" >\/dev\/null\n/, "the marker ends the comment");
+  for (const block of pm.split(/\n\s+run: /).slice(1)) assert.doesNotMatch(block.split(/\n\s+- /)[0], /\$\{\{/, "inputs reach the shell only through env");
 });

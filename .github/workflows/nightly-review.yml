@@ -2,10 +2,12 @@
 #
 # For each builder PR with green CI and no verdict on its head commit, a Claude
 # reviewer agent (read-only tools, no GitHub access) judges the code and writes
-# a verdict file. A fixed step posts it as github-actions[bot], then
-# automerge.mjs re-checks every rule on that exact commit and merges — or parks
-# the PR for the owner. Every two hours at :47 on odd UTC hours, between the
-# builder's runs; nothing to review costs a minute and no agent.
+# a verdict file. A fixed step posts it as github-actions[bot]. Then, in a
+# separate job on a fresh runner, automerge.mjs re-checks every rule on each
+# approved PR's exact head commit and merges it (with a merge queue on main:
+# puts it in the queue at that head) — or parks the PR for the owner. Every two
+# hours at :47 on odd UTC hours, between the builder's runs; nothing to review
+# costs a minute and no agent.
 name: nightly-review
 
 on:
@@ -16,10 +18,10 @@ on:
   # workflow_run for runs dispatched with GITHUB_TOKEN.
 
 permissions:
-  contents: write       # merge
+  contents: write       # merge (without a merge queue on main)
   pull-requests: write  # merge
   issues: write         # verdict comments, labels
-  actions: write        # start CI on main after a merge (GITHUB_TOKEN merges trigger nothing)
+  actions: write        # start CI on main after a direct merge (GITHUB_TOKEN merges trigger nothing)
 
 concurrency:
   group: nightly-review
@@ -119,33 +121,109 @@ jobs:
             if [ -f "$work/.agent-out/review.json" ]; then
               cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
               out="$(OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node "$R/automerge.mjs" review-json "$num" "$sha" "$RUNNER_TEMP/review-$num.json")" || true
+              # An approval goes on to the merge job below; "changes" goes back to the builder.
               echo "$out"
-              # Only an approval goes on to the merge check; "changes" goes back to the builder.
-              if [[ "$out" == "posted approve "* ]] && node "$R/automerge.mjs" merge "$num"; then
-                # A GITHUB_TOKEN merge starts no workflows: run CI on main for the nightly release.
-                gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" -f ref=main >/dev/null || true
-              fi
             else
               echo "no verdict for #$num — it stays in the queue for tomorrow"
             fi
             echo "::endgroup::"
           done < "$RUNNER_TEMP/queue.tsv"
 
-      - name: Merge PRs approved earlier
-        # An approval whose merge was skipped for a transient reason (CI not
-        # finished, mergeability not computed yet) is retried here.
+  merge:
+    # Every PR approved on its current head: the ones just reviewed, and earlier
+    # approvals whose merge was skipped for a transient reason (CI not finished,
+    # mergeability not computed yet, a pause). On a fresh runner, apart from the
+    # reviewer agent: only this job can use the App's key, and only to put PRs
+    # in main's merge queue when main has one (docs/ROUTINES.md "The merge queue").
+    needs: review
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Does main have a merge queue?
+        id: mode
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          mode="$(node scripts/routines/merge-queue.mjs mode)" || mode=unknown
+          echo "main's merge queue: $mode"
+          echo "queue=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: What to merge
+        # The PRs approved on their head, and the builder's PRs already in the
+        # queue (rechecked: a hard refusal takes one out, even once parked).
+        # Only the approved ones not in the queue yet need the App's token.
+        id: todo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE: ${{ steps.mode.outputs.queue }}
+        run: |
           set -uo pipefail
-          R="$RUNNER_TEMP/routines"; [ -d "$R" ] || { R="$RUNNER_TEMP/routines"; cp -R scripts/routines "$R"; }
-          node "$R/automerge.mjs" approved | while read -r num; do
+          node scripts/routines/automerge.mjs approved | grep -E '^[0-9]+$' | sort -u > "$RUNNER_TEMP/approved.txt" || true
+          : > "$RUNNER_TEMP/queued.txt"
+          if [ "$QUEUE" = on ] || [ "$QUEUE" = incomplete ]; then
+            node scripts/routines/automerge.mjs queued | grep -E '^[0-9]+$' | sort -u > "$RUNNER_TEMP/queued.txt" || echo "::warning::could not list main's merge queue"
+          fi
+          sort -u "$RUNNER_TEMP/approved.txt" "$RUNNER_TEMP/queued.txt" > "$RUNNER_TEMP/merge.txt"
+          enqueue="$(comm -23 "$RUNNER_TEMP/approved.txt" "$RUNNER_TEMP/queued.txt" | wc -l | tr -d ' ')"
+          echo "approved: $(wc -l < "$RUNNER_TEMP/approved.txt" | tr -d ' '), queued: $(wc -l < "$RUNNER_TEMP/queued.txt" | tr -d ' '), to put in the queue: $enqueue"
+          echo "enqueue=$enqueue" >> "$GITHUB_OUTPUT"
+
+      - name: Queue token (this repo only; only to put approved PRs in main's merge queue)
+        # A GITHUB_TOKEN enqueue would start no merge_group run, so the entry
+        # would wait for checks until the queue timed it out. Minted only when
+        # main has a queue and an approved PR waits to go in it; without it
+        # (the App not installed here, say) the merges pause with a reason
+        # instead of failing the run.
+        id: queue-token
+        if: steps.mode.outputs.queue == 'on' && steps.todo.outputs.enqueue != '0'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: octopush
+          skip-token-revoke: true   # revoked explicitly below
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Queue token missing?
+        if: steps.queue-token.outcome == 'failure'
+        run: |
+          echo "::warning title=merge queue::no queue token (is the Octopush Cycle App installed on this repo?), so approved PRs wait"
+
+      - name: Merge approved PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_QUEUE_TOKEN: ${{ steps.queue-token.outputs.token }}
+        run: |
+          set -uo pipefail
+          while read -r num; do
             [[ "$num" =~ ^[0-9]+$ ]] || continue
-            echo "retrying merge of #$num"
-            if OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node "$R/automerge.mjs" merge "$num"; then
+            out="$(OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node scripts/routines/automerge.mjs merge "$num")" && rc=0 || rc=$?
+            echo "$out"
+            # A GITHUB_TOKEN merge starts no workflows: run CI on main for the
+            # nightly release. A queued PR is merged later by the queue, whose
+            # push starts CI on main by itself.
+            if [ "$rc" = 0 ] && [[ "$out" == "merged #"* ]]; then
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" -f ref=main >/dev/null || true
             fi
-          done
+          done < "$RUNNER_TEMP/merge.txt"
+
+      - name: Revoke the queue token
+        if: always() && steps.queue-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.queue-token.outputs.token }}
+        run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning::could not revoke the queue token (it expires within the hour)"
 
       - name: Keep the builder going
         # A "changes" verdict or a merge can leave work for the builder: start it
@@ -154,8 +232,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          R="$RUNNER_TEMP/routines"; [ -d "$R" ] || cp -R scripts/routines "$R"
-          if node "$R/jobs.mjs" check > /dev/null; then
+          if node scripts/routines/jobs.mjs check > /dev/null; then
             gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-build.yml/dispatches" -f ref=main >/dev/null \
               && echo "builder started" || echo "::warning::builder dispatch failed"
           else
