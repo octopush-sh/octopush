@@ -106,14 +106,18 @@ export function Listbox({
 
   // Click-outside closes. Escape is handled on the trigger (so it can be
   // shielded from a surrounding ModalShell) — no window keydown listener here.
+  // Capture phase: Tauri's drag handler stops a press on a window drag region
+  // (the window bar, a room header) at the document, so a bubble-phase window
+  // listener would never hear the press that starts a drag and the list would
+  // stay open over the moved window.
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
       if (!panelRef.current?.contains(t) && !anchorRef.current?.contains(t)) setOpen(false);
     };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("mousedown", onDown, true);
+    return () => window.removeEventListener("mousedown", onDown, true);
   }, [open]);
 
   useEffect(() => () => clearTimeout(typeTimer.current), []);

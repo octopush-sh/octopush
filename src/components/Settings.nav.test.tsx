@@ -20,6 +20,7 @@ vi.mock("../lib/ipc", () => ({
 }));
 
 import { Settings } from "./Settings";
+import { expectRoomHeader } from "./primitives/roomHeaderExpect";
 
 async function renderSettings() {
   await act(async () => {
@@ -97,6 +98,13 @@ describe("Settings — grouped navigation", () => {
     expect(close.className).not.toMatch(/uppercase|tracking-/);
     fireEvent.click(close);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("heads the room with a RoomHeader: the traffic lights' room, the window's drag region (#1402)", async () => {
+    await renderSettings();
+    const header = expectRoomHeader(screen.getByRole("region", { name: "Settings" }));
+    expect(header).toContainElement(screen.getByRole("heading", { level: 1, name: "Settings" }));
+    expect(header).toContainElement(screen.getByRole("button", { name: "Close settings" }));
   });
 
   it("labels the nav as the settings sections", async () => {

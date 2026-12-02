@@ -72,6 +72,9 @@ describe("ClaudeLoginNote", () => {
     expect(note.getAttribute("data-tour")).toBe("routines-login-expiry");
     expect(note.textContent).toMatch(/Your Claude sign-in ends .* · claude auth login$/);
     expect(note.getAttribute("title")).toBe("From the last Claude Code run, as of 2 h ago");
+    // The command is there to be copied: the app's body is `user-select:
+    // none`, so it opts back in (#1402).
+    expect(screen.getByText("claude auth login")).toHaveClass("octo-selectable");
   });
 
   it("turns rouge once the sign-in has ended", async () => {
