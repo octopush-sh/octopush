@@ -10,4 +10,4 @@ steps:
   - target: review-file-no-lines
     caption: A changed file with no lines in the diff still gets its card, saying why.
 ---
-Review's diff now has one card per changed file. A file whose lines it can't show (past the 1 MB limit, whitespace only while whitespace is ignored, binary) gets a quiet card that says why, with **Open the file**. The Companion's section title now follows its verdict.
+Review's diff now has one card per changed file. A changed file the diff has no lines for (past the 1 MB limit, or a whitespace-only change while whitespace is ignored) used to have no card at all; now it gets a quiet card that says why, with **Open the file**. The Companion's section title now follows its verdict.

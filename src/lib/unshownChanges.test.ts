@@ -27,9 +27,18 @@ describe("unshownChanges (#1407)", () => {
     expect(unshownChanges(changed, [], plain).map((u) => u.path)).toEqual(["partly.ts", "untracked.ts"]);
   });
 
-  it("says why: the size cap first, then ignored whitespace, else a change with no lines", () => {
+  it("counts an untracked folder entry as shown once the diff has a card inside it", () => {
+    // Git status lists a new folder as `dir/`; the diff has a card per file in it.
+    const changed = [change("newdir/", { status: "new" }), change("other/", { status: "new" })];
+    const cards = [card("newdir/a.ts"), card("newdir/b.ts"), card("other-file.ts")];
+    expect(unshownChanges(changed, cards, plain).map((u) => u.path)).toEqual(["other/"]);
+    // Without the slash it is a file: a card inside "newdir/" doesn't show "newdir".
+    expect(unshownChanges([change("newdir")], cards, plain).map((u) => u.path)).toEqual(["newdir"]);
+  });
+
+  it("says why: the size cap first, then ignored whitespace, else names no cause", () => {
     expect(unshownWhy({ truncated: true, ignoreWhitespace: true })).toMatch(/1 MB limit/);
     expect(unshownWhy({ truncated: false, ignoreWhitespace: true })).toMatch(/whitespace is ignored/);
-    expect(unshownWhy(plain)).toMatch(/binary or mode-only/);
+    expect(unshownWhy(plain)).toBe("The diff has no lines for this file yet.");
   });
 });
