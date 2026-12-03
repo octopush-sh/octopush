@@ -541,13 +541,17 @@ fn tool_row(call_id: &str, tool_name: &str, tool_input: serde_json::Value, resul
 
 /// Put a sub-agent's meta on its tool row (`agent` key): what the card's
 /// collapsed summary shows (tokens, cost, ending). The report already sits
-/// in `result`.
+/// in `result`. A run the user stopped from its card while the rest of the
+/// fan-out went on reads as theirs: `reason: "stopped_by_director"` (#1362).
 fn attach_agent_meta(record: &mut serde_json::Value, meta: &AgentOutcome) {
     let mut m = serde_json::to_value(meta).unwrap_or_default();
     if let Some(obj) = m.as_object_mut() {
         obj.remove("report");
     }
     record["agent"] = m;
+    if meta.stopped_by_director {
+        record["reason"] = serde_json::json!("stopped_by_director");
+    }
 }
 
 /// Whether a call of a round Stop landed in is still persisted and fed back
@@ -2002,6 +2006,13 @@ impl ApprovalBroker {
         self.deny_where(|r| r.thread_id == thread_id);
     }
 
+    /// Deny the cards one sub-agent raised (`<call id>:<n>`): the user
+    /// stopped that run from its card (#1362).
+    pub fn deny_subagent(&self, call_id: &str) {
+        let prefix = format!("{call_id}:");
+        self.deny_where(|r| r.call_id.starts_with(&prefix));
+    }
+
     /// A workspace is going away: deny every card it holds, and every card it
     /// would raise from now on, so none can wait for an answer that can no
     /// longer come (or outlive it on the Dock badge and the menu bar).
@@ -2459,6 +2470,14 @@ impl CapGate {
                 Some(n) => CapAnswer::More(n.max(1)),
                 None => CapAnswer::Accept,
             });
+        }
+    }
+
+    /// The user stopped this one sub-agent from its card (#1362): its
+    /// turn-limit card, if one waits, resolves as stopped.
+    pub fn stop_call(&self, call_id: &str) {
+        if let Some((_ev, tx)) = self.pending.lock().remove(call_id) {
+            let _ = tx.send(CapAnswer::Stopped);
         }
     }
 
@@ -4390,6 +4409,9 @@ pub struct ChatEngine {
     continuing: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The turn-limit gate for writing sub-agents (see `CapGate`).
     pub cap_gate: Arc<CapGate>,
+    /// Each running fan-out sub-agent's own stop flag, so one can be
+    /// stopped from its card while the others go on (#1362).
+    agent_stops: Arc<crate::chat_agents::AgentStops>,
     /// Threads whose live `$` process the user stopped (`stop_shell`), so its
     /// row reads as stopped when it exits.
     stopped_shells: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -4427,6 +4449,7 @@ impl ChatEngine {
             approvals,
             continuing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             cap_gate: Arc::new(CapGate::default()),
+            agent_stops: Arc::new(crate::chat_agents::AgentStops::default()),
             stopped_shells: Arc::new(Mutex::new(std::collections::HashSet::new())),
             file_seen: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -4767,6 +4790,18 @@ impl ChatEngine {
         // A turn-limit card waiting on the thread resolves as "accept what it
         // has" — the stop ends the turn either way.
         self.cap_gate.deny_thread(thread_id);
+    }
+
+    /// Stop one sub-agent of a running fan-out (`call_id`, its `Agent` call)
+    /// while the others go on (#1362): its loop stops before its next round,
+    /// a card it waits on is denied, and its row reads as stopped by the
+    /// user with what it found so far. The turn goes on. A run no fan-out
+    /// holds (finished, or never started) is left alone.
+    pub fn stop_subagent(&self, call_id: &str) {
+        if self.agent_stops.stop(call_id) {
+            self.approvals.deny_subagent(call_id);
+            self.cap_gate.stop_call(call_id);
+        }
     }
 
     /// A workspace is being deleted: stop every turn of its conversations
@@ -6537,6 +6572,7 @@ impl ChatEngine {
                         specs,
                         Arc::clone(&cancel),
                         Some(Arc::clone(&self.cap_gate)),
+                        Arc::clone(&self.agent_stops),
                     )
                     .await;
                     // Sub-agent spend goes to the ledger under ITS model (a
@@ -7875,6 +7911,139 @@ mod continuation_tests {
     struct NoSink;
     impl crate::orchestrator::events::EventSink for NoSink {
         fn emit(&self, _e: &str, _p: serde_json::Value) {}
+    }
+
+    /// Reads, then reports; with `stop_at`, the user stops this run from its
+    /// card as its request of that number goes out (#1362).
+    struct CrewMember {
+        finding: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+        stop_at: Option<(usize, Arc<crate::chat_agents::AgentStops>, &'static str)>,
+    }
+    #[async_trait::async_trait]
+    impl crate::providers::LlmProvider for CrewMember {
+        async fn complete(
+            &self,
+            _b: &str,
+            _k: Option<&str>,
+            _req: &crate::providers::LlmRequest,
+            _c: &reqwest::Client,
+        ) -> AppResult<crate::providers::LlmResponse> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(n <= 3, "the run went past its stop");
+            if let Some((at, stops, call_id)) = &self.stop_at {
+                if n == *at {
+                    stops.stop(call_id);
+                }
+            }
+            if n < 3 {
+                return Ok(crate::providers::LlmResponse {
+                    text: format!("{} (round {n})", self.finding),
+                    tool_uses: vec![crate::providers::LlmToolUse {
+                        id: format!("t{n}"),
+                        name: "list_files".into(),
+                        input: serde_json::json!({"path": "."}),
+                        input_error: None,
+                    }],
+                    stop_reason: crate::providers::LlmStopReason::ToolUse,
+                    input_tokens: 10_000,
+                    output_tokens: 100,
+                    ..Default::default()
+                });
+            }
+            Ok(crate::providers::LlmResponse {
+                text: format!("Report: {}", self.finding),
+                stop_reason: crate::providers::LlmStopReason::EndTurn,
+                input_tokens: 10_000,
+                output_tokens: 100,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn stopping_one_of_three_sub_agents_lets_the_others_finish_and_keeps_every_spend() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = ChatEngine::new(Arc::clone(&db), None);
+        let model = "claude-opus-5-5";
+        let spec = |call_id: &str| SubagentSpec {
+            call_id: call_id.into(),
+            call: crate::chat_agents::parse_agent_call(&serde_json::json!({"description": call_id, "prompt": "Map the crate."})).unwrap(),
+            workspace_id: "ws-1".into(),
+            thread_id: "t-1".into(),
+            workspace_path: dir.path().to_string_lossy().into_owned(),
+            default_model: model.into(),
+            max_iterations: None,
+            max_tokens: 4096,
+            sandbox_roots: None,
+            definition: None,
+            policy_auto: false,
+            resume: None,
+            plan: None,
+            spend_limit: None,
+        };
+        let stops = Arc::clone(&engine.agent_stops);
+        let turn = Arc::new(AtomicBool::new(false));
+        let ids = ["a", "b", "c"];
+        let flags: Vec<Arc<AtomicBool>> = ids.iter().map(|id| stops.register(id)).collect();
+        let forwarding = crate::chat_agents::forward_stop(Arc::clone(&turn), flags.clone());
+        let member = |finding: &'static str, stop_at: Option<(usize, Arc<crate::chat_agents::AgentStops>, &'static str)>| CrewMember {
+            finding,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            stop_at,
+        };
+        let pa = member("auth is in src/auth.rs", None);
+        let pb = member("the parser is in src/parse.rs", Some((2, Arc::clone(&stops), "b")));
+        let pc = member("CI runs on macOS", None);
+        let (sa, sb, sc) = (spec("a"), spec("b"), spec("c"));
+        let client = reqwest::Client::new();
+        let (a, b, c) = tokio::join!(
+            crate::chat_agents::run_subagent_core(&pa, "http://x", None, &client, model, &sa, &flags[0], &NoSink, None, None),
+            crate::chat_agents::run_subagent_core(&pb, "http://x", None, &client, model, &sb, &flags[1], &NoSink, None, None),
+            crate::chat_agents::run_subagent_core(&pc, "http://x", None, &client, model, &sc, &flags[2], &NoSink, None, None),
+        );
+        forwarding.abort();
+        // What `run_one_subagent` and the fan-out do once each run is over.
+        let mut outcomes = Vec::new();
+        for (id, (flag, out)) in ids.iter().zip(flags.iter().zip([a, b, c])) {
+            let mut out = out.unwrap();
+            if crate::chat_agents::was_stopped(&out, flag.load(Ordering::Relaxed)) {
+                crate::chat_agents::mark_stopped(&mut out);
+            }
+            crate::chat_agents::settle_stop(&stops, id, &mut out);
+            outcomes.push((*id, out));
+        }
+        assert!(!turn.load(Ordering::Relaxed), "the turn was never stopped");
+
+        let (_, a) = &outcomes[0];
+        let (_, b) = &outcomes[1];
+        let (_, c) = &outcomes[2];
+        assert!(a.ok && a.finished && a.report.contains("src/auth.rs"), "{}", a.report);
+        assert!(c.ok && c.finished && c.report.contains("macOS"), "{}", c.report);
+        assert!(b.stopped && b.stopped_by_director && !b.ok, "{}", b.report);
+        assert!(b.report.starts_with("Stopped by the user after "), "{}", b.report);
+        assert!(b.report.contains("partial findings") && b.report.contains("src/parse.rs (round 1)"), "{}", b.report);
+        assert!(!b.transcript.is_empty(), "it can be let finish from its journal");
+        assert!(b.cost_usd > 0.0, "its rounds before the stop were billed");
+
+        // Each row reads as it ended; b's as stopped by the user.
+        let row_b = agent_row("b", b);
+        assert_eq!((row_b["outcome"].as_str(), row_b["reason"].as_str()), (Some("failed"), Some("stopped_by_director")));
+        assert_eq!(row_b["agent"]["stoppedByDirector"], true);
+        assert!(agent_row("a", a).get("reason").is_none());
+
+        // Every run's spend is on its own ledger row, and they add up.
+        for (id, o) in &outcomes {
+            engine.record_subagent_spend("ws-1", "t-1", id, o);
+        }
+        let sum: f64 = outcomes.iter().map(|(_, o)| o.cost_usd).sum();
+        let c = db.lock().thread_cost("t-1", None).unwrap();
+        assert!((c.subagents_usd - sum).abs() < 1e-9, "{} vs {sum}", c.subagents_usd);
+        assert!(c.calls >= 3, "a row per run at least: {}", c.calls);
     }
 
     #[tokio::test]

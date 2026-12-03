@@ -251,6 +251,11 @@ pub struct AgentOutcome {
     /// Stop on the turn ended the run before it reported ([`mark_stopped`]).
     #[serde(default)]
     pub stopped: bool,
+    /// The user stopped this one run from its card while the rest of the
+    /// fan-out went on (#1362), [`mark_stopped_by_director`]; `stopped` is
+    /// set too.
+    #[serde(default)]
+    pub stopped_by_director: bool,
     /// The conversation as the loop left it — what a continuation resumes
     /// from (for a blocked run, INCLUDING the asking turn). Persisted in
     /// `chat_agent_runs`, never on the tool row.
@@ -325,6 +330,122 @@ pub fn mark_stopped(o: &mut AgentOutcome) {
         "Sub-agent stopped: the user stopped the turn after {calls}, before it reported. \
          Nothing it found is in this report; delegate again if the work is still needed."
     );
+}
+
+/// Longest partial findings a run stopped from its card hands back.
+const PARTIAL_FINDINGS_MAX: usize = 8_000;
+
+/// What a run said on its way, from `transcript`: the assistant's narration
+/// between tool calls, in order, the latest kept when it runs long. `None`
+/// when it said nothing.
+pub fn partial_findings(transcript: &[LlmMessage]) -> Option<String> {
+    use crate::providers::{LlmContent, LlmRole};
+    let said: Vec<&str> = transcript
+        .iter()
+        .filter(|m| m.role == LlmRole::Assistant)
+        .filter_map(|m| match &m.content {
+            LlmContent::Text(t) => Some(t.as_str()),
+            LlmContent::AssistantWithTools { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if said.is_empty() {
+        return None;
+    }
+    let all = said.join("\n\n");
+    let n = all.chars().count();
+    if n <= PARTIAL_FINDINGS_MAX {
+        return Some(all);
+    }
+    let tail: String = all.chars().skip(n - PARTIAL_FINDINGS_MAX).collect();
+    Some(format!("…{tail}"))
+}
+
+/// Mark a run the user stopped from its card while its siblings went on
+/// (#1362): it reads as stopped by them, and the director gets what it found
+/// so far, told not to delegate the same task again without asking. Its
+/// transcript stays, so it can be let finish from its journal.
+pub fn mark_stopped_by_director(o: &mut AgentOutcome) {
+    mark_stopped(o);
+    o.stopped_by_director = true;
+    let calls = match o.tool_calls {
+        1 => "1 tool call".to_string(),
+        n => format!("{n} tool calls"),
+    };
+    let ask = "The user chose to stop this sub-agent; don't delegate the same task again without asking them.";
+    o.report = match partial_findings(&o.transcript) {
+        Some(found) => format!("Stopped by the user after {calls}; partial findings:\n\n{found}\n\n{ask}"),
+        None => format!("Stopped by the user after {calls}, before it said what it found. {ask}"),
+    };
+}
+
+/// Each running fan-out sub-agent's own stop flag, by call id (#1362): the
+/// card's Stop raises one run's flag while its siblings go on. The turn's
+/// Stop still reaches every run ([`forward_stop`]).
+#[derive(Default)]
+pub struct AgentStops {
+    runs: Mutex<HashMap<String, AgentStop>>,
+}
+
+struct AgentStop {
+    flag: Arc<AtomicBool>,
+    /// The user stopped this run on its own, not with the turn.
+    alone: bool,
+}
+
+impl AgentStops {
+    /// Register `call_id`'s run; its loop runs on the flag returned.
+    pub fn register(&self, call_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.runs.lock().insert(call_id.to_string(), AgentStop { flag: Arc::clone(&flag), alone: false });
+        flag
+    }
+
+    /// Stop one run. False when no run of that id is in a fan-out. A run the
+    /// turn's Stop already reached stays stopped with the turn.
+    pub fn stop(&self, call_id: &str) -> bool {
+        match self.runs.lock().get_mut(call_id) {
+            Some(run) => {
+                if !run.flag.swap(true, Ordering::Relaxed) {
+                    run.alone = true;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The run ended: forget it, and say whether the user stopped it alone.
+    pub fn finish(&self, call_id: &str) -> bool {
+        self.runs.lock().remove(call_id).is_some_and(|r| r.alone)
+    }
+}
+
+/// A fan-out run is over: forget its stop flag, and mark it as the user's
+/// when they stopped it alone ([`mark_stopped_by_director`]). A run that
+/// reported before the stop landed keeps its report.
+pub fn settle_stop(stops: &AgentStops, call_id: &str, outcome: &mut AgentOutcome) {
+    if stops.finish(call_id) && outcome.stopped {
+        mark_stopped_by_director(outcome);
+    }
+}
+
+/// Raise every run's flag once the turn's `cancel` is raised, looking every
+/// 100 ms as the providers do. Abort the handle when the fan-out ends.
+pub fn forward_stop(cancel: Arc<AtomicBool>, runs: Vec<Arc<AtomicBool>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                for run in &runs {
+                    run.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
 }
 
 /// Map a finished loop to the report the parent receives. Pure, so the exact
@@ -1345,6 +1466,7 @@ pub async fn run_subagent_core(
         tool_calls: out.tool_calls.len(),
         continued: spec.resume.is_some(),
         stopped: false,
+        stopped_by_director: false,
         ask_tool_use_id: out.blocked_transcript.as_ref().map(|b| b.ask_tool_use_id.clone()).unwrap_or_default(),
         transcript: match out.blocked_transcript {
             Some(b) => b.messages,
@@ -1425,6 +1547,10 @@ pub fn model_catalog() -> (Vec<String>, HashMap<String, String>) {
 /// [`MAX_CONCURRENT_AGENTS`] at a time) and collect the outcomes by call id.
 /// A sub-agent that fails to start or errors mid-run yields a failed outcome
 /// carrying the error as its report, never a panic of the parent turn.
+/// Each run has its own stop flag in `stops` (#1362), so the user can stop
+/// one from its card while the rest go on; the turn's `cancel` reaches them
+/// all.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_subagents(
     app: AppHandle,
     db: Arc<Mutex<Db>>,
@@ -1434,6 +1560,7 @@ pub async fn run_subagents(
     specs: Vec<SubagentSpec>,
     cancel: Arc<AtomicBool>,
     cap_gate: Option<Arc<CapGate>>,
+    stops: Arc<AgentStops>,
 ) -> HashMap<String, AgentOutcome> {
     let gate = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AGENTS));
     let mut set = tokio::task::JoinSet::new();
@@ -1452,11 +1579,15 @@ pub async fn run_subagents(
     let (known_models, tiers) = model_catalog();
     let known_models: Arc<Vec<String>> = Arc::new(known_models);
     let tiers: Arc<HashMap<String, String>> = Arc::new(tiers);
-    for spec in specs {
+    // Registered before any run starts, so a card stopped while its run
+    // still queues for a slot stops it as it starts.
+    let own_flags: Vec<Arc<AtomicBool>> = specs.iter().map(|s| stops.register(&s.call_id)).collect();
+    let forwarding = forward_stop(Arc::clone(&cancel), own_flags.clone());
+    for (spec, own) in specs.into_iter().zip(own_flags) {
         let app = app.clone();
         let db = Arc::clone(&db);
         let client = client.clone();
-        let cancel = Arc::clone(&cancel);
+        let stops = Arc::clone(&stops);
         let gate = Arc::clone(&gate);
         let known_models = Arc::clone(&known_models);
         let tiers = Arc::clone(&tiers);
@@ -1467,11 +1598,12 @@ pub async fn run_subagents(
         let cap_gate = cap_gate.clone();
         set.spawn(async move {
             let _permit = gate.acquire_owned().await;
-            let outcome = run_one_subagent(
-                app, db, client, approvals, mcp, &mcp_tools, turnstiles, &known_models, &tiers, &spec, &cancel,
+            let mut outcome = run_one_subagent(
+                app, db, client, approvals, mcp, &mcp_tools, turnstiles, &known_models, &tiers, &spec, &own,
                 cap_gate.as_deref(),
             )
             .await;
+            settle_stop(&stops, &spec.call_id, &mut outcome);
             (spec.call_id, outcome)
         });
     }
@@ -1484,6 +1616,7 @@ pub async fn run_subagents(
             Err(e) => tracing::error!(error = %e, "sub-agent task panicked or was cancelled"),
         }
     }
+    forwarding.abort();
     outcomes
 }
 
@@ -3074,6 +3207,87 @@ mod tests {
         let mut one = AgentOutcome { tool_calls: 1, ..AgentOutcome::default() };
         mark_stopped(&mut one);
         assert!(one.report.contains("after 1 tool call,"), "{}", one.report);
+    }
+
+    fn said(role: crate::providers::LlmRole, text: &str) -> LlmMessage {
+        LlmMessage { role, content: crate::providers::LlmContent::Text(text.into()) }
+    }
+
+    #[test]
+    fn a_run_stopped_from_its_card_hands_back_what_it_found() {
+        use crate::providers::{LlmContent, LlmRole};
+        let transcript = vec![
+            said(LlmRole::User, "Map the crate."),
+            LlmMessage {
+                role: LlmRole::Assistant,
+                content: LlmContent::AssistantWithTools { raw: vec![], text: "The parser lives in src/parse.rs.".into(), tool_uses: vec![] },
+            },
+            LlmMessage { role: LlmRole::User, content: LlmContent::ToolResults(vec![]) },
+            said(LlmRole::Assistant, "  "),
+            said(LlmRole::Assistant, "Its tests are in tests/parse.rs."),
+        ];
+        assert_eq!(
+            partial_findings(&transcript).as_deref(),
+            Some("The parser lives in src/parse.rs.\n\nIts tests are in tests/parse.rs."),
+            "the assistant's narration only, in order"
+        );
+        assert_eq!(partial_findings(&[said(LlmRole::User, "task")]), None);
+
+        let mut o = AgentOutcome { tool_calls: 3, transcript, cost_usd: 0.05, ..AgentOutcome::default() };
+        mark_stopped_by_director(&mut o);
+        assert!(o.stopped && o.stopped_by_director && !o.ok);
+        assert!(o.report.starts_with("Stopped by the user after 3 tool calls; partial findings:"), "{}", o.report);
+        assert!(o.report.contains("src/parse.rs") && o.report.contains("tests/parse.rs"), "{}", o.report);
+        assert!(o.report.contains("don't delegate the same task again without asking"), "{}", o.report);
+        assert!(!o.transcript.is_empty(), "it can still be let finish from its journal");
+        assert_eq!(o.cost_usd, 0.05, "its spend stays");
+        assert_eq!(serde_json::to_value(&o).unwrap()["stoppedByDirector"], true);
+
+        let mut quiet = AgentOutcome { tool_calls: 1, ..AgentOutcome::default() };
+        mark_stopped_by_director(&mut quiet);
+        assert!(quiet.report.starts_with("Stopped by the user after 1 tool call, before it said"), "{}", quiet.report);
+
+        // Long narration keeps its latest part.
+        let long = vec![said(LlmRole::Assistant, &"a".repeat(PARTIAL_FINDINGS_MAX)), said(LlmRole::Assistant, "LATEST")];
+        let kept = partial_findings(&long).unwrap();
+        assert!(kept.starts_with('…') && kept.ends_with("LATEST"));
+        assert_eq!(kept.chars().count(), PARTIAL_FINDINGS_MAX + 1);
+    }
+
+    #[test]
+    fn one_run_stops_alone_and_the_turns_stop_is_not_the_users_alone() {
+        let stops = AgentStops::default();
+        let a = stops.register("a");
+        let b = stops.register("b");
+        assert!(stops.stop("b"));
+        assert!(b.load(Ordering::Relaxed) && !a.load(Ordering::Relaxed), "only b's flag");
+        assert!(!stops.stop("nope"), "no such run");
+        // The turn's Stop reached a first: a later card Stop isn't the user's alone.
+        a.store(true, Ordering::Relaxed);
+        assert!(stops.stop("a"));
+        assert!(!stops.finish("a"));
+        assert!(stops.finish("b"));
+        assert!(!stops.finish("b"), "forgotten once over");
+        assert!(!stops.stop("b"), "a finished run can't be stopped");
+
+        // A run that reported before the stop landed keeps its report.
+        let _c = stops.register("c");
+        assert!(stops.stop("c"), "the user's stop lands as it reports");
+        let mut done = AgentOutcome { report: "full".into(), ok: true, finished: true, ..AgentOutcome::default() };
+        settle_stop(&stops, "c", &mut done);
+        assert_eq!((done.report.as_str(), done.stopped_by_director), ("full", false));
+    }
+
+    #[tokio::test]
+    async fn the_turns_stop_reaches_every_run() {
+        let turn = Arc::new(AtomicBool::new(false));
+        let runs: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let forwarding = forward_stop(Arc::clone(&turn), runs.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(runs.iter().all(|r| !r.load(Ordering::Relaxed)), "nothing stops before the turn does");
+        turn.store(true, Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), forwarding).await.unwrap().unwrap();
+        assert!(runs.iter().all(|r| r.load(Ordering::Relaxed)));
     }
 
     /// A sub-agent's `run_command` gets the PATH CLI stages spawn with (#1087).

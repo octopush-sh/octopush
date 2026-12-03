@@ -1195,6 +1195,9 @@ export const ipc = {
     invoke<void>("truncate_chat_after", { threadId, messageId }),
   /** Stop the in-flight agentic turn for this thread. */
   cancelChat: (threadId: string) => invoke<void>("cancel_chat", { threadId }),
+  /** Stop one running sub-agent of a fan-out (its `Agent` call id) while
+   *  the others go on; the turn keeps running. */
+  stopSubagent: (callId: string) => invoke<void>("stop_subagent", { callId }),
   /** The workspace's conversations with a director turn running now. */
   listRunningThreads: (workspaceId: string) => invoke<string[]>("list_running_threads", { workspaceId }),
   /** Answer a turn-limit card: extra turns for the paused writing sub-agent,

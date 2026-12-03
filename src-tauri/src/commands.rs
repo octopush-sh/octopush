@@ -2165,6 +2165,14 @@ pub async fn cancel_chat(state: State<'_, AppState>, thread_id: String) -> AppRe
     Ok(())
 }
 
+/// Stop one sub-agent of a running fan-out (its `Agent` call id) while the
+/// others go on; the turn keeps running (#1362).
+#[tauri::command]
+pub async fn stop_subagent(state: State<'_, AppState>, call_id: String) -> AppResult<()> {
+    state.chat.stop_subagent(&call_id);
+    Ok(())
+}
+
 /// Resolve an inline approval request for a dangerous agent command.
 /// `decision` is "approve" | "always" | "deny".
 #[tauri::command]

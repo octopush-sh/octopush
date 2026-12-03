@@ -29,8 +29,9 @@ export interface ToolExecution {
   outcome?: "ok" | "failed" | "denied";
   /** A shell command's exit status, when its shell reported one. */
   exitCode?: number;
-  /** Why a failed call ended, when the engine knows: it stopped it. */
-  reason?: "stopped";
+  /** Why a failed call ended, when the engine knows: it stopped it, or (a
+   *  sub-agent) the user stopped that one run from its card (#1362). */
+  reason?: "stopped" | "stopped_by_director";
   /** Present on a resolved `Agent`/`Task` row: how the sub-agent ended and
    *  what it cost (the report itself is `result`). */
   agent?: AgentMeta;
@@ -63,6 +64,9 @@ export interface AgentMeta {
   /** Stop on the turn ended the run before it reported; it can still be
    *  continued from the crew journal. */
   stopped?: boolean;
+  /** The user stopped this one run from its card while the rest of the
+   *  crew went on; its report holds what it found so far. */
+  stoppedByDirector?: boolean;
 }
 
 export { isAgentToolName };
@@ -764,6 +768,9 @@ interface ChatState {
   /** Answer a turn-limit card: `extraTurns` more turns, or null to accept
    *  the partial report. */
   respondSubagentCap: (workspaceId: string, callId: string, extraTurns: number | null) => void;
+  /** Stop one running sub-agent from its crew row while the rest of the
+   *  crew and the turn go on. Its row resolves as stopped by you. */
+  stopSubagent: (workspaceId: string, callId: string) => void;
   /** Give a finished sub-agent `extraTurns` more tool turns, optionally
    *  with a message (an answer to the question it stopped on, a steer).
    *  Resolves when the continuation ends. */
@@ -1995,6 +2002,15 @@ export const useChatStore = create<ChatState>((set, get) => {
           pendingCapsByWs: card
             ? { ...s.pendingCapsByWs, [workspaceId]: [...(s.pendingCapsByWs[workspaceId] ?? EMPTY_CAPS), card] }
             : s.pendingCapsByWs,
+        }));
+      });
+    },
+    stopSubagent: (workspaceId, callId) => {
+      // Fire-and-forget: the run's resolved row lands as usual once its loop
+      // stops, so nothing is flipped here.
+      void ipc.stopSubagent(callId).catch((e) => {
+        set((s) => ({
+          errorByWs: { ...s.errorByWs, [workspaceId]: `Could not stop the sub-agent: ${String(e)}` },
         }));
       });
     },

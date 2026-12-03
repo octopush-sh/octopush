@@ -76,6 +76,18 @@ describe("toolVerdict — rows the engine stamped", () => {
     ).toEqual({ kind: "failed", meta: "stopped", title: "Stopped before it finished" });
   });
 
+  it("a sub-agent the user stopped from its card reads as stopped by them", () => {
+    const v = toolVerdict({
+      toolName: "Agent",
+      toolInput: { description: "Map the crate" },
+      result: "Stopped by the user after 4 tool calls; partial findings: …",
+      ok: false,
+      outcome: "failed",
+      reason: "stopped_by_director",
+    });
+    expect(v).toEqual({ kind: "failed", meta: "stopped by you", title: "You stopped this sub-agent; the rest of the crew went on" });
+  });
+
   it("an MCP call to a server turned off in the conversation reads as denied", () => {
     const v = toolVerdict({
       toolName: "mcp__docs__search",

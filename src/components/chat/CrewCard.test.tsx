@@ -11,9 +11,13 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(() => Promise.resolve(() => {})),
 }));
 const getChatAgentLog = vi.fn();
+const stopSubagent = vi.fn();
 vi.mock("../../lib/ipc", () => ({
   CHAT_AGENT_LOG_EVENT: "chat://agent-log",
-  ipc: { getChatAgentLog: (...a: unknown[]) => getChatAgentLog(...a) },
+  ipc: {
+    getChatAgentLog: (...a: unknown[]) => getChatAgentLog(...a),
+    stopSubagent: (...a: unknown[]) => stopSubagent(...a),
+  },
 }));
 
 import { useChatStore, type LiveTool, type ToolExecution } from "../../stores/chatStore";
@@ -46,7 +50,8 @@ const resolved = (id: number, callId: string, ok = true, extra: Partial<NonNulla
 
 beforeEach(() => {
   getChatAgentLog.mockReset().mockResolvedValue([]);
-  useChatStore.setState({ agentLogByCall: {}, crewFocusByWs: {} });
+  stopSubagent.mockReset().mockResolvedValue(undefined);
+  useChatStore.setState({ agentLogByCall: {}, crewFocusByWs: {}, continuingCalls: {}, errorByWs: {} });
 });
 
 describe("CrewCard — projections", () => {
@@ -179,6 +184,67 @@ describe("CrewCard — rendering", () => {
     expect(rows[1]).toHaveAttribute("data-status", "failed");
     expect(rows[1]).toHaveTextContent("stopped");
     expect(rows[0]).not.toHaveTextContent("stopped");
+  });
+});
+
+describe("CrewCard — stop one sub-agent", () => {
+  const crew = () =>
+    crewAgentsFromLive([
+      live("c1", "2026-01-01T00:00:00Z"),
+      live("c2", "2026-01-01T00:00:01Z"),
+      live("c3", "2026-01-01T00:00:02Z", true),
+    ]);
+
+  it("each running row has its own Stop, which stops only that run", () => {
+    render(<CrewCard workspaceId="ws" agents={crew()} />);
+    const stops = screen.getAllByLabelText("Stop this sub-agent");
+    expect(stops).toHaveLength(2);
+    expect(stops[0]).toHaveAttribute("data-tour", "talk-crew-stop");
+    expect(stops[0]).toHaveAttribute("title", expect.stringContaining("⌘."));
+    fireEvent.click(stops[1]);
+    expect(stopSubagent).toHaveBeenCalledTimes(1);
+    expect(stopSubagent).toHaveBeenCalledWith("c2");
+    // Asked once: the row says so until its resolved row lands.
+    expect(stops[1]).toBeDisabled();
+    expect(screen.getAllByTestId("crew-row")[1]).toHaveTextContent("stopping");
+    fireEvent.click(stops[1]);
+    expect(stopSubagent).toHaveBeenCalledTimes(1);
+  });
+
+  it("⌘. stops the run whose row has focus; Esc doesn't", () => {
+    render(<CrewCard workspaceId="ws" agents={crew()} />);
+    const journal = screen.getAllByTitle("Open the work journal in the Companion")[0];
+    journal.focus();
+    fireEvent.keyDown(journal, { key: "Escape" });
+    fireEvent.keyDown(journal, { key: "." });
+    expect(stopSubagent).not.toHaveBeenCalled();
+    fireEvent.keyDown(journal, { key: ".", metaKey: true });
+    expect(stopSubagent).toHaveBeenCalledWith("c1");
+  });
+
+  it("a finished row, and one being continued, has no Stop of its own", () => {
+    useChatStore.setState({ continuingCalls: { c1: true } });
+    render(<CrewCard workspaceId="ws" agents={[...crewAgentsFromLive([live("c1", "2026-01-01T00:00:00Z")]), ...crewAgentsFromTools([resolved(2, "c2")])]} />);
+    expect(screen.queryByLabelText("Stop this sub-agent")).toBeNull();
+  });
+
+  it("a row the user stopped reads as stopped by them", () => {
+    render(
+      <CrewCard
+        workspaceId="ws"
+        agents={crewAgentsFromTools([resolved(1, "c1", false, { finished: false, stopped: true, stoppedByDirector: true })])}
+      />,
+    );
+    expect(screen.getByText("stopped by you")).toBeInTheDocument();
+  });
+
+  it("a failed stop says so", async () => {
+    stopSubagent.mockRejectedValueOnce("no such run");
+    render(<CrewCard workspaceId="ws" agents={crew()} />);
+    await act(async () => {
+      fireEvent.click(screen.getAllByLabelText("Stop this sub-agent")[0]);
+    });
+    expect(useChatStore.getState().errorByWs.ws).toContain("Could not stop the sub-agent");
   });
 });
 

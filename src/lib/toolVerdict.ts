@@ -86,6 +86,7 @@ export function toolVerdict(tool: ToolExecution): ToolVerdict {
   }
   // What the engine stamped wins over any reading of the text.
   if (tool.reason === "stopped") return STOPPED;
+  if (tool.reason === "stopped_by_director") return STOPPED_BY_YOU;
   if (tool.exitCode != null && tool.exitCode > 0) return exited(tool.exitCode);
   if (shell && (SHELL_TIMEOUT.test(result) || BOUNDED_TIMEOUT.test(result))) {
     return { kind: "failed", meta: "timed out", title: "Timed out and was stopped" };
@@ -98,6 +99,7 @@ export function toolVerdict(tool: ToolExecution): ToolVerdict {
 }
 
 const STOPPED: ToolVerdict = { kind: "failed", meta: "stopped", title: "Stopped before it finished" };
+const STOPPED_BY_YOU: ToolVerdict = { kind: "failed", meta: "stopped by you", title: "You stopped this sub-agent; the rest of the crew went on" };
 
 function exited(code: number): ToolVerdict {
   return { kind: "failed", meta: `exit ${code}`, title: `Exited with code ${code}` };

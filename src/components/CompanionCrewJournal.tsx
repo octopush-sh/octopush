@@ -56,6 +56,7 @@ export function directorAnsweredAfter(messages: ChatMessage[], callId: string | 
 export function statusWordFor(agent: CrewAgent, continuing: boolean): string {
   if (continuing) return "continuing";
   if (agent.status === "running") return "running";
+  if (agent.meta?.stoppedByDirector) return "stopped by you";
   if (agent.meta?.stopped) return "stopped";
   if (agent.meta?.closedAtCap) return "done · turn limit";
   if (agent.meta?.blocked) return "needs a decision";

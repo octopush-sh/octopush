@@ -90,6 +90,10 @@ describe("continueLabel / statusWordFor", () => {
     expect(statusWordFor(agentWith({ ok: false }, "failed"), false)).toBe("failed");
     expect(statusWordFor(agentWith({ ok: false, finished: false, stopped: true }, "failed"), false)).toBe("stopped");
     expect(continueLabel(agentWith({ ok: false, finished: false, stopped: true }, "failed"), false, null)).toBe("Let it finish");
+    // Stopped from its card while the crew went on: theirs, and it can still finish.
+    const mine = agentWith({ ok: false, finished: false, stopped: true, stoppedByDirector: true }, "failed");
+    expect(statusWordFor(mine, false)).toBe("stopped by you");
+    expect(continueLabel(mine, false, null)).toBe("Let it finish");
     expect(statusWordFor(agentWith({}), true)).toBe("continuing");
   });
 });
