@@ -3072,6 +3072,7 @@ mod provider_catalog_tests {
             protocol: protocol.into(),
             local,
             routes_builtin_ids: Vec::new(),
+            uncompressed_replies: false,
         }
     }
     fn model(id: &str) -> ModelInfo {
@@ -9073,6 +9074,40 @@ mod orchestrator_tests {
         assert!(!env.contains_key("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), "{env:?}");
         assert!(!env.keys().any(|k| k.starts_with("CLAUDE_CODE_")), "no stage pins in a Run terminal: {env:?}");
         assert_eq!(env.get("OCTOPUSH_MODEL").map(String::as_str), Some("claude-sonnet-5"));
+    }
+
+    /// #1363: a Run session on a model whose provider asks for uncompressed
+    /// replies gets Claude Code's variable, only on 2.1.331 or later.
+    #[test]
+    fn run_terminal_env_asks_for_uncompressed_replies_through_a_gateway_that_wants_them() {
+        const KEY: &str = "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION";
+        if std::env::var_os(KEY).is_some() {
+            return; // the runner's own export wins, by design
+        }
+        let config = crate::provider_router::TestConfigDir::new();
+        let settings = config.path().join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        crate::settings::test_settings_path::set(Some(settings));
+        let mut list = crate::provider_router::default_providers_list();
+        let mut gw = list.iter().find(|p| p.name == "anthropic").unwrap().clone();
+        gw.name = "corp-gateway".into();
+        gw.models.truncate(1);
+        gw.models[0].id = "corp-claude".into();
+        gw.uncompressed_replies = true;
+        list.push(gw);
+        std::fs::write(config.path().join("providers.json"), serde_json::to_string(&list).unwrap()).unwrap();
+        let guard = crate::context_guard::ContextGuard::auto_configure("s1", config.path());
+        let env = |model: &str, cli: Option<&str>| crate::commands::run_terminal_env_with(&guard, model, cli);
+        let on = env("corp-claude", Some("2.1.331"));
+        let old = env("corp-claude", Some("2.1.330"));
+        let unknown = env("corp-claude", None);
+        let builtin = env("claude-sonnet-5-5", Some("2.1.331"));
+        crate::settings::test_settings_path::set(None);
+        assert_eq!(on.get(KEY).map(String::as_str), Some("1"), "{on:?}");
+        assert!(!old.contains_key(KEY), "{old:?}");
+        assert!(!unknown.contains_key(KEY), "{unknown:?}");
+        assert!(!builtin.contains_key(KEY), "the builtin's switch is off: {builtin:?}");
+        assert_eq!(on.get("OCTOPUSH_MODEL").map(String::as_str), Some("corp-claude"));
     }
 
     /// A failed setup only discards a worktree the fire just created — never an

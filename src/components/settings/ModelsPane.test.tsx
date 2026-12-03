@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 // `stored`, when set, replaces the catalog listProviders returns.
-const { detect, stored, gpt4o, saveProviders } = vi.hoisted(() => ({
+const { detect, stored, gpt4o, saveProviders, cliVersion } = vi.hoisted(() => ({
   detect: vi.fn(async () => null as unknown),
+  cliVersion: vi.fn(async () => ({ version: "2.1.331" }) as unknown),
   saveProviders: vi.fn(async (_providers: unknown[]) => {}),
   stored: [] as unknown[],
   gpt4o: { id: "gpt-4o", displayName: "GPT-4o", inputCostPerM: 2.5, outputCostPerM: 10, maxContext: 128000 },
@@ -30,7 +31,7 @@ vi.mock("../../lib/ipc", () => ({
     detectConnections: detect,
   },
 }));
-vi.mock("../../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn() }));
+vi.mock("../../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn(), loadClaudeCliVersion: cliVersion }));
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 vi.mock("./ModelTiersSection", () => ({ ModelTiersSection: () => <div /> }));
 
@@ -174,6 +175,53 @@ describe("ModelsPane — a stored entry under a builtin's id (#1337)", () => {
     expect(
       await screen.findByText("Octopush already has a model named GPT-4o, from openai, and a second by that name would take its calls."),
     ).toBeInTheDocument();
+  });
+});
+
+describe("ModelsPane — uncompressed replies (#1363)", () => {
+  const anthropicGateway = {
+    name: "corp-gateway", apiBase: "https://llm.corp.example", apiKeyEnv: "", enabled: true, protocol: "anthropic", local: false,
+    models: [{ ...gpt4o, id: "corp-claude" }],
+  };
+
+  afterEach(() => {
+    stored.length = 0;
+    cliVersion.mockResolvedValue({ version: "2.1.331" });
+  });
+
+  it("offers the switch on an Anthropic gateway, off by default, and saves it when turned on", async () => {
+    saveProviders.mockClear();
+    stored.push(anthropicGateway);
+    const { container } = render(<ModelsPane />);
+    const sw = await screen.findByTestId("uncompressed-replies-switch");
+    expect(container.querySelector('[data-tour="settings-models-uncompressed"]')).toContainElement(sw);
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText("CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION")).toBeInTheDocument();
+    fireEvent.click(sw);
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveProviders).toHaveBeenCalledTimes(1));
+    const saved = saveProviders.mock.calls[0][0] as { name: string; uncompressedReplies?: boolean }[];
+    expect(saved.find((p) => p.name === "corp-gateway")?.uncompressedReplies).toBe(true);
+  });
+
+  it("says when this Mac's Claude Code is too old to read it", async () => {
+    cliVersion.mockResolvedValue({ version: "2.1.330" });
+    stored.push(anthropicGateway);
+    const { container } = render(<ModelsPane />);
+    expect(await screen.findByText("Needs Claude Code 2.1.331 or newer; this Mac has 2.1.330.")).toBeInTheDocument();
+    expect(container.querySelector('[data-tour="settings-models-uncompressed-note"]')).not.toBeNull();
+  });
+
+  it("shows nothing on Anthropic without a base URL, nor on an OpenAI-compatible provider", async () => {
+    const { container } = render(<ModelsPane />);
+    await screen.findByText("claude-sonnet-5-5");
+    expect(screen.queryByTestId("uncompressed-replies-switch")).toBeNull();
+    // Anthropic behind its own base URL offers it.
+    fireEvent.change(screen.getByPlaceholderText("https://api.anthropic.com"), { target: { value: "https://proxy.corp.example" } });
+    expect(await screen.findByTestId("uncompressed-replies-switch")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /OpenAI/ }));
+    await waitFor(() => expect(container.querySelector('[data-tour="settings-models-uncompressed"]')).toBeNull());
   });
 });
 

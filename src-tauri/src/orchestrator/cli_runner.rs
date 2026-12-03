@@ -3249,10 +3249,81 @@ pub(crate) fn is_gateway_model(model: &str) -> bool {
     !alias && !is_builtin_claude_model(model)
 }
 
+/// [`claude_uncompressed_replies_env`] for a stage. Codex: nothing.
+fn stage_uncompressed_replies_env(dialect: CliDialect, model: &str, cli_version: Option<&str>) -> Vec<(&'static str, String)> {
+    if dialect != CliDialect::Claude {
+        return Vec::new();
+    }
+    claude_uncompressed_replies_env(model, cli_version)
+}
+
+/// The launch line's note when the stage asked for uncompressed replies
+/// ([`stage_uncompressed_replies_env`]), so the run journal records it.
+pub(crate) fn uncompressed_replies_label(dialect: CliDialect, model: &str, cli_version: Option<&str>) -> Option<&'static str> {
+    (!stage_uncompressed_replies_env(dialect, model, cli_version).is_empty()).then_some(UNCOMPRESSED_REPLIES_LABEL)
+}
+
 /// The launch line's note when the stage keeps Claude Code's full prompt
 /// under a gateway name ([`stage_system_prompt_env`]).
 fn system_prompt_label(dialect: CliDialect, model: &str) -> Option<&'static str> {
     (!stage_system_prompt_env(dialect, model).is_empty()).then_some("full Claude Code prompt (gateway name)")
+}
+
+/// Claude Code's switch for uncompressed model replies. 2.1.331: "Added
+/// `CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION` to ask for uncompressed model
+/// responses behind a proxy".
+pub const DISABLE_RESPONSE_COMPRESSION_ENV: &str = "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION";
+/// The first Claude Code that reads [`DISABLE_RESPONSE_COMPRESSION_ENV`].
+/// Mirrored by `UNCOMPRESSED_REPLIES_FLOOR` in `src/lib/uncompressedReplies.ts`.
+pub const RESPONSE_COMPRESSION_FLOOR: &str = "2.1.331";
+/// The launch line's note when a stage asked for uncompressed replies.
+pub const UNCOMPRESSED_REPLIES_LABEL: &str = "uncompressed replies";
+
+/// The variable a Claude CLI stage or Run session on `model` gets when its
+/// provider asks for uncompressed replies (#1363). Pure:
+/// - the provider is the one `router` resolves `model` to
+///   ([`crate::provider_router::ProviderRouter::find_model`]); a Claude Code
+///   alias (`sonnet`, `opusplan`…, not [`is_gateway_model`]) the catalog
+///   doesn't list goes to the builtin `anthropic`;
+/// - it must ask and be able to ([`crate::provider_router::asks_uncompressed_replies`],
+///   `base_url` reading Settings › Models' base URL override by provider);
+/// - only a KNOWN Claude Code at or above [`RESPONSE_COMPRESSION_FLOOR`]: an
+///   older or unknown one gets nothing (Settings › Models says why);
+/// - the user's own export (`user_set`) is never overridden.
+pub(crate) fn uncompressed_replies_env(
+    router: &crate::provider_router::ProviderRouter,
+    model: &str,
+    cli_version: Option<&str>,
+    base_url: impl Fn(&str) -> Option<String>,
+    user_set: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let provider = router
+        .find_model(model)
+        .map(|(p, _)| p)
+        .or_else(|| if is_gateway_model(model) { None } else { router.provider("anthropic") });
+    let asks = provider.is_some_and(|p| crate::provider_router::asks_uncompressed_replies(p, base_url(p.name.as_str()).as_deref()));
+    let supported = cli_version
+        .and_then(crate::agent_adapter::parse_claude_version)
+        .is_some_and(|v| !crate::agent_adapter::version_below(&v, RESPONSE_COMPRESSION_FLOOR));
+    if !asks || !supported || user_set(DISABLE_RESPONSE_COMPRESSION_ENV) {
+        return Vec::new();
+    }
+    vec![(DISABLE_RESPONSE_COMPRESSION_ENV, "1".to_string())]
+}
+
+/// [`uncompressed_replies_env`] against the catalog on disk, the saved base
+/// URL overrides and a user's export as the CLI process will see it
+/// ([`stage_env_value`]). Only a model Claude Code runs; Codex: nothing.
+pub(crate) fn claude_uncompressed_replies_env(model: &str, cli_version: Option<&str>) -> Vec<(&'static str, String)> {
+    if dialect_for_model(model) != CliDialect::Claude {
+        return Vec::new();
+    }
+    let Ok(router) = crate::provider_router::ProviderRouter::load() else {
+        return Vec::new();
+    };
+    uncompressed_replies_env(&router, model, cli_version, crate::settings::get_provider_base_url, |k| {
+        stage_env_value(k).is_some()
+    })
 }
 
 /// [`context_window_env`] for a stage's model: built-in per
@@ -3277,8 +3348,9 @@ fn stage_context_env(dialect: CliDialect, model: &str, cli_version: Option<&str>
 /// ([`CliDialect::stage_env_remove`]), the subagent effort
 /// ([`CliDialect::stage_effort_env`]), the quiet-traffic opt-in
 /// ([`CliDialect::stage_quiet_env`]), a gateway model's context window
-/// ([`stage_context_env`]) and a gateway-named Claude model's full prompt
-/// ([`stage_system_prompt_env`]). The ONE place a stage's env is set — fresh and
+/// ([`stage_context_env`]), a gateway-named Claude model's full prompt
+/// ([`stage_system_prompt_env`]) and its provider's uncompressed replies
+/// ([`stage_uncompressed_replies_env`]). The ONE place a stage's env is set — fresh and
 /// `--resume` runs, in-process and detached, all spawn through it. In a
 /// mission that ships nothing, `barrier` is its process barrier and the PATH
 /// the stage gets: the shims go first on it, the push rewrite follows the
@@ -3313,6 +3385,9 @@ pub(crate) fn apply_stage_env(
         command.env(k, v);
     }
     for (k, v) in stage_system_prompt_env(dialect, model) {
+        command.env(k, v);
+    }
+    for (k, v) in stage_uncompressed_replies_env(dialect, model, cli_version) {
         command.env(k, v);
     }
 }
@@ -4064,11 +4139,14 @@ impl CliRunner {
             Err(e) => return Ok(failed_stage(&format!("failed to launch {}: {e}", dialect.binary()))),
         };
         emitter.notice(&format!(
-            "launching {} · {}{}{}{}{}{}{}{}{}{}{}",
+            "launching {} · {}{}{}{}{}{}{}{}{}{}{}{}",
             dialect.binary(),
             stage.agent_model,
             dialect.effort_level(&stage.agent_model, effort).map(|e| format!(" · {e} effort")).unwrap_or_default(),
             system_prompt_label(dialect, &stage.agent_model).map(|s| format!(" · {s}")).unwrap_or_default(),
+            uncompressed_replies_label(dialect, &stage.agent_model, cli_version.as_ref().and_then(|v| v.version.as_deref()))
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default(),
             dialect.sandbox_label(read_only, write_scope).map(|s| format!(" · {s}")).unwrap_or_default(),
             read_guard_label(reads_confined, cli_version.as_ref().and_then(|v| v.version.as_deref()))
                 .map(|s| format!(" · {s}"))

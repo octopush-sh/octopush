@@ -1258,6 +1258,9 @@ export interface ProviderConfig {
    *  its entry under such an id is not set aside for the builtin. Absent
    *  when there is none. */
   routesBuiltinIds?: string[];
+  /** Ask Claude Code for uncompressed replies on the CLI stages and Run
+   *  sessions this provider carries (#1363). Absent when off. */
+  uncompressedReplies?: boolean;
 }
 
 export type TaskType =
