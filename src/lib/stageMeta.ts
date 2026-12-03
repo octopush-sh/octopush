@@ -3,7 +3,7 @@
 // pulling in a heavy component module.
 
 import { useRolesStore } from "../stores/rolesStore";
-import { contextTone, type ContextTone } from "../components/ContextMeter";
+import { compactCaption, compactsEarly, contextTone, type ContextTone } from "../components/ContextMeter";
 import { formatContextTokens } from "./cost";
 
 /** Compact token count — the single format across every Direct surface:
@@ -62,6 +62,24 @@ export interface StageContextReading {
   pct: number;
   /** The exact figures, for the focus pane's tooltip. */
   title: string;
+  /** Where Claude Code will compact the stage, short of the window's end
+   *  (#1422): "compacts near 400k", or "may compact near 400k" while that
+   *  setting rolls out. `null` when it compacts at the window's end. The
+   *  tone is then measured against that point. */
+  compactNote: string | null;
+}
+
+/** A stage's context as the app reads it: `get_run`'s stage row or a
+ *  `run://context` payload. */
+export interface StageContext {
+  contextTokens?: number | null;
+  contextWindow?: number | null;
+  /** Where Claude Code will compact the stage (#1422); null/absent when
+   *  that is the window's end. */
+  compactAt?: number | null;
+  /** That point is certain (a gateway stage, or Quiet Claude Code on), not
+   *  still rolling out. */
+  compactCertain?: boolean | null;
 }
 
 /** The share of the window used, rounded DOWN to a whole percent: 99.9% reads
@@ -70,22 +88,23 @@ export function contextPercent(used: number, limit: number): number {
   return limit > 0 ? Math.floor((Math.min(used, limit) / limit) * 100) : 0;
 }
 
-export function stageContextReading(s: {
-  contextTokens?: number | null;
-  contextWindow?: number | null;
-}): StageContextReading | null {
+export function stageContextReading(s: StageContext): StageContextReading | null {
   const used = s.contextTokens;
   const limit = s.contextWindow;
   if (used == null || used <= 0 || limit == null || limit <= 0 || used > limit) return null;
-  const { pct, tone } = contextTone(used, limit);
+  const compactAt = compactsEarly(s.compactAt, limit) ? s.compactAt! : null;
+  const { pct, tone } = contextTone(used, limit, compactAt);
   const share = contextPercent(used, limit);
+  const compactNote = compactAt != null ? compactCaption(compactAt, !!s.compactCertain) : null;
+  const tail = compactNote ? `; Claude Code ${compactNote}` : "";
   return {
     label: `ctx ${formatContextTokens(used)} / ${formatContextTokens(limit)}`,
     cardLabel: `ctx ${share}%`,
-    cardTitle: `Context: ${formatContextTokens(used)} of ${formatContextTokens(limit)} tokens`,
+    cardTitle: `Context: ${formatContextTokens(used)} of ${formatContextTokens(limit)} tokens${tail}`,
     tone,
     pct,
-    title: `Context: ${used.toLocaleString("en-US")} of ${limit.toLocaleString("en-US")} tokens (${share}%), the prompt of the stage's latest message`,
+    title: `Context: ${used.toLocaleString("en-US")} of ${limit.toLocaleString("en-US")} tokens (${share}%), the prompt of the stage's latest message${tail}`,
+    compactNote,
   };
 }
 
@@ -122,10 +141,7 @@ export function subjectShedsContext(position: string, model: string, context: st
  *  included), else the stage row's from `get_run`. The live reading wins
  *  because a `get_run` refresh can land after a newer event; a stage's
  *  restart forgets it (`runsStore.clearLog`). */
-export function currentContext(
-  stage: { contextTokens?: number | null; contextWindow?: number | null },
-  live: { contextTokens: number | null; contextWindow: number | null } | undefined,
-): { contextTokens?: number | null; contextWindow?: number | null } {
+export function currentContext(stage: StageContext, live: StageContext | undefined): StageContext {
   return live ?? stage;
 }
 

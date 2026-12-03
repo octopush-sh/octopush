@@ -1049,6 +1049,80 @@ fn stream_json_context_window_follows_a_1m_stage_model() {
     );
 }
 
+/// #1422: 2.1.334 "Changed auto-compact's per-model auto setting to near
+/// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
+/// now with third-party providers or telemetry off); see `/autocompact`"
+/// (<https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>).
+/// A 1M stage on that release compacts near 400K: certainly on a gateway
+/// (a third-party provider) or with Quiet Claude Code (telemetry off),
+/// likely otherwise. Older or unknown releases and smaller windows compact
+/// at the window's end.
+#[test]
+fn claude_code_2_1_334_compacts_a_1m_stage_near_400k() {
+    use crate::orchestrator::cli_runner::{
+        claude_compaction_point, Certainty, AUTO_COMPACT_POINT_1M, CLAUDE_AUTO_COMPACT_400K_FLOOR,
+    };
+    assert_eq!(CLAUDE_AUTO_COMPACT_400K_FLOOR, "2.1.334");
+    assert_eq!(AUTO_COMPACT_POINT_1M, 400_000);
+    let m = Some(1_000_000);
+    let at = |c: Certainty| Some((400_000u64, c));
+    assert_eq!(claude_compaction_point(Some("2.1.334"), m, true, false), at(Certainty::Certain), "a gateway stage");
+    assert_eq!(claude_compaction_point(Some("2.1.334"), m, false, true), at(Certainty::Certain), "Quiet Claude Code");
+    assert_eq!(claude_compaction_point(Some("2.1.334"), m, true, true), at(Certainty::Certain));
+    assert_eq!(claude_compaction_point(Some("2.1.334"), m, false, false), at(Certainty::Likely), "the rollout");
+    assert_eq!(claude_compaction_point(Some("2.2.0"), m, false, true), at(Certainty::Certain));
+    assert_eq!(claude_compaction_point(Some("2.1.334-beta.1"), m, false, false), at(Certainty::Likely));
+    assert_eq!(claude_compaction_point(Some("2.1.340"), Some(2_000_000), false, false), at(Certainty::Likely));
+    // Older, unknown or unparseable releases: the window's end.
+    assert_eq!(claude_compaction_point(Some("2.1.333"), m, true, true), None);
+    assert_eq!(claude_compaction_point(None, m, true, true), None);
+    assert_eq!(claude_compaction_point(Some("latest"), m, true, true), None);
+    // Windows below 1M, or unknown: the window's end.
+    assert_eq!(claude_compaction_point(Some("2.1.334"), Some(200_000), true, true), None);
+    assert_eq!(claude_compaction_point(Some("2.1.334"), Some(999_999), true, true), None);
+    assert_eq!(claude_compaction_point(Some("2.1.334"), None, true, true), None);
+}
+
+/// #1422: the stage's own `compact_boundary` journals one line and resets
+/// the context watch, so the first reading after it is handed on even when
+/// it repeats the last one; a sub-agent's compaction is its own.
+#[test]
+fn stream_json_compact_boundary_journals_a_line_and_resets_the_reading() {
+    use crate::orchestrator::cli_runner::{is_stage_compact_boundary, stage_context_window, ContextWatch};
+    use crate::orchestrator::live::STAGE_COMPACTED;
+    let boundary = serde_json::json!({
+        "type": "system", "subtype": "compact_boundary", "session_id": "s1",
+        "compact_metadata": { "trigger": "auto", "pre_tokens": 401_200 }
+    });
+    let sub = serde_json::json!({ "type": "system", "subtype": "compact_boundary", "parent_tool_use_id": "toolu_1" });
+    assert_eq!(
+        entries_from_stream_event(&boundary),
+        vec![serde_json::json!({ "kind": "notice", "text": "Claude Code compacted this stage's context" })]
+    );
+    assert_eq!(STAGE_COMPACTED, "Claude Code compacted this stage's context");
+    assert!(entries_from_stream_event(&sub).is_empty(), "a sub-agent's compaction is not the stage's");
+    assert!(is_stage_compact_boundary(&boundary));
+    assert!(!is_stage_compact_boundary(&sub));
+    assert!(!is_stage_compact_boundary(&serde_json::json!({ "type": "system", "subtype": "init" })));
+
+    let message = serde_json::json!({
+        "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "model": "claude-opus-5-5", "usage": { "input_tokens": 30_000 } }
+    });
+    let window = |m: &str| stage_context_window(m, |_| None);
+    let mut watch = ContextWatch::default();
+    assert_eq!(watch.observe(&message, "claude-opus-5-5[1m]", window), Some((30_000, Some(1_000_000))));
+    assert_eq!(watch.observe(&message, "claude-opus-5-5[1m]", window), None, "unchanged");
+    assert!(!watch.compacted(&sub));
+    assert!(!watch.compacted(&message));
+    assert!(watch.compacted(&boundary));
+    assert_eq!(
+        watch.observe(&message, "claude-opus-5-5[1m]", window),
+        Some((30_000, Some(1_000_000))),
+        "the first reading after a compaction is handed on"
+    );
+}
+
 #[test]
 fn stream_json_argv_flags_are_all_known_to_the_cli() {
     for rec in recordings() {

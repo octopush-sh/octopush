@@ -3271,7 +3271,7 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, contexts, posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, ran, refused, (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
         let db = state.db.lock();
         let run = db.get_run(&run_id)?;
         let first_build = match &run {
@@ -3292,7 +3292,7 @@ pub async fn get_run(
             db.usage_unreported_stage_ids(&run_id)?,
             db.ran_models(&run_id)?,
             db.refused_call_counts(&run_id)?,
-            db.stage_contexts(&run_id)?,
+            (db.stage_contexts(&run_id)?, db.stage_compact_points(&run_id)?),
             db.run_posture(&run_id)?,
             first_build,
             if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
@@ -3327,6 +3327,11 @@ pub async fn get_run(
                 let ctx = contexts.get(&s.id);
                 obj.insert("contextTokens".into(), ctx.map_or(serde_json::Value::Null, |c| c.0.into()));
                 obj.insert("contextWindow".into(), ctx.and_then(|c| c.1).map_or(serde_json::Value::Null, Into::into));
+                // Where Claude Code will compact it (#1422); null when that
+                // is the window's end.
+                let compact = compacts.get(&s.id);
+                obj.insert("compactAt".into(), compact.map_or(serde_json::Value::Null, |c| c.0.into()));
+                obj.insert("compactCertain".into(), compact.map_or(serde_json::Value::Null, |c| c.1.into()));
             }
         }
     }

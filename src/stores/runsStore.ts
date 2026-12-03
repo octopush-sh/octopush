@@ -17,6 +17,16 @@ import { useUpgradeStore } from "./upgradeStore";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { pushToast } from "../components/Toasts";
 import { labelForRole } from "../lib/stageMeta";
+
+/** One `run://context` reading as the store keeps it (#895): the tokens
+ *  and window, with where Claude Code will compact the stage when that is
+ *  short of the window's end (#1422; absent otherwise). */
+export interface LiveContext {
+  contextTokens: number | null;
+  contextWindow: number | null;
+  compactAt?: number;
+  compactCertain?: boolean;
+}
 import { gateKey, nextStages, withGuidance, withoutGuidance, type GateComment } from "../lib/gateComments";
 import { useGateCommentsStore } from "./gateCommentsStore";
 import { useFirstBuildStore } from "./firstBuildStore";
@@ -87,7 +97,7 @@ interface RunsState {
    *  (#895), a cleared one included. It wins over the stage row's (see
    *  `currentContext`): a `get_run` refresh can land after a newer event.
    *  A stage's restart (`clearLog`) forgets it. */
-  liveContextByStage: Record<string, { contextTokens: number | null; contextWindow: number | null }>;
+  liveContextByStage: Record<string, LiveContext>;
   /** The newest `run://error` heard per run this session, counted (`n`) so a
    *  watcher can tell a new one from the one it already saw. A decision the
    *  backend applies in the background reports its refusal this way. */
@@ -237,7 +247,13 @@ interface RunsState {
   /** Record a `run://error` for a run (see `runErrors`). */
   noteRunError: (runId: string, error: string) => void;
   /** Keep one stage's newest context reading (`run://context`, #895). */
-  applyContext: (runId: string, stageId: string, contextTokens: number | null, contextWindow: number | null) => void;
+  applyContext: (
+    runId: string,
+    stageId: string,
+    contextTokens: number | null,
+    contextWindow: number | null,
+    compact?: { compactAt?: number | null; compactCertain?: boolean | null },
+  ) => void;
 }
 
 function replaceRunInList(list: Run[], run: Run): Run[] {
@@ -899,11 +915,23 @@ export const useRunsStore = create<RunsState>((set, get) => ({
   noteRunError: (runId, error) =>
     set((s) => ({ runErrors: { ...s.runErrors, [runId]: { n: (s.runErrors[runId]?.n ?? 0) + 1, error } } })),
 
-  applyContext: (_runId, stageId, contextTokens, contextWindow) => {
+  applyContext: (_runId, stageId, contextTokens, contextWindow, compact) => {
     set((s) => {
+      const next: LiveContext = { contextTokens, contextWindow };
+      if (compact?.compactAt != null) {
+        next.compactAt = compact.compactAt;
+        next.compactCertain = !!compact.compactCertain;
+      }
       const cur = s.liveContextByStage[stageId];
-      if (cur && cur.contextTokens === contextTokens && cur.contextWindow === contextWindow) return {};
-      return { liveContextByStage: { ...s.liveContextByStage, [stageId]: { contextTokens, contextWindow } } };
+      if (
+        cur &&
+        cur.contextTokens === next.contextTokens &&
+        cur.contextWindow === next.contextWindow &&
+        cur.compactAt === next.compactAt &&
+        cur.compactCertain === next.compactCertain
+      )
+        return {};
+      return { liveContextByStage: { ...s.liveContextByStage, [stageId]: next } };
     });
   },
 }));
@@ -911,12 +939,20 @@ export const useRunsStore = create<RunsState>((set, get) => ({
 void listen<{ runId: string; run: Run }>(RUN_EVENTS.stageUpdate, (ev) => {
   useRunsStore.getState().applyStageUpdate(ev.payload.runId, ev.payload.run);
 });
-void listen<{ runId: string; stageId: string; contextTokens: number | null; contextWindow: number | null }>(
-  RUN_EVENTS.context,
-  (ev) =>
-    useRunsStore
-      .getState()
-      .applyContext(ev.payload.runId, ev.payload.stageId, ev.payload.contextTokens, ev.payload.contextWindow),
+void listen<{
+  runId: string;
+  stageId: string;
+  contextTokens: number | null;
+  contextWindow: number | null;
+  compactAt?: number | null;
+  compactCertain?: boolean | null;
+}>(RUN_EVENTS.context, (ev) =>
+  useRunsStore
+    .getState()
+    .applyContext(ev.payload.runId, ev.payload.stageId, ev.payload.contextTokens, ev.payload.contextWindow, {
+      compactAt: ev.payload.compactAt,
+      compactCertain: ev.payload.compactCertain,
+    }),
 );
 void listen<{ runId: string; costUsd: number; baselineUsd: number }>(
   RUN_EVENTS.cost,

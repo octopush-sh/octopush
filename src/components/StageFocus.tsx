@@ -429,6 +429,17 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
               {ctx.label}
             </span>
           )}
+          {ctx?.compactNote && (
+            // Where Claude Code will compact the stage, short of its window
+            // (#1422): the reading's tone is measured against that point.
+            <span
+              className="octo-pop-in whitespace-nowrap font-sans text-[10.5px] text-octo-mute"
+              title={ctx.title}
+              data-tour="direct-focus-compact"
+            >
+              {ctx.compactNote}
+            </span>
+          )}
           {(stage.inputTokens > 0 || stage.outputTokens > 0) && (
             <span className="octo-tabular text-[10.5px] text-octo-mute" title="input / output tokens">
               ↑{fmtTokens(stage.inputTokens)} ↓{fmtTokens(stage.outputTokens)}

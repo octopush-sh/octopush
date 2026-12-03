@@ -268,6 +268,32 @@ describe("StageFocus live journal", () => {
     expect(ctx()).toHaveClass("text-octo-warning");
   });
 
+  it("says where Claude Code compacts a 1M stage and tones the reading against it (#1422)", () => {
+    const { container, rerender } = render(
+      <StageFocus
+        stage={{ ...baseStage, contextTokens: 330_000, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: true }}
+        workspacePath="/tmp"
+      />,
+    );
+    const ctx = () => container.querySelector('[data-tour="direct-focus-context"]');
+    const note = () => container.querySelector('[data-tour="direct-focus-compact"]');
+    expect(ctx()).toHaveTextContent("ctx 330k / 1M");
+    expect(ctx()).toHaveClass("text-octo-warning");
+    expect(note()).toHaveTextContent("compacts near 400k");
+    // A live reading whose point is still rolling out.
+    useRunsStore.setState({
+      liveContextByStage: { st1: { contextTokens: 120_000, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: false } },
+    });
+    rerender(<StageFocus stage={{ ...baseStage }} workspacePath="/tmp" />);
+    expect(ctx()).toHaveClass("text-octo-mute");
+    expect(note()).toHaveTextContent("may compact near 400k");
+    // No point: no note, and the window decides the tone.
+    useRunsStore.setState({ liveContextByStage: {} });
+    rerender(<StageFocus stage={{ ...baseStage, contextTokens: 330_000, contextWindow: 1_000_000 }} workspacePath="/tmp" />);
+    expect(ctx()).toHaveClass("text-octo-mute");
+    expect(note()).toBeNull();
+  });
+
   it("prefers the newest live reading, and hides a pending stage's or an over-window one (#895)", () => {
     useRunsStore.setState({ liveContextByStage: { st1: { contextTokens: 180_000, contextWindow: 200_000 } } });
     const { container, rerender } = render(

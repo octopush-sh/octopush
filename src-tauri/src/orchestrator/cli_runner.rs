@@ -269,6 +269,72 @@ impl ContextWatch {
         self.last = Some(reading);
         Some(reading)
     }
+
+    /// Feed one stream event: true when it is the stage's own
+    /// `compact_boundary` ([`is_stage_compact_boundary`]). The last reading
+    /// is then forgotten, so the first one after the compaction is handed
+    /// on even if it repeats it (#1422).
+    pub(crate) fn compacted(&mut self, v: &Value) -> bool {
+        if !is_stage_compact_boundary(v) {
+            return false;
+        }
+        self.last = None;
+        true
+    }
+}
+
+/// Whether a stream event is Claude Code compacting the stage's own
+/// conversation: a `system` event with subtype `compact_boundary` (the
+/// marker `transcripts` also reads) that no sub-agent sent — a sub-agent's
+/// context is its own, not the stage's.
+pub(crate) fn is_stage_compact_boundary(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str) == Some("system")
+        && v.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        && v.get("parent_tool_use_id").is_none_or(Value::is_null)
+}
+
+// ─── Where Claude Code compacts (#1422) ──────────────────────────────────
+
+/// The first Claude Code that compacts a 1M session well before the window
+/// fills. 2.1.334: "Changed auto-compact's per-model auto setting to near
+/// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
+/// now with third-party providers or telemetry off); see `/autocompact`"
+/// (<https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>).
+pub const CLAUDE_AUTO_COMPACT_400K_FLOOR: &str = "2.1.334";
+/// Where that release compacts a 1M session: "near 400K".
+pub const AUTO_COMPACT_POINT_1M: u64 = 400_000;
+
+/// How sure the app is that a stage compacts at [`claude_compaction_point`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certainty {
+    /// The setting is on for this stage now.
+    Certain,
+    /// The setting is rolling out: the stage may still run to its window.
+    Likely,
+}
+
+/// Where Claude Code will compact a stage's context, when that is not the
+/// window's end: on Claude Code [`CLAUDE_AUTO_COMPACT_400K_FLOOR`] or newer
+/// and a window of at least 1M, near [`AUTO_COMPACT_POINT_1M`]. `Certain`
+/// when the release says it is already on — a `gateway` stage (a
+/// third-party provider) or Quiet Claude Code on (`quiet`: no nonessential
+/// traffic, telemetry included) — else `Likely`, the rollout. `None` on an
+/// older or unknown version, an unknown window, or one below 1M. Pure.
+pub(crate) fn claude_compaction_point(
+    version: Option<&str>,
+    model_window: Option<u64>,
+    gateway: bool,
+    quiet: bool,
+) -> Option<(u64, Certainty)> {
+    let version = version?;
+    if !crate::agent_adapter::version_at_least(version, CLAUDE_AUTO_COMPACT_400K_FLOOR) {
+        return None;
+    }
+    if model_window? < ONE_M_CONTEXT {
+        return None;
+    }
+    let certainty = if gateway || quiet { Certainty::Certain } else { Certainty::Likely };
+    Some((AUTO_COMPACT_POINT_1M, certainty))
 }
 
 // ─── Claude plan windows (`rate_limit_event`) ────────────────────────────
@@ -4226,6 +4292,9 @@ impl CliRunner {
         // per message (#895). Claude only: Codex's stream has no per-message
         // prompt size, so its meter stays hidden.
         let mut context_watch = ContextWatch::default();
+        // What the stage's compaction point (#1422) depends on, besides its window.
+        let compact_version = cli_version.as_ref().and_then(|v| v.version.clone());
+        let quiet = ctx.quiet_claude_code;
         // A resumed Claude stage: did `--resume` come back on an empty
         // conversation? Set once, then the select below stops the attempt.
         let mut resume_watch = stage
@@ -4259,8 +4328,19 @@ impl CliRunner {
                 // The window follows the stage's configured model (its `[1m]`
                 // suffix included), or the model Claude Code ran it on instead.
                 let window_model = ran_in_loop.lock().clone().unwrap_or_else(|| stage.agent_model.clone());
+                // Claude Code compacted the stage: its reading starts over
+                // (the journal says so through `entries_from_stream_event`).
+                if context_watch.compacted(value) {
+                    emitter.context_cleared();
+                }
                 if let Some((tokens, window)) = context_watch.observe(value, &window_model, catalog_context_window) {
-                    emitter.context(tokens, window);
+                    let compact = claude_compaction_point(
+                        compact_version.as_deref(),
+                        window,
+                        is_gateway_model(&window_model),
+                        quiet,
+                    );
+                    emitter.context_at(tokens, window, compact);
                 }
                 if retry_throttle.allow(value, std::time::Instant::now()) {
                     for entry in crate::orchestrator::live::entries_from_stream_event(value) {
