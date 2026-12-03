@@ -5,6 +5,7 @@ import type { TurnChange } from "./turnChanges";
 import type { PermissionMode } from "./permissionModes";
 import type { RecipeOutcome, RecipeReport, RunRecipe } from "./runRecipe";
 import type { ProjectTemplateCard, TemplateChoice } from "./projectTemplate";
+import type { ReviewRubric } from "./aiReview";
 
 // ─── Updater — types ───────────────────────────────────────────────────────
 
@@ -2272,6 +2273,15 @@ export const ipc = {
   /** Turn "Don't run skill shell commands in crews" on or off for the workspace's project. */
   setSkillShellOff: (workspaceId: string, off: boolean) =>
     invoke<void>("set_skill_shell_off", { workspaceId, off }),
+  /** The REVIEW.md the workspace's reviews follow (#1361), from its repo's
+   *  default branch, never the worktree; null without one or when turned off. */
+  reviewRubric: (workspaceId: string) =>
+    invoke<ReviewRubric | null>("review_rubric", { workspaceId }),
+  /** Settings › Projects: whether the project follows REVIEW.md (on by default). */
+  reviewRubricOn: (projectId: string) =>
+    invoke<boolean>("review_rubric_on", { projectId }),
+  setReviewRubricOn: (projectId: string, on: boolean) =>
+    invoke<void>("set_review_rubric_on", { projectId, on }),
 
   /** "Add provenance trailers" (#1262), per project: the trailer format, or
    *  null while it is off (the default). */

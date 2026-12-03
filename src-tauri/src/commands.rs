@@ -10022,6 +10022,40 @@ pub async fn set_skill_shell_off(state: State<'_, AppState>, workspace_id: Strin
     db.set_project_skill_shell_off(&ws.project_id, off)
 }
 
+/// Review's AI pass (#1361): the REVIEW.md `workspace_id` follows, read from
+/// its repository's default branch, never the worktree. `None` when the
+/// project turned it off or the default branch has no such regular file.
+#[tauri::command]
+pub async fn review_rubric(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Option<crate::review_rubric::ReviewRubric>> {
+    let path = {
+        let db = state.db.lock();
+        let Some(ws) = db.get_workspace(&workspace_id)? else { return Ok(None) };
+        if db.get_project_review_rubric_off(&ws.project_id)? {
+            return Ok(None);
+        }
+        db.conn_ref_path(&workspace_id)?
+    };
+    let Some(path) = path else { return Ok(None) };
+    tokio::task::spawn_blocking(move || crate::review_rubric::read(std::path::Path::new(&path)))
+        .await
+        .map_err(|e| AppError::Other(format!("review rubric task failed: {e}")))
+}
+
+/// Settings › Projects: whether `project_id` follows REVIEW.md (on unless
+/// turned off).
+#[tauri::command]
+pub async fn review_rubric_on(state: State<'_, AppState>, project_id: String) -> AppResult<bool> {
+    Ok(!state.db.lock().get_project_review_rubric_off(&project_id)?)
+}
+
+#[tauri::command]
+pub async fn set_review_rubric_on(state: State<'_, AppState>, project_id: String, on: bool) -> AppResult<()> {
+    state.db.lock().set_project_review_rubric_off(&project_id, !on)
+}
+
 /// Review's commit box: the provenance trailer format of `workspace_id`'s
 /// project (#1262), `None` while "Add provenance trailers" is off.
 #[tauri::command]

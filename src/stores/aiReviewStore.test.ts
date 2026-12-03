@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
 vi.mock("../lib/ipc", () => ({
-  ipc: { aiComplete: vi.fn(), listProviders: vi.fn(), listModels: vi.fn(), suggestModel: vi.fn() },
+  ipc: { aiComplete: vi.fn(), listProviders: vi.fn(), listModels: vi.fn(), suggestModel: vi.fn(), reviewRubric: vi.fn() },
 }));
 vi.mock("../components/Toasts", () => ({ pushToast: vi.fn() }));
 import { ipc } from "../lib/ipc";
@@ -17,6 +17,7 @@ beforeEach(() => {
   (ipc.aiComplete as any).mockReset();
   (ipc.listModels as any).mockReset().mockRejectedValue(new Error("no backend"));
   (ipc.suggestModel as any).mockReset().mockRejectedValue(new Error("no backend"));
+  (ipc.reviewRubric as any).mockReset().mockResolvedValue(null);
   _resetHelperModelsForTests();
 });
 
@@ -60,6 +61,26 @@ describe("aiReviewStore", () => {
     const opts = (ipc.aiComplete as any).mock.calls[0][3];
     expect(opts).toMatchObject({ workspaceId: "w1" });
     expect(opts.jsonSchema).toMatchObject({ type: "object", required: ["summary", "findings"] });
+  });
+  it("follows the default branch's REVIEW.md and keeps it with the result (#1361)", async () => {
+    const rubric = { text: "Flag every unwrap.\n", ref: "main", sha: "abc1234def", editedInWorkspace: true, truncated: false };
+    (ipc.reviewRubric as any).mockResolvedValue(rubric);
+    (ipc.aiComplete as any).mockResolvedValue({ text: okJson, inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    await useAiReview.getState().run("w1", "DIFF");
+    expect(ipc.reviewRubric).toHaveBeenCalledWith("w1");
+    const [, system, prompt] = (ipc.aiComplete as any).mock.calls[0];
+    expect(system).not.toContain("Flag every unwrap.");
+    expect(prompt).toContain("===== BEGIN REVIEW.md =====\nFlag every unwrap.\n===== END REVIEW.md =====");
+    expect(useAiReview.getState().reviewFor("w1").rubric).toEqual(rubric);
+  });
+  it("a rubric that can't be read leaves the review without one", async () => {
+    (ipc.reviewRubric as any).mockRejectedValue(new Error("no repo"));
+    (ipc.aiComplete as any).mockResolvedValue({ text: okJson, inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    await useAiReview.getState().run("w1", "DIFF");
+    expect((ipc.aiComplete as any).mock.calls[0][2]).not.toContain("REVIEW.md");
+    const r = useAiReview.getState().reviewFor("w1");
+    expect(r.status).toBe("done");
+    expect(r.rubric).toBeNull();
   });
   it("run sets error on ipc failure", async () => {
     (ipc.aiComplete as any).mockRejectedValue(new Error("no key"));

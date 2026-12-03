@@ -1248,6 +1248,10 @@ impl Orchestrator {
         {
             input.concurrent_work = self.concurrent_work_note(run);
         }
+        // A review stage follows the repo's REVIEW.md from the default branch
+        // (#1361), never the worktree's copy the crew may have edited.
+        let rubric = self.review_rubric_for(run, &stage.role);
+        input.review_rubric = rubric.as_ref().map(|r| r.prompt_section());
 
         // Peers for the `ask_stage` consultation channel: completed upstream
         // stages (same ancestry rule as the dossier) with their archived
@@ -1333,6 +1337,10 @@ impl Orchestrator {
         let stage_read_only = crate::orchestrator::read_only::role_is_read_only(&spec.artifact_kind, spec.role_environment);
         if let Some(note) = crate::orchestrator::read_only::stripped_write_tools_notice(stage_read_only, spec.tools.as_deref()) {
             self.journal_notice(&run.id, &stage.id, &note);
+        }
+        // The rules' ref and commit go on the stage's record with its verdict.
+        if let Some(r) = &rubric {
+            self.journal_notice(&run.id, &stage.id, &r.journal_line());
         }
 
         // Build the context and run the agent. ANY hard error here (missing worktree,
@@ -1848,7 +1856,25 @@ impl Orchestrator {
             .find(|s| s.position == position)
             .and_then(|s| self.attempt_history_digest(&s.id));
 
-        Ok(StageInput { breadcrumb, sections, refs_worktree, worktree_diff, history, concurrent_work: None })
+        Ok(StageInput { breadcrumb, sections, refs_worktree, worktree_diff, history, concurrent_work: None, review_rubric: None })
+    }
+
+    /// The REVIEW.md a `code_review` / `security_review` stage of `run`
+    /// follows (#1361). `None` for other roles, when the project turned it
+    /// off, or when the default branch has none.
+    fn review_rubric_for(&self, run: &crate::db::RunRow, role: &str) -> Option<crate::review_rubric::ReviewRubric> {
+        if !matches!(role, "code_review" | "security_review") {
+            return None;
+        }
+        let path = {
+            let db = self.db.lock();
+            let ws = db.get_workspace(&run.workspace_id).ok()??;
+            if db.get_project_review_rubric_off(&ws.project_id).unwrap_or(false) {
+                return None;
+            }
+            db.conn_ref_path(&run.workspace_id).ok()??
+        };
+        crate::review_rubric::read(std::path::Path::new(&path))
     }
 
     /// The dossier's concurrent-work line for this run's workspace: one

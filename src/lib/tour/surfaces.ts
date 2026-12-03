@@ -38,6 +38,7 @@ const mode = (m: WorkspaceMode) => () => navigate({ kind: "mode", mode: m });
 
 export const SURFACES: Record<string, () => void> = {
   "settings/general": settings("general"),
+  "settings/projects": settings("projects"),
   "settings/editor": settings("editor"),
   "settings/models": settings("models"),
   "settings/routines": settings("routines"),

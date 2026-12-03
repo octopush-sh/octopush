@@ -206,6 +206,8 @@ Current anchors:
 | `review-companion-scan-branch` · `review-companion-scan-result` | Review Companion, Branch & publish, only with commits since the base: "Scan this branch's commits" (then "Scan again"; hidden while a scan runs) · its result ("No possible secrets in 3 commits." or what it found; only once a scan answered) | `CompanionReview.tsx` |
 | `review-ai-pass` | Review toolbar: the review pass icon, "Review this change with a model" (diff view, with changes) | `ReviewCanvas.tsx` |
 | `ai-review-partial` | AI review drawer, under the summary: "Read the first 2 of 14 files; the rest wasn't reviewed." (only when the review read part of the diff) | `review/AiReviewPanel.tsx` |
+| `ai-review-rubric` · `ai-review-rubric-edited` | AI review drawer, under the summary: "Followed REVIEW.md from main (abc1234)." (only when the review followed the repo's REVIEW.md) · "This change edits REVIEW.md; the review followed main's copy." (only when the workspace's copy differs) | `review/AiReviewPanel.tsx` |
+| `settings-projects-review-rules` | Settings › Projects: the "Follow REVIEW.md" card, one switch per open project | `settings/ProjectsPane.tsx` |
 | `review-accept-all` | Review: "Accept all", the raised button at the toolbar's end, next to the diff (diff view, with changes) | `ReviewCanvas.tsx` |
 | `review-toolbar-more` | Review: "More view options" (only while the canvas toolbar is ≤ 600px wide; hidden at 1280×800) | `ReviewCanvas.tsx` |
 | `review-editor` | Review, Editor view: the code editor pane (tabs excluded, status bar included) | `EditorPane.tsx` |
@@ -222,7 +224,7 @@ Current anchors:
 | `review-commit` | Review navigator, under the commit card: the split Commit button (Commit · the chevron for Commit and push) | `ChangesPanel.tsx` |
 | `pr-composer-create` | PR composer: "Open the pull request" | `PrComposer.tsx` |
 | `pr-composer-draft-note` | PR composer, once a draft answered: the note under the form ("Drafted by claude-sonnet-5-5 · $0.02") | `PrComposer.tsx` |
-| `settings-nav-<tab>` | Settings nav item, for `general` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |
+| `settings-nav-<tab>` | Settings nav item, for `general` `projects` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |
 | `settings-shortcuts-modes` | Settings › Shortcuts, Navigation: the first mode row ("Run mode" `⌘⇧1`) | `settings/ShortcutsPane.tsx` |
 | `settings-models-add-provider` · `settings-models-add-model` | Settings › Models: "Connect another provider" under the provider list · "Bring in another model" in the selected provider's Models header | `settings/ModelsPane.tsx` |
 | `settings-models-list` | Settings › Models: the selected provider's list of models (only while it has one) | `settings/ModelsPane.tsx` |
