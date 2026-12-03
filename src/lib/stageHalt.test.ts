@@ -116,6 +116,11 @@ describe("haltCause", () => {
     expect(old.title).toBe("Claude Code sent no request in 5 minutes");
     expect(old.remedy).toBe(`${hint}, then re-run.`);
     expect(old.preferRerun).toBe(true);
+    // #1424: 2.1.327–2.1.332 still waits on a slow git status in a big repo.
+    const git = "Claude Code 2.1.333 stops waiting on a slow git status after 30 seconds. Update Claude Code";
+    const slowGit = haltCause(`claude timed out — Claude Code sent no request in 10 minutes; ${git}`, 25);
+    expect(slowGit.title).toBe("Claude Code sent no request in 10 minutes");
+    expect(slowGit.remedy).toBe(`${git}, then re-run.`);
     const current = haltCause("claude timed out — Claude Code sent no request in 5 minutes", 25);
     expect(current.title).toBe("Claude Code sent no request in 5 minutes");
     expect(current.remedy).toMatch(/proxy/);

@@ -671,7 +671,9 @@ const INIT_ONLY_REL: &str = "stream-json/init-only.jsonl";
 
 #[tokio::test]
 async fn stream_json_a_hang_before_the_first_request_is_named() {
-    use crate::orchestrator::cli_runner::{idle_timeout_message, shows_a_request, CLAUDE_FIRST_REQUEST_HANG_FIX};
+    use crate::orchestrator::cli_runner::{
+        idle_timeout_message, shows_a_request, CLAUDE_FIRST_REQUEST_HANG_FIX, CLAUDE_SLOW_GIT_STATUS_FIX,
+    };
     use tokio::io::AsyncReadExt;
     // Synthetic (see the 2.1.326 README): `system/init`, then silence on an
     // open stdout — the hang Claude Code 2.1.327 fixed.
@@ -692,8 +694,12 @@ async fn stream_json_a_hang_before_the_first_request_is_named() {
     let msg = idle_timeout_message(&stall, Some(version));
     assert!(msg.starts_with("timed out — Claude Code sent no request in 1 minute; "), "[{fx}] {msg}");
     assert!(msg.ends_with("Update Claude Code"), "[{fx}] the CLI that hung names the update: {msg}");
+    assert!(msg.contains(CLAUDE_FIRST_REQUEST_HANG_FIX) && msg.contains(CLAUDE_SLOW_GIT_STATUS_FIX), "[{fx}] {msg}");
+    // #1424: past the settings-fetch fix, the slow git status one is still named.
+    let fetch_fixed = idle_timeout_message(&stall, Some(CLAUDE_FIRST_REQUEST_HANG_FIX));
+    assert!(!fetch_fixed.contains("settings fetch") && fetch_fixed.contains("slow git status"), "[{fx}] {fetch_fixed}");
     assert_eq!(
-        idle_timeout_message(&stall, Some(CLAUDE_FIRST_REQUEST_HANG_FIX)),
+        idle_timeout_message(&stall, Some(CLAUDE_SLOW_GIT_STATUS_FIX)),
         "timed out — Claude Code sent no request in 1 minute",
         "[{fx}]"
     );
