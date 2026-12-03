@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FileDiffSection } from "./FileDiffSection";
+import { FileDiffSection, UnshownFileCard } from "./FileDiffSection";
 import { DiffErrorState, DiffLoadingState, EmptyDiffState, type EmptyDiffContext } from "./EmptyDiffState";
 import { useDiffKeyboard, type FlatHunk } from "./useDiffKeyboard";
 import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
 import { commentAnchor, liveHunkKeys, reanchorDraft, stepPick, type CommentDraft } from "../../lib/reviewComments";
 import { pushToast } from "../Toasts";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
+import { isFolderEntry, type UnshownChange } from "../../lib/unshownChanges";
 import { selectComments, useReviewComments } from "../../stores/reviewCommentsStore";
 
 export interface DiffAnchor { filePath: string; startLine: number; endLine: number; }
@@ -53,6 +54,9 @@ interface Props {
   onFocusFilter?: () => void;
   onFocusCommit?: () => void;
   anchorSlot?: (anchor: DiffAnchor, clear: () => void) => React.ReactNode;
+  /** Changed files the diff has no lines for (#1407): each gets a quiet
+   *  card after the others, saying why, so none goes missing. */
+  unshown?: UnshownChange[];
 }
 
 export function DiffView(props: Props) {
@@ -214,7 +218,8 @@ export function DiffView(props: Props) {
     },
   });
 
-  if (files.length === 0) {
+  const unshown = props.unshown ?? [];
+  if (files.length === 0 && (props.status || unshown.length === 0)) {
     return (
       <div className="absolute inset-0">
         {props.status === "loading" ? (
@@ -267,6 +272,14 @@ export function DiffView(props: Props) {
               onCancelComment: () => setDraft(null),
               onRemoveComment: (id: string) => useReviewComments.getState().remove(commentWs, id),
             })}
+          />
+        ))}
+        {unshown.map((u, i) => (
+          <UnshownFileCard
+            key={u.path}
+            change={u}
+            tour={i === 0}
+            onOpen={u.status === "deleted" || isFolderEntry(u.path) ? undefined : () => props.onOpen(u.path, 1)}
           />
         ))}
       </div>

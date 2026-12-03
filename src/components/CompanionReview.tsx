@@ -52,24 +52,27 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
   // ── Verdict — deliberately AI-free; the AI review lives in the diff. ──
   // The file count and +/− stat live once, in the window bar's tail; the
   // verdict names its unit ("files") so it reads against the diff's hunks.
+  // The section's title names the same state as the verdict under it (#1407):
+  // "Ready to commit?" only once something is staged, never over a count of
+  // files still to review.
   const verdict =
     fileCount === 0
-      ? { text: "Working tree is clean.", tone: "text-octo-mute" }
+      ? { title: "Working tree", text: "Working tree is clean.", tone: "text-octo-mute" }
       : conflicted > 0
-        ? { text: `Resolve ${conflicted} conflict${conflicted !== 1 ? "s" : ""} first.`, tone: "text-octo-rouge" }
+        ? { title: "Conflicts", text: `Resolve ${conflicted} conflict${conflicted !== 1 ? "s" : ""} first.`, tone: "text-octo-rouge" }
         : staged > 0 && held
-          ? { text: `${staged} staged · the secret guard will ask first.`, tone: "text-octo-rouge" }
+          ? { title: "Ready to commit?", text: `${staged} staged · the secret guard will ask first.`, tone: "text-octo-rouge" }
           : staged > 0
-            ? { text: `${staged} staged · ready to commit.`, tone: "text-octo-ivory" }
-            : { text: `${fileCount} file${fileCount !== 1 ? "s" : ""} to review.`, tone: "text-octo-ivory" };
+            ? { title: "Ready to commit?", text: `${staged} staged · ready to commit.`, tone: "text-octo-ivory" }
+            : { title: "To review", text: `${fileCount} file${fileCount !== 1 ? "s" : ""} to review.`, tone: "text-octo-ivory" };
 
   return (
     // The Companion's body scrolls; these are its sections (Atelier,
     // refined, #1352, spec §4.5).
     <div className="flex flex-col">
-      {/* ── Ready to commit? — the verdict, then the secret guard's and the
+      {/* ── Readiness — the verdict, then the secret guard's and the
           collision radar's lines ──────────────────────────────────────── */}
-      <Section title="Ready to commit?">
+      <Section title={verdict.title}>
         <div data-tour="review-companion-verdict" className={`text-[12.5px] leading-[1.5] ${verdict.tone}`}>{verdict.text}</div>
         <SecretVerdict preview={staged > 0 && conflicted === 0 ? secret : null} onJump={onJump} />
         <CollisionVerdict workspaceId={workspaceId} />

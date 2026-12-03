@@ -570,6 +570,10 @@ function App() {
   // Review's open comment draft wait instead of being read against another
   // workspace's diff (#1051).
   const [gitDiffWs, setGitDiffWs] = useState<string | null>(null);
+  // The Ignore whitespace option `gitDiff` was read with: right after the
+  // toggle the pref has its new value while the diff is still the old one,
+  // so Review's cards for files with no lines wait for the new read (#1407).
+  const [gitDiffIgnoreWs, setGitDiffIgnoreWs] = useState(false);
   // Review's working diff couldn't be read (git failed or timed out), and a
   // way to read it again (#1352: the canvas says so instead of "nothing to
   // review"). Bumping the nonce re-runs the refresh effect at once.
@@ -1075,6 +1079,7 @@ function App() {
           setGitDiff(d);
         }
         setGitDiffWs(needDiff ? ws?.id ?? null : null);
+        setGitDiffIgnoreWs(ignoreWs);
         setReviewDiffError(needDiff ? diffFailed : null);
       } catch (e) {
         // Non-fatal; Review says it couldn't read the worktree (a path that
@@ -2783,19 +2788,21 @@ function App() {
                         // switched workspace meanwhile (#908).
                         const path = activeWorkspace.worktreePath || project.path;
                         const wsId = activeWorkspaceId!;
+                        const readIgnoreWs = ignoreWs;
                         refetchForWorkspace(
                           wsId,
                           () =>
                             Promise.all([
                               ipc.getGitStatus(path),
-                              ipc.getGitDiff(path, ignoreWs).catch(() => ""),
-                              ipc.getCommittedDiff(wsId, ignoreWs).catch(() => null),
+                              ipc.getGitDiff(path, readIgnoreWs).catch(() => ""),
+                              ipc.getCommittedDiff(wsId, readIgnoreWs).catch(() => null),
                             ]),
                           () => useWorkspaceStore.getState().activeId,
                           ([s, d, c]) => {
                             setGitStatus(s);
                             setGitDiff(d);
                             setGitDiffWs(wsId);
+                            setGitDiffIgnoreWs(readIgnoreWs);
                             useReviewSource.getState().setCommitted(wsId, c);
                           },
                         ).catch(() => {});
@@ -2814,6 +2821,7 @@ function App() {
                         gitStatus={gitStatus}
                         gitDiff={reviewDiff}
                         diffWorkspaceId={gitDiffWs}
+                        diffIgnoreWhitespace={gitDiffIgnoreWs}
                         source={reviewSource}
                         commitsAhead={committed?.commits ?? 0}
                         base={committed?.base ?? null}
@@ -2829,18 +2837,20 @@ function App() {
                           // for the workspace it was taken in (#908).
                           const path = activeWorkspace.worktreePath || project.path;
                           const wsId = activeWorkspaceId!;
+                          const readIgnoreWs = ignoreWs;
                           refetchForWorkspace(
                             wsId,
                             () =>
                               Promise.all([
                                 ipc.getGitStatus(path),
-                                ipc.getGitDiff(path, ignoreWs).catch(() => ""),
+                                ipc.getGitDiff(path, readIgnoreWs).catch(() => ""),
                               ]),
                             () => useWorkspaceStore.getState().activeId,
                             ([s, d]) => {
                               setGitStatus(s);
                               setGitDiff(d);
                               setGitDiffWs(wsId);
+                              setGitDiffIgnoreWs(readIgnoreWs);
                             },
                           ).catch(() => {});
                         }}

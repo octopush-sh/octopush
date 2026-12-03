@@ -44,7 +44,8 @@ import { HistoryModal } from "./HistoryModal";
 import { Button, IconAction, ICON_BUTTON_CLASS } from "./controls/Button";
 import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedControl";
 import { LIFTED_GROUND } from "../lib/menuStyles";
-import { baseName, commitCount, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
+import { baseName, commitCount, isDiffTruncated, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
+import { unshownChanges } from "../lib/unshownChanges";
 import { isStaleHunkError, type TurnReadState, type TurnScope } from "../lib/turnChanges";
 
 // ─── Types ─────────────────────────────────────────────────────────
@@ -80,6 +81,10 @@ interface Props {
   /** The workspace the working diff was fetched for (null while none is),
    *  so an open comment draft is not read against another workspace's diff. */
   diffWorkspaceId?: string | null;
+  /** The Ignore whitespace option the working diff was read with. Until it
+   *  matches the pref (a toggle whose read is in flight), the cards for files
+   *  with no lines wait. Defaults to the pref for standalone renders. */
+  diffIgnoreWhitespace?: boolean;
   /** Which change the diff shows (#851). "committed" is read-only. */
   source?: ReviewSource;
   /** Commits since the base; the source toggle shows only when > 0. */
@@ -127,6 +132,7 @@ export function ReviewCanvas({
   gitStatus,
   gitDiff,
   diffWorkspaceId,
+  diffIgnoreWhitespace,
   source = "working",
   commitsAhead = 0,
   base = null,
@@ -497,6 +503,23 @@ export function ReviewCanvas({
           ? "loading"
           : undefined;
 
+  // Changed files the working diff has no lines for (#1407): each gets its
+  // own card, so the canvas holds every file the Companion counts. Only once
+  // this workspace's diff is read, so a switch never lists the last one's,
+  // and once it was read with the Ignore whitespace option on screen, so a
+  // toggle never pairs the new option with the old diff.
+  const diffReadIgnoreWs = diffIgnoreWhitespace ?? ignoreWhitespace;
+  const unshown = useMemo(
+    () =>
+      source !== "working" || diffStatus || !gitStatus || diffReadIgnoreWs !== ignoreWhitespace
+        ? []
+        : unshownChanges(gitStatus.changedFiles, diffFiles, {
+            truncated: isDiffTruncated(gitDiff),
+            ignoreWhitespace: diffReadIgnoreWs,
+          }),
+    [source, diffStatus, gitStatus, diffFiles, gitDiff, diffReadIgnoreWs, ignoreWhitespace],
+  );
+
   const sbs = readingMode === "sbs";
 
   return (
@@ -751,6 +774,7 @@ export function ReviewCanvas({
             diskContext={turnView ? false : !readOnly || workingCount === 0}
             empty={{ source, commitsAhead, base, workingCount, ignoreWhitespace, turnRead: turnView ? turnRead : null }}
             status={diffStatus}
+            unshown={unshown}
             onRetry={onRetryDiff}
             onShowCommitted={() => onSourceChange?.("committed")}
             stagedCount={

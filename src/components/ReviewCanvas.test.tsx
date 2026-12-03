@@ -675,6 +675,44 @@ describe("ReviewCanvas misc", () => {
     expect(onRetryDiff).toHaveBeenCalled();
   });
 
+  describe("cards for changed files with no lines (#1407)", () => {
+    const status = (...paths: string[]) => ({
+      ...SAMPLE_GIT_STATUS,
+      changedFiles: paths.map((path) => ({ path, status: "modified" as const, staged: false, unstaged: true, conflicted: false })),
+    });
+    const quietCards = () => document.querySelectorAll("[data-unshown]");
+
+    it("gives a file status lists and the diff doesn't a card that names no cause", () => {
+      renderCanvas({ gitStatus: status("src/foo.ts", "notes.md"), diffWorkspaceId: "ws-1" });
+      expect(quietCards()).toHaveLength(1);
+      expect(screen.getByText("The diff has no lines for this file yet.")).toBeInTheDocument();
+    });
+
+    it("gives an untracked folder no card once the diff has its files", () => {
+      renderCanvas({ gitStatus: status("src/foo.ts", "src/"), diffWorkspaceId: "ws-1" });
+      expect(quietCards()).toHaveLength(0);
+    });
+
+    it("holds the cards back until the diff is read with the Ignore whitespace option on screen", () => {
+      useReviewPrefs.setState({ ignoreWhitespace: true });
+      const { rerender } = renderCanvas({ gitStatus: status("src/foo.ts", "notes.md"), diffWorkspaceId: "ws-1", diffIgnoreWhitespace: false });
+      // Just toggled: the diff on screen is still the one read without it.
+      expect(quietCards()).toHaveLength(0);
+      rerender(
+        <ReviewCanvas
+          workspaceId="ws-1"
+          workspacePath="/tmp/ws"
+          gitStatus={status("src/foo.ts", "notes.md")}
+          gitDiff={SAMPLE_DIFF}
+          diffWorkspaceId="ws-1"
+          diffIgnoreWhitespace
+        />,
+      );
+      expect(quietCards()).toHaveLength(1);
+      expect(screen.getByText("No lines to show while whitespace is ignored.")).toBeInTheDocument();
+    });
+  });
+
   it("keeps the committed view's own empty state while the working diff loads", () => {
     renderCanvas({ gitDiff: "", diffWorkspaceId: null, source: "committed", commitsAhead: 1, base: "main" });
     expect(screen.queryByTestId("review-diff-loading")).toBeNull();
