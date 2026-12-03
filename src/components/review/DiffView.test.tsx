@@ -61,6 +61,15 @@ describe("DiffView", () => {
     fireEvent.click(open[0]);
     expect(onOpen).toHaveBeenCalledWith("src/components/settings/AccountPane.tsx", 1);
   });
+  it("gives a folder entry's card no Open the file button (#1407)", () => {
+    const unshown = [{ path: "vendor/", status: "new" as const, why: "A new folder the diff doesn't list file by file." }];
+    const { container, getByText, queryByRole } = render(
+      <DiffView files={[]} unshown={unshown} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />,
+    );
+    expect(container.querySelectorAll("[data-file-card]")).toHaveLength(1);
+    expect(getByText("A new folder the diff doesn't list file by file.")).toBeTruthy();
+    expect(queryByRole("button", { name: "Open the file" })).toBeNull();
+  });
   it("shows the cards instead of the empty state when no changed file has lines (#1407)", () => {
     const unshown = [{ path: "notes.md", status: "modified" as const, why: "The diff has no lines for this file yet." }];
     const props = { workspacePath: "/w", onAccept: vi.fn(), onReject: vi.fn(), onWhy: vi.fn(), onOpen: vi.fn() };

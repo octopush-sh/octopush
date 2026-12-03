@@ -271,7 +271,8 @@ export function FileDiffSection({
 
 /** A changed file the diff has no lines for (#1407): the file card's frame
  *  and header (status letter, path), and one quiet line saying why, with a
- *  way to open the file. No fold, no viewed mark: there is nothing to read. */
+ *  way to open the file (none for a deleted file or a folder entry). No
+ *  fold, no viewed mark: there is nothing to read. */
 export function UnshownFileCard({ change, tour = false, onOpen }: { change: UnshownChange; tour?: boolean; onOpen?: () => void }) {
   const { status } = change;
   const statusColor =

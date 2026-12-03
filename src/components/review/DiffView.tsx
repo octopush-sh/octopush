@@ -6,7 +6,7 @@ import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
 import { commentAnchor, liveHunkKeys, reanchorDraft, stepPick, type CommentDraft } from "../../lib/reviewComments";
 import { pushToast } from "../Toasts";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
-import type { UnshownChange } from "../../lib/unshownChanges";
+import { isFolderEntry, type UnshownChange } from "../../lib/unshownChanges";
 import { selectComments, useReviewComments } from "../../stores/reviewCommentsStore";
 
 export interface DiffAnchor { filePath: string; startLine: number; endLine: number; }
@@ -279,7 +279,7 @@ export function DiffView(props: Props) {
             key={u.path}
             change={u}
             tour={i === 0}
-            onOpen={u.status === "deleted" ? undefined : () => props.onOpen(u.path, 1)}
+            onOpen={u.status === "deleted" || isFolderEntry(u.path) ? undefined : () => props.onOpen(u.path, 1)}
           />
         ))}
       </div>

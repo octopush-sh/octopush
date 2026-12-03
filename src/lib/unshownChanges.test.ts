@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { unshownChanges, unshownWhy } from "./unshownChanges";
+import { isFolderEntry, unshownChanges, unshownWhy } from "./unshownChanges";
 import type { DiffFile } from "./diffParser";
 import type { FileChange } from "./types";
 
@@ -34,6 +34,20 @@ describe("unshownChanges (#1407)", () => {
     expect(unshownChanges(changed, cards, plain).map((u) => u.path)).toEqual(["other/"]);
     // Without the slash it is a file: a card inside "newdir/" doesn't show "newdir".
     expect(unshownChanges([change("newdir")], cards, plain).map((u) => u.path)).toEqual(["newdir"]);
+  });
+
+  it("gives a folder entry with no card inside it folder copy, keeping the size cap's", () => {
+    // The cap cut the diff before the folder's files, or it holds a nested repository.
+    const changed = [change("vendor/", { status: "new" })];
+    expect(unshownChanges(changed, [card("src/a.ts")], plain)).toEqual([
+      { path: "vendor/", status: "new", why: "A new folder the diff doesn't list file by file." },
+    ]);
+    expect(unshownChanges(changed, [], { truncated: false, ignoreWhitespace: true })[0].why).toBe(
+      "A new folder the diff doesn't list file by file.",
+    );
+    expect(unshownChanges(changed, [], { truncated: true, ignoreWhitespace: false })[0].why).toMatch(/1 MB limit/);
+    expect(isFolderEntry("vendor/")).toBe(true);
+    expect(isFolderEntry("vendor")).toBe(false);
   });
 
   it("says why: the size cap first, then ignored whitespace, else names no cause", () => {
