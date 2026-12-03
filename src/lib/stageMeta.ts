@@ -63,9 +63,10 @@ export interface StageContextReading {
   /** The exact figures, for the focus pane's tooltip. */
   title: string;
   /** Where Claude Code will compact the stage, short of the window's end
-   *  (#1422): "compacts near 400k", or "may compact near 400k" while that
-   *  setting rolls out. `null` when it compacts at the window's end. The
-   *  tone is then measured against that point. */
+   *  (#1422): "may compact near 400k" on Claude Code's own setting, or
+   *  "compacts near 250k" on the user's own auto-compact window. `null`
+   *  when it compacts at the window's end. The tone is then measured
+   *  against that point. */
   compactNote: string | null;
 }
 
@@ -77,8 +78,9 @@ export interface StageContext {
   /** Where Claude Code will compact the stage (#1422); null/absent when
    *  that is the window's end. */
   compactAt?: number | null;
-  /** That point is certain (Quiet Claude Code on, or the user's own
-   *  window), not still rolling out. */
+  /** That point is certain (the user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW`),
+   *  not just likely (Claude Code's own setting: it is rolling out, and
+   *  settings files the app can't see can change it). */
   compactCertain?: boolean | null;
 }
 

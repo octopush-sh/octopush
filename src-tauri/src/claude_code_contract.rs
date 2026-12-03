@@ -1053,66 +1053,139 @@ fn stream_json_context_window_follows_a_1m_stage_model() {
 /// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
 /// now with third-party providers or telemetry off); see `/autocompact`"
 /// (<https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>).
-/// A built-in or alias 1M stage on that release compacts near 400K:
-/// certainly with Quiet Claude Code (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`:
-/// telemetry and feature flags off), likely otherwise. A model Claude Code doesn't
-/// recognize (a gateway's) is not one of those 1M models: 2.1.323 "Changed
-/// the context window assumed for a model ID that Claude Code doesn't
-/// recognize from 200K to 1M; use `/autocompact` to compact earlier", so it
-/// compacts at the window's end. Older or unknown releases and smaller
-/// windows compact at the window's end too.
+/// Model configuration names those models: "Current models with a native 1M
+/// window compact near 400K tokens by default … These models include the
+/// Fable models, Sonnet 5 and later, Haiku 5.5, and Opus 4.7 and later";
+/// Opus 4.6 and Sonnet 4.6 reach 1M only through `[1m]`
+/// (<https://code.claude.com/docs/en/model-config>, "Default auto-compact
+/// thresholds", checked 2026-12-03). So a built-in native-1M stage on that
+/// release may compact near 400K: likely, never certain, since the rollout
+/// and the user's settings files decide. A model Claude Code doesn't
+/// recognize (a gateway's) compacts at the window Claude Code assumes for it
+/// (2.1.323: "Changed the context window assumed for a model ID that Claude
+/// Code doesn't recognize from 200K to 1M; use `/autocompact` to compact
+/// earlier"). Older or unknown releases and smaller windows compact at the
+/// window's end.
 #[test]
-fn claude_code_2_1_334_compacts_a_1m_stage_near_400k() {
+fn claude_code_2_1_334_compacts_a_native_1m_stage_near_400k() {
     use crate::orchestrator::cli_runner::{
         claude_compaction_point, Certainty, UserCompaction, AUTO_COMPACT_POINT_1M, CLAUDE_AUTO_COMPACT_400K_FLOOR,
     };
     assert_eq!(CLAUDE_AUTO_COMPACT_400K_FLOOR, "2.1.334");
     assert_eq!(AUTO_COMPACT_POINT_1M, 400_000);
     let none = UserCompaction::default();
-    let point = |v: Option<&str>, w: Option<u64>, gateway: bool, quiet: bool| claude_compaction_point(v, w, gateway, quiet, &none);
+    let point = |v: Option<&str>, w: Option<u64>, model: &str| claude_compaction_point(v, w, model, &none);
     let m = Some(1_000_000);
-    let at = |c: Certainty| Some((400_000u64, c));
-    assert_eq!(point(Some("2.1.334"), m, false, true), at(Certainty::Certain), "Quiet Claude Code");
-    assert_eq!(point(Some("2.1.334"), m, false, false), at(Certainty::Likely), "the rollout");
-    assert_eq!(point(Some("2.2.0"), m, false, true), at(Certainty::Certain));
-    assert_eq!(point(Some("2.1.334-beta.1"), m, false, false), at(Certainty::Likely));
-    assert_eq!(point(Some("2.1.340"), Some(2_000_000), false, false), at(Certainty::Likely));
+    let likely = Some((400_000u64, Certainty::Likely));
+    for model in [
+        "claude-opus-5-5",
+        "claude-opus-5-5[1m]",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-opus-4-8",
+        "claude-sonnet-5",
+        "bedrock/us.anthropic.claude-sonnet-5-5-v1:0",
+    ] {
+        assert_eq!(point(Some("2.1.334"), m, model), likely, "{model}");
+    }
+    assert_eq!(point(Some("2.2.0"), m, "claude-opus-5-5"), likely);
+    assert_eq!(point(Some("2.1.334-beta.1"), m, "claude-opus-5-5"), likely);
+    assert_eq!(point(Some("2.1.340"), Some(2_000_000), "claude-opus-5-5"), likely);
+    // Not a native 1M model: Opus 4.6 and Sonnet 4.6 reach 1M only through
+    // `[1m]`, and the catalog's 1M for plain Opus 4.6 doesn't make it one.
+    for model in ["claude-opus-4-6[1m]", "claude-sonnet-4-6[1m]", "claude-opus-4-6", "claude-haiku-4-5[1m]"] {
+        assert_eq!(point(Some("2.1.334"), m, model), None, "{model}");
+    }
+    // An alias may resolve to an older model (a provider's default, the
+    // user's `ANTHROPIC_DEFAULT_*_MODEL`): no claim.
+    for model in ["sonnet[1m]", "opus[1m]", "fable[1m]"] {
+        assert_eq!(point(Some("2.1.334"), m, model), None, "{model}");
+    }
     // A gateway stage: a model Claude Code doesn't recognize compacts at the
-    // window it assumes for it, Quiet or not.
-    assert_eq!(point(Some("2.1.334"), m, true, false), None, "a gateway stage");
-    assert_eq!(point(Some("2.1.334"), m, true, true), None, "a gateway stage, Quiet");
-    // The user's own export of the Quiet variable is Quiet too.
-    let exported = UserCompaction { quiet: true, ..UserCompaction::default() };
-    assert_eq!(claude_compaction_point(Some("2.1.334"), m, false, false, &exported), at(Certainty::Certain));
-    assert_eq!(claude_compaction_point(Some("2.1.334"), m, true, false, &exported), None);
+    // window it assumes for it.
+    for model in ["claude-sonnet-latest", "litellm/kimi-k3", "claude-opus-9-9"] {
+        assert_eq!(point(Some("2.1.334"), m, model), None, "{model}");
+    }
     // Older, unknown or unparseable releases: the window's end.
-    assert_eq!(point(Some("2.1.333"), m, false, true), None);
-    assert_eq!(point(None, m, false, true), None);
-    assert_eq!(point(Some("latest"), m, false, true), None);
+    assert_eq!(point(Some("2.1.333"), m, "claude-opus-5-5"), None);
+    assert_eq!(point(None, m, "claude-opus-5-5"), None);
+    assert_eq!(point(Some("latest"), m, "claude-opus-5-5"), None);
     // Windows below 1M, or unknown: the window's end.
-    assert_eq!(point(Some("2.1.334"), Some(200_000), false, true), None);
-    assert_eq!(point(Some("2.1.334"), Some(999_999), false, true), None);
-    assert_eq!(point(Some("2.1.334"), None, false, true), None);
+    assert_eq!(point(Some("2.1.334"), Some(200_000), "claude-opus-5-5"), None);
+    assert_eq!(point(Some("2.1.334"), Some(999_999), "claude-opus-5-5"), None);
+    assert_eq!(point(Some("2.1.334"), None, "claude-opus-5-5"), None);
+}
+
+/// #1422: the family rule behind the 400K default, on the normalized id
+/// (<https://code.claude.com/docs/en/model-config>, "Default auto-compact
+/// thresholds", checked 2026-12-03): the Fable models, Sonnet 5 and later,
+/// Haiku 5.5, and Opus 4.7 and later; never through a `[1m]` suffix, an
+/// alias or a name Claude Code would have to guess at.
+#[test]
+fn native_1m_models_are_the_documented_families() {
+    use crate::orchestrator::cli_runner::is_native_1m_claude;
+    for native in [
+        "claude-fable-5",
+        "claude-fable-5-2",
+        "claude-sonnet-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-6",
+        "claude-haiku-5-5",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-opus-5-5",
+        "claude-opus-5-5[1m]",
+        "Claude-Opus-5-5",
+        "anthropic/claude-sonnet-5-5",
+        "us.anthropic.claude-opus-4-8-v1:0",
+        "claude-sonnet-5-20260115",
+    ] {
+        assert!(is_native_1m_claude(native), "{native}");
+    }
+    for not_native in [
+        "claude-opus-4-6",
+        "claude-opus-4-6[1m]",
+        "claude-sonnet-4-6[1m]",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-haiku-6",
+        "claude-opus-4",
+        "claude-sonnet-latest",
+        "claude-3-5-sonnet-20241022",
+        "claude-fable-5-2-preview",
+        "claude-opus-4-100",
+        "sonnet",
+        "opus[1m]",
+        "fable",
+        "gpt-5",
+        "",
+    ] {
+        assert!(!is_native_1m_claude(not_native), "{not_native}");
+    }
 }
 
 /// #1422: the user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is "how full the
-/// context gets before compaction" and takes precedence over every other
-/// way to set it (env-var reference; model configuration, "Set the
-/// auto-compact window"), so it is the stage's point, on any model, from
-/// 2.1.304: "Fixed `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200k` silently setting a
-/// 100K window: the variable now accepts `k` and `M` suffixes like
-/// `--autocompact`, and warns when a value is out of range or ignored".
-/// Turning compaction off, or moving its trigger by a percentage, leaves no
-/// point to claim.
+/// context gets before compaction" (<https://code.claude.com/docs/en/env-vars>)
+/// and takes precedence over every other way to set it
+/// (<https://code.claude.com/docs/en/model-config>, "Set the auto-compact
+/// window"; both checked 2026-12-03), so it is the stage's point, certain,
+/// on any model, from 2.1.304: "Fixed `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200k`
+/// silently setting a 100K window: the variable now accepts `k` and `M`
+/// suffixes like `--autocompact`, and warns when a value is out of range or
+/// ignored". Compaction turned off, 1M context turned off, or a trigger
+/// percentage leave no point to claim; `0` or `false` turns an on/off
+/// variable off, as for "most on/off variables" in the reference.
 #[test]
 fn the_users_own_auto_compact_window_is_the_stages_point() {
     use crate::orchestrator::cli_runner::{
-        claude_compaction_point, user_compact_window, Certainty, UserCompaction, AUTO_COMPACT_WINDOW_ENV,
-        AUTO_COMPACT_WINDOW_FLOOR, COMPACTION_OFF_ENVS, QUIET_TRAFFIC_ENV,
+        claude_compaction_point, env_switch_on, user_compact_window, Certainty, UserCompaction, AUTOCOMPACT_PCT_ENV,
+        AUTO_COMPACT_WINDOW_ENV, AUTO_COMPACT_WINDOW_FLOOR, COMPACTION_SWITCH_ENVS,
     };
     assert_eq!(AUTO_COMPACT_WINDOW_ENV, "CLAUDE_CODE_AUTO_COMPACT_WINDOW");
     assert_eq!(AUTO_COMPACT_WINDOW_FLOOR, "2.1.304");
-    assert_eq!(COMPACTION_OFF_ENVS, ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]);
+    assert_eq!(COMPACTION_SWITCH_ENVS, ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT", "CLAUDE_CODE_DISABLE_1M_CONTEXT"]);
+    assert_eq!(AUTOCOMPACT_PCT_ENV, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE");
     let v = Some("2.1.334");
     assert_eq!(user_compact_window("200000", v), Some(200_000));
     assert_eq!(user_compact_window(" 250k ", v), Some(250_000));
@@ -1125,33 +1198,36 @@ fn the_users_own_auto_compact_window_is_the_stages_point() {
     assert_eq!(user_compact_window("200000", Some("2.1.303")), None, "older: read otherwise");
     assert_eq!(user_compact_window("200000", None), None, "unknown version");
 
-    let user = |window: Option<&str>, other: bool| UserCompaction {
-        window: window.map(str::to_string),
-        other,
-        quiet: false,
-    };
+    let user = |window: Option<&str>, off: bool| UserCompaction { window: window.map(str::to_string), off };
     let m = Some(1_000_000);
-    // The user's window wins over the rollout, Quiet and gateway alike.
-    for (gateway, quiet) in [(false, false), (false, true), (true, false)] {
+    // The user's window wins on any model: a native 1M one, an older one, a gateway's.
+    for model in ["claude-opus-5-5", "claude-opus-4-6[1m]", "claude-sonnet-latest"] {
         assert_eq!(
-            claude_compaction_point(v, m, gateway, quiet, &user(Some("250k"), false)),
+            claude_compaction_point(v, m, model, &user(Some("250k"), false)),
             Some((250_000, Certainty::Certain)),
-            "gateway {gateway}, quiet {quiet}"
+            "{model}"
         );
     }
     assert_eq!(
-        claude_compaction_point(v, Some(200_000), false, false, &user(Some("150000"), false)),
+        claude_compaction_point(v, Some(200_000), "claude-haiku-4-5", &user(Some("150000"), false)),
         Some((150_000, Certainty::Certain)),
         "a 200k model too"
     );
     // Capped at the model's window: the window's end, no auto point either.
-    assert_eq!(claude_compaction_point(v, m, false, true, &user(Some("1M"), false)), None);
-    assert_eq!(claude_compaction_point(v, Some(200_000), false, true, &user(Some("400k"), false)), None);
+    assert_eq!(claude_compaction_point(v, m, "claude-opus-5-5", &user(Some("1M"), false)), None);
+    assert_eq!(claude_compaction_point(v, Some(200_000), "claude-haiku-4-5", &user(Some("400k"), false)), None);
     // A value the app can't be sure of: no point rather than the auto one.
-    assert_eq!(claude_compaction_point(v, m, false, true, &user(Some("lots"), false)), None);
-    // Compaction off or moved by a percentage: nothing to claim.
-    assert_eq!(claude_compaction_point(v, m, false, true, &user(None, true)), None);
-    assert_eq!(claude_compaction_point(v, m, false, true, &user(Some("250k"), true)), None);
+    assert_eq!(claude_compaction_point(v, m, "claude-opus-5-5", &user(Some("lots"), false)), None);
+    // Turned off: nothing to claim.
+    assert_eq!(claude_compaction_point(v, m, "claude-opus-5-5", &user(None, true)), None);
+    assert_eq!(claude_compaction_point(v, m, "claude-opus-5-5", &user(Some("250k"), true)), None);
+
+    for off in [None, Some(""), Some("0"), Some("false"), Some(" FALSE "), Some("False")] {
+        assert!(!env_switch_on(off), "{off:?}");
+    }
+    for on in ["1", "true", "TRUE", "yes", "no", "2"] {
+        assert!(env_switch_on(Some(on)), "{on}: anything else may have turned it on");
+    }
 
     fn env(pairs: &[(&str, &str)]) -> UserCompaction {
         UserCompaction::from_env(|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
@@ -1159,12 +1235,18 @@ fn the_users_own_auto_compact_window_is_the_stages_point() {
     assert_eq!(env(&[]), UserCompaction::default());
     assert_eq!(env(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "300k")]), user(Some("300k"), false));
     assert_eq!(env(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "  ")]), UserCompaction::default(), "empty is unset");
-    for off in COMPACTION_OFF_ENVS {
-        assert_eq!(env(&[(off, "1")]), user(None, true), "{off}");
+    for switch in COMPACTION_SWITCH_ENVS {
+        assert_eq!(env(&[(switch, "1")]), user(None, true), "{switch}=1");
+        assert_eq!(env(&[(switch, "0")]), user(None, false), "{switch}=0 leaves compaction on");
+        assert_eq!(env(&[(switch, "false")]), user(None, false), "{switch}=false");
     }
-    assert_eq!(QUIET_TRAFFIC_ENV, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
-    assert!(env(&[(QUIET_TRAFFIC_ENV, "0")]).quiet, "even 0 still disables the traffic");
-    assert!(!env(&[(QUIET_TRAFFIC_ENV, "")]).quiet);
+    assert_eq!(env(&[("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "50")]), user(None, true));
+    assert_eq!(env(&[("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "")]), user(None, false));
+    // With compaction left on, the auto point is back.
+    assert_eq!(
+        claude_compaction_point(v, m, "claude-opus-5-5", &env(&[("DISABLE_COMPACT", "0"), ("DISABLE_AUTO_COMPACT", "0")])),
+        Some((400_000, Certainty::Likely))
+    );
 }
 
 /// #1422: a stage that clearly runs past its compaction point without
@@ -1197,6 +1279,79 @@ fn a_stage_past_its_compaction_point_stops_claiming_it() {
     for tokens in [300_000, 395_000, 60_000, 380_000, 70_000] {
         assert_eq!(watch.compaction_point(tokens, p), p, "{tokens}");
     }
+}
+
+/// #1422: the stream fold's context step, as the run attempt wires it. A
+/// stage's watch reads the user's own variables the way its CLI process will
+/// see them (`ContextWatch::for_stage` → `UserCompaction::from_env` through
+/// `stage_env_value`, here the login-shell stub), and each reading it hands
+/// on carries the point until a reading passes it
+/// (`ContextWatch::reading` → `compaction_point`). The attempt builds its
+/// watch and emits through exactly those two.
+#[test]
+fn a_stages_context_watch_reads_the_users_variables_and_drops_a_passed_point() {
+    use crate::orchestrator::cli_runner::{with_login_shell_env, Certainty, ContextWatch};
+    // Every variable the watch reads, set empty unless a case sets it, so
+    // the process's own environment can't leak in.
+    fn watch_with(pairs: &[(&'static str, &'static str)]) -> ContextWatch {
+        let mut env: Vec<(&str, &str)> = [
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "DISABLE_COMPACT",
+            "DISABLE_AUTO_COMPACT",
+            "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        ]
+        .into_iter()
+        .filter(|k| !pairs.iter().any(|(n, _)| n == k))
+        .map(|k| (k, ""))
+        .collect();
+        env.extend_from_slice(pairs);
+        with_login_shell_env(&env, || ContextWatch::for_stage(Some("2.1.334".to_string())))
+    }
+    let msg = |id: &str, tokens: u64| {
+        serde_json::json!({
+            "type": "assistant", "parent_tool_use_id": null,
+            "message": { "id": id, "model": "claude-opus-5-5", "usage": { "input_tokens": tokens } }
+        })
+    };
+    let window = |_: &str| Some(1_000_000u64);
+    let likely = Some((400_000u64, Certainty::Likely));
+
+    // Claude Code's own point, until a reading passes it; a compaction after
+    // that doesn't bring it back in this attempt.
+    let mut watch = watch_with(&[]);
+    assert_eq!(watch.reading(&msg("m1", 300_000), "claude-opus-5-5", window), Some((300_000, Some(1_000_000), likely)));
+    assert_eq!(watch.reading(&msg("m1", 300_000), "claude-opus-5-5", window), None, "unchanged");
+    assert_eq!(watch.reading(&msg("m2", 420_000), "claude-opus-5-5", window), Some((420_000, Some(1_000_000), likely)));
+    assert_eq!(watch.reading(&msg("m3", 450_000), "claude-opus-5-5", window), Some((450_000, Some(1_000_000), None)));
+    assert!(watch.compacted(&serde_json::json!({ "type": "system", "subtype": "compact_boundary" })));
+    assert_eq!(watch.reading(&msg("m4", 50_000), "claude-opus-5-5", window), Some((50_000, Some(1_000_000), None)));
+
+    // The user's own window, read through the stage's env: certain.
+    let mut watch = watch_with(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "250k")]);
+    assert_eq!(
+        watch.reading(&msg("m1", 200_000), "claude-opus-5-5", window),
+        Some((200_000, Some(1_000_000), Some((250_000, Certainty::Certain))))
+    );
+    // Compaction off: none; `0` leaves it on.
+    let mut watch = watch_with(&[("DISABLE_COMPACT", "1")]);
+    assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-5-5", window), Some((200_000, Some(1_000_000), None)));
+    let mut watch = watch_with(&[("DISABLE_AUTO_COMPACT", "0")]);
+    assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-5-5", window), Some((200_000, Some(1_000_000), likely)));
+    // An older model on its `[1m]` window: none.
+    let mut watch = watch_with(&[]);
+    assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-4-6[1m]", window), Some((200_000, Some(1_000_000), None)));
+    // A watch without a stage (no version) claims nothing.
+    let mut watch = ContextWatch::default();
+    assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-5-5", window), Some((200_000, Some(1_000_000), None)));
+
+    // The run attempt builds its one watch this way and emits its readings.
+    let src = include_str!("orchestrator/cli_runner.rs");
+    assert_eq!(src.matches("ContextWatch::for_stage(").count(), 1, "one watch per attempt, built for the stage");
+    assert_eq!(src.matches("ContextWatch::default()").count(), 0, "never a watch blind to the stage");
+    assert_eq!(src.matches("context_watch.reading(value, &window_model, catalog_context_window)").count(), 1);
+    assert_eq!(src.matches("context_watch.observe(").count(), 0, "a reading never goes out without its point");
+    assert_eq!(src.matches("emitter.context_at(tokens, window, point)").count(), 1);
 }
 
 /// #1422: the stage's own `compact_boundary` journals one line and resets

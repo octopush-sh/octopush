@@ -54,11 +54,12 @@ describe("direct-running-1m scenario", () => {
     expect(stage.compactAt).toBe(400_000);
     expect(stage.compactAt!).toBeLessThan(stage.contextWindow!);
     expect(compactsEarly(stage.compactAt, stage.contextWindow)).toBe(true);
-    expect(stage.compactCertain).toBe(true);
+    // Claude Code's own setting: likely, never certain (#1422).
+    expect(stage.compactCertain).toBe(false);
 
     const reading = stageContextReading(stage)!;
     expect(reading.label).toBe("ctx 330k / 1M");
-    expect(reading.compactNote).toBe("compacts near 400k");
+    expect(reading.compactNote).toBe("may compact near 400k");
     // 330k is past 80% of 400k: amber, though only a third of the window.
     expect(reading.tone).toBe("warning");
     expect(reading.cardLabel).toBe("ctx 33%");
@@ -74,6 +75,6 @@ describe("direct-running-1m scenario", () => {
     expect(context[0]).toHaveClass("text-octo-warning");
     const compact = container.querySelectorAll('[data-tour="direct-focus-compact"]');
     expect(compact).toHaveLength(1);
-    expect(compact[0]).toHaveTextContent("compacts near 400k");
+    expect(compact[0]).toHaveTextContent("may compact near 400k");
   });
 });

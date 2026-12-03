@@ -24,9 +24,9 @@ export function compactsEarly(compactAt: number | null | undefined, limit: numbe
   return compactAt != null && compactAt > 0 && limit != null && limit > 0 && compactAt < limit;
 }
 
-/** The caption under a meter with a compaction point: "compacts near 400k"
- *  when Claude Code certainly compacts there, "may compact near 400k" while
- *  that setting is still rolling out. */
+/** The caption under a meter with a compaction point: "compacts near 250k"
+ *  when Claude Code certainly compacts there (the user's own window), "may
+ *  compact near 400k" when it likely does (Claude Code's own setting). */
 export function compactCaption(compactAt: number, certain: boolean): string {
   return `${certain ? "compacts" : "may compact"} near ${formatContextTokens(compactAt)}`;
 }
@@ -47,8 +47,8 @@ interface Props {
    *  hairline tick on the bar there, the tones measured against it, and a
    *  caption saying so. Ignored without a known window or at its end. */
   compactAt?: number | null;
-  /** The compaction point is certain ("compacts near …"), not still
-   *  rolling out ("may compact near …"). */
+  /** The compaction point is certain ("compacts near …"), not just
+   *  likely ("may compact near …"). */
   compactCertain?: boolean | null;
   /** A leading label: Talk's `context` row, whose figure takes the tone.
    *  Without one the figure leads in ivory (the section's eyebrow already
