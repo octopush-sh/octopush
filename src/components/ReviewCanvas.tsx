@@ -44,7 +44,8 @@ import { HistoryModal } from "./HistoryModal";
 import { Button, IconAction, ICON_BUTTON_CLASS } from "./controls/Button";
 import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedControl";
 import { LIFTED_GROUND } from "../lib/menuStyles";
-import { baseName, commitCount, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
+import { baseName, commitCount, isDiffTruncated, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
+import { unshownChanges } from "../lib/unshownChanges";
 import { isStaleHunkError, type TurnReadState, type TurnScope } from "../lib/turnChanges";
 
 // ─── Types ─────────────────────────────────────────────────────────
@@ -497,6 +498,17 @@ export function ReviewCanvas({
           ? "loading"
           : undefined;
 
+  // Changed files the working diff has no lines for (#1407): each gets its
+  // own card, so the canvas holds every file the Companion counts. Only once
+  // this workspace's diff is read, so a switch never lists the last one's.
+  const unshown = useMemo(
+    () =>
+      source !== "working" || diffStatus || !gitStatus
+        ? []
+        : unshownChanges(gitStatus.changedFiles, diffFiles, { truncated: isDiffTruncated(gitDiff), ignoreWhitespace }),
+    [source, diffStatus, gitStatus, diffFiles, gitDiff, ignoreWhitespace],
+  );
+
   const sbs = readingMode === "sbs";
 
   return (
@@ -751,6 +763,7 @@ export function ReviewCanvas({
             diskContext={turnView ? false : !readOnly || workingCount === 0}
             empty={{ source, commitsAhead, base, workingCount, ignoreWhitespace, turnRead: turnView ? turnRead : null }}
             status={diffStatus}
+            unshown={unshown}
             onRetry={onRetryDiff}
             onShowCommitted={() => onSourceChange?.("committed")}
             stagedCount={

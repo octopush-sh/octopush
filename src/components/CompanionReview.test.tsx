@@ -58,6 +58,25 @@ describe("CompanionReview", () => {
     expect(screen.getByText("1 file to review.")).toBeInTheDocument();
   });
 
+  it("titles the section by its state, asking 'Ready to commit?' only once something is staged (#1407)", () => {
+    const heading = () => screen.getByRole("heading", { level: 3, name: /to review|ready to commit\?|working tree|conflicts/i });
+    const { rerender } = render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
+    expect(heading()).toHaveTextContent(/^To review$/);
+    expect(screen.queryByText("Ready to commit?")).not.toBeInTheDocument();
+
+    const staged = gitStatus({
+      changedFiles: [{ path: "src/a.ts", status: "modified", staged: true, unstaged: false, conflicted: false }],
+    } as Partial<GitStatus>);
+    rerender(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={staged} />);
+    expect(heading()).toHaveTextContent(/^Ready to commit\?$/);
+
+    rerender(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus({ conflicted: 1 })} />);
+    expect(heading()).toHaveTextContent(/^Conflicts$/);
+
+    rerender(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus({ changedFiles: [] })} />);
+    expect(heading()).toHaveTextContent(/^Working tree$/);
+  });
+
   it("leaves the file count and +/− stat to the window bar's tail", () => {
     render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
     // Only the verdict mentions the file count; no separate "1 file" meta line.

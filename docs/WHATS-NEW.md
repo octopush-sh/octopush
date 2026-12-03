@@ -198,7 +198,7 @@ Current anchors:
 | `routines-upsell-cta` | Settings › Routines, Free only: the upgrade banner's "Put your crews on a schedule with Pro" | `settings/RoutinesPane.tsx` |
 | `logbook-upsell-cta` | Logbook room, Free only: "Open the full logbook with Pro" | `LogbookRoom.tsx` |
 | `review-mode-tail` | Review: the window bar's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
-| `review-companion-verdict` | Review Companion: the serif readiness verdict ("2 files to review.") | `CompanionReview.tsx` |
+| `review-companion-verdict` | Review Companion: the readiness verdict ("2 files to review."), under a title naming the same state (To review · Ready to commit? · Conflicts · Working tree) | `CompanionReview.tsx` |
 | `review-companion-collision` | Review Companion, under the verdict: "Will conflict with refund-webhooks in 1 file." + "Open refund-webhooks" (only while the workspace overlaps another) | `CompanionReview.tsx` |
 | `review-companion-secret` | Review Companion, under the verdict: "possible secret · GitHub token in src/a.ts:3" + "Show it" (only while the staged diff holds what Commit's secret guard would stop for) | `CompanionReview.tsx` |
 | `review-diff-source` | Review toolbar: the "Working tree" / "Since base · N commits" small segmented control (only while the workspace has commits since its base, or a Talk turn was opened here) | `ReviewCanvas.tsx` |
@@ -219,6 +219,7 @@ Current anchors:
 | `review-comment-pick-keys` | Review diff, in the open "Ask for a change" field's header: "⌥↑ ⌥↓ lines · ⇧ extends" | `review/HunkComments.tsx` |
 | `review-companion-comments` · `review-companion-send-comments` | Review Companion, only while a comment is waiting: the "For the agent" tray · its "Send to the agent" | `review/CommentTray.tsx` |
 | `review-companion-gate-comments` | Review Companion tray, beside "as send-back to Implementer": ", with 2 comments on Reviewer" (only while the waiting gate has inline comments) | `review/CommentTray.tsx` |
+| `review-file-no-lines` | Review diff, working tree only: the first card of a changed file the diff has no lines for, its line saying why ("Past the diff's 1 MB limit, …"; only while there is one) | `review/FileDiffSection.tsx` via `review/DiffView.tsx` |
 | `review-file-viewed` · `review-file-changed` | Review diff, file header: the "Mark as viewed" check icon (pressed once viewed) · the "Changed since viewed" chip (only after a viewed file changed) | `review/FileDiffSection.tsx` |
 | `review-provenance` · `review-provenance-format` · `review-provenance-trailers` | Review commit box (with a workspace): the "Add provenance trailers" switch and what it opens · its trailer-format field (only while on) · the list of trailers the commit will carry (only while on and an agent changed a committed file) | `review/ProvenanceTrailers.tsx` via `ChangesPanel.tsx` |
 | `review-open-pr` | Review: "Open a pull request" (published branch, no PR yet, `gh` signed in) | `ChangesPanel.tsx` |

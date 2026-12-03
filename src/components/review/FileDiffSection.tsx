@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, ChevronRight } from "lucide-react";
 import { HunkRail } from "./HunkRail";
-import { FOCUS_RING } from "../controls/Button";
+import { Button, FOCUS_RING } from "../controls/Button";
 import { STATUS_LETTER, STATUS_WORD } from "../../lib/runChanges";
 import { DiffLines } from "./DiffLines";
 import { HunkCommentComposer, HunkCommentList } from "./HunkComments";
@@ -11,6 +11,8 @@ import { ipc } from "../../lib/ipc";
 import { diffGrammarReady, highlightFile, loadDiffGrammar } from "../../lib/diffSyntax";
 import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
 import { commentLocation, type CommentDraft, type ReviewComment } from "../../lib/reviewComments";
+import type { UnshownChange } from "../../lib/unshownChanges";
+import { tourId } from "../../lib/tour/ids";
 
 /** The file header's icon buttons: the icon button's frame (28px, 6px,
  *  `panel-2` under the pointer) with no pressed fill, since an open fold and
@@ -262,6 +264,50 @@ export function FileDiffSection({
             );
           })}
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** A changed file the diff has no lines for (#1407): the file card's frame
+ *  and header (status letter, path), and one quiet line saying why, with a
+ *  way to open the file. No fold, no viewed mark: there is nothing to read. */
+export function UnshownFileCard({ change, tour = false, onOpen }: { change: UnshownChange; tour?: boolean; onOpen?: () => void }) {
+  const { status } = change;
+  const statusColor =
+    status === "new" ? "text-octo-verdigris" : status === "deleted" ? "text-octo-rouge" : "text-octo-mute";
+  return (
+    <div
+      className="octo-rise-in scroll-mt-3 overflow-clip rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)]"
+      id={`review-file-${encodeURIComponent(change.path)}`}
+      data-file-card
+      data-unshown
+    >
+      <div className="octo-filehead flex h-10 items-center gap-2 bg-octo-card-head pl-3 pr-1.5">
+        <span
+          role="img"
+          aria-label={STATUS_WORD[status]}
+          title={STATUS_WORD[status]}
+          className={`flex h-[18px] w-[18px] flex-none items-center justify-center rounded-[4px] bg-octo-panel-2 font-mono text-[10px] ${statusColor}`}
+        >
+          {STATUS_LETTER[status]}
+        </span>
+        <span title={change.path} className="flex min-w-0 flex-1 font-mono text-[12px] text-octo-ivory">
+          <MidTruncate text={change.path} tail={pathTail(change.path)} />
+        </span>
+      </div>
+      <div className="flex items-center gap-2 px-3 py-2">
+        <span
+          data-tour={tour ? tourId("review-file-no-lines") : undefined}
+          className="min-w-0 flex-1 text-[12px] leading-[1.5] text-octo-mute"
+        >
+          {change.why}
+        </span>
+        {onOpen && (
+          <Button size="sm" onClick={onOpen} title={`Open ${change.path} in the editor`}>
+            Open the file
+          </Button>
+        )}
       </div>
     </div>
   );

@@ -43,6 +43,34 @@ describe("DiffView", () => {
     const { getByText } = render(<DiffView files={files} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />);
     expect(getByText("src/a.ts")).toBeTruthy();
   });
+  it("gives a changed file with no lines in the diff its own card, saying why (#1407)", () => {
+    const onOpen = vi.fn();
+    const unshown = [
+      { path: "src/components/settings/AccountPane.tsx", status: "modified" as const, why: "Past the diff's 1 MB limit, so its lines aren't shown." },
+      { path: "src/gone.ts", status: "deleted" as const, why: "No lines to show. A binary or mode-only change has none." },
+    ];
+    const { container, getByText, getAllByRole } = render(
+      <DiffView files={files} unshown={unshown} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={onOpen} />,
+    );
+    // One card per changed file: the diff's, then the two it has no lines for.
+    expect(container.querySelectorAll("[data-file-card]")).toHaveLength(3);
+    expect(getByText("Past the diff's 1 MB limit, so its lines aren't shown.")).toHaveAttribute("data-tour", "review-file-no-lines");
+    // A deleted file has nothing to open.
+    const open = getAllByRole("button", { name: "Open the file" });
+    expect(open).toHaveLength(1);
+    fireEvent.click(open[0]);
+    expect(onOpen).toHaveBeenCalledWith("src/components/settings/AccountPane.tsx", 1);
+  });
+  it("shows the cards instead of the empty state when no changed file has lines (#1407)", () => {
+    const unshown = [{ path: "logo.png", status: "modified" as const, why: "No lines to show. A binary or mode-only change has none." }];
+    const props = { workspacePath: "/w", onAccept: vi.fn(), onReject: vi.fn(), onWhy: vi.fn(), onOpen: vi.fn() };
+    const { container, getByText, rerender } = render(<DiffView files={[]} unshown={unshown} {...props} />);
+    expect(container.querySelectorAll("[data-file-card]")).toHaveLength(1);
+    expect(getByText("No lines to show. A binary or mode-only change has none.")).toBeTruthy();
+    // Still loading or failed: that state wins over cards from a stale status.
+    rerender(<DiffView files={[]} unshown={unshown} status="loading" {...props} />);
+    expect(container.querySelectorAll("[data-file-card]")).toHaveLength(0);
+  });
   describe("viewed marks", () => {
     const hunk = (text: string, header = "@@ -1 +1 @@") => ({
       header, lines: [], rawText: "x", additions: 1, deletions: 0,
