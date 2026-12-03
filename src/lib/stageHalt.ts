@@ -103,7 +103,8 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
     };
   }
   // "claude timed out — Claude Code sent no request in 5 minutes", and on a CLI
-  // before 2.1.327 "; Claude Code 2.1.327 fixes a hang … Update Claude Code".
+  // before 2.1.327 or 2.1.333 "; Claude Code 2.1.327 fixes a hang … Claude
+  // Code 2.1.333 stops waiting on a slow git status … Update Claude Code".
   const noRequest = /timed out — Claude Code sent no request in (\d+ minutes?)(?:; (.+))?/.exec(raw.split("\n")[0]);
   if (noRequest) {
     return {

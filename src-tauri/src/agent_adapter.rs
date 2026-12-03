@@ -299,6 +299,14 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
     // #1360: before it, a crew stage that finished can lose its `result`
     // line and halt (`cli_runner::OUTPUT_LOST`).
     ("2.1.333", "fixes a successful claude -p run losing the end of its output", RecommendedAudience::Any),
+    // #1424: before it, a stage in a big repo can sit up to 10 minutes on
+    // `git status` and halt as "sent no request"
+    // (`cli_runner::CLAUDE_SLOW_GIT_STATUS_FIX`).
+    (
+        "2.1.333",
+        "fixes crew stages and subagents waiting up to 10 minutes on a slow git status before the first request",
+        RecommendedAudience::Any,
+    ),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -2050,17 +2058,18 @@ mod tests {
             ("2.1.331".to_string(), Any),
             ("2.1.332".to_string(), Any),
             ("2.1.333".to_string(), Any),
+            ("2.1.333".to_string(), Any),
         ];
         // #1065: a 2.1.329 user still learns about ExitWorktree, not only the newest fix.
         assert_eq!(missing("2.1.329"), all);
-        assert_eq!(
-            missing("2.1.330"),
-            vec![("2.1.331".to_string(), Any), ("2.1.332".to_string(), Any), ("2.1.333".to_string(), Any)]
-        );
+        assert_eq!(missing("2.1.330"), all[2..].to_vec());
         // #1109: the stale plan-limit report.
-        assert_eq!(missing("2.1.331"), vec![("2.1.332".to_string(), Any), ("2.1.333".to_string(), Any)]);
-        // #1360: the lost end of a successful run's output.
-        assert_eq!(missing("2.1.332"), vec![("2.1.333".to_string(), Any)]);
+        assert_eq!(missing("2.1.331"), all[3..].to_vec());
+        // #1360: the lost end of a successful run's output; #1424: the slow git status.
+        assert_eq!(missing("2.1.332"), all[4..].to_vec());
+        let reasons = claude_recommended_fixes("2.1.332", CLAUDE_RECOMMENDED_FIXES);
+        assert!(reasons[0].reason.contains("losing the end of its output"), "{reasons:?}");
+        assert!(reasons[1].reason.contains("slow git status"), "{reasons:?}");
         assert_eq!(missing("2.1.333"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
@@ -2072,6 +2081,7 @@ mod tests {
         assert!(fixes[2].reason.contains("MCP tool calls hanging"));
         assert!(fixes[3].reason.contains("after it had already reset"));
         assert!(fixes[4].reason.contains("losing the end of its output"));
+        assert!(fixes[5].reason.contains("slow git status"));
 
         // Oldest first whatever the table order; a row keeps its audience.
         let table = [("2.1.9", "fixes b", Any), ("2.1.2", "fixes a", Run)];

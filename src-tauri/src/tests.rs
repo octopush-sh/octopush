@@ -24063,14 +24063,19 @@ mod cli_command_idle_tests {
     fn a_stall_before_the_first_request_names_it_and_the_fix_on_an_old_cli() {
         let stall = IdleStall { tool: None, window: Duration::from_secs(300), after_retry: None, before_first_request: true };
         let plain = "timed out — Claude Code sent no request in 5 minutes";
+        let git = "Claude Code 2.1.333 stops waiting on a slow git status after 30 seconds.";
         assert_eq!(
             idle_timeout_message(&stall, Some("2.1.326")),
             format!(
                 "{plain}; Claude Code 2.1.327 fixes a hang before the first request when a model's settings fetch \
-                 stalls (for example at a proxy). Update Claude Code"
+                 stalls (for example at a proxy). {git} Update Claude Code"
             )
         );
-        assert_eq!(idle_timeout_message(&stall, Some("2.1.327")), plain, "the fixed CLI");
+        // #1424: past the settings-fetch fix, a big repo's slow git status can still hold it.
+        for v in ["2.1.327", "2.1.332"] {
+            assert_eq!(idle_timeout_message(&stall, Some(v)), format!("{plain}; {git} Update Claude Code"), "{v}");
+        }
+        assert_eq!(idle_timeout_message(&stall, Some("2.1.333")), plain, "the fixed CLI");
         assert_eq!(idle_timeout_message(&stall, Some("2.2.0")), plain, "a newer CLI");
         assert_eq!(idle_timeout_message(&stall, None), plain, "an unknown version never names the update");
         assert_eq!(idle_timeout_message(&stall, Some("garbage")), plain);

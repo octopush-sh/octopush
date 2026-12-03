@@ -3739,6 +3739,12 @@ pub(crate) struct IdleStall {
 /// settings stalled, such as at a proxy").
 pub const CLAUDE_FIRST_REQUEST_HANG_FIX: &str = "2.1.327";
 
+/// The first Claude Code that stops `claude -p` waiting on a slow or stalled
+/// `git status` before its first request (2.1.333: "Claude now continues after
+/// 30 seconds"; before it, up to 10 minutes — in a big repo's worktree that is
+/// most of a stage's idle window).
+pub const CLAUDE_SLOW_GIT_STATUS_FIX: &str = "2.1.333";
+
 /// Whether a stream line is Claude's `system/init`.
 fn is_init_event(v: &Value) -> bool {
     v.get("type").and_then(Value::as_str) == Some("system") && v.get("subtype").and_then(Value::as_str) == Some("init")
@@ -3776,18 +3782,29 @@ pub(crate) fn retry_idle_window(idle: std::time::Duration, retry_delay: std::tim
 /// out ("timed out — no output for 10 minutes after an API retry
 /// (overloaded)"). A Claude stage that never sent its first request says so
 /// ("timed out — Claude Code sent no request in 5 minutes"), and on a known
-/// CLI older than [`CLAUDE_FIRST_REQUEST_HANG_FIX`] names the update that
-/// fixes it (an unknown version never does).
+/// CLI older than [`CLAUDE_FIRST_REQUEST_HANG_FIX`] or
+/// [`CLAUDE_SLOW_GIT_STATUS_FIX`] names each update it lacks, then "Update
+/// Claude Code" (an unknown version never does).
 pub(crate) fn idle_timeout_message(stall: &IdleStall, cli_version: Option<&str>) -> String {
     let m = minutes(stall.window);
     let unit = if m == 1 { "minute" } else { "minutes" };
     if stall.before_first_request && stall.tool.is_none() && stall.after_retry.is_none() {
         let mut msg = format!("timed out — Claude Code sent no request in {m} {unit}");
-        if cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, CLAUDE_FIRST_REQUEST_HANG_FIX)) {
-            msg.push_str(&format!(
-                "; Claude Code {CLAUDE_FIRST_REQUEST_HANG_FIX} fixes a hang before the first request when a model's \
-                 settings fetch stalls (for example at a proxy). Update Claude Code"
+        let below = |fix: &str| cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, fix));
+        let mut fixes = Vec::new();
+        if below(CLAUDE_FIRST_REQUEST_HANG_FIX) {
+            fixes.push(format!(
+                "Claude Code {CLAUDE_FIRST_REQUEST_HANG_FIX} fixes a hang before the first request when a model's \
+                 settings fetch stalls (for example at a proxy)."
             ));
+        }
+        if below(CLAUDE_SLOW_GIT_STATUS_FIX) {
+            fixes.push(format!(
+                "Claude Code {CLAUDE_SLOW_GIT_STATUS_FIX} stops waiting on a slow git status after 30 seconds."
+            ));
+        }
+        if !fixes.is_empty() {
+            msg.push_str(&format!("; {} Update Claude Code", fixes.join(" ")));
         }
         return msg;
     }
