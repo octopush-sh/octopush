@@ -11925,6 +11925,35 @@ mod orchestrator_tests {
         );
     }
 
+    /// #1443: a compaction before the first reply makes that reply read the
+    /// summary, so a small first reply after the stage's own
+    /// `compact_boundary` is no empty resume; a sub-agent's boundary is not
+    /// the stage's.
+    #[test]
+    fn a_compaction_before_the_first_reply_is_no_empty_resume() {
+        use crate::orchestrator::cli_runner::{EmptyResume, ResumeWatch};
+        let observe = |events: &[serde_json::Value]| {
+            let mut w = ResumeWatch::new("sess-a", Some(400_000));
+            events.iter().filter_map(|e| w.observe(e)).collect::<Vec<_>>()
+        };
+        let boundary = |parent: Option<&str>| {
+            serde_json::json!({
+                "type": "system", "subtype": "compact_boundary", "session_id": "sess-a", "parent_tool_use_id": parent,
+                "compact_metadata": { "trigger": "auto", "pre_tokens": 401_200 }
+            })
+        };
+        assert!(observe(&[claude_init("sess-a"), boundary(None), claude_reply(20_000, None)]).is_empty());
+        // Without it (or with a sub-agent's), the same reply is still empty.
+        let empty = vec![EmptyResume::SmallContext { tokens: 20_000, floor: 60_000 }];
+        assert_eq!(observe(&[claude_init("sess-a"), claude_reply(20_000, None)]), empty);
+        assert_eq!(observe(&[claude_init("sess-a"), boundary(Some("toolu_1")), claude_reply(20_000, None)]), empty);
+        // The session-id check stays: another session is still named.
+        assert_eq!(
+            observe(&[boundary(None), claude_init("sess-new"), claude_reply(20_000, None)]),
+            vec![EmptyResume::OtherSession { requested: "sess-a".into(), got: "sess-new".into() }]
+        );
+    }
+
     #[test]
     fn an_empty_resume_notice_names_the_update_only_on_a_known_old_cli() {
         use crate::orchestrator::cli_runner::{empty_resume_notice, EmptyResume};
