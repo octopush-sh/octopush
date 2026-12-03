@@ -77,8 +77,8 @@ export interface StageContext {
   /** Where Claude Code will compact the stage (#1422); null/absent when
    *  that is the window's end. */
   compactAt?: number | null;
-  /** That point is certain (a gateway stage, or Quiet Claude Code on), not
-   *  still rolling out. */
+  /** That point is certain (Quiet Claude Code on, or the user's own
+   *  window), not still rolling out. */
   compactCertain?: boolean | null;
 }
 

@@ -294,6 +294,32 @@ describe("StageFocus live journal", () => {
     expect(note()).toBeNull();
   });
 
+  it("drops the note once a reading runs clearly past the point, live and on reload alike (#1422)", () => {
+    // The row as `get_run` read it while the stage was short of its point.
+    const row = { ...baseStage, contextTokens: 390_000, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: false };
+    const { container, rerender } = render(<StageFocus stage={row} workspacePath="/tmp" />);
+    const ctx = () => container.querySelector('[data-tour="direct-focus-context"]');
+    const note = () => container.querySelector('[data-tour="direct-focus-compact"]');
+    expect(ctx()).toHaveClass("text-octo-rouge");
+    expect(note()).toHaveTextContent("may compact near 400k");
+    // The stage ran on without compacting: the backend sends the next
+    // reading without the point (`ContextWatch::compaction_point`), and that
+    // live reading wins over the older row.
+    useRunsStore.getState().applyContext("r1", "st1", 700_000, 1_000_000, { compactAt: null, compactCertain: null });
+    rerender(<StageFocus stage={row} workspacePath="/tmp" />);
+    expect(ctx()).toHaveTextContent("ctx 700k / 1M");
+    expect(ctx()).toHaveClass("text-octo-mute");
+    expect(ctx()!.getAttribute("title")).not.toContain("compact");
+    expect(note()).toBeNull();
+    // A reload reads the row, which no longer keeps the point either.
+    useRunsStore.setState({ liveContextByStage: {} });
+    rerender(
+      <StageFocus stage={{ ...row, contextTokens: 700_000, compactAt: null, compactCertain: null }} workspacePath="/tmp" />,
+    );
+    expect(ctx()).toHaveTextContent("ctx 700k / 1M");
+    expect(note()).toBeNull();
+  });
+
   it("prefers the newest live reading, and hides a pending stage's or an over-window one (#895)", () => {
     useRunsStore.setState({ liveContextByStage: { st1: { contextTokens: 180_000, contextWindow: 200_000 } } });
     const { container, rerender } = render(

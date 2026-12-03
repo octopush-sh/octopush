@@ -70,7 +70,8 @@ impl<'a> LiveEmitter<'a> {
     /// [`Self::context`] with where Claude Code will compact the stage
     /// (`cli_runner::claude_compaction_point`, #1422): `compactAt` and
     /// whether that is certain (`compactCertain`), both null when it
-    /// compacts at the window's end.
+    /// compacts at the window's end or the stage already ran clearly past
+    /// the point (`cli_runner::ContextWatch::compaction_point`).
     pub fn context_at(
         &self,
         tokens: u64,

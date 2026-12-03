@@ -1053,34 +1053,150 @@ fn stream_json_context_window_follows_a_1m_stage_model() {
 /// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
 /// now with third-party providers or telemetry off); see `/autocompact`"
 /// (<https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>).
-/// A 1M stage on that release compacts near 400K: certainly on a gateway
-/// (a third-party provider) or with Quiet Claude Code (telemetry off),
-/// likely otherwise. Older or unknown releases and smaller windows compact
-/// at the window's end.
+/// A built-in or alias 1M stage on that release compacts near 400K:
+/// certainly with Quiet Claude Code (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`:
+/// telemetry and feature flags off), likely otherwise. A model Claude Code doesn't
+/// recognize (a gateway's) is not one of those 1M models: 2.1.323 "Changed
+/// the context window assumed for a model ID that Claude Code doesn't
+/// recognize from 200K to 1M; use `/autocompact` to compact earlier", so it
+/// compacts at the window's end. Older or unknown releases and smaller
+/// windows compact at the window's end too.
 #[test]
 fn claude_code_2_1_334_compacts_a_1m_stage_near_400k() {
     use crate::orchestrator::cli_runner::{
-        claude_compaction_point, Certainty, AUTO_COMPACT_POINT_1M, CLAUDE_AUTO_COMPACT_400K_FLOOR,
+        claude_compaction_point, Certainty, UserCompaction, AUTO_COMPACT_POINT_1M, CLAUDE_AUTO_COMPACT_400K_FLOOR,
     };
     assert_eq!(CLAUDE_AUTO_COMPACT_400K_FLOOR, "2.1.334");
     assert_eq!(AUTO_COMPACT_POINT_1M, 400_000);
+    let none = UserCompaction::default();
+    let point = |v: Option<&str>, w: Option<u64>, gateway: bool, quiet: bool| claude_compaction_point(v, w, gateway, quiet, &none);
     let m = Some(1_000_000);
     let at = |c: Certainty| Some((400_000u64, c));
-    assert_eq!(claude_compaction_point(Some("2.1.334"), m, true, false), at(Certainty::Certain), "a gateway stage");
-    assert_eq!(claude_compaction_point(Some("2.1.334"), m, false, true), at(Certainty::Certain), "Quiet Claude Code");
-    assert_eq!(claude_compaction_point(Some("2.1.334"), m, true, true), at(Certainty::Certain));
-    assert_eq!(claude_compaction_point(Some("2.1.334"), m, false, false), at(Certainty::Likely), "the rollout");
-    assert_eq!(claude_compaction_point(Some("2.2.0"), m, false, true), at(Certainty::Certain));
-    assert_eq!(claude_compaction_point(Some("2.1.334-beta.1"), m, false, false), at(Certainty::Likely));
-    assert_eq!(claude_compaction_point(Some("2.1.340"), Some(2_000_000), false, false), at(Certainty::Likely));
+    assert_eq!(point(Some("2.1.334"), m, false, true), at(Certainty::Certain), "Quiet Claude Code");
+    assert_eq!(point(Some("2.1.334"), m, false, false), at(Certainty::Likely), "the rollout");
+    assert_eq!(point(Some("2.2.0"), m, false, true), at(Certainty::Certain));
+    assert_eq!(point(Some("2.1.334-beta.1"), m, false, false), at(Certainty::Likely));
+    assert_eq!(point(Some("2.1.340"), Some(2_000_000), false, false), at(Certainty::Likely));
+    // A gateway stage: a model Claude Code doesn't recognize compacts at the
+    // window it assumes for it, Quiet or not.
+    assert_eq!(point(Some("2.1.334"), m, true, false), None, "a gateway stage");
+    assert_eq!(point(Some("2.1.334"), m, true, true), None, "a gateway stage, Quiet");
+    // The user's own export of the Quiet variable is Quiet too.
+    let exported = UserCompaction { quiet: true, ..UserCompaction::default() };
+    assert_eq!(claude_compaction_point(Some("2.1.334"), m, false, false, &exported), at(Certainty::Certain));
+    assert_eq!(claude_compaction_point(Some("2.1.334"), m, true, false, &exported), None);
     // Older, unknown or unparseable releases: the window's end.
-    assert_eq!(claude_compaction_point(Some("2.1.333"), m, true, true), None);
-    assert_eq!(claude_compaction_point(None, m, true, true), None);
-    assert_eq!(claude_compaction_point(Some("latest"), m, true, true), None);
+    assert_eq!(point(Some("2.1.333"), m, false, true), None);
+    assert_eq!(point(None, m, false, true), None);
+    assert_eq!(point(Some("latest"), m, false, true), None);
     // Windows below 1M, or unknown: the window's end.
-    assert_eq!(claude_compaction_point(Some("2.1.334"), Some(200_000), true, true), None);
-    assert_eq!(claude_compaction_point(Some("2.1.334"), Some(999_999), true, true), None);
-    assert_eq!(claude_compaction_point(Some("2.1.334"), None, true, true), None);
+    assert_eq!(point(Some("2.1.334"), Some(200_000), false, true), None);
+    assert_eq!(point(Some("2.1.334"), Some(999_999), false, true), None);
+    assert_eq!(point(Some("2.1.334"), None, false, true), None);
+}
+
+/// #1422: the user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is "how full the
+/// context gets before compaction" and takes precedence over every other
+/// way to set it (env-var reference; model configuration, "Set the
+/// auto-compact window"), so it is the stage's point, on any model, from
+/// 2.1.304: "Fixed `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200k` silently setting a
+/// 100K window: the variable now accepts `k` and `M` suffixes like
+/// `--autocompact`, and warns when a value is out of range or ignored".
+/// Turning compaction off, or moving its trigger by a percentage, leaves no
+/// point to claim.
+#[test]
+fn the_users_own_auto_compact_window_is_the_stages_point() {
+    use crate::orchestrator::cli_runner::{
+        claude_compaction_point, user_compact_window, Certainty, UserCompaction, AUTO_COMPACT_WINDOW_ENV,
+        AUTO_COMPACT_WINDOW_FLOOR, COMPACTION_OFF_ENVS, QUIET_TRAFFIC_ENV,
+    };
+    assert_eq!(AUTO_COMPACT_WINDOW_ENV, "CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+    assert_eq!(AUTO_COMPACT_WINDOW_FLOOR, "2.1.304");
+    assert_eq!(COMPACTION_OFF_ENVS, ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]);
+    let v = Some("2.1.334");
+    assert_eq!(user_compact_window("200000", v), Some(200_000));
+    assert_eq!(user_compact_window(" 250k ", v), Some(250_000));
+    assert_eq!(user_compact_window("1M", v), Some(1_000_000));
+    assert_eq!(user_compact_window("200", v), Some(100_000), "a token count under the minimum reads as 100k");
+    assert_eq!(user_compact_window("200k", Some("2.1.304")), Some(200_000));
+    for unsure in ["0", "1.5M", "200K", "1m", "k", "-5", "abc", "200000 tokens"] {
+        assert_eq!(user_compact_window(unsure, v), None, "{unsure}");
+    }
+    assert_eq!(user_compact_window("200000", Some("2.1.303")), None, "older: read otherwise");
+    assert_eq!(user_compact_window("200000", None), None, "unknown version");
+
+    let user = |window: Option<&str>, other: bool| UserCompaction {
+        window: window.map(str::to_string),
+        other,
+        quiet: false,
+    };
+    let m = Some(1_000_000);
+    // The user's window wins over the rollout, Quiet and gateway alike.
+    for (gateway, quiet) in [(false, false), (false, true), (true, false)] {
+        assert_eq!(
+            claude_compaction_point(v, m, gateway, quiet, &user(Some("250k"), false)),
+            Some((250_000, Certainty::Certain)),
+            "gateway {gateway}, quiet {quiet}"
+        );
+    }
+    assert_eq!(
+        claude_compaction_point(v, Some(200_000), false, false, &user(Some("150000"), false)),
+        Some((150_000, Certainty::Certain)),
+        "a 200k model too"
+    );
+    // Capped at the model's window: the window's end, no auto point either.
+    assert_eq!(claude_compaction_point(v, m, false, true, &user(Some("1M"), false)), None);
+    assert_eq!(claude_compaction_point(v, Some(200_000), false, true, &user(Some("400k"), false)), None);
+    // A value the app can't be sure of: no point rather than the auto one.
+    assert_eq!(claude_compaction_point(v, m, false, true, &user(Some("lots"), false)), None);
+    // Compaction off or moved by a percentage: nothing to claim.
+    assert_eq!(claude_compaction_point(v, m, false, true, &user(None, true)), None);
+    assert_eq!(claude_compaction_point(v, m, false, true, &user(Some("250k"), true)), None);
+
+    fn env(pairs: &[(&str, &str)]) -> UserCompaction {
+        UserCompaction::from_env(|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+    }
+    assert_eq!(env(&[]), UserCompaction::default());
+    assert_eq!(env(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "300k")]), user(Some("300k"), false));
+    assert_eq!(env(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "  ")]), UserCompaction::default(), "empty is unset");
+    for off in COMPACTION_OFF_ENVS {
+        assert_eq!(env(&[(off, "1")]), user(None, true), "{off}");
+    }
+    assert_eq!(QUIET_TRAFFIC_ENV, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+    assert!(env(&[(QUIET_TRAFFIC_ENV, "0")]).quiet, "even 0 still disables the traffic");
+    assert!(!env(&[(QUIET_TRAFFIC_ENV, "")]).quiet);
+}
+
+/// #1422: a stage that clearly runs past its compaction point without
+/// compacting compacts later than the point said (not yet in the rollout,
+/// the user's own `/autocompact`, a resumed conversation already past it;
+/// 2.1.335: "Fixed the context usage indicator showing full after a session
+/// went back from the 400K auto-compact window to 1M"), so the point is
+/// dropped for the rest of the attempt, Likely or Certain.
+#[test]
+fn a_stage_past_its_compaction_point_stops_claiming_it() {
+    use crate::orchestrator::cli_runner::{Certainty, ContextWatch, PAST_POINT_PERCENT};
+    assert_eq!(PAST_POINT_PERCENT, 110);
+    for c in [Certainty::Likely, Certainty::Certain] {
+        let p = Some((400_000u64, c));
+        let mut watch = ContextWatch::default();
+        assert_eq!(watch.compaction_point(380_000, p), p, "short of it");
+        assert_eq!(watch.compaction_point(420_000, p), p, "near it is not past it");
+        assert_eq!(watch.compaction_point(440_000, p), p, "at the margin");
+        assert_eq!(watch.compaction_point(440_001, p), None, "clearly past it");
+        assert_eq!(watch.compaction_point(700_000, p), None);
+        assert_eq!(watch.compaction_point(50_000, p), None, "for the rest of the attempt, a compaction included");
+        assert_eq!(ContextWatch::default().compaction_point(50_000, p), p, "a new attempt starts over");
+    }
+    let mut watch = ContextWatch::default();
+    assert_eq!(watch.compaction_point(900_000, None), None, "no point: nothing to pass");
+    let p = Some((400_000u64, Certainty::Likely));
+    assert_eq!(watch.compaction_point(390_000, p), p, "a point that appears later still counts");
+    // A stage that compacts at its point never reads past it: the point stays.
+    let mut watch = ContextWatch::default();
+    for tokens in [300_000, 395_000, 60_000, 380_000, 70_000] {
+        assert_eq!(watch.compaction_point(tokens, p), p, "{tokens}");
+    }
 }
 
 /// #1422: the stage's own `compact_boundary` journals one line and resets

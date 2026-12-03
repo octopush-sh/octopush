@@ -1,7 +1,9 @@
-// `direct-running-1m` — `direct-running`, with its live stage on a 1M-context
-// model that Claude Code compacts near 400k (#1422): a reading of 330k / 1M
-// sits close to that point, so the stage's context meter warns against it and
-// names it ("compacts near 400k") instead of measuring against the window's end.
+// `direct-running-1m` — `direct-running`, with its live stage on a current 1M
+// model that Claude Code compacts near 400k (#1422; certain, as with Quiet
+// Claude Code on): a reading of 330k / 1M sits close to that point, so the
+// stage's context meter warns against it and names it ("compacts near 400k")
+// instead of measuring against the window's end. Opus 5.5 has the 1M window
+// natively, so its id needs no `[1m]` suffix.
 import type { Scenario } from "./types";
 import type { RunDetail, RunStage } from "../../../src/lib/ipc";
 import { DEFAULT_FIXTURES } from "./default";
@@ -13,7 +15,7 @@ const STAGES_1M: RunStage[] = LIVE_STAGES.map((s) =>
   s.status === "running"
     ? {
         ...s,
-        agentModel: "claude-opus-4-6",
+        agentModel: "claude-opus-5-5",
         contextTokens: 330_000,
         contextWindow: 1_000_000,
         compactAt: 400_000,

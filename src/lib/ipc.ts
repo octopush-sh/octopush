@@ -425,11 +425,13 @@ export interface RunStage {
    *  meter is then hidden, never drawn against a guess). */
   contextWindow?: number | null;
   /** Where Claude Code will compact the stage when that is short of the
-   *  window's end: near 400K on a 1M model from Claude Code 2.1.334 (set by
-   *  `get_run` and `run://context`; #1422). null/absent otherwise. */
+   *  window's end: near 400K on a built-in 1M model from Claude Code
+   *  2.1.334, or the user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (set by
+   *  `get_run` and `run://context`; #1422). null/absent otherwise, and once
+   *  a reading clearly passed it in the stage's attempt. */
   compactAt?: number | null;
-  /** That point is certain (a gateway stage, or Quiet Claude Code on) rather
-   *  than likely (the setting is still rolling out). */
+  /** That point is certain (Quiet Claude Code on, or the user's own window)
+   *  rather than likely (the setting is still rolling out). */
   compactCertain?: boolean | null;
   artifact: string | null;
   feedback: string | null;

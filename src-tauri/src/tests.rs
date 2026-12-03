@@ -8528,7 +8528,27 @@ mod orchestrator_tests {
         let relayed = app.take(RUN_CONTEXT_EVENT);
         assert_eq!(relayed.len(), 1, "{relayed:?}");
         assert!(relayed[0]["contextTokens"].is_null());
+
+        // A reading clearly past the point comes without it
+        // (`ContextWatch::compaction_point`): the row forgets the point, so
+        // `get_run` (`stage_compact_points`) and the relayed `run://context`
+        // stop claiming it alike.
+        LiveEmitter::new(&worker, &run_id, &stage_id).context_at(450_000, Some(1_000_000), None);
+        assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
+        assert_eq!(db.lock().stage_contexts(&run_id).unwrap().get(&stage_id), Some(&(450_000, Some(1_000_000))));
+        orch.bridge_tick().unwrap();
+        let relayed = app.take(RUN_CONTEXT_EVENT);
+        assert_eq!(relayed.len(), 1, "{relayed:?}");
+        assert_eq!(relayed[0]["contextTokens"], 450_000);
+        assert!(relayed[0]["compactAt"].is_null(), "{relayed:?}");
+        assert!(relayed[0]["compactCertain"].is_null(), "{relayed:?}");
+        emitter.context_at(460_000, Some(1_000_000), None);
+        assert!(app.take(RUN_CONTEXT_EVENT)[0]["compactAt"].is_null(), "in process too");
+        assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
+
         // A restart forgets the point with the reading.
+        emitter.context_at(390_000, Some(1_000_000), Some((400_000, Certainty::Certain)));
+        app.take(RUN_CONTEXT_EVENT);
         db.lock().set_run_stage_status(&stage_id, "running").unwrap();
         assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
     }
