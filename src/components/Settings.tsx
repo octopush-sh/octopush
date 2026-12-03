@@ -64,11 +64,14 @@ export function Settings({ open, initialTab = "general", focus = null, onClose, 
         </Button>
       </RoomHeader>
 
-      {/* Body: grouped nav + pane */}
+      {/* Body: grouped nav + pane. The nav column takes the room's plain onyx
+          ground, so the room's brass wash stays behind the pane: the current
+          row's `panel` steps off the same ground on every tab, top to bottom
+          (#1406). */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <nav
           aria-label="Settings sections"
-          className="flex w-[220px] shrink-0 flex-col overflow-y-auto border-r border-octo-hairline-soft px-2.5 pb-4 pt-1.5"
+          className="flex w-[220px] shrink-0 flex-col overflow-y-auto border-r border-octo-hairline-soft bg-octo-onyx px-2.5 pb-4 pt-1.5"
         >
           {SETTINGS_GROUPS.map((group) => (
             <div key={group.label}>
