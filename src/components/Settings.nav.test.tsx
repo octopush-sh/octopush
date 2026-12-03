@@ -87,6 +87,13 @@ describe("Settings — grouped navigation", () => {
     expect(rest).not.toHaveClass("bg-octo-panel");
   });
 
+  it("keeps the room's wash out from behind the nav, so the current row reads on every tab", async () => {
+    await renderSettings();
+    // The room paints a brass wash at its top left; the nav column covers it
+    // with the plain onyx ground the `panel` row steps off (#1406).
+    expect(screen.getByRole("navigation", { name: "Settings sections" })).toHaveClass("bg-octo-onyx");
+  });
+
   it("heads the room with the Octo, the Settings label and an Esc Close button", async () => {
     const onClose = vi.fn();
     await act(async () => {
