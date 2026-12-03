@@ -50,7 +50,9 @@ describe("haltCause", () => {
     const c = haltCause(error, 25);
     expect(c.title).toBe("Claude Code finished, but its last output was lost");
     expect(c.remedy).toMatch(/changes are in the workspace/);
-    expect(c.remedy).toMatch(/Accept the work/);
+    // Names the halt panel's real button, and promises only what it does.
+    expect(c.remedy).toMatch(/Accept partial work to continue the run from the changes in the workspace/);
+    expect(c.remedy).not.toMatch(/reviews the diff/);
     expect(c.remedy).toMatch(/Claude Code 2\.1\.333 fixes this/);
     expect(c.preferRerun).toBe(true);
     // It's a finished stage, never a wait-and-resume.

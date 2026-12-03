@@ -52,7 +52,7 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
   if (lost) {
     return {
       title: "Claude Code finished, but its last output was lost",
-      remedy: `The stage's changes are in the workspace. Accept the work to continue, and the next stage reviews the diff, or re-run the stage. Claude Code ${lost[1]} fixes this; update it before the next run.`,
+      remedy: `The stage's changes are in the workspace. Accept partial work to continue the run from the changes in the workspace, or re-run the stage. Claude Code ${lost[1]} fixes this; update it before the next run.`,
       preferRerun: true,
     };
   }
