@@ -42,6 +42,7 @@ pub mod pty_client;
 pub mod pty_daemon;
 mod pty_manager;
 pub mod repo_hooks;
+pub mod review_rubric;
 mod session;
 pub mod session_recap;
 pub mod secret_places;
@@ -542,6 +543,9 @@ pub fn run() {
             commands::repo_hooks_notice,
             commands::skill_shell_off,
             commands::set_skill_shell_off,
+            commands::review_rubric,
+            commands::review_rubric_on,
+            commands::set_review_rubric_on,
             commands::provenance_trailer_format,
             commands::set_provenance_trailer_format,
             commands::model_retirements,

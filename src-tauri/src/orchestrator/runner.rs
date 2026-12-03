@@ -342,6 +342,11 @@ pub fn user_input_for(
         s.push_str(note);
         s.push_str("\n\n");
     }
+    // The repository's review rules (#1361), fenced as data.
+    if let Some(rubric) = input.review_rubric.as_deref().filter(|r| !r.trim().is_empty()) {
+        s.push_str(rubric);
+        s.push_str("\n\n");
+    }
     // Attempt history BEFORE the current feedback: the history is context,
     // the feedback below is the binding directive for THIS attempt.
     if let Some(h) = input.history.as_deref().filter(|h| !h.trim().is_empty()) {

@@ -10,6 +10,7 @@ import {
   parseAiReview,
   type AiReviewResult,
   type ReviewPartial,
+  type ReviewRubric,
 } from "../lib/aiReview";
 import { helperModelNow, resolveHelperModel } from "../lib/helperModels";
 
@@ -22,8 +23,20 @@ export interface WsReview {
   /** What the result didn't read (#943); null when it read the whole diff.
    *  Kept with the result, so a stale result still says it was partial. */
   partial: ReviewPartial | null;
+  /** The REVIEW.md the result followed (#1361); null when it followed none. */
+  rubric: ReviewRubric | null;
 }
-const EMPTY: WsReview = { status: "idle", result: null, diffHash: null, error: null, partial: null };
+const EMPTY: WsReview = { status: "idle", result: null, diffHash: null, error: null, partial: null, rubric: null };
+
+/** The REVIEW.md this workspace's review follows; null when there is none,
+ *  it is turned off, or it can't be read (the review then runs without it). */
+async function workspaceRubric(ws: string): Promise<ReviewRubric | null> {
+  try {
+    return await ipc.reviewRubric(ws);
+  } catch {
+    return null;
+  }
+}
 
 /** The model's context window from the catalog; null when it isn't listed
  *  or the catalog can't be read (the diff then goes as is). */
@@ -98,8 +111,10 @@ export const useAiReview = create<State>()(
         }));
         try {
           const model = picked ?? (await resolveHelperModel("review"));
-          const fitted = fitReviewDiff(gitDiff, await modelContextWindow(model));
-          const res = await ipc.aiComplete(model, AI_REVIEW_SYSTEM, buildReviewPrompt(fitted.diff, fitted.partial), {
+          const rubric = await workspaceRubric(ws);
+          const fitted = fitReviewDiff(gitDiff, await modelContextWindow(model), rubric);
+          const prompt = buildReviewPrompt(fitted.diff, fitted.partial, rubric);
+          const res = await ipc.aiComplete(model, AI_REVIEW_SYSTEM, prompt, {
             workspaceId: ws,
             jsonSchema: AI_REVIEW_SCHEMA,
           });
@@ -108,7 +123,7 @@ export const useAiReview = create<State>()(
           set((s) => ({
             reviews: {
               ...s.reviews,
-              [ws]: { status: "done", result, diffHash: diffHash(gitDiff), error: null, partial: fitted.partial },
+              [ws]: { status: "done", result, diffHash: diffHash(gitDiff), error: null, partial: fitted.partial, rubric },
             },
           }));
         } catch (e) {
@@ -116,7 +131,7 @@ export const useAiReview = create<State>()(
           set((s) => ({
             reviews: {
               ...s.reviews,
-              [ws]: { status: "error", result: null, diffHash: null, error: e instanceof Error ? e.message : String(e), partial: null },
+              [ws]: { status: "error", result: null, diffHash: null, error: e instanceof Error ? e.message : String(e), partial: null, rubric: null },
             },
           }));
         }

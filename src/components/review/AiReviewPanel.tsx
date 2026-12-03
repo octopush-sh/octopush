@@ -5,7 +5,7 @@ import { useAiReview, diffHash } from "../../stores/aiReviewStore";
 import { AiFindingCard } from "./AiFindingCard";
 import { FadeSwap } from "../primitives/FadeSwap";
 import { ModelPicker } from "../ModelPicker";
-import { partialReviewLine } from "../../lib/aiReview";
+import { partialReviewLine, rubricEditedNote, rubricLine } from "../../lib/aiReview";
 
 export function AiReviewPanel({
   workspaceId,
@@ -81,6 +81,21 @@ export function AiReviewPanel({
           }
         >
           {partialReviewLine(review.partial)}
+        </p>
+      )}
+      {review.rubric && (
+        <p
+          data-tour="ai-review-rubric"
+          data-testid="ai-review-rubric"
+          className="text-[10.5px] leading-[1.5] text-octo-mute"
+          title="The review followed this repository's REVIEW.md as committed on its default branch, never the workspace's copy. Turn it off in Settings › Projects."
+        >
+          {rubricLine(review.rubric)}
+        </p>
+      )}
+      {review.rubric?.editedInWorkspace && (
+        <p data-tour="ai-review-rubric-edited" className="text-[10.5px] leading-[1.5] text-octo-warning">
+          {rubricEditedNote(review.rubric)}
         </p>
       )}
       {findings.map((f, i) => (

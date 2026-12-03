@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent, waitFor } from "@testing-library/react";
 
-vi.mock("../../lib/ipc", () => ({ ipc: { aiComplete: vi.fn() } }));
+vi.mock("../../lib/ipc", () => ({ ipc: { aiComplete: vi.fn(), reviewRubric: vi.fn() } }));
 // ModelPicker hits IPC on mount; stub it to a no-op for this unit test.
 vi.mock("../ModelPicker", () => ({ ModelPicker: () => null }));
 import { ipc } from "../../lib/ipc";
@@ -14,6 +14,7 @@ beforeEach(() => {
   localStorage.clear();
   useAiReview.setState({ models: {}, reviews: {}, runGen: {}, collapsed: {} });
   (ipc.aiComplete as any).mockReset();
+  (ipc.reviewRubric as any).mockReset().mockResolvedValue(null);
 });
 
 describe("AiReviewPanel", () => {
@@ -73,6 +74,22 @@ describe("AiReviewPanel", () => {
     fireEvent.click(getByRole("button", { name: /review this change/i }));
     await waitFor(() => expect(getByText("No issues found.")).toBeTruthy());
     expect(container.querySelector('[data-tour="ai-review-partial"]')).toBeNull();
+  });
+  it("names the REVIEW.md it followed, and says when the change edits it (#1361)", async () => {
+    (ipc.reviewRubric as any).mockResolvedValue({ text: "r", ref: "main", sha: "abc1234ffff", editedInWorkspace: true, truncated: false });
+    (ipc.aiComplete as any).mockResolvedValue({ text: JSON.stringify({ summary: "s", findings: [] }), inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    const { getByRole, getByText, container } = render(<AiReviewPanel workspaceId="w1" gitDiff="DIFF" onJump={() => {}} />);
+    fireEvent.click(getByRole("button", { name: /review this change/i }));
+    await waitFor(() => expect(getByText("Followed REVIEW.md from main (abc1234).")).toBeTruthy());
+    expect(getByText("This change edits REVIEW.md; the review followed main's copy.")).toBeTruthy();
+    expect(container.querySelector('[data-tour="ai-review-rubric-edited"]')).toBeTruthy();
+  });
+  it("says nothing of REVIEW.md when the review followed none", async () => {
+    (ipc.aiComplete as any).mockResolvedValue({ text: JSON.stringify({ summary: "s", findings: [] }), inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    const { getByRole, getByText, container } = render(<AiReviewPanel workspaceId="w1" gitDiff="DIFF" onJump={() => {}} />);
+    fireEvent.click(getByRole("button", { name: /review this change/i }));
+    await waitFor(() => expect(getByText("No issues found.")).toBeTruthy());
+    expect(container.querySelector('[data-tour="ai-review-rubric"]')).toBeNull();
   });
   it("starting a review expands the panel", () => {
     (ipc.aiComplete as any).mockReturnValue(new Promise(() => {}));

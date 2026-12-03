@@ -255,6 +255,11 @@ pub struct StageInput {
     /// project, one line per peer naming it and the shared files
     /// (`collisions::concurrent_work_note`). `None` when nothing overlaps.
     pub concurrent_work: Option<String>,
+    /// A `code_review` / `security_review` stage's repository review rules
+    /// (#1361): REVIEW.md from the default branch, rendered as a fenced data
+    /// section (`review_rubric::ReviewRubric::prompt_section`). `None` for
+    /// other roles, without the file, or when the project turned it off.
+    pub review_rubric: Option<String>,
 }
 
 /// A director's hot-edit riding along with a re-run: validated BEFORE any
