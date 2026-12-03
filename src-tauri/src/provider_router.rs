@@ -43,10 +43,28 @@ pub struct ProviderConfig {
     /// when set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes_builtin_ids: Vec<String>,
+
+    /// Ask Claude Code for uncompressed replies on the Claude CLI stages and
+    /// Run sessions whose model this provider carries (#1363), for a proxy
+    /// that cuts compressed ones. Settings › Models offers it only where
+    /// [`asks_uncompressed_replies`] can honour it. Off by default; additive:
+    /// absent in older files, written only when on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncompressed_replies: bool,
 }
 
 fn default_protocol() -> String {
     "anthropic".into()
+}
+
+/// Whether `p` asks for uncompressed replies and can (#1363): the switch is
+/// on, and `p` is an Anthropic-protocol provider off this Mac that is either
+/// a gateway (any provider but the builtin `anthropic`) or the builtin with a
+/// base URL override (`base_url_override`, Settings › Models). The same rule
+/// decides where Settings › Models shows the switch (`ModelsPane.tsx`).
+pub fn asks_uncompressed_replies(p: &ProviderConfig, base_url_override: Option<&str>) -> bool {
+    let custom_base = base_url_override.is_some_and(|u| !u.trim().is_empty());
+    p.uncompressed_replies && p.protocol == "anthropic" && !p.local && (p.name != "anthropic" || custom_base)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -299,6 +317,11 @@ impl ProviderRouter {
     #[cfg(test)]
     pub(crate) fn from_map(providers: HashMap<String, ProviderConfig>) -> Self {
         Self { providers }
+    }
+
+    /// The provider named `name`, if the catalog has one.
+    pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
+        self.providers.get(name)
     }
 
     pub fn list_providers(&self) -> Vec<&ProviderConfig> {
@@ -954,6 +977,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             protocol: "anthropic".into(),
             local: false,
             routes_builtin_ids: Vec::new(),
+            uncompressed_replies: false,
         },
     );
 
@@ -1056,6 +1080,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             protocol: "openai-compatible".into(),
             local: false,
             routes_builtin_ids: Vec::new(),
+            uncompressed_replies: false,
         },
     );
 
@@ -1103,6 +1128,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             protocol: "openai-compatible".into(),
             local: false,
             routes_builtin_ids: Vec::new(),
+            uncompressed_replies: false,
         },
     );
 
@@ -1166,6 +1192,7 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
             protocol: "openai-compatible".into(),
             local: true,
             routes_builtin_ids: Vec::new(),
+            uncompressed_replies: false,
         },
     );
 

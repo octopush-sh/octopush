@@ -16,7 +16,7 @@ import { Chip } from "../controls/Chip";
 import { Reveal } from "../primitives/Reveal";
 import { pushToast } from "../Toasts";
 import {
-  PANE_SECTIONS, PaneHeader, ROW_HELP, ROW_INPUT, ROW_PAD, ROW_TITLE, SectionTitle, SettingRow, SettingsCard,
+  PANE_SECTIONS, PaneHeader, ROW_HELP, ROW_INPUT, ROW_PAD, ROW_TITLE, SectionTitle, SettingRow, SettingsCard, ToggleRow,
 } from "./shared";
 import { ModelDialog } from "./ModelDialog";
 import { AddProviderDialog } from "./AddProviderDialog";
@@ -25,6 +25,11 @@ import { ConnectRows } from "../connect/ConnectRows";
 import { useConnectionStore } from "../../stores/connectionStore";
 import type { KeyCheck, KeyProvider } from "../../lib/ipc";
 import { builtinRival, reservedModelIds, withRoute } from "../../lib/builtinModelIds";
+import { loadClaudeCliVersion } from "../../lib/claudeCli";
+import type { ClaudeCliVersion } from "../../lib/ipc";
+import {
+  UNCOMPRESSED_REPLIES_ENV, offersUncompressedReplies, uncompressedRepliesNote, withUncompressedReplies,
+} from "../../lib/uncompressedReplies";
 
 const BUILTIN_PROVIDER_NAMES = new Set(["anthropic", "openai", "deepseek", "ollama"]);
 
@@ -68,6 +73,15 @@ export function ModelsPane() {
   const connectionReport = useConnectionStore((s) => s.report);
   const connected = useConnectionStore((s) => s.active !== null);
   const connectedAt = useConnectionStore((s) => s.connectedAt);
+
+  // This Mac's Claude Code: "Ask for uncompressed replies" says when it is
+  // too old to read the variable (#1363).
+  const [cli, setCli] = useState<ClaudeCliVersion | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void loadClaudeCliVersion().then((v) => { if (alive) setCli(v); });
+    return () => { alive = false; };
+  }, []);
 
   // The same detection the genesis block runs, so the empty state offers the
   // same one-click rows (#1319).
@@ -311,6 +325,8 @@ export function ModelsPane() {
                   onRemoveProvider={() => setConfirmRemoveProvider(selected.name)}
                   rivalOf={(id) => (defaults ? builtinRival(providers, defaults, selected.name, id) : null)}
                   onRoute={(id, on) => patchProvider(selected.name, withRoute(selected, id, on))}
+                  uncompressedNote={uncompressedRepliesNote(cli)}
+                  onUncompressedReplies={(on) => patchProvider(selected.name, withUncompressedReplies(selected, on))}
                 />
               ) : (
                 <SettingsCard>
@@ -451,9 +467,14 @@ function ProviderDetail({
   onRemoveProvider,
   rivalOf,
   onRoute,
+  uncompressedNote,
+  onUncompressedReplies,
 }: {
   provider: ProviderConfig;
   isBuiltin: boolean;
+  /** Why this Mac's Claude Code can't take uncompressed replies yet, or null (#1363). */
+  uncompressedNote: string | null;
+  onUncompressedReplies: (on: boolean) => void;
   /** The builtin that also ships a model of this provider's, and whether
    *  the user sends that id here anyway (#1337). */
   rivalOf: (modelId: string) => { owner: string; routed: boolean } | null;
@@ -539,6 +560,29 @@ function ProviderDetail({
             : "Requests go to base URL + /chat/completions."}
         </p>
       </SettingRow>
+
+      {/* A gateway, or Anthropic behind its own base URL (#1363). */}
+      {offersUncompressedReplies(provider, baseUrl) && (
+        <div data-tour="settings-models-uncompressed" className="octo-fade-in">
+          <ToggleRow
+            label="Ask for uncompressed replies"
+            description={
+              <>
+                For a proxy that cuts compressed replies. Claude Code crew stages and Run sessions through this provider
+                get <code className="font-mono text-[12px] text-octo-ivory">{UNCOMPRESSED_REPLIES_ENV}</code>.
+                {uncompressedNote && (
+                  <span data-tour="settings-models-uncompressed-note" className="mt-0.5 block text-octo-warning">
+                    {uncompressedNote}
+                  </span>
+                )}
+              </>
+            }
+            checked={!!provider.uncompressedReplies}
+            onChange={onUncompressedReplies}
+            testId="uncompressed-replies-switch"
+          />
+        </div>
+      )}
 
       {/* Models */}
       <div className={ROW_PAD}>

@@ -1582,6 +1582,122 @@ fn quiet_claude_code_never_reaches_a_codex_stage_spawn() {
     }
 }
 
+// ─── Uncompressed replies (`CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION`, #1363) ──
+
+/// The builtins plus `corp-gateway`, an Anthropic-protocol gateway carrying
+/// `corp-claude`, its switch `gateway_on`; the builtin `anthropic`'s switch
+/// `anthropic_on`.
+fn compression_catalog(gateway_on: bool, anthropic_on: bool) -> Vec<crate::provider_router::ProviderConfig> {
+    let mut list = crate::provider_router::default_providers_list();
+    let anthropic = list.iter_mut().find(|p| p.name == "anthropic").expect("builtin anthropic");
+    anthropic.uncompressed_replies = anthropic_on;
+    let mut gw = anthropic.clone();
+    gw.name = "corp-gateway".into();
+    gw.api_base = "https://llm.corp.example".into();
+    gw.models.truncate(1);
+    gw.models[0].id = "corp-claude".into();
+    gw.uncompressed_replies = gateway_on;
+    list.push(gw);
+    list
+}
+
+fn compression_router(gateway_on: bool, anthropic_on: bool) -> crate::provider_router::ProviderRouter {
+    crate::provider_router::ProviderRouter::from_map(
+        compression_catalog(gateway_on, anthropic_on).into_iter().map(|p| (p.name.clone(), p)).collect(),
+    )
+}
+
+#[test]
+fn uncompressed_replies_set_the_documented_variable_from_2_1_331() {
+    use crate::orchestrator::cli_runner::{uncompressed_replies_env, DISABLE_RESPONSE_COMPRESSION_ENV, RESPONSE_COMPRESSION_FLOOR};
+    assert_eq!(DISABLE_RESPONSE_COMPRESSION_ENV, "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION");
+    assert_eq!(RESPONSE_COMPRESSION_FLOOR, "2.1.331");
+    let on = compression_router(true, false);
+    let no_url = |_: &str| None;
+    let unset = |_: &str| false;
+    let set = vec![(DISABLE_RESPONSE_COMPRESSION_ENV, "1".to_string())];
+    for v in ["2.1.331", "2.1.340", "2.2.0", "2.1.331-beta.1"] {
+        assert_eq!(uncompressed_replies_env(&on, "corp-claude", Some(v), no_url, unset), set, "{v}");
+    }
+    // An older or unknown Claude Code gets nothing.
+    for v in [Some("2.1.330"), Some("2.0.999"), Some("not a version"), None] {
+        assert!(uncompressed_replies_env(&on, "corp-claude", v, no_url, unset).is_empty(), "{v:?}");
+    }
+    // Off by default: the same gateway with its switch off.
+    let off = compression_router(false, false);
+    assert!(uncompressed_replies_env(&off, "corp-claude", Some("2.1.331"), no_url, unset).is_empty());
+    // Only the provider that carries the model: a builtin Claude model stays
+    // on the builtin `anthropic`, whose switch is off.
+    assert!(uncompressed_replies_env(&on, "claude-sonnet-5-5", Some("2.1.331"), no_url, unset).is_empty());
+    // The user's own export is never overridden.
+    let user = |k: &str| k == DISABLE_RESPONSE_COMPRESSION_ENV;
+    assert!(uncompressed_replies_env(&on, "corp-claude", Some("2.1.331"), no_url, user).is_empty());
+}
+
+#[test]
+fn uncompressed_replies_need_a_gateway_or_a_custom_base_url() {
+    use crate::orchestrator::cli_runner::{uncompressed_replies_env, DISABLE_RESPONSE_COMPRESSION_ENV};
+    let set = vec![(DISABLE_RESPONSE_COMPRESSION_ENV, "1".to_string())];
+    let unset = |_: &str| false;
+    // The builtin `anthropic` asks only with a base URL override.
+    let builtin = compression_router(false, true);
+    let proxy = |p: &str| (p == "anthropic").then(|| "https://proxy.corp.example".to_string());
+    let blank = |_: &str| Some("  ".to_string());
+    assert!(uncompressed_replies_env(&builtin, "claude-sonnet-5-5", Some("2.1.331"), |_| None, unset).is_empty());
+    assert!(uncompressed_replies_env(&builtin, "claude-sonnet-5-5", Some("2.1.331"), blank, unset).is_empty());
+    assert_eq!(uncompressed_replies_env(&builtin, "claude-sonnet-5-5", Some("2.1.331"), proxy, unset), set);
+    // A Claude Code alias runs on the builtin too.
+    assert_eq!(uncompressed_replies_env(&builtin, "sonnet", Some("2.1.331"), proxy, unset), set);
+    // A local or OpenAI-compatible provider never asks, its switch on or not.
+    for (protocol, local) in [("openai-compatible", false), ("anthropic", true)] {
+        let mut list = compression_catalog(true, false);
+        let gw = list.iter_mut().find(|p| p.name == "corp-gateway").unwrap();
+        gw.protocol = protocol.into();
+        gw.local = local;
+        let router = crate::provider_router::ProviderRouter::from_map(list.into_iter().map(|p| (p.name.clone(), p)).collect());
+        assert!(uncompressed_replies_env(&router, "corp-claude", Some("2.1.331"), |_| None, unset).is_empty(), "{protocol} local {local}");
+    }
+}
+
+#[test]
+fn uncompressed_replies_reach_a_claude_stage_spawn_and_its_launch_line() {
+    use crate::orchestrator::cli_runner::{dialect_for_model, uncompressed_replies_label, DISABLE_RESPONSE_COMPRESSION_ENV};
+    if std::env::var_os(DISABLE_RESPONSE_COMPRESSION_ENV).is_some() {
+        return; // the runner's own export wins, by design
+    }
+    let config = crate::provider_router::TestConfigDir::new();
+    let settings = config.path().join("settings.json");
+    std::fs::write(&settings, "{}").unwrap();
+    crate::settings::test_settings_path::set(Some(settings));
+    std::fs::write(
+        config.path().join("providers.json"),
+        serde_json::to_string(&compression_catalog(true, false)).unwrap(),
+    )
+    .unwrap();
+    let spawn = |model: &str, cli: Option<&str>| -> HashMap<String, Option<String>> {
+        let mut command = tokio::process::Command::new("claude");
+        apply_stage_env(&mut command, dialect_for_model(model), model, None, false, cli, None);
+        command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect()
+    };
+    let fresh = spawn("corp-claude", Some("2.1.331"));
+    let on = Some(&Some("1".to_string()));
+    assert_eq!(fresh.get(DISABLE_RESPONSE_COMPRESSION_ENV), on, "{fresh:?}");
+    let label = uncompressed_replies_label(CliDialect::Claude, "corp-claude", Some("2.1.331"));
+    assert_eq!(label, Some("uncompressed replies"));
+    assert!(!spawn("corp-claude", Some("2.1.330")).contains_key(DISABLE_RESPONSE_COMPRESSION_ENV));
+    assert_eq!(uncompressed_replies_label(CliDialect::Claude, "corp-claude", Some("2.1.330")), None);
+    assert!(!spawn("corp-claude", None).contains_key(DISABLE_RESPONSE_COMPRESSION_ENV));
+    // The builtin `anthropic` (switch off) and a Codex stage get nothing.
+    assert!(!spawn("claude-sonnet-5-5", Some("2.1.331")).contains_key(DISABLE_RESPONSE_COMPRESSION_ENV));
+    assert!(!spawn("gpt-4o", Some("2.1.331")).contains_key(DISABLE_RESPONSE_COMPRESSION_ENV));
+    assert_eq!(uncompressed_replies_label(CliDialect::Codex, "corp-claude", Some("2.1.331")), None);
+    crate::settings::test_settings_path::set(None);
+}
+
 // ─── Codex CLI effort (`-c model_reasoning_effort`) ──────────────────────
 
 /// A writer outside a sandboxed mission.

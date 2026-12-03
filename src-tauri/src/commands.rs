@@ -122,13 +122,25 @@ pub async fn create_session(
 
 /// A Run terminal's PTY environment: the context guard's variables (isolated
 /// HISTFILE, project type, git branch) and the selected model, so CLI agents
-/// can read it. Nothing from the crew stage env — a Run terminal is the
+/// can read it. Nothing else from the crew stage env — a Run terminal is the
 /// user's own session, so Settings › Privacy › "Quiet Claude Code in crews
-/// and Routines" (#703) never reaches it.
+/// and Routines" (#703) never reaches it — except the model's provider asking
+/// for uncompressed replies (#1363), a property of the route, not of crews.
+/// The Claude Code version is the last probe's, never waited for: before one
+/// answers, the session gets no such variable.
 pub(crate) fn run_terminal_env(guard: &ContextGuard, model: &str) -> HashMap<String, String> {
+    let cli = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
+    run_terminal_env_with(guard, model, cli.as_deref())
+}
+
+/// [`run_terminal_env`] with the installed Claude Code's version given.
+pub(crate) fn run_terminal_env_with(guard: &ContextGuard, model: &str, cli_version: Option<&str>) -> HashMap<String, String> {
     let mut env = HashMap::new();
     guard.apply_env(&mut env);
     env.insert("OCTOPUSH_MODEL".into(), model.to_string());
+    for (k, v) in crate::orchestrator::cli_runner::claude_uncompressed_replies_env(model, cli_version) {
+        env.insert(k.to_string(), v);
+    }
     env
 }
 
