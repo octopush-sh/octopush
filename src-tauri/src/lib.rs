@@ -303,6 +303,7 @@ pub fn run() {
             commands::list_chat_messages,
             commands::chat_thread_digest,
             commands::cancel_chat,
+            commands::stop_subagent,
             commands::list_running_threads,
             commands::list_chat_threads,
             commands::create_chat_thread,

@@ -9,7 +9,7 @@
 // Renders in the timeline shell (outside react-markdown), so it uses design
 // tokens directly — like LiveToolCard, unlike ToolCallCard.
 import { useEffect, useMemo, useState } from "react";
-import { Bot, ScrollText } from "lucide-react";
+import { Bot, ScrollText, Square } from "lucide-react";
 import { useChatStore, isAgentToolName, type AgentMeta, type LiveTool, type ToolExecution } from "../../stores/chatStore";
 import type { ChatMessage } from "../../lib/types";
 import type { LiveEntry } from "../../lib/ipc";
@@ -183,6 +183,7 @@ export function CrewCard({ workspaceId, agents }: Props) {
   const focused = useChatStore((s) => s.crewFocusByWs[workspaceId] ?? null);
   const focusCrewAgent = useChatStore((s) => s.focusCrewAgent);
   const ensureAgentLog = useChatStore((s) => s.ensureAgentLog);
+  const stopSubagent = useChatStore((s) => s.stopSubagent);
 
   const anyRunning = agents.some((a) => a.status === "running");
   const beacon = useMemo(() => beaconCallId(agents), [agents]);
@@ -247,6 +248,7 @@ export function CrewCard({ workspaceId, agents }: Props) {
               focused={a.callId === focused}
               nowMs={nowMs}
               onOpenJournal={() => openJournal(a.callId)}
+              onStop={() => stopSubagent(workspaceId, a.callId)}
             />
           ))}
         </div>
@@ -261,14 +263,18 @@ function CrewRow({
   focused,
   nowMs,
   onOpenJournal,
+  onStop,
 }: {
   agent: CrewAgent;
   beacon: boolean;
   focused: boolean;
   nowMs: number;
   onOpenJournal: () => void;
+  onStop: () => void;
 }) {
   const [reportOpen, setReportOpen] = useState(false);
+  // Asked to stop, until the resolved row replaces the live one.
+  const [stopping, setStopping] = useState(false);
   const entries = useChatStore((s) => s.agentLogByCall[agent.callId]) as LiveEntry[] | undefined;
   // A resolved row being continued from its journal reads as running again
   // (brass dot, live activity) until the rewritten row lands.
@@ -287,13 +293,23 @@ function CrewRow({
   const last = entries && entries.length > 0 ? entries[entries.length - 1] : undefined;
   const activity = !running ? "" : last?.kind === "notice" ? last.text : lastActivity(entries ?? []);
   const tokens = agent.meta ? agent.meta.inputTokens + agent.meta.outputTokens : 0;
-  const ending = agent.meta?.stopped
-    ? "stopped"
-    : agent.meta?.closedAtCap
-      ? "turn limit"
-      : agent.meta?.blocked
-        ? "needs a decision"
-        : null;
+  // Only a fan-out's own run stops alone; a continuation is its thread's
+  // turn, which the composer's Stop ends.
+  const stoppable = agent.status === "running" && !continuing;
+  const stop = () => {
+    if (!stoppable || stopping) return;
+    setStopping(true);
+    onStop();
+  };
+  const ending = agent.meta?.stoppedByDirector
+    ? "stopped by you"
+    : agent.meta?.stopped
+      ? "stopped"
+      : agent.meta?.closedAtCap
+        ? "turn limit"
+        : agent.meta?.blocked
+          ? "needs a decision"
+          : null;
   const escalatedFrom = agent.meta?.escalatedFrom ?? null;
 
   return (
@@ -302,6 +318,15 @@ function CrewRow({
       data-status={agent.status}
       className="flex flex-col border-b border-octo-hairline last:border-b-0"
       style={focused ? { background: "var(--brass-ghost)" } : undefined}
+      // ⌘. stops this sub-agent while focus is in its row; Esc and the
+      // composer's Stop keep stopping the whole turn.
+      onKeyDown={(e) => {
+        if (e.metaKey && e.key === "." && stoppable) {
+          e.preventDefault();
+          e.stopPropagation();
+          stop();
+        }
+      }}
     >
       <div className="flex items-center gap-2.5 px-3 py-1.5">
         {/* Status dot — the beacon row pulses; every other running row holds
@@ -392,9 +417,22 @@ function CrewRow({
         </button>
         <span className="octo-tabular shrink-0 font-mono text-[9px] uppercase tracking-[0.15em] text-octo-mute">
           {tokens > 0 && `${fmtTokens(tokens)} · `}
-          {continuing ? "continuing" : agent.status === "running" ? "running" : agent.status}
+          {continuing ? "continuing" : agent.status === "running" ? (stopping ? "stopping" : "running") : agent.status}
           {shownMs != null && ` · ${formatDuration(shownMs)}`}
         </span>
+        {stoppable && (
+          <button
+            type="button"
+            data-tour="talk-crew-stop"
+            onClick={stop}
+            disabled={stopping}
+            aria-label="Stop this sub-agent"
+            title="Stop this sub-agent; the rest of the crew goes on (⌘.)"
+            className="octo-pop-in shrink-0 rounded p-0.5 text-octo-mute transition-colors duration-[180ms] hover:text-octo-rouge disabled:opacity-40 disabled:hover:text-octo-mute"
+          >
+            <Square size={10} strokeWidth={2} />
+          </button>
+        )}
         {agent.report != null && (
           <button
             type="button"

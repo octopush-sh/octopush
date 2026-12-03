@@ -42,6 +42,7 @@ describe("ShortcutsPane", () => {
       "⌘⌥A Focus the oldest waiting approval card",
       "⌘⌥P Next permission mode, with the composer focused",
       "Esc Approval card focused: deny",
+      "⌘. Crew row focused: stop that sub-agent; the rest go on",
     ]) {
       expect(rows).toContain(row);
     }

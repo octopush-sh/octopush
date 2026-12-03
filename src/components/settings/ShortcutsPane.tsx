@@ -52,6 +52,7 @@ export function ShortcutsPane() {
           <Shortcut keys="⌘⌥P" desc="Next permission mode, with the composer focused" />
           <Shortcut keys="⌘↵" desc="Approval card focused: approve (on a credentials or secret card, the safe answer)" />
           <Shortcut keys="Esc" desc="Approval card focused: deny" />
+          <Shortcut keys="⌘." desc="Crew row focused: stop that sub-agent; the rest go on" />
         </ShortcutGroup>
 
         <ShortcutGroup title="Run">
