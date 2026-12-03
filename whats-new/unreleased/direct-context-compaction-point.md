@@ -3,7 +3,7 @@ title: The stage context meter knows where Claude Code compacts
 kind: fix
 area: app
 highlight: true
-scenario: direct-running
+scenario: direct-running-1m
 steps:
   - open: mode/direct
     target: direct-focus-context

@@ -17,6 +17,10 @@ import { useUpgradeStore } from "./upgradeStore";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { pushToast } from "../components/Toasts";
 import { labelForRole } from "../lib/stageMeta";
+import { gateKey, nextStages, withGuidance, withoutGuidance, type GateComment } from "../lib/gateComments";
+import { useGateCommentsStore } from "./gateCommentsStore";
+import { useFirstBuildStore } from "./firstBuildStore";
+import { firstBuildOnItsOwn } from "../lib/firstBuild";
 
 /** One `run://context` reading as the store keeps it (#895): the tokens
  *  and window, with where Claude Code will compact the stage when that is
@@ -27,10 +31,6 @@ export interface LiveContext {
   compactAt?: number;
   compactCertain?: boolean;
 }
-import { gateKey, nextStages, withGuidance, withoutGuidance, type GateComment } from "../lib/gateComments";
-import { useGateCommentsStore } from "./gateCommentsStore";
-import { useFirstBuildStore } from "./firstBuildStore";
-import { firstBuildOnItsOwn } from "../lib/firstBuild";
 
 export const EMPTY_RUNS: Run[] = [];
 const EMPTY_ENTRIES: LiveEntry[] = [];
