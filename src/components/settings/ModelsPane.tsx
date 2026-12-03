@@ -120,6 +120,17 @@ export function ModelsPane() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reload once per connect
   }, [connectedAt]);
 
+  // A provider in the list holds a saved key (on disk, not just typed): the
+  // pane already shows it set up, so the connect rows don't offer it again.
+  const savedKey = useMemo(() => {
+    try {
+      const saved = (JSON.parse(snapshot) as { keys: Record<string, string> }).keys;
+      return providers.some((p) => !!saved[p.name]?.trim());
+    } catch {
+      return false;
+    }
+  }, [snapshot, providers]);
+
   // Resolve the selected provider, falling back to the first if the selection
   // was removed (so the detail pane is never blank while providers exist).
   const selected = useMemo(
@@ -160,6 +171,8 @@ export function ModelsPane() {
       setKeys(filteredKeys);
       setBaseUrls(filteredBaseUrls);
       setSnapshot(serialize(providers, filteredKeys, filteredBaseUrls));
+      // A key saved here connects as well: tell the connection rows.
+      void useConnectionStore.getState().detect();
     } catch (e) {
       pushToast({ level: "error", title: "Save failed", body: String(e) });
     } finally {
@@ -251,12 +264,20 @@ export function ModelsPane() {
     <>
       <PaneHeader title="Models" lead="Providers, their models and prices." />
 
-      {/* Nothing connected yet: the genesis block's connect rows, so a CLI
-          sign-in or an environment key connects here in one click too. */}
-      <Reveal open={!!connectionReport && !connected && !dirty}>
-        <div className="mb-[22px]">
-          <ConnectSection />
-        </div>
+      {/* Nothing connected and no saved key yet: the genesis block's connect
+          rows, a card under its title like every section, so a CLI sign-in or
+          an environment key connects here in one click too. */}
+      <Reveal open={!!connectionReport && !connected && !savedKey && !dirty}>
+        <section className="mb-[22px]">
+          <SectionTitle help="Nothing is connected yet. Use a CLI you're signed in to, or paste a key.">
+            Connect a model
+          </SectionTitle>
+          <SettingsCard>
+            <div className={ROW_PAD}>
+              <ConnectSection />
+            </div>
+          </SettingsCard>
+        </section>
       </Reveal>
 
       <div className={PANE_SECTIONS}>
@@ -748,6 +769,7 @@ function ConnectSection() {
       onSaveKey={(p) => void save(p)}
       checks={checks}
       busy={busy}
+      eyebrow={false}
     />
   );
 }

@@ -37,6 +37,7 @@ vi.mock("./ModelTiersSection", () => ({ ModelTiersSection: () => <div /> }));
 
 const { ModelsPane } = await import("./ModelsPane");
 const { useConnectionStore } = await import("../../stores/connectionStore");
+const { ipc } = await import("../../lib/ipc");
 
 describe("ModelsPane — brass budget", () => {
   it("renders the add actions as sans ghost buttons, and the selected provider as the raised line with no brass", async () => {
@@ -254,5 +255,47 @@ describe("ModelsPane — connect rows in the empty state (#1319)", () => {
     await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
     const panel = container.querySelector('[data-tour="connect-panel"]')!;
     expect(panel.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("puts the rows in a card under the section's title, with no label of their own", async () => {
+    useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false });
+    detect.mockResolvedValue(empty(null));
+    const { container } = render(<ModelsPane />);
+    await screen.findByRole("button", { name: "Use Claude Code" });
+    const title = screen.getByRole("heading", { name: "Connect a model" });
+    const panel = container.querySelector('[data-tour="connect-panel"]') as HTMLElement;
+    const card = panel.closest(".rounded-card") as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(title.closest("section")).toContainElement(card);
+    expect(panel.querySelector(".octo-label")).toBeNull();
+  });
+
+  describe("with a key saved for a listed provider (#1405)", () => {
+    afterEach(() => {
+      vi.mocked(ipc.getSettings).mockResolvedValue({} as never);
+    });
+
+    it("doesn't offer a key field for a provider the pane shows set up", async () => {
+      vi.mocked(ipc.getSettings).mockResolvedValue({ providerKeys: { anthropic: "sk-ant-saved" } } as never);
+      useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false });
+      detect.mockResolvedValue(empty(null));
+      const { container } = render(<ModelsPane />);
+      await screen.findByText("claude-sonnet-5-5");
+      await waitFor(() => expect(useConnectionStore.getState().report).not.toBeNull());
+      const panel = container.querySelector('[data-tour="connect-panel"]')!;
+      await waitFor(() => expect(panel.closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true"));
+    });
+
+    it("detects again once a key typed in the provider card is saved", async () => {
+      useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false });
+      detect.mockClear();
+      detect.mockResolvedValue(empty(null));
+      render(<ModelsPane />);
+      await screen.findByText("claude-sonnet-5-5");
+      await waitFor(() => expect(detect).toHaveBeenCalledTimes(1));
+      fireEvent.change(screen.getByPlaceholderText("API key"), { target: { value: "sk-ant-new" } });
+      fireEvent.click(await screen.findByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(detect).toHaveBeenCalledTimes(2));
+    });
   });
 });

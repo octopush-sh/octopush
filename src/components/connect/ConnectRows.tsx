@@ -45,6 +45,9 @@ export interface ConnectRowsProps {
   checks: Partial<Record<KeyProvider, KeyCheck>>;
   /** The host is saving: the key fields wait. */
   busy?: boolean;
+  /** Its own "Connect a model" label; off where the host titles the rows
+   *  itself (Settings › Models puts them in a card under a section title). */
+  eyebrow?: boolean;
 }
 
 /** One provider row: a single line on a hairline (36px), wrapping only for a
@@ -113,7 +116,7 @@ function RowNote({ note }: { note: Note | null }) {
   );
 }
 
-export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false }: ConnectRowsProps) {
+export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false, eyebrow = true }: ConnectRowsProps) {
   const report = useConnectionStore((s) => s.report);
   const phase = useConnectionStore((s) => s.phase);
   const pending = useConnectionStore((s) => s.pending);
@@ -404,7 +407,7 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
 
   return (
     <div data-tour="connect-panel" className="octo-fade-in">
-      <div className="octo-label leading-none">{CONNECT_EYEBROW}</div>
+      {eyebrow && <div className="octo-label leading-none">{CONNECT_EYEBROW}</div>}
       {detecting ? (
         <div role="status" className="flex h-9 items-center font-mono text-[11px] text-octo-mute">
           {DETECTING_LINE}
