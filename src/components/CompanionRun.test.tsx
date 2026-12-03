@@ -469,12 +469,16 @@ describe("CompanionRun · Changes", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const files = status([file("index.html", "new")]);
     // An agent at work: no card yet, the two links as before.
-    sessions([term("t1", "claude", "agent")], "t1");
+    sessions([term("t1", "claude", "agent", { job: "claude", jobReported: true })], "t1");
     const { rerender } = render(<CompanionRun workspaceId={WS} workspacePath="/ws" gitStatus={files} onReadDiff={vi.fn()} />);
     expect(document.querySelector('[data-tour="result-card"]')).toBeNull();
     expect(screen.getByRole("button", { name: "Read the diff" })).toBeInTheDocument();
-    // The agent CLI left the foreground: its build ended.
+    // It waits at its own prompt: a turn ended, the build didn't (#1428).
     act(() => useTerminalsStore.getState().setBusy(WS, "t1", false));
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(document.querySelector('[data-tour="result-card"]')).toBeNull();
+    // The agent CLI left the foreground: its build ended.
+    act(() => useTerminalsStore.getState().setJob(WS, "t1", null));
     await act(() => vi.advanceTimersByTimeAsync(200));
     const card = document.querySelector('[data-tour="result-card"]') as HTMLElement;
     expect(card).not.toBeNull();

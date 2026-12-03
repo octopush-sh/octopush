@@ -85,8 +85,10 @@ export interface TerminalState {
    *  when an agent has left, and the session header stays off. */
   jobReported?: boolean;
   /** When this session last ended a build (#1321): its PTY exited after it
-   *  ran, or an agent CLI in it left the foreground. Run's result card shows
-   *  from then. Absent: it hasn't. */
+   *  ran, or the agent CLI holding its foreground job left (`sessionAgent`;
+   *  #1428). An agent waiting at its own prompt has ended a turn, not the
+   *  build, so going quiet (`busy` off) never sets it. Run's result card
+   *  shows from then. Absent: it hasn't. */
   endedAt?: number;
   /** true once this session's PTY exited while it ran, until a spawn brings
    *  it back (`markRunning`): its tab's dot is the hollow ring and it reads
@@ -97,10 +99,14 @@ export interface TerminalState {
 }
 
 /** When a workspace's Run sessions last ended a build, while none of them is
- *  running an agent CLI now (a build still under way): `null` otherwise.
+ *  held by an agent CLI now (a build still under way, even while the agent
+ *  waits at its prompt): `null` otherwise. Under a daemon that doesn't report
+ *  the foreground job, an agent at work (`busy`) is all that can be seen.
  *  Pure, for Run's result card (#1321). */
 export function runBuildEndedAt(terminals: readonly TerminalState[] | undefined): number | null {
-  if (!terminals || terminals.some((t) => t.busy && t.role === "agent")) return null;
+  const underWay = (t: TerminalState) =>
+    t.jobReported ? sessionAgent(t) != null : t.busy && t.role === "agent";
+  if (!terminals || terminals.some(underWay)) return null;
   let at: number | null = null;
   for (const t of terminals) if (t.endedAt != null && (at == null || t.endedAt > at)) at = t.endedAt;
   return at;
@@ -714,8 +720,6 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
                   command: nextCommand,
                   role: nextRole,
                   agentCli: nextAgentCli,
-                  // An agent CLI left the foreground: its build ended (#1321).
-                  endedAt: !busy && t.busy && t.role === "agent" ? Date.now() : t.endedAt,
                 }
               : t,
           ),
@@ -728,10 +732,17 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
       const prev = s.terminalsByWs[workspaceId] ?? EMPTY_TERMINALS;
       const target = prev.find((t) => t.id === id);
       if (!target || target.job === job) return s;
+      // The agent CLI that held the terminal left it (back to the shell, or
+      // the next job of `claude; npm run dev`): its build ended (#1321,
+      // #1428). Waiting at its own prompt, it still holds it.
+      const was = sessionAgent(target);
+      const left = was != null && sessionAgent({ ...target, job }) !== was;
       return {
         terminalsByWs: {
           ...s.terminalsByWs,
-          [workspaceId]: prev.map((t) => (t.id === id ? { ...t, job } : t)),
+          [workspaceId]: prev.map((t) =>
+            t.id === id ? { ...t, job, endedAt: left ? Date.now() : t.endedAt } : t,
+          ),
         },
       };
     }),

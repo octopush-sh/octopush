@@ -1040,16 +1040,52 @@ describe("a Run session ending a build", () => {
 
   it("is marked when an agent CLI leaves the foreground, and not while it works", () => {
     seed();
+    const s = useTerminalsStore.getState;
+    s().setJobReported(ws, "t1", true);
+    s().setJobReported(ws, "t2", true);
     expect(ended()).toBeNull();
-    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    s().setJob(ws, "t1", "claude");
+    s().setBusy(ws, "t1", true, "claude");
     expect(ended()).toBeNull();
-    useTerminalsStore.getState().setBusy(ws, "t1", false);
+    s().setJob(ws, "t1", null);
+    s().setBusy(ws, "t1", false);
     const at = ended();
     expect(at).not.toBeNull();
     // Another agent at work hides it again; a dev server doesn't.
-    useTerminalsStore.getState().setBusy(ws, "t2", true, "npm run dev");
+    s().setJob(ws, "t2", "npm run dev");
+    s().setBusy(ws, "t2", true, "npm run dev");
     expect(ended()).toBe(at);
-    useTerminalsStore.getState().setBusy(ws, "t1", true, "claude");
+    s().setJob(ws, "t1", "claude");
+    expect(ended()).toBeNull();
+  });
+
+  it("is not marked while an agent waits at its own prompt: a turn ended, not the build (#1428)", () => {
+    seed();
+    const s = useTerminalsStore.getState;
+    s().setJobReported(ws, "t1", true);
+    s().setJob(ws, "t1", "claude");
+    s().setBusy(ws, "t1", true, "claude");
+    // The agent stops writing at its prompt: the daemon reports it idle, but
+    // it still holds the terminal.
+    s().setBusy(ws, "t1", false);
+    expect(s().getTerminals(ws)[0].endedAt).toBeUndefined();
+    expect(ended()).toBeNull();
+    // It leaves for the next job of `claude; npm run dev`: the build ended.
+    s().setJob(ws, "t1", "npm run dev");
+    expect(ended()).not.toBeNull();
+  });
+
+  it("is marked only by an exit under a daemon that doesn't report the foreground job", () => {
+    seed();
+    const s = useTerminalsStore.getState;
+    s().setBusy(ws, "t1", true, "claude");
+    expect(ended()).toBeNull();
+    s().setBusy(ws, "t1", false);
+    expect(ended()).toBeNull();
+    s().markRunning(ws, "t1", false);
+    expect(ended()).not.toBeNull();
+    // An agent at work in another session still hides it.
+    s().setBusy(ws, "t2", true, "codex");
     expect(ended()).toBeNull();
   });
 
