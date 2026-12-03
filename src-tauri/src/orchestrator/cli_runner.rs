@@ -240,14 +240,32 @@ pub(crate) fn catalog_context_window(model: &str) -> Option<u64> {
 /// Folds a Claude stage's stream into its latest context reading. The CLI
 /// sends one `assistant` event per content block, each repeating its
 /// message's usage, so a reading is handed on only when it CHANGED: at most
-/// one per message, never a DB write per block.
+/// one per message, never a DB write per block. A stage's watch
+/// ([`Self::for_stage`]) also knows what its compaction point depends on
+/// besides the window (#1422), and [`Self::reading`] hands each reading on
+/// with that point.
 #[derive(Default, Debug)]
 pub(crate) struct ContextWatch {
     last: Option<(u64, Option<u64>)>,
     windows: std::collections::HashMap<String, Option<u64>>,
+    /// A reading clearly passed the stage's compaction point this attempt
+    /// (#1422): the point is not sent again ([`Self::compaction_point`]).
+    past_point: bool,
+    /// The stage's Claude Code version (`None`: unknown).
+    version: Option<String>,
+    /// The user's own auto-compact variables, as the stage's CLI sees them.
+    user: UserCompaction,
 }
 
 impl ContextWatch {
+    /// The watch for one attempt of a Claude stage on Claude Code `version`,
+    /// with the user's own auto-compact variables read the way its CLI
+    /// process will see them ([`UserCompaction::from_env`] through
+    /// [`stage_env_value`]).
+    pub(crate) fn for_stage(version: Option<String>) -> Self {
+        Self { version, user: UserCompaction::from_env(stage_env_value), ..Self::default() }
+    }
+
     /// Feed one stream event. `window_model` is the model whose window the
     /// stage has — its configured model (a `[1m]` id included), or the one
     /// Claude Code ran it on instead — never the message's `message.model`,
@@ -269,6 +287,301 @@ impl ContextWatch {
         self.last = Some(reading);
         Some(reading)
     }
+
+    /// [`Self::observe`], with where Claude Code will compact the stage
+    /// (#1422): [`claude_compaction_point`] for `window_model`, this watch's
+    /// version and the user's variables, dropped once a reading passed it
+    /// ([`Self::compaction_point`]). What the stream fold emits.
+    pub(crate) fn reading(
+        &mut self,
+        v: &Value,
+        window_model: &str,
+        window_of: impl FnOnce(&str) -> Option<u64>,
+    ) -> Option<ContextReading> {
+        let (tokens, window) = self.observe(v, window_model, window_of)?;
+        let point = claude_compaction_point(self.version.as_deref(), window, window_model, &self.user);
+        Some((tokens, window, self.compaction_point(tokens, point)))
+    }
+
+    /// Feed one stream event: true when it is the stage's own
+    /// `compact_boundary` ([`is_stage_compact_boundary`]). The last reading
+    /// is then forgotten, so the first one after the compaction is handed
+    /// on even if it repeats it (#1422).
+    pub(crate) fn compacted(&mut self, v: &Value) -> bool {
+        if !is_stage_compact_boundary(v) {
+            return false;
+        }
+        self.last = None;
+        true
+    }
+
+    /// The compaction point to send with a reading of `tokens` (#1422):
+    /// `point` ([`claude_compaction_point`]) until a reading clearly passes
+    /// it — above [`PAST_POINT_PERCENT`] of it, which only a stage that did
+    /// not compact there reaches, since a compaction starts the reading over
+    /// — then none for the rest of the attempt. Such a session compacts
+    /// later than the point said: it is not in the rollout yet, the user's
+    /// own `/autocompact` or settings chose another window, it resumed a
+    /// conversation already past the point, or Claude Code raised its window
+    /// (2.1.335: "Fixed the context usage indicator showing full after a
+    /// session went back from the 400K auto-compact window to 1M").
+    pub(crate) fn compaction_point(&mut self, tokens: u64, point: Option<(u64, Certainty)>) -> Option<(u64, Certainty)> {
+        if self.past_point {
+            return None;
+        }
+        let (at, _) = point?;
+        if tokens.saturating_mul(100) > at.saturating_mul(PAST_POINT_PERCENT) {
+            self.past_point = true;
+            return None;
+        }
+        point
+    }
+}
+
+/// What [`ContextWatch::reading`] hands on: the tokens, the window (`None`:
+/// unknown) and where Claude Code will compact the stage (`None`: the
+/// window's end).
+pub(crate) type ContextReading = (u64, Option<u64>, Option<(u64, Certainty)>);
+
+/// How far a reading must be past its compaction point, in percent of the
+/// point, before [`ContextWatch::compaction_point`] stops sending it: Claude
+/// Code compacts "near" the point, so a reading just over it proves nothing
+/// yet.
+pub const PAST_POINT_PERCENT: u64 = 110;
+
+/// Whether a stream event is Claude Code compacting the stage's own
+/// conversation: a `system` event with subtype `compact_boundary` (the
+/// marker `transcripts` also reads) that no sub-agent sent — a sub-agent's
+/// context is its own, not the stage's.
+pub(crate) fn is_stage_compact_boundary(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str) == Some("system")
+        && v.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        && v.get("parent_tool_use_id").is_none_or(Value::is_null)
+}
+
+// ─── Where Claude Code compacts (#1422) ──────────────────────────────────
+//
+// Sources, checked 2026-12-03:
+// - the changelog, <https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>;
+// - the environment variable reference, <https://code.claude.com/docs/en/env-vars>;
+// - model configuration, <https://code.claude.com/docs/en/model-config>
+//   ("Set the auto-compact window", "Default auto-compact thresholds",
+//   "Compaction near 400K on a 1M model").
+
+/// The first Claude Code that compacts a 1M session well before the window
+/// fills. 2.1.334: "Changed auto-compact's per-model auto setting to near
+/// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
+/// now with third-party providers or telemetry off); see `/autocompact`"
+/// (<https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>).
+pub const CLAUDE_AUTO_COMPACT_400K_FLOOR: &str = "2.1.334";
+/// Where that release compacts a 1M session: "near 400K".
+pub const AUTO_COMPACT_POINT_1M: u64 = 400_000;
+
+/// Whether `model` is one of the "current models with a native 1M window"
+/// that Claude Code's `auto` setting compacts near 400K: "These models
+/// include the Fable models, Sonnet 5 and later, Haiku 5.5, and Opus 4.7 and
+/// later" (<https://code.claude.com/docs/en/model-config>, "Default
+/// auto-compact thresholds", checked 2026-12-03). Opus 4.6 and Sonnet 4.6
+/// are not: they reach 1M only through `[1m]` and "compact at the 200K
+/// boundary" without it, so a `[1m]` suffix never makes a model native.
+/// Decided on the normalized id ([`crate::token_engine::normalize_model_id`]:
+/// no `[1m]`, date, Bedrock version or provider prefix), which must read
+/// `claude-<family>-<major>[-<minor>]`; anything else (an alias such as
+/// `sonnet`, which a provider or the user's `ANTHROPIC_DEFAULT_*_MODEL` can
+/// point at an older model; `claude-sonnet-latest`; an older
+/// `claude-3-5-sonnet` id) is not. Pure.
+pub(crate) fn is_native_1m_claude(model: &str) -> bool {
+    let id = crate::token_engine::normalize_model_id(&model.trim().to_ascii_lowercase());
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return false;
+    };
+    let number = |p: &str| -> Option<u32> {
+        if (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse().ok()
+        } else {
+            None
+        }
+    };
+    let mut parts = rest.split('-');
+    let family = parts.next().unwrap_or_default();
+    let Some(major) = parts.next().and_then(number) else {
+        return false;
+    };
+    let minor = match parts.next() {
+        None => 0,
+        Some(p) => match number(p) {
+            Some(n) => n,
+            None => return false,
+        },
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    match family {
+        "fable" => true,
+        "sonnet" => major >= 5,
+        "haiku" => (major, minor) == (5, 5),
+        "opus" => (major, minor) >= (4, 7),
+        _ => false,
+    }
+}
+
+/// The user's own auto-compact window. The environment variable reference
+/// (<https://code.claude.com/docs/en/env-vars>, checked 2026-12-03): "Set
+/// the auto-compact window, which is how full the context gets before
+/// compaction, to a token count of `100000` or more". Model configuration
+/// (<https://code.claude.com/docs/en/model-config>, "Set the auto-compact
+/// window", checked 2026-12-03): it "takes precedence over the command, the
+/// flag, and the `autoCompactWindow` setting", and "Claude Code caps it at
+/// the model's context window".
+pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/// The first Claude Code that reads [`AUTO_COMPACT_WINDOW_ENV`] as
+/// documented today. 2.1.304: "Fixed `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200k`
+/// silently setting a 100K window: the variable now accepts `k` and `M`
+/// suffixes like `--autocompact`, and warns when a value is out of range or
+/// ignored"
+/// (<https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md>).
+pub const AUTO_COMPACT_WINDOW_FLOOR: &str = "2.1.304";
+/// The smallest auto-compact window: a smaller value "reads as <N> tokens,
+/// so Claude Code treats it as the 100k minimum"
+/// (<https://code.claude.com/docs/en/model-config>, "Values and warnings for
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`", checked 2026-12-03).
+const AUTO_COMPACT_WINDOW_MIN: u64 = 100_000;
+/// The user's own on/off variables that leave no compaction point to claim,
+/// from the environment variable reference
+/// (<https://code.claude.com/docs/en/env-vars>, checked 2026-12-03):
+/// `DISABLE_COMPACT` ("Set to `1` to disable all compaction"),
+/// `DISABLE_AUTO_COMPACT` ("Set to `1` to disable automatic compaction") and
+/// [`DISABLE_1M_CONTEXT_ENV`] ("Set to `1` to turn off 1M context window
+/// support … holds models that run with the 1M window by default to a 200K
+/// window"). Each counts only when on ([`env_switch_on`]).
+pub const COMPACTION_SWITCH_ENVS: [&str; 3] = ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT", DISABLE_1M_CONTEXT_ENV];
+/// The user's own trigger percentage, which also leaves no point to claim:
+/// "Set the percentage (1-100) of the auto-compact window at which
+/// auto-compaction triggers … On native 1M models outside cloud sessions, it
+/// makes the default window 1M" (<https://code.claude.com/docs/en/env-vars>,
+/// checked 2026-12-03). Any value counts.
+pub const AUTOCOMPACT_PCT_ENV: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
+
+/// Whether an on/off variable's value turns it on: set, not empty, and not
+/// `0` or `false` (any case). The reference documents `0` and `false` as off
+/// for "most on/off variables" (its `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
+/// entry, the exception: "Setting it to `0` or `false` still disables this
+/// traffic, unlike most on/off variables";
+/// <https://code.claude.com/docs/en/env-vars>, checked 2026-12-03). Any other
+/// value counts as on, so the app never claims a point Claude Code may have
+/// turned off. Pure.
+pub(crate) fn env_switch_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("0") && !v.eq_ignore_ascii_case("false"))
+}
+
+/// The user's own settings in a stage's environment that bear on where
+/// Claude Code compacts it (#1422). Settings files (`/autocompact`, the
+/// one-time 400K prompt's answer, `autoCompactWindow`, a settings `env`
+/// block) are not visible here: that is why Claude Code's own `auto` point
+/// is never more than [`Certainty::Likely`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UserCompaction {
+    /// [`AUTO_COMPACT_WINDOW_ENV`], as set.
+    pub window: Option<String>,
+    /// One of [`COMPACTION_SWITCH_ENVS`] is on, or [`AUTOCOMPACT_PCT_ENV`]
+    /// is set: no point to claim.
+    pub off: bool,
+}
+
+impl UserCompaction {
+    /// Read through `get`: [`stage_env_value`] for a stage, the way its CLI
+    /// process will see the variables. An empty value counts as unset.
+    pub(crate) fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let set = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+        let switched = COMPACTION_SWITCH_ENVS.iter().any(|&k| env_switch_on(get(k).as_deref()));
+        Self { window: set(AUTO_COMPACT_WINDOW_ENV), off: switched || set(AUTOCOMPACT_PCT_ENV).is_some() }
+    }
+}
+
+/// The window a [`AUTO_COMPACT_WINDOW_ENV`] value sets on Claude Code
+/// `version`: a token count, or one with the `k` or `M` suffix the docs
+/// name, raised to [`AUTO_COMPACT_WINDOW_MIN`]. `None` when the app can't be
+/// sure how Claude Code reads it: a version below
+/// [`AUTO_COMPACT_WINDOW_FLOOR`] or unknown, zero, a fraction, or any other
+/// form. Pure.
+pub(crate) fn user_compact_window(raw: &str, version: Option<&str>) -> Option<u64> {
+    if !version.is_some_and(|v| crate::agent_adapter::version_at_least(v, AUTO_COMPACT_WINDOW_FLOOR)) {
+        return None;
+    }
+    let raw = raw.trim();
+    let (digits, scale) = if let Some(d) = raw.strip_suffix('k') {
+        (d, 1_000)
+    } else if let Some(d) = raw.strip_suffix('M') {
+        (d, 1_000_000)
+    } else {
+        (raw, 1)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let tokens = digits.parse::<u64>().ok()?.checked_mul(scale)?;
+    (tokens > 0).then_some(tokens.max(AUTO_COMPACT_WINDOW_MIN))
+}
+
+/// How sure the app is that a stage compacts at [`claude_compaction_point`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certainty {
+    /// The user's own [`AUTO_COMPACT_WINDOW_ENV`], which takes precedence
+    /// over every other way to set the window.
+    Certain,
+    /// Claude Code's own `auto` setting: it is rolling out, and the user's
+    /// settings files, which the app can't see, can choose another window.
+    Likely,
+}
+
+/// Where Claude Code will compact a stage on `model` (the model whose window
+/// the stage has), when that is not the window's end (`model_window`, the
+/// meter's; unknown: `None`). In order:
+/// - the user turned compaction off or 1M context off, or set a trigger
+///   percentage ([`UserCompaction::off`]): `None`;
+/// - the user's own [`AUTO_COMPACT_WINDOW_ENV`]: that window
+///   ([`user_compact_window`]), `Certain`, on any model, since it takes
+///   precedence over every other setting; `None` when the app can't read it
+///   or it is not short of the window;
+/// - a model Claude Code doesn't recognize ([`is_gateway_model`]): `None`.
+///   Claude Code "assumes 1M; use `/autocompact` to compact earlier"
+///   (2.1.323, [`DISABLE_1M_CONTEXT_ENV`]), and such a session compacts "at
+///   the context window Claude Code assumes for the ID"
+///   (<https://code.claude.com/docs/en/model-config>, "Default auto-compact
+///   thresholds", checked 2026-12-03);
+/// - a model without a native 1M window ([`is_native_1m_claude`]), a
+///   `[1m]` id of an older model included: `None`;
+/// - otherwise, on Claude Code [`CLAUDE_AUTO_COMPACT_400K_FLOOR`] or newer
+///   with a window of at least 1M: near [`AUTO_COMPACT_POINT_1M`], `Likely`
+///   (the rollout, and settings files the app can't see), Quiet Claude Code
+///   or not;
+/// - an older or unknown version, or a window below 1M: `None`.
+///
+/// A stage can still run past the point (the user's `/autocompact` or
+/// settings files, a resumed conversation already past it):
+/// [`ContextWatch::compaction_point`] then drops it. Pure (the built-in
+/// catalog [`is_gateway_model`] reads is static).
+pub(crate) fn claude_compaction_point(
+    version: Option<&str>,
+    model_window: Option<u64>,
+    model: &str,
+    user: &UserCompaction,
+) -> Option<(u64, Certainty)> {
+    let window = model_window?;
+    if user.off {
+        return None;
+    }
+    if let Some(raw) = user.window.as_deref() {
+        return user_compact_window(raw, version).filter(|w| *w < window).map(|w| (w, Certainty::Certain));
+    }
+    if is_gateway_model(model) || !is_native_1m_claude(model) {
+        return None;
+    }
+    if !crate::agent_adapter::version_at_least(version?, CLAUDE_AUTO_COMPACT_400K_FLOOR) || window < ONE_M_CONTEXT {
+        return None;
+    }
+    Some((AUTO_COMPACT_POINT_1M, Certainty::Likely))
 }
 
 // ─── Claude plan windows (`rate_limit_event`) ────────────────────────────
@@ -4225,7 +4538,10 @@ impl CliRunner {
         // The stage's latest context reading, handed to `PersistingSink` once
         // per message (#895). Claude only: Codex's stream has no per-message
         // prompt size, so its meter stays hidden.
-        let mut context_watch = ContextWatch::default();
+        // It also knows what the stage's compaction point (#1422) depends on
+        // besides the window: the CLI's version and the user's own
+        // auto-compact variables, as the CLI process sees them.
+        let mut context_watch = ContextWatch::for_stage(cli_version.as_ref().and_then(|v| v.version.clone()));
         // A resumed Claude stage: did `--resume` come back on an empty
         // conversation? Set once, then the select below stops the attempt.
         let mut resume_watch = stage
@@ -4259,8 +4575,16 @@ impl CliRunner {
                 // The window follows the stage's configured model (its `[1m]`
                 // suffix included), or the model Claude Code ran it on instead.
                 let window_model = ran_in_loop.lock().clone().unwrap_or_else(|| stage.agent_model.clone());
-                if let Some((tokens, window)) = context_watch.observe(value, &window_model, catalog_context_window) {
-                    emitter.context(tokens, window);
+                // Claude Code compacted the stage: its reading starts over
+                // (the journal says so through `entries_from_stream_event`).
+                if context_watch.compacted(value) {
+                    emitter.context_cleared();
+                }
+                // The point rides with the reading, and is dropped once a
+                // reading clearly passes it, so the row (`get_run`) and
+                // `run://context` stop claiming it alike.
+                if let Some((tokens, window, point)) = context_watch.reading(value, &window_model, catalog_context_window) {
+                    emitter.context_at(tokens, window, point);
                 }
                 if retry_throttle.allow(value, std::time::Instant::now()) {
                     for entry in crate::orchestrator::live::entries_from_stream_event(value) {

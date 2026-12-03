@@ -547,6 +547,13 @@ pub fn version_below(version: &str, floor: &str) -> bool {
     }
 }
 
+/// `version` is `floor` or newer. Unlike `!version_below`, an unparseable
+/// version is never at a floor: a caller that claims a newer CLI's
+/// behaviour needs to know the version.
+pub fn version_at_least(version: &str, floor: &str) -> bool {
+    matches!((version_key(version), version_key(floor)), (Some(v), Some(f)) if v >= f)
+}
+
 /// The installed CLI's version, probed with the same login-shell PATH and
 /// environment the CLI stages run with, then cached until the Readiness card
 /// re-probes ([`forget_claude_cli_version`]).

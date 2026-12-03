@@ -128,6 +128,40 @@ describe("the running card's percentage reading (#895)", () => {
   });
 });
 
+describe("stageContextReading with a compaction point (#1422)", () => {
+  const read = (used: number, certain = true) =>
+    stageContextReading({ contextTokens: used, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: certain })!;
+
+  it("tones against where Claude Code compacts, not the 1M window", () => {
+    expect(read(319_999).tone).toBe("ok");
+    expect(read(320_000).tone).toBe("warning");
+    expect(read(379_999).tone).toBe("warning");
+    expect(read(380_000).tone).toBe("rouge");
+    // The share stays the window's.
+    expect(read(380_000).cardLabel).toBe("ctx 38%");
+    expect(read(380_000).label).toBe("ctx 380k / 1M");
+  });
+
+  it("says where it compacts, certainly or likely, in the note and the tooltips", () => {
+    expect(read(100_000).compactNote).toBe("compacts near 400k");
+    expect(read(100_000, false).compactNote).toBe("may compact near 400k");
+    expect(read(100_000).cardTitle).toBe("Context: 100k of 1M tokens; Claude Code compacts near 400k");
+    expect(read(100_000, false).title).toBe(
+      "Context: 100,000 of 1,000,000 tokens (10%), the prompt of the stage's latest message; Claude Code may compact near 400k",
+    );
+  });
+
+  it("ignores a point at or past the window's end, or none", () => {
+    const at = (compactAt: number | null) =>
+      stageContextReading({ contextTokens: 170_000, contextWindow: 200_000, compactAt, compactCertain: true })!;
+    expect(at(400_000).compactNote).toBeNull();
+    expect(at(400_000).tone).toBe("warning");
+    expect(at(200_000).compactNote).toBeNull();
+    expect(at(null).compactNote).toBeNull();
+    expect(stageContextReading({ contextTokens: 142_000, contextWindow: 200_000 })!.compactNote).toBeNull();
+  });
+});
+
 describe("subjectShedsContext (#895)", () => {
   it("keeps the card reading beside position, the short model name and the pill", () => {
     // 2 · opus-5-5 · ctx 71% · CLI needs 25ch of the card's 30.
@@ -152,5 +186,12 @@ describe("currentContext (#895)", () => {
     expect(currentContext(row, undefined)).toBe(row);
     expect(currentContext(row, { contextTokens: 150_000, contextWindow: 200_000 }).contextTokens).toBe(150_000);
     expect(currentContext(row, { contextTokens: null, contextWindow: null }).contextTokens).toBeNull();
+  });
+
+  it("carries the live reading's compaction point (#1422)", () => {
+    const row = { contextTokens: 120_000, contextWindow: 1_000_000 };
+    const live = { contextTokens: 150_000, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: false };
+    expect(currentContext(row, live).compactAt).toBe(400_000);
+    expect(currentContext(row, live).compactCertain).toBe(false);
   });
 });

@@ -8467,6 +8467,92 @@ mod orchestrator_tests {
         assert!(relayed[0]["contextTokens"].is_null(), "{relayed:?}");
     }
 
+    /// #1422: where Claude Code will compact a stage rides with its context
+    /// reading — on the row, to the app, and relayed for a detached run — and
+    /// a compaction clears the reading (row and app) while the point stays.
+    #[tokio::test]
+    async fn a_stage_compaction_point_rides_with_its_reading_and_a_compaction_clears_it() {
+        use crate::orchestrator::cli_runner::Certainty;
+        use crate::orchestrator::live::{LiveEmitter, RUN_CONTEXT_EVENT};
+        use crate::orchestrator::persist::PersistingSink;
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("PCMP", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5[1m]", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stage_id = db.lock().list_run_stages(&run_id).unwrap()[0].id.clone();
+        db.lock().set_run_stage_status(&stage_id, "running").unwrap();
+        db.lock().set_run_status(&run_id, "running", false).unwrap();
+
+        let app = Arc::new(PayloadSink::default());
+        let in_process = PersistingSink::new(app.clone(), Arc::clone(&db));
+        let emitter = LiveEmitter::new(&in_process, &run_id, &stage_id);
+        emitter.context_at(250_000, Some(1_000_000), Some((400_000, Certainty::Likely)));
+        assert_eq!(db.lock().stage_compact_points(&run_id).unwrap().get(&stage_id), Some(&(400_000, false)));
+        let fwd = app.take(RUN_CONTEXT_EVENT);
+        assert_eq!(fwd[0]["compactAt"], 400_000);
+        assert_eq!(fwd[0]["compactCertain"], false);
+        emitter.context_at(260_000, Some(1_000_000), Some((400_000, Certainty::Certain)));
+        assert_eq!(db.lock().stage_compact_points(&run_id).unwrap().get(&stage_id), Some(&(400_000, true)));
+        app.take(RUN_CONTEXT_EVENT);
+        // A plain reading says it compacts at the window's end.
+        emitter.context(1_000, Some(200_000));
+        assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
+        assert!(app.take(RUN_CONTEXT_EVENT)[0]["compactAt"].is_null());
+        emitter.context_at(390_000, Some(1_000_000), Some((400_000, Certainty::Certain)));
+        app.take(RUN_CONTEXT_EVENT);
+
+        // Detached: the bridge relays the point with the reading.
+        assert!(db.lock().reserve_worker_lease(&run_id, "w1").unwrap());
+        assert!(db.lock().confirm_worker_lease(&run_id, "w1", std::process::id() as i64).unwrap());
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            app.clone(),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        );
+        orch.prime_detached_watch(&run_id);
+        let worker = PersistingSink::new(Arc::new(PayloadSink::default()), Arc::clone(&db));
+        LiveEmitter::new(&worker, &run_id, &stage_id).context_at(395_000, Some(1_000_000), Some((400_000, Certainty::Certain)));
+        orch.bridge_tick().unwrap();
+        let relayed = app.take(RUN_CONTEXT_EVENT);
+        assert_eq!(relayed.len(), 1, "{relayed:?}");
+        assert_eq!(relayed[0]["contextTokens"], 395_000);
+        assert_eq!(relayed[0]["compactAt"], 400_000);
+        assert_eq!(relayed[0]["compactCertain"], true);
+
+        // Claude Code compacts: the reading is gone from the row and the app
+        // is told; the point stays for the next reading.
+        LiveEmitter::new(&worker, &run_id, &stage_id).context_cleared();
+        assert!(db.lock().stage_contexts(&run_id).unwrap().is_empty());
+        assert_eq!(db.lock().stage_compact_points(&run_id).unwrap().get(&stage_id), Some(&(400_000, true)));
+        orch.bridge_tick().unwrap();
+        let relayed = app.take(RUN_CONTEXT_EVENT);
+        assert_eq!(relayed.len(), 1, "{relayed:?}");
+        assert!(relayed[0]["contextTokens"].is_null());
+
+        // A reading clearly past the point comes without it
+        // (`ContextWatch::compaction_point`): the row forgets the point, so
+        // `get_run` (`stage_compact_points`) and the relayed `run://context`
+        // stop claiming it alike.
+        LiveEmitter::new(&worker, &run_id, &stage_id).context_at(450_000, Some(1_000_000), None);
+        assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
+        assert_eq!(db.lock().stage_contexts(&run_id).unwrap().get(&stage_id), Some(&(450_000, Some(1_000_000))));
+        orch.bridge_tick().unwrap();
+        let relayed = app.take(RUN_CONTEXT_EVENT);
+        assert_eq!(relayed.len(), 1, "{relayed:?}");
+        assert_eq!(relayed[0]["contextTokens"], 450_000);
+        assert!(relayed[0]["compactAt"].is_null(), "{relayed:?}");
+        assert!(relayed[0]["compactCertain"].is_null(), "{relayed:?}");
+        emitter.context_at(460_000, Some(1_000_000), None);
+        assert!(app.take(RUN_CONTEXT_EVENT)[0]["compactAt"].is_null(), "in process too");
+        assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
+
+        // A restart forgets the point with the reading.
+        emitter.context_at(390_000, Some(1_000_000), Some((400_000, Certainty::Certain)));
+        app.take(RUN_CONTEXT_EVENT);
+        db.lock().set_run_stage_status(&stage_id, "running").unwrap();
+        assert!(db.lock().stage_compact_points(&run_id).unwrap().is_empty());
+    }
+
     /// #895: a stage (re)start forgets the last attempt's reading on the row
     /// AND tells the app so (a cleared `run://context`), so an in-process
     /// run's newest reading is never the previous attempt's.

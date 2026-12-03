@@ -14,7 +14,7 @@ const { RUN, RUN_STAGES } = DEFAULT_FIXTURES;
 const STARTED = new Date(Date.now() - 6 * 60_000).toISOString();
 const PLAN_DONE = new Date(Date.now() - 4 * 60_000).toISOString();
 
-const LIVE_RUN: Run = {
+export const LIVE_RUN: Run = {
   ...RUN,
   id: "run-live",
   task: "Show how full a running stage's context is",
@@ -27,7 +27,7 @@ const LIVE_RUN: Run = {
 
 const CURRENT = 1;
 
-const LIVE_STAGES: RunStage[] = RUN_STAGES.map((s, i) => ({
+export const LIVE_STAGES: RunStage[] = RUN_STAGES.map((s, i) => ({
   ...s,
   id: `rs-live-${i}`,
   runId: LIVE_RUN.id,

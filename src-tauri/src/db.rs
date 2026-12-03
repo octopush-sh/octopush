@@ -962,6 +962,14 @@ impl Db {
         // Codex/API stages, and (window) when the catalog doesn't list the model.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN context_tokens INTEGER")?;
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN context_window INTEGER")?;
+        // #1422: where Claude Code will compact the stage, when that is not
+        // the window's end (`cli_runner::claude_compaction_point`), and 1
+        // when that is certain rather than likely. NULL otherwise.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN context_compact_at INTEGER")?;
+        add_column_if_missing(
+            &self.conn,
+            "ALTER TABLE run_stages ADD COLUMN context_compact_certain INTEGER NOT NULL DEFAULT 0",
+        )?;
         // #1025: the context reading a Resume (or an answered block) found on
         // the stage before its reset forgot it — a resumed Claude run whose
         // first reply reads far less came back on an empty conversation.
@@ -8152,11 +8160,49 @@ impl Db {
     /// model that answered it (`None` when the catalog doesn't know it).
     /// Written by `PersistingSink`, at most once per message.
     pub fn set_run_stage_context(&self, stage_id: &str, tokens: i64, window: Option<i64>) -> AppResult<()> {
+        self.set_run_stage_context_at(stage_id, tokens, window, None)
+    }
+
+    /// [`Self::set_run_stage_context`] with where Claude Code will compact
+    /// the stage (#1422): `(tokens, certain)`, `None` when it compacts at
+    /// the window's end.
+    pub fn set_run_stage_context_at(
+        &self,
+        stage_id: &str,
+        tokens: i64,
+        window: Option<i64>,
+        compact: Option<(i64, bool)>,
+    ) -> AppResult<()> {
         self.conn.execute(
-            "UPDATE run_stages SET context_tokens = ?2, context_window = ?3 WHERE id = ?1",
-            params![stage_id, tokens, window],
+            "UPDATE run_stages SET context_tokens = ?2, context_window = ?3,
+                context_compact_at = ?4, context_compact_certain = ?5
+             WHERE id = ?1",
+            params![stage_id, tokens, window, compact.map(|c| c.0), compact.is_some_and(|c| c.1)],
         )?;
         Ok(())
+    }
+
+    /// Forget a stage's context reading: Claude Code compacted it (#1422),
+    /// and the next message brings the new one. Its compaction point stays.
+    pub fn clear_run_stage_context(&self, stage_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET context_tokens = NULL, context_window = NULL WHERE id = ?1",
+            params![stage_id],
+        )?;
+        Ok(())
+    }
+
+    /// The run's stages with a compaction point (#1422): stage id →
+    /// (where Claude Code will compact, whether that is certain).
+    pub fn stage_compact_points(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, (i64, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, context_compact_at, context_compact_certain FROM run_stages
+             WHERE run_id = ?1 AND context_compact_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)? != 0)))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
     /// The run's stages with a context reading: stage id → (tokens, window).
@@ -8212,6 +8258,7 @@ impl Db {
                 started_at = COALESCE(started_at, CASE WHEN ?2 = 'running' THEN ?3 ELSE started_at END),
                 context_tokens = CASE WHEN ?2 = 'running' THEN NULL ELSE context_tokens END,
                 context_window = CASE WHEN ?2 = 'running' THEN NULL ELSE context_window END,
+                context_compact_at = CASE WHEN ?2 = 'running' THEN NULL ELSE context_compact_at END,
                 attempt_usage_unreported = CASE WHEN ?2 = 'running' THEN 0 ELSE attempt_usage_unreported END,
                 inference_geo = CASE WHEN ?2 = 'running' THEN NULL ELSE inference_geo END
              WHERE id = ?1",
@@ -8664,7 +8711,7 @@ impl Db {
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
                  blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0,
-                 context_tokens = NULL, context_window = NULL,
+                 context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2
              WHERE id = ?1",
             params![stage_id, feedback],

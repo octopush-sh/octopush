@@ -65,6 +65,20 @@ impl<'a> LiveEmitter<'a> {
     /// (`None`: unknown, the meter stays hidden). Not a journal entry —
     /// `PersistingSink` keeps it on the stage row (#895).
     pub fn context(&self, tokens: u64, window: Option<u64>) {
+        self.context_at(tokens, window, None);
+    }
+    /// [`Self::context`] with where Claude Code will compact the stage
+    /// (`cli_runner::claude_compaction_point`, #1422): `compactAt` and
+    /// whether that is certain (`compactCertain`), both null when it
+    /// compacts at the window's end or the stage already ran clearly past
+    /// the point (`cli_runner::ContextWatch::compaction_point`).
+    pub fn context_at(
+        &self,
+        tokens: u64,
+        window: Option<u64>,
+        compact: Option<(u64, crate::orchestrator::cli_runner::Certainty)>,
+    ) {
+        use crate::orchestrator::cli_runner::Certainty;
         self.events.emit(
             RUN_CONTEXT_EVENT,
             json!({
@@ -72,7 +86,18 @@ impl<'a> LiveEmitter<'a> {
                 "stageId": self.stage_id,
                 "contextTokens": tokens,
                 "contextWindow": window,
+                "compactAt": compact.map(|c| c.0),
+                "compactCertain": compact.map(|c| c.1 == Certainty::Certain),
             }),
+        );
+    }
+    /// The stage's reading is gone: Claude Code compacted its context
+    /// (#1422). `PersistingSink` clears it on the stage row; the meter
+    /// returns with the next message's reading.
+    pub fn context_cleared(&self) {
+        self.events.emit(
+            RUN_CONTEXT_EVENT,
+            json!({ "runId": self.run_id, "stageId": self.stage_id, "contextTokens": null, "contextWindow": null }),
         );
     }
     /// When the claude.ai sign-in ends (a `result` event's
@@ -250,11 +275,16 @@ impl RetryThrottle {
 /// The journal line after a stage's `AskUserQuestion` tool call.
 pub const ASK_USER_QUESTION_REFUSED: &str = "the agent tried to ask a question; it was refused";
 
+/// The journal line when Claude Code compacts a stage's conversation
+/// (a top-level `system/compact_boundary`, #1422).
+pub const STAGE_COMPACTED: &str = "Claude Code compacted this stage's context";
+
 /// Map ONE claude `--output-format stream-json` event to zero or more entries
 /// (as the JSON values `LiveEmitter` would emit). `assistant` → text + tool
 /// entries (an `AskUserQuestion` call adds [`ASK_USER_QUESTION_REFUSED`]); `user` tool_result → tool_result entries; `system/api_retry` →
 /// a retry notice; `system/notification` → its message; `system/init` → a
-/// notice per MCP server / plugin that failed to load; everything else → none.
+/// notice per MCP server / plugin that failed to load; the stage's own
+/// `system/compact_boundary` → [`STAGE_COMPACTED`]; everything else → none.
 ///
 /// Sub-agent hierarchy: an event that belongs to a Claude Code sub-agent
 /// carries a top-level `parent_tool_use_id` (the `Agent`/`Task` block that
@@ -276,6 +306,8 @@ pub fn entries_from_stream_event(v: &Value) -> Vec<Value> {
             Some("api_retry") => vec![api_retry_notice(v)],
             Some("notification") => notification_notice(v),
             Some("init") => init_error_notices(v),
+            // The stage's own compaction (#1422); a sub-agent's is its own.
+            Some("compact_boundary") if parent.is_none() => vec![STAGE_COMPACTED.to_string()],
             _ => Vec::new(),
         };
         for text in notices {

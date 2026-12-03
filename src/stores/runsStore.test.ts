@@ -441,6 +441,28 @@ describe("runsStore", () => {
     expect(useRunsStore.getState().liveContextByStage[STAGE.id]).toEqual({ contextTokens: null, contextWindow: null });
   });
 
+  it("applyContext keeps where Claude Code will compact the stage, and a change to it (#1422)", () => {
+    useRunsStore.setState({ liveContextByStage: {} });
+    const apply = (certain: boolean | null, at: number | null = 400_000) =>
+      useRunsStore.getState().applyContext("r1", STAGE.id, 250_000, 1_000_000, { compactAt: at, compactCertain: certain });
+    apply(false);
+    expect(useRunsStore.getState().liveContextByStage[STAGE.id]).toEqual({
+      contextTokens: 250_000,
+      contextWindow: 1_000_000,
+      compactAt: 400_000,
+      compactCertain: false,
+    });
+    const before = useRunsStore.getState().liveContextByStage;
+    apply(false);
+    expect(useRunsStore.getState().liveContextByStage).toBe(before);
+    apply(true);
+    expect(useRunsStore.getState().liveContextByStage[STAGE.id]?.compactCertain).toBe(true);
+    // A reading without a point (it compacts at the window's end) drops it.
+    apply(null, null);
+    expect(useRunsStore.getState().liveContextByStage[STAGE.id]).toEqual({ contextTokens: 250_000, contextWindow: 1_000_000 });
+    expect(useRunsStore.getState().liveContextByStage[STAGE.id]).not.toHaveProperty("compactAt");
+  });
+
   it("loadRuns marks the workspace as loaded", async () => {
     (ipc.listRuns as any).mockResolvedValue([]);
     expect((useRunsStore.getState() as any).loadedByWs["w1"]).toBeUndefined();

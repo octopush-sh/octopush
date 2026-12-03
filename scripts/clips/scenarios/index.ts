@@ -12,6 +12,7 @@ import { railGroups } from "./rail-groups";
 import { railProjectGroups } from "./rail-project-groups";
 import { railGroupsEverywhere } from "./rail-groups-everywhere";
 import { directRunning } from "./direct-running";
+import { directRunning1m } from "./direct-running-1m";
 import { talkWork } from "./talk-work";
 import { talkMcp } from "./talk-mcp";
 import { talkOutcomes } from "./talk-outcomes";
@@ -31,6 +32,7 @@ export const SCENARIOS: Record<string, Scenario> = {
   "rail-project-groups": railProjectGroups,
   "rail-groups-everywhere": railGroupsEverywhere,
   "direct-running": directRunning,
+  "direct-running-1m": directRunning1m,
   "talk-work": talkWork,
   "talk-mcp": talkMcp,
   "talk-outcomes": talkOutcomes,

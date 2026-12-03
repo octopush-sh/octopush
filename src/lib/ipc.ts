@@ -424,6 +424,16 @@ export interface RunStage {
    *  provider catalog; null/absent when the catalog doesn't list it (the
    *  meter is then hidden, never drawn against a guess). */
   contextWindow?: number | null;
+  /** Where Claude Code will compact the stage when that is short of the
+   *  window's end: near 400K on a built-in native-1M model from Claude Code
+   *  2.1.334, or the user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (set by
+   *  `get_run` and `run://context`; #1422). null/absent otherwise, and once
+   *  a reading clearly passed it in the stage's attempt. */
+  compactAt?: number | null;
+  /** That point is certain (the user's own window) rather than likely
+   *  (Claude Code's own setting, which is rolling out and which settings
+   *  files the app can't see can change). */
+  compactCertain?: boolean | null;
   artifact: string | null;
   feedback: string | null;
   error: string | null;
@@ -2699,6 +2709,9 @@ export const RUN_EVENTS = {
   log: "run://log",
   /** A Claude CLI stage's latest context reading (#895), kept on its stage
    *  row and re-emitted by the detached bridge. Payload:
-   *  `{ runId, stageId, contextTokens: number | null, contextWindow: number | null }`. */
+   *  `{ runId, stageId, contextTokens: number | null, contextWindow: number | null,
+   *  compactAt?: number | null, compactCertain?: boolean | null }` (where
+   *  Claude Code will compact the stage, #1422). Null tokens: the reading is
+   *  gone (a restart, or Claude Code compacted the stage). */
   context: "run://context",
 } as const;
