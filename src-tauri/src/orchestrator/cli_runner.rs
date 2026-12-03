@@ -5027,18 +5027,21 @@ pub(crate) enum EmptyResume {
 
 /// Watches a resumed Claude stage's stream for an empty resume: decides once,
 /// on the `system/init` session id, then on the first top-level assistant
-/// message's context size ([`context_from_stream_event`]).
+/// message's context size ([`context_from_stream_event`]). The stage's own
+/// `compact_boundary` before that reply makes it stand down with no verdict.
 #[derive(Debug)]
 pub(crate) struct ResumeWatch {
     requested: String,
     /// The context the session last reported (`None` when none was recorded).
     prior_context: Option<u64>,
     decided: bool,
+    /// The stage's own `compact_boundary` came before the first reply.
+    compacted: bool,
 }
 
 impl ResumeWatch {
     pub(crate) fn new(requested: &str, prior_context: Option<u64>) -> Self {
-        Self { requested: requested.to_string(), prior_context, decided: false }
+        Self { requested: requested.to_string(), prior_context, decided: false, compacted: false }
     }
 
     /// The least context a real continuation's first reply reads: 15% of the
@@ -5063,8 +5066,17 @@ impl ResumeWatch {
             }
             return None;
         }
+        // The stage's own compaction before its first reply: that reply reads
+        // the summary, so its size says nothing about the resume (#1443).
+        if is_stage_compact_boundary(v) {
+            self.compacted = true;
+            return None;
+        }
         let (tokens, _) = context_from_stream_event(v)?;
         self.decided = true;
+        if self.compacted {
+            return None;
+        }
         let floor = Self::floor(self.prior_context);
         (tokens < floor).then_some(EmptyResume::SmallContext { tokens, floor })
     }
