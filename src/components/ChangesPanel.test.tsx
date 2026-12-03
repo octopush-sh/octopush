@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 // Hoist the mocks so they are available when the vi.mock factories run.
@@ -791,6 +791,29 @@ describe("ChangesPanel — the commit card (#1352)", () => {
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(chevron).toHaveFocus();
+  });
+
+  it("the menu closes on a press that starts a window drag, which Tauri stops at the document (#1429)", async () => {
+    const drag = document.createElement("header");
+    drag.setAttribute("data-tauri-drag-region", "deep");
+    document.body.appendChild(drag);
+    // A stand-in for Tauri's drag handler: it stops the press at the document.
+    const stop = (e: MouseEvent) => {
+      if ((e.target as Element).closest?.("[data-tauri-drag-region]")) e.stopImmediatePropagation();
+    };
+    document.addEventListener("mousedown", stop);
+    try {
+      render(<ChangesPanel projectPath="/repo" />);
+      await screen.findByText("a.ts");
+      await userEvent.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: x");
+      await userEvent.click(screen.getByRole("button", { name: "More ways to commit" }));
+      expect(screen.getByRole("menu", { name: "More ways to commit" })).toBeInTheDocument();
+      fireEvent.mouseDown(drag);
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    } finally {
+      document.removeEventListener("mousedown", stop);
+      drag.remove();
+    }
   });
 
   it("Push is the ghost casting with the ahead count in its name; Fetch and Pull are quiet", async () => {

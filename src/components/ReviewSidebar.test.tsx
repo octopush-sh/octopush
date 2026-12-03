@@ -370,6 +370,31 @@ describe("ReviewSidebar", () => {
       expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
     });
 
+    it("folds on a press that starts a window drag, which Tauri stops at the document (#1429)", async () => {
+      const drag = document.createElement("header");
+      drag.setAttribute("data-tauri-drag-region", "deep");
+      document.body.appendChild(drag);
+      // A stand-in for Tauri's drag handler: it stops the press at the document.
+      const stop = (e: MouseEvent) => {
+        if ((e.target as Element).closest?.("[data-tauri-drag-region]")) e.stopImmediatePropagation();
+      };
+      document.addEventListener("mousedown", stop);
+      try {
+        renderInArea(368);
+        await userEvent.click(screen.getByRole("button", { name: "Show the navigator" }));
+        // A press in a menu the panel portaled out still keeps it open.
+        await userEvent.click(screen.getByRole("button", { name: "Git actions" }));
+        await userEvent.click(screen.getByRole("menuitem", { name: "Stash changes" }));
+        expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
+        await userEvent.pointer({ keys: "[MouseLeft>]", target: drag });
+        expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+        await userEvent.pointer({ keys: "[/MouseLeft]", target: drag });
+      } finally {
+        document.removeEventListener("mousedown", stop);
+        drag.remove();
+      }
+    });
+
     it("takes the focus as it opens and gives it back to its opener as it folds (#1352 review)", async () => {
       renderInArea(368, { onChangesFileClick: vi.fn() });
       const show = screen.getByRole("button", { name: "Show the navigator" });

@@ -890,10 +890,12 @@ function CommitMenu({
       e.stopPropagation();
       onDismiss(true);
     };
-    window.addEventListener("mousedown", onDown);
+    // Capture, so a press that starts a window drag closes it too: Tauri's
+    // `document` listener stops a press on the window bar before it bubbles.
+    window.addEventListener("mousedown", onDown, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("mousedown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
   }, [onDismiss]);

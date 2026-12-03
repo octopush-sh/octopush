@@ -401,10 +401,16 @@ export function ReviewSidebar({
       e.preventDefault();
       foldOverlay("now");
     };
-    document.addEventListener("mousedown", onDown);
+    // On the body, bubbling, so a press that starts a window drag folds it
+    // too: Tauri's own `document` listener stops a press on the window bar
+    // before any listener after it on the document or the window. Not the
+    // capture phase: that runs before React's root, so `pressInsideRef`
+    // wouldn't be set yet for a press in a menu the panel portaled out.
+    const body = document.body;
+    body.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDown);
+      body.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
   }, [overlayOpen, foldOverlay]);

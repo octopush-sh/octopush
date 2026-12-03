@@ -115,6 +115,28 @@ describe("Composer card", () => {
     expect(document.activeElement).toBe(help);
   });
 
+  it("closes the help on a press that starts a window drag, which Tauri stops at the document (#1429)", () => {
+    render(
+      <div>
+        <header data-testid="drag" data-tauri-drag-region="deep" />
+        <Composer workspaceId="w1" workspacePath="/ws" />
+      </div>,
+    );
+    // A stand-in for Tauri's drag handler: it stops the press at the document.
+    const stop = (e: MouseEvent) => {
+      if ((e.target as Element).closest?.("[data-tauri-drag-region]")) e.stopImmediatePropagation();
+    };
+    document.addEventListener("mousedown", stop);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Shortcuts & input modes" }));
+      expect(screen.getByRole("dialog", { name: "Composer help" })).toBeInTheDocument();
+      fireEvent.mouseDown(screen.getByTestId("drag"));
+      expect(screen.queryByRole("dialog", { name: "Composer help" })).toBeNull();
+    } finally {
+      document.removeEventListener("mousedown", stop);
+    }
+  });
+
   it("keeps one popover open at a time: focus leaving a selector closes it", async () => {
     render(<Composer workspaceId="w1" workspacePath="/ws" />);
     const mode = await screen.findByRole("button", { name: "Permission mode: Edit freely" });
