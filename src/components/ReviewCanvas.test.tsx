@@ -278,6 +278,32 @@ describe("ReviewCanvas toolbar", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
+  it("More and the tests popover close on a press that starts a window drag, which Tauri stops at the document (#1429)", () => {
+    const drag = document.createElement("header");
+    drag.setAttribute("data-tauri-drag-region", "deep");
+    document.body.appendChild(drag);
+    // A stand-in for Tauri's drag handler: it stops the press at the document.
+    const stop = (e: MouseEvent) => {
+      if ((e.target as Element).closest?.("[data-tauri-drag-region]")) e.stopImmediatePropagation();
+    };
+    document.addEventListener("mousedown", stop);
+    try {
+      renderCanvas();
+      fireEvent.click(screen.getByRole("button", { name: /more view options/i }));
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+      fireEvent.mouseDown(drag);
+      expect(screen.queryByRole("menu")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: /^tests$/i }));
+      expect(screen.getByPlaceholderText("npm test")).toBeInTheDocument();
+      fireEvent.mouseDown(drag);
+      expect(screen.queryByPlaceholderText("npm test")).toBeNull();
+    } finally {
+      document.removeEventListener("mousedown", stop);
+      drag.remove();
+    }
+  });
+
   // Review of #383: More is a `role="menu"`, so it must behave like one from
   // the keyboard — first item focused on open, ↑/↓ between items, focus back
   // on the trigger when it closes.

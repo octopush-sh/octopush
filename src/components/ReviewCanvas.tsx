@@ -329,8 +329,10 @@ export function ReviewCanvas({
         setMoreOpen(false);
       }
     };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    // Capture, so a press that starts a window drag closes them too: Tauri's
+    // `document` listener stops a press on the window bar before it bubbles.
+    window.addEventListener("mousedown", onDown, true);
+    return () => window.removeEventListener("mousedown", onDown, true);
   }, [testsOpen, moreOpen]);
 
   // More's trigger only exists on a narrow toolbar, and its items depend on

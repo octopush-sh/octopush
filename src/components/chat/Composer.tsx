@@ -1205,11 +1205,14 @@ function ComposerHelp({ anchorRef, onClose }: { anchorRef: React.RefObject<HTMLD
     const node = anchorRef.current;
     node?.addEventListener("focusout", onFocusOut);
     document.addEventListener("keydown", onKey, true);
-    document.addEventListener("mousedown", onDown);
+    // Capture, so a press that starts a window drag still closes it: Tauri's
+    // own `document` listener stops a press on the window bar (a drag region)
+    // before any bubble listener after it.
+    document.addEventListener("mousedown", onDown, true);
     return () => {
       node?.removeEventListener("focusout", onFocusOut);
       document.removeEventListener("keydown", onKey, true);
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("mousedown", onDown, true);
     };
   }, [anchorRef, onClose]);
   return (
