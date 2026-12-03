@@ -44,6 +44,18 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
       remedy: `It ${knownBad[2]}. ${knownBad[3]}`,
     };
   }
+  // "Claude Code finished but its last output was lost (fixed in Claude Code
+  // 2.1.333). …" — `cli_runner::OUTPUT_LOST`, a run that exited 0 with no
+  // `result` line on an older CLI (#1360). Its work is done, so a fresh
+  // attempt or accepting the work is the way on, not a resume.
+  const lost = /^Claude Code finished but its last output was lost \(fixed in Claude Code (\S+)\)/.exec(raw.split("\n")[0]);
+  if (lost) {
+    return {
+      title: "Claude Code finished, but its last output was lost",
+      remedy: `The stage's changes are in the workspace. Accept partial work to continue the run from the changes in the workspace, or re-run the stage. Claude Code ${lost[1]} fixes this; update it before the next run.`,
+      preferRerun: true,
+    };
+  }
   if (raw.includes("(plan_limit)")) {
     return {
       title: "Paused by your Claude plan",

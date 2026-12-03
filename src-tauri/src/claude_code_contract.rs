@@ -611,6 +611,61 @@ fn stream_json_skill_shell_off_is_accepted_and_runs_nothing() {
     }
 }
 
+const LOST_TAIL_VERSION: &str = "2.1.332";
+const LOST_TAIL_REL: &str = "stream-json/lost-tail.jsonl";
+
+#[tokio::test]
+#[serial_test::serial(pricing_catalog)]
+async fn stream_json_a_successful_run_that_lost_its_result_is_named() {
+    use crate::orchestrator::cli_runner::{
+        claude_no_result_stage, is_output_lost, CliUsage, CLAUDE_LOST_OUTPUT_FIX, OUTPUT_LOST,
+    };
+    let _cfg = crate::provider_router::TestConfigDir::new();
+    // Synthetic (see the 2.1.332 README): an assistant turn that edited a
+    // file, then the pipe lost the end of the run, `result` line included,
+    // and the process exited 0 (#1360).
+    let rec = synthesized(LOST_TAIL_VERSION);
+    let fx = rec.label(LOST_TAIL_REL);
+    let events = rec.jsonl(LOST_TAIL_REL);
+    assert!(!events.iter().any(is_result_event), "[{fx}] the result line was lost");
+    assert!(!of_type(&events, "assistant").is_empty(), "[{fx}] the stage did work");
+    let (end, seen, _) = read_bounded(stdout_bytes(&rec, LOST_TAIL_REL), CliDialect::Claude).await;
+    assert!(matches!(end, ReadEnd::Eof(None, _)), "[{fx}] expected EOF with no result, got {end:?}");
+    assert_eq!(seen, events.len(), "[{fx}]");
+    let mut map: HashMap<String, CliUsage> = HashMap::new();
+    for e in &events {
+        if let Some((id, u)) = usage_from_stream_event(e) {
+            map.insert(id.unwrap(), u);
+        }
+    }
+    let version = require_str(&fx, &events[0], "claude_code_version");
+    assert_eq!(version, LOST_TAIL_VERSION, "[{fx}]");
+
+    // Exit 0 on 2.1.332: the work is done, so the halt says so, not a crash.
+    let lost = claude_no_result_stage("claude emitted no result event", "claude-opus-5", &map, true, Some(version));
+    assert_eq!(lost.status, StageStatus::Failed, "[{fx}]");
+    let err = lost.error.as_deref().unwrap();
+    assert_eq!(
+        err,
+        format!("{OUTPUT_LOST} (fixed in Claude Code 2.1.333). The stage's changes are in the workspace."),
+        "[{fx}]"
+    );
+    assert!(is_output_lost(err), "[{fx}]");
+    // The streamed usage is kept and priced, never $0.
+    assert_eq!((lost.input_tokens, lost.output_tokens), (1_000, 100), "[{fx}]");
+    let opus = (1_000.0 * 5.0 + 100.0 * 25.0) / 1e6;
+    assert!((lost.cost_usd - opus).abs() < 1e-12, "[{fx}] {}", lost.cost_usd);
+
+    // On the release that fixed it, or after a non-zero exit, it is a crash.
+    for (exit_success, v) in [(true, CLAUDE_LOST_OUTPUT_FIX), (false, version)] {
+        let out = claude_no_result_stage("claude emitted no result event", "claude-opus-5", &map, exit_success, Some(v));
+        let err = out.error.as_deref().unwrap();
+        assert_eq!(err, "claude produced no result: claude emitted no result event", "[{fx}] {v} exit 0: {exit_success}");
+        assert!(!is_output_lost(err), "[{fx}]");
+        assert!((out.cost_usd - opus).abs() < 1e-12, "[{fx}] {}", out.cost_usd);
+    }
+}
+
 const INIT_ONLY_VERSION: &str = "2.1.326";
 const INIT_ONLY_REL: &str = "stream-json/init-only.jsonl";
 

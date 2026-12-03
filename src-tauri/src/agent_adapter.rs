@@ -296,6 +296,9 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
     // #1109: before it, a crew stage can be told a plan limit is reached
     // after it already reset (`plan_wait::DirectorReason::StaleReport`).
     ("2.1.332", "fixes a usage limit being reported as reached after it had already reset", RecommendedAudience::Any),
+    // #1360: before it, a crew stage that finished can lose its `result`
+    // line and halt (`cli_runner::OUTPUT_LOST`).
+    ("2.1.333", "fixes a successful claude -p run losing the end of its output", RecommendedAudience::Any),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -2039,13 +2042,19 @@ mod tests {
             ("2.1.330".to_string(), Any),
             ("2.1.331".to_string(), Any),
             ("2.1.332".to_string(), Any),
+            ("2.1.333".to_string(), Any),
         ];
         // #1065: a 2.1.329 user still learns about ExitWorktree, not only the newest fix.
         assert_eq!(missing("2.1.329"), all);
-        assert_eq!(missing("2.1.330"), vec![("2.1.331".to_string(), Any), ("2.1.332".to_string(), Any)]);
+        assert_eq!(
+            missing("2.1.330"),
+            vec![("2.1.331".to_string(), Any), ("2.1.332".to_string(), Any), ("2.1.333".to_string(), Any)]
+        );
         // #1109: the stale plan-limit report.
-        assert_eq!(missing("2.1.331"), vec![("2.1.332".to_string(), Any)]);
-        assert_eq!(missing("2.1.332"), vec![]);
+        assert_eq!(missing("2.1.331"), vec![("2.1.332".to_string(), Any), ("2.1.333".to_string(), Any)]);
+        // #1360: the lost end of a successful run's output.
+        assert_eq!(missing("2.1.332"), vec![("2.1.333".to_string(), Any)]);
+        assert_eq!(missing("2.1.333"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
 
@@ -2055,6 +2064,7 @@ mod tests {
         assert!(fixes[1].reason.contains("settings"));
         assert!(fixes[2].reason.contains("MCP tool calls hanging"));
         assert!(fixes[3].reason.contains("after it had already reset"));
+        assert!(fixes[4].reason.contains("losing the end of its output"));
 
         // Oldest first whatever the table order; a row keeps its audience.
         let table = [("2.1.9", "fixes b", Any), ("2.1.2", "fixes a", Run)];

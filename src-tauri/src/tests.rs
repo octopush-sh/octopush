@@ -6252,6 +6252,27 @@ mod orchestrator_tests {
     }
 
     #[test]
+    fn try_escalate_refuses_a_stage_whose_output_was_lost() {
+        // #1360: Claude Code finished and lost its result line; the work is
+        // in the workspace, and a stronger model would only redo it.
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        let out = crate::orchestrator::cli_runner::claude_no_result_stage(
+            "claude emitted no result event",
+            "claude-opus-5",
+            &std::collections::HashMap::new(),
+            true,
+            Some("2.1.332"),
+        );
+        db.lock().fail_run_stage(&stage.id, out.error.as_deref().unwrap()).unwrap();
+        let orch = orch_for(&db);
+        assert!(!orch.try_escalate(&run, &stage).unwrap(), "a lost output halts for the director");
+        let reloaded = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!reloaded.escalated);
+        assert_eq!(reloaded.status, "failed");
+    }
+
+    #[test]
     fn try_escalate_refuses_a_stage_that_already_escalated() {
         let (db, run) = esc_run(None, Some("strong-m"), None);
         let id = db.lock().list_run_stages(&run).unwrap().remove(0).id;
@@ -15631,7 +15652,7 @@ mod live_tests {
             streamed_msg("msg_1", Some("claude-opus-5"), false),
             streamed_msg("msg_2", Some("claude-haiku-4-5-20251001"), false),
         ]);
-        let out = claude_no_result_stage("Killed: 9", "claude-opus-5", &map);
+        let out = claude_no_result_stage("Killed: 9", "claude-opus-5", &map, false, Some("2.1.332"));
         assert!(matches!(out.status, crate::orchestrator::types::StageStatus::Failed));
         assert_eq!(out.error.as_deref(), Some("claude produced no result: Killed: 9"));
         assert_eq!((out.input_tokens, out.output_tokens), (2_000, 200));
@@ -15641,9 +15662,12 @@ mod live_tests {
 
         // No assistant usage streamed: still $0 and no tokens.
         let none = read(&[serde_json::json!({ "type": "system", "subtype": "init", "model": "claude-opus-5" })]);
-        let out = claude_no_result_stage("claude emitted no result event", "claude-opus-5", &none);
+        let out = claude_no_result_stage("claude emitted no result event", "claude-opus-5", &none, true, Some("2.1.333"));
         assert_eq!(out.error.as_deref(), Some("claude produced no result: claude emitted no result event"));
         assert_eq!((out.input_tokens, out.output_tokens, out.cost_usd), (0, 0, 0.0));
+        // An unknown CLI version that exited 0 keeps the crash wording too.
+        let out = claude_no_result_stage("claude emitted no result event", "claude-opus-5", &none, true, None);
+        assert_eq!(out.error.as_deref(), Some("claude produced no result: claude emitted no result event"));
     }
 
     #[tokio::test]

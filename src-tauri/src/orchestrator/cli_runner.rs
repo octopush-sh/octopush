@@ -4461,13 +4461,16 @@ impl CliRunner {
                     } else {
                         &recent
                     };
-                    // A crashed or killed CLI still burned what it streamed.
+                    // A crashed or killed CLI still burned what it streamed;
+                    // so did one that finished and lost its output (#1360).
                     let (counted, drift) = counted_usage();
                     let ran = ran_model.lock().clone();
                     let mut out = claude_no_result_stage(
                         &failure_detail(&stderr_out, fallback),
                         ran.as_deref().unwrap_or(&stage.agent_model),
                         &counted,
+                        exit_success,
+                        cli_version.as_ref().and_then(|v| v.version.as_deref()),
                     );
                     flag_usage_drift(&mut out, drift.as_deref(), &emitter);
                     out.cli.ran_model = ran;
@@ -4984,15 +4987,44 @@ pub(crate) fn stopped_stage(
     failed_stage_with_usage(msg, model, map)
 }
 
+/// The first Claude Code release whose `claude -p` keeps the end of a
+/// successful run's piped output on macOS and Linux. Before it, a stage that
+/// finished can lose its final `result` line and exit 0 (#1360).
+pub const CLAUDE_LOST_OUTPUT_FIX: &str = "2.1.333";
+
+/// The start of the error of a Claude stage that exited 0 with no `result`
+/// line on a CLI before [`CLAUDE_LOST_OUTPUT_FIX`]; `stageHalt.ts` reads it.
+pub const OUTPUT_LOST: &str = "Claude Code finished but its last output was lost";
+
+/// True when a stage error is a lost-output halt ([`claude_no_result_stage`]):
+/// the drive must not escalate it — the work is done and in the workspace,
+/// and a stronger model would only redo it.
+pub fn is_output_lost(error: &str) -> bool {
+    error.starts_with(OUTPUT_LOST)
+}
+
 /// The outcome of a Claude stage whose stream reached EOF with no `result`
-/// line (a crashed or killed CLI, not a stop): "claude produced no result:
-/// `detail`", with the streamed usage priced as an estimate
-/// ([`failed_stage_with_usage`]) instead of $0.
+/// line, with the streamed usage priced as an estimate
+/// ([`failed_stage_with_usage`]) instead of $0. A process that exited 0 on a
+/// `cli_version` before [`CLAUDE_LOST_OUTPUT_FIX`] finished and lost its
+/// output ([`OUTPUT_LOST`]); anything else is a crashed or killed CLI, not a
+/// stop: "claude produced no result: `detail`".
 pub(crate) fn claude_no_result_stage(
     detail: &str,
     model: &str,
     map: &std::collections::HashMap<String, CliUsage>,
+    exit_success: bool,
+    cli_version: Option<&str>,
 ) -> StageOutcome {
+    if exit_success && cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, CLAUDE_LOST_OUTPUT_FIX)) {
+        return failed_stage_with_usage(
+            &format!(
+                "{OUTPUT_LOST} (fixed in Claude Code {CLAUDE_LOST_OUTPUT_FIX}). The stage's changes are in the workspace."
+            ),
+            model,
+            map,
+        );
+    }
     failed_stage_with_usage(&format!("claude produced no result: {detail}"), model, map)
 }
 
