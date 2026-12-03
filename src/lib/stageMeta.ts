@@ -87,8 +87,10 @@ export interface StageContext {
   compactCertain?: boolean | null;
 }
 
-/** The share of the window used, rounded DOWN to a whole percent: 99.9% reads
- *  99%, so "100%" only ever means a full window. */
+/** The share of `limit` used, rounded DOWN to a whole percent and capped at
+ *  100%: 99.9% reads 99%, so "100%" only ever means the limit is reached. The
+ *  limit is the window, or on the running card the compaction point (#1444),
+ *  where "100%" means at or past that point. */
 export function contextPercent(used: number, limit: number): number {
   return limit > 0 ? Math.floor((Math.min(used, limit) / limit) * 100) : 0;
 }
