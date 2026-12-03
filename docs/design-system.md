@@ -551,7 +551,7 @@ A fact the user should be able to read at rest and change or inspect one click a
 
 ## 5. Signature details — structural glyphs and active patterns
 
-> **Decorative flourish retirement (2026-06-16), extended by the Direct beauty redesign (2026-07-11):** the brass *rule* divider, the `✦` flourish, `§` as a typographic mark, and Roman numerals are **gone app-wide** — not just retired-for-new-surfaces. `⟶` is retired as both ornament *and* as the Direct run-track/Mission-Control connector glyph; it survives only at three sanctioned structural sites (below). See §9 (Minimalism doctrine) for the replacement principles.
+> **Decorative flourish retirement (2026-06-16), extended by the Direct beauty redesign (2026-07-11):** the brass *rule* divider, the `✦` flourish, `§` as a typographic mark, and Roman numerals are **gone app-wide** — not just retired-for-new-surfaces. `⟶` is retired as both ornament *and* as the Direct run-track/Mission-Control connector glyph; it survives only at two sanctioned structural sites (below). See §9 (Minimalism doctrine) for the replacement principles.
 
 | Detail        | Status | Where to use                                                        |
 |---------------|--------|---------------------------------------------------------------------|
