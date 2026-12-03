@@ -3,6 +3,7 @@
 
 export type SettingsTab =
   | "general"
+  | "projects"
   | "editor"
   | "models"
   | "routines"
@@ -16,6 +17,7 @@ export type SettingsTab =
 
 export const SETTINGS_TABS: SettingsTab[] = [
   "general",
+  "projects",
   "editor",
   "models",
   "routines",
@@ -30,6 +32,7 @@ export const SETTINGS_TABS: SettingsTab[] = [
 
 export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
   general: "General",
+  projects: "Projects",
   editor: "Editor",
   models: "Models",
   routines: "Routines",
@@ -50,7 +53,7 @@ export interface SettingsGroup {
 }
 
 export const SETTINGS_GROUPS: SettingsGroup[] = [
-  { label: "Setup", tabs: ["general", "editor"] },
+  { label: "Setup", tabs: ["general", "projects", "editor"] },
   { label: "Intelligence", tabs: ["models", "usage"] },
   { label: "Automation", tabs: ["routines"] },
   { label: "Connections", tabs: ["integrations"] },

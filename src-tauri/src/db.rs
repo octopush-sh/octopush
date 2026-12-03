@@ -533,6 +533,12 @@ impl Db {
         // "Add provenance trailers to commits Octopush makes" (#1262): NULL =
         // off (the default), else the trailer format, `Assisted-by: {model} ({tool})`.
         add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN provenance_trailer_format TEXT")?;
+        // "Follow REVIEW.md from the default branch" (#1361): 1 turns it off
+        // for the project's review pass and its crews' review stages.
+        add_column_if_missing(
+            &self.conn,
+            "ALTER TABLE projects ADD COLUMN review_rubric_off INTEGER NOT NULL DEFAULT 0",
+        )?;
         // Which issue tracker a project reads (#1127): NULL = the default
         // (Jira where it is configured), else `jira` / `epiku` / `none`; and
         // the Epiku project it reads, NULL = the one in Settings.
@@ -2813,6 +2819,24 @@ impl Db {
     pub fn set_project_skill_shell_off(&self, id: &str, off: bool) -> AppResult<()> {
         self.conn.execute(
             "UPDATE projects SET skill_shell_off = ?1 WHERE id = ?2",
+            params![off as i64, id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the project turned off following REVIEW.md (#1361); false
+    /// when unset, or no such project.
+    pub fn get_project_review_rubric_off(&self, id: &str) -> AppResult<bool> {
+        let off: Option<i64> = self
+            .conn
+            .query_row("SELECT review_rubric_off FROM projects WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(off.unwrap_or(0) != 0)
+    }
+
+    pub fn set_project_review_rubric_off(&self, id: &str, off: bool) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE projects SET review_rubric_off = ?1 WHERE id = ?2",
             params![off as i64, id],
         )?;
         Ok(())

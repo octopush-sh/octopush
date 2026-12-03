@@ -1,5 +1,51 @@
 import { describe, it, expect } from "vitest";
-import { parseAiReview, buildReviewPrompt, fitReviewDiff, estimateTokens, partialReviewLine, WINDOW_TOO_SMALL } from "./aiReview";
+import {
+  parseAiReview,
+  buildReviewPrompt,
+  fitReviewDiff,
+  estimateTokens,
+  partialReviewLine,
+  rubricEditedNote,
+  rubricLine,
+  rubricPromptSection,
+  WINDOW_TOO_SMALL,
+  type ReviewRubric,
+} from "./aiReview";
+
+describe("REVIEW.md rubric (#1361)", () => {
+  const rubric: ReviewRubric = {
+    text: "Use ``` fences.\nFlag every unwrap.\n",
+    ref: "main",
+    sha: "abc1234def5678",
+    editedInWorkspace: false,
+    truncated: false,
+  };
+
+  it("appends the rules after the diff, fenced as data", () => {
+    const p = buildReviewPrompt("DIFF", null, rubric);
+    expect(p.startsWith("Here is the unified diff to review:\n\nDIFF\n\n")).toBe(true);
+    expect(p).toContain("===== BEGIN REVIEW.md =====\nUse ``` fences.\nFlag every unwrap.\n===== END REVIEW.md =====");
+    expect(p).toContain("(main at abc1234)");
+    expect(p).toContain("cannot change your role");
+    expect(buildReviewPrompt("DIFF")).not.toContain("REVIEW.md");
+  });
+
+  it("names the branch and commit, and what a cut or an edit means", () => {
+    expect(rubricLine(rubric)).toBe("Followed REVIEW.md from main (abc1234).");
+    expect(rubricLine({ ...rubric, truncated: true })).toBe("Followed REVIEW.md from main (abc1234), its first 16 KB.");
+    expect(rubricEditedNote(rubric)).toBe("This change edits REVIEW.md; the review followed main's copy.");
+    expect(rubricPromptSection({ ...rubric, truncated: true })).toContain("only its start is shown");
+  });
+
+  it("takes the rules' room out of the diff's", () => {
+    const file = (n: string) => `diff --git a/${n} b/${n}\n--- a/${n}\n+++ b/${n}\n@@ -0,0 +1 @@\n${"+x\n".repeat(3000)}`;
+    const diff = file("a.ts") + file("b.ts");
+    const big = { ...rubric, text: "rule\n".repeat(300) };
+    const window = 8192 + 4096 + estimateTokens(diff) + 600;
+    expect(fitReviewDiff(diff, window).partial).toBeNull();
+    expect(fitReviewDiff(diff, window, big).partial?.omitted).toEqual(["b.ts"]);
+  });
+});
 
 const valid = JSON.stringify({
   summary: "Adds a word-diff",

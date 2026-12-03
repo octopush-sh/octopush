@@ -11,6 +11,7 @@ import { tourId } from "../lib/tour/ids";
 import { OctoMark } from "./icons/OctoMark";
 import { GeneralPane } from "./settings/GeneralPane";
 import { EditorPane } from "./settings/EditorPane";
+import { ProjectsPane } from "./settings/ProjectsPane";
 import { ModelsPane } from "./settings/ModelsPane";
 import { RoutinesPane } from "./settings/RoutinesPane";
 import { AppearancePane } from "./settings/AppearancePane";
@@ -99,6 +100,7 @@ export function Settings({ open, initialTab = "general", focus = null, onClose, 
                 }}
               />
             )}
+            {tab === "projects" && <ProjectsPane />}
             {tab === "editor" && <EditorPane />}
             {tab === "models" && <ModelsPane />}
             {tab === "routines" && <RoutinesPane />}
@@ -119,6 +121,7 @@ export function Settings({ open, initialTab = "general", focus = null, onClose, 
 // `data-tour` ids for the nav items (docs/WHATS-NEW.md §2).
 const SETTINGS_NAV_TOUR: Record<SettingsTab, string> = {
   general: tourId("settings-nav-general"),
+  projects: tourId("settings-nav-projects"),
   editor: tourId("settings-nav-editor"),
   models: tourId("settings-nav-models"),
   routines: tourId("settings-nav-routines"),
