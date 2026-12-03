@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { haltCause, isDeferredToolUnavailable } from "./stageHalt";
+import { isTransientHalt } from "./runStatus";
 
 describe("haltCause", () => {
   it("names a Claude Code release to skip on a gateway max_tokens failure", () => {
@@ -42,6 +43,20 @@ describe("haltCause", () => {
     // The session is cleared, so the bar offers only Re-run — the copy must not promise Resume.
     expect(c.remedy).toMatch(/Re-running starts a fresh session/);
     expect(c.remedy).not.toMatch(/Resum/);
+  });
+  it("names a finished run whose last output Claude Code lost, not a crash (#1360)", () => {
+    const error =
+      "Claude Code finished but its last output was lost (fixed in Claude Code 2.1.333). The stage's changes are in the workspace.";
+    const c = haltCause(error, 25);
+    expect(c.title).toBe("Claude Code finished, but its last output was lost");
+    expect(c.remedy).toMatch(/changes are in the workspace/);
+    expect(c.remedy).toMatch(/Accept the work/);
+    expect(c.remedy).toMatch(/Claude Code 2\.1\.333 fixes this/);
+    expect(c.preferRerun).toBe(true);
+    // It's a finished stage, never a wait-and-resume.
+    expect(isTransientHalt(error)).toBe(false);
+    // The crash wording stays its own.
+    expect(haltCause("claude produced no result: Killed: 9", 25).title).toBe("claude produced no result: Killed: 9");
   });
   it("explains a hook-deferred tool call and prefers Re-run", () => {
     const c = haltCause(

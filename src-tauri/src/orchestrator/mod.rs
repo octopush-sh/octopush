@@ -976,6 +976,15 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // Finished, but Claude Code lost its last output (#1360): the work is
+        // in the workspace, and a stronger model would only redo it.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_output_lost)
+        {
+            return Ok(false);
+        }
         // Claude Code refused the stage's settings at start-up: a stronger
         // model starts with the same settings.
         if fresh
