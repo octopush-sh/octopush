@@ -434,8 +434,10 @@ pub struct SessionUsage {
     /// The session's last prompt ([`LastPrompt::tokens`]); `None` when the
     /// transcript can't say (see [`last_prompt`]).
     pub context_tokens: Option<u64>,
-    /// The model's context window from the provider catalog; `None` for a
-    /// model the catalog doesn't list.
+    /// The session's context window, as Claude Code runs the model
+    /// (`cli_runner::session_context_window`); `None` for a model the
+    /// catalog doesn't list, or one whose transcript can't say whether it
+    /// runs at 200K or on its `[1m]` variant.
     pub max_context: Option<u64>,
     /// Where Claude Code will compact the session, short of `max_context`
     /// (#1445, [`session_compaction_point`]); `None`: the window's end, or
@@ -512,9 +514,12 @@ pub fn session_usage(
         Some(p) => (p.model.clone(), p.ts_utc.clone()),
         None => (ledger.last_model.clone(), ledger.last_ts.clone()),
     };
-    let max_context = crate::token_engine::catalog()
-        .and_then(|c| c.find_model(&model).map(|(_, m)| m.max_context))
-        .filter(|w| *w > 0);
+    // Claude Code's window, not the API's (#1447).
+    let max_context = crate::orchestrator::cli_runner::session_context_window(
+        &model,
+        prompt.as_ref().map(|p| p.tokens),
+        crate::token_engine::catalog().and_then(|c| c.find_model(&model).map(|(_, m)| m.max_context)),
+    );
     let compact = prompt.as_ref().and_then(|p| {
         let user = || crate::orchestrator::cli_runner::UserCompaction::from_env(crate::orchestrator::cli_runner::stage_env_value);
         session_compaction_point(session_id, p, max_context, user)
