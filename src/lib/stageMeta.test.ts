@@ -63,12 +63,15 @@ describe("stageContextReading (#895)", () => {
     expect(stageContextReading({ contextTokens: 999_800, contextWindow: 1_000_000 })?.label).toBe("ctx 1M / 1M");
   });
 
-  it("tones with Talk's thresholds: amber from 80%, rouge from 95%", () => {
+  it("tones with Talk's thresholds of where Claude Code compacts: amber from 80%, rouge from 95% (#1448)", () => {
+    // A 200K stage compacts about 33K short of its end, near 167K: amber
+    // from 133.6K, rouge from 158.65K, before the compaction, not after it.
     const tone = (used: number) => stageContextReading({ contextTokens: used, contextWindow: 200_000 })!.tone;
-    expect(tone(159_999)).toBe("ok");
-    expect(tone(160_000)).toBe("warning");
-    expect(tone(189_999)).toBe("warning");
-    expect(tone(190_000)).toBe("rouge");
+    expect(tone(133_599)).toBe("ok");
+    expect(tone(133_600)).toBe("warning");
+    expect(tone(158_649)).toBe("warning");
+    expect(tone(158_650)).toBe("rouge");
+    expect(tone(166_000)).toBe("rouge"); // just short of the compaction
     expect(tone(194_000)).toBe("rouge"); // a 97%-full stage
     expect(contextToneClass("ok")).toBe("text-octo-mute");
     expect(contextToneClass("warning")).toBe("text-octo-warning");
@@ -120,11 +123,13 @@ describe("the running card's percentage reading (#895)", () => {
     expect(stageContextReading({ contextTokens: 200_000, contextWindow: 200_000 })!.cardLabel).toBe("ctx 100%");
   });
 
-  it("keeps the thresholds on the exact share: 79.99% is calm, 80% amber, 95% rouge", () => {
-    const tone = (used: number) => stageContextReading({ contextTokens: used, contextWindow: 200_000 })!.tone;
-    expect(tone(159_999)).toBe("ok");
-    expect(tone(160_000)).toBe("warning");
-    expect(tone(190_000)).toBe("rouge");
+  it("keeps the thresholds on the exact share of the trigger, while the card reads the window's", () => {
+    const read = (used: number) => stageContextReading({ contextTokens: used, contextWindow: 200_000 })!;
+    expect(read(133_599).tone).toBe("ok");
+    expect(read(133_600).tone).toBe("warning");
+    expect(read(133_600).cardLabel).toBe("ctx 66%");
+    expect(read(158_650).tone).toBe("rouge");
+    expect(read(158_650).cardLabel).toBe("ctx 79%");
   });
 });
 
@@ -133,23 +138,27 @@ describe("stageContextReading with a compaction point (#1422)", () => {
     stageContextReading({ contextTokens: used, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: certain })!;
 
   it("tones against where Claude Code compacts, not the 1M window", () => {
-    expect(read(319_999).tone).toBe("ok");
-    expect(read(320_000).tone).toBe("warning");
-    expect(read(379_999).tone).toBe("warning");
-    expect(read(380_000).tone).toBe("rouge");
+    // Near 400k it compacts at about 367K (#1448): amber from 293.6K, rouge
+    // from 348.65K, so rouge shows before that compaction runs.
+    expect(read(293_599).tone).toBe("ok");
+    expect(read(293_600).tone).toBe("warning");
+    expect(read(348_649).tone).toBe("warning");
+    expect(read(348_650).tone).toBe("rouge");
+    expect(read(366_000).tone).toBe("rouge");
     // The focus pane's reading stays the window's.
-    expect(read(380_000).label).toBe("ctx 380k / 1M");
+    expect(read(350_000).label).toBe("ctx 350k / 1M");
+    expect(read(348_650).pct).toBeCloseTo(34.865);
   });
 
-  it("gives the card the share of that point, so its figure agrees with its tone (#1444)", () => {
-    // Never an amber "ctx 33%" or a rouge "ctx 38%".
+  it("gives the card the share of that point, never the window's third (#1444)", () => {
+    // Never an amber "ctx 33%" or a rouge "ctx 35%".
     expect(read(330_000).cardLabel).toBe("ctx 82%");
     expect(read(330_000).tone).toBe("warning");
-    expect(read(380_000).cardLabel).toBe("ctx 95%");
-    expect(read(380_000).tone).toBe("rouge");
-    // Rounded down like the window's share: 79.99% is calm and reads 79%.
+    expect(read(350_000).cardLabel).toBe("ctx 87%");
+    expect(read(350_000).tone).toBe("rouge");
+    // Rounded down: the point's share, not the approximate trigger's.
+    expect(read(293_600).cardLabel).toBe("ctx 73%");
     expect(read(319_999).cardLabel).toBe("ctx 79%");
-    expect(read(320_000).cardLabel).toBe("ctx 80%");
     // Past the point it reads 100%, never more.
     expect(read(420_000).cardLabel).toBe("ctx 100%");
     // It still fits the card beside the short model name.
@@ -174,7 +183,11 @@ describe("stageContextReading with a compaction point (#1422)", () => {
     const at = (compactAt: number | null) =>
       stageContextReading({ contextTokens: 170_000, contextWindow: 200_000, compactAt, compactCertain: true })!;
     expect(at(400_000).compactNote).toBeNull();
-    expect(at(400_000).tone).toBe("warning");
+    // The window decides: 170k is past where a 200K stage compacts.
+    expect(at(400_000).tone).toBe("rouge");
+    expect(stageContextReading({ contextTokens: 140_000, contextWindow: 200_000, compactAt: 400_000 })!.tone).toBe(
+      "warning",
+    );
     // The card's share is then the window's.
     expect(at(400_000).cardLabel).toBe("ctx 85%");
     expect(at(400_000).cardTitle).toBe("Context: 170k of 200k tokens");

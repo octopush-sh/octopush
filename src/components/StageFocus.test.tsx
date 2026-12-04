@@ -248,10 +248,10 @@ describe("StageFocus live journal", () => {
 
   it("shows the stage's context reading in the header, toned, running or finished (#895)", () => {
     const { container, rerender } = render(
-      <StageFocus stage={{ ...baseStage, contextTokens: 142_000, contextWindow: 200_000 }} workspacePath="/tmp" />,
+      <StageFocus stage={{ ...baseStage, contextTokens: 120_000, contextWindow: 200_000 }} workspacePath="/tmp" />,
     );
     const ctx = () => container.querySelector('[data-tour="direct-focus-context"]');
-    expect(ctx()).toHaveTextContent("ctx 142k / 200k");
+    expect(ctx()).toHaveTextContent("ctx 120k / 200k");
     expect(ctx()).toHaveClass("text-octo-mute");
     rerender(
       <StageFocus stage={{ ...baseStage, contextTokens: 194_000, contextWindow: 200_000 }} workspacePath="/tmp" />,
@@ -260,11 +260,12 @@ describe("StageFocus live journal", () => {
     // A finished stage keeps its final reading here.
     rerender(
       <StageFocus
-        stage={{ ...baseStage, status: "done", artifact: JSON.stringify({ kind: "note", text: "ok" }), contextTokens: 170_000, contextWindow: 200_000 }}
+        stage={{ ...baseStage, status: "done", artifact: JSON.stringify({ kind: "note", text: "ok" }), contextTokens: 140_000, contextWindow: 200_000 }}
         workspacePath="/tmp"
       />,
     );
-    expect(ctx()).toHaveTextContent("ctx 170k / 200k");
+    // Past 80% of where a 200K stage compacts, near 167K (#1448).
+    expect(ctx()).toHaveTextContent("ctx 140k / 200k");
     expect(ctx()).toHaveClass("text-octo-warning");
   });
 

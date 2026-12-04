@@ -60,8 +60,9 @@ describe("direct-running-1m scenario", () => {
     const reading = stageContextReading(stage)!;
     expect(reading.label).toBe("ctx 330k / 1M");
     expect(reading.compactNote).toBe("may compact near 400k");
-    // 330k is past 80% of 400k: amber, and the card says that share, not
-    // the third of the window that would contradict its colour (#1444).
+    // 330k is past 80% of where it compacts near 400k (about 367K, #1448):
+    // amber, and the card says the point's share, not the third of the
+    // window that would contradict its colour (#1444).
     expect(reading.tone).toBe("warning");
     expect(reading.cardLabel).toBe("ctx 82%");
     expect(reading.cardTitle).toBe("Context: 330k of 1M tokens; 82% of the way to 400k, where Claude Code may compact");

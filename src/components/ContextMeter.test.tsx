@@ -4,7 +4,13 @@
  */
 import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
-import { ContextMeter, compactCaption, contextTone } from "./ContextMeter";
+import {
+  CLAUDE_CODE_COMPACT_BUFFER,
+  ContextMeter,
+  compactCaption,
+  compactTrigger,
+  contextTone,
+} from "./ContextMeter";
 
 describe("contextTone", () => {
   it("is calm below 80%, warns from 80% and turns rouge from 95%", () => {
@@ -32,6 +38,42 @@ describe("contextTone", () => {
     expect(contextTone(180_000, 200_000, 400_000).tone).toBe("warning");
     expect(contextTone(380_000, 1_000_000, null).tone).toBe("ok");
     expect(contextTone(50_000, 0, 400_000)).toEqual({ pct: 0, tone: "ok" });
+  });
+
+  it("for a Claude Code session, measures the thresholds against where compaction triggers (#1448)", () => {
+    expect(CLAUDE_CODE_COMPACT_BUFFER).toBe(33_000);
+    // Near 400k it compacts at about 367K: amber from 293.6K, rouge from
+    // 348.65K, so rouge comes before the compaction, not after it.
+    const near400k = (used: number) => contextTone(used, 1_000_000, 400_000, true);
+    expect(near400k(293_599).tone).toBe("ok");
+    expect(near400k(293_600).tone).toBe("warning");
+    expect(near400k(348_649).tone).toBe("warning");
+    expect(near400k(348_650).tone).toBe("rouge");
+    expect(near400k(366_000).tone).toBe("rouge");
+    // The share stays the window's.
+    expect(near400k(348_650).pct).toBeCloseTo(34.865);
+    // A window it compacts in at its end: 200K compacts near 167K.
+    const at200k = (used: number) => contextTone(used, 200_000, null, true);
+    expect(at200k(133_599).tone).toBe("ok");
+    expect(at200k(133_600).tone).toBe("warning");
+    expect(at200k(158_649).tone).toBe("warning");
+    expect(at200k(158_650).tone).toBe("rouge");
+    expect(at200k(158_650).pct).toBeCloseTo(79.325);
+    // A point at the window's end is the window, less the same buffer.
+    expect(contextTone(773_600, 1_000_000, 1_000_000, true).tone).toBe("warning");
+    // Without `claudeCode` (Talk's engine never compacts) the window decides.
+    expect(contextTone(158_650, 200_000).tone).toBe("ok");
+    expect(contextTone(50_000, 0, null, true)).toEqual({ pct: 0, tone: "ok" });
+  });
+});
+
+describe("compactTrigger", () => {
+  it("is the point less the buffer, and never below nothing", () => {
+    expect(compactTrigger(400_000)).toBe(367_000);
+    expect(compactTrigger(1_000_000)).toBe(967_000);
+    expect(compactTrigger(200_000)).toBe(167_000);
+    expect(compactTrigger(20_000)).toBe(20_000);
+    expect(compactTrigger(0)).toBe(0);
   });
 });
 
@@ -106,5 +148,17 @@ describe("ContextMeter", () => {
     none();
     rerender(<ContextMeter used={150_000} limit={null} compactAt={400_000} compactCertain testId="m" />);
     none();
+  });
+
+  it("for a Claude Code session, tones against where compaction triggers and keeps the caption's point (#1448)", () => {
+    const { rerender } = render(<ContextMeter used={350_000} limit={1_000_000} compactAt={400_000} testId="m" />);
+    expect(screen.getByTestId("m")).toHaveAttribute("data-tone", "warning");
+    rerender(<ContextMeter used={350_000} limit={1_000_000} compactAt={400_000} claudeCode testId="m" />);
+    const meter = screen.getByTestId("m");
+    expect(meter).toHaveAttribute("data-tone", "rouge");
+    // The caption says "near 400k", never the approximate trigger.
+    expect(meter.querySelector("[data-compact-caption]")).toHaveTextContent(/^may compact near 400k$/);
+    expect(meter.querySelector<HTMLElement>("[data-compact-tick]")!.style.left).toBe("40%");
+    expect(meter.querySelector<HTMLElement>("[style*='width']")!.style.width).toBe("35%");
   });
 });

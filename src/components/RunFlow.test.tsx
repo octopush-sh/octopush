@@ -469,12 +469,12 @@ describe("RunFlow — the running stage's context meter (#895)", () => {
 
   it("reads ctx N% on the running card, beside the short model name", () => {
     const { container } = render(
-      <RunFlow stages={running({ contextTokens: 142_000, contextWindow: 200_000 })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
+      <RunFlow stages={running({ contextTokens: 120_000, contextWindow: 200_000 })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
     );
-    expect(ctxEl(container)).toHaveTextContent("ctx 71%");
+    expect(ctxEl(container)).toHaveTextContent("ctx 60%");
     expect(ctxEl(container)).toHaveClass("octo-demote", "text-octo-mute");
     expect(ctxEl(container)).not.toHaveClass("octo-demote-shed");
-    expect(ctxEl(container).getAttribute("title")).toBe("Context: 142k of 200k tokens");
+    expect(ctxEl(container).getAttribute("title")).toBe("Context: 120k of 200k tokens");
     const model = screen.getByText("opus-5-5");
     expect(model.getAttribute("title")).toBe("claude-opus-5-5");
   });
@@ -492,11 +492,16 @@ describe("RunFlow — the running stage's context meter (#895)", () => {
     expect(screen.getByText("claude-opus-5-5")).toBeInTheDocument();
   });
 
-  it("turns amber past 80% and rouge past 95%, and a 97%-full reading still fits", () => {
+  it("turns amber and rouge before Claude Code compacts, and a 97%-full reading still fits", () => {
+    // A 200K stage compacts near 167K (#1448): 140k is past 80% of that.
     const { container, rerender } = render(
-      <RunFlow stages={running({ contextTokens: 170_000, contextWindow: 200_000 })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
+      <RunFlow stages={running({ contextTokens: 140_000, contextWindow: 200_000 })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
     );
     expect(ctxEl(container)).toHaveClass("text-octo-warning");
+    rerender(
+      <RunFlow stages={running({ contextTokens: 160_000, contextWindow: 200_000 })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
+    );
+    expect(ctxEl(container)).toHaveClass("text-octo-rouge");
     rerender(
       <RunFlow stages={running({ contextTokens: 194_000, contextWindow: 200_000 })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
     );

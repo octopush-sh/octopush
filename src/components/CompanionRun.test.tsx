@@ -282,7 +282,7 @@ describe("CompanionRun · Context", () => {
     getSessionUsage.mockResolvedValue(usage({ contextTokens: 900_000 }));
     render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
     await flush();
-    expect(within(contextSection()!).getByTestId("run-context-warning")).toHaveTextContent("Past 80%");
+    expect(within(contextSection()!).getByTestId("run-context-warning")).toHaveTextContent("Nearing compaction");
 
     // `/clear` or `/exit`: the backend has no figures for the terminal now.
     getSessionUsage.mockResolvedValue(null);
@@ -302,9 +302,11 @@ describe("CompanionRun · Context", () => {
     expect(contextSection()).toBeNull();
   });
 
-  it("warns past 80% with the compaction line, and turns rouge past 95%", async () => {
+  it("warns from 80% of where compaction triggers with the compaction line, and turns rouge from 95%", async () => {
     sessions([term("t-a", "claude", "agent")], "t-a");
-    getSessionUsage.mockResolvedValue(usage({ contextTokens: 799_000 }));
+    // A 1M window compacts about 33K short of its end, near 967K (#1448):
+    // amber from 773.6K, rouge from 918.65K.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 773_599 }));
     render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
     await flush();
     const meter = () => within(contextSection()!).getByTestId("run-context-meter");
@@ -312,15 +314,20 @@ describe("CompanionRun · Context", () => {
     expect(meter()).toHaveAttribute("data-tone", "ok");
     expect(warning().closest("[inert]")).not.toBeNull();
 
-    getSessionUsage.mockResolvedValue(usage({ contextTokens: 800_000 }));
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 773_600 }));
     act(() => onIngested());
     await flush();
     expect(meter()).toHaveAttribute("data-tone", "warning");
-    expect(warning()).toHaveTextContent("Past 80% · /compact soon");
+    expect(warning()).toHaveTextContent("Nearing compaction · /compact soon");
     expect(warning().closest("[inert]")).toBeNull();
     expect(warning().className).toContain("text-octo-warning");
 
-    getSessionUsage.mockResolvedValue(usage({ contextTokens: 950_000 }));
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 918_649 }));
+    act(() => onIngested());
+    await flush();
+    expect(meter()).toHaveAttribute("data-tone", "warning");
+
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 918_650 }));
     act(() => onIngested());
     await flush();
     expect(meter()).toHaveAttribute("data-tone", "rouge");
@@ -330,31 +337,38 @@ describe("CompanionRun · Context", () => {
   it("measures against where Claude Code may compact the session, and says how sure it is (#1445)", async () => {
     sessions([term("t-a", "claude", "agent")], "t-a");
     // A 1M session on Claude Code 2.1.334: likely near 400K.
-    getSessionUsage.mockResolvedValue(usage({ contextTokens: 300_000, compactAt: 400_000, compactCertain: false }));
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 280_000, compactAt: 400_000, compactCertain: false }));
     render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
     await flush();
     const meter = () => within(contextSection()!).getByTestId("run-context-meter");
     const warning = () => within(contextSection()!).getByTestId("run-context-warning");
-    expect(meter()).toHaveTextContent("300k / 1M");
+    expect(meter()).toHaveTextContent("280k / 1M");
     expect(meter().querySelector("[data-compact-tick]")).not.toBeNull();
     expect(meter().querySelector("[data-compact-caption]")).toHaveTextContent("may compact near 400k");
     expect(meter().querySelector("[title]")).toHaveAttribute(
       "title",
-      "The last prompt's size against the model's context window · 30% used; Claude Code may compact near 400k",
+      "The last prompt's size against the model's context window · 28% used; Claude Code may compact near 400k",
     );
     expect(meter()).toHaveAttribute("data-tone", "ok");
     expect(warning().closest("[inert]")).not.toBeNull();
 
-    // 80% of the point, though a third of the window: the warning names it.
-    getSessionUsage.mockResolvedValue(usage({ contextTokens: 330_000, compactAt: 400_000, compactCertain: false }));
+    // 80% of where compaction triggers near 400k (about 367K, #1448), though
+    // under a third of the window: the warning says so, without a figure.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 300_000, compactAt: 400_000, compactCertain: false }));
     act(() => onIngested());
     await flush();
     expect(meter()).toHaveAttribute("data-tone", "warning");
-    expect(warning()).toHaveTextContent("Past 80% of 400k · /compact soon");
+    expect(warning()).toHaveTextContent("Nearing compaction · /compact soon");
     expect(warning().closest("[inert]")).toBeNull();
 
+    // Rouge before the compaction it warns about: 95% of about 367K.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 350_000, compactAt: 400_000, compactCertain: false }));
+    act(() => onIngested());
+    await flush();
+    expect(meter()).toHaveAttribute("data-tone", "rouge");
+
     // The user's own window: certain.
-    getSessionUsage.mockResolvedValue(usage({ contextTokens: 240_000, compactAt: 250_000, compactCertain: true }));
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 210_000, compactAt: 250_000, compactCertain: true }));
     act(() => onIngested());
     await flush();
     expect(meter()).toHaveAttribute("data-tone", "rouge");
