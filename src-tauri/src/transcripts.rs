@@ -335,6 +335,9 @@ pub struct LastPrompt {
     pub model: String,
     /// RFC3339 UTC.
     pub ts_utc: String,
+    /// The Claude Code that wrote the line (its `version`); `None` when the
+    /// line names none.
+    pub version: Option<String>,
 }
 
 /// How far back from the end of a transcript [`last_prompt`] looks: a first
@@ -398,17 +401,22 @@ pub fn last_prompt(root: &Path, cwd: &str, session_id: &str) -> Option<LastPromp
             }
             let text = String::from_utf8_lossy(line);
             let Some(u) = parse_transcript_line(&text, session_id) else { continue };
-            let sidechain = serde_json::from_str::<serde_json::Value>(text.trim())
-                .ok()
-                .and_then(|v| v.get("isSidechain").and_then(|s| s.as_bool()))
-                .unwrap_or(false);
+            let v = serde_json::from_str::<serde_json::Value>(text.trim()).ok();
+            let sidechain = v.as_ref().and_then(|v| v.get("isSidechain").and_then(|s| s.as_bool())).unwrap_or(false);
             if sidechain {
                 continue;
             }
+            let version = v
+                .as_ref()
+                .and_then(|v| v.get("version").and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             return Some(LastPrompt {
                 tokens: u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens,
                 model: u.model,
                 ts_utc: u.ts_utc,
+                version,
             });
         }
         if start == 0 {
@@ -429,6 +437,14 @@ pub struct SessionUsage {
     /// The model's context window from the provider catalog; `None` for a
     /// model the catalog doesn't list.
     pub max_context: Option<u64>,
+    /// Where Claude Code will compact the session, short of `max_context`
+    /// (#1445, [`session_compaction_point`]); `None`: the window's end, or
+    /// not known.
+    pub compact_at: Option<u64>,
+    /// Whether that point is certain (the user's own
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) rather than likely; `None` with no
+    /// point.
+    pub compact_certain: Option<bool>,
     /// The session's priced spend in the ledger.
     pub spent_usd: f64,
     /// Ledger rows (billed API calls) of the session.
@@ -499,9 +515,15 @@ pub fn session_usage(
     let max_context = crate::token_engine::catalog()
         .and_then(|c| c.find_model(&model).map(|(_, m)| m.max_context))
         .filter(|w| *w > 0);
+    let compact = prompt.as_ref().and_then(|p| {
+        let user = || crate::orchestrator::cli_runner::UserCompaction::from_env(crate::orchestrator::cli_runner::stage_env_value);
+        session_compaction_point(session_id, p, max_context, user)
+    });
     Ok(Some(SessionUsage {
         context_tokens: prompt.map(|p| p.tokens),
         max_context,
+        compact_at: compact.map(|c| c.0),
+        compact_certain: compact.map(|c| c.1 == crate::orchestrator::cli_runner::Certainty::Certain),
         spent_usd: ledger.spent_usd,
         calls: ledger.calls,
         unpriced_calls: ledger.unpriced_calls,
@@ -509,6 +531,36 @@ pub fn session_usage(
         model,
         as_of,
     }))
+}
+
+/// Per Claude Code session, whether a reading clearly passed its compaction
+/// point ([`session_compaction_point`]). Kept for the app's lifetime: one
+/// small entry per session the Context section has read.
+static SESSION_WATCHES: std::sync::LazyLock<Mutex<HashMap<String, crate::orchestrator::cli_runner::ContextWatch>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Where Claude Code will compact the interactive session `session_id`
+/// (#1445), by Direct's rules
+/// ([`crate::orchestrator::cli_runner::claude_compaction_point`]): the
+/// Claude Code that wrote its last prompt, that prompt's model and `window`,
+/// and the user's own auto-compact variables (`user`, read only when the
+/// version is known: without it there is no point to claim). The user's
+/// `/autocompact` and the answer to Claude Code's one-time 400K prompt live
+/// in settings the app can't see, so Claude Code's own point is never more
+/// than likely. Once a reading clearly passes the point
+/// ([`crate::orchestrator::cli_runner::ContextWatch::compaction_point`]),
+/// the session's point is dropped for good: it compacts elsewhere.
+pub(crate) fn session_compaction_point(
+    session_id: &str,
+    prompt: &LastPrompt,
+    window: Option<u64>,
+    user: impl FnOnce() -> crate::orchestrator::cli_runner::UserCompaction,
+) -> Option<(u64, crate::orchestrator::cli_runner::Certainty)> {
+    let version = prompt.version.as_deref()?;
+    window?;
+    let point = crate::orchestrator::cli_runner::claude_compaction_point(Some(version), window, &prompt.model, &user());
+    point?;
+    SESSION_WATCHES.lock().entry(session_id.to_string()).or_default().compaction_point(prompt.tokens, point)
 }
 
 /// Where a transcript's spend is attributed.

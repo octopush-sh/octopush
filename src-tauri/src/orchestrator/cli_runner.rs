@@ -3706,8 +3706,10 @@ pub(crate) fn apply_stage_env(
 }
 
 /// A variable as the stage's CLI process sees it: the login-shell env, which
-/// the spawn sets over the app's own, else the app's.
-fn stage_env_value(key: &str) -> Option<String> {
+/// the spawn sets over the app's own, else the app's. Also the best the app
+/// can say for a Run terminal's Claude Code, whose shell reads the same
+/// profile (`transcripts::session_compaction_point`, #1445).
+pub(crate) fn stage_env_value(key: &str) -> Option<String> {
     login_shell_env()
         .iter()
         .find(|(k, _)| k == key)

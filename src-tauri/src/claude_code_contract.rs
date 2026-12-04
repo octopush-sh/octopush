@@ -3025,7 +3025,10 @@ fn transcript_tail_gives_the_sessions_last_main_thread_prompt() {
         std::fs::copy(&path, dir.join(format!("{stem}.jsonl"))).unwrap();
         let got = crate::transcripts::last_prompt(root.path(), cwd, &stem);
         assert_eq!(got.as_ref().map(|p| p.tokens), expected, "[{fx}] last prompt");
-        assert!(got.is_some_and(|p| p.model.starts_with("claude-")), "[{fx}] its model");
+        assert!(got.as_ref().is_some_and(|p| p.model.starts_with("claude-")), "[{fx}] its model");
+        // The Claude Code that wrote it: what the session's compaction point
+        // depends on (#1445).
+        assert_eq!(got.and_then(|p| p.version).as_deref(), Some(rec.version.as_str()), "[{fx}] its version");
     }
 }
 
