@@ -249,8 +249,14 @@ pub(crate) struct ContextWatch {
     last: Option<(u64, Option<u64>)>,
     windows: std::collections::HashMap<String, Option<u64>>,
     /// A reading clearly passed the stage's compaction point this attempt
-    /// (#1422): the point is not sent again ([`Self::compaction_point`]).
+    /// (#1422): the point is not sent again ([`Self::compaction_point`])
+    /// unless a compaction brings it back ([`Self::compacted_at`]).
     past_point: bool,
+    /// The window of the last reading (`None`: unknown, or no reading yet).
+    window: Option<u64>,
+    /// The point [`claude_compaction_point`] gave with the last reading,
+    /// sent or dropped.
+    point: Option<(u64, Certainty)>,
     /// The stage's Claude Code version (`None`: unknown).
     version: Option<String>,
     /// The user's own auto-compact variables, as the stage's CLI sees them.
@@ -280,6 +286,7 @@ impl ContextWatch {
     ) -> Option<(u64, Option<u64>)> {
         let (tokens, _) = context_from_stream_event(v)?;
         let window = *self.windows.entry(window_model.to_string()).or_insert_with_key(|m| window_of(m));
+        self.window = window;
         let reading = (tokens, window);
         if self.last == Some(reading) {
             return None;
@@ -306,13 +313,44 @@ impl ContextWatch {
     /// Feed one stream event: true when it is the stage's own
     /// `compact_boundary` ([`is_stage_compact_boundary`]). The last reading
     /// is then forgotten, so the first one after the compaction is handed
-    /// on even if it repeats it (#1422).
+    /// on even if it repeats it (#1422), and a compaction Claude Code made on
+    /// its own may bring a dropped point back ([`Self::compacted_at`]).
     pub(crate) fn compacted(&mut self, v: &Value) -> bool {
         if !is_stage_compact_boundary(v) {
             return false;
         }
         self.last = None;
+        if let Some(pre_tokens) = auto_compaction_pre_tokens(v) {
+            self.compacted_at(pre_tokens);
+        }
         true
+    }
+
+    /// What Claude Code compacting the stage on its own, with `pre_tokens`
+    /// in context just before, says about its point (#1446). Near the point
+    /// it confirms it: the point is kept. Near the window's end (from
+    /// [`NEAR_WINDOW_PERCENT`] of it) after a dropped Likely point, the
+    /// attempt ran on the full window until now, and the point comes back,
+    /// still Likely: a session that starts by resuming a conversation
+    /// already past 400K uses "1M until the conversation compacts", then
+    /// Claude Code's `auto` setting again, which compacts near 400K
+    /// (<https://code.claude.com/docs/en/model-config>, "Sessions that run
+    /// past 400K by default", checked 2026-12-03). Still Likely, since the
+    /// rollout and the user's settings files decide as before; if the
+    /// session doesn't compact there after all, the next reading past the
+    /// point drops it again. Anywhere else (the user's own `/autocompact`,
+    /// say at 700K) the point stays dropped, and so does a Certain one: the
+    /// user's own window takes precedence over every other setting, and the
+    /// docs line is about the default window, so a session that ran past it
+    /// gives no reason to claim it again.
+    pub(crate) fn compacted_at(&mut self, pre_tokens: u64) {
+        let (Some((at, Certainty::Likely)), Some(window)) = (self.point, self.window) else {
+            return;
+        };
+        let near_window = pre_tokens.saturating_mul(100) >= window.saturating_mul(NEAR_WINDOW_PERCENT);
+        if self.past_point && pre_tokens > at && near_window {
+            self.past_point = false;
+        }
     }
 
     /// The compaction point to send with a reading of `tokens` (#1422):
@@ -324,8 +362,10 @@ impl ContextWatch {
     /// own `/autocompact` or settings chose another window, it resumed a
     /// conversation already past the point, or Claude Code raised its window
     /// (2.1.335: "Fixed the context usage indicator showing full after a
-    /// session went back from the 400K auto-compact window to 1M").
+    /// session went back from the 400K auto-compact window to 1M"). Only a
+    /// compaction near the window's end brings it back ([`Self::compacted_at`]).
     pub(crate) fn compaction_point(&mut self, tokens: u64, point: Option<(u64, Certainty)>) -> Option<(u64, Certainty)> {
+        self.point = point;
         if self.past_point {
             return None;
         }
@@ -348,6 +388,26 @@ pub(crate) type ContextReading = (u64, Option<u64>, Option<(u64, Certainty)>);
 /// Code compacts "near" the point, so a reading just over it proves nothing
 /// yet.
 pub const PAST_POINT_PERCENT: u64 = 110;
+
+/// How full the window must have been, in percent of it, for a compaction
+/// to count as one at the window's end ([`ContextWatch::compacted_at`]):
+/// Claude Code compacts the full window some way short of its end, keeping
+/// room for the summary.
+pub const NEAR_WINDOW_PERCENT: u64 = 80;
+
+/// The context just before a compaction Claude Code made on its own: a
+/// `compact_boundary`'s `compact_metadata.pre_tokens` when its `trigger` is
+/// `auto` (the Agent SDK's `SDKCompactBoundaryMessage`,
+/// <https://code.claude.com/docs/en/agent-sdk/typescript>). A manual
+/// `/compact` says nothing about where Claude Code compacts: `None`, as for
+/// a boundary that carries no count.
+pub(crate) fn auto_compaction_pre_tokens(v: &Value) -> Option<u64> {
+    let meta = v.get("compact_metadata")?;
+    if meta.get("trigger").and_then(Value::as_str) != Some("auto") {
+        return None;
+    }
+    meta.get("pre_tokens").and_then(Value::as_u64)
+}
 
 /// Whether a stream event is Claude Code compacting the stage's own
 /// conversation: a `system` event with subtype `compact_boundary` (the
@@ -4595,7 +4655,8 @@ impl CliRunner {
                 // suffix included), or the model Claude Code ran it on instead.
                 let window_model = ran_in_loop.lock().clone().unwrap_or_else(|| stage.agent_model.clone());
                 // Claude Code compacted the stage: its reading starts over
-                // (the journal says so through `entries_from_stream_event`).
+                // (the journal says so through `entries_from_stream_event`),
+                // and a dropped point may come back with the next reading.
                 if context_watch.compacted(value) {
                     emitter.context_cleared();
                 }
