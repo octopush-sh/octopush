@@ -215,26 +215,77 @@ pub(crate) fn has_1m_suffix(model: &str) -> bool {
     model.to_ascii_lowercase().contains("[1m]")
 }
 
-/// The context window of the model a stage runs on (`model`: the stage's
-/// configured model, or the one Claude Code ran it on instead): 1M when the
-/// id carries `[1m]` — the catalog lists the base id's window, which that
-/// session doesn't have — else `catalog`'s window for it. `None` when
-/// unknown: the meter is then hidden, never drawn against a guessed 200k.
-/// Pure.
+/// The window Claude Code runs a built-in model at when the model reaches 1M
+/// only through its `[1m]` variant: "A model that reaches 1M only through its
+/// `[1m]` variant, such as Opus 4.6, runs at 200K without it"
+/// (<https://code.claude.com/docs/en/model-config>, checked 2026-12-03).
+const CLAUDE_CODE_WINDOW_WITHOUT_1M: u64 = 200_000;
+
+/// Whether Claude Code runs `model` at [`CLAUDE_CODE_WINDOW_WITHOUT_1M`]
+/// whatever the catalog lists (#1447): a built-in Anthropic id
+/// ([`is_builtin_claude_model`]) without a native 1M window
+/// ([`is_native_1m_claude`]), such as plain `claude-opus-4-6`, which the
+/// catalog lists at the API's 1M. A gateway's model is sized by the catalog
+/// ([`context_window_env`]), so it is not capped here.
+fn capped_without_1m(model: &str) -> bool {
+    is_builtin_claude_model(model) && !is_native_1m_claude(model)
+}
+
+/// The context window of the model a Claude Code stage runs on (`model`:
+/// the stage's configured model, or the one Claude Code ran it on instead):
+/// 1M when the id carries `[1m]` — the catalog lists the base id's window,
+/// which that session doesn't have — else `catalog`'s window for it, at most
+/// 200K for a built-in model that reaches 1M only through `[1m]`
+/// ([`capped_without_1m`]). `None` when unknown: the meter is then hidden,
+/// never drawn against a guessed 200k. Pure (the built-in catalog it reads
+/// is static).
 pub(crate) fn stage_context_window(model: &str, catalog: impl FnOnce(&str) -> Option<u64>) -> Option<u64> {
     if has_1m_suffix(model) {
         return Some(ONE_M_CONTEXT);
     }
-    catalog(model).filter(|w| *w > 0)
+    let window = catalog(model).filter(|w| *w > 0)?;
+    if capped_without_1m(model) {
+        return Some(window.min(CLAUDE_CODE_WINDOW_WITHOUT_1M));
+    }
+    Some(window)
 }
 
-/// A model's context window from the provider catalog (the one Talk's meter
-/// and Run's Context section read, gateway and custom entries included),
-/// through [`stage_context_window`].
+/// The window of an interactive Claude Code session (Run's Context section)
+/// whose transcript names `model` and last held `tokens`, given the
+/// catalog's `window` for it. The transcript's `message.model` drops the
+/// `[1m]` suffix, so for a built-in model that reaches 1M only through
+/// `[1m]` while the catalog lists 1M ([`capped_without_1m`]) it can't say
+/// which variant runs: a session past 200K is on `[1m]`, so 1M; else `None`,
+/// the meter hidden rather than drawn against a guess (#1447). Any other
+/// model: [`stage_context_window`]. Pure.
+pub(crate) fn session_context_window(model: &str, tokens: Option<u64>, window: Option<u64>) -> Option<u64> {
+    let window = window.filter(|w| *w > 0)?;
+    if capped_without_1m(model) && window > CLAUDE_CODE_WINDOW_WITHOUT_1M {
+        return tokens.filter(|t| *t > CLAUDE_CODE_WINDOW_WITHOUT_1M).map(|_| ONE_M_CONTEXT);
+    }
+    stage_context_window(model, |_| Some(window))
+}
+
+/// A Claude Code stage's context window from the provider catalog (gateway
+/// and custom entries included), through [`stage_context_window`]: what the
+/// Direct stage meter reads.
 pub(crate) fn catalog_context_window(model: &str) -> Option<u64> {
     stage_context_window(model, |m| {
         crate::token_engine::catalog().and_then(|r| r.find_model(m).map(|(_, info)| info.max_context))
     })
+}
+
+/// A model's context window as the provider's API gives it, for Talk's own
+/// engine, which calls the API directly: 1M for a `[1m]` id, else the
+/// catalog's window, never Claude Code's 200K for a model that reaches 1M
+/// only through `[1m]` there (#1447). `None` when unknown.
+pub(crate) fn api_context_window(model: &str) -> Option<u64> {
+    if has_1m_suffix(model) {
+        return Some(ONE_M_CONTEXT);
+    }
+    crate::token_engine::catalog()
+        .and_then(|r| r.find_model(model).map(|(_, info)| info.max_context))
+        .filter(|w| *w > 0)
 }
 
 /// Folds a Claude stage's stream into its latest context reading. The CLI

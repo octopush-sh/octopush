@@ -1055,6 +1055,59 @@ fn stream_json_context_window_follows_a_1m_stage_model() {
     );
 }
 
+/// #1447: model configuration (<https://code.claude.com/docs/en/model-config>,
+/// checked 2026-12-03): "A model that reaches 1M only through its `[1m]`
+/// variant, such as Opus 4.6, runs at 200K without it". The built-in catalog
+/// lists plain `claude-opus-4-6` at the API's 1M, so a Direct stage on it is
+/// sized at 200K and its `[1m]` variant at 1M; the native-1M built-ins keep
+/// the catalog's 1M, and a gateway's model keeps its catalog window.
+#[test]
+fn a_claude_code_stage_on_plain_opus_4_6_is_sized_at_200k() {
+    use crate::orchestrator::cli_runner::stage_context_window;
+    let builtin = crate::provider_router::builtin_providers();
+    let anthropic = &builtin["anthropic"].models;
+    let catalog = |m: &str| {
+        let id = crate::token_engine::normalize_model_id(m);
+        anthropic.iter().find(|x| x.id == id).map(|x| x.max_context)
+    };
+    assert_eq!(catalog("claude-opus-4-6"), Some(1_000_000), "the catalog keeps the API's window");
+    assert_eq!(stage_context_window("claude-opus-4-6", catalog), Some(200_000));
+    assert_eq!(stage_context_window("claude-opus-4-6[1m]", catalog), Some(1_000_000));
+    assert_eq!(stage_context_window("claude-opus-4-6-20260205", catalog), Some(200_000));
+    assert_eq!(stage_context_window("claude-sonnet-4-6", catalog), Some(200_000));
+    assert_eq!(stage_context_window("claude-sonnet-4-6[1m]", catalog), Some(1_000_000));
+    assert_eq!(stage_context_window("claude-haiku-4-5", catalog), Some(200_000));
+    // Every other built-in: what the catalog lists, which the docs give as
+    // a native 1M window ("the Fable models, Sonnet 5 and later, Haiku 5.5,
+    // and Opus 4.7 and later").
+    for m in anthropic.iter().filter(|m| crate::orchestrator::cli_runner::is_native_1m_claude(&m.id)) {
+        assert_eq!(m.max_context, 1_000_000, "{}", m.id);
+        assert_eq!(stage_context_window(&m.id, catalog), Some(1_000_000), "{}", m.id);
+    }
+    // A gateway's model is sized by its own catalog entry.
+    assert_eq!(stage_context_window("litellm/kimi-k3", |_| Some(1_000_000)), Some(1_000_000));
+    // A user's lower window for the plain id is kept.
+    assert_eq!(stage_context_window("claude-opus-4-6", |_| Some(150_000)), Some(150_000));
+}
+
+/// #1447: Run's Context section reads the model from the transcript, whose
+/// `message.model` drops `[1m]`, so for plain-id Opus 4.6 it can't tell
+/// 200K from 1M: the window is withheld until the session holds more than
+/// 200K, which only the `[1m]` variant can. Other models are sized as a stage.
+#[test]
+fn a_run_session_on_opus_4_6_shows_a_window_only_when_its_transcript_can_tell() {
+    use crate::orchestrator::cli_runner::session_context_window;
+    let w = Some(1_000_000);
+    assert_eq!(session_context_window("claude-opus-4-6", Some(150_000), w), None);
+    assert_eq!(session_context_window("claude-opus-4-6", Some(200_000), w), None);
+    assert_eq!(session_context_window("claude-opus-4-6", None, w), None);
+    assert_eq!(session_context_window("claude-opus-4-6", Some(240_000), w), Some(1_000_000));
+    // Sonnet 4.6 is listed at 200K already: the plain window stands.
+    assert_eq!(session_context_window("claude-sonnet-4-6", Some(150_000), Some(200_000)), Some(200_000));
+    assert_eq!(session_context_window("claude-fable-5-2", Some(150_000), w), Some(1_000_000));
+    assert_eq!(session_context_window("gateway-model-nobody-lists", Some(3_000), None), None);
+}
+
 /// #1422: 2.1.334 "Changed auto-compact's per-model auto setting to near
 /// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
 /// now with third-party providers or telemetry off); see `/autocompact`"

@@ -6107,7 +6107,7 @@ impl ChatEngine {
         // (`context::budget`); system prompt and tools are fixed for the turn.
         let fixed_chars = budget::fixed_chars(&system_prompt, &tools);
         let mut model_budget = budget::ContextBudget::for_model(
-            crate::orchestrator::cli_runner::catalog_context_window(&request.model),
+            crate::orchestrator::cli_runner::api_context_window(&request.model),
             turn_max_tokens(&request),
             request.effort,
         );
