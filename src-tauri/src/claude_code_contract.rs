@@ -1260,7 +1260,9 @@ fn the_users_own_auto_compact_window_is_the_stages_point() {
 /// the user's own `/autocompact`, a resumed conversation already past it;
 /// 2.1.335: "Fixed the context usage indicator showing full after a session
 /// went back from the 400K auto-compact window to 1M"), so the point is
-/// dropped for the rest of the attempt, Likely or Certain.
+/// dropped, Likely or Certain, for the rest of the attempt unless a
+/// compaction brings it back (#1446,
+/// `a_compaction_near_the_window_brings_a_dropped_point_back`).
 #[test]
 fn a_stage_past_its_compaction_point_stops_claiming_it() {
     use crate::orchestrator::cli_runner::{Certainty, ContextWatch, PAST_POINT_PERCENT};
@@ -1273,7 +1275,7 @@ fn a_stage_past_its_compaction_point_stops_claiming_it() {
         assert_eq!(watch.compaction_point(440_000, p), p, "at the margin");
         assert_eq!(watch.compaction_point(440_001, p), None, "clearly past it");
         assert_eq!(watch.compaction_point(700_000, p), None);
-        assert_eq!(watch.compaction_point(50_000, p), None, "for the rest of the attempt, a compaction included");
+        assert_eq!(watch.compaction_point(50_000, p), None, "until a compaction near the window's end (#1446)");
         assert_eq!(ContextWatch::default().compaction_point(50_000, p), p, "a new attempt starts over");
     }
     let mut watch = ContextWatch::default();
@@ -1294,26 +1296,30 @@ fn a_stage_past_its_compaction_point_stops_claiming_it() {
 /// on carries the point until a reading passes it
 /// (`ContextWatch::reading` → `compaction_point`). The attempt builds its
 /// watch and emits through exactly those two.
+/// A stage's watch on Claude Code 2.1.334 whose CLI sees exactly `pairs`:
+/// every variable the watch reads is set empty unless a case sets it, so the
+/// process's own environment can't leak in.
+fn stage_watch_with(pairs: &[(&'static str, &'static str)]) -> crate::orchestrator::cli_runner::ContextWatch {
+    use crate::orchestrator::cli_runner::{with_login_shell_env, ContextWatch};
+    let mut env: Vec<(&str, &str)> = [
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        "DISABLE_COMPACT",
+        "DISABLE_AUTO_COMPACT",
+        "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    ]
+    .into_iter()
+    .filter(|k| !pairs.iter().any(|(n, _)| n == k))
+    .map(|k| (k, ""))
+    .collect();
+    env.extend_from_slice(pairs);
+    with_login_shell_env(&env, || ContextWatch::for_stage(Some("2.1.334".to_string())))
+}
+
 #[test]
 fn a_stages_context_watch_reads_the_users_variables_and_drops_a_passed_point() {
-    use crate::orchestrator::cli_runner::{with_login_shell_env, Certainty, ContextWatch};
-    // Every variable the watch reads, set empty unless a case sets it, so
-    // the process's own environment can't leak in.
-    fn watch_with(pairs: &[(&'static str, &'static str)]) -> ContextWatch {
-        let mut env: Vec<(&str, &str)> = [
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-            "DISABLE_COMPACT",
-            "DISABLE_AUTO_COMPACT",
-            "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
-        ]
-        .into_iter()
-        .filter(|k| !pairs.iter().any(|(n, _)| n == k))
-        .map(|k| (k, ""))
-        .collect();
-        env.extend_from_slice(pairs);
-        with_login_shell_env(&env, || ContextWatch::for_stage(Some("2.1.334".to_string())))
-    }
+    use crate::orchestrator::cli_runner::{Certainty, ContextWatch};
+    let watch_with = stage_watch_with;
     let msg = |id: &str, tokens: u64| {
         serde_json::json!({
             "type": "assistant", "parent_tool_use_id": null,
@@ -1323,8 +1329,8 @@ fn a_stages_context_watch_reads_the_users_variables_and_drops_a_passed_point() {
     let window = |_: &str| Some(1_000_000u64);
     let likely = Some((400_000u64, Certainty::Likely));
 
-    // Claude Code's own point, until a reading passes it; a compaction after
-    // that doesn't bring it back in this attempt.
+    // Claude Code's own point, until a reading passes it; a compaction that
+    // says nothing about where it happened doesn't bring it back (#1446).
     let mut watch = watch_with(&[]);
     assert_eq!(watch.reading(&msg("m1", 300_000), "claude-opus-5-5", window), Some((300_000, Some(1_000_000), likely)));
     assert_eq!(watch.reading(&msg("m1", 300_000), "claude-opus-5-5", window), None, "unchanged");
@@ -1398,6 +1404,87 @@ fn stream_json_compact_boundary_journals_a_line_and_resets_the_reading() {
         Some((30_000, Some(1_000_000))),
         "the first reading after a compaction is handed on"
     );
+}
+
+/// #1446: a compaction Claude Code made on its own tells where it compacted
+/// (`compact_metadata.pre_tokens`). A stage that resumed a conversation
+/// already past 400K runs on 1M "until the conversation compacts", then back
+/// on `auto`, near 400K (model configuration, "Sessions that run past 400K
+/// by default"): its dropped point comes back with the next reading, still
+/// Likely, so the row, `get_run` and `run://context` claim it again together.
+/// Anywhere else, a manual `/compact` or the user's own window, it stays
+/// dropped.
+#[test]
+fn a_compaction_near_the_window_brings_a_dropped_point_back() {
+    use crate::orchestrator::cli_runner::{auto_compaction_pre_tokens, Certainty, NEAR_WINDOW_PERCENT};
+    assert_eq!(NEAR_WINDOW_PERCENT, 80);
+    let msg = |id: &str, tokens: u64| {
+        serde_json::json!({
+            "type": "assistant", "parent_tool_use_id": null,
+            "message": { "id": id, "model": "claude-opus-5-5", "usage": { "input_tokens": tokens } }
+        })
+    };
+    let boundary = |trigger: &str, pre: u64| {
+        serde_json::json!({
+            "type": "system", "subtype": "compact_boundary", "session_id": "s1",
+            "compact_metadata": { "trigger": trigger, "pre_tokens": pre }
+        })
+    };
+    let window = |_: &str| Some(1_000_000u64);
+    let model = "claude-opus-5-5";
+    let likely = Some((400_000u64, Certainty::Likely));
+
+    assert_eq!(auto_compaction_pre_tokens(&boundary("auto", 401_200)), Some(401_200));
+    assert_eq!(auto_compaction_pre_tokens(&boundary("manual", 401_200)), None, "a manual /compact");
+    assert_eq!(auto_compaction_pre_tokens(&serde_json::json!({ "type": "system", "subtype": "compact_boundary" })), None);
+
+    // Resumed past 400K: the point is dropped, Claude Code compacts near 1M,
+    // and the point comes back, Likely, until a reading passes it again.
+    let mut watch = stage_watch_with(&[]);
+    assert_eq!(watch.reading(&msg("m1", 820_000), model, window), Some((820_000, Some(1_000_000), None)));
+    assert!(watch.compacted(&boundary("auto", 960_000)));
+    assert_eq!(watch.reading(&msg("m2", 60_000), model, window), Some((60_000, Some(1_000_000), likely)));
+    assert_eq!(watch.reading(&msg("m3", 380_000), model, window), Some((380_000, Some(1_000_000), likely)));
+    // A compaction near the point confirms it.
+    assert!(watch.compacted(&boundary("auto", 401_200)));
+    assert_eq!(watch.reading(&msg("m4", 70_000), model, window), Some((70_000, Some(1_000_000), likely)));
+    assert_eq!(watch.reading(&msg("m5", 450_000), model, window), Some((450_000, Some(1_000_000), None)), "past it again");
+
+    // Dropped, then compacted short of the window's end (the user's own
+    // `/autocompact`): it compacts elsewhere, the point stays dropped.
+    let mut watch = stage_watch_with(&[]);
+    assert_eq!(watch.reading(&msg("m1", 600_000), model, window), Some((600_000, Some(1_000_000), None)));
+    assert!(watch.compacted(&boundary("auto", 700_000)));
+    assert_eq!(watch.reading(&msg("m2", 60_000), model, window), Some((60_000, Some(1_000_000), None)));
+
+    // A manual /compact near the window, or a boundary with no count: dropped.
+    for b in [boundary("manual", 960_000), serde_json::json!({ "type": "system", "subtype": "compact_boundary" })] {
+        let mut watch = stage_watch_with(&[]);
+        assert_eq!(watch.reading(&msg("m1", 900_000), model, window), Some((900_000, Some(1_000_000), None)));
+        assert!(watch.compacted(&b));
+        assert_eq!(watch.reading(&msg("m2", 60_000), model, window), Some((60_000, Some(1_000_000), None)), "{b}");
+    }
+
+    // A sub-agent's compaction is its own.
+    let mut watch = stage_watch_with(&[]);
+    assert_eq!(watch.reading(&msg("m1", 900_000), model, window), Some((900_000, Some(1_000_000), None)));
+    let mut sub = boundary("auto", 960_000);
+    sub["parent_tool_use_id"] = serde_json::json!("toolu_1");
+    assert!(!watch.compacted(&sub));
+    assert_eq!(watch.reading(&msg("m2", 60_000), model, window), Some((60_000, Some(1_000_000), None)));
+
+    // The user's own window, passed: Certain, so it stays dropped even after
+    // a compaction near the window's end.
+    let mut watch = stage_watch_with(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "250k")]);
+    assert_eq!(watch.reading(&msg("m1", 300_000), model, window), Some((300_000, Some(1_000_000), None)));
+    assert!(watch.compacted(&boundary("auto", 960_000)));
+    assert_eq!(watch.reading(&msg("m2", 60_000), model, window), Some((60_000, Some(1_000_000), None)));
+
+    // The run attempt feeds every event to `compacted` before `reading`, so
+    // the point a compaction brings back rides with the next reading.
+    let src = include_str!("orchestrator/cli_runner.rs");
+    let fold = src.find("if context_watch.compacted(value)").expect("the fold feeds compactions");
+    assert!(fold < src.find("context_watch.reading(value, &window_model, catalog_context_window)").unwrap());
 }
 
 #[test]
