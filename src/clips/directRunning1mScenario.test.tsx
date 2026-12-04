@@ -60,9 +60,11 @@ describe("direct-running-1m scenario", () => {
     const reading = stageContextReading(stage)!;
     expect(reading.label).toBe("ctx 330k / 1M");
     expect(reading.compactNote).toBe("may compact near 400k");
-    // 330k is past 80% of 400k: amber, though only a third of the window.
+    // 330k is past 80% of 400k: amber, and the card says that share, not
+    // the third of the window that would contradict its colour (#1444).
     expect(reading.tone).toBe("warning");
-    expect(reading.cardLabel).toBe("ctx 33%");
+    expect(reading.cardLabel).toBe("ctx 82%");
+    expect(reading.cardTitle).toBe("Context: 330k of 1M tokens; 82% of the way to 400k, where Claude Code may compact");
     // The run card keeps its reading beside the short model name.
     expect(subjectShedsContext(String(stage.position + 1), shortModel(stage.agentModel), reading.cardLabel, [])).toBe(false);
   });

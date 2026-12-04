@@ -73,3 +73,6 @@ octopus.db-journal
 
 # Vitest JSON report written by the build routine
 vitest-summary.json
+
+# Vitest JSON reports written by local or agent runs
+vt-report.json

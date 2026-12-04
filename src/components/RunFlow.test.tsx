@@ -538,6 +538,39 @@ describe("RunFlow — the running stage's context meter (#895)", () => {
     expect(container.querySelector(".sr-only")?.textContent).toBe("Context: 142k of 200k tokens");
   });
 
+  it("reads the share of a compaction point short of the window, so figure and tone agree (#1444)", () => {
+    const point = { contextWindow: 1_000_000, compactAt: 400_000, compactCertain: false };
+    const { container, rerender } = render(
+      <RunFlow stages={running({ contextTokens: 330_000, ...point })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
+    );
+    expect(ctxEl(container)).toHaveTextContent("ctx 82%");
+    expect(ctxEl(container)).toHaveClass("text-octo-warning");
+    expect(ctxEl(container)).not.toHaveClass("octo-demote-shed");
+    expect(ctxEl(container).getAttribute("title")).toBe(
+      "Context: 330k of 1M tokens; 82% of the way to 400k, where Claude Code may compact",
+    );
+    rerender(
+      <RunFlow stages={running({ contextTokens: 380_000, ...point })} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />,
+    );
+    expect(ctxEl(container)).toHaveTextContent("ctx 95%");
+    expect(ctxEl(container)).toHaveClass("text-octo-rouge");
+  });
+
+  it("gives screen readers the compaction point when that reading is shed", () => {
+    const { container } = render(
+      <RunFlow
+        stages={running({ contextTokens: 330_000, contextWindow: 1_000_000, compactAt: 400_000, compactCertain: true, effort: "high" })}
+        selectedStageId="a"
+        beaconStageId={null}
+        onSelectStage={() => {}}
+      />,
+    );
+    expect(ctxEl(container)).toHaveClass("octo-demote-shed");
+    expect(container.querySelector(".sr-only")?.textContent).toBe(
+      "Context: 330k of 1M tokens; 82% of the way to 400k, where Claude Code compacts",
+    );
+  });
+
   it("reads the newest live reading over a stale stage row", () => {
     (live as any).liveContextByStage = { a: { contextTokens: 180_000, contextWindow: 200_000 } };
     try {

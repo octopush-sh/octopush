@@ -53,9 +53,12 @@ export function essenceShedsTokens(position: string, cost: string, tokens: strin
 export interface StageContextReading {
   /** The focus pane's reading: `ctx 142k / 200k`. */
   label: string;
-  /** The running card's shorter reading: `ctx 71%`, rounded down. */
+  /** The running card's shorter reading: `ctx 71%`, rounded down. With a
+   *  compaction point it is the share of that point (`ctx 82%` at 330k of a
+   *  1M window compacting near 400k), so it agrees with the tone (#1444). */
   cardLabel: string;
-  /** The card's tooltip: `Context: 142k of 200k tokens`. */
+  /** The card's tooltip: `Context: 142k of 200k tokens`; with a compaction
+   *  point, `…; 82% of the way to 400k, where Claude Code may compact`. */
   cardTitle: string;
   tone: ContextTone;
   /** Share of the window used, 0–100. */
@@ -84,8 +87,10 @@ export interface StageContext {
   compactCertain?: boolean | null;
 }
 
-/** The share of the window used, rounded DOWN to a whole percent: 99.9% reads
- *  99%, so "100%" only ever means a full window. */
+/** The share of `limit` used, rounded DOWN to a whole percent and capped at
+ *  100%: 99.9% reads 99%, so "100%" only ever means the limit is reached. The
+ *  limit is the window, or on the running card the compaction point (#1444),
+ *  where "100%" means at or past that point. */
 export function contextPercent(used: number, limit: number): number {
   return limit > 0 ? Math.floor((Math.min(used, limit) / limit) * 100) : 0;
 }
@@ -99,10 +104,20 @@ export function stageContextReading(s: StageContext): StageContextReading | null
   const share = contextPercent(used, limit);
   const compactNote = compactAt != null ? compactCaption(compactAt, !!s.compactCertain) : null;
   const tail = compactNote ? `; Claude Code ${compactNote}` : "";
+  // With a compaction point the card's figure is the share of that point, the
+  // one its tone is measured against (#1444): an amber `ctx 33%` of a 1M
+  // window would contradict itself. Its tooltip names the point.
+  const cardShare = compactAt != null ? contextPercent(used, compactAt) : share;
+  const cardTail =
+    compactAt != null
+      ? `; ${cardShare}% of the way to ${formatContextTokens(compactAt)}, where Claude Code ${
+          s.compactCertain ? "compacts" : "may compact"
+        }`
+      : "";
   return {
     label: `ctx ${formatContextTokens(used)} / ${formatContextTokens(limit)}`,
-    cardLabel: `ctx ${share}%`,
-    cardTitle: `Context: ${formatContextTokens(used)} of ${formatContextTokens(limit)} tokens${tail}`,
+    cardLabel: `ctx ${cardShare}%`,
+    cardTitle: `Context: ${formatContextTokens(used)} of ${formatContextTokens(limit)} tokens${cardTail}`,
     tone,
     pct,
     title: `Context: ${used.toLocaleString("en-US")} of ${limit.toLocaleString("en-US")} tokens (${share}%), the prompt of the stage's latest message${tail}`,

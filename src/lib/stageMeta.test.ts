@@ -137,15 +137,34 @@ describe("stageContextReading with a compaction point (#1422)", () => {
     expect(read(320_000).tone).toBe("warning");
     expect(read(379_999).tone).toBe("warning");
     expect(read(380_000).tone).toBe("rouge");
-    // The share stays the window's.
-    expect(read(380_000).cardLabel).toBe("ctx 38%");
+    // The focus pane's reading stays the window's.
     expect(read(380_000).label).toBe("ctx 380k / 1M");
+  });
+
+  it("gives the card the share of that point, so its figure agrees with its tone (#1444)", () => {
+    // Never an amber "ctx 33%" or a rouge "ctx 38%".
+    expect(read(330_000).cardLabel).toBe("ctx 82%");
+    expect(read(330_000).tone).toBe("warning");
+    expect(read(380_000).cardLabel).toBe("ctx 95%");
+    expect(read(380_000).tone).toBe("rouge");
+    // Rounded down like the window's share: 79.99% is calm and reads 79%.
+    expect(read(319_999).cardLabel).toBe("ctx 79%");
+    expect(read(320_000).cardLabel).toBe("ctx 80%");
+    // Past the point it reads 100%, never more.
+    expect(read(420_000).cardLabel).toBe("ctx 100%");
+    // It still fits the card beside the short model name.
+    expect(subjectShedsContext("2", "opus-5-5", read(330_000).cardLabel, [])).toBe(false);
   });
 
   it("says where it compacts, certainly or likely, in the note and the tooltips", () => {
     expect(read(100_000).compactNote).toBe("compacts near 400k");
     expect(read(100_000, false).compactNote).toBe("may compact near 400k");
-    expect(read(100_000).cardTitle).toBe("Context: 100k of 1M tokens; Claude Code compacts near 400k");
+    expect(read(100_000).cardTitle).toBe(
+      "Context: 100k of 1M tokens; 25% of the way to 400k, where Claude Code compacts",
+    );
+    expect(read(330_000, false).cardTitle).toBe(
+      "Context: 330k of 1M tokens; 82% of the way to 400k, where Claude Code may compact",
+    );
     expect(read(100_000, false).title).toBe(
       "Context: 100,000 of 1,000,000 tokens (10%), the prompt of the stage's latest message; Claude Code may compact near 400k",
     );
@@ -156,6 +175,9 @@ describe("stageContextReading with a compaction point (#1422)", () => {
       stageContextReading({ contextTokens: 170_000, contextWindow: 200_000, compactAt, compactCertain: true })!;
     expect(at(400_000).compactNote).toBeNull();
     expect(at(400_000).tone).toBe("warning");
+    // The card's share is then the window's.
+    expect(at(400_000).cardLabel).toBe("ctx 85%");
+    expect(at(400_000).cardTitle).toBe("Context: 170k of 200k tokens");
     expect(at(200_000).compactNote).toBeNull();
     expect(at(null).compactNote).toBeNull();
     expect(stageContextReading({ contextTokens: 142_000, contextWindow: 200_000 })!.compactNote).toBeNull();
