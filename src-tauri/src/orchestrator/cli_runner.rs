@@ -312,23 +312,33 @@ pub(crate) struct ContextWatch {
     version: Option<String>,
     /// The user's own auto-compact variables, as the stage's CLI sees them.
     user: UserCompaction,
+    /// The user's own [`DISABLE_1M_CONTEXT_ENV`] is on: each window goes
+    /// through [`window_without_1m`] (#1449).
+    no_1m: bool,
 }
 
 impl ContextWatch {
     /// The watch for one attempt of a Claude stage on Claude Code `version`,
     /// with the user's own auto-compact variables read the way its CLI
     /// process will see them ([`UserCompaction::from_env`] through
-    /// [`stage_env_value`]).
+    /// [`stage_env_value`]), its [`DISABLE_1M_CONTEXT_ENV`] included
+    /// ([`user_1m_context_off`]).
     pub(crate) fn for_stage(version: Option<String>) -> Self {
-        Self { version, user: UserCompaction::from_env(stage_env_value), ..Self::default() }
+        Self {
+            version,
+            user: UserCompaction::from_env(stage_env_value),
+            no_1m: user_1m_context_off(stage_env_value),
+            ..Self::default()
+        }
     }
 
     /// Feed one stream event. `window_model` is the model whose window the
     /// stage has — its configured model (a `[1m]` id included), or the one
     /// Claude Code ran it on instead — never the message's `message.model`,
     /// which drops the `[1m]` suffix. `window_of` looks a model's window up
-    /// (once per model). Returns the reading to persist — `(tokens, window)`
-    /// — when it changed.
+    /// (once per model), held to 200K while the user turned 1M context off
+    /// ([`window_without_1m`]). Returns the reading to persist —
+    /// `(tokens, window)` — when it changed.
     pub(crate) fn observe(
         &mut self,
         v: &Value,
@@ -336,7 +346,15 @@ impl ContextWatch {
         window_of: impl FnOnce(&str) -> Option<u64>,
     ) -> Option<(u64, Option<u64>)> {
         let (tokens, _) = context_from_stream_event(v)?;
-        let window = *self.windows.entry(window_model.to_string()).or_insert_with_key(|m| window_of(m));
+        let no_1m = self.no_1m;
+        let window = *self.windows.entry(window_model.to_string()).or_insert_with_key(|m| {
+            let window = window_of(m);
+            if no_1m {
+                window_without_1m(m, window)
+            } else {
+                window
+            }
+        });
         self.window = window;
         let reading = (tokens, window);
         if self.last == Some(reading) {
@@ -574,16 +592,43 @@ pub const COMPACTION_SWITCH_ENVS: [&str; 3] = ["DISABLE_COMPACT", "DISABLE_AUTO_
 /// checked 2026-12-03). Any value counts.
 pub const AUTOCOMPACT_PCT_ENV: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 
+/// The values that turn an on/off variable off. The reference: on/off
+/// variables take `1`, `true`, `yes` or `on` to turn on and `0`, `false`,
+/// `no` or `off` to turn off, in any casing
+/// (<https://code.claude.com/docs/en/env-vars>, checked 2026-12-04; #1449).
+const ENV_SWITCH_OFF: [&str; 4] = ["0", "false", "no", "off"];
+
 /// Whether an on/off variable's value turns it on: set, not empty, and not
-/// `0` or `false` (any case). The reference documents `0` and `false` as off
-/// for "most on/off variables" (its `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
-/// entry, the exception: "Setting it to `0` or `false` still disables this
-/// traffic, unlike most on/off variables";
-/// <https://code.claude.com/docs/en/env-vars>, checked 2026-12-03). Any other
-/// value counts as on, so the app never claims a point Claude Code may have
-/// turned off. Pure.
+/// one of [`ENV_SWITCH_OFF`] (any case). Any other value counts as on, so
+/// the app never claims a point Claude Code may have turned off. Pure.
 pub(crate) fn env_switch_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("0") && !v.eq_ignore_ascii_case("false"))
+    value.map(str::trim).is_some_and(|v| !v.is_empty() && !ENV_SWITCH_OFF.iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// The window Claude Code gives `model` while the user's own
+/// [`DISABLE_1M_CONTEXT_ENV`] is on (#1449), given the meter's `window` for
+/// it: "turn off 1M context window support … holds models that run with the
+/// 1M window by default to a 200K window" (<https://code.claude.com/docs/en/env-vars>,
+/// checked 2026-12-03), and 2.1.323 for an id Claude Code doesn't recognize,
+/// which it would otherwise assume at 1M: "`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`
+/// to keep 200K". So [`KEPT_CONTEXT_WITHOUT_1M`] for a built-in id, a `[1m]`
+/// id, and any window of 1M or more. A gateway's window between 200K and 1M
+/// stands: the stage gives it [`MAX_CONTEXT_TOKENS_ENV`]
+/// ([`context_window_env`]), and which of the two Claude Code follows is not
+/// documented. Pure (the built-in catalog it reads is static).
+pub(crate) fn window_without_1m(model: &str, window: Option<u64>) -> Option<u64> {
+    let window = window?;
+    if window <= KEPT_CONTEXT_WITHOUT_1M {
+        return Some(window);
+    }
+    let held = is_builtin_claude_model(model) || has_1m_suffix(model) || window >= UNRECOGNIZED_MODEL_CONTEXT;
+    Some(if held { KEPT_CONTEXT_WITHOUT_1M } else { window })
+}
+
+/// Whether the user's own [`DISABLE_1M_CONTEXT_ENV`] is on, read through
+/// `get` ([`stage_env_value`]: as a stage's CLI process will see it).
+pub(crate) fn user_1m_context_off(get: impl Fn(&str) -> Option<String>) -> bool {
+    env_switch_on(get(DISABLE_1M_CONTEXT_ENV).as_deref())
 }
 
 /// The user's own settings in a stage's environment that bear on where

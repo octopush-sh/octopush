@@ -514,12 +514,18 @@ pub fn session_usage(
         Some(p) => (p.model.clone(), p.ts_utc.clone()),
         None => (ledger.last_model.clone(), ledger.last_ts.clone()),
     };
-    // Claude Code's window, not the API's (#1447).
+    // Claude Code's window, not the API's (#1447), held to 200K while the
+    // user turned 1M context off (#1449).
     let max_context = crate::orchestrator::cli_runner::session_context_window(
         &model,
         prompt.as_ref().map(|p| p.tokens),
         crate::token_engine::catalog().and_then(|c| c.find_model(&model).map(|(_, m)| m.max_context)),
     );
+    let max_context = if crate::orchestrator::cli_runner::user_1m_context_off(crate::orchestrator::cli_runner::stage_env_value) {
+        crate::orchestrator::cli_runner::window_without_1m(&model, max_context)
+    } else {
+        max_context
+    };
     let compact = prompt.as_ref().and_then(|p| {
         let user = || crate::orchestrator::cli_runner::UserCompaction::from_env(crate::orchestrator::cli_runner::stage_env_value);
         session_compaction_point(session_id, p, max_context, user)
