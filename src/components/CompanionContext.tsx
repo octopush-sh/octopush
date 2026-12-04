@@ -89,7 +89,11 @@ export function CompanionContext({
   onSettingsClick,
 }: Props) {
   // The meter warns as the context window fills — amber past 80%, rouge
-  // past 95% (`ContextMeter`, shared with Run's Context section).
+  // past 95% (`ContextMeter`, shared with Run's Context section). It takes
+  // no compaction point (#1445): Talk runs on its own engine, which never
+  // compacts the conversation. Its context guard (`context::budget`) only
+  // shortens older tool results in the request past 70% of the window, and a
+  // conversation with little tool output grows to the window's end.
   const { pct } = contextTone(tokensUsed, tokensLimit);
 
   const cost = useThreadCost(workspaceId ?? "");

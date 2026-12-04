@@ -209,6 +209,19 @@ describe("CompanionContext — budgets, capabilities, rows", () => {
     expect(screen.getByText("250k / 1M")).toBeInTheDocument();
   });
 
+  it("measures a 1M conversation against the window only: Talk's engine never compacts it (#1445)", async () => {
+    let container!: HTMLElement;
+    await act(async () => {
+      ({ container } = render(<CompanionContext {...baseProps} tokensUsed={380_000} tokensLimit={1_000_000} />));
+    });
+    // Near 400K, where Claude Code may compact a session on the same model,
+    // a Talk conversation is still calm: no tick, no caption.
+    expect(container.querySelector("[data-compact-tick]")).toBeNull();
+    expect(container.querySelector("[data-compact-caption]")).toBeNull();
+    expect(container.querySelector("[data-tone]")).toHaveAttribute("data-tone", "ok");
+    expect(screen.queryByText(/compact near/)).toBeNull();
+  });
+
   it("lists the instruction files the conversation follows, before the MCP servers", async () => {
     listProjectInstructions.mockResolvedValue({
       files: [{ label: "CLAUDE.md", path: "/wt/CLAUDE.md", tokens: 3100, trimmed: false }],

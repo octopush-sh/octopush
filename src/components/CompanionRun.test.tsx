@@ -327,6 +327,49 @@ describe("CompanionRun · Context", () => {
     expect(warning().closest("[inert]")).toBeNull();
   });
 
+  it("measures against where Claude Code may compact the session, and says how sure it is (#1445)", async () => {
+    sessions([term("t-a", "claude", "agent")], "t-a");
+    // A 1M session on Claude Code 2.1.334: likely near 400K.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 300_000, compactAt: 400_000, compactCertain: false }));
+    render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
+    await flush();
+    const meter = () => within(contextSection()!).getByTestId("run-context-meter");
+    const warning = () => within(contextSection()!).getByTestId("run-context-warning");
+    expect(meter()).toHaveTextContent("300k / 1M");
+    expect(meter().querySelector("[data-compact-tick]")).not.toBeNull();
+    expect(meter().querySelector("[data-compact-caption]")).toHaveTextContent("may compact near 400k");
+    expect(meter().querySelector("[title]")).toHaveAttribute(
+      "title",
+      "The last prompt's size against the model's context window · 30% used; Claude Code may compact near 400k",
+    );
+    expect(meter()).toHaveAttribute("data-tone", "ok");
+    expect(warning().closest("[inert]")).not.toBeNull();
+
+    // 80% of the point, though a third of the window: the warning names it.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 330_000, compactAt: 400_000, compactCertain: false }));
+    act(() => onIngested());
+    await flush();
+    expect(meter()).toHaveAttribute("data-tone", "warning");
+    expect(warning()).toHaveTextContent("Past 80% of 400k · /compact soon");
+    expect(warning().closest("[inert]")).toBeNull();
+
+    // The user's own window: certain.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 240_000, compactAt: 250_000, compactCertain: true }));
+    act(() => onIngested());
+    await flush();
+    expect(meter()).toHaveAttribute("data-tone", "rouge");
+    expect(meter().querySelector("[data-compact-caption]")).toHaveTextContent(/^compacts near 250k$/);
+
+    // Past the point, the backend stops claiming it: the window again.
+    getSessionUsage.mockResolvedValue(usage({ contextTokens: 500_000, compactAt: null, compactCertain: null }));
+    act(() => onIngested());
+    await flush();
+    expect(meter().querySelector("[data-compact-tick]")).toBeNull();
+    expect(meter().querySelector("[data-compact-caption]")).toBeNull();
+    expect(meter()).toHaveAttribute("data-tone", "ok");
+    expect(warning().closest("[inert]")).not.toBeNull();
+  });
+
   it("drops the meter when the context size or the window is unknown, and keeps the rest", async () => {
     sessions([term("t-a", "claude", "agent")], "t-a");
     getSessionUsage.mockResolvedValue(usage({ contextTokens: null, cacheHitPct: null }));
