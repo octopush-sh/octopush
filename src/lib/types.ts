@@ -620,6 +620,15 @@ export interface SessionUsage {
   /** The model's context window from the provider catalog; null for a model
    *  the catalog doesn't list. */
   maxContext: number | null;
+  /** Where Claude Code will compact the session, short of `maxContext`
+   *  (#1445: Direct's rules on the session's Claude Code version and model,
+   *  dropped once a reading clearly passes it); null/absent when that is the
+   *  window's end or not known. */
+  compactAt?: number | null;
+  /** That point is certain (the user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW`),
+   *  not just likely (Claude Code's own setting, which `/autocompact` and its
+   *  one-time 400K prompt can change where the app can't see). */
+  compactCertain?: boolean | null;
   /** Priced spend of the session's ledger rows. */
   spentUsd: number;
   /** Ledger rows (billed API calls) of the session. */

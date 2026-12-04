@@ -18,8 +18,9 @@ import {
 import { tourId } from "../lib/tour/ids";
 import { CompanionSection } from "./CompanionSection";
 import { CompanionLink } from "./CompanionLink";
-import { ContextMeter, contextTone } from "./ContextMeter";
+import { compactCaption, compactsEarly, ContextMeter, contextTone } from "./ContextMeter";
 import { usd } from "./CompanionContext";
+import { formatContextTokens } from "../lib/cost";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { Reveal } from "./primitives/Reveal";
 import { ResultCard } from "./ResultCard";
@@ -139,8 +140,12 @@ function ContextSection({ workspaceId }: { workspaceId: string }) {
 
 function ContextBody({ usage }: { usage: SessionUsage }) {
   const { contextTokens, maxContext } = usage;
-  const { pct, tone } = contextTone(contextTokens ?? 0, maxContext ?? 0);
+  // Where Claude Code will compact the session, when that is short of the
+  // window (#1445): the meter and the warning measure against it.
+  const compactAt = compactsEarly(usage.compactAt, maxContext) ? usage.compactAt! : null;
+  const { pct, tone } = contextTone(contextTokens ?? 0, maxContext ?? 0, compactAt);
   const warn = contextTokens != null && maxContext != null && tone !== "ok";
+  const compactNote = compactAt != null ? `; Claude Code ${compactCaption(compactAt, !!usage.compactCertain)}` : "";
   const unpriced = usage.unpricedCalls > 0;
   return (
     <div className="px-3.5 pt-1">
@@ -149,10 +154,12 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
           <ContextMeter
             used={contextTokens}
             limit={maxContext}
+            compactAt={compactAt}
+            compactCertain={usage.compactCertain}
             testId="run-context-meter"
             title={
               maxContext != null
-                ? `The last prompt's size against the model's context window · ${Math.round(pct)}% used`
+                ? `The last prompt's size against the model's context window · ${Math.round(pct)}% used${compactNote}`
                 : "The last prompt's size · this model's context window isn't in the catalog"
             }
           />
@@ -190,7 +197,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
       </dl>
       <Reveal open={warn}>
         <p data-testid="run-context-warning" className="m-0 pt-2 font-mono text-[10px] text-octo-warning">
-          Past 80% · /compact soon
+          {compactAt != null ? `Past 80% of ${formatContextTokens(compactAt)}` : "Past 80%"} · /compact soon
         </p>
       </Reveal>
     </div>

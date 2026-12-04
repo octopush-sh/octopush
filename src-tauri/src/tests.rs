@@ -19337,7 +19337,7 @@ mod transcript_tests {
         .unwrap();
         assert_eq!(
             last_prompt(root.path(), cwd, "cc-a"),
-            Some(LastPrompt { tokens: 148_012, model: m.into(), ts_utc: "2026-11-18T10:01:00+00:00".into() }),
+            Some(LastPrompt { tokens: 148_012, model: m.into(), ts_utc: "2026-11-18T10:01:00+00:00".into(), version: None }),
         );
         // No transcript, another cwd, or an id that would leave the directory: nothing.
         assert_eq!(last_prompt(root.path(), cwd, "cc-missing"), None);
@@ -19455,6 +19455,105 @@ mod transcript_tests {
         let b = session_usage(&db, root.path(), "term-b", "cc-b", at_b).unwrap().unwrap();
         assert_eq!((b.context_tokens, b.model.as_str(), b.as_of.as_str()), (None, m, "2026-11-18T10:03:00+00:00"));
         assert!(b.spent_usd > 0.0);
+    }
+
+    /// #1445: a Run session's compaction point follows Direct's rules
+    /// (`claude_compaction_point`) on the Claude Code that wrote its last
+    /// prompt, and is dropped for good once a reading clearly passes it.
+    #[test]
+    fn a_run_sessions_compaction_point_follows_directs_rules_and_is_dropped_once_passed() {
+        use crate::orchestrator::cli_runner::{Certainty, UserCompaction, AUTO_COMPACT_POINT_1M, CLAUDE_AUTO_COMPACT_400K_FLOOR};
+        use crate::transcripts::{session_compaction_point, LastPrompt};
+        let prompt = |tokens: u64, model: &str, version: Option<&str>| LastPrompt {
+            tokens,
+            model: model.into(),
+            ts_utc: "2026-12-04T10:00:00+00:00".into(),
+            version: version.map(str::to_string),
+        };
+        let none = UserCompaction::default;
+        let v = Some(CLAUDE_AUTO_COMPACT_400K_FLOOR);
+        let w = Some(1_000_000);
+        let likely = Some((AUTO_COMPACT_POINT_1M, Certainty::Likely));
+
+        // A native 1M model on Claude Code 2.1.334: likely near 400K.
+        assert_eq!(session_compaction_point("cc-1445-a", &prompt(150_000, "claude-opus-5-5", v), w, none), likely);
+        // No version on the line, or an older Claude Code: no point; without
+        // a version the user's variables are never read.
+        let unread = || -> UserCompaction { panic!("read without a version") };
+        assert_eq!(session_compaction_point("cc-1445-b", &prompt(150_000, "claude-opus-5-5", None), w, unread), None);
+        assert_eq!(session_compaction_point("cc-1445-b", &prompt(150_000, "claude-opus-5-5", Some("2.1.333")), w, none), None);
+        // A window the catalog doesn't know, or a model without a native 1M window.
+        assert_eq!(session_compaction_point("cc-1445-c", &prompt(150_000, "claude-opus-5-5", v), None, none), None);
+        assert_eq!(session_compaction_point("cc-1445-c", &prompt(150_000, "claude-haiku-4-5", v), Some(200_000), none), None);
+        // The user's own window: certain, on any model it is short of.
+        let own = || UserCompaction { window: Some("250k".into()), off: false };
+        assert_eq!(
+            session_compaction_point("cc-1445-d", &prompt(150_000, "claude-opus-5-5", v), w, own),
+            Some((250_000, Certainty::Certain)),
+        );
+        // Compaction turned off: nothing to claim.
+        let off = || UserCompaction { window: None, off: true };
+        assert_eq!(session_compaction_point("cc-1445-d", &prompt(150_000, "claude-opus-5-5", v), w, off), None);
+
+        // A session that runs clearly past the point compacts elsewhere (its
+        // own `/autocompact`, the one-time prompt's answer, not in the
+        // rollout yet): the point is dropped, a later compaction included.
+        let at = |tokens: u64| session_compaction_point("cc-1445-past", &prompt(tokens, "claude-opus-5-5", v), w, none);
+        assert_eq!(at(380_000), likely);
+        assert_eq!(at(440_000), likely, "near it is not past it");
+        assert_eq!(at(440_001), None, "clearly past it");
+        assert_eq!(at(60_000), None, "for the rest of the session");
+        // Another session keeps its own.
+        assert_eq!(session_compaction_point("cc-1445-other", &prompt(60_000, "claude-opus-5-5", v), w, none), likely);
+    }
+
+    /// #1445: `session_usage` carries the point to the Run Companion, the
+    /// user's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` read as their shell has it.
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn session_usage_carries_where_claude_code_compacts_the_session() {
+        use crate::transcripts::session_usage;
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let db = Arc::new(Mutex::new(test_db()));
+        let root = TempDir::new().unwrap();
+        let cwd = "/tmp/proj/session-compact";
+        {
+            let d = db.lock();
+            d.insert_project("p-sc", "P", "/tmp/proj").unwrap();
+            d.insert_workspace("w-sc", "p-sc", "ws", "", "b-sc", Some(cwd), "", None).unwrap();
+            d.create_terminal("term-sc", "w-sc", "Agent", 0, 0).unwrap();
+            d.create_terminal("term-sc-old", "w-sc", "Older agent", 1, 0).unwrap();
+        }
+        let pdir = root.path().join(project_dir_name(cwd));
+        std::fs::create_dir_all(&pdir).unwrap();
+        let versioned = |session: &str, version: &str, tokens: u64| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&line_of(session, &format!("req_{session}"), "claude-fable-5-2", 10, tokens - 10, 0, 50, "2026-12-04T10:00:00Z", cwd))
+                    .unwrap();
+            v["version"] = serde_json::json!(version);
+            v.to_string()
+        };
+        std::fs::write(pdir.join("cc-sc-new.jsonl"), format!("{}\n", versioned("cc-sc-new", "2.1.334", 180_000))).unwrap();
+        std::fs::write(pdir.join("cc-sc-old.jsonl"), format!("{}\n", versioned("cc-sc-old", "2.1.333", 180_000))).unwrap();
+        let at = "2026-12-04T09:59:00+00:00";
+        db.lock().link_terminal_claude_session("term-sc", "cc-sc-new", at, true).unwrap();
+        db.lock().link_terminal_claude_session("term-sc-old", "cc-sc-old", at, true).unwrap();
+        TranscriptIngestor::with_root(Arc::clone(&db), root.path().to_path_buf()).ingest().unwrap();
+
+        crate::orchestrator::cli_runner::with_login_shell_env(&[], || {
+            let u = session_usage(&db, root.path(), "term-sc", "cc-sc-new", at).unwrap().unwrap();
+            assert_eq!((u.context_tokens, u.max_context), (Some(180_000), Some(1_000_000)));
+            assert_eq!((u.compact_at, u.compact_certain), (Some(400_000), Some(false)), "likely near 400K");
+            let old = session_usage(&db, root.path(), "term-sc-old", "cc-sc-old", at).unwrap().unwrap();
+            assert_eq!((old.compact_at, old.compact_certain), (None, None), "before 2.1.334: the window's end");
+        });
+        crate::orchestrator::cli_runner::with_login_shell_env(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "300k")], || {
+            let u = session_usage(&db, root.path(), "term-sc", "cc-sc-new", at).unwrap().unwrap();
+            assert_eq!((u.compact_at, u.compact_certain), (Some(300_000), Some(true)), "the user's own window");
+            // The JSON the Companion reads.
+            let json = serde_json::to_value(&u).unwrap();
+            assert_eq!((json["compactAt"].as_u64(), json["compactCertain"].as_bool()), (Some(300_000), Some(true)));
+        });
     }
 
     /// A workspace with two Run terminals, a transcript directory and an
