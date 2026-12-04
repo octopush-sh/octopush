@@ -45,7 +45,8 @@ export function essenceShedsTokens(position: string, cost: string, tokens: strin
 /** A Claude CLI stage's context meter reading (#895): `ctx 142k / 200k` in
  *  the focus pane, `ctx 71%` on the running card,
  *  through the shared `formatContextTokens`, toned by Talk's thresholds
- *  (`contextTone`: amber from 80%, rouge from 95%). `null` — the meter is
+ *  (`contextTone`: amber from 80%, rouge from 95%) of where Claude Code's
+ *  compaction triggers, about 33K short of the window (#1448). `null` — the meter is
  *  hidden — before the stage's first message, for a Codex/API stage, when
  *  the model's window is unknown (never drawn against a guessed 200k), and
  *  when the reading is over the window (never `400k / 200k`: the window is
@@ -100,7 +101,9 @@ export function stageContextReading(s: StageContext): StageContextReading | null
   const limit = s.contextWindow;
   if (used == null || used <= 0 || limit == null || limit <= 0 || used > limit) return null;
   const compactAt = compactsEarly(s.compactAt, limit) ? s.compactAt! : null;
-  const { pct, tone } = contextTone(used, limit, compactAt);
+  // Every stage with a reading is a Claude Code session: toned against where
+  // its compaction triggers, short of the window or point (#1448).
+  const { pct, tone } = contextTone(used, limit, compactAt, true);
   const share = contextPercent(used, limit);
   const compactNote = compactAt != null ? compactCaption(compactAt, !!s.compactCertain) : null;
   const tail = compactNote ? `; Claude Code ${compactNote}` : "";

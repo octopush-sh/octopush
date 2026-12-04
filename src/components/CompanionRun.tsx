@@ -20,7 +20,6 @@ import { CompanionSection } from "./CompanionSection";
 import { CompanionLink } from "./CompanionLink";
 import { compactCaption, compactsEarly, ContextMeter, contextTone } from "./ContextMeter";
 import { usd } from "./CompanionContext";
-import { formatContextTokens } from "../lib/cost";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { Reveal } from "./primitives/Reveal";
 import { ResultCard } from "./ResultCard";
@@ -141,9 +140,10 @@ function ContextSection({ workspaceId }: { workspaceId: string }) {
 function ContextBody({ usage }: { usage: SessionUsage }) {
   const { contextTokens, maxContext } = usage;
   // Where Claude Code will compact the session, when that is short of the
-  // window (#1445): the meter and the warning measure against it.
+  // window (#1445): the meter and the warning measure against it, less the
+  // buffer Claude Code compacts short of it by (#1448).
   const compactAt = compactsEarly(usage.compactAt, maxContext) ? usage.compactAt! : null;
-  const { pct, tone } = contextTone(contextTokens ?? 0, maxContext ?? 0, compactAt);
+  const { pct, tone } = contextTone(contextTokens ?? 0, maxContext ?? 0, compactAt, true);
   const warn = contextTokens != null && maxContext != null && tone !== "ok";
   const compactNote = compactAt != null ? `; Claude Code ${compactCaption(compactAt, !!usage.compactCertain)}` : "";
   const unpriced = usage.unpricedCalls > 0;
@@ -156,6 +156,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
             limit={maxContext}
             compactAt={compactAt}
             compactCertain={usage.compactCertain}
+            claudeCode
             testId="run-context-meter"
             title={
               maxContext != null
@@ -197,7 +198,9 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
       </dl>
       <Reveal open={warn}>
         <p data-testid="run-context-warning" className="m-0 pt-2 font-mono text-[10px] text-octo-warning">
-          {compactAt != null ? `Past 80% of ${formatContextTokens(compactAt)}` : "Past 80%"} · /compact soon
+          {/* Not "past 80%": the tone measures against where compaction
+              triggers, short of the figures the meter prints (#1448). */}
+          Nearing compaction · /compact soon
         </p>
       </Reveal>
     </div>
