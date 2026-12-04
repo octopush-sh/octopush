@@ -1108,6 +1108,41 @@ fn a_run_session_on_opus_4_6_shows_a_window_only_when_its_transcript_can_tell() 
     assert_eq!(session_context_window("gateway-model-nobody-lists", Some(3_000), None), None);
 }
 
+/// #1449: `CLAUDE_CODE_DISABLE_1M_CONTEXT` on "holds models that run with
+/// the 1M window by default to a 200K window"
+/// (<https://code.claude.com/docs/en/env-vars>), and keeps 200K for an id
+/// Claude Code doesn't recognize, which it would otherwise assume at 1M
+/// (2.1.323), so the meter's window follows it. A gateway's window under 1M
+/// that the stage passes as `CLAUDE_CODE_MAX_CONTEXT_TOKENS` stands.
+#[test]
+fn disable_1m_context_holds_the_meters_window_to_200k() {
+    use crate::orchestrator::cli_runner::{user_1m_context_off, window_without_1m};
+    let m = Some(1_000_000);
+    for model in ["claude-opus-5-5", "claude-fable-5-2", "claude-opus-5-5[1m]", "claude-opus-4-6[1m]", "sonnet[1m]"] {
+        assert_eq!(window_without_1m(model, m), Some(200_000), "{model}");
+    }
+    assert_eq!(window_without_1m("claude-sonnet-latest", m), Some(200_000), "an unrecognized id Claude Code assumes at 1M");
+    assert_eq!(window_without_1m("litellm/kimi-k3", Some(2_000_000)), Some(200_000));
+    assert_eq!(window_without_1m("claude-opus-5-5", Some(2_000_000)), Some(200_000));
+    // Already within 200K, or unknown: unchanged.
+    assert_eq!(window_without_1m("claude-haiku-4-5", Some(200_000)), Some(200_000));
+    assert_eq!(window_without_1m("gpt-4o", Some(128_000)), Some(128_000));
+    assert_eq!(window_without_1m("claude-opus-5-5", None), None);
+    // A gateway's own window under 1M, set through the max-tokens variable.
+    assert_eq!(window_without_1m("litellm/kimi-k3", Some(512_000)), Some(512_000));
+    assert_eq!(window_without_1m("claude-gateway-512k", Some(512_000)), Some(512_000));
+
+    fn get(v: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |k| (k == "CLAUDE_CODE_DISABLE_1M_CONTEXT").then(|| v.to_string())
+    }
+    assert!(user_1m_context_off(get("1")));
+    assert!(user_1m_context_off(get("yes")));
+    for off in ["", "0", "false", "no", "off"] {
+        assert!(!user_1m_context_off(get(off)), "{off:?}");
+    }
+    assert!(!user_1m_context_off(|_| None));
+}
+
 /// #1422: 2.1.334 "Changed auto-compact's per-model auto setting to near
 /// 400K on most current 1M models, `-p` and SDK runs too (rolling out; on
 /// now with third-party providers or telemetry off); see `/autocompact`"
@@ -1214,6 +1249,9 @@ fn native_1m_models_are_the_documented_families() {
         "claude-3-5-sonnet-20241022",
         "claude-fable-5-2-preview",
         "claude-opus-4-100",
+        // A well-formed id of a family the docs don't name: fail closed.
+        "claude-mythos-1",
+        "claude-mythos-5-5",
         "sonnet",
         "opus[1m]",
         "fable",
@@ -1233,8 +1271,8 @@ fn native_1m_models_are_the_documented_families() {
 /// silently setting a 100K window: the variable now accepts `k` and `M`
 /// suffixes like `--autocompact`, and warns when a value is out of range or
 /// ignored". Compaction turned off, 1M context turned off, or a trigger
-/// percentage leave no point to claim; `0` or `false` turns an on/off
-/// variable off, as for "most on/off variables" in the reference.
+/// percentage leave no point to claim; `0`, `false`, `no` or `off`, in any
+/// casing, turns an on/off variable off, as the reference says (#1449).
 #[test]
 fn the_users_own_auto_compact_window_is_the_stages_point() {
     use crate::orchestrator::cli_runner::{
@@ -1281,10 +1319,23 @@ fn the_users_own_auto_compact_window_is_the_stages_point() {
     assert_eq!(claude_compaction_point(v, m, "claude-opus-5-5", &user(None, true)), None);
     assert_eq!(claude_compaction_point(v, m, "claude-opus-5-5", &user(Some("250k"), true)), None);
 
-    for off in [None, Some(""), Some("0"), Some("false"), Some(" FALSE "), Some("False")] {
+    // #1449: on/off variables take `0`, `false`, `no` or `off` to turn off,
+    // in any casing (<https://code.claude.com/docs/en/env-vars>).
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some(" FALSE "),
+        Some("False"),
+        Some("no"),
+        Some("NO"),
+        Some("off"),
+        Some(" Off "),
+    ] {
         assert!(!env_switch_on(off), "{off:?}");
     }
-    for on in ["1", "true", "TRUE", "yes", "no", "2"] {
+    for on in ["1", "true", "TRUE", "yes", "on", "ON", "2", "nope"] {
         assert!(env_switch_on(Some(on)), "{on}: anything else may have turned it on");
     }
 
@@ -1298,6 +1349,8 @@ fn the_users_own_auto_compact_window_is_the_stages_point() {
         assert_eq!(env(&[(switch, "1")]), user(None, true), "{switch}=1");
         assert_eq!(env(&[(switch, "0")]), user(None, false), "{switch}=0 leaves compaction on");
         assert_eq!(env(&[(switch, "false")]), user(None, false), "{switch}=false");
+        assert_eq!(env(&[(switch, "no")]), user(None, false), "{switch}=no");
+        assert_eq!(env(&[(switch, "OFF")]), user(None, false), "{switch}=OFF");
     }
     assert_eq!(env(&[("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "50")]), user(None, true));
     assert_eq!(env(&[("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "")]), user(None, false));
@@ -1403,6 +1456,12 @@ fn a_stages_context_watch_reads_the_users_variables_and_drops_a_passed_point() {
     assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-5-5", window), Some((200_000, Some(1_000_000), None)));
     let mut watch = watch_with(&[("DISABLE_AUTO_COMPACT", "0")]);
     assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-5-5", window), Some((200_000, Some(1_000_000), likely)));
+    // 1M context off (#1449): Claude Code holds the model to 200K, so the
+    // meter reads against 200K, with no point; `off` leaves 1M on.
+    let mut watch = watch_with(&[("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")]);
+    assert_eq!(watch.reading(&msg("m1", 150_000), "claude-opus-5-5", window), Some((150_000, Some(200_000), None)));
+    let mut watch = watch_with(&[("CLAUDE_CODE_DISABLE_1M_CONTEXT", "off")]);
+    assert_eq!(watch.reading(&msg("m1", 150_000), "claude-opus-5-5", window), Some((150_000, Some(1_000_000), likely)));
     // An older model on its `[1m]` window: none.
     let mut watch = watch_with(&[]);
     assert_eq!(watch.reading(&msg("m1", 200_000), "claude-opus-4-6[1m]", window), Some((200_000, Some(1_000_000), None)));
