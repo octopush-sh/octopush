@@ -6,7 +6,7 @@ scenario: direct-running
 steps:
   - open: mode/direct
     target: direct-focus-context
-    caption: A Claude Code stage on plain Opus 4.6 now reads against 200K, where Claude Code compacts it.
+    caption: A Claude Code stage reads against the window Claude Code runs its model at, 200K here; plain Opus 4.6 now does too.
 ---
 A Direct stage on plain `claude-opus-4-6` now measures its context against 200K, the window Claude Code runs it at
 without `[1m]`, instead of 1M. Run's Context meter leaves the window out until the session shows which one it has.
