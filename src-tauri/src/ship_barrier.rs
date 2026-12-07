@@ -1891,7 +1891,17 @@ mod tests {
         assert_ne!(pid, old);
         assert_eq!(std::fs::canonicalize(&cwd).unwrap(), sub, "where the old shell sat");
         assert!(settle(&|| started_behind(pid, &bin)), "the new shell starts behind the barrier");
-        assert_eq!(restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap(), None, "a shell behind the barrier stays");
+        // The OS can fail to say how a shell started for a moment, even after
+        // it said so once (#1490), and `started_behind` reads that as "not
+        // behind". So the shell behind the barrier is asked about without
+        // restarting it, until the answer settles, and it must still be the
+        // very shell that runs, so a terminal that went away doesn't pass.
+        let still_runs = || client.list_terminals().unwrap().into_iter().any(|t| t.id == "term-1" && t.running && t.pid == Some(pid));
+        assert!(
+            settle(&|| still_runs() && unheld_cwd(&client, "term-1", &env, &ws).unwrap().is_none()),
+            "a shell behind the barrier is left where it is"
+        );
+        assert!(still_runs(), "a shell behind the barrier stays");
         // The app's own path takes it from there.
         let commands = include_str!("commands.rs");
         assert!(commands.contains("state.pty.lock().restart_or_attach("));
