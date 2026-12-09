@@ -50,6 +50,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
@@ -668,11 +669,26 @@ impl ServerCertVerifier for DenylistVerifier {
     }
 }
 
+/// The crypto provider of every rustls configuration here: *ring*, with its
+/// default cipher suites and key-exchange groups.
+///
+/// rustls 0.23.48 deprecated `ring::default_provider` ("no support for
+/// post-quantum algorithms"). Its documented successor is the aws-lc-rs
+/// provider, which would add a crate that compiles AWS-LC's C sources (not in
+/// the tree today) and change the key-exchange groups the handshake offers
+/// (X25519MLKEM768 first). That is a decision of its own (#1508), so
+/// the provider stays *ring*, unchanged, and the deprecation is allowed on
+/// this one function and nowhere else.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A rustls client configuration: the OS trust store (via the platform
 /// verifier) behind the compromised-key denylist. Fails only when the platform
 /// verifier itself cannot start (e.g. no CA bundle at all on Linux).
 pub fn rustls_client_config() -> Result<ClientConfig, TlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let platform = rustls_platform_verifier::Verifier::new(provider.clone())?;
     let verifier = DenylistVerifier::platform(platform);
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -1290,7 +1306,7 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
         let intermediates = [CertificateDer::from(unhex(LETSENCRYPT_E6))];
         let name = ServerName::try_from("letsencrypt.org").unwrap();
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let built = match evaluate_on_macos(&leaf, &intermediates, &name, &[], now) {
             Ok(built) => built,
             // errSecVerifyActionFailed "certificate is not standards compliant":
@@ -1336,7 +1352,7 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_rejects_a_chain_sectrust_cannot_build() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let platform = rustls_platform_verifier::Verifier::new(provider).unwrap();
         let v = DenylistVerifier::platform(platform);
         assert!(v.os_eval);
@@ -1469,5 +1485,49 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
         // Needs an OS trust store, which every supported platform has.
         let config = rustls_client_config().expect("platform verifier");
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        // The config runs on the one provider below, not on a process default.
+        assert_eq!(kx_group_names(config.crypto_provider()), kx_group_names(&crypto_provider()));
+    }
+
+    fn kx_group_names(provider: &CryptoProvider) -> Vec<rustls::NamedGroup> {
+        provider.kx_groups.iter().map(|g| rustls::crypto::SupportedKxGroup::name(*g)).collect()
+    }
+
+    /// Pins what the client offers in its handshake, in order: the
+    /// key-exchange groups (the first one gets a key share in the
+    /// ClientHello) and the cipher suites. Moving off *ring* (#1508), or a
+    /// rustls bump that reorders its defaults, then shows up here as a
+    /// deliberate change, not a silent one. These are rustls's own defaults
+    /// for the *ring* provider; Octopush doesn't override them.
+    #[test]
+    fn the_provider_offers_exactly_rustls_ring_defaults_in_order() {
+        use rustls::{CipherSuite as C, NamedGroup};
+        let provider = crypto_provider();
+
+        // rustls 0.23.48 put P-384 first (it was X25519, P-256, P-384), so
+        // the client sends a secp384r1 key share first. Classical ECDHE only:
+        // no post-quantum group yet.
+        assert_eq!(
+            kx_group_names(&provider),
+            vec![NamedGroup::secp384r1, NamedGroup::X25519, NamedGroup::secp256r1]
+        );
+
+        // TLS 1.3 suites, then ECDHE (ECDSA, then RSA) TLS 1.2 suites: AEADs
+        // only, no CBC, no RSA key exchange.
+        let suites: Vec<C> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites,
+            vec![
+                C::TLS13_AES_256_GCM_SHA384,
+                C::TLS13_AES_128_GCM_SHA256,
+                C::TLS13_CHACHA20_POLY1305_SHA256,
+                C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                C::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                C::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ]
+        );
     }
 }
