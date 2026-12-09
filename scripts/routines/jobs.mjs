@@ -13,15 +13,17 @@
 //   jobs.mjs claim issue|pr <n>    label it `in-progress` (claims expire after 24 h)
 //   jobs.mjs release issue|pr <n>  remove the claim
 //
-//   jobs.mjs --repo octopush-sh/octopush-web next|claim|release …   the web builder (web-build.yml):
+//   jobs.mjs --repo octopush-sh/octopush-web check|next|claim|release …   the web builder (web-build.yml):
 //                                  fixes on web PRs first, then the oldest `ready` web issue, then the
 //                                  oldest app-repo issue labelled `area:web` + `ready`:
 //                                    app-issue<TAB>number<TAB>title<TAB>url
 //                                  (claim/release app-issue <n> label it in the app repo)
 //
-//   jobs.mjs --repo octopush-sh/epiku next|claim|release …          the Epiku builder (epiku-build.yml):
+//   jobs.mjs --repo octopush-sh/epiku check|next|claim|release …    the Epiku builder (epiku-build.yml):
 //                                  the plain queue above, in that private repo, with the App's token
-//                                  (OCTOPUSH_EPIKU_TOKEN); `next` prints no title or URL.
+//                                  (OCTOPUSH_EPIKU_TOKEN); `check` and `next` print no title or URL.
+//
+// `check` only reads: the lanes' chain jobs (chain.mjs) start the builder when it exits 0.
 //
 // Only builder-authored, same-repo PRs labelled `agent` count — as jobs and as
 // claims on issues — so an outsider's PR can neither steal nor block work.
@@ -260,6 +262,21 @@ async function main() {
   return 64;
 }
 
+/**
+ * The web builder's next job, read-only (`check`; the chain jobs): what
+ * nextWebJob would pick, without parking a stale PR (`next` parks and skips
+ * those; here they are only skipped). `{ kind, n, reason? }` or null.
+ */
+export function webWork(webGh, appGh, ids, now) {
+  const f = fixJobs(webGh, WEB_REPO, ids, now).find((j) => !j.stale);
+  if (f) return { kind: "pr", n: f.pr.number, reason: f.reason };
+  const [i] = issueJobs(webGh, WEB_REPO, ids, now);
+  if (i) return { kind: "issue", n: i.number };
+  const [a] = appWebIssueJobs(appGh, webGh, ids, now);
+  if (a) return { kind: "app-issue", n: a.number };
+  return null;
+}
+
 /** The web builder's queue: web PR fixes, web `ready` issues, then app-repo `area:web` issues. */
 export function nextWebJob(webGh, appGh, ids, now) {
   for (const j of fixJobs(webGh, WEB_REPO, ids, now)) {
@@ -279,6 +296,12 @@ export function nextWebJob(webGh, appGh, ids, now) {
 
 function webMain({ cmd, kind, num, gh, ids, now }) {
   const appGh = makeGh(); // GH_TOKEN: the app repo (area:web issues live there)
+  if (cmd === "check") {
+    const j = webWork(gh, appGh, ids, now);
+    if (!j) { console.log(`no review fixes and no unclaimed ready issues for ${WEB_REPO}`); return 1; }
+    console.log(`work: ${j.kind} #${j.n}${j.reason ? ` (${j.reason})` : ""}`);
+    return 0;
+  }
   if (cmd === "next") {
     assertActingAs(gh, ids.builder, ids);
     const j = nextWebJob(gh, appGh, ids, now);
@@ -293,7 +316,7 @@ function webMain({ cmd, kind, num, gh, ids, now }) {
     console.log(`${cmd}ed ${kind} #${num}`);
     return 0;
   }
-  console.error(`usage: jobs.mjs --repo ${WEB_REPO} next | claim|release issue|pr|app-issue <n>`);
+  console.error(`usage: jobs.mjs --repo ${WEB_REPO} check | next | claim|release issue|pr|app-issue <n>`);
   return 64;
 }
 

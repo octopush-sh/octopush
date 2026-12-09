@@ -21,25 +21,67 @@ and API are separate routines in those repos (`scripts/deploy-if-ready.sh`, see 
 
 ## The cycle (GitHub Actions)
 
-You approve ideas; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, so the cycle also chains itself: an agent branch's green CI starts a review at once (ci.yml `review-next`), and a review that leaves work for the builder starts it; the crons are the fallback. Times are Bogotá (UTC−5).
+You approve ideas; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback. The app lane: an agent branch's green CI starts a review at once (ci.yml `review-next`), and a review that leaves work for the builder starts it. The website and Epiku lanes: each of their four workflows ends with a `chain` job that starts the lane's review once a PR is ready for it and the builder while it has work, guarded and capped ([Chaining the website and Epiku lanes](#chaining-the-website-and-epiku-lanes)). Times are Bogotá (UTC−5).
 
 | Time | Workflow | What happens |
 |---|---|---|
 | 00:29 | [`visual-audit.yml`](../.github/workflows/visual-audit.yml) | renders every surface in **WebKit** (the macOS engine) with real-world data at three window sizes and runs layout checks (text escaping its box, text over text, sideways scroll, unlabeled controls); new defects become `visual` issues, the first two `ready` for the builder; then a Claude design reviewer reads the screenshots against the design system and files at most 3 findings as `proposal` ([scripts/visual-audit/](../scripts/visual-audit/README.md)) |
 | 00:49 | [`web-audit.yml`](../.github/workflows/web-audit.yml) | builds octopush-web's `main`, renders every page in **Chromium** at 1440×900, 1024×700 and 390×844 and runs the layout checks plus website ones (content past the window edge on mobile, placeholder copy, retired glyphs, italics, missing title/description/social tags, broken internal links and anchors); new defects become `visual` issues **in octopush-web**, the first two `ready` for the web builder, never on legal/pricing pages ([scripts/web-audit/](../scripts/web-audit/README.md)) |
 | every 2 h (odd hours, :07) | [`nightly-build.yml`](../.github/workflows/nightly-build.yml) | each run takes one job — the cycle's "main is red" issue while main's CI fails, else a PR the review sent back, whose CI is red or that conflicts with main, else the oldest `ready` issue — and a Claude agent builds it (first, CI runs whose jobs never got a macOS runner are re-run — `rerun-starved.sh`, also before each review — so they don't read as red, and so is the newest `release.yml` build, so a starved beta still ships; a PR job first gets main merged in, with any conflicts left for the agent to resolve, and the failed CI jobs' log excerpt — see [Fix rounds](#fix-rounds)); the workflow opens or updates the PR (label `agent`) and starts CI |
-| every 2 h (odd hours, :37) | [`web-build.yml`](../.github/workflows/web-build.yml) | the website's builder: one job per run — a web PR the web review sent back or whose CI is red, else the oldest `ready` octopush-web issue, else the oldest app-repo issue labelled `area:web` + `ready` (not `area:app`: that is app work) — built by a Claude agent in a checkout of octopush-web (its CLAUDE.md, checks via `octo-check build\|check\|consistency`, the app's stable `FEATURES.md` as the truth reference); the workflow opens or updates the PR in octopush-web (label `agent`) and, for an app-repo issue, comments the link there |
+| every 2 h (odd hours, :37) | [`web-build.yml`](../.github/workflows/web-build.yml) | the website's builder: one job per run — a web PR the web review sent back or whose CI is red, else the oldest `ready` octopush-web issue, else the oldest app-repo issue labelled `area:web` + `ready` (not `area:app`: that is app work) — built by a Claude agent in a checkout of octopush-web (its CLAUDE.md, checks via `octo-check build\|check\|consistency`, the app's stable `FEATURES.md` as the truth reference); the workflow opens or updates the PR in octopush-web (label `agent`) and, for an app-repo issue, comments the link there. After a job its `chain` job waits for that PR's CI, then starts the web review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-website-and-epiku-lanes)) |
 | every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (in a separate job; with a merge queue on `main`, puts them in it at that commit — [The merge queue](#the-merge-queue)) (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner` |
-| every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N` |
+| every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N`. Its `chain` job then starts the web builder if it has work (a PR sent back or with red CI, a `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-website-and-epiku-lanes)) |
 | 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
 | 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot. Nothing is posted anywhere: you approve each draft in your PM chat |
 | any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment you comment on the digest, your answers are applied and confirmed in a reply |
 | any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
-| odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). See [The Epiku lane](#the-epiku-lane) |
-| even hours, :22 | [`epiku-review.yml`](../.github/workflows/epiku-review.yml) | an independent, **adversarial** Claude reviewer judges each green Epiku PR (up to 3) against Epiku's data-safety and tenant-isolation rules and classifies it `none` / `additive` / `breaking`; then, in a separate job on a fresh runner, `automerge.mjs --repo octopush-sh/epiku merge` re-checks every rule on that exact commit and merges it, or parks it as `needs-owner`. A dry run unless the repository variable `EPIKU_AUTOMERGE` is `true` |
+| odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). After a job its `chain` job waits for that PR's CI, then starts the Epiku review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-website-and-epiku-lanes)). See [The Epiku lane](#the-epiku-lane) |
+| even hours, :22 | [`epiku-review.yml`](../.github/workflows/epiku-review.yml) | an independent, **adversarial** Claude reviewer judges each green Epiku PR (up to 3) against Epiku's data-safety and tenant-isolation rules and classifies it `none` / `additive` / `breaking`; then, in a separate job on a fresh runner, `automerge.mjs --repo octopush-sh/epiku merge` re-checks every rule on that exact commit and merges it, or parks it as `needs-owner`. A dry run unless the repository variable `EPIKU_AUTOMERGE` is `true`. Its `chain` job then starts the Epiku builder if it has work and the review again if a PR is ready that this run didn't look at, such as one the merge job brought up to date with `main` ([Chaining](#chaining-the-website-and-epiku-lanes)) |
 
 Every workflow also has **Run workflow** (Actions tab) for a manual run. Schedules sit off the hour on purpose: GitHub delays (and sometimes drops) scheduled runs at :00 under load.
+
+### Chaining the website and Epiku lanes
+
+`web-build`, `web-review`, `epiku-build` and `epiku-review` each end with a `chain` job
+([`chain.mjs`](../scripts/routines/chain.mjs)), on a fresh runner where no agent ran and none of
+the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
+
+- **After a builder run that did a job** (opened a PR, pushed a fix round, or parked the job; a run
+  with nothing to build, or whose publishing failed, starts nothing): it waits, at most 30 minutes
+  (`CI_WAIT_MINUTES`), for the CI of the PR it opened or pushed (`chain.mjs wait-ci <pr>`). Then
+  it starts the lane's review if a PR is ready for it — green CI and no verdict on its head
+  (`chain.mjs review-left`) — and the builder again if it has work (`jobs.mjs check`: a PR the
+  review sent back or whose CI is red, the oldest unclaimed `ready` issue, and for the website an
+  app-repo `area:web` one). A red CI on the PR it just pushed is such work: a fix round.
+- **After a review run** (any run that wasn't cancelled): it waits, at most 30 minutes, while a
+  builder PR's CI is still running (a branch Epiku's merge job just brought up to date with
+  `main`, say). Then it starts the builder if it has work, and the review again if a PR is ready
+  that this run didn't look at, at its current head (more than `MAX_PRS` were waiting, or one
+  turned green meanwhile). A review run that failed doesn't start another review.
+- **Guards.** `chain.mjs dispatch` is the only way these lanes start a workflow:
+  - each workflow has its own concurrency group (`cancel-in-progress: false`), so two runs of it
+    never overlap: a second one waits;
+  - nothing is started while a run of the target workflow is queued, waiting or in progress. The
+    run deciding is the one exception, so a builder can queue its own next run, which then waits
+    for it to finish;
+  - **at most 12 chained runs per workflow per UTC day** (`CHAIN_DAILY_CAP`), counted from that
+    workflow's own runs created today that `github-actions[bot]` started through
+    `workflow_dispatch`. Crons and your manual runs don't count. A run whose date can't be read
+    counts, and if the runs can't be read at all nothing is started;
+  - only the lane's own builder and review, on `main`;
+  - it never fails the run. Whatever it doesn't start, the cron starts later.
+- **Tokens.** The step that reads the lane's repo holds that lane's read-only token
+  (`OCTOPUSH_WEB_TOKEN` or `OCTOPUSH_EPIKU_TOKEN`: issues, pull requests and actions, read), which
+  is revoked before the last step. The website's step also holds this repo's token, to read the
+  app repo's `area:web` issues; Epiku's holds nothing else. The last step holds only this repo's
+  `GITHUB_TOKEN`, which in the `chain` job alone has `actions: write` (with `contents: read`, and
+  `issues: read` for the website). No step holds the website's token and Epiku's together, and
+  the jobs that run agents keep the permissions they had.
+- **What it costs.** A builder's next run waits (the concurrency group) while its chain job waits
+  for CI. Two chain jobs that decide at the same moment can both start a workflow; the concurrency
+  group runs the two one after the other, the second finds little to do, and both count toward the
+  cap.
 
 ### CI
 
@@ -699,7 +741,10 @@ or Git → preview branch settings), or remove `KV_REST_API_URL`, `KV_REST_API_T
   website's token and Epiku's together, and the scripts refuse to fall back to another token).
   The token that picks the job or reads the PRs is revoked before any agent starts; a fresh one
   publishes afterwards. The App's key is used only before the sandbox exists and after it is
-  proved gone. The workflows' own `GITHUB_TOKEN` is read-only and is given to no step. The three
+  proved gone. The workflows' own `GITHUB_TOKEN` is read-only and is given to no step, except the
+  last step of each `chain` job: there, on a runner where no agent ran and with no Epiku token in
+  the step, it may also start this repo's `epiku-build` and `epiku-review` (`actions: write`,
+  [Chaining](#chaining-the-website-and-epiku-lanes)). The three
   actions the two workflows use are pinned by commit, and the Claude CLI (an exact version; its
   postinstall script has to run, it puts the binary in place) is installed in a step that holds
   no token.
