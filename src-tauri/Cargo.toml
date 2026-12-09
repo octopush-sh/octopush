@@ -119,6 +119,13 @@ toml = "1.1.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3", default-features = false }
 core-foundation = "0.10"
+# `reduce_transparency.rs` reads macOS "Reduce transparency" from NSWorkspace
+# and observes its change notification with a block (#1355). All three are
+# MIT and already in the tree through tauri, tao and wry, pinned here to the
+# locked versions with default features off, so they add no crates.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serial_test = "4"

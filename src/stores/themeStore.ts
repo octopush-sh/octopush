@@ -172,6 +172,9 @@ export interface RefinedTokens {
   "--lift-float": string;
   /** A sheet's backdrop (`ModalShell`), under a 6px blur. */
   "--scrim": string;
+  /** The same backdrop under macOS "Reduce transparency" (#1355): denser,
+   *  and never blurred, so what lies behind a sheet recedes. */
+  "--scrim-dense": string;
   /** The everyday primary button (the ink button): the theme's text as the
    *  ground, its background as the label. */
   "--color-octo-ink-fill": string;
@@ -196,6 +199,7 @@ export function deriveRefinedTokens(t: ThemeConfig): RefinedTokens {
     "--color-octo-hairline-soft": hairlineSoft(t.border, t.panel),
     "--lift-float": `0 18px 48px -18px ${dark ? "rgba(0, 0, 0, 0.6)" : rgba(t.text, 0.35)}`,
     "--scrim": dark ? rgba(t.bg, 0.55) : rgba(t.text, 0.28),
+    "--scrim-dense": dark ? rgba(t.bg, 0.8) : rgba(t.text, 0.45),
     "--color-octo-ink-fill": t.text,
     "--color-octo-ink-on": t.bg,
     "--color-octo-terminal-alt-bg": t.text,

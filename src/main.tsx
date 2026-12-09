@@ -2,7 +2,12 @@ import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
 import { ipc } from "./lib/ipc";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { followReduceTransparency } from "./lib/reduceTransparency";
 import "./styles.css";
+
+// macOS "Reduce transparency" (#1355), in every window: WKWebView can't see
+// it, so the core reads it and `<html data-reduce-transparency>` carries it.
+followReduceTransparency();
 
 // Quick View windows (files opened from the OS) share this bundle but load
 // only the lightweight viewer. Loading lazily matters: importing App would
