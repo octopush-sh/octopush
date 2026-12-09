@@ -13,8 +13,16 @@ import { join } from "node:path";
 
 const wf = (f) => readFileSync(new URL(`../../.github/workflows/${f}`, import.meta.url), "utf8");
 const live = (text) => text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-/** The steps of a workflow's only job, in order: their name and their whole text (comments dropped). */
-const steps = (text) => live(text).split("\n      - ").slice(1).map((s) => ({ name: /^name: (.*)$/m.exec(s)?.[1] ?? s.split("\n")[0], text: s }));
+/** One job of a workflow, from its `  name:` line to the next job (or the end). */
+const jobText = (text, name) => {
+  const i = text.indexOf(`\n  ${name}:\n`);
+  if (i < 0) return null;
+  const rest = text.slice(i + 1);
+  const j = rest.slice(1).search(/\n  [a-z-]+:\n/);
+  return j < 0 ? rest : rest.slice(0, j + 1);
+};
+/** The steps of a workflow's `build` job (the one that runs the agent), in order: their name and their whole text (comments dropped). */
+const steps = (text) => live(jobText(text, "build")).split("\n      - ").slice(1).map((s) => ({ name: /^name: (.*)$/m.exec(s)?.[1] ?? s.split("\n")[0], text: s }));
 const at = (list, prefix) => { const i = list.findIndex((s) => s.name.startsWith(prefix)); assert.ok(i >= 0, prefix); return i; };
 const GUARD = /\/usr\/bin\/bash "\$RUNNER_TEMP\/routines\/frozen-node\.sh" guard "\$RUNNER_TEMP\/routines"/;
 const END = (checkout) => `/usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" end "${checkout}"`;
@@ -119,7 +127,20 @@ for (const b of BUILDERS) {
       "epiku-build.yml": "\npermissions:\n  contents: read\n\n",
     }[b.file];
     assert.ok(text.replace(/[ \t]+#[^\n]*$/gm, "").includes(perms), "the workflow's permissions");
-    assert.equal((text.match(/\n\s*permissions:/g) ?? []).length, 1, "no job widens them");
+    assert.doesNotMatch(jobText(text, "build"), /\n\s*permissions:/, "the job that runs the agent never widens them");
+    // The website and Epiku builders end with a `chain` job (chain.mjs) on a fresh runner: it may
+    // start this repo's workflows (actions: write) and read, nothing else. No other job widens them.
+    const chain = jobText(text, "chain");
+    const chainPerms = { "web-build.yml": { contents: "read", issues: "read", actions: "write" }, "epiku-build.yml": { contents: "read", actions: "write" } }[b.file];
+    assert.equal(!!chain, !!chainPerms, "a chain job only in the lanes that chain this way");
+    assert.equal((text.match(/\n\s*permissions:/g) ?? []).length, chain ? 2 : 1, "no job widens them but the chain job");
+    if (chain) {
+      const block = /\n    permissions:\n((?:      [a-z-]+: [a-z]+[^\n]*\n)+)/.exec(chain);
+      assert.ok(block, "the chain job lists its permissions");
+      assert.deepEqual(Object.fromEntries([...block[1].matchAll(/^\s+([a-z-]+): ([a-z]+)/gm)].map((m) => [m[1], m[2]])), chainPerms);
+      assert.match(chain, /\n    needs: build\n/);
+      assert.doesNotMatch(chain, /agent\.mjs|CLAUDE_CODE_OAUTH_TOKEN|frozen-node|octo-check|npm (ci|install)|repository: octopush-sh|git -C|permission-[a-z-]+: write/, "no agent, no lane code, no write token");
+    }
     const pins = b.file === "epiku-build.yml"
       ? { "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", "actions/setup-node": "949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0", "actions/create-github-app-token": "f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0" }
       : { "actions/checkout": "v7", "actions/setup-node": "v7", "actions/create-github-app-token": "v3" };

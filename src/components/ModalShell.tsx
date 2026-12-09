@@ -30,9 +30,11 @@ interface Props {
  * app's entrance motion, Escape-to-close, and optional click-outside. The
  * canonical way to present a dialog (see CLAUDE.md motion rule / design-system).
  * The backdrop is `.octo-scrim` (Atelier, refined, #1352): the theme's
- * `--scrim` under a 6px blur, which drops under reduced motion (WKWebView
- * doesn't support `prefers-reduced-transparency`; a follow-up (#1355) will read macOS
- * "Reduce transparency" into an attribute on the root element).
+ * `--scrim` under a 6px blur, which drops under reduced motion. Under macOS
+ * "Reduce transparency" the blur drops too and the scrim turns denser
+ * (`--scrim-dense`): WKWebView doesn't support `prefers-reduced-transparency`,
+ * so the core reads the setting into `data-reduce-transparency` on <html>
+ * (#1355, lib/reduceTransparency.ts).
  */
 const FOCUSABLE_SELECTOR =
   'a, button, input, textarea, select, [tabindex]:not([tabindex="-1"])';

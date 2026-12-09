@@ -79,6 +79,7 @@ pub mod routines;
 pub mod git_lock;
 pub mod mcp_setup;
 pub mod readiness;
+pub mod reduce_transparency;
 pub mod request_context;
 pub mod run_recipe;
 
@@ -415,6 +416,7 @@ pub fn run() {
             // Provider catalog
             commands::save_providers,
             commands::get_default_providers,
+            commands::get_reduce_transparency,
             // Terminals
             commands::list_terminals,
             commands::create_terminal,
@@ -597,6 +599,9 @@ pub fn run() {
             commands::billing_checkout_url,
         ])
         .setup(|app| {
+            // macOS "Reduce transparency" (#1355): read it before the webview
+            // asks for it, then follow it.
+            reduce_transparency::setup(app.handle());
             // A mission that comes to ship nothing reaches the terminals
             // already open (#1275): checked every few seconds.
             {
