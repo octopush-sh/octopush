@@ -342,13 +342,12 @@ fn count(v: &Value) -> Option<u64> {
         }
     } else if let Some(s) = v.get("stringValue").and_then(Value::as_str) {
         s.trim().parse::<u64>().ok()?
-    } else if let Some(d) = v.get("doubleValue").and_then(Value::as_f64) {
+    } else {
+        let d = v.get("doubleValue").and_then(Value::as_f64)?;
         if !(0.0..=MAX_TOKENS as f64).contains(&d) || d.fract() != 0.0 {
             return None;
         }
         d as u64
-    } else {
-        return None;
     };
     (n <= MAX_TOKENS).then_some(n)
 }
