@@ -14,7 +14,7 @@
 //! Nothing is signed or uploaded: the user saves the file where they choose.
 
 use crate::db::{Db, DirectorDecision, RunEventRow, RunStageRow, StageCommits, StageRef};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -66,7 +66,9 @@ pub struct StageFacts {
     pub finished_at: Option<String>,
 }
 
-/// What a stage's latest attempt cost. Unpriced is never written as `$0`.
+/// What a stage's latest attempt cost. Unpriced is never written as `$0`:
+/// a stage that used tokens and cost `$0` is priced only when its model is
+/// explicitly free (see [`gather`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum StageCost {
     Priced(f64),
@@ -76,23 +78,32 @@ pub enum StageCost {
     UsageNotReported,
 }
 
+/// Whether `sha` reads as a git commit id: 40 (SHA-1) or 64 (SHA-256)
+/// lowercase hex characters, what in-toto's `gitCommit` digest takes.
+fn is_commit_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The commits the run's stages made, as in-toto subjects: on each branch,
-/// the last commit a batch of stages wrote (`newTip`), named by the branch
-/// (no name when HEAD was detached). A commit's id binds its whole history,
-/// so the last one on a branch covers the earlier ones there. Moves to a
-/// commit that already existed are never subjects. Sorted by branch.
+/// the run's final tip, when a batch of its stages wrote it (`newTip`),
+/// named by the branch (no name when HEAD was detached). A commit's id binds
+/// its whole history, so the final one on a branch covers the earlier ones
+/// there. A branch the run left on a commit it didn't write (a later reset,
+/// checkout or fast-forward) names nothing, even if the run wrote a commit
+/// there before; so does an id that isn't a commit id. Sorted by branch.
 pub fn subjects(commits: &[RunEventRow<StageCommits>]) -> Vec<Value> {
-    let mut last: BTreeMap<Option<String>, String> = BTreeMap::new();
-    for c in commits.iter().filter(|c| c.payload.new_tip) {
-        last.insert(c.payload.branch.clone(), c.payload.after.clone());
+    let mut last: BTreeMap<Option<String>, &StageCommits> = BTreeMap::new();
+    for c in commits {
+        last.insert(c.payload.branch.clone(), &c.payload);
     }
     last.into_iter()
-        .map(|(branch, sha)| {
+        .filter(|(_, c)| c.new_tip && is_commit_id(&c.after))
+        .map(|(branch, c)| {
             let mut s = Map::new();
             if let Some(b) = branch {
                 s.insert("name".into(), Value::String(b));
             }
-            s.insert("digest".into(), json!({ "gitCommit": sha }));
+            s.insert("digest".into(), json!({ "gitCommit": c.after }));
             Value::Object(s)
         })
         .collect()
@@ -130,6 +141,12 @@ pub fn run_attestation(facts: &RunFacts) -> Value {
         .stages
         .iter()
         .map(|s| {
+            // Usage its CLI never reported is unknown, not zero.
+            let tokens = if matches!(s.cost, StageCost::UsageNotReported) {
+                Value::Null
+            } else {
+                json!({ "input": s.input_tokens, "output": s.output_tokens })
+            };
             json!({
                 "position": s.position,
                 "role": s.role,
@@ -141,7 +158,7 @@ pub fn run_attestation(facts: &RunFacts) -> Value {
                 "gate": s.gate,
                 "loopIterations": s.loop_iterations,
                 "verdict": s.verdict,
-                "tokens": { "input": s.input_tokens, "output": s.output_tokens },
+                "tokens": tokens,
                 "cost": stage_cost(&s.cost),
                 "startedAt": s.started_at,
                 "finishedAt": s.finished_at,
@@ -205,6 +222,15 @@ pub fn to_text(statement: &Value) -> AppResult<String> {
     Ok(text)
 }
 
+/// The Statement's file text for a run that can be exported, or the reason
+/// it can't: no such run, not settled, or nothing to name
+/// ([`exportable`]). What `save_run_attestation` writes, before its dialog.
+pub fn statement_text(db: &Db, run_id: &str, free: &dyn Fn(&str) -> bool) -> AppResult<String> {
+    let facts = gather(db, run_id, free)?.ok_or_else(|| AppError::Other("run not found".into()))?;
+    exportable(&facts).map_err(|why| AppError::Other(why.into()))?;
+    to_text(&run_attestation(&facts))
+}
+
 /// The file name the save dialog suggests.
 pub fn file_name(run_id: &str) -> String {
     let short: String = run_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
@@ -213,7 +239,9 @@ pub fn file_name(run_id: &str) -> String {
 
 /// A review stage's verdict from its latest attempt: the verdict notice an
 /// API stage journals, else the `VERDICT:` line in its hand-off text (what a
-/// CLI stage's verdict is read from). The text is read, never kept.
+/// CLI stage's verdict is read from). The text is read, never kept. The
+/// caller asks only for a review stage (a role that can loop, or a stage
+/// with a loop target): another stage's text may hold such a line by chance.
 pub fn stage_verdict(journal: &[String], artifact: Option<&str>) -> Option<&'static str> {
     use crate::orchestrator::runner::{parse_verdict, VERDICT_CHANGES_NOTICE, VERDICT_PASSED_NOTICE};
     use crate::orchestrator::types::ReviewVerdict;
@@ -254,10 +282,14 @@ fn model_of(s: &RunStageRow, ran: &HashMap<String, String>) -> String {
     }
 }
 
-/// Read one run's facts from the database. `priced` says whether a model
-/// has a price in the catalog (resolved by the caller, outside the lock).
-/// `None` when there is no such run.
-pub fn gather(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult<Option<RunFacts>> {
+/// Read one run's facts from the database. `free` says whether a model is
+/// explicitly free in the catalog (a local model, or one priced at `$0`).
+/// A stage's cost is what it recorded: more than `$0` is priced, even if its
+/// model has left the catalog since; `$0` is priced only when it used no
+/// tokens or its model is free, and otherwise unpriced (the ledger booked it
+/// at `$0` for want of a price, and a price added later doesn't reprice the
+/// stage). `None` when there is no such run.
+pub fn gather(db: &Db, run_id: &str, free: &dyn Fn(&str) -> bool) -> AppResult<Option<RunFacts>> {
     let Some(run) = db.get_run(run_id)? else { return Ok(None) };
     let rows = db.list_run_stages(run_id)?;
     let ran = db.ran_models(run_id)?;
@@ -267,10 +299,17 @@ pub fn gather(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult
         let model = model_of(s, &ran);
         let cost = if unreported.contains(&s.id) {
             StageCost::UsageNotReported
-        } else if !priced(&model) {
-            StageCost::NoPrice
-        } else {
+        } else if s.cost_usd > 0.0 || s.input_tokens + s.output_tokens == 0 || free(&model) {
             StageCost::Priced(s.cost_usd)
+        } else {
+            StageCost::NoPrice
+        };
+        let reviews = s.loop_target_position.is_some()
+            || db.get_role(&s.role).ok().flatten().is_some_and(|r| r.can_loop);
+        let verdict = if reviews {
+            stage_verdict(&db.stage_log_notices(&s.id)?, s.artifact.as_deref())
+        } else {
+            None
         };
         let effort = match (s.escalated, s.escalate_effort, s.effort) {
             (true, Some(e), _) => Some(e),
@@ -286,7 +325,7 @@ pub fn gather(db: &Db, run_id: &str, priced: &dyn Fn(&str) -> bool) -> AppResult
             status: s.status.clone(),
             gate: s.checkpoint,
             loop_iterations: s.loop_iterations,
-            verdict: stage_verdict(&db.list_stage_log(&s.id)?, s.artifact.as_deref()),
+            verdict,
             cost,
             input_tokens: s.input_tokens,
             output_tokens: s.output_tokens,

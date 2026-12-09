@@ -34633,8 +34633,8 @@ mod run_provenance_facts_tests {
 #[cfg(test)]
 mod run_attestation_tests {
     use crate::attestation::{
-        exportable, file_name, gather, run_attestation, stage_verdict, subjects, to_text, RunFacts, StageCost, StageFacts,
-        PREDICATE_TYPE, STATEMENT_TYPE,
+        exportable, file_name, gather, run_attestation, stage_verdict, statement_text, subjects, to_text, RunFacts, StageCost,
+        StageFacts, PREDICATE_TYPE, STATEMENT_TYPE,
     };
     use crate::db::{Db, DirectorDecision, RunEventRow, StageCommits, StageRef};
     use serde_json::json;
@@ -34738,6 +34738,7 @@ mod run_attestation_tests {
         let mut review = stage_json(2, "code_review", "cli", "gpt-5-codex", json!({ "usd": null, "priced": false, "unpriced": "usage_not_reported" }));
         review["verdict"] = json!("pass");
         review["escalated"] = json!(true);
+        review["tokens"] = json!(null); // its usage was never reported
         let ship = stage_json(3, "pull_request", "api", "claude-haiku-5", json!({ "usd": 0.3, "priced": true }));
         let expected = json!({
             "_type": "https://in-toto.io/Statement/v1",
@@ -34790,29 +34791,43 @@ mod run_attestation_tests {
             assert!(cost["unpriced"].is_string());
         }
         assert_eq!(statement["predicate"]["run"]["cost"]["unpricedStages"], json!(2));
+        // Usage never reported is unknown, not zero tokens.
+        assert!(stages[2]["tokens"].is_null());
+        assert_eq!(stages[1]["tokens"], json!({ "input": 100, "output": 20 }));
         // A priced stage that really cost nothing stays a priced $0.
         let mut facts = sample();
         facts.stages[0].cost = StageCost::Priced(0.0);
         assert_eq!(run_attestation(&facts)["predicate"]["stages"][0]["cost"], json!({ "usd": 0.0, "priced": true }));
     }
 
-    /// Subjects are the last commit the stages wrote on each branch; a move to
-    /// a commit that already existed is never one, and a detached HEAD's
-    /// commit has no name.
+    /// Subjects are each branch's final tip, when the stages wrote it: a
+    /// branch the run later reset or fast-forwarded away from a commit it
+    /// wrote names nothing, a detached HEAD's commit has no name, and an id
+    /// that isn't a commit id is never a digest.
     #[test]
-    fn subjects_name_the_last_commit_written_on_each_branch() {
+    fn subjects_name_each_branchs_final_tip_when_the_run_wrote_it() {
+        let mut bad = commit(6, vec![sref(6, "release")], Some("feat/bad"), 'z', true);
+        bad.payload.after = "not-a-commit-id".into();
+        let mut long = commit(7, vec![sref(7, "release")], Some("feat/sha256"), 'a', true);
+        long.payload.after = "a".repeat(64);
         let rows = vec![
             commit(1, vec![sref(1, "implement")], Some("feat/sample"), 'b', true),
             commit(2, vec![sref(2, "fix")], Some("feat/sample"), 'c', true),
-            commit(3, vec![sref(3, "release")], Some("feat/sample"), 'd', false),
-            commit(4, vec![sref(4, "release")], None, 'e', true),
-            commit(5, vec![sref(5, "merge")], Some("feat/other"), 'f', false),
+            commit(3, vec![sref(3, "release")], Some("feat/reset"), 'd', true),
+            commit(4, vec![sref(4, "release")], Some("feat/reset"), 'e', false),
+            commit(5, vec![sref(5, "release")], None, 'f', true),
+            bad,
+            long,
+            commit(8, vec![sref(8, "merge")], Some("feat/other"), 'z', true),
         ];
+        let mut rows = rows;
+        rows[7].payload.after = "Z".repeat(40); // upper case isn't what git writes
         assert_eq!(
             subjects(&rows),
             vec![
-                json!({ "digest": { "gitCommit": "e".repeat(40) } }),
+                json!({ "digest": { "gitCommit": "f".repeat(40) } }),
                 json!({ "name": "feat/sample", "digest": { "gitCommit": "c".repeat(40) } }),
+                json!({ "name": "feat/sha256", "digest": { "gitCommit": "a".repeat(64) } }),
             ]
         );
         assert!(subjects(&[]).is_empty());
@@ -34852,43 +34867,66 @@ mod run_attestation_tests {
         assert_eq!(stage_verdict(&["not json".into()], Some("not json")), None);
     }
 
-    /// Read from a real database, the Statement holds the run's facts and
-    /// none of its words: not the brief, the instructions, a stage's name or
-    /// hand-off, the director's feedback, an error or the journal.
-    #[test]
-    fn gathered_from_the_database_it_holds_no_prompts_code_or_contents() {
-        const MARK: &str = "PRIVATE-WORDS-7d1c";
+    /// A sample database for `gather`: project `p1`, workspace `w1` and a
+    /// four-stage crew, with `mark` planted wherever the user's words live.
+    fn marked_db(mark: &str) -> Db {
         let tmp = NamedTempFile::new().unwrap();
         let db = Db::open(tmp.path()).unwrap();
         let now = chrono::Utc::now().to_rfc3339();
         db.conn_ref()
-            .execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now])
+            .execute(
+                "INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1',?1,?2,?3,?3)",
+                rusqlite::params![format!("project {mark}"), format!("/tmp/project-{mark}"), now],
+            )
             .unwrap();
         db.conn_ref()
             .execute(
                 "INSERT INTO workspaces (id,project_id,name,branch,worktree_path,created_at,last_active)
-                 VALUES ('w1','p1','W','feat/sample','/tmp',?1,?1)",
-                [&now],
+                 VALUES ('w1','p1',?1,'feat/sample',?2,?3,?3)",
+                rusqlite::params![format!("workspace {mark}"), format!("/tmp/worktree-{mark}"), now],
             )
             .unwrap();
-        let pid = db.insert_pipeline("Sample crew", "d", false).unwrap();
+        db.conn_ref()
+            .execute(
+                "UPDATE roles SET label = ?1, prompt_body = ?1, description = ?1 WHERE key IN ('implement', 'code_review')",
+                [format!("role words {mark}")],
+            )
+            .unwrap();
+        db
+    }
+
+    /// Read from a real database, the Statement holds the run's facts and
+    /// none of its words: not the brief, the project's or workspace's name or
+    /// path, the crew's description, a role's label or prompt, the linked
+    /// issue, the instructions, a stage's name, hand-off, question, feedback
+    /// or error, or the journal. Costs are what the stages recorded:
+    /// unpriced stays unpriced even once the model has a price.
+    #[test]
+    fn gathered_from_the_database_it_holds_no_prompts_code_or_contents() {
+        const MARK: &str = "PRIVATE-WORDS-7d1c";
+        let db = marked_db(MARK);
+        let pid = db.insert_pipeline("Sample crew", &format!("crew description {MARK}"), false).unwrap();
         db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", true, None, 0, None, 25).unwrap();
         db.insert_pipeline_stage(&pid, 1, "code_review", "claude-haiku-5", "api", false, None, 0, None, 25).unwrap();
-        db.insert_pipeline_stage(&pid, 2, "pull_request", "unpriced-model", "api", false, None, 0, None, 25).unwrap();
-        let run_id = db.create_run("w1", &pid, &format!("brief {MARK}"), None, None, &[]).unwrap();
+        db.insert_pipeline_stage(&pid, 2, "pull_request", "now-priced-model", "api", false, None, 0, None, 25).unwrap();
+        db.insert_pipeline_stage(&pid, 3, "plan", "local-model", "api", false, None, 0, None, 25).unwrap();
+        let issue = format!("{MARK}-1");
+        let run_id = db.create_run("w1", &pid, &format!("brief {MARK}"), None, Some(&issue), &[]).unwrap();
         let stages = db.list_run_stages(&run_id).unwrap();
         let artifact = json!({ "kind": "diff", "text": format!("hand-off {MARK}\nVERDICT: PASS") }).to_string();
-        for s in &stages {
+        let question = json!({ "summary": format!("asked {MARK}"), "questions": [] }).to_string();
+        for (s, cost) in stages.iter().zip([0.25, 0.10, 0.0, 0.0]) {
             db.conn_ref()
                 .execute(
                     "UPDATE run_stages SET status = 'done', artifact = ?2, feedback = ?3, error = ?3, instructions = ?3,
-                            custom_name = ?3, cost_usd = 0.25, input_tokens = 10, output_tokens = 5,
+                            custom_name = ?3, blocked_questions = ?4, cost_usd = ?5, input_tokens = 10, output_tokens = 5,
                             started_at = '2026-12-01T10:00:00+00:00', finished_at = '2026-12-01T10:01:00+00:00'
                      WHERE id = ?1",
-                    rusqlite::params![s.id, artifact, format!("words {MARK}")],
+                    rusqlite::params![s.id, artifact, format!("words {MARK}"), question, cost],
                 )
                 .unwrap();
             db.append_stage_log(&run_id, &s.id, &json!({ "kind": "text", "text": format!("journal {MARK}") }).to_string()).unwrap();
+            db.append_stage_log(&run_id, &s.id, &json!({ "kind": "notice", "text": format!("notice {MARK}") }).to_string()).unwrap();
         }
         db.append_stage_log(&run_id, &stages[1].id, &json!({ "kind": "notice", "text": "Verdict: passed" }).to_string()).unwrap();
         db.set_run_stage_ran_model(&stages[0].id, Some("claude-sonnet-5-20261101")).unwrap();
@@ -34911,29 +34949,83 @@ mod run_attestation_tests {
         )
         .unwrap();
 
-        let priced = |model: &str| model != "unpriced-model";
-        let facts = gather(&db, &run_id, &priced).unwrap().unwrap();
+        // `now-priced-model` has a price today; it ran unpriced, at $0.
+        let free = |model: &str| model == "local-model";
+        let facts = gather(&db, &run_id, &free).unwrap().unwrap();
         assert_eq!(exportable(&facts), Ok(()));
         let statement = run_attestation(&facts);
         let text = to_text(&statement).unwrap();
         assert!(!text.contains(MARK), "the Statement leaks words: {text}");
+        assert_eq!(statement_text(&db, &run_id, &free).unwrap(), text);
 
         let p = &statement["predicate"];
         assert_eq!(p["crew"]["name"], json!("Sample crew"));
         assert_eq!(p["run"]["id"], json!(run_id));
         assert_eq!(statement["subject"], json!([{ "name": "feat/sample", "digest": { "gitCommit": "2".repeat(40) } }]));
-        // The model it reported running on; a CLI stage's verdict from its
-        // hand-off, an API stage's from its notice.
+        // The model it reported running on.
         assert_eq!(p["stages"][0]["model"], json!("claude-sonnet-5-20261101"));
         assert_eq!(p["stages"][0]["gate"], json!(true));
-        assert_eq!(p["stages"][0]["verdict"], json!("pass"));
+        // A verdict only for the review: the implement hand-off's line
+        // isn't one.
+        assert_eq!(p["stages"][0]["verdict"], json!(null));
         assert_eq!(p["stages"][1]["verdict"], json!("pass"));
-        // Usage not reported, then no price: both unpriced, never $0.
-        assert_eq!(p["stages"][1]["cost"], json!({ "usd": null, "priced": false, "unpriced": "usage_not_reported" }));
-        assert_eq!(p["stages"][2]["cost"], json!({ "usd": null, "priced": false, "unpriced": "no_price" }));
+        // Recorded costs: priced; usage not reported (tokens unknown);
+        // $0 with tokens on a model priced only since (unpriced); $0 on a
+        // free model (priced).
         assert_eq!(p["stages"][0]["cost"], json!({ "usd": 0.25, "priced": true }));
+        assert_eq!(p["stages"][1]["cost"], json!({ "usd": null, "priced": false, "unpriced": "usage_not_reported" }));
+        assert!(p["stages"][1]["tokens"].is_null());
+        assert_eq!(p["stages"][2]["cost"], json!({ "usd": null, "priced": false, "unpriced": "no_price" }));
+        assert_eq!(p["stages"][3]["cost"], json!({ "usd": 0.0, "priced": true }));
         assert_eq!(p["decisions"][0]["decision"], json!("approve"));
         assert_eq!(p["exporter"]["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert!(gather(&db, "no-such-run", &priced).unwrap().is_none());
+        assert!(gather(&db, "no-such-run", &free).unwrap().is_none());
+        // Only notices and resets are read from the journal.
+        let read = db.stage_log_notices(&stages[1].id).unwrap();
+        assert_eq!(read.len(), 2);
+        assert!(read.iter().all(|e| e.contains("\"notice\"")));
+
+        // A cost above $0 stays priced even when its model has left the
+        // catalog, and $0 with no tokens is a stage that spent nothing.
+        db.conn_ref()
+            .execute("UPDATE run_stages SET input_tokens = 0, output_tokens = 0 WHERE id = ?1", [&stages[2].id])
+            .unwrap();
+        let none_free = |_: &str| false;
+        let facts = gather(&db, &run_id, &none_free).unwrap().unwrap();
+        assert_eq!(facts.stages[0].cost, StageCost::Priced(0.25));
+        assert_eq!(facts.stages[2].cost, StageCost::Priced(0.0));
+        assert_eq!(facts.stages[3].cost, StageCost::NoPrice);
+    }
+
+    /// The text `save_run_attestation` writes, or its refusal before the
+    /// dialog: no such run, a run that hasn't settled, a run with no commit
+    /// to name.
+    #[test]
+    fn the_export_is_refused_before_the_dialog_for_a_run_it_cannot_name() {
+        let db = marked_db("unused");
+        let pid = db.insert_pipeline("Sample crew", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "m", "api", false, None, 0, None, 25).unwrap();
+        let free = |_: &str| false;
+        let err = statement_text(&db, "no-such-run", &free).unwrap_err().to_string();
+        assert!(err.contains("run not found"), "{err}");
+        let run_id = db.create_run("w1", &pid, "sample brief", None, None, &[]).unwrap();
+        let err = statement_text(&db, &run_id, &free).unwrap_err().to_string();
+        assert!(err.contains("hasn't settled"), "{err}");
+        db.set_run_status(&run_id, "completed", true).unwrap();
+        let err = statement_text(&db, &run_id, &free).unwrap_err().to_string();
+        assert!(err.contains("made no commits"), "{err}");
+        let stage = db.list_run_stages(&run_id).unwrap().remove(0);
+        let made = |after: &str, new_tip: bool| StageCommits {
+            stages: vec![StageRef { stage_id: stage.id.clone(), position: 0, role: "implement".into() }],
+            branch: Some("feat/sample".into()),
+            before: Some("1".repeat(40)),
+            after: after.into(),
+            new_tip,
+        };
+        // Moved to an existing commit: still nothing to name.
+        db.record_stage_commits(&run_id, &made(&"2".repeat(40), false)).unwrap();
+        assert!(statement_text(&db, &run_id, &free).unwrap_err().to_string().contains("made no commits"));
+        db.record_stage_commits(&run_id, &made(&"3".repeat(40), true)).unwrap();
+        assert!(statement_text(&db, &run_id, &free).unwrap().contains(&"3".repeat(40)));
     }
 }

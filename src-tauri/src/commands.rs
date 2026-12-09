@@ -3115,13 +3115,13 @@ pub async fn save_run_attestation(
     run_id: String,
 ) -> AppResult<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
-    // Prices are resolved outside the database lock, as `get_run` does.
+    // The catalog is read before the database lock is taken; telling a free
+    // model from its entry doesn't touch the database.
     let router = crate::token_engine::catalog();
-    let priced = |model: &str| crate::token_engine::prices_in(router.as_deref(), model).is_some();
-    let facts = crate::attestation::gather(&state.db.lock(), &run_id, &priced)?
-        .ok_or_else(|| AppError::Other("run not found".into()))?;
-    crate::attestation::exportable(&facts).map_err(|why| AppError::Other(why.into()))?;
-    let text = crate::attestation::to_text(&crate::attestation::run_attestation(&facts))?;
+    let free = |model: &str| {
+        crate::token_engine::prices_in(router.as_deref(), model) == Some(crate::token_engine::ModelPrices::FREE)
+    };
+    let text = crate::attestation::statement_text(&state.db.lock(), &run_id, &free)?;
     let file_name = crate::attestation::file_name(&run_id);
     let picked = tokio::task::spawn_blocking(move || {
         app.dialog()
@@ -3395,7 +3395,13 @@ pub async fn get_run(
     };
     // How many commits a provenance export would name (#1425): the export
     // is offered only on a settled run with at least one.
-    let provenance_subjects = crate::attestation::subjects(&state.db.lock().list_stage_commits(&run_id)?).len();
+    // Never fails the view: a read error only hides the export.
+    let provenance_subjects = state
+        .db
+        .lock()
+        .list_stage_commits(&run_id)
+        .map(|commits| crate::attestation::subjects(&commits).len())
+        .unwrap_or(0);
     Ok(serde_json::json!({
         "run": run,
         "stages": stages_json,

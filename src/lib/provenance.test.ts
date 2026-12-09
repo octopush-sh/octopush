@@ -42,6 +42,20 @@ describe("exportRunProvenance", () => {
     expect(h.toast).not.toHaveBeenCalled();
   });
 
+  it("ignores a second click while the save dialog is open", async () => {
+    let close: (path: string | null) => void = () => {};
+    h.save.mockReturnValue(new Promise<string | null>((resolve) => (close = resolve)));
+    const first = exportRunProvenance("r1");
+    await exportRunProvenance("r1");
+    expect(h.save).toHaveBeenCalledTimes(1);
+    close("/tmp/a.intoto.json");
+    await first;
+    // Once it closed, the next click opens it again.
+    h.save.mockResolvedValue(null);
+    await exportRunProvenance("r1");
+    expect(h.save).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the refusal's first line, without the error kind", async () => {
     h.save.mockRejectedValue("other: This run's stages made no commits, so a provenance statement has nothing to name.\nmore");
     await exportRunProvenance("r1");
