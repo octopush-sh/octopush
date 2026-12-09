@@ -42,6 +42,16 @@
 #
 # Scheduled on odd UTC hours at :22, between the Epiku builder's runs, enabled
 # 2026-11-26 after the first manual build, review and merge cycle worked.
+#
+# Chaining: GitHub runs this cron about twice a day, not every two hours. The
+# `chain` job (a fresh runner: no agent ran there and no Epiku code is
+# fetched) starts the Epiku builder when it has work (a PR sent back or with
+# red CI, an unclaimed `ready` issue), and this review again when a PR is ready
+# that this run didn't look at, such as one the merge job brought up to date
+# with main (scripts/routines/chain.mjs: never while a run of that workflow is
+# queued or running, at most CHAIN_DAILY_CAP chained runs a day). The step that
+# reads Epiku holds only the Epiku token; the step that starts the workflows
+# holds only this repo's token. The cron stays as the fallback.
 name: epiku-review
 
 on:
@@ -69,6 +79,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      # For the chain job: the PRs this run looked at, as number:head pairs.
+      looked: ${{ steps.queue.outputs.looked }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,6 +119,7 @@ jobs:
           # For Epiku the queue is `number<TAB>head-sha` and nothing else.
           node "$RUNNER_TEMP/routines/automerge.mjs" --repo "$EPIKU_REPO" queue | head -n "$MAX_PRS" > "$RUNNER_TEMP/queue.tsv"
           echo "count=$(wc -l < "$RUNNER_TEMP/queue.tsv" | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          echo "looked=$(cut -f1,2 "$RUNNER_TEMP/queue.tsv" | tr '\t' ':' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
           cut -f1,2 "$RUNNER_TEMP/queue.tsv"
 
       - name: Prepare each PR (fetch by hand, archive, prompt; nothing echoed)
@@ -295,3 +309,72 @@ jobs:
             # Re-checks every rule on the PR's head; prints the number, the commit and reason codes.
             node "$R/automerge.mjs" --repo "$EPIKU_REPO" merge "$num" "${dry[@]}" || true
           done < "$RUNNER_TEMP/approved.txt"
+
+  chain:
+    # Keep the lane going (docs/ROUTINES.md "The cycle", "The Epiku lane"). A
+    # fresh runner: no agent ran here, no Epiku code is fetched, the scripts
+    # are main's, and they print numbers only. It takes from the jobs above
+    # only the number:head pairs the review looked at (checked by chain.mjs)
+    # and whether the review succeeded. Its one write is starting this repo's
+    # epiku-build and epiku-review.
+    needs: [review, merge]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write        # start epiku-build / epiku-review (dispatch); passed to the last step only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Epiku token (read; revoked below)
+        id: read-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: epiku
+          skip-token-revoke: true   # revoked explicitly below
+          permission-issues: read
+          permission-pull-requests: read
+          permission-actions: read
+
+      - name: See what has work (the Epiku token only; numbers only)
+        id: next
+        env:
+          OCTOPUSH_EPIKU_TOKEN: ${{ steps.read-token.outputs.token }}
+          OCTOPUSH_APP_BOT_LOGIN: ${{ steps.read-token.outputs.app-slug }}[bot]
+          LOOKED: ${{ needs.review.outputs.looked }}
+        run: |
+          set -uo pipefail
+          R=scripts/routines
+          # A builder PR whose CI is still running (one the merge job just brought up to date
+          # with main, say) is the review's next job: wait for it (bounded).
+          node "$R/chain.mjs" --repo "$EPIKU_REPO" wait-ci || true
+          # The pairs as one argument: chain.mjs splits them and drops anything that isn't number:sha.
+          if node "$R/chain.mjs" --repo "$EPIKU_REPO" review-left "$LOOKED"; then echo "review=yes" >> "$GITHUB_OUTPUT"; fi
+          if node "$R/jobs.mjs" --repo "$EPIKU_REPO" check; then echo "builder=yes" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Revoke the read token
+        if: always() && steps.read-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+        run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning title=token::could not revoke the installation token (it still expires within the hour)"
+
+      - name: Start the builder and the next review (this repo's token only; never while one runs or waits; capped per day)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ steps.next.outputs.review }}
+          BUILDER: ${{ steps.next.outputs.builder }}
+          REVIEWED: ${{ needs.review.result }}
+        run: |
+          if [ "$BUILDER" = yes ]; then node scripts/routines/chain.mjs dispatch epiku-build.yml; else echo "nothing for the builder"; fi
+          # A review run that failed doesn't start another: that would only fail again.
+          if [ "$REVIEW" = yes ] && [ "$REVIEWED" = success ]; then node scripts/routines/chain.mjs dispatch epiku-review.yml; else echo "no next review from here"; fi

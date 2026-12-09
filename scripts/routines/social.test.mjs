@@ -7,7 +7,7 @@ import {
   checkDraft, prepareDrafts, prepareIntel, applyCadence, historyFrom, parseDrafts, parsePosted, lastDraftNumber, fingerprint,
   linkProblems, extractUrls, aiRuleOk, secretProblems, secretValues, isEnglish, phaseOf, fence, post, buildContext, todaysIssue,
   vision, quote, unquote, normText, oneLine, threadKey, presentsProRuns, planWording, MARKETING_FILES, MAX_BODY, FOOTER,
-  canonical, octoMentionProblems, rulebook, isNotFound, draftsBody,
+  canonical, octoMentionProblems, rulebook, isNotFound, draftsBody, staleIssues,
 } from "./social.mjs";
 import { claudeArgs, ROLES } from "./agent.mjs";
 import { localDate } from "./ideas.mjs";
@@ -490,4 +490,16 @@ test("an empty drafts batch says whether the drafter proposed none or the valida
   assert.doesNotMatch(none, /nothing passed the rules/);
   const dropped = draftsBody({ phase: 1, drafts: [], history, rejected: [{ i: 0, reason: "no thread" }] });
   assert.match(dropped, /nothing passed the rules/);
+});
+
+test("staleIssues: only the bot's earlier open issues of the same kind", () => {
+  const bot = { login: BOT };
+  const mk = (number, title, state = "open", user = bot) => ({ number, title, state, user });
+  const issues = [
+    mk(1, "Social drafts 2026-12-07"), mk(2, "Social drafts 2026-12-08"), mk(3, "Market report 2026-12-07"),
+    mk(4, "Social drafts 2026-12-06", "closed"), mk(5, "Social drafts 2026-12-05", "open", { login: "someone" }),
+    mk(6, "Social drafts 2026-12-09"), mk(7, "Social drafts about the launch"),
+  ];
+  assert.deepEqual(staleIssues(issues, "drafts", "Social drafts 2026-12-09", webIds).map((i) => i.number), [1, 2]);
+  assert.deepEqual(staleIssues(issues, "intel", "Market report 2026-12-09", webIds).map((i) => i.number), [3]);
 });
