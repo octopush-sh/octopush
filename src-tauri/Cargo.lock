@@ -2929,11 +2929,12 @@ dependencies = [
 
 [[package]]
 name = "octopush"
-version = "0.4.180"
+version = "0.4.181"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "block2",
  "bytes",
  "caseless",
  "chrono",
@@ -2948,6 +2949,8 @@ dependencies = [
  "ignore",
  "keyring",
  "libc",
+ "objc2-app-kit",
+ "objc2-foundation",
  "parking_lot",
  "portable-pty",
  "regex",

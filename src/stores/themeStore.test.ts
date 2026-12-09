@@ -459,6 +459,12 @@ describe("themeStore · Atelier, refined tokens (#1352, spec §2.2)", () => {
     expect(deriveRefinedTokens(byName("midnight"))["--scrim"]).toBe("rgba(13, 17, 23, 0.55)");
   });
 
+  it("thickens the scrim for Reduce transparency in the same hue (#1355)", () => {
+    expect(deriveRefinedTokens(byName("atelier"))["--scrim-dense"]).toBe("rgba(12, 10, 8, 0.8)");
+    expect(deriveRefinedTokens(byName("vellum"))["--scrim-dense"]).toBe("rgba(42, 32, 26, 0.45)");
+    expect(deriveRefinedTokens(byName("midnight"))["--scrim-dense"]).toBe("rgba(13, 17, 23, 0.8)");
+  });
+
   it("survives a hand-written theme.json with a short or unreadable colour", () => {
     // `#fff` is valid CSS a user may well write; an unreadable value must not
     // become a broken edge.
