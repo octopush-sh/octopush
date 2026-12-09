@@ -990,7 +990,7 @@ mod tests {
 
     #[test]
     fn ids_in_another_shape_are_dropped_not_trusted() {
-        let odd = parse_one(&[(TERMINAL_ATTRIBUTE, s("../../etc")), ("session.id", s("a b"))]);
+        let odd = parse_one(&[(TERMINAL_ATTRIBUTE, s("term/one")), ("session.id", s("a b"))]);
         assert_eq!((odd[0].terminal_id.as_deref(), odd[0].session_id.as_deref()), (None, None));
         let named = parse_one(&[(TERMINAL_ATTRIBUTE, s("term-2")), ("speed", s("fast; x"))]);
         assert_eq!((named[0].terminal_id.as_deref(), named[0].speed.as_deref()), (Some("term-2"), None));
