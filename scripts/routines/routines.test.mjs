@@ -2151,8 +2151,26 @@ test("workflows: the Epiku lane runs only on its schedule or by hand, holds leas
     assert.equal((live.match(/cron:/g) ?? []).length, 1, `${name}: exactly one schedule`);
     assert.doesNotMatch(live, /pull_request|workflow_run|issue_comment|repository_dispatch|\bpush:/, `${name}: no event trigger, so a merge or a comment starts nothing`);
     assert.match(live, /\npermissions:\n  contents: read\n\n/, `${name}: the workflow's own token is read-only`);
-    assert.equal((live.match(/\n\s*permissions:/g) ?? []).length, 1, `${name}: no job widens it`);
-    assert.doesNotMatch(live, /github\.token|secrets\.GITHUB_TOKEN|GH_TOKEN: \$\{\{ (?!steps\.(pick|read)-token\.outputs\.token)/, `${name}: this repo's token goes to no step; GH_TOKEN only to revoke an Epiku token`);
+    // One exception, the `chain` job (chain.mjs): its token may also start this repo's
+    // workflows, and only its last step holds it — a step with no Epiku token.
+    const chainAt = live.indexOf("\n  chain:\n");
+    assert.ok(chainAt > 0 && !/\n  [a-z-]+:\n/.test(live.slice(chainAt + 1).slice(1)), `${name}: a chain job, last`);
+    const chain = live.slice(chainAt), rest = live.slice(0, chainAt);
+    assert.equal((rest.match(/\n\s*permissions:/g) ?? []).length, 1, `${name}: no other job widens it`);
+    assert.match(chain, /\n    permissions:\n      contents: read\n      actions: write[^\n]*\n    steps:\n/, `${name}: the chain job reads, and starts workflows; nothing else`);
+    assert.doesNotMatch(rest, /github\.token|secrets\.GITHUB_TOKEN|GH_TOKEN: \$\{\{ (?!steps\.(pick|read)-token\.outputs\.token)/, `${name}: this repo's token goes to no step outside the chain job; GH_TOKEN only to revoke an Epiku token`);
+    assert.doesNotMatch(chain, /secrets\.GITHUB_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|agent\.mjs|automerge\.mjs|octopush-sh\/epiku\.git|git -C|npm (ci|install)|permission-[a-z-]+: write/, `${name}: the chain job runs no agent, fetches no Epiku code and mints no write token`);
+    const chainSteps = chain.split("\n      - ").slice(1);
+    const holding = chainSteps.filter((x) => /github\.token/.test(x));
+    assert.equal(holding.length, 1, `${name}: one step of the chain job holds this repo's token`);
+    assert.equal(holding[0], chainSteps.at(-1), `${name}: the last one, after the Epiku token is revoked`);
+    assert.doesNotMatch(holding[0], /OCTOPUSH_EPIKU_TOKEN|outputs\.token/, `${name}: never with an Epiku token`);
+    assert.match(holding[0], /\n          GH_TOKEN: \$\{\{ github\.token \}\}\n/);
+    for (const line of runBlocks(holding[0])[0].split("\n").slice(1).filter((l) => l.trim())) {
+      assert.match(line.trim(), /^(#|if \[ "\$[A-Z]+" = yes \]( && \[ "\$REVIEWED" = success \])?; then node scripts\/routines\/chain\.mjs dispatch epiku-(build|review)\.yml; else echo "[^"$`]*"; fi$)/, `${name}: it only starts the Epiku lane's workflows, through chain.mjs`);
+    }
+    for (const x of chainSteps.filter((y) => /OCTOPUSH_EPIKU_TOKEN/.test(y))) assert.doesNotMatch(x, /GH_TOKEN|github\.token/, `${name}: the step that reads Epiku holds no token of this repo`);
+    assert.ok(chain.indexOf("name: Revoke the read token") < chain.indexOf("github.token"), `${name}: the Epiku token is dead before this repo's token is used`);
     assert.doesNotMatch(live, /OCTOPUSH_WEB_TOKEN/, `${name}: never the website's token`);
     assert.doesNotMatch(live, /\$\{\{\s*(github\.event|inputs)\b/, `${name}: no event or input text anywhere`);
     assert.equal((live.match(/create-github-app-token@/g) ?? []).length, (live.match(/repositories: epiku\n/g) ?? []).length, `${name}: every App token is scoped to epiku alone`);
@@ -2205,7 +2223,8 @@ test("workflows: the Epiku lane runs only on its schedule or by hand, holds leas
   assert.match(prep, /echo "<<<<<<<< BEGIN DIFF \$nonce"\n\s+git -C epiku-main [^\n]* diff [^\n]*\n\s+echo ">>>>>>>> END DIFF \$nonce"/);
   assert.doesNotMatch(prep, /```/, "no plain code fence a line of the diff could close");
   const m = review.indexOf("\n  merge:\n");
-  const reviewJob = code(review.slice(review.indexOf("\n  review:\n"), m)), mergeJob = code(review.slice(m));
+  const reviewJob = code(review.slice(review.indexOf("\n  review:\n"), m)), mergeJob = code(review.slice(m, review.indexOf("\n  chain:\n")));
+  assert.ok(review.indexOf("\n  chain:\n") > m, "the chain job comes after the merge job");
   assert.doesNotMatch(reviewJob, /permission-contents: write| merge "\$|approved/, "the job that runs agents can't merge");
   assert.match(mergeJob, /needs: review/);
   assert.doesNotMatch(mergeJob, /agent\.mjs|CLAUDE_CODE_OAUTH_TOKEN|octopush-sh\/epiku\.git|git -C|npm (ci|install)|needs\.review\.outputs|download-artifact/, "no agent, no Epiku code, nothing handed over from the review job");
