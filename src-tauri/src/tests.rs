@@ -33937,3 +33937,26 @@ mod path_is_dir_tests {
         assert!(path_is_dir_inner(&link.to_string_lossy()));
     }
 }
+
+#[cfg(test)]
+mod reduce_transparency_tests {
+    use crate::reduce_transparency::{payload, transition, CHANGED_EVENT};
+
+    /// The webview reads `ev.payload.reduce` (`ipc.onReduceTransparencyChanged`).
+    #[test]
+    fn the_payload_is_one_boolean_named_reduce() {
+        assert_eq!(serde_json::to_string(&payload(true)).unwrap(), r#"{"reduce":true}"#);
+        assert_eq!(serde_json::to_string(&payload(false)).unwrap(), r#"{"reduce":false}"#);
+        assert_eq!(CHANGED_EVENT, "octo://reduce-transparency");
+    }
+
+    /// The notification fires for every display option (Increase contrast,
+    /// Reduce motion…), so only a change of this one is emitted.
+    #[test]
+    fn only_a_change_is_emitted() {
+        assert_eq!(transition(false, true), Some(payload(true)));
+        assert_eq!(transition(true, false), Some(payload(false)));
+        assert_eq!(transition(true, true), None);
+        assert_eq!(transition(false, false), None);
+    }
+}
