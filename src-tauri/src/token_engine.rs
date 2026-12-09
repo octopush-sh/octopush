@@ -1106,11 +1106,20 @@ impl TokenEngine {
                     .ok()
                     .flatten()
                     .is_some();
+                // Claude Code's own telemetry meters this terminal per
+                // request (#1304, `otel_run_cost`): the summary would count
+                // the same requests again.
+                let metered_by_telemetry = db
+                    .meta_get(&crate::otel_run_cost::seen_key(session_id))
+                    .ok()
+                    .flatten()
+                    .is_some();
                 // The flag lags one ingestion pass; the transcript directory
                 // exists from the moment `claude` starts in that cwd, so a
                 // first run that prints its summary before the next pass is
                 // still caught here.
                 flagged
+                    || metered_by_telemetry
                     || db
                         .run_cwd_for_source(session_id)
                         .ok()
@@ -1499,6 +1508,14 @@ mod pty_scan_tests {
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 3);
         assert!((cost - 1.70).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_terminal_metered_by_claude_codes_telemetry_is_not_scraped_too() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        db.lock().meta_set(&crate::otel_run_cost::seen_key("term-1"), "1").unwrap();
+        engine.scan_and_record("term-1", 1, b"Total cost: $1.00 | Input: 10K | Output: 1K");
+        assert_eq!(totals(&db).0, 0, "the telemetry rows already hold these requests");
     }
 
     #[test]

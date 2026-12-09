@@ -1067,6 +1067,15 @@ fn read_managed_preferences(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&run_bounded(cmd, VERSION_TIMEOUT)?).ok()
 }
 
+/// The managed Claude Code sources on this Mac Octopush can see, read-only:
+/// the configuration profile, then the managed settings files merged. Absent
+/// ones are left out.
+pub fn managed_settings_sources() -> Vec<serde_json::Value> {
+    let mdm = read_managed_preferences(Path::new(MANAGED_PREFERENCES_PLIST));
+    let files = merge_managed_files(&read_managed_settings_files(Path::new(MANAGED_SETTINGS_DIR)));
+    mdm.into_iter().chain(files).collect()
+}
+
 /// The managed `modelPricing` table on this Mac, read-only; `None` when no
 /// managed source sets one Octopush can see.
 pub fn read_managed_model_pricing() -> Option<ModelPricing> {

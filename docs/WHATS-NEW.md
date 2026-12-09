@@ -253,6 +253,7 @@ Current anchors:
 | `settings-notify-elsewhere` · `settings-notify-elsewhere-url` · `settings-notify-elsewhere-test` · `settings-notify-elsewhere-payload` | Settings › General › Attention, "Notify me elsewhere": the row · its webhook URL field · "Send a test" · the "The message's fields" disclosure (only once the preview loaded) | `settings/NotifyElsewhereRow.tsx` |
 | `settings-menu-bar` | Settings › General › Attention: "Show in menu bar" (the menu bar Octo, #718) | `settings/GeneralPane.tsx` |
 | `settings-quiet-claude-code` | Settings › Privacy: the "Quiet Claude Code in crews and Routines" toggle | `settings/PrivacyPane.tsx` |
+| `settings-usage-telemetry` | Settings › Usage › Run cost: the "Read Run cost from Claude Code's telemetry" toggle | `settings/RunCostTelemetryRow.tsx` via `settings/UsagePane.tsx` |
 | `settings-secret-guard` | Settings › General › Safety: "Guard commits against secrets" | `settings/GeneralPane.tsx` |
 | `secret-guard-dialog` | The secret guard's confirm (only after a commit, push, PR or Talk `$` command is refused for a possible secret, or a Talk message's `@` block holds one): "Leave it out" · "Commit regardless" (for a message, "Send regardless") | `SecretGuardDialog.tsx` via `ChangesPanel.tsx` · `PrComposer.tsx` · `chat/Composer.tsx` |
 | `secret-guard-preview` | The secret guard's confirm, with one finding that has a masked preview: the mono `sk-ant-…9fQ2` line under the lead | `SecretGuardDialog.tsx` |

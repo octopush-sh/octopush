@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { ipc } from "../../lib/ipc";
 import { PANE_SECTIONS, PaneHeader, ROW_PAD, SettingsCard, ToggleRow } from "./shared";
 import { tourId } from "../../lib/tour/ids";
+import { RUN_COST_TELEMETRY_PRIVACY_LEAD_IN, RUN_COST_TELEMETRY_PRIVACY_LINE } from "../../lib/runCostTelemetry";
 
 /** Inline file path inside body copy: data, so ivory mono on the chip's
  *  `panel-2` ground — never brass. Exported for the test. */
@@ -120,6 +121,10 @@ export function PrivacyPane() {
         <li data-testid="privacy-agent-cli">
           <span className={LEAD_IN_CLASS}>{AGENT_CLI_NOTE.slice(0, AGENT_CLI_LEAD_IN.length)}</span>
           {AGENT_CLI_NOTE.slice(AGENT_CLI_LEAD_IN.length)}
+        </li>
+        <li data-testid="privacy-run-cost-telemetry">
+          <span className={LEAD_IN_CLASS}>{RUN_COST_TELEMETRY_PRIVACY_LEAD_IN}</span>{" "}
+          {RUN_COST_TELEMETRY_PRIVACY_LINE}
         </li>
       </ul>
       </div>

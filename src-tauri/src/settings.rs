@@ -85,6 +85,15 @@ pub struct AppSettings {
     #[serde(default)]
     pub quiet_claude_code: bool,
 
+    /// Opt-in (Settings › Usage › "Read Run cost from Claude Code's
+    /// telemetry", #1304): the Run terminals Octopush opens get Claude
+    /// Code's OpenTelemetry variables, pointed at a receiver on 127.0.0.1
+    /// (`otel_run_cost`). **Off by default**, including for every settings
+    /// file written before this field existed. Owned by
+    /// [`set_run_cost_telemetry`]; whole-file saves carry it over.
+    #[serde(default)]
+    pub run_cost_telemetry: bool,
+
     /// Opt-in (Settings › General › Attention › "Notify me elsewhere", #964):
     /// POST a short JSON message to `notify_elsewhere_url` when a crew needs a
     /// decision, a crew run fails or a Routine finishes
@@ -538,6 +547,24 @@ pub fn quiet_claude_code() -> bool {
     load_settings().map(|s| s.quiet_claude_code).unwrap_or(false)
 }
 
+/// Is "Read Run cost from Claude Code's telemetry" on? Read fresh each call
+/// (a Run terminal is opened with the answer). Any read or parse failure
+/// answers **no**, the default; so does a test that didn't point the
+/// settings at a file of its own.
+pub fn run_cost_telemetry() -> bool {
+    #[cfg(test)]
+    if test_settings_path::get().is_none() {
+        return false;
+    }
+    load_settings().map(|s| s.run_cost_telemetry).unwrap_or(false)
+}
+
+/// Turn "Read Run cost from Claude Code's telemetry" on or off: its only
+/// writer.
+pub fn set_run_cost_telemetry(on: bool) -> AppResult<()> {
+    update_settings(|s| s.run_cost_telemetry = on)
+}
+
 /// The persisted update channel (any read failure ⇒ stable).
 pub fn update_channel() -> crate::updater::UpdateChannel {
     load_settings().map(|s| s.update_channel).unwrap_or_default()
@@ -642,6 +669,7 @@ pub fn save_settings_from_ui(mut incoming: AppSettings) -> AppResult<()> {
     incoming.preserve_sync_fields_from(&on_disk);
     incoming.preserve_update_fields_from(&on_disk);
     incoming.preserve_notify_fields_from(&on_disk);
+    incoming.run_cost_telemetry = on_disk.run_cost_telemetry;
     incoming.preferred_connection = on_disk.preferred_connection.clone();
     incoming.epiku = on_disk.epiku;
     save_settings(&incoming)
@@ -885,6 +913,32 @@ mod tests {
         assert!(!quiet_claude_code());
         std::fs::write(&path, "{ not json").unwrap();
         assert!(!quiet_claude_code(), "unparseable ⇒ off");
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn run_cost_telemetry_defaults_off_and_only_its_writer_changes_it() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.run_cost_telemetry, "off for every older file");
+        assert!(!run_cost_telemetry(), "a test without its own settings file reads off");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        test_settings_path::set(Some(path.clone()));
+        assert!(!run_cost_telemetry(), "missing file ⇒ off");
+        set_run_cost_telemetry(true).unwrap();
+        assert!(run_cost_telemetry());
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""runCostTelemetry": true"#));
+
+        // A whole-file save from a pane (stale, or crafted) can't flip it.
+        save_settings_from_ui(AppSettings::default()).unwrap();
+        assert!(run_cost_telemetry());
+        set_run_cost_telemetry(false).unwrap();
+        save_settings_from_ui(AppSettings { run_cost_telemetry: true, ..Default::default() }).unwrap();
+        assert!(!run_cost_telemetry());
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(!run_cost_telemetry(), "unparseable ⇒ off");
         test_settings_path::set(None);
     }
 

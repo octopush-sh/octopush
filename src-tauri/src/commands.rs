@@ -4710,6 +4710,15 @@ fn spawn_terminal_session(
 
     // Names the terminal to `octopush-mcp hook` (Claude Code hooks, #287).
     env.insert(crate::claude_hooks::TERMINAL_ENV.to_string(), id.clone());
+    // A Run terminal (not the setup runner) reports Claude Code's usage to
+    // Octopush on 127.0.0.1 when the user turned that on and has no
+    // telemetry of their own (#1304); otherwise this adds nothing. A value
+    // the caller set wins.
+    if shell.is_none() {
+        for (k, v) in crate::otel_run_cost::run_terminal_env(&state.db, &id) {
+            env.entry(k).or_insert(v);
+        }
+    }
 
     let db_for_hook = std::sync::Arc::clone(&state.db);
     // Logbook: resolve the terminal's workspace once, then beat coalesced PTY
@@ -6221,6 +6230,34 @@ pub async fn get_notify_elsewhere() -> AppResult<crate::notify_elsewhere::Notify
 #[tauri::command]
 pub async fn set_notify_elsewhere(enabled: bool, url: String) -> AppResult<crate::notify_elsewhere::NotifySettings> {
     crate::notify_elsewhere::save(enabled, &url)
+}
+
+/// "Read Run cost from Claude Code's telemetry" (#1304): the saved switch,
+/// the user's own telemetry setup when there is one (it keeps the switch
+/// from doing anything) and whether the receiver listens.
+#[tauri::command]
+pub async fn get_run_cost_telemetry() -> AppResult<crate::otel_run_cost::RunCostTelemetryStatus> {
+    run_cost_telemetry_status().await
+}
+
+/// [`get_run_cost_telemetry`]. The configuration profile is read through
+/// `plutil`, so it runs off the async runtime.
+async fn run_cost_telemetry_status() -> AppResult<crate::otel_run_cost::RunCostTelemetryStatus> {
+    tokio::task::spawn_blocking(crate::otel_run_cost::status)
+        .await
+        .map_err(|e| AppError::Other(format!("telemetry status task failed: {e}")))
+}
+
+/// Save "Read Run cost from Claude Code's telemetry", its only writer.
+/// Turning it off stops the receiver at once; turning it on starts nothing
+/// until a Run terminal opens.
+#[tauri::command]
+pub async fn set_run_cost_telemetry(enabled: bool) -> AppResult<crate::otel_run_cost::RunCostTelemetryStatus> {
+    crate::settings::set_run_cost_telemetry(enabled)?;
+    if !enabled {
+        crate::otel_run_cost::stop_receiver();
+    }
+    run_cost_telemetry_status().await
 }
 
 /// "Send a test": the test message to `url` (the field's value, saved or

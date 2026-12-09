@@ -726,6 +726,7 @@ import type {
   AppSettings,
   NotifyElsewhere,
   NotifyElsewherePreview,
+  RunCostTelemetryStatus,
   SyncPrefs,
   SyncKind,
   SyncStatus,
@@ -1617,6 +1618,13 @@ export const ipc = {
   notifyElsewhereTest: (url: string) => invoke<void>("notify_elsewhere_test", { url }),
   /** The body's fields for a checkpoint gate, and every `event` value. */
   notifyElsewherePreview: () => invoke<NotifyElsewherePreview>("notify_elsewhere_preview"),
+  // ─── Run cost from Claude Code's telemetry (#1304) ─────────────
+  /** The saved switch, the user's own telemetry setup if any, and whether
+   *  the receiver listens. */
+  getRunCostTelemetry: () => invoke<RunCostTelemetryStatus>("get_run_cost_telemetry"),
+  /** Save the switch (its only writer); off stops the receiver at once. */
+  setRunCostTelemetry: (enabled: boolean) =>
+    invoke<RunCostTelemetryStatus>("set_run_cost_telemetry", { enabled }),
   // ─── Updater (channels + launch alert) ─────────────────────────
   /** The persisted update channel (`stable` by default). */
   getUpdateChannel: () => invoke<UpdateChannel>("get_update_channel"),
