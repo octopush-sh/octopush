@@ -264,9 +264,15 @@ and a PR in the queue at that head is reported queued (the try counts, nothing i
 - **GitHub didn't answer it**: an HTTP error (5xx, 429, a 403 rate limit), a rate limit in the
   answer, GitHub's own timeout, the network, or an answer without a queue entry. A comment
   ending in `<!-- octopush-queue-paused:<sha> -->` takes the try back, and it is not a refusal,
-  so an incident can't park every approved PR at once. But one that doesn't heal still ends:
-  **6** pauses in a row at the same head (a refusal or a try that went in starts the count
-  again), or the first of them **24 h** old, park the PR too.
+  so an incident can't park every approved PR at once. But one that doesn't heal still ends.
+  Pauses in a row at the same head make a streak (a refusal or a try that went in starts it
+  again), and either of two rules parks the PR, both timed from the streak's first pause:
+  - **6** pauses, the 6th at least **4 h** after the first. Agent-CI dispatches can run
+    automerge minutes apart on top of the 2-hourly cron, so six pauses within one short
+    incident don't park it; on the cron alone, six pauses already span 10 h.
+  - At least **3** pauses, the latest at least **24 h** after the first. Tries at one head can
+    stop for days (a release PR open, main red), so a second pause long after the first can be
+    a separate incident: two pauses never park on age alone.
 
 Parking here is `needs-owner` and one comment, posted instead of that run's refusal or pause
 comment: it says how many times and since when, names GitHub's last reason, and still takes the

@@ -2864,7 +2864,7 @@ test("redaction: `token <hex>` (git's and gh's header form) is redacted; a word 
 
 // ---------------------------------------------------------------- main's merge queue (merge-queue.mjs)
 import { queueMode, REQUIRED_CHECKS, enqueue, enqueueRefusals, queueOutcome, waitForMerge, waitForEmpty, checkRefusals, enqueuerLine, ENQUEUE, DEQUEUE, MISSING_LOOKS } from "./merge-queue.mjs";
-import { queuedMarker, queueRedMarker, queueFailedMarker, queuePausedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, queueRefusals, queueStreaks, MAX_QUEUE_TRIES, MAX_QUEUE_REFUSALS, MAX_QUEUE_PAUSES, QUEUE_PAUSE_MAX_MS, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
+import { queuedMarker, queueRedMarker, queueFailedMarker, queuePausedMarker, pmQueuedMarker, queueTries, isQueueRed, botQueued, queueRefusals, queueStreaks, MAX_QUEUE_TRIES, MAX_QUEUE_REFUSALS, MAX_QUEUE_PAUSES, MIN_QUEUE_PAUSE_SPAN_MS, MIN_QUEUE_PAUSES_FOR_AGE, QUEUE_PAUSE_MAX_MS, QUEUE_RED_LABEL, queuedBuilderPrs } from "./automerge.mjs";
 
 const QSHA = "a".repeat(40);
 /** A GitHub that also answers GraphQL: `state(body)` for a PR's state, `entries()` for the queue, `mutation(body)` for writes. Records every call. */
@@ -3197,7 +3197,7 @@ test("tryMerge: an enqueue GitHub didn't answer (5xx, a rate limit, a timeout, t
     assert.ok(!act.writes.some((w) => w.body.labels), `${what}: no label`);
     const bodies = act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
     assert.equal(bodies.length, 2, what);
-    assert.match(bodies[1], new RegExp(`GitHub didn't refuse it \\(1 of ${MAX_QUEUE_PAUSES} in a row before it is parked\\)`), what);
+    assert.ok(bodies[1].includes(`GitHub didn't refuse it (1 pause in a row; parked at ${MAX_QUEUE_PAUSES} over at least 4 h, or at ${MIN_QUEUE_PAUSES_FOR_AGE} once the first is 24 h old): `), `${what}: ${bodies[1]}`);
     assert.ok(bodies[1].endsWith(queuePausedMarker(QSHA)), `${what}: taken back, not a refusal`);
     const next = [Q(), F(), Q(), F(), by(bodies[0]), by(bodies[1])];
     assert.equal(queueRefusals(next, QSHA, "octo-reviewer"), 2, `${what}: still 2`);
@@ -3215,7 +3215,7 @@ test("tryMerge: an enqueue GitHub didn't answer (5xx, a rate limit, a timeout, t
   assert.match(forbidden.why.join(), /3 times in a row at aaaaaaa \(last: GraphQL: Resource not accessible by integration\): parked/);
 });
 
-test(`tryMerge: a pause that doesn't heal still ends: ${MAX_QUEUE_PAUSES} in a row at one head, or the first a day old, park the PR`, () => {
+test(`tryMerge: a pause that doesn't heal still ends: ${MAX_QUEUE_PAUSES} in a row at one head over hours, or ${MIN_QUEUE_PAUSES_FOR_AGE} with the first a day old, park the PR`, () => {
   const T0 = Date.parse("2026-12-01T00:00:00Z"), HOUR = 3600e3;
   const at = (ms) => new Date(ms).toISOString();
   const Q = (t = T0) => ({ ...by(`try\n\n${queuedMarker(QSHA)}`), created_at: at(t) });
@@ -3271,6 +3271,70 @@ test(`tryMerge: a pause that doesn't heal still ends: ${MAX_QUEUE_PAUSES} in a r
   const lost = tryMerge(queueLane({ comments: old }).gh, fail, 7, ids, { waitMs: 1, queueGh: down().gh, now: () => T0 + QUEUE_PAUSE_MAX_MS });
   assert.equal(lost.parked, false);
   assert.match(lost.why.join(), /: not parked, the comment couldn't be posted \(Server Error \(HTTP 500\)\)/);
+});
+
+test(`tryMerge: a pause streak parks only when it is real: ${MAX_QUEUE_PAUSES} over at least 4 h, or ${MIN_QUEUE_PAUSES_FOR_AGE} with the first a day old`, () => {
+  // Issue #1427: both rules count from the streak's first pause. The hours are
+  // written out, not read from the constants, so a changed value fails here and
+  // docs/ROUTINES.md ("The merge queue") gets updated with it.
+  assert.equal(MIN_QUEUE_PAUSE_SPAN_MS, 4 * 3600e3);
+  assert.equal(QUEUE_PAUSE_MAX_MS, 24 * 3600e3);
+  assert.equal(MIN_QUEUE_PAUSES_FOR_AGE, 3);
+  const T0 = Date.parse("2026-12-01T00:00:00Z"), HOUR = 3600e3, MIN = 60e3;
+  const at = (ms) => new Date(ms).toISOString();
+  const Q = (t) => ({ ...by(`try\n\n${queuedMarker(QSHA)}`), created_at: at(t) });
+  const F = (t) => ({ ...by(`no\n\n${queueFailedMarker(QSHA)}`), created_at: at(t) });
+  const P = (t) => ({ ...by(`down\n\n${queuePausedMarker(QSHA)}`), created_at: at(t) });
+  /** One try that GitHub didn't answer at each time: the comments automerge leaves. */
+  const streak = (...ts) => ts.flatMap((t) => [Q(t), P(t)]);
+  /** One more run at `t` whose enqueue GitHub doesn't answer either. */
+  const pauseAt = (comments, t) => {
+    const act = fakeGh([]);
+    const r = tryMerge(queueLane({ comments }).gh, act.gh, 7, ids, { waitMs: 1, queueGh: queueGh({ mutation: () => { throw NOT_ANSWERED["HTTP 502"](); } }).gh, now: () => t });
+    const said = act.writes.filter((w) => /comments$/.test(w.path)).map((w) => w.body.body);
+    return { r, said, labelled: act.writes.some((w) => w.body.labels) };
+  };
+  const notParked = ({ r, labelled }, what) => { assert.equal(r.parked, undefined, `${what}: ${r.why.join()}`); assert.ok(!labelled, `${what}: no label`); };
+  const parked = ({ r, labelled }, what) => { assert.equal(r.parked, true, `${what}: ${r.why.join()}`); assert.ok(labelled, `${what}: labelled`); };
+
+  // The issue's case: one pause, then nothing tries that head for 50 h (a
+  // release PR open, main red), then a second, unrelated pause. The first is
+  // more than a day old, but two pauses aren't a streak: not parked.
+  const second = pauseAt(streak(T0), T0 + 50 * HOUR);
+  notParked(second, "a second pause 50 h after the first");
+  assert.equal(second.said[1], `It didn't go in the queue, and GitHub didn't refuse it (2 pauses in a row; parked at 6 over at least 4 h, or at 3 once the first is 24 h old): GitHub didn't answer the enqueue (not a refusal): HTTP 502. Retried next run.\n\n${queuePausedMarker(QSHA)}`);
+  // A third pause in a row, the first now more than a day old: parked, counted from the first.
+  const third = pauseAt(streak(T0, T0 + 50 * HOUR), T0 + 52 * HOUR);
+  parked(third, "a third pause after 24 h");
+  assert.match(third.r.why.join(), /^GitHub hasn't accepted the enqueue 3 times since 2026-12-01T00:00:00Z at aaaaaaa /);
+  // ... and right at the day: parked; a minute before it: not yet.
+  parked(pauseAt(streak(T0, T0 + HOUR), T0 + 24 * HOUR), "the third at exactly 24 h");
+  notParked(pauseAt(streak(T0, T0 + HOUR), T0 + 24 * HOUR - MIN), "the third a minute before 24 h");
+
+  // Six pauses within one hour (agent-CI dispatches on top of the cron, one incident): not parked.
+  const quick = streak(T0, T0 + 10 * MIN, T0 + 20 * MIN, T0 + 30 * MIN, T0 + 40 * MIN);
+  const sixth = pauseAt(quick, T0 + 50 * MIN);
+  notParked(sixth, "6 pauses within 1 h");
+  assert.match(sixth.said[1], /\(6 pauses in a row; parked at 6 over at least 4 h/);
+  // Nor a seventh still short of 4 h.
+  notParked(pauseAt([...quick, ...streak(T0 + 50 * MIN)], T0 + 4 * HOUR - MIN), "7 pauses within 4 h less a minute");
+  // The sixth once the streak is 4 h old: parked.
+  const late = pauseAt(quick, T0 + 4 * HOUR);
+  parked(late, "the 6th pause at 4 h");
+  assert.match(late.r.why.join(), /^GitHub hasn't accepted the enqueue 6 times since 2026-12-01T00:00:00Z at aaaaaaa /);
+  // Five over more than 4 h: the count matters too.
+  notParked(pauseAt(streak(T0, T0 + HOUR, T0 + 2 * HOUR, T0 + 3 * HOUR), T0 + 5 * HOUR), "5 pauses over 5 h");
+
+  // A refusal or a try that went in ends the streak, as before: the next pause is the first again.
+  const five = streak(T0, T0 + HOUR, T0 + 2 * HOUR, T0 + 3 * HOUR, T0 + 4 * HOUR);
+  parked(pauseAt(five, T0 + 5 * HOUR), "the control: 6 over 5 h");
+  const refusedThen = pauseAt([...five, Q(T0 + 4 * HOUR + 30 * MIN), F(T0 + 4 * HOUR + 30 * MIN)], T0 + 5 * HOUR);
+  notParked(refusedThen, "a refusal in between");
+  assert.match(refusedThen.said[1], /\(1 pause in a row;/);
+  notParked(pauseAt([...five, Q(T0 + 4 * HOUR + 30 * MIN)], T0 + 5 * HOUR), "a try that went in, in between");
+  const old = streak(T0, T0 + HOUR);
+  parked(pauseAt(old, T0 + 30 * HOUR), "the control: 3 over 30 h");
+  notParked(pauseAt([...old, Q(T0 + 2 * HOUR)], T0 + 30 * HOUR), "a try that went in resets the day too");
 });
 
 test("tryMerge: an enqueue that errored after GitHub queued it is reported queued, and the try counts", () => {
