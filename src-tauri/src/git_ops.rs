@@ -863,13 +863,54 @@ pub fn head_branch(path: &Path) -> Option<String> {
     Some(branch)
 }
 
-/// The committer time of commit `sha`, in seconds since the epoch, or
-/// `None` when `sha` isn't a commit of the repo at `path`.
-pub fn commit_time(path: &Path, sha: &str) -> Option<i64> {
-    let repo = open_repo(path).ok()?;
-    let oid = git2::Oid::from_str(sha).ok()?;
-    let commit = repo.find_commit(oid).ok()?;
-    Some(commit.time().seconds())
+/// Whether HEAD's move to `after` wrote that commit (#1425), read from
+/// HEAD's reflog: the newest entry that moved HEAD to `after` decides
+/// ([`reflog_made`]). `false` when it only moved HEAD to a commit that
+/// already existed, when that entry is older than `since` (seconds since the
+/// epoch: the move wasn't this one), and when the reflog can't be read or
+/// has no such entry. It can't tell who ran the command: a commit made in
+/// the same worktree by another process in that time counts too.
+pub fn head_commit_made_since(path: &Path, after: &str, since: i64) -> bool {
+    let Ok(repo) = open_repo(path) else { return false };
+    let Ok(oid) = git2::Oid::from_str(after) else { return false };
+    let Ok(reflog) = repo.reflog("HEAD") else { return false };
+    for entry in reflog.iter() {
+        if entry.id_new() != oid {
+            continue;
+        }
+        if entry.committer().when().seconds() < since {
+            return false;
+        }
+        let message = entry.message_bytes().map(String::from_utf8_lossy).unwrap_or_default();
+        match reflog_made(&message) {
+            Some(made) => return made,
+            None => continue,
+        }
+    }
+    false
+}
+
+/// Whether a HEAD reflog entry wrote the commit it moved HEAD to (#1425).
+/// Made (`Some(true)`): a commit (`commit:`, `commit (amend):`,
+/// `commit (initial):`, `commit (merge):`), `cherry-pick`, `revert`, a
+/// rebase's replayed step (`rebase (pick)`, `(continue)`, `(squash)`…) and a
+/// merge or pull that made a merge commit. Moved, not made (`Some(false)`):
+/// a fast-forward merge or pull, `reset:`, `checkout:` and anything else.
+/// `None` for a rebase's own `(start)` and `(finish)` entries, which point
+/// HEAD at a commit an older entry made, or at the upstream: the caller
+/// reads on. Pure.
+pub fn reflog_made(message: &str) -> Option<bool> {
+    let m = message.trim_start();
+    if m.starts_with("rebase") || m.starts_with("pull --rebase") {
+        return if m.contains("(start)") || m.contains("(finish)") { None } else { Some(true) };
+    }
+    if m.starts_with("commit") || m.starts_with("cherry-pick") || m.starts_with("revert") {
+        return Some(true);
+    }
+    if m.starts_with("merge ") || m.starts_with("pull") {
+        return Some(!m.contains("Fast-forward"));
+    }
+    Some(false)
 }
 
 /// Unified diff between two commits' trees (`git diff from..to`). Empty when
