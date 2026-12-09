@@ -627,6 +627,12 @@ export interface OpenInWorkspacePayload {
   relativePath: string;
 }
 
+/** Payload of `octo://reduce-transparency`: macOS "Reduce transparency"
+ *  changed (#1355). */
+export interface ReduceTransparencyPayload {
+  reduce: boolean;
+}
+
 /** Payload of `octo://open-run`: a crew chosen in the menu bar Octo's menu
  *  (#718). Rust has already shown the window. */
 export interface OpenRunPayload {
@@ -1546,6 +1552,12 @@ export const ipc = {
    *  Octo's menu: open it in Talk. */
   onOpenTalkFromMenuBar: (handler: (target: OpenTalkPayload) => void) =>
     listen<OpenTalkPayload>("octo://open-talk", (ev) => handler(ev.payload)),
+  /** macOS "Reduce transparency" as the core last read it (#1355); `false`
+   *  off macOS. WKWebView doesn't support `prefers-reduced-transparency`. */
+  getReduceTransparency: () => invoke<boolean>("get_reduce_transparency"),
+  /** macOS "Reduce transparency" was turned on or off. */
+  onReduceTransparencyChanged: (handler: (reduce: boolean) => void) =>
+    listen<ReduceTransparencyPayload>("octo://reduce-transparency", (ev) => handler(ev.payload.reduce)),
   /** Theme changes cross windows (the DOM `octo:theme` event does not). */
   broadcastTheme: (theme: ThemeConfig) => emit("octo://theme", theme),
   onThemeBroadcast: (handler: (theme: ThemeConfig) => void) =>

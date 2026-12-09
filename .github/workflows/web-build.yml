@@ -22,6 +22,14 @@
 # nothing the runner executes changed or open to it. Website PRs never auto-merge: the owner
 # answers `merge web#N` in the digest. Every two hours at :37, between the app
 # builder (:07) and the reviewers.
+#
+# Chaining: GitHub runs this cron about twice a day, not every two hours. After
+# a job was done, the `chain` job (a fresh runner: no agent and no website code
+# ran there) waits for the CI of the PR it opened or pushed, then starts the web
+# review if a PR is ready for it and this builder again if there is more work
+# (scripts/routines/chain.mjs: never while a run of that workflow is queued or
+# running, at most CHAIN_DAILY_CAP chained runs a day). The cron stays as the
+# fallback.
 name: web-build
 
 on:
@@ -48,6 +56,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      # For the chain job: the job was done (published or parked), and the PR it opened or pushed.
+      done: ${{ steps.publish.outputs.done }}
+      pr: ${{ steps.publish.outputs.pr }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -249,6 +261,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Publish
+        id: publish
         if: steps.pick.outputs.kind != '' && !cancelled() && steps.sandbox-gone.outcome == 'success'
         working-directory: web
         shell: /usr/bin/bash --noprofile --norc -e {0}
@@ -270,7 +283,11 @@ jobs:
           if [[ "$id" =~ ^[0-9]+$ ]]; then
             export OCTOPUSH_GIT_NAME="$OCTOPUSH_APP_BOT_LOGIN" OCTOPUSH_GIT_EMAIL="$id+$OCTOPUSH_APP_BOT_LOGIN@users.noreply.github.com"
           fi
-          node "$RUNNER_TEMP/routines/publish-build.mjs" "$KIND" "$NUM" "$BRANCH"
+          node "$RUNNER_TEMP/routines/publish-build.mjs" "$KIND" "$NUM" "$BRANCH" | tee "$RUNNER_TEMP/publish.out"
+          # For the chain job: the PR it opened or pushed (none when the job was parked).
+          pr="$(grep -oE 'web#[0-9]+' "$RUNNER_TEMP/publish.out" | grep -oE '[0-9]+$' | tail -n 1 || true)"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "done=true" >> "$GITHUB_OUTPUT"
 
       - name: Release the claim
         if: always() && steps.pick.outputs.kind != ''
@@ -293,3 +310,70 @@ jobs:
         run: |
           /usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" end "$GITHUB_WORKSPACE/web"
           /usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" guard "$RUNNER_TEMP/routines"
+
+  chain:
+    # Keep the lane going (docs/ROUTINES.md "The cycle"). Only after a job was
+    # done; a run with nothing to build, or whose publishing failed, starts
+    # nothing. A fresh runner: no agent and no website code ran here, and the
+    # scripts are main's. Its one write is starting this repo's web-build and
+    # web-review (actions: write), guarded by chain.mjs.
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.done == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: read          # app-repo `area:web` issues: the builder's queue
+      actions: write        # start web-build / web-review (dispatch)
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Web token (read; revoked below)
+        id: read-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: octopush-web
+          skip-token-revoke: true   # revoked explicitly below
+          permission-issues: read
+          permission-pull-requests: read
+          permission-actions: read
+
+      - name: Wait for the PR's CI, then see what has work
+        id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_WEB_TOKEN: ${{ steps.read-token.outputs.token }}
+          OCTOPUSH_APP_BOT_LOGIN: ${{ steps.read-token.outputs.app-slug }}[bot]
+          PR: ${{ needs.build.outputs.pr }}
+        run: |
+          set -uo pipefail
+          R=scripts/routines
+          # Bounded (chain.mjs CI_WAIT_MINUTES): a green PR is one the review can take now.
+          if [[ "$PR" =~ ^[0-9]+$ ]]; then node "$R/chain.mjs" --repo "$WEB_REPO" wait-ci "$PR" || true; fi
+          if node "$R/chain.mjs" --repo "$WEB_REPO" review-left; then echo "review=yes" >> "$GITHUB_OUTPUT"; fi
+          # A red CI on that PR is a fix round: work for the builder.
+          if node "$R/jobs.mjs" --repo "$WEB_REPO" check; then echo "builder=yes" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Revoke the read token
+        if: always() && steps.read-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+        run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning title=token::could not revoke the installation token (it still expires within the hour)"
+
+      - name: Start the review and the next build (never while one runs or waits; capped per day)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ steps.next.outputs.review }}
+          BUILDER: ${{ steps.next.outputs.builder }}
+        run: |
+          if [ "$REVIEW" = yes ]; then node scripts/routines/chain.mjs dispatch web-review.yml; else echo "nothing for the review"; fi
+          if [ "$BUILDER" = yes ]; then node scripts/routines/chain.mjs dispatch web-build.yml; else echo "nothing more to build"; fi

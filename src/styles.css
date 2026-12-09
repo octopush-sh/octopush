@@ -190,6 +190,10 @@
      on a dark theme, its ink at 28% on a light one, under a 6px blur unless
      reduced motion is asked for. */
   --scrim: rgba(12, 10, 8, 0.55);
+  /* The same scrim, denser and never blurred, under macOS "Reduce
+     transparency" (#1355): the ground at 80% on a dark theme, the ink at 45%
+     on a light one (themeStore.deriveRefinedTokens). */
+  --scrim-dense: rgba(12, 10, 8, 0.8);
 
   /* The shell's two bars: the window bar and the status bar (spec §4.1). */
   --bar-h:    44px;
@@ -403,13 +407,14 @@
   /* A sheet's backdrop (ModalShell): the theme's scrim, and a 6px blur only
      for someone who hasn't asked for reduced motion. A full-window blur over
      moving content (xterm, streaming text, the beacon) is a known WebKit cost
-     on a large Retina window, and the reduced-motion query is the one of the
-     two that WKWebView honours: no Safari version supports
-     `prefers-reduced-transparency`, so in the app that rule never matches. It
-     stays for engines that do. A follow-up (#1355) reads macOS "Reduce
-     transparency" (`accessibilityDisplayShouldReduceTransparency`) into an
-     attribute on the root element. The blur is unmeasured in a real WebKit
-     build so far. */
+     on a large Retina window. The blur is unmeasured in a real WebKit build so
+     far. Under macOS "Reduce transparency" the blur goes and the scrim turns
+     denser (`--scrim-dense`), so what lies behind a sheet recedes instead of
+     showing through. No Safari version supports
+     `prefers-reduced-transparency`, so the core reads the setting
+     (`accessibilityDisplayShouldReduceTransparency`) and mirrors it as
+     `data-reduce-transparency` on <html> (#1355, lib/reduceTransparency.ts).
+     The media query stays for engines that support it. */
   /* A palette's group headings (⌘K, ⌘P, ⌘⇧F; `PALETTE_FRAME` in
      lib/sheetStyles.ts): cmdk draws them with no class of ours, so they take
      the label voice here. The keyboard's row is marked by variants on the row
@@ -435,10 +440,16 @@
       backdrop-filter: blur(6px);
     }
   }
+  html[data-reduce-transparency] .octo-scrim {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--scrim-dense);
+  }
   @media (prefers-reduced-transparency: reduce) {
     .octo-scrim {
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
+      background: var(--scrim-dense);
     }
   }
 }
