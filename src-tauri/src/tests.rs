@@ -33938,6 +33938,697 @@ mod path_is_dir_tests {
     }
 }
 
+/// Provenance facts (#1425): the director's decisions on a run and the
+/// commits its stages made, recorded in `run_events` for a later export.
+#[cfg(test)]
+mod run_provenance_facts_tests {
+    use crate::db::{Db, DirectorDecision, StageCommits, StageRef, RUN_EVENT_COMMITS, RUN_EVENT_DECISION};
+    use crate::orchestrator::events::EventSink;
+    use crate::orchestrator::runner::{AgentRunner, StageContext};
+    use crate::orchestrator::types::*;
+    use crate::orchestrator::Orchestrator;
+    use parking_lot::Mutex;
+    use serde_json::Value;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Arc;
+    use tempfile::NamedTempFile;
+
+    struct NullSink;
+    impl EventSink for NullSink {
+        fn emit(&self, _event: &str, _payload: Value) {}
+    }
+
+    fn outcome(role: &str) -> StageOutcome {
+        StageOutcome {
+            cli: Default::default(),
+            peer_spend: Vec::new(),
+            artifact: StageArtifact { kind: ArtifactKind::Note, text: format!("did {role}"), payload: None, refs_worktree: false },
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_usd: 0.01,
+            status: StageStatus::Done,
+            tool_calls: vec![],
+            error: None,
+            verdict: None,
+            session_id: None,
+            blocked: None,
+            blocked_transcript: None,
+        }
+    }
+
+    /// Succeeds at once and touches nothing.
+    struct QuietRunner;
+    #[async_trait::async_trait]
+    impl AgentRunner for QuietRunner {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, _ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            Ok(outcome(&stage.role))
+        }
+    }
+
+    /// What the `implement` stage does to the worktree's history while it
+    /// runs; every other stage leaves it alone.
+    enum Move {
+        /// Writes a file and commits it.
+        Commit,
+        /// Moves HEAD back to a commit that already existed.
+        ResetTo(String),
+        /// Fast-forwards to a commit someone else wrote just now (a
+        /// teammate's, fetched): fresh, but not the stage's.
+        FastForwardToFresh,
+        /// Commits, then loses HEAD's reflog.
+        CommitWithoutReflog,
+    }
+    struct GitRunner {
+        on_implement: Move,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for GitRunner {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            if stage.role == "implement" {
+                match &self.on_implement {
+                    Move::Commit => {
+                        std::fs::write(ctx.workspace_path.join("feature.txt"), "made by the stage\n").unwrap();
+                        git(&ctx.workspace_path, &["add", "feature.txt"], None);
+                        git(&ctx.workspace_path, &["commit", "-qm", "stage commit"], None);
+                    }
+                    Move::ResetTo(sha) => git(&ctx.workspace_path, &["reset", "-q", "--hard", sha.as_str()], None),
+                    Move::FastForwardToFresh => {
+                        let ws = &ctx.workspace_path;
+                        let tree = git_out(ws, &["rev-parse", "HEAD^{tree}"]);
+                        let fresh = git_out(ws, &["commit-tree", tree.as_str(), "-p", "HEAD", "-m", "a teammate's commit"]);
+                        git(ws, &["merge", "-q", "--ff-only", fresh.as_str()], None);
+                    }
+                    Move::CommitWithoutReflog => {
+                        std::fs::write(ctx.workspace_path.join("feature.txt"), "made by the stage\n").unwrap();
+                        git(&ctx.workspace_path, &["add", "feature.txt"], None);
+                        git(&ctx.workspace_path, &["commit", "-qm", "stage commit"], None);
+                        std::fs::remove_dir_all(ctx.workspace_path.join(".git").join("logs")).unwrap();
+                    }
+                }
+            }
+            Ok(outcome(&stage.role))
+        }
+    }
+
+    /// Run git in `dir`; `date` backdates the commit it makes.
+    fn git(dir: &Path, args: &[&str], date: Option<&str>) {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(dir);
+        if let Some(d) = date {
+            cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Run git in `dir` and return what it printed, trimmed.
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A database with project `p1` and workspace `w1` whose worktree is
+    /// `worktree`.
+    fn db_with_workspace_at(worktree: &str) -> Arc<Mutex<Db>> {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref()
+            .execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now])
+            .unwrap();
+        db.conn_ref()
+            .execute(
+                "INSERT INTO workspaces (id,project_id,name,branch,worktree_path,created_at,last_active)
+                 VALUES ('w1','p1','W','feat/sample',?1,?2,?2)",
+                rusqlite::params![worktree, now],
+            )
+            .unwrap();
+        Arc::new(Mutex::new(db))
+    }
+
+    /// A repo on branch `feat/sample` with two commits made long before any
+    /// run; returns (first, second) commit ids.
+    fn repo_with_history(dir: &Path) -> (String, String) {
+        git(dir, &["init", "-q"], None);
+        git(dir, &["symbolic-ref", "HEAD", "refs/heads/feat/sample"], None);
+        git(dir, &["config", "user.email", "sample@example.invalid"], None);
+        git(dir, &["config", "user.name", "Sample"], None);
+        git(dir, &["config", "commit.gpgsign", "false"], None);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(dir, &["add", "a.txt"], None);
+        git(dir, &["commit", "-qm", "first"], Some("2020-01-01T00:00:00Z"));
+        let first = crate::git_ops::head_sha(dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        git(dir, &["commit", "-qam", "second"], Some("2020-01-02T00:00:00Z"));
+        let second = crate::git_ops::head_sha(dir).unwrap();
+        (first, second)
+    }
+
+    /// A two-stage crew, `plan` then `implement`; `gates` puts a checkpoint
+    /// on both. Returns the run id.
+    fn two_stage_run(db: &Arc<Mutex<Db>>, gates: bool) -> String {
+        let pid = db.lock().insert_pipeline("Sample crew", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", gates, None, 0, None, 25).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 1, "implement", "m", "api", gates, None, 0, None, 25).unwrap();
+        db.lock().create_run("w1", &pid, "sample brief", None, None, &[]).unwrap()
+    }
+
+    fn decisions(db: &Arc<Mutex<Db>>, run_id: &str) -> Vec<(String, Option<i64>, Option<String>)> {
+        db.lock()
+            .list_director_decisions(run_id)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.payload.decision, e.payload.stage.map(|s| s.position), e.payload.waiting_on))
+            .collect()
+    }
+
+    /// A database from before these facts were recorded opens, its runs read
+    /// with no decisions and no commits (never an error), and the facts can
+    /// be recorded on such a run from then on. The oldest shape is used: run
+    /// tables with no `run_events` table at all.
+    #[test]
+    fn an_old_database_opens_with_no_facts_and_records_them_from_then_on() {
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let conn = rusqlite::Connection::open(tmp.path()).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL, last_opened TEXT NOT NULL
+                );
+                CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
+                    task TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL, worktree_path TEXT,
+                    setup_script TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL, last_active TEXT NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, pipeline_id TEXT NOT NULL,
+                    task TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+                    cost_usd REAL NOT NULL DEFAULT 0, baseline_usd REAL NOT NULL DEFAULT 0,
+                    reference_model TEXT, linked_issue_key TEXT,
+                    created_at TEXT NOT NULL, finished_at TEXT,
+                    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+                );
+                CREATE TABLE run_stages (
+                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, position INTEGER NOT NULL,
+                    role TEXT NOT NULL, agent_model TEXT NOT NULL, effort TEXT,
+                    escalate_model TEXT, escalate_effort TEXT, escalated INTEGER NOT NULL DEFAULT 0,
+                    substrate TEXT NOT NULL, checkpoint INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0, artifact TEXT, feedback TEXT, error TEXT,
+                    started_at TEXT, finished_at TEXT, blocked_questions TEXT,
+                    FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
+                );
+                INSERT INTO projects (id, name, path, created_at, last_opened)
+                    VALUES ('p1', 'Sample project', '/tmp/octo-provenance-old', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO workspaces (id, project_id, name, branch, created_at, last_active)
+                    VALUES ('w1', 'p1', 'sample', 'feat/sample', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO runs (id, workspace_id, pipeline_id, task, status, created_at, finished_at)
+                    VALUES ('r-old', 'w1', 'pl-old', 'sample brief', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z');
+                INSERT INTO run_stages (id, run_id, position, role, agent_model, substrate, checkpoint, status)
+                    VALUES ('s-old', 'r-old', 0, 'implement', 'm', 'api', 1, 'done');
+                "#,
+            )
+            .unwrap();
+        }
+        let db = Db::open(tmp.path()).unwrap();
+        // The old run still reads, with nothing recorded about it.
+        assert_eq!(db.get_run("r-old").unwrap().unwrap().status, "completed");
+        assert_eq!(db.list_run_stages("r-old").unwrap().len(), 1);
+        assert!(db.list_director_decisions("r-old").unwrap().is_empty());
+        assert!(db.list_stage_commits("r-old").unwrap().is_empty());
+        // A row of another kind, and a row of these kinds this version
+        // can't read, are skipped, never an error.
+        db.insert_run_event("r-old", "something_else", "{}").unwrap();
+        db.insert_run_event("r-old", RUN_EVENT_DECISION, "not json").unwrap();
+        db.insert_run_event("r-old", RUN_EVENT_COMMITS, r#"{"after": 7}"#).unwrap();
+        assert!(db.list_director_decisions("r-old").unwrap().is_empty());
+        assert!(db.list_stage_commits("r-old").unwrap().is_empty());
+        // From now on the facts are recorded on it too.
+        let decision = DirectorDecision {
+            decision: "approve".into(),
+            stage: Some(StageRef { stage_id: "s-old".into(), position: 0, role: "implement".into() }),
+            waiting_on: Some("gate".into()),
+        };
+        db.record_director_decision("r-old", &decision).unwrap();
+        let read = db.list_director_decisions("r-old").unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].payload, decision);
+        // A payload written by a later version with more fields still reads.
+        db.insert_run_event(
+            "r-old",
+            RUN_EVENT_DECISION,
+            r#"{"decision":"reject","stage":null,"waitingOn":null,"laterField":true}"#,
+        )
+        .unwrap();
+        assert_eq!(db.list_director_decisions("r-old").unwrap()[1].payload.decision, "reject");
+    }
+
+    /// Recorded facts read back as written, oldest first, each with the time
+    /// it was written; deleting the run deletes them.
+    #[test]
+    fn decisions_and_commits_read_back_in_order_with_their_times() {
+        let db = db_with_workspace_at("/tmp");
+        let run_id = two_stage_run(&db, true);
+        let stage = |p: i64, role: &str| StageRef { stage_id: format!("s{p}"), position: p, role: role.into() };
+        let first = DirectorDecision { decision: "send_back".into(), stage: Some(stage(1, "implement")), waiting_on: Some("gate".into()) };
+        let second = DirectorDecision { decision: "abort".into(), stage: None, waiting_on: None };
+        let commits = StageCommits {
+            stages: vec![stage(1, "implement")],
+            branch: Some("feat/sample".into()),
+            before: Some("1".repeat(40)),
+            after: "2".repeat(40),
+            new_tip: true,
+        };
+        {
+            let db = db.lock();
+            db.record_director_decision(&run_id, &first).unwrap();
+            db.record_stage_commits(&run_id, &commits).unwrap();
+            db.record_director_decision(&run_id, &second).unwrap();
+        }
+        let read = db.lock().list_director_decisions(&run_id).unwrap();
+        assert_eq!(read.iter().map(|e| e.payload.clone()).collect::<Vec<_>>(), vec![first, second]);
+        assert!(read[0].id < read[1].id);
+        for e in &read {
+            assert!(chrono::DateTime::parse_from_rfc3339(&e.at).is_ok(), "{}", e.at);
+        }
+        let read = db.lock().list_stage_commits(&run_id).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].payload, commits);
+        // The stored payload is exactly the decision: no note, no answer.
+        let raw: String = db
+            .lock()
+            .conn_ref()
+            .query_row("SELECT payload FROM run_events WHERE kind = ?1 ORDER BY id LIMIT 1", [RUN_EVENT_DECISION], |r| r.get(0))
+            .unwrap();
+        let keys: Vec<String> = serde_json::from_str::<serde_json::Map<String, Value>>(&raw).unwrap().keys().cloned().collect();
+        assert_eq!(keys, vec!["decision", "stage", "waitingOn"]);
+        // The run's facts go with it.
+        db.lock().delete_run(&run_id).unwrap();
+        assert!(db.lock().list_director_decisions(&run_id).unwrap().is_empty());
+        assert!(db.lock().list_stage_commits(&run_id).unwrap().is_empty());
+    }
+
+    /// Each decision the director makes at a gate is recorded once it has
+    /// taken effect, with its stage and what the stage waited on; the
+    /// director's feedback is not. An abort from the run's own control is
+    /// recorded too, and an abort of an ended run, or a refused decision,
+    /// is not.
+    #[tokio::test]
+    async fn gate_decisions_are_recorded_once_they_take_effect() {
+        let db = db_with_workspace_at("/tmp");
+        let run_id = two_stage_run(&db, true);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(QuietRunner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        assert!(decisions(&db, &run_id).is_empty(), "a gate alone is no decision");
+
+        let status = orch
+            .resolve_checkpoint(&run_id, CheckpointAction::Reject {
+                feedback: Some("private director note".into()),
+                model_override: None,
+                max_turns_override: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
+        orch.abort_run(&run_id).await.unwrap();
+        let gate = Some("gate".to_string());
+        assert_eq!(
+            decisions(&db, &run_id),
+            vec![
+                ("reject".to_string(), Some(0), gate.clone()),
+                ("approve".to_string(), Some(0), gate.clone()),
+                ("abort".to_string(), Some(1), gate.clone()),
+            ]
+        );
+        // The stage named is the run's own.
+        let stages = db.lock().list_run_stages(&run_id).unwrap();
+        let recorded = db.lock().list_director_decisions(&run_id).unwrap();
+        assert_eq!(recorded[0].payload.stage.as_ref().unwrap().stage_id, stages[0].id);
+        assert_eq!(recorded[2].payload.stage.as_ref().unwrap().role, "implement");
+
+        // Nothing more once the run has ended: a second abort changes
+        // nothing, and a late approve is refused.
+        orch.abort_run(&run_id).await.unwrap();
+        assert!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.is_err());
+        assert_eq!(decisions(&db, &run_id).len(), 3);
+        // The director's feedback never reaches the log.
+        let n: i64 = db
+            .lock()
+            .conn_ref()
+            .query_row("SELECT COUNT(*) FROM run_events WHERE payload LIKE '%private director note%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// An abort while a stage runs names no stage; dropping a draft that
+    /// never started records nothing.
+    #[tokio::test]
+    async fn an_abort_with_nothing_waiting_names_no_stage_and_a_dropped_draft_records_nothing() {
+        let db = db_with_workspace_at("/tmp");
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(QuietRunner));
+        let draft = two_stage_run(&db, false);
+        orch.abort_run(&draft).await.unwrap();
+        assert!(decisions(&db, &draft).is_empty());
+
+        let running = two_stage_run(&db, false);
+        db.lock().set_run_status(&running, "running", false).unwrap();
+        orch.abort_run(&running).await.unwrap();
+        assert_eq!(decisions(&db, &running), vec![("abort".to_string(), None, None)]);
+    }
+
+    /// A stage that commits is recorded with the branch, HEAD before and
+    /// after, and as having made that commit. A stage that commits nothing
+    /// records nothing, and a commit made after the run is never counted.
+    #[tokio::test]
+    async fn the_commit_a_stage_makes_is_recorded_with_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, second) = repo_with_history(dir.path());
+        let db = db_with_workspace_at(&dir.path().to_string_lossy());
+        let run_id = two_stage_run(&db, false);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(GitRunner { on_implement: Move::Commit }));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+
+        let made = crate::git_ops::head_sha(dir.path()).unwrap();
+        assert_ne!(made, second);
+        let stages = db.lock().list_run_stages(&run_id).unwrap();
+        let recorded = db.lock().list_stage_commits(&run_id).unwrap();
+        assert_eq!(recorded.len(), 1, "only the stage that committed: {recorded:?}");
+        assert_eq!(
+            recorded[0].payload,
+            StageCommits {
+                stages: vec![StageRef { stage_id: stages[1].id.clone(), position: 1, role: "implement".into() }],
+                branch: Some("feat/sample".into()),
+                before: Some(second),
+                after: made,
+                new_tip: true,
+            }
+        );
+
+        // A commit made by hand after the run isn't the run's.
+        std::fs::write(dir.path().join("later.txt"), "after the run\n").unwrap();
+        git(dir.path(), &["add", "later.txt"], None);
+        git(dir.path(), &["commit", "-qm", "later"], None);
+        assert_eq!(db.lock().list_stage_commits(&run_id).unwrap().len(), 1);
+    }
+
+    /// A stage that moves HEAD to a commit that already existed is recorded
+    /// as having moved it, not as having made that commit.
+    #[tokio::test]
+    async fn moving_head_to_an_older_commit_is_not_making_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = repo_with_history(dir.path());
+        let db = db_with_workspace_at(&dir.path().to_string_lossy());
+        let run_id = two_stage_run(&db, false);
+        let runner = GitRunner { on_implement: Move::ResetTo(first.clone()) };
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+
+        let recorded = db.lock().list_stage_commits(&run_id).unwrap();
+        assert_eq!(recorded.len(), 1);
+        let c = &recorded[0].payload;
+        assert_eq!((c.before.as_deref(), c.after.as_str(), c.new_tip), (Some(second.as_str()), first.as_str(), false));
+    }
+
+    /// The branch helper says when HEAD is detached; HEAD's reflog tells a
+    /// commit the stage wrote from a commit HEAD only moved to.
+    #[test]
+    fn head_branch_and_the_reflog_read_the_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = repo_with_history(dir.path());
+        assert_eq!(crate::git_ops::head_branch(dir.path()).as_deref(), Some("feat/sample"));
+        // The setup's commits are dated long before `since`.
+        let now = chrono::Utc::now().timestamp();
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &second, now - 5));
+        assert!(crate::git_ops::head_commit_made_since(dir.path(), &second, 0));
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &"0".repeat(40), 0));
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), "not a sha", 0));
+        git(dir.path(), &["checkout", "-q", "--detach", first.as_str()], None);
+        assert_eq!(crate::git_ops::head_branch(dir.path()), None);
+        // A checkout to an existing commit is a move, not a commit.
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(crate::git_ops::head_branch(empty.path()), None);
+        assert!(!crate::git_ops::head_commit_made_since(empty.path(), &first, 0));
+    }
+
+    /// What each kind of HEAD reflog entry says about the commit it moved to.
+    #[test]
+    fn reflog_messages_tell_a_made_commit_from_a_move() {
+        use crate::git_ops::reflog_made;
+        for made in [
+            "commit: add a feature",
+            "commit (amend): add a feature",
+            "commit (initial): first",
+            "commit (merge): Merge branch 'x'",
+            "cherry-pick: add a feature",
+            "revert: Revert \"add a feature\"",
+            "rebase (pick): add a feature",
+            "rebase -i (pick): add a feature",
+            "rebase (continue): add a feature",
+            "pull --rebase (pick): add a feature",
+            "merge feat/x: Merge made by the 'ort' strategy.",
+            "pull: Merge made by the 'ort' strategy.",
+        ] {
+            assert_eq!(reflog_made(made), Some(true), "{made}");
+        }
+        for moved in [
+            "pull: Fast-forward",
+            "pull origin main: Fast-forward",
+            "merge 1a2b3c: Fast-forward",
+            "reset: moving to HEAD~1",
+            "checkout: moving from main to feat/x",
+            "branch: Created from HEAD",
+            "am: add a feature",
+            "",
+        ] {
+            assert_eq!(reflog_made(moved), Some(false), "{moved}");
+        }
+        for bookkeeping in ["rebase (start): checkout main", "rebase (finish): returning to refs/heads/feat/x", "pull --rebase (finish): returning to refs/heads/x"] {
+            assert_eq!(reflog_made(bookkeeping), None, "{bookkeeping}");
+        }
+    }
+
+
+    /// A stage that fast-forwards to a commit someone else wrote just now
+    /// moved HEAD but didn't make that commit; a stage whose reflog is gone
+    /// can't show it made one, so it isn't counted either.
+    #[tokio::test]
+    async fn a_fast_forward_or_a_lost_reflog_is_not_making_a_commit() {
+        for (on_implement, what) in [(Move::FastForwardToFresh, "fast-forward"), (Move::CommitWithoutReflog, "no reflog")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, second) = repo_with_history(dir.path());
+            let db = db_with_workspace_at(&dir.path().to_string_lossy());
+            let run_id = two_stage_run(&db, false);
+            let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(GitRunner { on_implement }));
+            assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed, "{what}");
+            let recorded = db.lock().list_stage_commits(&run_id).unwrap();
+            assert_eq!(recorded.len(), 1, "{what}: HEAD moved, so the move is recorded");
+            let c = &recorded[0].payload;
+            assert_eq!(c.before.as_deref(), Some(second.as_str()), "{what}");
+            assert_eq!(c.after, crate::git_ops::head_sha(dir.path()).unwrap(), "{what}");
+            assert!(!c.new_tip, "{what}: not a commit the stage made");
+        }
+    }
+
+    /// A stage that halts (`Failed`) after `implement` writes a file.
+    struct HaltingRunner;
+    #[async_trait::async_trait]
+    impl AgentRunner for HaltingRunner {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            if stage.role != "implement" {
+                return Ok(outcome(&stage.role));
+            }
+            let _ = std::fs::write(ctx.workspace_path.join("half-done.txt"), "partial\n");
+            let mut o = outcome(&stage.role);
+            o.status = StageStatus::Failed;
+            o.error = Some("ran out of iterations".into());
+            Ok(o)
+        }
+    }
+
+    /// Asks the director once (`ask_director`), then finishes.
+    struct AskOnceRunner {
+        asked: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for AskOnceRunner {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, _ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            if self.asked.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return Ok(outcome(&stage.role));
+            }
+            let mut o = outcome(&stage.role);
+            o.status = StageStatus::AwaitingCheckpoint;
+            o.blocked = Some(BlockedAsk {
+                summary: "which store?".into(),
+                questions: vec![BlockedQuestion {
+                    question: "Sample question words?".into(),
+                    why_blocked: "it changes the schema".into(),
+                    recommended_default: "the default".into(),
+                }],
+            });
+            Ok(o)
+        }
+    }
+
+    /// How many `run_events` rows hold `words`.
+    fn events_holding(db: &Arc<Mutex<Db>>, words: &str) -> i64 {
+        db.lock()
+            .conn_ref()
+            .query_row("SELECT COUNT(*) FROM run_events WHERE instr(payload, ?1) > 0", [words], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Approve and Edit, and what the stage waited on beyond a gate: a
+    /// director pause before it started is a `boundary`. A send-back of a
+    /// stage that never ran changes nothing, so it isn't recorded.
+    #[tokio::test]
+    async fn edit_and_a_boundary_approve_are_recorded_and_a_no_op_send_back_is_not() {
+        let db = db_with_workspace_at("/tmp");
+        let run_id = two_stage_run(&db, true);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(QuietRunner));
+        orch.request_pause(&run_id);
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let parked = db.lock().list_run_stages(&run_id).unwrap().remove(0);
+        assert_eq!(crate::orchestrator::waiting_on(&parked), "boundary");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::SendBack { feedback: Some("private send-back note".into()) })
+            .await
+            .unwrap();
+        assert!(decisions(&db, &run_id).is_empty(), "a send-back of a stage that never ran changes nothing");
+        assert_eq!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
+        assert_eq!(orch.resolve_checkpoint(&run_id, CheckpointAction::Edit).await.unwrap(), RunStatus::Paused);
+        assert_eq!(
+            decisions(&db, &run_id),
+            vec![
+                ("approve".to_string(), Some(0), Some("boundary".to_string())),
+                ("edit".to_string(), Some(0), Some("gate".to_string())),
+            ]
+        );
+        assert_eq!(events_holding(&db, "private send-back note"), 0);
+    }
+
+    /// A send-back that loops is recorded as one; a send-back with no loop
+    /// left to take accepts the review, and is recorded as `accept`. The
+    /// director's note is never kept.
+    #[tokio::test]
+    async fn send_backs_are_recorded_as_what_they_did() {
+        let db = db_with_workspace_at("/tmp");
+        let pid = db.lock().insert_pipeline("Sample loop", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "m", "api", false, None, 0, None, 25).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 1, "code_review", "m", "api", true, Some(0), 1, Some("gated"), 25).unwrap();
+        let run_id = db.lock().create_run("w1", &pid, "sample brief", None, None, &[]).unwrap();
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(QuietRunner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let note = || CheckpointAction::SendBack { feedback: Some("private send-back note".into()) };
+        assert_eq!(orch.resolve_checkpoint(&run_id, note()).await.unwrap(), RunStatus::Paused, "it loops, then parks again");
+        assert_eq!(orch.resolve_checkpoint(&run_id, note()).await.unwrap(), RunStatus::Completed, "no loop left: accepted");
+        let gate = Some("gate".to_string());
+        assert_eq!(
+            decisions(&db, &run_id),
+            vec![("send_back".to_string(), Some(1), gate.clone()), ("accept".to_string(), Some(1), gate)]
+        );
+        assert_eq!(events_holding(&db, "private send-back note"), 0);
+    }
+
+    /// Discard and approving a halted stage are recorded, `halt` what it
+    /// waited on; a discard with no baseline to revert to isn't.
+    #[tokio::test]
+    async fn a_discard_and_an_approved_halt_are_recorded_and_a_no_op_discard_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_history(dir.path());
+        let db = db_with_workspace_at(&dir.path().to_string_lossy());
+        let run_id = two_stage_run(&db, false);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(HaltingRunner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        assert!(db.lock().list_run_stages(&run_id).unwrap()[1].baseline_commit.is_some());
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Discard).await.unwrap();
+        assert!(!dir.path().join("half-done.txt").exists(), "the discard took effect");
+        assert_eq!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.unwrap(), RunStatus::Completed);
+        let halt = Some("halt".to_string());
+        assert_eq!(
+            decisions(&db, &run_id),
+            vec![("discard".to_string(), Some(1), halt.clone()), ("approve".to_string(), Some(1), halt)]
+        );
+
+        // No repo, so no baseline: the discard changes nothing.
+        let plain = tempfile::tempdir().unwrap();
+        let db = db_with_workspace_at(&plain.path().to_string_lossy());
+        let run_id = two_stage_run(&db, false);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(HaltingRunner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Discard).await.unwrap();
+        assert!(decisions(&db, &run_id).is_empty());
+    }
+
+    /// An answer to a stage's question is recorded, `question` what it
+    /// waited on; the answer and the question's words are not. A refused
+    /// decision on the question isn't recorded.
+    #[tokio::test]
+    async fn an_answer_is_recorded_and_its_words_are_not() {
+        let db = db_with_workspace_at("/tmp");
+        let pid = db.lock().insert_pipeline("Sample ask", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run("w1", &pid, "sample brief", None, None, &[]).unwrap();
+        let runner = AskOnceRunner { asked: std::sync::atomic::AtomicBool::new(false) };
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let stage_id = db.lock().list_run_stages(&run_id).unwrap()[0].id.clone();
+        assert!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.is_err(), "a question takes an answer");
+        assert!(decisions(&db, &run_id).is_empty());
+        let answer = CheckpointAction::AnswerBlocker { answers: vec!["private answer words".into()], source: None };
+        assert_eq!(orch.resolve_checkpoint_scoped(&run_id, Some(&stage_id), answer).await.unwrap(), RunStatus::Completed);
+        assert_eq!(decisions(&db, &run_id), vec![("answer".to_string(), Some(0), Some("question".to_string()))]);
+        assert_eq!(events_holding(&db, "private answer words"), 0);
+        assert_eq!(events_holding(&db, "Sample question words"), 0);
+    }
+
+    /// Recording never stands in the way: with the event log gone, an
+    /// approve and an abort still take effect; with the run unreadable, both
+    /// aborts still take effect (and go unrecorded).
+    #[tokio::test]
+    async fn decisions_take_effect_when_their_record_cannot_be_written_or_read() {
+        let db = db_with_workspace_at("/tmp");
+        let run_id = two_stage_run(&db, true);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(QuietRunner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        db.lock().conn_ref().execute_batch("DROP TABLE run_events").unwrap();
+        assert_eq!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
+        assert_eq!(db.lock().list_run_stages(&run_id).unwrap()[0].status, "done");
+        orch.abort_run(&run_id).await.unwrap();
+        assert_eq!(db.lock().get_run(&run_id).unwrap().unwrap().status, "aborted");
+
+        let db = db_with_workspace_at("/tmp");
+        let (a, b) = (two_stage_run(&db, true), two_stage_run(&db, true));
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(QuietRunner));
+        assert_eq!(orch.run_to_pause(&a).await.unwrap(), RunStatus::Paused);
+        assert_eq!(orch.run_to_pause(&b).await.unwrap(), RunStatus::Paused);
+        // `get_run` now fails; the writes the aborts make don't need it.
+        db.lock().conn_ref().execute_batch("ALTER TABLE runs RENAME COLUMN plan_stale_count TO plan_stale_count_gone").unwrap();
+        assert!(db.lock().get_run(&a).is_err());
+        orch.abort_run(&a).await.unwrap();
+        assert_eq!(orch.resolve_checkpoint(&b, CheckpointAction::Abort).await.unwrap(), RunStatus::Aborted);
+        for run in [&a, &b] {
+            let status: String = db
+                .lock()
+                .conn_ref()
+                .query_row("SELECT status FROM runs WHERE id = ?1", [run], |r| r.get(0))
+                .unwrap();
+            assert_eq!(status, "aborted");
+        }
+        assert!(decisions(&db, &a).is_empty() && decisions(&db, &b).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod reduce_transparency_tests {
     use crate::reduce_transparency::{payload, transition, CHANGED_EVENT};

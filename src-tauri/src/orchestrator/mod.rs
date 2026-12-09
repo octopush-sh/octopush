@@ -156,6 +156,27 @@ pub(crate) fn finished_run_error(status: &str) -> AppError {
     AppError::Other(format!("This run is {status} — nothing is waiting for a decision."))
 }
 
+/// What a stage waiting for the director is waiting on, as the decision log
+/// records it (#1425): `halt` (it failed), `question` (it asked through
+/// `ask_director`), `secret_hold` (the secret guard held it before it
+/// started), `boundary` (parked before it started: a budget or a director
+/// pause) or `gate` (a checkpoint after it ran, or a gated review loop).
+/// Pure.
+pub(crate) fn waiting_on(stage: &crate::db::RunStageRow) -> &'static str {
+    let never_ran = stage.started_at.is_none() && stage.artifact.is_none();
+    if stage.status == "failed" {
+        "halt"
+    } else if stage.blocked_questions.is_some() {
+        "question"
+    } else if never_ran && stage.secret_hold.as_ref().is_some_and(|h| !h.acknowledged) {
+        "secret_hold"
+    } else if never_ran {
+        "boundary"
+    } else {
+        "gate"
+    }
+}
+
 /// Format the director's answers to a blocked stage's `ask_director` questions
 /// into the feedback block that `user_input_for` injects on the re-run. Answers
 /// are positional; a missing or empty answer falls back to that question's
@@ -215,6 +236,13 @@ pub(crate) fn accepted_defaults_notice(source: Option<&str>) -> String {
         Some("mission_control") => "✓ Director accepted the recommended defaults (from Mission Control)".into(),
         _ => "✓ Director accepted the recommended defaults".into(),
     }
+}
+
+/// HEAD of a run's worktree as a batch of stages starts (`None` when the
+/// repo has no commit yet) and the time, in seconds since the epoch (#1425).
+struct BatchHead {
+    sha: Option<String>,
+    started: i64,
 }
 
 /// RAII claim on a run's `active` slot (see [`Orchestrator::claim_active`]).
@@ -821,6 +849,47 @@ impl Orchestrator {
         let path: Option<String> = self.db.lock().conn_ref_path(&run.workspace_id)?;
         path.map(PathBuf::from)
             .ok_or_else(|| AppError::Other("workspace has no worktree_path".into()))
+    }
+
+    /// HEAD of the run's worktree as a batch of stages starts, and the time
+    /// (#1425). `None` when the run has no worktree.
+    fn head_at_batch_start(&self, run: &crate::db::RunRow) -> Option<BatchHead> {
+        let ws = self.workspace_path(run).ok()?;
+        Some(BatchHead {
+            sha: crate::git_ops::head_sha(&ws),
+            started: chrono::Utc::now().timestamp(),
+        })
+    }
+
+    /// Record in the run's event log that HEAD moved while `batch` ran
+    /// (#1425): the commits a run's own stages made, one batch at a time, so
+    /// nothing made before or after the run is ever counted. Nothing is
+    /// recorded when HEAD didn't move. Best-effort, like the baseline: a
+    /// failure never stops the run.
+    fn note_batch_commits(&self, run: &crate::db::RunRow, batch: &[crate::db::RunStageRow], start: BatchHead) {
+        let Ok(ws) = self.workspace_path(run) else { return };
+        let Some(after) = crate::git_ops::head_sha(&ws) else { return };
+        if start.sha.as_deref() == Some(after.as_str()) {
+            return;
+        }
+        // Made, not just moved to, by what HEAD's reflog says brought it to
+        // `after` during the batch (a commit, not a fast-forward or reset).
+        let new_tip = crate::git_ops::head_commit_made_since(&ws, &after, start.started);
+        let mut stages: Vec<crate::db::StageRef> = batch
+            .iter()
+            .map(|s| crate::db::StageRef { stage_id: s.id.clone(), position: s.position, role: s.role.clone() })
+            .collect();
+        stages.sort_by_key(|s| s.position);
+        let commits = crate::db::StageCommits {
+            stages,
+            branch: crate::git_ops::head_branch(&ws),
+            before: start.sha,
+            after,
+            new_tip,
+        };
+        if let Err(e) = self.db.lock().record_stage_commits(&run.id, &commits) {
+            tracing::warn!(run_id = %run.id, error = %e, "could not record the commits the stages made");
+        }
     }
 
     /// The COMPLETE picture of a run's changes: any commits made during the
@@ -2399,12 +2468,18 @@ impl Orchestrator {
             let tightened = Arc::new(std::sync::atomic::AtomicBool::new(false));
             // A First build's stages already ship nothing (#1318).
             let watch = if first_build.is_some() { None } else { self.watch_posture(&run.workspace_id, &cancel, &tightened) };
+            // HEAD as the batch starts, to record the commits its stages
+            // make (#1425), an abort mid-batch included.
+            let head_at_start = self.head_at_batch_start(&run);
             let results = futures_util::future::join_all(
                 batch
                     .iter()
                     .map(|s| self.run_stage_once(&run, s, Arc::clone(&cancel), spend_limit, first_build.as_ref())),
             )
             .await;
+            if let Some(start) = head_at_start {
+                self.note_batch_commits(&run, &batch, start);
+            }
             if let Some(watch) = watch {
                 watch.abort();
             }
@@ -2812,6 +2887,40 @@ impl Orchestrator {
         }
     }
 
+    /// Whether the run is still open (running or paused): a decision on it
+    /// changes something. `false` for a draft, for an ended run, and when
+    /// the run can't be read: this only decides whether a decision is
+    /// recorded, so it never refuses one.
+    fn run_is_open(&self, run_id: &str) -> bool {
+        self.db
+            .lock()
+            .get_run(run_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused"))
+    }
+
+    /// Record the director's `decision` on `stage` in the run's event log
+    /// (#1425), for the run's provenance. Called once the decision has taken
+    /// effect, so a refused or no-op decision is never recorded. Best-effort:
+    /// the decision is already applied, so a failed write is logged, never
+    /// turned into a refusal. Nothing of the director's note or answers is
+    /// kept, only the decision.
+    fn note_decision(&self, run_id: &str, stage: Option<&crate::db::RunStageRow>, decision: &str) {
+        let record = crate::db::DirectorDecision {
+            decision: decision.to_string(),
+            stage: stage.map(|s| crate::db::StageRef {
+                stage_id: s.id.clone(),
+                position: s.position,
+                role: s.role.clone(),
+            }),
+            waiting_on: stage.map(|s| waiting_on(s).to_string()),
+        };
+        if let Err(e) = self.db.lock().record_director_decision(run_id, &record) {
+            tracing::warn!(run_id = %run_id, error = %e, "could not record the director's decision");
+        }
+    }
+
     /// The shared mutation section of a checkpoint resolution (in-process and
     /// detached paths). The caller MUST hold this run's `active` claim.
     /// Returns `Some(budget_override)` when the run should be driven again,
@@ -2920,12 +3029,21 @@ impl Orchestrator {
         // Approving a budget-parked stage (it never ran) is a conscious
         // override: the re-drive lets that stage start past the budget gate.
         let mut budget_override = false;
+        // Approve and Edit share an arm; the decision log tells them apart.
+        let is_edit = matches!(action, CheckpointAction::Edit);
 
         match action {
             CheckpointAction::Abort => {
+                // Read, never fatally, whether the run was still open: an
+                // abort of a run that has already ended changes nothing, so
+                // it isn't recorded. The abort itself comes first.
+                let open = self.run_is_open(run_id);
                 self.db.lock().set_run_status(run_id, "aborted", true)?;
                 self.emit_run_update(run_id);
                 self.sync_run_history(run_id);
+                if open {
+                    self.note_decision(run_id, blocked.as_ref(), "abort");
+                }
                 return Ok(None);
             }
             CheckpointAction::AnswerBlocker { answers, source } => {
@@ -2970,6 +3088,7 @@ impl Orchestrator {
                                 // or error), so its spend is recorded from the row.
                                 self.db.lock().set_stage_resume_prior_cost(&s.id, s.cost_usd)?;
                             }
+                            self.note_decision(run_id, Some(s), "answer");
                             self.recompute_run_cost(run_id)?;
                         }
                     }
@@ -3048,6 +3167,7 @@ impl Orchestrator {
                         // attempt's row already exists).
                         self.db.lock().accept_run_stage_partial(&s.id, &json)?;
                     }
+                    self.note_decision(run_id, Some(s), if is_edit { "edit" } else { "approve" });
                 }
             }
             CheckpointAction::Reject {
@@ -3085,6 +3205,7 @@ impl Orchestrator {
                         model_override.as_deref(),
                         feedback.as_deref(),
                     )?;
+                    self.note_decision(run_id, Some(s), "reject");
                     self.recompute_run_cost(run_id)?;
                 }
             }
@@ -3128,7 +3249,10 @@ impl Orchestrator {
                             .ok_or_else(|| crate::error::AppError::Other("run not found".into()))?;
                         let ws = self.workspace_path(&run)?;
                         match crate::orchestrator::git_baseline::restore_baseline(&ws, &baseline) {
-                            Ok(()) => self.record_halt(run_id, &s.id, "changes discarded — worktree reverted to the stage baseline"),
+                            Ok(()) => {
+                                self.record_halt(run_id, &s.id, "changes discarded — worktree reverted to the stage baseline");
+                                self.note_decision(run_id, Some(s), "discard");
+                            }
                             Err(e) => self.record_halt(run_id, &s.id, &format!("discard failed — {e}")),
                         }
                     }
@@ -3172,12 +3296,16 @@ impl Orchestrator {
                                 (None, None) => None,
                             };
                             self.loop_back(run_id, review, composed.as_deref(), true)?;
+                            self.note_decision(run_id, Some(review), "send_back");
                         } else if self.first_build_send_back(run_id, review, feedback.as_deref())? {
                             // A First build's last gate: Ask for changes sends
                             // the run back to First increment (#1318, F).
+                            self.note_decision(run_id, Some(review), "send_back");
                         } else {
                             // No usable loop (no/invalid target or cap reached) → accept the review.
                             self.db.lock().set_run_stage_status(&review.id, "done")?;
+                            // Recorded as what it did: the review was accepted.
+                            self.note_decision(run_id, Some(review), "accept");
                         }
                     }
                 }
@@ -3433,6 +3561,21 @@ impl Orchestrator {
     }
 
     pub async fn abort_run(&self, run_id: &str) -> AppResult<()> {
+        // The director's abort is a decision on the run (#1425), recorded
+        // with the stage that was waiting for them, if one was. Dropping a
+        // draft that never started, or aborting an ended run, isn't. What
+        // the record needs is read before the status changes, and never
+        // fatally: a failed read only leaves the abort unrecorded.
+        let open = self.run_is_open(run_id);
+        let waiting = if open {
+            self.db
+                .lock()
+                .list_run_stages(run_id)
+                .ok()
+                .and_then(|stages| stages.into_iter().find(|s| s.status == "awaiting_checkpoint" || s.status == "failed"))
+        } else {
+            None
+        };
         self.db.lock().set_run_status(run_id, "aborted", true)?;
         self.db.lock().clear_run_plan_wait(run_id)?;
         // Aborting must kill in-flight work, not just mark the DB: the drive
@@ -3440,6 +3583,10 @@ impl Orchestrator {
         self.stop_current_stage(run_id)?;
         self.emit_run_update(run_id);
         self.sync_run_history(run_id);
+        // Recorded once the abort has taken effect; best-effort.
+        if open {
+            self.note_decision(run_id, waiting.as_ref(), "abort");
+        }
         Ok(())
     }
 
