@@ -9379,6 +9379,124 @@ impl Db {
         Ok(())
     }
 
+    /// The `run_events` rows of one kind for a run, oldest first, with their
+    /// payloads read as `T`. A row whose payload this version can't read is
+    /// skipped, never an error: the log is append-only, and a later version
+    /// may write a richer shape (unknown fields are ignored anyway).
+    fn list_run_events<T: serde::de::DeserializeOwned>(&self, run_id: &str, kind: &str) -> AppResult<Vec<RunEventRow<T>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, payload FROM run_events WHERE run_id = ?1 AND kind = ?2 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![run_id, kind], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, at, payload) = row?;
+            if let Ok(payload) = serde_json::from_str::<T>(&payload) {
+                out.push(RunEventRow { id, at, payload });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record a decision the director made on a run (#1425), timestamped now.
+    pub fn record_director_decision(&self, run_id: &str, decision: &DirectorDecision) -> AppResult<()> {
+        self.insert_run_event(run_id, RUN_EVENT_DECISION, &serde_json::to_string(decision)?)
+    }
+
+    /// The director's decisions on a run, in the order they were made. Empty
+    /// for a run from before they were recorded.
+    pub fn list_director_decisions(&self, run_id: &str) -> AppResult<Vec<RunEventRow<DirectorDecision>>> {
+        self.list_run_events(run_id, RUN_EVENT_DECISION)
+    }
+
+    /// Record that HEAD moved while a batch of a run's stages ran (#1425).
+    pub fn record_stage_commits(&self, run_id: &str, commits: &StageCommits) -> AppResult<()> {
+        self.insert_run_event(run_id, RUN_EVENT_COMMITS, &serde_json::to_string(commits)?)
+    }
+
+    /// Every time HEAD moved while a run's stages ran, in order. Empty for a
+    /// run whose stages committed nothing, and for a run from before this
+    /// was recorded.
+    pub fn list_stage_commits(&self, run_id: &str) -> AppResult<Vec<RunEventRow<StageCommits>>> {
+        self.list_run_events(run_id, RUN_EVENT_COMMITS)
+    }
+
+}
+
+/// `run_events.kind` of a decision the director made on a run (#1425).
+pub const RUN_EVENT_DECISION: &str = "director_decision";
+/// `run_events.kind` of HEAD moving while a batch of a run's stages ran (#1425).
+pub const RUN_EVENT_COMMITS: &str = "stage_commits";
+
+/// One typed `run_events` row: its id, when it was written (RFC 3339, UTC)
+/// and what it records.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEventRow<T> {
+    pub id: i64,
+    pub at: String,
+    pub payload: T,
+}
+
+/// A decision the director made on a run (#1425): what was decided, on which
+/// stage, and what that stage was waiting on. Its time is the event's. It
+/// never holds the director's note, feedback or answers, only the decision.
+/// Recorded: the decisions on a stage waiting for the director (a gate, a
+/// boundary, the secret guard, a question, a halt) and the run's abort. Not
+/// recorded: Resume and Drop the call (also automatic), re-run from a stage,
+/// Stop the stage, Pause, a stage's gate or other hot edits, and raising
+/// the budget.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorDecision {
+    /// `approve`, `edit`, `reject`, `send_back`, `accept` (a send-back with
+    /// no loop to go back to, which accepts the review), `discard`, `answer`
+    /// or `abort`.
+    pub decision: String,
+    /// The stage decided on; `None` for an abort of a run with no stage waiting.
+    pub stage: Option<StageRef>,
+    /// What the stage was waiting on: `gate` (a checkpoint after it ran, or a
+    /// gated review loop), `boundary` (parked before it started: a budget or a
+    /// director pause), `secret_hold` (the secret guard), `question` (it asked
+    /// the director) or `halt` (it failed). `None` with no stage.
+    pub waiting_on: Option<String>,
+}
+
+/// A run stage named in a recorded fact: its id, its position in the run and
+/// its role.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageRef {
+    pub stage_id: String,
+    pub position: i64,
+    pub role: String,
+}
+
+/// HEAD moved while a batch of a run's stages ran (#1425). One row per batch:
+/// stages that run together share the worktree, so a commit can't be told
+/// apart between them; a serial crew's batch is one stage.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageCommits {
+    /// The stages of the batch, in position order.
+    pub stages: Vec<StageRef>,
+    /// The branch HEAD was on when they ended; `None` when it was detached.
+    pub branch: Option<String>,
+    /// HEAD when they started (`None` when the repo had no commit yet) and
+    /// when they ended, as full commit ids.
+    pub before: Option<String>,
+    pub after: String,
+    /// `true` when the commit HEAD ended on was written in the worktree
+    /// while they ran: the newest HEAD reflog entry that moved HEAD there,
+    /// dated within the batch, is a commit, amend, cherry-pick, revert,
+    /// rebase step or merge commit (`git_ops::head_commit_made_since`).
+    /// `false` when HEAD moved to a commit that already existed (a
+    /// fast-forward, a reset, a checkout), and when the reflog can't tell.
+    /// Limit: a commit made in the same worktree by another process during
+    /// the batch (Talk, a terminal, Review) still counts.
+    pub new_tip: bool,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
