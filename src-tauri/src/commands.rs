@@ -3104,6 +3104,42 @@ pub async fn save_crew_file(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// Save a settled run's provenance (#1425) as an in-toto Statement through
+/// the native save dialog. Resolves to the path, or `None` if cancelled.
+/// Refused, before the dialog, for a run that hasn't settled or whose stages
+/// made no commits (`attestation::exportable`). Nothing is uploaded.
+#[tauri::command]
+pub async fn save_run_attestation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> AppResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    // The catalog is read before the database lock is taken; telling a free
+    // model from its entry doesn't touch the database.
+    let router = crate::token_engine::catalog();
+    let free = |model: &str| {
+        crate::token_engine::prices_in(router.as_deref(), model) == Some(crate::token_engine::ModelPrices::FREE)
+    };
+    let text = crate::attestation::statement_text(&state.db.lock(), &run_id, &free)?;
+    let file_name = crate::attestation::file_name(&run_id);
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(file_name)
+            .add_filter("in-toto statement", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("save dialog failed: {e}")))?;
+    let Some(picked) = picked else { return Ok(None) };
+    let path = picked
+        .into_path()
+        .map_err(|e| AppError::Other(format!("can't save there: {e}")))?;
+    std::fs::write(&path, text)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// The text of a crew file the user picked to import (size-bounded, never
 /// blocking; the user's own pick may be a symlink).
 #[tauri::command]
@@ -3357,9 +3393,19 @@ pub async fn get_run(
         }
         _ => None,
     };
+    // How many commits a provenance export would name (#1425): the export
+    // is offered only on a settled run with at least one.
+    // Never fails the view: a read error only hides the export.
+    let provenance_subjects = state
+        .db
+        .lock()
+        .list_stage_commits(&run_id)
+        .map(|commits| crate::attestation::subjects(&commits).len())
+        .unwrap_or(0);
     Ok(serde_json::json!({
         "run": run,
         "stages": stages_json,
+        "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
         "autoDecisions": tally.auto_decisions,
