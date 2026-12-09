@@ -578,7 +578,7 @@ fn otel_api_request_events_yield_the_usage_of_each_request() {
     assert_eq!(ids, ["req_011SAMPLE0000000000000001", "req_011SAMPLE0000000000000002", "req_011SAMPLE0000000000000003"], "[{fx}]");
     for e in &events {
         assert_eq!(e.session_id.as_deref(), Some("5f0c2a8e-0000-4000-8000-000000000001"), "[{fx}] session.id");
-        assert_eq!(e.terminal_id.as_deref(), Some("term-sample-1"), "[{fx}] {}", crate::otel_receiver::TERMINAL_ATTRIBUTE);
+        assert_eq!(e.terminal_id, None, "[{fx}] the terminal comes from the request's headers, never the payload");
         assert!(e.ts_utc.is_some(), "[{fx}] {} has a time", e.request_id);
     }
     assert_eq!((events[0].cache_creation_tokens, events[0].cache_creation_1h_tokens), (2500, 2000), "[{fx}] cache writes");

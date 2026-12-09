@@ -4,8 +4,7 @@
       "resource": {
         "attributes": [
           { "key": "service.name", "value": { "stringValue": "claude-code" } },
-          { "key": "service.version", "value": { "stringValue": "2.1.332" } },
-          { "key": "octopush.terminal_id", "value": { "stringValue": "term-sample-1" } }
+          { "key": "service.version", "value": { "stringValue": "2.1.332" } }
         ]
       },
       "scopeLogs": [

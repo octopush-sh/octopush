@@ -293,7 +293,9 @@ pub(crate) fn load_or_create_key_in(dir: &Path) -> Option<[u8; 32]> {
     }
 }
 
-fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+/// HMAC-SHA256 (RFC 2104) with a 32-byte key. Also keys the Run-cost
+/// telemetry receiver's per-terminal tokens (`otel_receiver::terminal_token`).
+pub(crate) fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];

@@ -967,7 +967,7 @@ export interface NotifyElsewhere {
   url: string;
 }
 
-/** The user's own Claude Code telemetry setup (#1304): the variable or
+/** The user's own Claude Code telemetry preference (#1304): the variable or
  *  setting found first, and where it is set. */
 export interface OwnTelemetry {
   key: string;
@@ -978,9 +978,12 @@ export interface OwnTelemetry {
 export interface RunCostTelemetryStatus {
   /** The saved switch (off by default). */
   enabled: boolean;
-  /** The user's own telemetry setup, when there is one: Run terminals then
-   *  get nothing, whatever the switch says. */
+  /** The user's own telemetry preference, when there is one: the switch is
+   *  then off and unavailable. */
   ownConfig: OwnTelemetry | null;
+  /** A place that could hold such a preference and couldn't be read: Run
+   *  terminals get nothing until it can be. */
+  unreadable: string | null;
   /** Whether the receiver on 127.0.0.1 is listening now. */
   listening: boolean;
 }

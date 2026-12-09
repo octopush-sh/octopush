@@ -8,19 +8,25 @@ import type { OwnTelemetry } from "./types";
 /** The switch's label. */
 export const RUN_COST_TELEMETRY_LABEL = "Read Run cost from Claude Code's telemetry";
 
-/** What turning it on sends where: the privacy statement, shared by the
- *  switch and the Privacy pane. */
+/** What turning it on sends where, and what is kept: the privacy statement,
+ *  shared by the switch and the Privacy pane. */
 export const RUN_COST_TELEMETRY_PRIVACY =
-  "Off by default. When on, Claude Code in Run terminals sends its usage events (model and token counts) to Octopush on this Mac over 127.0.0.1. Its other telemetry events reach Octopush too and are discarded. Nothing leaves your Mac.";
+  "Off by default. When on, Claude Code in Run terminals sends its telemetry events to Octopush on this Mac over 127.0.0.1. Octopush keeps what a transcript row already holds for each request: the model, token counts, request id, session id, time and speed. Account and identity attributes, and every other event, are discarded. Nothing leaves your Mac.";
 
 /** What the switch changes, under the privacy statement. */
 export const RUN_COST_TELEMETRY_SCOPE =
-  "Run terminals opened after you turn it on get Claude Code's OpenTelemetry variables, and each request is booked a few seconds after it is made. Anything else in those terminals that sends OpenTelemetry logs sends them to Octopush too, where they are discarded.";
+  "Run terminals opened after you turn it on get Claude Code's OpenTelemetry logs variables, and each request is booked a few seconds after it is made. Other OpenTelemetry programs started in those terminals then send their logs to Octopush, which discards them, instead of to their usual collector.";
 
-/** Why the switch does nothing for this user: telemetry of their own,
- *  which Octopush never redirects. */
+/** Why the switch is off and unavailable: a telemetry setup of the user's
+ *  own, which Octopush never touches. */
 export function runCostTelemetryBlocked(own: OwnTelemetry): string {
-  return `Stays off: ${own.key} is set in ${own.source}, so Claude Code's telemetry already goes where you sent it, and Octopush leaves it there. Run cost keeps coming from Claude Code's transcripts.`;
+  return `Stays off: ${own.key} is set in ${own.source}, so you have your own telemetry setup for Claude Code, and Octopush leaves it alone. Run cost keeps coming from Claude Code's transcripts.`;
+}
+
+/** Why the switch does nothing for now: a place that could hold such a
+ *  setup couldn't be read, and in doubt nothing is injected. */
+export function runCostTelemetryUnreadable(what: string): string {
+  return `Stays off: Octopush couldn't read ${what}, so it can't tell whether you have your own telemetry setup for Claude Code. Run cost keeps coming from Claude Code's transcripts.`;
 }
 
 /** The Privacy pane's line, after its lead-in. */

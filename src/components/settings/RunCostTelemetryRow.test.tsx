@@ -1,9 +1,10 @@
 /**
  * Settings › Usage › Run cost (#1304): "Read Run cost from Claude Code's
  * telemetry" is off by default, its only writer is the backend command, a
- * failed save puts the switch back, and a user with telemetry of their own
- * gets an unavailable switch that says why. The privacy statement says
- * exactly what the switch does.
+ * failed save puts the switch back, a user with a telemetry preference of
+ * their own gets an off, unavailable switch that says why, and a place that
+ * couldn't be read is named. The privacy statement says exactly what the
+ * switch sends and keeps.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
@@ -28,7 +29,7 @@ import {
   RUN_COST_TELEMETRY_SCOPE,
 } from "../../lib/runCostTelemetry";
 
-const OFF: RunCostTelemetryStatus = { enabled: false, ownConfig: null, listening: false };
+const OFF: RunCostTelemetryStatus = { enabled: false, ownConfig: null, unreadable: null, listening: false };
 const THEIRS = { key: "OTEL_EXPORTER_OTLP_ENDPOINT", source: "your shell environment" };
 
 const toggle = () => screen.getByTestId("usage-telemetry-switch");
@@ -56,16 +57,19 @@ describe("RunCostTelemetryRow", () => {
     expect(screen.getByTestId("usage-telemetry-note")).toHaveTextContent(RUN_COST_TELEMETRY_SCOPE);
   });
 
-  it("states what is sent, where, and that nothing leaves the Mac", () => {
+  it("states what is sent, where, what is kept, and that nothing leaves the Mac", () => {
     for (const copy of [RUN_COST_TELEMETRY_PRIVACY, RUN_COST_TELEMETRY_PRIVACY_LINE]) {
       expect(copy).toMatch(/^Off by default\./);
-      expect(copy).toContain("usage events (model and token counts)");
-      expect(copy).toContain("to Octopush on this Mac over 127.0.0.1");
+      // Claude Code sends every event it has, not only usage.
+      expect(copy).toContain("sends its telemetry events to Octopush on this Mac over 127.0.0.1");
+      expect(copy).toContain("the model, token counts, request id, session id, time and speed");
+      expect(copy).toContain("Account and identity attributes, and every other event, are discarded.");
       expect(copy).toContain("Nothing leaves your Mac.");
     }
-    // Claude Code sends every event it has to the receiver: the copy says
-    // the rest is discarded rather than implying only usage is sent.
-    expect(RUN_COST_TELEMETRY_PRIVACY).toContain("other telemetry events reach Octopush too and are discarded");
+    // The side effect on other OpenTelemetry programs in those terminals.
+    expect(RUN_COST_TELEMETRY_SCOPE).toContain(
+      "Other OpenTelemetry programs started in those terminals then send their logs to Octopush, which discards them, instead of to their usual collector.",
+    );
   });
 
   it("turning it on goes through its own command, never a whole-file save", async () => {
@@ -98,17 +102,33 @@ describe("RunCostTelemetryRow", () => {
     await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
   });
 
-  it("with telemetry of the user's own, the switch is unavailable and says why", async () => {
-    getRunCostTelemetry.mockResolvedValue({ enabled: true, ownConfig: THEIRS, listening: false });
+  it("with a telemetry preference of the user's own, the switch shows the saved off, is unavailable and says why", async () => {
+    // The backend has already cleared a saved "on": what is shown is what is saved.
+    getRunCostTelemetry.mockResolvedValue({ ...OFF, ownConfig: THEIRS });
     await mount();
     await waitFor(() => expect(toggle()).toBeDisabled());
     expect(toggle()).toHaveAttribute("aria-checked", "false");
     const note = screen.getByTestId("usage-telemetry-note");
     expect(note).toHaveTextContent("Stays off: OTEL_EXPORTER_OTLP_ENDPOINT is set in your shell environment");
-    expect(note).toHaveTextContent("Octopush leaves it there");
+    expect(note).toHaveTextContent("Octopush leaves it alone");
     expect(note).not.toHaveTextContent(RUN_COST_TELEMETRY_SCOPE);
     fireEvent.click(toggle());
     expect(setRunCostTelemetry).not.toHaveBeenCalled();
+  });
+
+  it("when a place that could hold a preference can't be read, it shows the saved state and does nothing for now", async () => {
+    getRunCostTelemetry.mockResolvedValue({ ...OFF, enabled: true, unreadable: "your login shell's environment" });
+    await mount();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "true"));
+    expect(toggle()).not.toBeDisabled();
+    expect(screen.getByTestId("usage-telemetry-note")).toHaveTextContent(
+      "Stays off: Octopush couldn't read your login shell's environment, so it can't tell whether you have your own telemetry setup for Claude Code.",
+    );
+    // It can still be turned off.
+    await act(async () => {
+      fireEvent.click(toggle());
+    });
+    expect(setRunCostTelemetry).toHaveBeenCalledWith(false);
   });
 
   it("stays unavailable until the state is read", async () => {

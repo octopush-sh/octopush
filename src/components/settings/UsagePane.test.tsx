@@ -26,7 +26,7 @@ vi.mock("../../lib/ipc", () => ({
     currentSpend: vi.fn().mockResolvedValue({ costUsd: 0, tokens: 0 }),
     setBudget: vi.fn().mockResolvedValue(undefined),
     clearBudget: vi.fn().mockResolvedValue(undefined),
-    getRunCostTelemetry: vi.fn().mockResolvedValue({ enabled: false, ownConfig: null, listening: false }),
+    getRunCostTelemetry: vi.fn().mockResolvedValue({ enabled: false, ownConfig: null, unreadable: null, listening: false }),
     setRunCostTelemetry: vi.fn(),
   },
 }));
