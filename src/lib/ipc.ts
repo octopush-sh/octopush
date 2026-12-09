@@ -473,6 +473,9 @@ export interface RunStage {
 export interface RunDetail {
   run: Run | null;
   stages: RunStage[];
+  /** How many commits a provenance export of the run would name (#1425):
+   *  the last commit its stages made on each branch. Absent from older builds. */
+  provenanceSubjects?: number;
   /** The run is of the First build crew (#1318). Absent from older builds. */
   firstBuild?: boolean;
   /** `first_build` while the First build runs on its own; null once its
@@ -1985,6 +1988,9 @@ export const ipc = {
   exportCrew: (pipelineId: string) => invoke<string>("export_crew", { pipelineId }),
   /** Native save dialog, then the file. Resolves to the path, or null if cancelled. */
   saveCrewFile: (pipelineId: string) => invoke<string | null>("save_crew_file", { pipelineId }),
+  /** A settled run's provenance as an in-toto Statement (#1425): the native
+   *  save dialog, then the file. Resolves to the path, or null if cancelled. */
+  saveRunAttestation: (runId: string) => invoke<string | null>("save_run_attestation", { runId }),
   readCrewFile: (path: string) => invoke<string>("read_crew_file", { path }),
   /** What an import would save. Writes nothing. `modelSwaps`: [from, to] pairs. */
   previewCrew: (text: string, modelSwaps?: [string, string][]) =>

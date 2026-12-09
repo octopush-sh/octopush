@@ -1,3 +1,4 @@
+import { FileCheck } from "lucide-react";
 import type { RunStage } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
 import { runStatusMeta } from "../lib/runStatus";
@@ -7,6 +8,8 @@ import { ClaudePlanLine } from "./ClaudePlanLine";
 import { runsClaudeCli } from "../lib/claudePlan";
 import { formatUsd } from "../lib/cost";
 import { SECTION_HEAD, SECTION_SPACE, SECTION_TITLE } from "../lib/companionStyles";
+import { Button } from "./controls/Button";
+import { canExportProvenance, exportRunProvenance } from "../lib/provenance";
 
 interface Props {
   workspaceId: string;
@@ -74,6 +77,24 @@ export function CompanionCurrentRun({ workspaceId }: Props) {
 
         {/* The Claude plan's headroom, when this run has Claude Code stages. */}
         {runsClaudeCli(stages) && <ClaudePlanLine reloadKey={run.costUsd} />}
+
+        {/* A settled run whose stages made commits: its provenance as an
+            in-toto statement, saved where the user chooses (#1425). */}
+        {canExportProvenance(detail) && (
+          <div className="octo-fade-in flex min-h-[30px] items-center">
+            <Button
+              variant="quiet"
+              size="sm"
+              icon={FileCheck}
+              tour="companion-export-provenance"
+              title="Save this run's provenance as an in-toto statement: the commits its stages made, with its crew, models, gates, decisions and costs. No prompts, code or file contents."
+              onClick={() => void exportRunProvenance(run.id)}
+              className="-ml-2"
+            >
+              Export provenance
+            </Button>
+          </div>
+        )}
       </div>
     </section>
   );

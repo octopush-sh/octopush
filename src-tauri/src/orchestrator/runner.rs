@@ -368,6 +368,11 @@ pub fn user_input_for(
 }
 
 
+/// The journal notices an API review stage writes for its verdict. The
+/// provenance export reads them back (`attestation::stage_verdict`).
+pub const VERDICT_PASSED_NOTICE: &str = "Verdict: passed";
+pub const VERDICT_CHANGES_NOTICE: &str = "Verdict: changes requested";
+
 /// Parse the LAST `VERDICT: PASS|CHANGES_REQUESTED` line from a review stage's
 /// output (case/space tolerant). `None` when absent or malformed — the caller
 /// then falls back to a gated checkpoint rather than looping blindly.
@@ -616,8 +621,8 @@ impl AgentRunner for ApiRunner {
                 let verdict = r.verdict.clone().or_else(|| parse_verdict(&r.text));
                 if let Some(v) = &verdict {
                     emitter.notice(match v {
-                        crate::orchestrator::types::ReviewVerdict::Pass => "Verdict: passed",
-                        crate::orchestrator::types::ReviewVerdict::ChangesRequested => "Verdict: changes requested",
+                        crate::orchestrator::types::ReviewVerdict::Pass => VERDICT_PASSED_NOTICE,
+                        crate::orchestrator::types::ReviewVerdict::ChangesRequested => VERDICT_CHANGES_NOTICE,
                     });
                 }
                 // A forced close at the iteration cap is a REAL but possibly

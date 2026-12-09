@@ -3104,6 +3104,42 @@ pub async fn save_crew_file(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// Save a settled run's provenance (#1425) as an in-toto Statement through
+/// the native save dialog. Resolves to the path, or `None` if cancelled.
+/// Refused, before the dialog, for a run that hasn't settled or whose stages
+/// made no commits (`attestation::exportable`). Nothing is uploaded.
+#[tauri::command]
+pub async fn save_run_attestation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> AppResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    // Prices are resolved outside the database lock, as `get_run` does.
+    let router = crate::token_engine::catalog();
+    let priced = |model: &str| crate::token_engine::prices_in(router.as_deref(), model).is_some();
+    let facts = crate::attestation::gather(&state.db.lock(), &run_id, &priced)?
+        .ok_or_else(|| AppError::Other("run not found".into()))?;
+    crate::attestation::exportable(&facts).map_err(|why| AppError::Other(why.into()))?;
+    let text = crate::attestation::to_text(&crate::attestation::run_attestation(&facts))?;
+    let file_name = crate::attestation::file_name(&run_id);
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(file_name)
+            .add_filter("in-toto statement", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("save dialog failed: {e}")))?;
+    let Some(picked) = picked else { return Ok(None) };
+    let path = picked
+        .into_path()
+        .map_err(|e| AppError::Other(format!("can't save there: {e}")))?;
+    std::fs::write(&path, text)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// The text of a crew file the user picked to import (size-bounded, never
 /// blocking; the user's own pick may be a symlink).
 #[tauri::command]
@@ -3357,9 +3393,13 @@ pub async fn get_run(
         }
         _ => None,
     };
+    // How many commits a provenance export would name (#1425): the export
+    // is offered only on a settled run with at least one.
+    let provenance_subjects = crate::attestation::subjects(&state.db.lock().list_stage_commits(&run_id)?).len();
     Ok(serde_json::json!({
         "run": run,
         "stages": stages_json,
+        "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
         "autoDecisions": tally.auto_decisions,

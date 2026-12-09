@@ -1,12 +1,16 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 
-const h = vi.hoisted(() => ({ state: {} as any }));
+const h = vi.hoisted(() => ({ state: {} as any, exportProvenance: vi.fn() }));
 vi.mock("../stores/runsStore", () => ({
   useRunsStore: (sel: any) => sel(h.state),
 }));
 
 vi.mock("./ClaudePlanLine", () => ({ ClaudePlanLine: () => <div data-testid="plan-line" /> }));
+vi.mock("../lib/provenance", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/provenance")>()),
+  exportRunProvenance: h.exportProvenance,
+}));
 
 const { CompanionCurrentRun } = await import("./CompanionCurrentRun");
 
@@ -77,5 +81,40 @@ describe("CompanionCurrentRun", () => {
     const cost = screen.getByText("$0.42");
     expect(cost).toHaveClass("octo-tabular", "text-octo-ivory");
     expect(cost.className).not.toContain("brass");
+  });
+  it("offers Export provenance only on a settled run whose stages made commits (#1425)", () => {
+    const done = stage({ id: "s1", position: 0, status: "done" });
+    setState({ run, stages: [done], provenanceSubjects: 1 });
+    const { unmount } = render(<CompanionCurrentRun workspaceId="w1" />);
+    expect(screen.queryByText("Export provenance")).toBeNull(); // still running
+    unmount();
+    for (const status of ["completed", "aborted", "failed"]) {
+      setState({ run: { ...run, status }, stages: [done], provenanceSubjects: 0 });
+      const none = render(<CompanionCurrentRun workspaceId="w1" />);
+      expect(screen.queryByText("Export provenance")).toBeNull(); // no commits to name
+      none.unmount();
+      setState({ run: { ...run, status }, stages: [done], provenanceSubjects: 2 });
+      const some = render(<CompanionCurrentRun workspaceId="w1" />);
+      expect(screen.getByText("Export provenance")).toBeInTheDocument();
+      some.unmount();
+    }
+  });
+
+  it("exports the run's provenance as an everyday sans action with an icon and a title", () => {
+    h.exportProvenance.mockClear();
+    setState({ run: { ...run, status: "completed" }, stages: [stage({ id: "s1", position: 0, status: "done" })], provenanceSubjects: 1 });
+    const { container } = render(<CompanionCurrentRun workspaceId="w1" />);
+    const button = screen.getByRole("button", { name: "Export provenance" });
+    expect(button).toHaveAttribute("data-variant", "quiet");
+    expect(button).toHaveAttribute("data-tour", "companion-export-provenance");
+    expect(button.className).toContain("font-sans");
+    // Everyday, never brass (only the shared focus ring is) and never serif.
+    expect(button.className).not.toMatch(/text-octo-brass|--brass-ghost|font-serif|italic/);
+    expect(button.getAttribute("title")).toMatch(/in-toto statement/);
+    expect(button.getAttribute("title")).toMatch(/No prompts, code or file contents/);
+    expect(button.querySelector("svg")).not.toBeNull();
+    fireEvent.click(button);
+    expect(h.exportProvenance).toHaveBeenCalledWith("r1");
+    expect(container.textContent).not.toMatch(/Pro\b/);
   });
 });

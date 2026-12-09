@@ -1,6 +1,7 @@
 //! Octopush — native core.
 
 pub mod agent_adapter;
+pub mod attestation;
 pub mod auth;
 pub mod billing;
 pub mod chat_agents;
@@ -348,6 +349,7 @@ pub fn run() {
             commands::delete_pipeline,
             commands::export_crew,
             commands::save_crew_file,
+            commands::save_run_attestation,
             commands::read_crew_file,
             commands::preview_crew,
             commands::import_crew,

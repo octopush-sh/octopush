@@ -9400,6 +9400,15 @@ impl Db {
         Ok(out)
     }
 
+    /// A pipeline's name; `None` when there is no such pipeline (deleted
+    /// since a run used it).
+    pub fn pipeline_name(&self, pipeline_id: &str) -> AppResult<Option<String>> {
+        self.conn
+            .query_row("SELECT name FROM pipelines WHERE id = ?1", params![pipeline_id], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Record a decision the director made on a run (#1425), timestamped now.
     pub fn record_director_decision(&self, run_id: &str, decision: &DirectorDecision) -> AppResult<()> {
         self.insert_run_event(run_id, RUN_EVENT_DECISION, &serde_json::to_string(decision)?)
