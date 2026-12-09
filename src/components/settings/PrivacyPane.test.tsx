@@ -112,6 +112,8 @@ const APPROVED_INVENTORY = [
   "Setup: Detection looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac. Use that key copies a key from your shell into ~/.octopush/settings.json, and only when you click it.",
   "No analytics, no telemetry.",
   "Agent CLIs Octopush launches for you (Claude Code, Codex) talk to their own services and follow their own telemetry policies.",
+  // #1304 (the PM's honest-copy decision, for the owner to approve at merge).
+  "Run cost from Claude Code's telemetry: Off by default. When on, Claude Code in Run terminals sends its telemetry events to Octopush on this Mac over 127.0.0.1. Octopush keeps what a transcript row already holds for each request: the model, token counts, request id, session id, time and speed. Account and identity attributes, and every other event, are discarded. Nothing leaves your Mac. The switch is in Usage.",
 ];
 
 describe("PrivacyPane — the data inventory is a real list (#875)", () => {
@@ -133,7 +135,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
     expect(list.tagName).toBe("UL");
     expect(list).toHaveClass("list-disc", "pl-4");
     expect(list).not.toHaveClass("list-inside");
-    expect(items()).toHaveLength(6);
+    expect(items()).toHaveLength(7);
     for (const li of items()) expect(li.tagName).toBe("LI");
   });
 
@@ -153,6 +155,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
       "Setup:",
       "No analytics, no telemetry.",
       AGENT_CLI_LEAD_IN,
+      "Run cost from Claude Code's telemetry:",
     ]);
     // The last lead-in is the sentence's own opening words, not added copy.
     expect(AGENT_CLI_NOTE.startsWith(`${AGENT_CLI_LEAD_IN} `)).toBe(true);

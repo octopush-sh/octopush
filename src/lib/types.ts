@@ -921,6 +921,10 @@ export interface AppSettings {
    *  crew stages and Routines start Claude Code with
    *  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Unset → **off**. */
   quietClaudeCode?: boolean;
+  /** "Read Run cost from Claude Code's telemetry" (#1304). Read-only here:
+   *  `setRunCostTelemetry` is its only writer; whole-file saves keep the
+   *  stored value. Unset → **off**. */
+  runCostTelemetry?: boolean;
   /** Secret guard (#730): on unless saved `false`. */
   secretGuardEnabled?: boolean | null;
   /** The menu bar Octo (#718, Settings › General › "Show in menu bar"): on
@@ -961,6 +965,27 @@ export interface AppSettings {
 export interface NotifyElsewhere {
   enabled: boolean;
   url: string;
+}
+
+/** The user's own Claude Code telemetry preference (#1304): the variable or
+ *  setting found first, and where it is set. */
+export interface OwnTelemetry {
+  key: string;
+  source: string;
+}
+
+/** "Read Run cost from Claude Code's telemetry" (#1304). */
+export interface RunCostTelemetryStatus {
+  /** The saved switch (off by default). */
+  enabled: boolean;
+  /** The user's own telemetry preference, when there is one: the switch is
+   *  then off and unavailable. */
+  ownConfig: OwnTelemetry | null;
+  /** A place that could hold such a preference and couldn't be read: Run
+   *  terminals get nothing until it can be. */
+  unreadable: string | null;
+  /** Whether the receiver on 127.0.0.1 is listening now. */
+  listening: boolean;
 }
 
 /** The one body the webhook receives — exactly these five keys. */

@@ -37,6 +37,7 @@ pub mod mcp;
 pub mod name_fold;
 pub mod notify_elsewhere;
 pub mod otel_receiver;
+pub mod otel_run_cost;
 pub mod provider_router;
 pub mod providers;
 pub mod project_instructions;
@@ -411,6 +412,8 @@ pub fn run() {
             commands::save_settings,
             commands::get_notify_elsewhere,
             commands::set_notify_elsewhere,
+            commands::get_run_cost_telemetry,
+            commands::set_run_cost_telemetry,
             commands::notify_elsewhere_test,
             commands::notify_elsewhere_preview,
             commands::unreadable_settings_path,

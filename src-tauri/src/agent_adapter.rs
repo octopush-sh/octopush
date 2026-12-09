@@ -1067,6 +1067,56 @@ fn read_managed_preferences(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&run_bounded(cmd, VERSION_TIMEOUT)?).ok()
 }
 
+/// [`read_managed_settings_files`] for a caller that must know when a file
+/// couldn't be read: `None` when `managed-settings.json` or a
+/// `managed-settings.d/*.json` exists but doesn't read as a JSON object (or
+/// the drop-in folder exists but can't be listed). A missing folder or file
+/// is no source, not a failure.
+pub fn read_managed_files_checked(dir: &Path) -> Option<Vec<serde_json::Value>> {
+    let read = |p: &Path| -> Option<serde_json::Value> {
+        let text = std::fs::read_to_string(p).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok().filter(serde_json::Value::is_object)
+    };
+    let mut docs = Vec::new();
+    let main = dir.join("managed-settings.json");
+    if main.exists() {
+        docs.push(read(main.as_path())?);
+    }
+    let drop_dir = dir.join("managed-settings.d");
+    if drop_dir.exists() {
+        let mut drop_ins: Vec<std::path::PathBuf> = std::fs::read_dir(&drop_dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let visible = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.starts_with('.'));
+                visible && p.extension().is_some_and(|x| x == "json") && p.is_file()
+            })
+            .collect();
+        drop_ins.sort();
+        for p in drop_ins {
+            docs.push(read(p.as_path())?);
+        }
+    }
+    Some(docs)
+}
+
+/// The managed Claude Code sources on this Mac Octopush can see, read-only:
+/// the configuration profile, then the managed settings files merged; absent
+/// ones are left out. `Err` names what exists but couldn't be read: a
+/// profile `plutil` couldn't convert (or timed out on), or a managed
+/// settings file that doesn't parse.
+pub fn managed_settings_sources_checked() -> Result<Vec<serde_json::Value>, &'static str> {
+    let mut out = Vec::new();
+    let profile = Path::new(MANAGED_PREFERENCES_PLIST);
+    if profile.is_file() {
+        out.push(read_managed_preferences(profile).ok_or("Claude Code's managed configuration profile")?);
+    }
+    let files = read_managed_files_checked(Path::new(MANAGED_SETTINGS_DIR)).ok_or("Claude Code's managed settings files")?;
+    out.extend(merge_managed_files(&files));
+    Ok(out)
+}
+
 /// The managed `modelPricing` table on this Mac, read-only; `None` when no
 /// managed source sets one Octopush can see.
 pub fn read_managed_model_pricing() -> Option<ModelPricing> {

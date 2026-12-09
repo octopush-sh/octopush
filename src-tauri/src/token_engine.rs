@@ -1095,6 +1095,21 @@ impl TokenEngine {
             return;
         }
         if let Some((ev, cumulative)) = scan_pty_output_kind(session_id, buf) {
+            // While Claude Code's own telemetry meters this terminal per
+            // request (#1304, `otel_run_cost::metering`: only while the
+            // receiver that booked it runs), the summary would count the same
+            // requests again. Its running total is still kept, so a scrape
+            // that resumes once the receiver stops books only what is new.
+            let metered_by_telemetry = crate::otel_run_cost::metering(&self.db.lock(), session_id);
+            if metered_by_telemetry {
+                let db = self.db.lock();
+                if cumulative {
+                    let total = format!("{},{},{}", ev.cost_usd, ev.input_tokens, ev.output_tokens);
+                    let _ = db.meta_set(&pty_total_key(session_id), &total);
+                }
+                let _ = db.meta_set(&key, &seq.to_string());
+                return;
+            }
             // Once Claude Code's transcript meters this session (exact model
             // and cache split per API call — see `transcripts.rs`), the
             // screen-scraped summary would count the same run twice: honour
@@ -1499,6 +1514,37 @@ mod pty_scan_tests {
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 3);
         assert!((cost - 1.70).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_terminal_metered_by_claude_codes_telemetry_is_not_scraped_too_and_resumes_on_the_difference() {
+        use crate::otel_run_cost::{seen_key, with_live_generation};
+        let (engine, db, _tmp) = engine_with_terminal();
+        db.lock().meta_set(&seen_key("term-1"), "7").unwrap();
+        with_live_generation(7, || {
+            engine.scan_and_record("term-1", 1, b"Total cost: $1.00 | Input: 10K | Output: 1K");
+        });
+        assert_eq!(totals(&db).0, 0, "the telemetry rows already hold these requests");
+        // The switch goes off (no receiver: generation 0). The scrape resumes,
+        // and books only what the running total grew by since.
+        with_live_generation(0, || {
+            engine.scan_and_record("term-1", 2, b"Total cost: $1.50 | Input: 15K | Output: 2K");
+        });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1);
+        assert!((cost - 0.50).abs() < 1e-9, "only the growth since telemetry stopped: {cost}");
+    }
+
+    #[test]
+    fn a_flag_left_by_an_earlier_receiver_doesnt_stop_the_scrape() {
+        use crate::otel_run_cost::{seen_key, with_live_generation};
+        let (engine, db, _tmp) = engine_with_terminal();
+        // An app restart: the flag names the old receiver, a new one runs.
+        db.lock().meta_set(&seen_key("term-1"), "7").unwrap();
+        with_live_generation(9, || {
+            engine.scan_and_record("term-1", 1, b"Total cost: $1.00 | Input: 10K | Output: 1K");
+        });
+        assert_eq!(totals(&db).0, 1);
     }
 
     #[test]

@@ -18,6 +18,7 @@ import type {
 import { GatewaySection } from "./GatewaySection";
 import { ClaudePlanCard } from "./ClaudePlanCard";
 import { ManagedPricingNote } from "./ManagedPricingNote";
+import { RunCostTelemetryRow } from "./RunCostTelemetryRow";
 import { US_ONLY_INFERENCE_NOTE } from "../../lib/cost";
 import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
@@ -674,6 +675,12 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       {/* ── Budgets ── (Talk's "Raise the cap" opens Settings here) */}
       <div ref={budgetsRef} className={`${SECTION} scroll-mt-4`}>
         <BudgetsSection budgets={budgets} spend={spend} onRefresh={refreshAllSpend} />
+      </div>
+
+      {/* ── Run cost source (#1304) ── */}
+      <div className={SECTION}>
+        <SectionTitle>Run cost</SectionTitle>
+        <RunCostTelemetryRow />
       </div>
 
       {/* ── Export ── */}

@@ -19,10 +19,13 @@
 //! - `POST /v1/logs` over HTTP/1.0 or 1.1 with a `Host` naming this server
 //!   (`127.0.0.1:<port>` or `localhost:<port>`, so a page can't reach it
 //!   through a name that resolves here), no `Origin` (a browser page sends
-//!   one), the receiver's random token in [`TOKEN_HEADER`] (compared in
-//!   constant time), `Content-Type: application/json` and no content coding.
-//!   A request without the token is answered 401 before its method, path or
-//!   body is looked at.
+//!   one), a Run terminal's id in [`TERMINAL_HEADER`] and that terminal's own
+//!   token in [`TOKEN_HEADER`] ([`Receiver::token_for`]: a keyed hash of the
+//!   id under the receiver's random secret, compared in constant time),
+//!   `Content-Type: application/json` and no content coding. A request
+//!   without its terminal's token is answered 401 before its method, path or
+//!   body is looked at. A terminal's token says nothing about another's, so
+//!   one terminal can't book usage as another.
 //! - A body of at most [`MAX_BODY`] bytes, sized by `Content-Length` or sent
 //!   chunked, never both.
 //! - One request per connection, at most [`MAX_CONNECTIONS`] at once, each
@@ -31,13 +34,16 @@
 //! What is read: `api_request` records only, and from each only the model,
 //! the token counts, `speed` (fast mode is priced apart), `request_id` (the
 //! key the transcript ingester books the same request under, so the two
-//! can never count it twice), `session.id`, the record's time and
-//! [`TERMINAL_ATTRIBUTE`]. Every other record (prompt, tool and error
-//! events) and every other attribute (account, organisation, e-mail, Claude
-//! Code's own cost estimate) is dropped: never kept, never logged. Nothing
-//! about a request, its headers, its body or the token is written to the log.
+//! can never count it twice), `session.id` and the record's time. The
+//! terminal is the one the request's headers authenticated, never one the
+//! payload names. Every other record (prompt, tool and error events) and
+//! every other attribute (account, organisation, e-mail, Claude Code's own
+//! cost estimate) is dropped: never kept, never logged. Nothing about a
+//! request, its headers, its body, a token or the secret is written to the
+//! log.
 //!
-//! Std, serde_json, chrono and uuid only: no new dependency.
+//! Std, serde_json, chrono, uuid and sha2 (the secret guard's HMAC) only: no
+//! new dependency.
 
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -48,11 +54,10 @@ use std::time::{Duration, Instant};
 
 /// The one path served: OTLP/HTTP's logs path.
 pub const LOGS_PATH: &str = "/v1/logs";
-/// The header that carries the receiver's token (lower case, as compared).
+/// The header that carries a terminal's token (lower case, as compared).
 pub const TOKEN_HEADER: &str = "x-octopush-token";
-/// The resource attribute naming the Run terminal a Claude Code process
-/// runs in, set by the caller through `OTEL_RESOURCE_ATTRIBUTES`.
-pub const TERMINAL_ATTRIBUTE: &str = "octopush.terminal_id";
+/// The header that names the Run terminal a Claude Code process runs in.
+pub const TERMINAL_HEADER: &str = "x-octopush-terminal";
 /// The most a request's head may hold.
 pub const MAX_HEAD: usize = 16 * 1024;
 /// The most a request's body may hold. Claude Code exports in batches every
@@ -80,9 +85,8 @@ const MAX_MODEL_LEN: usize = 200;
 /// One API request's usage, as a `claude_code.api_request` event reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageEvent {
-    /// The Run terminal the event came from ([`TERMINAL_ATTRIBUTE`]);
-    /// `None` when the event doesn't say or names one in a form no
-    /// terminal id has.
+    /// The Run terminal the request authenticated as ([`TERMINAL_HEADER`]).
+    /// [`parse_logs`] leaves it `None`: a payload never names a terminal.
     pub terminal_id: Option<String>,
     /// Claude Code's session id (`session.id`, the transcript file's stem).
     pub session_id: Option<String>,
@@ -118,16 +122,32 @@ pub enum Framing {
 }
 
 /// A request head that passed [`check_head`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
     pub framing: Framing,
     /// The client waits for `100 Continue` before it sends the body.
     pub expect_continue: bool,
+    /// The Run terminal the request authenticated as.
+    pub terminal_id: String,
 }
 
-/// A fresh random token: 64 hex characters (two v4 UUIDs, 244 random bits).
-pub fn new_token() -> String {
-    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+/// A fresh random secret: two v4 UUIDs (244 random bits).
+pub fn new_secret() -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    secret
+}
+
+/// The token of Run terminal `terminal_id` under `secret`: the hex
+/// HMAC-SHA256 of the id, 64 characters. `None` for an id in another shape
+/// than terminal ids have. Pure.
+pub fn terminal_token(secret: &[u8; 32], terminal_id: &str) -> Option<String> {
+    if !valid_id(terminal_id) {
+        return None;
+    }
+    let mac = crate::secret_scan::hmac_sha256(secret, terminal_id.as_bytes());
+    Some(mac.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Whether `given` is `expected`, in time that depends only on `expected`'s
@@ -148,10 +168,11 @@ fn is_token_char(b: u8) -> bool {
 
 /// Headers that decide who gets in or how the body is read: each may be
 /// sent once at most.
-const SINGLE_HEADERS: [&str; 8] = [
+const SINGLE_HEADERS: [&str; 9] = [
     "host",
     "origin",
     TOKEN_HEADER,
+    TERMINAL_HEADER,
     "content-type",
     "content-encoding",
     "content-length",
@@ -160,13 +181,14 @@ const SINGLE_HEADERS: [&str; 8] = [
 ];
 
 /// Check a request's head (up to, not including, the blank line) against
-/// this receiver on `port` with `token`: the [`Head`] to read the body by,
-/// or the status the request gets instead. In order: a malformed head 400,
-/// another `Host` 421, an `Origin` 403, no or another token 401, a method
-/// other than `POST` 405, another path 404, a body that isn't plain JSON
-/// 415, an unsized body 411, an oversized one 413, an unknown transfer
-/// coding 501. Pure.
-pub fn check_head(head: &str, port: u16, token: &str) -> Result<Head, u16> {
+/// this receiver on `port`, where `token_for` gives a terminal's token: the
+/// [`Head`] to read the body by, or the status the request gets instead. In
+/// order: a malformed head 400, another `Host` 421, an `Origin` 403, no
+/// terminal, one in another shape, or a token that isn't that terminal's
+/// 401, a method other than `POST` 405, another path 404, a body that isn't
+/// plain JSON 415, an unsized body 411, an oversized one 413, an unknown
+/// transfer coding 501. Pure.
+pub fn check_head(head: &str, port: u16, token_for: impl Fn(&str) -> Option<String>) -> Result<Head, u16> {
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
     let (Some(method), Some(target), Some(version), None) = (first.next(), first.next(), first.next(), first.next()) else {
@@ -199,9 +221,13 @@ pub fn check_head(head: &str, port: u16, token: &str) -> Result<Head, u16> {
     if get("origin").is_some() {
         return Err(403);
     }
-    if !get(TOKEN_HEADER).is_some_and(|t| same_token(t.as_bytes(), token.as_bytes())) {
-        return Err(401);
-    }
+    let terminal = get(TERMINAL_HEADER).filter(|t| valid_id(t));
+    let expected = terminal.and_then(&token_for);
+    let authorised = match (expected, get(TOKEN_HEADER)) {
+        (Some(want), Some(given)) => same_token(given.as_bytes(), want.as_bytes()),
+        _ => false,
+    };
+    let Some(terminal) = terminal.filter(|_| authorised) else { return Err(401) };
     if method != "POST" {
         return Err(405);
     }
@@ -231,7 +257,7 @@ pub fn check_head(head: &str, port: u16, token: &str) -> Result<Head, u16> {
         (None, None) => return Err(411),
     };
     let expect_continue = get("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
-    Ok(Head { framing, expect_continue })
+    Ok(Head { framing, expect_continue, terminal_id: terminal.to_string() })
 }
 
 /// One CRLF-ended line of at most `cap` bytes, without its CRLF; 400 when
@@ -387,8 +413,8 @@ fn record_time(record: &Value, attrs: &[Value]) -> Option<String> {
 
 /// The usage one log record reports, if it is an `api_request` event that
 /// can be booked: a model, a request id and at least one token. `resource`
-/// is its resource's attributes, read for `session.id` and the terminal
-/// when the record itself doesn't carry them.
+/// is its resource's attributes, read for `session.id` when the record
+/// itself doesn't carry it.
 fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
     let attrs = record.get("attributes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let name = attr(attrs, "event.name").and_then(text);
@@ -436,7 +462,7 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
             .map(str::to_string)
     };
     Some(UsageEvent {
-        terminal_id: id_of(TERMINAL_ATTRIBUTE),
+        terminal_id: None,
         session_id: id_of("session.id"),
         request_id,
         ts_utc: record_time(record, attrs),
@@ -533,9 +559,10 @@ impl<R: Read> Read for Deadline<R> {
     }
 }
 
-/// Answer one connection: one request, then close. The sink gets the usage
-/// after the client has its answer.
-fn handle(stream: TcpStream, port: u16, token: &str, sink: &Sink) -> io::Result<()> {
+/// Answer one connection: one request, then close. The sink gets the usage,
+/// each event naming the terminal the request authenticated as, after the
+/// client has its answer.
+fn handle(stream: TcpStream, port: u16, secret: &[u8; 32], sink: &Sink) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -545,7 +572,7 @@ fn handle(stream: TcpStream, port: u16, token: &str, sink: &Sink) -> io::Result<
         Ok(h) => h,
         Err(status) => return respond(&mut writer, status),
     };
-    let checked = match check_head(&head, port, token) {
+    let checked = match check_head(&head, port, |t| terminal_token(secret, t)) {
         Ok(h) => h,
         Err(status) => return respond(&mut writer, status),
     };
@@ -557,10 +584,13 @@ fn handle(stream: TcpStream, port: u16, token: &str, sink: &Sink) -> io::Result<
         Ok(b) => b,
         Err(status) => return respond(&mut writer, status),
     };
-    let events = match parse_logs(&body) {
+    let mut events = match parse_logs(&body) {
         Ok(e) => e,
         Err(Malformed) => return respond(&mut writer, 400),
     };
+    for e in &mut events {
+        e.terminal_id = Some(checked.terminal_id.clone());
+    }
     drop(body);
     respond(&mut writer, 200)?;
     if !events.is_empty() {
@@ -579,7 +609,7 @@ impl Drop for Slot {
 }
 
 /// Accept connections until `stop`, each on a thread of its own.
-fn accept_loop(listener: TcpListener, port: u16, token: Arc<str>, sink: Sink, stop: Arc<AtomicBool>) {
+fn accept_loop(listener: TcpListener, port: u16, secret: Arc<[u8; 32]>, sink: Sink, stop: Arc<AtomicBool>) {
     let live = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
@@ -595,11 +625,11 @@ fn accept_loop(listener: TcpListener, port: u16, token: Arc<str>, sink: Sink, st
         }
         live.fetch_add(1, Ordering::SeqCst);
         let slot = Slot(Arc::clone(&live));
-        let (token, sink) = (Arc::clone(&token), Arc::clone(&sink));
+        let (secret, sink) = (Arc::clone(&secret), Arc::clone(&sink));
         // A thread that can't be spawned drops its closure, and the slot with it.
         let _ = std::thread::Builder::new().name("octopush-otel-conn".into()).spawn(move || {
             let _slot = slot;
-            let _ = handle(stream, port, &token, &sink);
+            let _ = handle(stream, port, &secret, &sink);
         });
     }
 }
@@ -607,11 +637,11 @@ fn accept_loop(listener: TcpListener, port: u16, token: Arc<str>, sink: Sink, st
 /// A running receiver. Dropping it stops it and frees its port.
 pub struct Receiver {
     port: u16,
-    token: Arc<str>,
+    secret: Arc<[u8; 32]>,
     stop: Arc<AtomicBool>,
 }
 
-// By hand, so the token never reaches a log through `{:?}`.
+// By hand, so the secret never reaches a log through `{:?}`.
 impl std::fmt::Debug for Receiver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Receiver").field("port", &self.port).finish_non_exhaustive()
@@ -623,7 +653,7 @@ impl Receiver {
     /// an earlier start used, so a Claude Code process still holding that
     /// address reaches this receiver and is refused for its old token rather
     /// than reaching whatever else took the port), else on a port the OS
-    /// picks, with a fresh [`new_token`]. Every booked event goes to `sink`.
+    /// picks, with a fresh [`new_secret`]. Every booked event goes to `sink`.
     pub fn start(preferred_port: Option<u16>, sink: Sink) -> io::Result<Self> {
         let preferred = preferred_port
             .filter(|p| *p != 0)
@@ -633,22 +663,24 @@ impl Receiver {
             None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
         };
         let port = listener.local_addr()?.port();
-        let token: Arc<str> = Arc::from(new_token());
+        let secret = Arc::new(new_secret());
         let stop = Arc::new(AtomicBool::new(false));
-        let (thread_token, thread_stop) = (Arc::clone(&token), Arc::clone(&stop));
+        let (thread_secret, thread_stop) = (Arc::clone(&secret), Arc::clone(&stop));
         std::thread::Builder::new()
             .name("octopush-otel-receiver".into())
-            .spawn(move || accept_loop(listener, port, thread_token, sink, thread_stop))?;
-        Ok(Self { port, token, stop })
+            .spawn(move || accept_loop(listener, port, thread_secret, sink, thread_stop))?;
+        Ok(Self { port, secret, stop })
     }
 
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// The token a request must carry in [`TOKEN_HEADER`]. Secret: never log it.
-    pub fn token(&self) -> &str {
-        &self.token
+    /// The token a request from Run terminal `terminal_id` must carry in
+    /// [`TOKEN_HEADER`], beside the id in [`TERMINAL_HEADER`]; `None` for an
+    /// id in another shape. Secret: never log it.
+    pub fn token_for(&self, terminal_id: &str) -> Option<String> {
+        terminal_token(&self.secret, terminal_id)
     }
 
     /// The full logs URL, for `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`.
@@ -680,7 +712,12 @@ mod tests {
 
     /// A synthetic export in the documented shape (see the fixture's README).
     const FIXTURE: &str = include_str!("../tests/fixtures/claude-code/2.1.332/otel/logs-api-request.json");
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SECRET: [u8; 32] = [7u8; 32];
+
+    /// Terminal `t`'s token under the tests' secret.
+    fn tok(t: &str) -> String {
+        terminal_token(&SECRET, t).unwrap()
+    }
 
     fn head(lines: &[&str]) -> String {
         let mut h = String::new();
@@ -695,7 +732,8 @@ mod tests {
         let mut lines = vec![
             "POST /v1/logs HTTP/1.1".to_string(),
             "Host: 127.0.0.1:4318".to_string(),
-            format!("X-Octopush-Token: {TOKEN}"),
+            "X-Octopush-Terminal: term-1".to_string(),
+            format!("X-Octopush-Token: {}", tok("term-1")),
             "Content-Type: application/json".to_string(),
         ];
         lines.extend(extra.iter().map(|s| s.to_string()));
@@ -704,7 +742,11 @@ mod tests {
 
     fn check(lines: &[String]) -> Result<Head, u16> {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        check_head(&head(&refs), 4318, TOKEN)
+        check_head(&head(&refs), 4318, |t| terminal_token(&SECRET, t))
+    }
+
+    fn head_of(framing: Framing, expect_continue: bool) -> Result<Head, u16> {
+        Ok(Head { framing, expect_continue, terminal_id: "term-1".into() })
     }
 
     fn without(lines: Vec<String>, prefix: &str) -> Vec<String> {
@@ -712,11 +754,18 @@ mod tests {
     }
 
     #[test]
-    fn the_token_is_long_random_hex_and_compared_whole() {
-        let (a, b) = (new_token(), new_token());
+    fn a_terminals_token_is_long_hex_keyed_by_the_secret_and_compared_whole() {
+        let (a, b) = (tok("term-1"), tok("term-2"));
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b, "every start draws its own token");
+        assert_ne!(a, b, "each terminal has its own token");
+        assert_eq!(a, tok("term-1"), "the same secret and id give the same token");
+        assert_ne!(terminal_token(&new_secret(), "term-1").unwrap(), a, "every start draws its own secret");
+        assert_ne!(new_secret(), new_secret());
+        let long = "t".repeat(129);
+        for odd in ["", "a b", "term/1", "t,x-octopush-terminal=t2", long.as_str()] {
+            assert_eq!(terminal_token(&SECRET, odd), None, "{odd:?}");
+        }
         assert!(same_token(a.as_bytes(), a.as_bytes()));
         assert!(!same_token(b.as_bytes(), a.as_bytes()));
         assert!(!same_token(&a.as_bytes()[..63], a.as_bytes()), "a prefix is not the token");
@@ -727,21 +776,19 @@ mod tests {
 
     #[test]
     fn a_well_formed_export_gets_in() {
-        assert_eq!(check(&good(&["Content-Length: 12"])), Ok(Head { framing: Framing::Length(12), expect_continue: false }));
-        assert_eq!(
-            check(&good(&["Transfer-Encoding: chunked", "Expect: 100-continue"])),
-            Ok(Head { framing: Framing::Chunked, expect_continue: true })
-        );
+        assert_eq!(check(&good(&["Content-Length: 12"])), head_of(Framing::Length(12), false));
+        assert_eq!(check(&good(&["Transfer-Encoding: chunked", "Expect: 100-continue"])), head_of(Framing::Chunked, true));
         // Names are case-insensitive; a charset parameter is fine; localhost names it too.
         let lines = vec![
             "POST /v1/logs HTTP/1.0".to_string(),
             "host: LOCALHOST:4318".to_string(),
-            format!("x-octopush-token:{TOKEN}"),
+            "x-octopush-terminal:term-1".to_string(),
+            format!("x-octopush-token:{}", tok("term-1")),
             "content-type: Application/JSON; charset=utf-8".to_string(),
             "content-encoding: identity".to_string(),
             "content-length: 0".to_string(),
         ];
-        assert_eq!(check(&lines), Ok(Head { framing: Framing::Length(0), expect_continue: false }));
+        assert_eq!(check(&lines), head_of(Framing::Length(0), false));
     }
 
     #[test]
@@ -749,11 +796,23 @@ mod tests {
         let no_token = without(good(&["Content-Length: 2"]), "x-octopush-token");
         assert_eq!(check(&no_token), Err(401));
         let mut wrong = no_token.clone();
-        wrong.push(format!("X-Octopush-Token: {}", &TOKEN[..63]));
+        wrong.push(format!("X-Octopush-Token: {}", &tok("term-1")[..63]));
         assert_eq!(check(&wrong), Err(401));
         let mut other = no_token.clone();
-        other.push(format!("X-Octopush-Token: {}", TOKEN.replace('0', "1")));
-        assert_eq!(check(&other), Err(401));
+        other.push(format!("X-Octopush-Token: {}", terminal_token(&new_secret(), "term-1").unwrap()));
+        assert_eq!(check(&other), Err(401), "another receiver's token for the same terminal");
+        // One terminal's token can't speak for another terminal.
+        let mut borrowed = without(no_token.clone(), "x-octopush-terminal");
+        borrowed.push("X-Octopush-Terminal: term-2".to_string());
+        borrowed.push(format!("X-Octopush-Token: {}", tok("term-1")));
+        assert_eq!(check(&borrowed), Err(401));
+        // No terminal, or one in another shape, admits nobody.
+        let unnamed = without(good(&["Content-Length: 2"]), "x-octopush-terminal");
+        assert_eq!(check(&unnamed), Err(401));
+        let mut odd = without(no_token.clone(), "x-octopush-terminal");
+        odd.push("X-Octopush-Terminal: term 1".to_string());
+        odd.push(format!("X-Octopush-Token: {}", tok("term-1")));
+        assert_eq!(check(&odd), Err(401));
         // A tokenless GET, a tokenless other path: 401 too, never 405 or 404.
         let mut get = without(no_token.clone(), "post ");
         get.insert(0, "GET /v1/logs HTTP/1.1".to_string());
@@ -763,7 +822,7 @@ mod tests {
         assert_eq!(check(&elsewhere), Err(401));
         // The token is not a query parameter.
         let mut in_query = without(good(&["Content-Length: 2"]), "x-octopush-token");
-        in_query[0] = format!("POST /v1/logs?token={TOKEN} HTTP/1.1");
+        in_query[0] = format!("POST /v1/logs?token={} HTTP/1.1", tok("term-1"));
         assert_eq!(check(&in_query), Err(401));
     }
 
@@ -817,15 +876,18 @@ mod tests {
 
     #[test]
     fn a_malformed_head_is_a_bad_request() {
-        assert_eq!(check_head("", 4318, TOKEN), Err(400));
-        assert_eq!(check_head("POST /v1/logs\r\n", 4318, TOKEN), Err(400));
-        assert_eq!(check_head("POST /v1/logs HTTP/2\r\n", 4318, TOKEN), Err(400));
+        let any = |t: &str| terminal_token(&SECRET, t);
+        assert_eq!(check_head("", 4318, any), Err(400));
+        assert_eq!(check_head("POST /v1/logs\r\n", 4318, any), Err(400));
+        assert_eq!(check_head("POST /v1/logs HTTP/2\r\n", 4318, any), Err(400));
         assert_eq!(check(&good(&["Content-Length: 2", "no colon here"])), Err(400));
         assert_eq!(check(&good(&["Content-Length: 2", "Bad Name: x"])), Err(400));
-        let again = format!("X-Octopush-Token: {TOKEN}");
+        let again = format!("X-Octopush-Token: {}", tok("term-1"));
         let doubled = good(&["Content-Length: 2", again.as_str()]);
         assert_eq!(check(&doubled), Err(400), "a header that decides entry is sent once");
-        assert_eq!(check_head("POST /v1/logs HTTP/1.1\r\n", 4318, ""), Err(421));
+        let two_terminals = good(&["Content-Length: 2", "X-Octopush-Terminal: term-1"]);
+        assert_eq!(check(&two_terminals), Err(400));
+        assert_eq!(check_head("POST /v1/logs HTTP/1.1\r\n", 4318, |_| None), Err(421));
     }
 
     #[test]
@@ -861,7 +923,7 @@ mod tests {
 
     fn sample(request_id: &str) -> UsageEvent {
         UsageEvent {
-            terminal_id: Some("term-sample-1".into()),
+            terminal_id: None,
             session_id: Some("5f0c2a8e-0000-4000-8000-000000000001".into()),
             request_id: request_id.into(),
             ts_utc: Some("2026-12-09T10:00:00+00:00".into()),
@@ -891,7 +953,7 @@ mod tests {
         assert_eq!(second.ts_utc.as_deref(), Some("2026-12-09T10:00:05+00:00"));
         // A model no price table knows is still booked (as unpriced, by the caller).
         assert_eq!(events[2].model, "sample-local-model");
-        assert_eq!(events[2].terminal_id.as_deref(), Some("term-sample-1"), "from the resource");
+        assert!(events.iter().all(|e| e.terminal_id.is_none()), "the terminal comes from the request, never the payload");
     }
 
     #[test]
@@ -989,18 +1051,19 @@ mod tests {
 
     #[test]
     fn ids_in_another_shape_are_dropped_not_trusted() {
-        let odd = parse_one(&[(TERMINAL_ATTRIBUTE, s("term/one")), ("session.id", s("a b"))]);
-        assert_eq!((odd[0].terminal_id.as_deref(), odd[0].session_id.as_deref()), (None, None));
-        let named = parse_one(&[(TERMINAL_ATTRIBUTE, s("term-2")), ("speed", s("fast; x"))]);
-        assert_eq!((named[0].terminal_id.as_deref(), named[0].speed.as_deref()), (Some("term-2"), None));
-        // The record's own attribute wins over the resource's.
+        let odd = parse_one(&[("session.id", s("a b")), ("speed", s("fast; x"))]);
+        assert_eq!((odd[0].session_id.as_deref(), odd[0].speed.as_deref()), (None, None));
+        // The record's own session wins over the resource's; a terminal the
+        // payload names, anywhere, is never taken.
         let body = serde_json::json!({"resourceLogs": [{
-            "resource": {"attributes": kv(&[(TERMINAL_ATTRIBUTE, s("term-resource")), ("session.id", s("sess-r"))])},
-            "scopeLogs": [{"logRecords": [{"attributes": kv(&base(&[(TERMINAL_ATTRIBUTE, s("term-record"))]))}]}]
+            "resource": {"attributes": kv(&[("octopush.terminal_id", s("term-resource")), ("session.id", s("sess-r"))])},
+            "scopeLogs": [{"logRecords": [{"attributes": kv(&base(&[("octopush.terminal_id", s("term-record"))]))}]}]
         }]})
         .to_string();
         let both = parse_logs(body.as_bytes()).unwrap();
-        assert_eq!((both[0].terminal_id.as_deref(), both[0].session_id.as_deref()), (Some("term-record"), Some("sess-r")));
+        assert_eq!((both[0].terminal_id.as_deref(), both[0].session_id.as_deref()), (None, Some("sess-r")));
+        let own = parse_one(&[("session.id", s("sess-own"))]);
+        assert_eq!(own[0].session_id.as_deref(), Some("sess-own"));
     }
 
     #[test]
@@ -1045,9 +1108,9 @@ mod tests {
         out
     }
 
-    fn post(port: u16, token: &str, body: &str) -> Vec<u8> {
+    fn post(port: u16, terminal: &str, token: &str, body: &str) -> Vec<u8> {
         format!(
-            "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TERMINAL_HEADER}: {terminal}\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .into_bytes()
@@ -1071,36 +1134,45 @@ mod tests {
     }
 
     #[test]
-    fn the_receiver_books_an_export_on_loopback_and_refuses_the_rest() {
+    fn the_receiver_books_an_export_on_loopback_as_its_terminal_and_refuses_the_rest() {
         let (sink, got) = collecting();
         let rx = Receiver::start(None, sink).unwrap();
         let port = rx.port();
+        let token = rx.token_for("term-1").unwrap();
         assert_eq!(rx.endpoint(), format!("http://127.0.0.1:{port}/v1/logs"));
-        assert!(!format!("{rx:?}").contains(rx.token()), "Debug never shows the token");
+        assert!(!format!("{rx:?}").contains(&token), "Debug never shows a token");
+        assert_eq!(rx.token_for("term 1"), None);
 
-        let ok = send(port, &post(port, rx.token(), FIXTURE));
+        let ok = send(port, &post(port, "term-1", &token, FIXTURE));
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n") && ok.ends_with("\r\n\r\n{}"), "{ok}");
-        assert_eq!(wait_for(&got, 3).len(), 3);
+        let booked = wait_for(&got, 3);
+        assert_eq!(booked.len(), 3);
+        assert!(booked.iter().all(|e| e.terminal_id.as_deref() == Some("term-1")), "each event names the terminal it authenticated as");
 
-        let wrong = send(port, &post(port, &new_token(), FIXTURE));
-        assert!(wrong.starts_with("HTTP/1.1 401 "), "{wrong}");
-        let get = send(port, format!("GET /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TOKEN_HEADER}: {}\r\n\r\n", rx.token()).as_bytes());
+        let foreign = terminal_token(&new_secret(), "term-1").unwrap();
+        assert!(send(port, &post(port, "term-1", &foreign, FIXTURE)).starts_with("HTTP/1.1 401 "));
+        assert!(send(port, &post(port, "term-2", &token, FIXTURE)).starts_with("HTTP/1.1 401 "), "term-1's token can't book as term-2");
+        let get = send(
+            port,
+            format!("GET /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TERMINAL_HEADER}: term-1\r\n{TOKEN_HEADER}: {token}\r\n\r\n").as_bytes(),
+        );
         assert!(get.starts_with("HTTP/1.1 405 ") && get.contains("Allow: POST"), "{get}");
         let oversize = format!(
-            "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TOKEN_HEADER}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            rx.token(),
+            "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TERMINAL_HEADER}: term-1\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY + 1
         );
         assert!(send(port, oversize.as_bytes()).starts_with("HTTP/1.1 413 "));
-        assert!(send(port, &post(port, rx.token(), "{not json")).starts_with("HTTP/1.1 400 "));
+        assert!(send(port, &post(port, "term-1", &token, "{not json")).starts_with("HTTP/1.1 400 "));
+        let token2 = rx.token_for("term-2").unwrap();
         let chunked = format!(
-            "POST /v1/logs HTTP/1.1\r\nHost: localhost:{port}\r\n{TOKEN_HEADER}: {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n{:x}\r\n{FIXTURE}\r\n0\r\n\r\n",
-            rx.token(),
+            "POST /v1/logs HTTP/1.1\r\nHost: localhost:{port}\r\n{TERMINAL_HEADER}: term-2\r\n{TOKEN_HEADER}: {token2}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n{:x}\r\n{FIXTURE}\r\n0\r\n\r\n",
             FIXTURE.len()
         );
         let answered = send(port, chunked.as_bytes());
         assert!(answered.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"), "{answered}");
-        assert_eq!(wait_for(&got, 6).len(), 6, "only the two good exports were booked");
+        let all = wait_for(&got, 6);
+        assert_eq!(all.len(), 6, "only the two good exports were booked");
+        assert!(all[3..].iter().all(|e| e.terminal_id.as_deref() == Some("term-2")));
     }
 
     #[test]
@@ -1125,7 +1197,7 @@ mod tests {
     fn a_restart_takes_the_previous_port_when_it_is_free_with_a_new_token() {
         let (sink, _) = collecting();
         let first = Receiver::start(None, Arc::clone(&sink)).unwrap();
-        let (port, old_token) = (first.port(), first.token().to_string());
+        let (port, old_token) = (first.port(), first.token_for("term-1").unwrap());
         drop(first);
         let mut second = None;
         for _ in 0..100 {
@@ -1137,8 +1209,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let second = second.expect("the freed port is taken again");
-        assert_ne!(second.token(), old_token);
-        assert!(send(port, &post(port, &old_token, "{}")).starts_with("HTTP/1.1 401 "), "the old token is refused");
+        assert_ne!(second.token_for("term-1").unwrap(), old_token);
+        assert!(send(port, &post(port, "term-1", &old_token, "{}")).starts_with("HTTP/1.1 401 "), "the old token is refused");
         // A port that is taken is not waited for.
         let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let busy_port = busy.local_addr().unwrap().port();
