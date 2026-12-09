@@ -850,6 +850,28 @@ pub fn head_sha(path: &Path) -> Option<String> {
     Some(id.to_string())
 }
 
+/// The branch HEAD is on (`feat/x`), or `None` when HEAD is detached or
+/// unborn, or the path isn't a repo. Recorded with the commits a crew's
+/// stages make (#1425).
+pub fn head_branch(path: &Path) -> Option<String> {
+    let repo = open_repo(path).ok()?;
+    if repo.head_detached().ok()? {
+        return None;
+    }
+    let head = repo.head().ok()?;
+    let branch = head.shorthand().ok()?.to_string();
+    Some(branch)
+}
+
+/// The committer time of commit `sha`, in seconds since the epoch, or
+/// `None` when `sha` isn't a commit of the repo at `path`.
+pub fn commit_time(path: &Path, sha: &str) -> Option<i64> {
+    let repo = open_repo(path).ok()?;
+    let oid = git2::Oid::from_str(sha).ok()?;
+    let commit = repo.find_commit(oid).ok()?;
+    Some(commit.time().seconds())
+}
+
 /// Unified diff between two commits' trees (`git diff from..to`). Empty when
 /// the trees are identical; `Err` when either sha doesn't resolve.
 pub fn range_diff_text(path: &Path, from: &str, to: &str) -> AppResult<String> {
