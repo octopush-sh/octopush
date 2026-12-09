@@ -36,6 +36,7 @@ pub mod git_url;
 pub mod mcp;
 pub mod name_fold;
 pub mod notify_elsewhere;
+pub mod otel_receiver;
 pub mod provider_router;
 pub mod providers;
 pub mod project_instructions;
