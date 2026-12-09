@@ -872,9 +872,9 @@ impl Orchestrator {
         if start.sha.as_deref() == Some(after.as_str()) {
             return;
         }
-        // Committer times have a one-second grain: a commit written in the
-        // second the batch began is the batch's.
-        let new_tip = crate::git_ops::commit_time(&ws, &after).is_some_and(|t| t >= start.started);
+        // Made, not just moved to, by what HEAD's reflog says brought it to
+        // `after` during the batch (a commit, not a fast-forward or reset).
+        let new_tip = crate::git_ops::head_commit_made_since(&ws, &after, start.started);
         let mut stages: Vec<crate::db::StageRef> = batch
             .iter()
             .map(|s| crate::db::StageRef { stage_id: s.id.clone(), position: s.position, role: s.role.clone() })
@@ -2888,13 +2888,16 @@ impl Orchestrator {
     }
 
     /// Whether the run is still open (running or paused): a decision on it
-    /// changes something. `false` for a draft and for an ended run.
-    fn run_is_open(&self, run_id: &str) -> AppResult<bool> {
-        Ok(self
-            .db
+    /// changes something. `false` for a draft, for an ended run, and when
+    /// the run can't be read: this only decides whether a decision is
+    /// recorded, so it never refuses one.
+    fn run_is_open(&self, run_id: &str) -> bool {
+        self.db
             .lock()
-            .get_run(run_id)?
-            .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused")))
+            .get_run(run_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused"))
     }
 
     /// Record the director's `decision` on `stage` in the run's event log
@@ -3031,15 +3034,16 @@ impl Orchestrator {
 
         match action {
             CheckpointAction::Abort => {
-                // An abort of a run that has already ended changes nothing,
-                // so it isn't recorded as a decision.
-                let open = self.run_is_open(run_id)?;
+                // Read, never fatally, whether the run was still open: an
+                // abort of a run that has already ended changes nothing, so
+                // it isn't recorded. The abort itself comes first.
+                let open = self.run_is_open(run_id);
                 self.db.lock().set_run_status(run_id, "aborted", true)?;
+                self.emit_run_update(run_id);
+                self.sync_run_history(run_id);
                 if open {
                     self.note_decision(run_id, blocked.as_ref(), "abort");
                 }
-                self.emit_run_update(run_id);
-                self.sync_run_history(run_id);
                 return Ok(None);
             }
             CheckpointAction::AnswerBlocker { answers, source } => {
@@ -3084,8 +3088,8 @@ impl Orchestrator {
                                 // or error), so its spend is recorded from the row.
                                 self.db.lock().set_stage_resume_prior_cost(&s.id, s.cost_usd)?;
                             }
-                            self.recompute_run_cost(run_id)?;
                             self.note_decision(run_id, Some(s), "answer");
+                            self.recompute_run_cost(run_id)?;
                         }
                     }
                 }
@@ -3201,8 +3205,8 @@ impl Orchestrator {
                         model_override.as_deref(),
                         feedback.as_deref(),
                     )?;
-                    self.recompute_run_cost(run_id)?;
                     self.note_decision(run_id, Some(s), "reject");
+                    self.recompute_run_cost(run_id)?;
                 }
             }
             CheckpointAction::Resume { max_turns_override }
@@ -3292,14 +3296,17 @@ impl Orchestrator {
                                 (None, None) => None,
                             };
                             self.loop_back(run_id, review, composed.as_deref(), true)?;
+                            self.note_decision(run_id, Some(review), "send_back");
                         } else if self.first_build_send_back(run_id, review, feedback.as_deref())? {
                             // A First build's last gate: Ask for changes sends
                             // the run back to First increment (#1318, F).
+                            self.note_decision(run_id, Some(review), "send_back");
                         } else {
                             // No usable loop (no/invalid target or cap reached) → accept the review.
                             self.db.lock().set_run_stage_status(&review.id, "done")?;
+                            // Recorded as what it did: the review was accepted.
+                            self.note_decision(run_id, Some(review), "accept");
                         }
-                        self.note_decision(run_id, Some(review), "send_back");
                     }
                 }
             }
@@ -3556,27 +3563,30 @@ impl Orchestrator {
     pub async fn abort_run(&self, run_id: &str) -> AppResult<()> {
         // The director's abort is a decision on the run (#1425), recorded
         // with the stage that was waiting for them, if one was. Dropping a
-        // draft that never started, or aborting an ended run, isn't.
-        let open = self.run_is_open(run_id)?;
+        // draft that never started, or aborting an ended run, isn't. What
+        // the record needs is read before the status changes, and never
+        // fatally: a failed read only leaves the abort unrecorded.
+        let open = self.run_is_open(run_id);
         let waiting = if open {
             self.db
                 .lock()
-                .list_run_stages(run_id)?
-                .into_iter()
-                .find(|s| s.status == "awaiting_checkpoint" || s.status == "failed")
+                .list_run_stages(run_id)
+                .ok()
+                .and_then(|stages| stages.into_iter().find(|s| s.status == "awaiting_checkpoint" || s.status == "failed"))
         } else {
             None
         };
         self.db.lock().set_run_status(run_id, "aborted", true)?;
-        if open {
-            self.note_decision(run_id, waiting.as_ref(), "abort");
-        }
         self.db.lock().clear_run_plan_wait(run_id)?;
         // Aborting must kill in-flight work, not just mark the DB: the drive
         // loop only checks the status BETWEEN stages.
         self.stop_current_stage(run_id)?;
         self.emit_run_update(run_id);
         self.sync_run_history(run_id);
+        // Recorded once the abort has taken effect; best-effort.
+        if open {
+            self.note_decision(run_id, waiting.as_ref(), "abort");
+        }
         Ok(())
     }
 

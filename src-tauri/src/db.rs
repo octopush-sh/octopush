@@ -9443,10 +9443,17 @@ pub struct RunEventRow<T> {
 /// A decision the director made on a run (#1425): what was decided, on which
 /// stage, and what that stage was waiting on. Its time is the event's. It
 /// never holds the director's note, feedback or answers, only the decision.
+/// Recorded: the decisions on a stage waiting for the director (a gate, a
+/// boundary, the secret guard, a question, a halt) and the run's abort. Not
+/// recorded: Resume and Drop the call (also automatic), re-run from a stage,
+/// Stop the stage, Pause, a stage's gate or other hot edits, and raising
+/// the budget.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectorDecision {
-    /// `approve`, `edit`, `reject`, `send_back`, `discard`, `answer` or `abort`.
+    /// `approve`, `edit`, `reject`, `send_back`, `accept` (a send-back with
+    /// no loop to go back to, which accepts the review), `discard`, `answer`
+    /// or `abort`.
     pub decision: String,
     /// The stage decided on; `None` for an abort of a run with no stage waiting.
     pub stage: Option<StageRef>,
@@ -9481,10 +9488,14 @@ pub struct StageCommits {
     /// when they ended, as full commit ids.
     pub before: Option<String>,
     pub after: String,
-    /// `true` when the commit HEAD ended on was written while they ran (its
-    /// committer time is at or after their start): the stages made it.
-    /// `false` when HEAD moved to a commit that already existed (a reset, a
-    /// checkout, a fast-forward pull): they moved HEAD but didn't make it.
+    /// `true` when the commit HEAD ended on was written in the worktree
+    /// while they ran: the newest HEAD reflog entry that moved HEAD there,
+    /// dated within the batch, is a commit, amend, cherry-pick, revert,
+    /// rebase step or merge commit (`git_ops::head_commit_made_since`).
+    /// `false` when HEAD moved to a commit that already existed (a
+    /// fast-forward, a reset, a checkout), and when the reflog can't tell.
+    /// Limit: a commit made in the same worktree by another process during
+    /// the batch (Talk, a terminal, Review) still counts.
     pub new_tip: bool,
 }
 
