@@ -21,6 +21,7 @@
 //! | `Notification` / `Stop` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
+//! | OpenTelemetry logs export, OTLP/HTTP JSON (`claude_code.api_request`) | `otel_receiver::parse_logs` |
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -562,6 +563,28 @@ fn stream_json_refused_settings_name_the_setting() {
 
 const SKILL_SHELL_OFF_VERSION: &str = "2.1.332";
 const SKILL_SHELL_OFF_REL: &str = "stream-json/skill-shell-disabled.jsonl";
+/// Claude Code's OpenTelemetry logs export, as OTLP/HTTP JSON (#1304).
+const OTEL_LOGS_REL: &str = "otel/logs-api-request.json";
+
+#[test]
+fn otel_api_request_events_yield_the_usage_of_each_request() {
+    // Synthetic (see the 2.1.332 README): one export batch in the documented
+    // event shape, with prompt and tool events beside the requests.
+    let rec = synthesized("2.1.332");
+    let fx = rec.label(OTEL_LOGS_REL);
+    let body = rec.text(OTEL_LOGS_REL);
+    let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
+    let ids: Vec<&str> = events.iter().map(|e| e.request_id.as_str()).collect();
+    assert_eq!(ids, ["req_011SAMPLE0000000000000001", "req_011SAMPLE0000000000000002", "req_011SAMPLE0000000000000003"], "[{fx}]");
+    for e in &events {
+        assert_eq!(e.session_id.as_deref(), Some("5f0c2a8e-0000-4000-8000-000000000001"), "[{fx}] session.id");
+        assert_eq!(e.terminal_id.as_deref(), Some("term-sample-1"), "[{fx}] {}", crate::otel_receiver::TERMINAL_ATTRIBUTE);
+        assert!(e.ts_utc.is_some(), "[{fx}] {} has a time", e.request_id);
+    }
+    assert_eq!((events[0].cache_creation_tokens, events[0].cache_creation_1h_tokens), (2500, 2000), "[{fx}] cache writes");
+    assert_eq!(events[1].speed.as_deref(), Some("fast"), "[{fx}] speed");
+}
+
 const SKILL_SHELL_OFF_SKILL_REL: &str = "skills/deploy-check/SKILL.md";
 /// What Claude Code puts where a skill's shell command would have run.
 const SKILL_SHELL_PLACEHOLDER: &str = "[shell command execution disabled by policy]";
