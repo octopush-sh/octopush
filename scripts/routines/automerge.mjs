@@ -489,13 +489,30 @@ export const MAX_QUEUE_TRIES = 2;
 /** GitHub refusals in a row at one head before the PR is parked (each costs two comments, every run). */
 export const MAX_QUEUE_REFUSALS = 3;
 /**
- * Enqueues GitHub didn't answer, in a row at one head, before the PR is parked;
- * or sooner, once the first of them is QUEUE_PAUSE_MAX_MS old. An incident
- * passes within that; a failure that doesn't heal (GitHub erroring on this PR,
- * the App's access) would otherwise cost two comments every run, forever.
+ * Enqueues GitHub didn't answer, in a row at one head (a pause streak), park
+ * the PR by either of two rules, both measured from the streak's first pause:
+ * - MAX_QUEUE_PAUSES of them, the streak spanning at least MIN_QUEUE_PAUSE_SPAN_MS;
+ * - at least MIN_QUEUE_PAUSES_FOR_AGE of them, the first QUEUE_PAUSE_MAX_MS old.
+ * An incident passes within that; a failure that doesn't heal (GitHub erroring
+ * on this PR, the App's access) would otherwise cost two comments every run, forever.
  */
 export const MAX_QUEUE_PAUSES = 6;
+/**
+ * 4 h: on the 2-hourly cron alone, six pauses already span 10 h, so this never
+ * delays that case. It stops agent-CI dispatches, which can run automerge
+ * minutes apart on top of the cron, from piling six pauses into one passing
+ * incident (a rate limit clears within its hour); a streak still failing 4 h
+ * on, six times over, has outlasted that.
+ */
+export const MIN_QUEUE_PAUSE_SPAN_MS = 4 * 3600e3;
 export const QUEUE_PAUSE_MAX_MS = 24 * 3600e3;
+/**
+ * 3: the age rule needs the failure to have come back twice after the first
+ * pause. Tries at one head can stop for days (a release PR open, main red), so
+ * with only two pauses the first one's age says nothing: they can be two
+ * unrelated incidents, and the next run would most likely have queued the PR.
+ */
+export const MIN_QUEUE_PAUSES_FOR_AGE = 3;
 export const QUEUE_RED_LABEL = "queue-red";
 export const queuedMarker = (sha) => `<!-- octopush-queued:${sha} -->`;
 export const queueFailedMarker = (sha) => `<!-- octopush-queue-failed:${sha} -->`;
@@ -643,7 +660,8 @@ export { RELEASE_BRANCH, RELEASE_PR_STALE_MS, openReleasePr } from "./gh.mjs";
  * unmerged MAX_QUEUE_TRIES times goes to a fix round instead of back in, or is
  * parked when its head already contains main; one GitHub refuses to enqueue
  * MAX_QUEUE_REFUSALS times in a row at one head is parked, and so is one it
- * doesn't answer MAX_QUEUE_PAUSES times in a row, or for QUEUE_PAUSE_MAX_MS.
+ * doesn't answer MAX_QUEUE_PAUSES times in a row over MIN_QUEUE_PAUSE_SPAN_MS,
+ * or MIN_QUEUE_PAUSES_FOR_AGE times in a row over QUEUE_PAUSE_MAX_MS.
  * Returns { merged }, { queued }, { queueRed[, parked] }, { leftAlone } or { merged: false, why }.
  */
 export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh = null, now = () => Date.now() } = {}) {
@@ -730,12 +748,14 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
       // Not GitHub refusing it (an HTTP error, a timeout, a rate limit, a check
       // here): the try is taken back and it isn't a refusal, so an API incident
       // can't park every approved PR. One that doesn't heal still ends:
-      // MAX_QUEUE_PAUSES in a row, or the first of them a day old, park it.
+      // MAX_QUEUE_PAUSES in a row over at least 4 h, or at least
+      // MIN_QUEUE_PAUSES_FOR_AGE in a row with the first a day old, park it.
       const reason = sanitize(q.why.join("; ")).replace(/\s+/g, " ").trim();
       const s = queueStreaks(comments, sha, ids.reviewer);
       const paused = s.paused + 1;
       const since = s.pausedSince != null && Number.isFinite(Date.parse(s.pausedSince)) ? Date.parse(s.pausedSince) : now();
-      if (paused >= MAX_QUEUE_PAUSES || now() - since >= QUEUE_PAUSE_MAX_MS) {
+      const span = now() - since;
+      if ((paused >= MAX_QUEUE_PAUSES && span >= MIN_QUEUE_PAUSE_SPAN_MS) || (paused >= MIN_QUEUE_PAUSES_FOR_AGE && span >= QUEUE_PAUSE_MAX_MS)) {
         const when = new Date(since).toISOString().replace(/\.\d{3}Z$/, "Z");
         const what = `GitHub hasn't accepted the enqueue ${paused} times since ${when} at ${sha.slice(0, 7)} (last: ${q.why.join("; ")})`;
         try {
@@ -750,7 +770,8 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
         }
         return { merged: false, parked: true, why: [`${what}: parked`] };
       }
-      try { actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, { body: `It didn't go in the queue, and GitHub didn't refuse it (${paused} of ${MAX_QUEUE_PAUSES} in a row before it is parked): ${reason}. Retried next run.\n\n${queuePausedMarker(sha)}` }); } catch { /* counted as a try: MAX_QUEUE_TRIES still bounds it */ }
+      const rules = `parked at ${MAX_QUEUE_PAUSES} over at least ${MIN_QUEUE_PAUSE_SPAN_MS / 3600e3} h, or at ${MIN_QUEUE_PAUSES_FOR_AGE} once the first is ${QUEUE_PAUSE_MAX_MS / 3600e3} h old`;
+      try { actGh.send("POST", `repos/${APP_REPO}/issues/${n}/comments`, { body: `It didn't go in the queue, and GitHub didn't refuse it (${paused} ${paused === 1 ? "pause" : "pauses"} in a row; ${rules}): ${reason}. Retried next run.\n\n${queuePausedMarker(sha)}` }); } catch { /* counted as a try: MAX_QUEUE_TRIES still bounds it */ }
       return { merged: false, why: [`paused: couldn't put it in the merge queue (${q.why.join("; ")}), and GitHub didn't refuse it — retried next run`] };
     }
     if (!q.queued) {

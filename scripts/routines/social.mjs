@@ -698,6 +698,18 @@ export function fileIssue(web, { title, body, existing }) {
   return web.send("POST", `repos/${WEB_REPO}/issues`, { title, body, labels: [LABEL] }).html_url;
 }
 
+/**
+ * The bot's earlier issues of this kind that are still open (pure). Each day
+ * files a new one; yesterday's report or drafts are stale by then, and left
+ * open they piled up (64 by 2026-12-09) and buried the website's real issues.
+ * History never needs them open: `socialIssues` reads state=all.
+ */
+export function staleIssues(issues, kind, todaysTitle, webIds) {
+  const prefix = KINDS[kind].title("");
+  return issues.filter((i) => i.state === "open" && i.title !== todaysTitle && i.title.startsWith(prefix)
+    && /^\d{4}-\d{2}-\d{2}$/.test(i.title.slice(prefix.length)) && isBot(i.user?.login, webIds));
+}
+
 /** Validate and file. Prints fixed messages, counts and (drafts) each D-number with its fp only. */
 export function post(kind, raw, { web, now, webIds, env = process.env, log = console.log, err = console.error }) {
   const date = localDate(new Date(now));
@@ -724,6 +736,10 @@ export function post(kind, raw, { web, now, webIds, env = process.env, log = con
     r.drafts.forEach((d, j) => log(`D${r.startAt + j} ${d.fp}`));
   } else log(Object.entries(r.report).map(([k, v]) => `${k}: ${v.length}`).join(" · "));
   log(`${existing ? "commented on" : "filed"} ${fileIssue(web, { title, body: r.body, existing })}`);
+  for (const i of staleIssues(issues, kind, title, webIds)) {
+    try { web.send("PATCH", `repos/${WEB_REPO}/issues/${i.number}`, { state: "closed", state_reason: "not_planned" }); log(`closed the stale #${i.number}`); }
+    catch { err(`could not close the stale #${i.number}`); }
+  }
   return 0;
 }
 
