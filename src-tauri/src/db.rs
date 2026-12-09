@@ -9269,6 +9269,19 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// A stage's journal entries of kind `notice` or `reset`, oldest first:
+    /// all the provenance export reads to find a verdict (#1425), so the
+    /// rest of the journal (the agent's words) is never loaded for it.
+    pub fn stage_log_notices(&self, stage_id: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entry FROM stage_log WHERE stage_id = ?1
+               AND CASE WHEN json_valid(entry) THEN json_extract(entry, '$.kind') END IN ('notice', 'reset')
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![stage_id], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Journal entries for a whole RUN after a rowid cursor, oldest first:
     /// `(rowid, stage_id, entry_json)`. The detached bridge tails this to
     /// replay a worker's persisted journal as live `run://log` events.
@@ -9398,6 +9411,15 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// A pipeline's name; `None` when there is no such pipeline (deleted
+    /// since a run used it).
+    pub fn pipeline_name(&self, pipeline_id: &str) -> AppResult<Option<String>> {
+        self.conn
+            .query_row("SELECT name FROM pipelines WHERE id = ?1", params![pipeline_id], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Record a decision the director made on a run (#1425), timestamped now.

@@ -284,6 +284,7 @@ Current anchors:
 | `companion-can-use-skills` · `companion-can-use-agents` | Talk Companion › Conversation, "can use" row: `skills · N`, which opens the skills (a click adds `/name` to the draft; only with a skill) · `agents · N`, which opens the sub-agent types with their tier or model and tools (only with one) | `CompanionCatalog.tsx` via `CompanionMcpScope.tsx` |
 | `companion-grants` | Talk Companion › Conversation: the "allowed" row, one entry per grant the conversation holds, each with a revoke button (only while it holds one) | `CompanionGrants.tsx` via `CompanionContext.tsx` |
 | `companion-claude-plan` | Direct Companion, current run: the Claude plan line (only once a Claude-plan stage reported) | `ClaudePlanLine.tsx` |
+| `companion-export-provenance` | Direct Companion, current run: "Export provenance" (only on a settled run whose stages made a commit) | `CompanionCurrentRun.tsx` |
 | `usage-headline` | Settings › Usage: the headline stats row (Cost · Per active day · Last 24 hours · Cache hit), also while the ledger is read | `settings/UsagePane.tsx` |
 | `usage-claude-plan` | Settings › Usage: the Claude plan card (only once a Claude-plan stage reported) | `settings/ClaudePlanCard.tsx` |
 | `usage-managed-pricing` | Settings › Usage, under the headline: "Your organization set Claude Code's rates on this Mac (…)" (only while managed Claude Code settings carry a `modelPricing` table) | `settings/ManagedPricingNote.tsx` via `settings/UsagePane.tsx` |
