@@ -1493,27 +1493,41 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
         provider.kx_groups.iter().map(|g| rustls::crypto::SupportedKxGroup::name(*g)).collect()
     }
 
-    /// Pins what the handshake offers, so moving off *ring* (#1508) is a
-    /// deliberate change that updates this test, not a side effect of a
-    /// dependency bump: TLS 1.3 and 1.2 suites only, classical ECDHE key
-    /// exchange (X25519, P-256, P-384) and no post-quantum group yet.
+    /// Pins what the client offers in its handshake, in order: the
+    /// key-exchange groups (the first one gets a key share in the
+    /// ClientHello) and the cipher suites. Moving off *ring* (#1508), or a
+    /// rustls bump that reorders its defaults, then shows up here as a
+    /// deliberate change, not a silent one. These are rustls's own defaults
+    /// for the *ring* provider; Octopush doesn't override them.
     #[test]
-    fn the_provider_offers_tls_1_2_and_1_3_with_classical_key_exchange() {
-        use rustls::{NamedGroup, ProtocolVersion};
+    fn the_provider_offers_exactly_rustls_ring_defaults_in_order() {
+        use rustls::{CipherSuite as C, NamedGroup};
         let provider = crypto_provider();
 
-        let groups = kx_group_names(&provider);
-        assert_eq!(groups.len(), 3, "{groups:?}");
-        for expected in [NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1] {
-            assert!(groups.contains(&expected), "{expected:?} missing from {groups:?}");
-        }
+        // rustls 0.23.48 put P-384 first (it was X25519, P-256, P-384), so
+        // the client sends a secp384r1 key share first. Classical ECDHE only:
+        // no post-quantum group yet.
+        assert_eq!(
+            kx_group_names(&provider),
+            vec![NamedGroup::secp384r1, NamedGroup::X25519, NamedGroup::secp256r1]
+        );
 
-        let versions: Vec<ProtocolVersion> = provider.cipher_suites.iter().map(|s| s.version().version).collect();
-        assert!(versions.contains(&ProtocolVersion::TLSv1_3), "{versions:?}");
-        assert!(versions.contains(&ProtocolVersion::TLSv1_2), "{versions:?}");
-        assert!(
-            versions.iter().all(|v| matches!(v, ProtocolVersion::TLSv1_3 | ProtocolVersion::TLSv1_2)),
-            "{versions:?}"
+        // TLS 1.3 suites, then ECDHE (ECDSA, then RSA) TLS 1.2 suites: AEADs
+        // only, no CBC, no RSA key exchange.
+        let suites: Vec<C> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites,
+            vec![
+                C::TLS13_AES_256_GCM_SHA384,
+                C::TLS13_AES_128_GCM_SHA256,
+                C::TLS13_CHACHA20_POLY1305_SHA256,
+                C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                C::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                C::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ]
         );
     }
 }

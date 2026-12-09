@@ -588,15 +588,20 @@ mod tests {
         FleetStatus { needs_you, in_flight, talk: 0 }
     }
 
-    /// `icon_templated` has macOS draw the pose from its alpha channel alone and
-    /// ink it for a light or dark menu bar, so each pose must carry its shape in
-    /// alpha only: one black ink, no colour, at the 36px the 18pt item expects.
+    /// The pose assets are fit to be template images. macOS draws a template
+    /// from its alpha channel alone and inks it for a light or dark menu bar,
+    /// so each pose must carry its shape in alpha only: one black ink, no
+    /// colour, at the 36px the 18pt item expects. (Whether the item is built
+    /// as a template, with `icon_templated`, needs the macOS menu bar and
+    /// isn't tested here.)
     #[test]
-    fn every_pose_is_a_template_image_drawn_in_alpha_alone() {
+    fn every_pose_asset_is_fit_to_be_a_template_image() {
         for state in [TrayState::Idle, TrayState::Working, TrayState::Blocked] {
             let image = icon(state);
             assert_eq!((image.width(), image.height()), (36, 36), "{state:?}");
-            let inked: Vec<&[u8]> = image.rgba().chunks_exact(4).filter(|px| px[3] > 0).collect();
+            let (pixels, rest) = image.rgba().as_chunks::<4>();
+            assert!(rest.is_empty(), "{state:?} is not RGBA");
+            let inked: Vec<&[u8; 4]> = pixels.iter().filter(|px| px[3] > 0).collect();
             assert!(!inked.is_empty(), "{state:?} draws nothing");
             assert!(inked.iter().all(|px| px[..3] == [0, 0, 0]), "{state:?} has colour beyond its alpha");
         }
