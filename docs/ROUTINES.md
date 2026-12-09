@@ -33,7 +33,7 @@ You approve ideas; everything else runs continuously (VISION.md §8–§9): the 
 | every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N`. Its `chain` job then starts the web builder if it has work (a PR sent back or with red CI, a `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-website-and-epiku-lanes)) |
 | 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
 | 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all |
-| 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot. Nothing is posted anywhere: you approve each draft in your PM chat |
+| 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
 | any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment you comment on the digest, your answers are applied and confirmed in a reply |
 | any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
 | odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). After a job its `chain` job waits for that PR's CI, then starts the Epiku review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-website-and-epiku-lanes)). See [The Epiku lane](#the-epiku-lane) |
@@ -306,9 +306,15 @@ and a PR in the queue at that head is reported queued (the try counts, nothing i
 - **GitHub didn't answer it**: an HTTP error (5xx, 429, a 403 rate limit), a rate limit in the
   answer, GitHub's own timeout, the network, or an answer without a queue entry. A comment
   ending in `<!-- octopush-queue-paused:<sha> -->` takes the try back, and it is not a refusal,
-  so an incident can't park every approved PR at once. But one that doesn't heal still ends:
-  **6** pauses in a row at the same head (a refusal or a try that went in starts the count
-  again), or the first of them **24 h** old, park the PR too.
+  so an incident can't park every approved PR at once. But one that doesn't heal still ends.
+  Pauses in a row at the same head make a streak (a refusal or a try that went in starts it
+  again), and either of two rules parks the PR, both timed from the streak's first pause:
+  - **6** pauses, the 6th at least **4 h** after the first. Agent-CI dispatches can run
+    automerge minutes apart on top of the 2-hourly cron, so six pauses within one short
+    incident don't park it; on the cron alone, six pauses already span 10 h.
+  - At least **3** pauses, the latest at least **24 h** after the first. Tries at one head can
+    stop for days (a release PR open, main red), so a second pause long after the first can be
+    a separate incident: two pauses never park on age alone.
 
 Parking here is `needs-owner` and one comment, posted instead of that run's refusal or pause
 comment: it says how many times and since when, names GitHub's last reason, and still takes the
