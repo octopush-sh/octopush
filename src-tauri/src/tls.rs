@@ -50,6 +50,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
@@ -668,11 +669,26 @@ impl ServerCertVerifier for DenylistVerifier {
     }
 }
 
+/// The crypto provider of every rustls configuration here: *ring*, with its
+/// default cipher suites and key-exchange groups.
+///
+/// rustls 0.23.48 deprecated `ring::default_provider` ("no support for
+/// post-quantum algorithms"). Its documented successor is the aws-lc-rs
+/// provider, which would add a crate that compiles AWS-LC's C sources (not in
+/// the tree today) and change the key-exchange groups the handshake offers
+/// (X25519MLKEM768 first). That is a decision of its own (#1508), so
+/// the provider stays *ring*, unchanged, and the deprecation is allowed on
+/// this one function and nowhere else.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A rustls client configuration: the OS trust store (via the platform
 /// verifier) behind the compromised-key denylist. Fails only when the platform
 /// verifier itself cannot start (e.g. no CA bundle at all on Linux).
 pub fn rustls_client_config() -> Result<ClientConfig, TlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let platform = rustls_platform_verifier::Verifier::new(provider.clone())?;
     let verifier = DenylistVerifier::platform(platform);
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -1290,7 +1306,7 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
         let intermediates = [CertificateDer::from(unhex(LETSENCRYPT_E6))];
         let name = ServerName::try_from("letsencrypt.org").unwrap();
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let built = match evaluate_on_macos(&leaf, &intermediates, &name, &[], now) {
             Ok(built) => built,
             // errSecVerifyActionFailed "certificate is not standards compliant":
@@ -1336,7 +1352,7 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_rejects_a_chain_sectrust_cannot_build() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let platform = rustls_platform_verifier::Verifier::new(provider).unwrap();
         let v = DenylistVerifier::platform(platform);
         assert!(v.os_eval);
@@ -1469,5 +1485,35 @@ b3cb9b927473b3edc2fc19b5f5114ea223e90e4c2fc8d7ef990d785e4caaa8a2b9a19f33843df690
         // Needs an OS trust store, which every supported platform has.
         let config = rustls_client_config().expect("platform verifier");
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        // The config runs on the one provider below, not on a process default.
+        assert_eq!(kx_group_names(config.crypto_provider()), kx_group_names(&crypto_provider()));
+    }
+
+    fn kx_group_names(provider: &CryptoProvider) -> Vec<rustls::NamedGroup> {
+        provider.kx_groups.iter().map(|g| rustls::crypto::SupportedKxGroup::name(*g)).collect()
+    }
+
+    /// Pins what the handshake offers, so moving off *ring* (#1508) is a
+    /// deliberate change that updates this test, not a side effect of a
+    /// dependency bump: TLS 1.3 and 1.2 suites only, classical ECDHE key
+    /// exchange (X25519, P-256, P-384) and no post-quantum group yet.
+    #[test]
+    fn the_provider_offers_tls_1_2_and_1_3_with_classical_key_exchange() {
+        use rustls::{NamedGroup, ProtocolVersion};
+        let provider = crypto_provider();
+
+        let groups = kx_group_names(&provider);
+        assert_eq!(groups.len(), 3, "{groups:?}");
+        for expected in [NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1] {
+            assert!(groups.contains(&expected), "{expected:?} missing from {groups:?}");
+        }
+
+        let versions: Vec<ProtocolVersion> = provider.cipher_suites.iter().map(|s| s.version().version).collect();
+        assert!(versions.contains(&ProtocolVersion::TLSv1_3), "{versions:?}");
+        assert!(versions.contains(&ProtocolVersion::TLSv1_2), "{versions:?}");
+        assert!(
+            versions.iter().all(|v| matches!(v, ProtocolVersion::TLSv1_3 | ProtocolVersion::TLSv1_2)),
+            "{versions:?}"
+        );
     }
 }

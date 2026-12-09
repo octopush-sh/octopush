@@ -399,8 +399,7 @@ pub fn wants_detail() -> bool {
 
 fn build(app: &AppHandle, m: &MenuModel) -> tauri::Result<TrayIcon> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon(m.state))
-        .icon_as_template(true)
+        .icon_templated(icon(m.state))
         .tooltip(&m.tooltip)
         .menu(&menu(app, m)?)
         .show_menu_on_left_click(true)
@@ -476,7 +475,7 @@ fn log_once(e: &tauri::Error) {
 
 fn draw(app: &AppHandle, tray: &TrayIcon, shown: Option<&MenuModel>, next: &MenuModel) -> tauri::Result<()> {
     if shown.map(|s| s.state) != Some(next.state) {
-        tray.set_icon_with_as_template(Some(icon(next.state)), true)?;
+        tray.set_icon_templated(Some(icon(next.state)))?;
     }
     if shown.map(|s| &s.title) != Some(&next.title) {
         tray.set_title(next.title.as_deref())?;
@@ -587,6 +586,20 @@ mod tests {
 
     fn fleet(needs_you: u32, in_flight: u32) -> FleetStatus {
         FleetStatus { needs_you, in_flight, talk: 0 }
+    }
+
+    /// `icon_templated` has macOS draw the pose from its alpha channel alone and
+    /// ink it for a light or dark menu bar, so each pose must carry its shape in
+    /// alpha only: one black ink, no colour, at the 36px the 18pt item expects.
+    #[test]
+    fn every_pose_is_a_template_image_drawn_in_alpha_alone() {
+        for state in [TrayState::Idle, TrayState::Working, TrayState::Blocked] {
+            let image = icon(state);
+            assert_eq!((image.width(), image.height()), (36, 36), "{state:?}");
+            let inked: Vec<&[u8]> = image.rgba().chunks_exact(4).filter(|px| px[3] > 0).collect();
+            assert!(!inked.is_empty(), "{state:?} draws nothing");
+            assert!(inked.iter().all(|px| px[..3] == [0, 0, 0]), "{state:?} has colour beyond its alpha");
+        }
     }
 
     #[test]
