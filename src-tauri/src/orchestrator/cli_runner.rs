@@ -2701,7 +2701,15 @@ impl CliDialect {
                     workspace.to_string(),
                 ];
                 match (read_only, scope) {
-                    (true, _) => a.extend(["--sandbox".to_string(), "read-only".to_string()]),
+                    // Since 0.174.0 `codex exec` honors the configured
+                    // approval policy, so a review pins it too rather than
+                    // following the user's config.toml.
+                    (true, _) => a.extend([
+                        "--sandbox".to_string(),
+                        "read-only".to_string(),
+                        "-c".to_string(),
+                        "approval_policy=\"never\"".to_string(),
+                    ]),
                     (false, CodexWriteScope::Workspace) => a.extend([
                         "--sandbox".to_string(),
                         "workspace-write".to_string(),
@@ -2755,7 +2763,9 @@ impl CliDialect {
     /// workspace roots by default, and explicit overrides win. So nothing is
     /// left to the saved thread: `-C <workspace>` pins it to the stage's
     /// worktree, `--sandbox` (or the mission's bypass flag) and the
-    /// `approval_policy` / network `-c` overrides pin its permissions, and
+    /// `approval_policy` / network `-c` overrides pin its permissions (since
+    /// 0.174.0 a resume also keeps the thread's saved approval policy, so
+    /// read-only stages pin `approval_policy` as well), and
     /// the runner's writable-root `-c` override pins its extra root. A
     /// read-only review stays read-only and a writer keeps its
     /// `workspace-write` settings, on 0.169.0 (which already took this
