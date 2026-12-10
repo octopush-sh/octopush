@@ -262,7 +262,9 @@ describe("ReadinessCard", () => {
     await screen.findByTestId("readiness-row-git");
     const meta = screen.getByTestId("readiness-checked");
     expect(meta).toHaveTextContent("Checked just now");
-    expect(meta).toHaveClass("font-mono", "text-octo-mute");
+    // A label, so sans: mono is for data only (#1439).
+    expect(meta).toHaveClass("text-octo-mute");
+    expect(meta).not.toHaveClass("font-mono");
 
     readinessCheck.mockReturnValueOnce(new Promise(() => {}));
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));

@@ -70,7 +70,8 @@ interface Props {
   /** How the closed picker reads. `chip` (the default) is the framed mono
    *  chip; `fact` is the composer bar's selector (Atelier, refined, #1352,
    *  spec §3.2): `Cpu`, the model's name in sans, a chevron, and the list
-   *  headed by the label "Model". */
+   *  headed by the label "Model". Unset, it reads "Choose a model" in mute
+   *  (Settings › Models › Model tiers, #1439). */
   variant?: "chip" | "fact";
   /** The Mac is offline (Talk's composer): the local models come first,
    *  since only they can answer (spec §4.3). */
@@ -301,6 +302,10 @@ export function ModelPicker({
   })();
 
   const isAuto = autoOption && activeModel === AUTO_MODEL;
+  // The fact's prompt while nothing is chosen: a label in sans and mute,
+  // never a value in the data voice.
+  const unset = !activeModel;
+  const factValue = unset ? "Choose a model" : activeInfo.displayName;
   const dotColor = isAuto
     ? "var(--color-octo-brass)"
     : activeInfo.providerName
@@ -317,8 +322,8 @@ export function ModelPicker({
           onBlur={closeOnFocusOut}
           aria-haspopup="listbox"
           aria-expanded={open}
-          aria-label={`Model: ${activeInfo.displayName}`}
-          title={`Model: ${activeInfo.displayName}`}
+          aria-label={unset ? factValue : `Model: ${factValue}`}
+          title={unset ? factValue : `Model: ${factValue}`}
           data-tour={tour}
           className={`min-w-0 ${factTriggerClass(open)}`}
         >
@@ -327,7 +332,11 @@ export function ModelPicker({
             aria-hidden
             className={`shrink-0 transition-colors duration-[var(--dur-quick)] ${open ? "text-octo-brass" : "text-octo-mute"}`}
           />
-          <span className="min-w-0 max-w-[180px] truncate text-[12.5px] leading-[1.3] text-octo-ivory">{activeInfo.displayName}</span>
+          <span
+            className={`min-w-0 max-w-[180px] truncate text-[12.5px] leading-[1.3] ${unset ? "text-octo-mute" : "text-octo-ivory"}`}
+          >
+            {factValue}
+          </span>
           <ChevronDown size={11} aria-hidden className="-ml-0.5 shrink-0 text-octo-mute" />
         </button>
       ) : (

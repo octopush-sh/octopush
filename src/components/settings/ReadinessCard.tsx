@@ -136,7 +136,7 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
             <span
               data-tour="settings-readiness-checked"
               data-testid="readiness-checked"
-              className="octo-fade-in font-mono text-[11px] text-octo-mute"
+              className="octo-fade-in text-[11px] text-octo-mute"
               title={new Date(checkedAt).toLocaleString()}
             >
               Checked {formatRelative(checkedAt)}
