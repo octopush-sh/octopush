@@ -284,12 +284,14 @@ export function SoloStrip({
     <div
       data-testid="run-solo-strip"
       data-tour={tourId("run-solo-strip")}
-      role="status"
       className="octo-rise-in flex h-7 shrink-0 items-center gap-2 border-b border-octo-hairline-soft bg-octo-terminal-bg pl-3 pr-1"
     >
-      <span className="shrink-0 text-[12.5px] font-medium text-octo-ivory">Shown on its own</span>
-      <span data-testid="run-solo-kept" className="min-w-0 flex-1 truncate text-[12.5px] text-octo-mute">
-        · {kept}
+      {/* The words are the status; the button beside them is not part of it. */}
+      <span role="status" className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="shrink-0 text-[12.5px] font-medium text-octo-ivory">Shown on its own</span>
+        <span data-testid="run-solo-kept" className="min-w-0 truncate text-[12.5px] text-octo-mute">
+          · {kept}
+        </span>
       </span>
       <Button
         variant="ghost"

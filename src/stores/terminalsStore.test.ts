@@ -65,7 +65,14 @@ const { useTerminalLayoutStore } = await import("./terminalLayoutStore");
 
 function resetStore() {
   useTerminalsStore.setState({ terminalsByWs: {}, activeByWs: {}, setupByTerminal: {} });
-  useTerminalLayoutStore.setState({ runByWs: {}, mruByWs: {}, talkByWs: {}, talkFocusedByWs: {}, resizing: false });
+  useTerminalLayoutStore.setState({
+    runByWs: {},
+    mruByWs: {},
+    talkByWs: {},
+    talkFocusedByWs: {},
+    pickPaneByWs: {},
+    resizing: false,
+  });
   modalOpen = false;
   localStorage.removeItem("octopush.setupTerminals");
   nextId = 0;
@@ -1284,6 +1291,65 @@ describe("the single setActive path", () => {
       const before = run();
       useTerminalsStore.getState().showInPane(ws, "f", 7);
       expect(run()).toBe(before);
+    });
+
+    it("Show in pane only takes a slot of the grid: never one past its end", () => {
+      seed(["a", "b", "c"], ["a", "b"], 0);
+      const before = run();
+      useTerminalsStore.getState().showInPane(ws, "c", 2);
+      expect(run()).toBe(before);
+      useTerminalsStore.getState().showInPane(ws, "c", -1);
+      expect(run()).toBe(before);
+      useTerminalsStore.getState().showInPane(ws, "c", 1);
+      expect(run().slots).toEqual(["a", "c"]);
+    });
+
+    it("backToGrid says whether there was a solo view to leave", () => {
+      seed(all, grid4, 2);
+      expect(useTerminalsStore.getState().backToGrid(ws)).toBe(false);
+      useTerminalsStore.getState().setActive(ws, "e");
+      expect(useTerminalsStore.getState().backToGrid(ws)).toBe(true);
+      expect(run().solo).toBeUndefined();
+    });
+
+    it("getPaneId is the grid's focused pane, also behind a solo view", () => {
+      seed(all, grid4, 2);
+      expect(useTerminalsStore.getState().getPaneId(ws)).toBe("c");
+      useTerminalsStore.getState().setActive(ws, "e");
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("e");
+      expect(useTerminalsStore.getState().getPaneId(ws)).toBe("c");
+    });
+
+    it("⌘D on a solo view puts that session beside: the empty seat, else a new pane", () => {
+      seed(all, ["a", "b", null], 0);
+      useTerminalsStore.getState().updateLayout(ws, (l) => ({ ...l, solo: "e" }));
+      expect(useTerminalsStore.getState().openSoloBeside(ws)).toBe(true);
+      expect(run().slots).toEqual(["a", "b", "e"]);
+      expect(run().solo).toBeUndefined();
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("e");
+
+      seed(all, ["a", "b"], 1);
+      useTerminalsStore.getState().setActive(ws, "f");
+      expect(useTerminalsStore.getState().openSoloBeside(ws)).toBe(true);
+      expect(run().slots).toEqual(["a", "b", "f"]);
+      expect(run().focused).toBe(2);
+    });
+
+    it("⌘D on a solo view with four panes full asks for the Show in pane picker, and changes nothing", () => {
+      seed(all, grid4, 1);
+      useTerminalsStore.getState().setActive(ws, "e");
+      const before = run();
+      expect(useTerminalsStore.getState().openSoloBeside(ws)).toBe(true);
+      expect(run()).toBe(before);
+      expect(useTerminalLayoutStore.getState().pickPaneByWs[ws]).toBe("e");
+      useTerminalLayoutStore.getState().clearPickPane(ws);
+      expect(ws in useTerminalLayoutStore.getState().pickPaneByWs).toBe(false);
+    });
+
+    it("⌘D without a solo view is left to Open beside as before", () => {
+      seed(all, ["a", "b"], 0);
+      expect(useTerminalsStore.getState().openSoloBeside(ws)).toBe(false);
+      expect(run().slots).toEqual(["a", "b"]);
     });
 
     it("a setup terminal never replaces the session shown on its own", () => {

@@ -543,6 +543,24 @@ describe("the grid stays put: a session shown on its own", () => {
     expect(choosePaneLayout(solo(four(), "E"), "four", order)).toEqual(four());
   });
 
+  it("a smaller layout from solo keeps the solo session on screen, as One pane does", () => {
+    const order = ["A", "B", "C", "D", "E"];
+    // Four panes, C focused, E shown on its own.
+    const two = choosePaneLayout(solo(four(), "E"), "two-stacked", order);
+    expect(two.slots).toEqual(["C", "E"]);
+    expect(focusedId(two)).toBe("E");
+    expect(two.solo).toBeUndefined();
+    expect(two.orientation).toBe("stacked");
+    const three = choosePaneLayout(solo(four(), "E"), "three", order);
+    // The trailing panes leave, sparing the focused one; E takes the last.
+    expect(three.slots).toEqual(["A", "C", "E"]);
+    expect(focusedId(three)).toBe("E");
+    expect(three.ratios).toEqual([0.5, 0.5]);
+    // An empty seat goes first, as from the grid.
+    const seated = choosePaneLayout(solo(layout(["A", null, "B"], 0), "E"), "two-side", order);
+    expect(seated.slots).toEqual(["A", "E"]);
+  });
+
   it("commits solo as the session in use, and never writes it to disk", () => {
     localStorage.removeItem(LAYOUTS_KEY);
     const s = useTerminalLayoutStore.getState();

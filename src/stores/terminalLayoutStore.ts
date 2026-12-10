@@ -309,22 +309,34 @@ export function setPaneCount(
 
 /** A pick from the layout button: the pane count, and for the two-pane
  *  layouts the orientation the user asked for (an override, as before).
- *  It lays out the grid, so a solo view ends: *One pane* keeps the session
- *  on screen (the one shown on its own), and a larger grid takes it first
- *  for a new pane. */
+ *  It lays out the grid, so a solo view ends, and the session that was shown
+ *  on its own stays on screen whenever the grid changes size: a smaller grid
+ *  (*One pane* included) sheds its trailing panes as usual, sparing the
+ *  focused one, down to one fewer, and the solo session takes the last pane
+ *  with the focus; a larger grid takes it first for a new pane. The grid's
+ *  own count just brings the grid back. */
 export function choosePaneLayout(
   layout: RunLayout,
   choice: PaneLayout,
   order: readonly string[],
   max = MAX_SLOTS,
 ): RunLayout {
+  const target = Math.max(1, Math.min(max, PANE_LAYOUT_COUNT[choice]));
   let base = layout;
   if (layout.solo !== undefined) {
     const solo = layout.solo;
-    base = PANE_LAYOUT_COUNT[choice] === 1 ? withSlots(backToGrid(layout), [solo], 0) : backToGrid(layout);
-    order = [solo, ...order.filter((id) => id !== solo)];
+    const grid = backToGrid(layout);
+    if (target < grid.slots.length) {
+      base =
+        target === 1
+          ? withSlots(grid, [solo], 0)
+          : assign(setPaneCount(grid, target - 1, order, max), target - 1, solo);
+    } else {
+      base = grid;
+      order = [solo, ...order.filter((id) => id !== solo)];
+    }
   }
-  const sized = setPaneCount(base, PANE_LAYOUT_COUNT[choice], order, max);
+  const sized = setPaneCount(base, target, order, max);
   if (choice === "two-side") return setOrientation(sized, "side");
   if (choice === "two-stacked") return setOrientation(sized, "stacked");
   return sized;
@@ -598,6 +610,12 @@ interface TerminalLayoutStore {
   forgetWorkspace: (workspaceId: string) => void;
   setResizing: (resizing: boolean) => void;
   setSettling: (settling: boolean) => void;
+  /** Per workspace, a session whose Show in pane picker was asked for from
+   *  outside the session tabs (⌘D on a solo view with four panes full). The
+   *  tabs open the picker under its tab and clear it. Never persisted. */
+  pickPaneByWs: Record<string, string>;
+  pickPaneFor: (workspaceId: string, id: string) => void;
+  clearPickPane: (workspaceId: string) => void;
 
   talkByWs: Record<string, TalkSeat>;
   /** Per workspace, true while Talk's seat holds keyboard focus (the user
@@ -621,6 +639,16 @@ export const useTerminalLayoutStore = create<TerminalLayoutStore>((set, get) => 
   splitByWs: {},
   talkByWs: stored.talk,
   talkFocusedByWs: {},
+  pickPaneByWs: {},
+
+  pickPaneFor: (workspaceId, id) => set((s) => ({ pickPaneByWs: { ...s.pickPaneByWs, [workspaceId]: id } })),
+
+  clearPickPane: (workspaceId) =>
+    set((s) => {
+      if (!(workspaceId in s.pickPaneByWs)) return s;
+      const { [workspaceId]: _gone, ...pickPaneByWs } = s.pickPaneByWs;
+      return { pickPaneByWs };
+    }),
 
   getRun: (workspaceId) => get().runByWs[workspaceId] ?? EMPTY_RUN_LAYOUT,
 
@@ -682,7 +710,8 @@ export const useTerminalLayoutStore = create<TerminalLayoutStore>((set, get) => 
       const { [workspaceId]: _talk, ...talkByWs } = s.talkByWs;
       const { [workspaceId]: _focused, ...talkFocusedByWs } = s.talkFocusedByWs;
       const { [workspaceId]: _split, ...splitByWs } = s.splitByWs;
-      return { runByWs, mruByWs, talkByWs, talkFocusedByWs, splitByWs };
+      const { [workspaceId]: _pick, ...pickPaneByWs } = s.pickPaneByWs;
+      return { runByWs, mruByWs, talkByWs, talkFocusedByWs, splitByWs, pickPaneByWs };
     }),
 
   setSplit: (workspaceId, orientation) =>

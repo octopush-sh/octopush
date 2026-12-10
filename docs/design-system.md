@@ -1396,7 +1396,8 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   top of the pane, on the terminal ground over a `hairline-soft` line,
   exactly where a pane label sits, entering with `.octo-rise-in`: what the
   view is (*Shown on its own*, sans 12.5/500 ivory), what waits
-  (*· your 4 panes wait in the grid*, mute, truncating first), and one ghost
+  (*· your 4 panes wait in the grid*, mute, truncating first; the two words
+  are the strip's `role="status"`, the button is not), and one ghost
   `sm` button back (**Back to the grid**, the grid's own `PaneLayoutIcon`
   as its glyph, `⌘[` as its key, since `⌘[` is the Mac's Back). No brass:
   nothing here is live or begins; no focus line: there is one pane.
@@ -1405,9 +1406,13 @@ The rules, reusable wherever a set of live things needs a compact switcher:
   (`currentColor`, 2 units inside its lines, at the cell `paneGrid` gives
   the slot at even splits, so glyph and panes always agree). 11px after a
   session tab's dot, in the tab's ink, while the grid has two or more panes;
-  13px on a row of the Show in pane picker. Its place is reserved on every
-  named tab while there is a grid (`SLOT_PX`), so a session entering or
-  leaving the grid never moves a tab, and its words (*· top-right pane*,
+  13px on a row of the Show in pane picker. It pops in (`.octo-pop-in`) as a
+  session enters the grid or changes slot and fades out (`.octo-fade-out`)
+  as it leaves; reduced motion drops the exit's wait. Its place is reserved
+  on every named tab from the workspace's second session on (`SLOT_PX`,
+  `reservesSlot`), so neither a session entering or leaving the grid nor
+  the grid going from one pane to two moves a tab under the pointer, and
+  its words (*· top-right pane*,
   `slotName`) are in the tab's `title` and accessible name, and in an icon
   tab's instant label, which has no room for the glyph.
 - **Narrow, it sheds whole atoms, down to a floor** (E2). The names shed

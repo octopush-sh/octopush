@@ -238,8 +238,18 @@ interface TerminalsStore {
    *  show it on its own over the grid, or in the one pane there is. Never
    *  replaces a session the user placed in the grid. */
   setActive: (workspaceId: string, id: string | null) => void;
-  /** End a solo view: the grid comes back, focused where it was. */
-  backToGrid: (workspaceId: string) => void;
+  /** End a solo view: the grid comes back, focused where it was. Returns
+   *  false when no session was shown on its own (nothing changed). */
+  backToGrid: (workspaceId: string) => boolean;
+  /** The session in the grid's focused pane, also while another session is
+   *  shown on its own over it (`⌘⌥←/→` cycle through its place). */
+  getPaneId: (workspaceId: string) => string | null;
+  /** Open beside (⌘D) while a session is shown on its own: that session goes
+   *  in the grid, as its own menu's Open beside would put it — the empty
+   *  seat, else a new pane — or, with four panes full, the Show in pane
+   *  picker is asked for it (`terminalLayoutStore.pickPaneFor`). Returns
+   *  false when no session is shown on its own. */
+  openSoloBeside: (workspaceId: string) => boolean;
   /** Put `id` in slot `slot` (Show in pane…), replacing the session there,
    *  which keeps running, and focus it. The grid comes back on screen. */
   showInPane: (workspaceId: string, id: string, slot: number) => void;
@@ -580,7 +590,24 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
 
   setActive: (workspaceId, id) => get().updateLayout(workspaceId, (layout) => show(layout, id)),
 
-  backToGrid: (workspaceId) => get().updateLayout(workspaceId, backToGrid),
+  backToGrid: (workspaceId) => {
+    if (runOf(workspaceId).solo === undefined) return false;
+    get().updateLayout(workspaceId, backToGrid);
+    return true;
+  },
+
+  getPaneId: (workspaceId) => focusedId(runOf(workspaceId)),
+
+  openSoloBeside: (workspaceId) => {
+    const solo = runOf(workspaceId).solo;
+    if (solo === undefined) return false;
+    if (besideReplaces(runOf(workspaceId), RUN_PANES)) {
+      useTerminalLayoutStore.getState().pickPaneFor(workspaceId, solo);
+    } else {
+      get().openBeside(workspaceId, solo);
+    }
+    return true;
+  },
 
   showInPane: (workspaceId, id, slot) =>
     get().updateLayout(workspaceId, (layout) =>

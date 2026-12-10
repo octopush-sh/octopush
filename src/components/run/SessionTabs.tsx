@@ -30,6 +30,7 @@ import { sessionDoing, sessionDotTone, type SessionDotTone } from "../../lib/ses
 import { MENU_HEADER, MENU_ITEM, MENU_ITEM_ROUGE, MENU_SEP } from "../../lib/menuStyles";
 import { tourId } from "../../lib/tour/ids";
 import { dur, ease } from "../../lib/tokens";
+import { prefersReducedMotion } from "../../lib/motion";
 import { MenuSurface } from "../MenuSurface";
 import { PaneLayoutIcon } from "../icons/PaneLayoutIcon";
 import { ICON_BUTTON_CLASS } from "../controls/Button";
@@ -78,11 +79,19 @@ export const CHEVRON_PX = 16 + 4;
 /** A named tab around its name: 8px in, the 13px icon, a 6px gap, the name,
  *  a 6px gap, the 6px status dot, 4px, then the chevron's slot. */
 export const NAMED_FRAME_PX = 8 + 13 + 6 + 6 + 6 + 4 + CHEVRON_PX;
-/** The slot glyph's place in a named tab while the grid has two or more
- *  panes: a 6px gap and the 11px glyph, after the dot. Every named tab keeps
- *  it then, its session in the grid or not, so a session entering or leaving
- *  the grid never moves a tab. */
+/** The slot glyph's place in a named tab: a 6px gap and the 11px glyph,
+ *  after the dot. Every named tab keeps it whenever the workspace has two or
+ *  more sessions (or the grid two or more panes), its session in the grid or
+ *  not, so neither a session entering or leaving the grid nor the grid going
+ *  from one pane to two ever moves a tab under the pointer. */
 export const SLOT_PX = 6 + 11;
+
+/** Whether named tabs keep the slot glyph's place: from the second session
+ *  on, since only then can a grid of two panes hold sessions (a grid can
+ *  also be one session and an empty seat). Pure. */
+export function reservesSlot(sessionCount: number, paneCount: number): boolean {
+  return sessionCount > 1 || paneCount > 1;
+}
 
 /**
  * The sessions that get a tab, in session order. Up to `capacity` all do;
@@ -525,13 +534,14 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
    *  own over it; and the sessions on screen now. */
   const grid = layout?.slots ?? [focusedId];
   const shownIds = layout ? onScreen(layout) : grid;
-  /** Two or more panes: every named tab keeps a place for its slot glyph. */
-  const slotted = grid.length > 1;
+  /** Every named tab keeps a place for its slot glyph (`reservesSlot`). */
+  const slotted = reservesSlot(terminals.length, grid.length);
   const count = grid.length;
   const orientation = split ?? (layout?.orientation === "stacked" ? "stacked" : "side");
   const current = paneLayoutOf(count, orientation);
-  /** Where a session sits in the grid, in words ("top-right"), or null. */
-  const whereOf = (id: string) => (slotted ? slotName(count, orientation, grid.indexOf(id)) : null);
+  /** Where a session sits in a grid of two or more panes, in words
+   *  ("top-right"), or null. */
+  const whereOf = (id: string) => slotName(count, orientation, grid.indexOf(id));
   const ringingId = flag?.kind === "terminal" ? (flag.terminalId ?? null) : null;
   const waitOf = (id: string) => waits[id]?.reason ?? waitingOnScreen[id] ?? null;
   /** Rang while it wasn't the one in focus. */
@@ -659,7 +669,10 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
 
   /** Where a menu opens under a tab. */
   const underTab = (id: string): MenuAt => {
-    const box = rootRef.current?.querySelector<HTMLElement>(`[data-testid="session-tab-box-${id}"]`);
+    // A session with no tab (past +N, or a folded strip) opens it under the
+    // strip's start instead.
+    const box =
+      rootRef.current?.querySelector<HTMLElement>(`[data-testid="session-tab-box-${id}"]`) ?? rootRef.current;
     const r = box?.getBoundingClientRect();
     return { id, x: r ? r.left : 0, y: r ? r.bottom + 6 : 0 };
   };
@@ -684,6 +697,16 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
     setPlacing(null);
     focusTab(id, true);
   }, [focusTab]);
+
+  // Show in pane… asked for from outside the strip (⌘D on a session shown on
+  // its own, four panes full): open it under that session's tab.
+  const pickRequest = useTerminalLayoutStore((s) => s.pickPaneByWs[workspaceId]);
+  useEffect(() => {
+    if (pickRequest === undefined) return;
+    useTerminalLayoutStore.getState().clearPickPane(workspaceId);
+    if (terminals.some((t) => t.id === pickRequest)) openPickerAtTab(pickRequest);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- answers the request alone
+  }, [pickRequest, workspaceId]);
 
   const startRename = (id: string) => {
     const t = terminals.find((s) => s.id === id);
@@ -742,7 +765,11 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const menuSession = menu ? terminals.find((t) => t.id === menu.id) : undefined;
   const placingSession = placing ? terminals.find((t) => t.id === placing.id) : undefined;
   // The tour points at the first tab that carries a slot glyph.
-  const firstSlottedId = slotted ? (cells.find((t) => isNamed(t.id) && grid.includes(t.id))?.id ?? null) : null;
+  const firstSlottedId =
+    slotted && count > 1 ? (cells.find((t) => isNamed(t.id) && grid.includes(t.id))?.id ?? null) : null;
+  // And at the first tab off the grid and off screen: a click shows it on its own.
+  const firstOffGridId =
+    count > 1 ? (cells.find((t) => !grid.includes(t.id) && !shownIds.includes(t.id))?.id ?? null) : null;
 
   const counter = (text: string | null, name: string, title: string) => (
     <button
@@ -819,8 +846,8 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
           const tone = toneOf(t);
           const doing = doingOf(t);
           const restored = t.restored ? " · reattached from the previous run" : "";
-          const slotIndex = grid.indexOf(t.id);
           const where = whereOf(t.id);
+          const slotIndex = where === null ? -1 : grid.indexOf(t.id);
           const words = `${doing}${restored}${where ? ` · ${where} pane` : ""}${jump ? ` · ${jump}` : ""}`;
           const ink = shown ? "text-octo-ivory" : "text-octo-mute group-hover/tab:text-octo-ivory";
           // The icon's 13px slot holds the number while ⌥ is held, so a
@@ -938,8 +965,15 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                   data-testid={`session-tab-${t.id}`}
                   data-shown={shown ? "true" : "false"}
                   data-named={named ? "true" : "false"}
-                  // The demo points at the focused session's tab.
-                  data-tour={focused ? tourId("run-session-cell") : undefined}
+                  // The demo points at the focused session's tab, and at the
+                  // first one off the grid, which a click shows on its own.
+                  data-tour={
+                    focused
+                      ? tourId("run-session-cell")
+                      : t.id === firstOffGridId
+                        ? tourId("run-session-off-grid")
+                        : undefined
+                  }
                   aria-label={`${t.label} — ${words}`}
                   // A named tab says the rest in its title. An icon tab has
                   // the instant label instead, with the same words and no
@@ -1006,9 +1040,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                       data-tour={t.id === firstSlottedId ? tourId("run-session-slot") : undefined}
                       className="flex w-[11px] shrink-0 items-center justify-center"
                     >
-                      {slotIndex !== -1 && (
-                        <PaneLayoutIcon layout={current} orientation={orientation} slot={slotIndex} size={11} />
-                      )}
+                      <SlotGlyph layout={current} orientation={orientation} slot={slotIndex === -1 ? null : slotIndex} />
                     </span>
                   )}
                 </button>
@@ -1411,6 +1443,69 @@ function SessionMenu({
         <span className={MENU_HINT}>middle-click</span>
       </button>
     </MenuSurface>
+  );
+}
+
+// ─── The slot glyph ───────────────────────────────────────────────
+
+/** `.octo-fade-out`'s duration. */
+const GLYPH_EXIT_MS = 120;
+
+/**
+ * The slot glyph's ink inside its reserved place: where the session sits in
+ * the grid. It pops in (`.octo-pop-in`) when the session enters the grid, the
+ * grid reaches two panes, or its slot changes, and fades out
+ * (`.octo-fade-out`) when it leaves; under reduced motion it comes and goes
+ * at once (the CSS primitives are still, and the exit skips its wait).
+ */
+function SlotGlyph({
+  layout,
+  orientation,
+  slot,
+}: {
+  layout: PaneLayout;
+  orientation: "side" | "stacked";
+  slot: number | null;
+}) {
+  const [leaving, setLeaving] = useState<{ layout: PaneLayout; orientation: "side" | "stacked"; slot: number } | null>(
+    null,
+  );
+  const last = useRef<{ layout: PaneLayout; orientation: "side" | "stacked"; slot: number } | null>(null);
+  useEffect(() => {
+    if (slot !== null) {
+      last.current = { layout, orientation, slot };
+      setLeaving(null);
+      return;
+    }
+    const was = last.current;
+    last.current = null;
+    if (!was || prefersReducedMotion()) return;
+    setLeaving(was);
+    const id = setTimeout(() => setLeaving(null), GLYPH_EXIT_MS);
+    return () => clearTimeout(id);
+  }, [layout, orientation, slot]);
+
+  if (slot !== null) {
+    return (
+      <PaneLayoutIcon
+        key={`${layout}-${orientation}-${slot}`}
+        layout={layout}
+        orientation={orientation}
+        slot={slot}
+        size={11}
+        className="octo-pop-in"
+      />
+    );
+  }
+  if (!leaving) return null;
+  return (
+    <PaneLayoutIcon
+      layout={leaving.layout}
+      orientation={leaving.orientation}
+      slot={leaving.slot}
+      size={11}
+      className="octo-fade-out"
+    />
   );
 }
 

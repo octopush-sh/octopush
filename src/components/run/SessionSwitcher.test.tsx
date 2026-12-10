@@ -166,21 +166,20 @@ describe("SessionSwitcher — pairing", () => {
     expect(slots()).toEqual(["e", "b", "c", "d"]);
   });
 
-  it("names the focused pane of the grid while a session is shown on its own", () => {
+  it("names the grid's focused pane in ⌘⌥K's ⌥⏎ hint while a session is shown on its own", () => {
     seed([...FIVE, { id: "f", label: "Label f" }]);
     show(["a", "b", "c", "d"], 3);
     act(() => useTerminalsStore.getState().setActive(WS, "e"));
     expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBe("e");
-    render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
-    // The pane it replaces is hidden behind the solo view: it is named.
-    expect(screen.getByTestId("session-switcher-replaces").textContent).toBe(
-      "Replaces Label d in the bottom-right pane",
-    );
-    // The session shown on its own is not in the grid: it can be placed.
-    expect(screen.getByTestId("session-switcher-row-e")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("session-switcher-row-f"));
-    expect(slots()).toEqual(["a", "b", "c", "f"]);
-    expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBeUndefined();
+    render(<SessionSwitcher workspaceId={WS} onClose={() => {}} />);
+    // The pane ⌥⏎ would replace is hidden behind the solo view: it is named.
+    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Replace bottom-right");
+    // ⏎ shows the pick as a tab click does: f takes the solo view, the grid stays.
+    const input = screen.getByTestId("session-switcher-input");
+    for (let i = 0; i < 5; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(slots()).toEqual(["a", "b", "c", "d"]);
+    expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBe("f");
   });
 
   it("opens a new session straight into the empty seat", async () => {
