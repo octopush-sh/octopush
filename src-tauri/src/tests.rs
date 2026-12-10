@@ -7709,6 +7709,24 @@ mod orchestrator_tests {
         assert!(with_login_shell_env(&[], || stage_port_env(None)).is_empty());
     }
 
+    /// #1303: an API stage's `run_command` keeps a port the login shell
+    /// exports, as a CLI stage does, and a First build stage, whose commands
+    /// run inside its boundary without the variables, isn't told about ports.
+    #[test]
+    fn an_api_stage_keeps_a_login_shell_port_and_a_first_build_gets_none() {
+        use crate::orchestrator::cli_runner::with_login_shell_env;
+        use crate::orchestrator::runner::api_stage_ports;
+        use crate::workspace_ports::{PortBlock, CONDUCTOR_PORT, PORT_ENV};
+        let block = Some(PortBlock::new(40020));
+        let (line, env) = with_login_shell_env(&[(PORT_ENV, "3000")], || api_stage_ports(block, false));
+        assert!(line.contains("40020 to 40029"), "{line}");
+        assert!(env.contains(&(PORT_ENV.to_string(), "3000".to_string())), "{env:?}");
+        assert!(env.contains(&(CONDUCTOR_PORT.to_string(), "40020".to_string())), "{env:?}");
+        let (line, env) = with_login_shell_env(&[], || api_stage_ports(block, true));
+        assert_eq!(line, "", "a First build's system prompt has no ports line");
+        assert!(env.is_empty(), "{env:?}");
+    }
+
     /// #1303: two crews in two workspaces of one project run on different
     /// port blocks, so their dev servers don't collide.
     #[tokio::test]

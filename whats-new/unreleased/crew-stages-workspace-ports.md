@@ -8,4 +8,5 @@ steps:
 ---
 Claude Code, Codex and API stages in a crew now get their workspace's `OCTOPUSH_PORT` and
 `OCTOPUSH_PORT_COUNT`, and are told to start servers there, so two crews running at once no
-longer fight over the same dev server port. A port your shell profile already exports is kept.
+longer fight over the same dev server port. On every kind of stage, a port your shell profile
+already exports is kept.
