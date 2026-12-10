@@ -3,7 +3,7 @@
 // focused dialogs, and an unsaved-changes bar reveals only when the working copy
 // diverges from what's on disk. Backend contract is unchanged: saveProviders
 // validates server-side, then keys/base-URLs merge into settings.json.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pencil, Plus, X, RefreshCw } from "lucide-react";
 import { formatContextTokens } from "../../lib/cost";
 import { tourId } from "../../lib/tour/ids";
@@ -122,14 +122,24 @@ export function ModelsPane() {
 
   // A provider in the list holds a saved key (on disk, not just typed): the
   // pane already shows it set up, so the connect rows don't offer it again.
-  const savedKey = useMemo(() => {
+  const savedKeys = useMemo(() => {
     try {
-      const saved = (JSON.parse(snapshot) as { keys: Record<string, string> }).keys;
-      return providers.some((p) => !!saved[p.name]?.trim());
+      return (JSON.parse(snapshot) as { keys: Record<string, string> }).keys ?? {};
     } catch {
-      return false;
+      return {} as Record<string, string>;
     }
-  }, [snapshot, providers]);
+  }, [snapshot]);
+  const savedKey = providers.some((p) => !!savedKeys[p.name]?.trim());
+  // Providers whose last key check here was refused, until one is accepted.
+  const [refused, setRefused] = useState<Record<string, boolean>>({});
+  // A different key saved for a provider (here, or found on a reload) was
+  // never refused: its dot stops reading rouge.
+  const lastSavedKeys = useRef(savedKeys);
+  useEffect(() => {
+    const before = lastSavedKeys.current;
+    lastSavedKeys.current = savedKeys;
+    setRefused((r) => clearRefusedOnNewKey(r, before, savedKeys));
+  }, [savedKeys]);
 
   // Resolve the selected provider, falling back to the first if the selection
   // was removed (so the detail pane is never blank while providers exist).
@@ -274,7 +284,7 @@ export function ModelsPane() {
           </SectionTitle>
           <SettingsCard>
             <div className={ROW_PAD}>
-              <ConnectSection />
+              <ConnectSection onChecked={(p, check) => setRefused((r) => ({ ...r, [p]: check.verdict === "refused" }))} />
             </div>
           </SettingsCard>
         </section>
@@ -288,12 +298,13 @@ export function ModelsPane() {
           <div className="grid grid-cols-[196px_minmax(0,1fr)] items-start gap-4">
             {/* ── Master: provider list, on the room's ground ── */}
             <div className="flex flex-col">
-              <div className="flex flex-col gap-px">
+              <div data-tour="settings-models-providers" className="flex flex-col gap-px">
                 {providers.map((p) => (
                   <ProviderListItem
                     key={p.name}
                     provider={p}
                     active={selected?.name === p.name}
+                    keyState={providerKeyState(p, !!savedKeys[p.name]?.trim(), !!refused[p.name])}
                     onSelect={() => setSelectedName(p.name)}
                   />
                 ))}
@@ -443,13 +454,15 @@ export function ModelsPane() {
 
 // ─── Provider list item (master) ──────────────────────────────────────
 
-function ProviderListItem({ provider, active, onSelect }: {
+function ProviderListItem({ provider, active, keyState, onSelect }: {
   provider: ProviderConfig;
   active: boolean;
+  keyState: ProviderKeyState;
   onSelect: () => void;
 }) {
   // Like the room's nav: the current provider is the raised `panel` line,
   // ground and ink only, so choosing one moves nothing.
+  const dot = PROVIDER_KEY_DOT[keyState];
   return (
     <button
       type="button"
@@ -461,7 +474,13 @@ function ProviderListItem({ provider, active, onSelect }: {
           : "text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory"
       }`}
     >
-      <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: providerDot(provider.name) }} />
+      <span
+        role="img"
+        aria-label={dot.title}
+        title={dot.title}
+        data-key-state={keyState}
+        className={`h-2 w-2 shrink-0 rounded-full ${dot.className}`}
+      />
       <span className="flex-1 truncate text-[13px]">{displayProviderName(provider.name)}</span>
       <span className="octo-tabular shrink-0 font-mono text-[11px] text-octo-mute">
         {provider.local ? "local" : provider.models.length}
@@ -704,15 +723,36 @@ function titleCase(name: string): string {
   return name ? name[0].toUpperCase() + name.slice(1) : name;
 }
 
-function providerDot(name: string): string {
-  switch (name) {
-    case "anthropic": return "var(--provider-anthropic)";
-    case "openai": return "var(--provider-openai)";
-    case "deepseek": return "var(--provider-deepseek)";
-    case "ollama": return "var(--provider-ollama)";
-    default: return "var(--color-octo-mute)";
-  }
+/** What a provider's dot in the list says (#1289): the app's status vocabulary,
+ *  never a vendor's colour. A failed check outranks a saved key. */
+export type ProviderKeyState = "refused" | "saved" | "local" | "none";
+
+export function providerKeyState(provider: ProviderConfig, keySaved: boolean, refused: boolean): ProviderKeyState {
+  if (refused) return "refused";
+  if (keySaved) return "saved";
+  return provider.local ? "local" : "none";
 }
+
+/** `refused` without the providers whose saved key changed from `before` to
+ *  `after`; the same object when none did, so React skips the render. */
+export function clearRefusedOnNewKey(
+  refused: Record<string, boolean>,
+  before: Record<string, string>,
+  after: Record<string, string>,
+): Record<string, boolean> {
+  const stale = Object.keys(refused).filter((p) => refused[p] && (before[p] ?? "") !== (after[p] ?? ""));
+  if (stale.length === 0) return refused;
+  const next = { ...refused };
+  for (const p of stale) delete next[p];
+  return next;
+}
+
+export const PROVIDER_KEY_DOT:Record<ProviderKeyState, { className: string; title: string }> = {
+  saved: { className: "bg-octo-verdigris", title: "Key saved" },
+  refused: { className: "bg-octo-rouge", title: "The last key check failed" },
+  local: { className: "bg-octo-mute", title: "Runs on this Mac · no key needed" },
+  none: { className: "bg-octo-mute", title: "No key saved" },
+};
 
 function providerDescription(p: ProviderConfig): string {
   switch (p.name) {
@@ -739,7 +779,7 @@ function formatLastRefresh(iso: string | null): string {
 
 /** The connect rows in Settings › Models: a typed key saves on Enter (checked
  *  with the provider first; a refused key stays with its reason). */
-function ConnectSection() {
+function ConnectSection({ onChecked }: { onChecked: (provider: KeyProvider, check: KeyCheck) => void }) {
   const [keys, setKeys] = useState<Partial<Record<KeyProvider, string>>>({});
   const [checks, setChecks] = useState<Partial<Record<KeyProvider, KeyCheck>>>({});
   const [busy, setBusy] = useState(false);
@@ -751,6 +791,7 @@ function ConnectSection() {
     try {
       const result = await useConnectionStore.getState().connectKey(provider, key);
       setChecks((c) => ({ ...c, [provider]: result }));
+      onChecked(provider, result);
       if (result.verdict !== "refused") setKeys((k) => ({ ...k, [provider]: "" }));
     } catch (e) {
       pushToast({ level: "error", title: "Couldn't save the key", body: String(e).split("\n")[0].replace(/^other: /, "") });

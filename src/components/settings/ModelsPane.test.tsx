@@ -35,7 +35,8 @@ vi.mock("../../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn(), loa
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 vi.mock("./ModelTiersSection", () => ({ ModelTiersSection: () => <div /> }));
 
-const { ModelsPane } = await import("./ModelsPane");
+const { ModelsPane, providerKeyState, PROVIDER_KEY_DOT, clearRefusedOnNewKey } = await import("./ModelsPane");
+type ProviderConfig = import("../../lib/types").ProviderConfig;
 const { useConnectionStore } = await import("../../stores/connectionStore");
 const { ipc } = await import("../../lib/ipc");
 
@@ -59,6 +60,91 @@ describe("ModelsPane — brass budget", () => {
       expect(btn.className).not.toContain("text-octo-brass");
       expect(btn.style.background).toBe("");
     }
+  });
+});
+
+describe("ModelsPane — provider dots say the key's state (#1289)", () => {
+  afterEach(() => {
+    vi.mocked(ipc.getSettings).mockResolvedValue({} as never);
+  });
+
+  it("is verdigris with a saved key and mute without one, each titled, with no vendor colour", async () => {
+    vi.mocked(ipc.getSettings).mockResolvedValue({ providerKeys: { anthropic: "sk-ant-saved" } } as never);
+    const { container } = render(<ModelsPane />);
+    await screen.findByText("claude-sonnet-5-5");
+    const saved = await screen.findByRole("img", { name: "Key saved" });
+    expect(container.querySelector('[data-tour="settings-models-providers"]')).toContainElement(saved);
+    expect(saved).toHaveAttribute("title", "Key saved");
+    expect(saved).toHaveClass("bg-octo-verdigris");
+    expect(screen.getByRole("button", { name: /Anthropic/ })).toContainElement(saved);
+    const none = screen.getByRole("img", { name: "No key saved" });
+    expect(none).toHaveClass("bg-octo-mute");
+    expect(screen.getByRole("button", { name: /OpenAI/ })).toContainElement(none);
+    for (const dot of [saved, none]) {
+      expect(dot.getAttribute("style") ?? "").not.toContain("--provider-");
+      expect(dot.className).not.toContain("rouge");
+    }
+  });
+
+  it("turns rouge when the connect rows refuse a key, and stops once a key is saved in the card", async () => {
+    const connectKey = useConnectionStore.getState().connectKey;
+    const refusedKey = vi.fn(async () => ({ verdict: "refused" as const, reason: "invalid x-api-key", status: 401, saved: false }));
+    useConnectionStore.setState({ phase: "idle", report: null, active: null, ready: false, connectKey: refusedKey });
+    detect.mockResolvedValue({
+      providers: [{ provider: "claude", label: "Claude", other: false, candidates: [
+        { id: "claude-code", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: false, updateTo: null, timedOut: false, models: null },
+        { id: "anthropic-key", state: "absent", detail: null, source: null, foundBy: null, unattendedCapable: true, updateTo: null, timedOut: false, models: null },
+      ] }],
+      active: null,
+      git: "found",
+    });
+    try {
+      render(<ModelsPane />);
+      await screen.findByText("claude-sonnet-5-5");
+      const field = await screen.findByLabelText(/Anthropic API key/);
+      fireEvent.change(field, { target: { value: "sk-ant-wrong" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      await waitFor(() => expect(refusedKey).toHaveBeenCalledWith("anthropic", "sk-ant-wrong"));
+      const failed = await screen.findByRole("img", { name: "The last key check failed" });
+      expect(failed).toHaveAttribute("title", "The last key check failed");
+      expect(failed).toHaveClass("bg-octo-rouge");
+      expect(screen.getByRole("button", { name: /Anthropic/ })).toContainElement(failed);
+
+      // A new key saved in the card was never refused: the connect rows fold
+      // away, and the dot reads saved, not the old failure.
+      fireEvent.change(screen.getByPlaceholderText("API key"), { target: { value: "sk-ant-good" } });
+      fireEvent.click(await screen.findByRole("button", { name: "Save changes" }));
+      const saved = await screen.findByRole("img", { name: "Key saved" });
+      expect(saved).toHaveClass("bg-octo-verdigris");
+      expect(screen.queryByRole("img", { name: "The last key check failed" })).toBeNull();
+    } finally {
+      useConnectionStore.setState({ connectKey });
+      detect.mockResolvedValue(null);
+    }
+  });
+});
+
+describe("providerKeyState", () => {
+  const cloud = { name: "anthropic", local: false } as ProviderConfig;
+  const local = { name: "ollama", local: true } as ProviderConfig;
+
+  it("is rouge only after a refused check, which outranks a saved key", () => {
+    expect(providerKeyState(cloud, true, true)).toBe("refused");
+    expect(providerKeyState(cloud, false, true)).toBe("refused");
+    expect(providerKeyState(cloud, true, false)).toBe("saved");
+    expect(providerKeyState(cloud, false, false)).toBe("none");
+    expect(providerKeyState(local, false, false)).toBe("local");
+    expect(PROVIDER_KEY_DOT.refused.className).toBe("bg-octo-rouge");
+    expect(PROVIDER_KEY_DOT.saved.className).toBe("bg-octo-verdigris");
+    expect(PROVIDER_KEY_DOT.none.className).toBe("bg-octo-mute");
+    expect(PROVIDER_KEY_DOT.local.className).toBe("bg-octo-mute");
+  });
+
+  it("forgets a refused check only for a provider whose saved key changed", () => {
+    const refused = { anthropic: true, openai: true };
+    expect(clearRefusedOnNewKey(refused, { openai: "a" }, { openai: "a" })).toBe(refused);
+    expect(clearRefusedOnNewKey(refused, { openai: "a" }, { openai: "a", anthropic: "b" })).toEqual({ openai: true });
+    expect(clearRefusedOnNewKey(refused, { anthropic: "b", openai: "a" }, { anthropic: "c", openai: "a" })).toEqual({ openai: true });
   });
 });
 

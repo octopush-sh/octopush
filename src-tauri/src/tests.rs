@@ -15601,10 +15601,14 @@ mod live_tests {
         let fast = (1_000.0 * 10.0 + 100.0 * 50.0) / 1e6;
         let c = streamed_cost("claude-opus-5", &map);
         assert!((c - (fast + 2.0 * standard)).abs() < 1e-12, "{c}");
-        // Opus 5.5 has no fast rate: the fast message adds nothing, the
-        // others still bill at $4/$20.
+        // Opus 5.5: the fast message at $8/$40, the others at $4/$20.
         let c = streamed_cost("claude-opus-5-5", &map);
-        assert!((c - 2.0 * (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6).abs() < 1e-12, "{c}");
+        let want = (1_000.0 * 8.0 + 100.0 * 40.0) / 1e6 + 2.0 * (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        assert!((c - want).abs() < 1e-12, "{c}");
+        // Sonnet 5.5 has no fast rate: the fast message adds nothing, the
+        // others still bill at $2/$10.
+        let c = streamed_cost("claude-sonnet-5-5", &map);
+        assert!((c - 2.0 * (1_000.0 * 2.0 + 100.0 * 10.0) / 1e6).abs() < 1e-12, "{c}");
     }
 
     #[test]
@@ -15716,19 +15720,19 @@ mod live_tests {
     fn a_stopped_stage_with_a_fast_message_and_no_fast_rate_reads_usage_not_reported() {
         use crate::orchestrator::cli_runner::{is_usage_unreported, stopped_stage, usage_unreported_line, USAGE_UNPRICED};
         let _cfg = crate::provider_router::TestConfigDir::new();
-        // Opus 5.5 has no fast rate: its fast message is unpriced, not $0.
+        // Sonnet 5.5 has no fast rate: its fast message is unpriced, not $0.
         let map = streamed_map(&[
-            streamed_msg("msg_1", Some("claude-opus-5-5"), false),
-            streamed_msg("msg_2", Some("claude-opus-5-5"), true),
+            streamed_msg("msg_1", Some("claude-sonnet-5-5"), false),
+            streamed_msg("msg_2", Some("claude-sonnet-5-5"), true),
         ]);
-        let out = stopped_stage(crate::orchestrator::cli_runner::CliDialect::Claude, "claude timed out — no output for 5 minutes", "claude-opus-5-5", &map, false);
+        let out = stopped_stage(crate::orchestrator::cli_runner::CliDialect::Claude, "claude timed out — no output for 5 minutes", "claude-sonnet-5-5", &map, false);
         let err = out.error.as_deref().unwrap();
         assert!(is_usage_unreported(err), "{err}");
         assert!(err.starts_with("claude timed out — no output for 5 minutes\n"), "the cause stays the first line: {err}");
-        assert_eq!(usage_unreported_line(err), Some(format!("{USAGE_UNPRICED} (claude-opus-5-5 (fast))").as_str()));
+        assert_eq!(usage_unreported_line(err), Some(format!("{USAGE_UNPRICED} (claude-sonnet-5-5 (fast))").as_str()));
         // Only the priced message is spend — and only its tokens are recorded,
         // so the baseline never re-prices the unknown part as saved.
-        assert!((out.cost_usd - (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6).abs() < 1e-12, "{}", out.cost_usd);
+        assert!((out.cost_usd - (1_000.0 * 2.0 + 100.0 * 10.0) / 1e6).abs() < 1e-12, "{}", out.cost_usd);
         assert_eq!((out.input_tokens, out.output_tokens), (1_000, 100));
     }
 
@@ -19868,18 +19872,21 @@ mod transcript_tests {
         let (c, _, speed) = row("cc:req_fixture_0102");
         assert!(near(c, (500.0 * 10.0 + 1_000.0 * 50.0 + 2_000.0 * 20.0) / 1e6), "{c}");
         assert_eq!(speed.as_deref(), Some("fast"));
-        // Opus 5.5 has no fast rate: unpriced, not the $4/$20 standard rate.
-        assert_eq!(row("cc:req_fixture_0103"), (0.0, "unpriced".to_string(), Some("fast".to_string())));
+        // Opus 5.5 fast: $8/$40, not the $4/$20 standard rate.
+        let (c55, basis, speed) = row("cc:req_fixture_0103");
+        assert!(near(c55, (100.0 * 8.0 + 100.0 * 40.0) / 1e6), "{c55}");
+        assert_eq!((basis.as_str(), speed.as_deref()), ("computed", Some("fast")));
         // Standard speed on Opus 5: $5/$25, as before.
         let (c, basis, speed) = row("cc:req_fixture_0104");
         assert!(near(c, (1_000.0 * 5.0 + 2_000.0 * 25.0) / 1e6), "{c}");
         assert_eq!((basis.as_str(), speed.as_deref()), ("computed", Some("standard")));
 
-        // The re-pricer never gives the unpriced fast row the standard rate.
+        // The re-pricer keeps the fast rate, and every row is priced.
         crate::commands::reprice_ledger(&db).unwrap();
-        assert_eq!(row("cc:req_fixture_0103"), (0.0, "unpriced".to_string(), Some("fast".to_string())));
+        let (c, basis, _) = row("cc:req_fixture_0103");
+        assert!(near(c, c55) && basis == "computed", "{c} {basis}");
         let rep = db.lock().usage_report(ALL.0, ALL.1, Some("run"), 0).unwrap();
-        assert_eq!(rep.unpriced_calls, 1);
+        assert_eq!(rep.unpriced_calls, 0);
     }
 
     #[test]
@@ -20769,7 +20776,7 @@ mod pricing_table_tests {
     }
 
     #[test]
-    fn fast_mode_prices_opus_5_4_8_and_fable_mythos_5_2_at_twice_standard_and_nothing_else() {
+    fn fast_mode_prices_opus_5_5_5_4_8_and_fable_mythos_5_2_at_twice_standard_and_nothing_else() {
         use crate::token_engine::{fast_prices, is_fast, prices_at_speed, usage_speed};
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // Fast-mode docs (2026-11-03): $10/$50 per MTok, cache multipliers on top.
@@ -20793,12 +20800,27 @@ mod pricing_table_tests {
             assert!(near(fast.cache_creation_per_m, 20.0) && near(fast.cache_read_per_m, 0.40), "{model}: {fast:?}");
             assert!(near(fast.cache_creation_1h_per_m, 32.0), "{model}: {fast:?}");
         }
+        // Opus 5.5 (pricing page's fast-mode table, 2026-12-04): $8/$40, 2× its
+        // $4/$20, cache multipliers on top — whatever the id's spelling.
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5.5",
+            "anthropic/claude-opus-5.5",
+            "claude-opus-5-5-20261001",
+            "us.anthropic.claude-opus-5-5-20261001-v1:0",
+        ] {
+            let fast = fast_prices(model, builtin_prices(model).unwrap()).unwrap_or_else(|| panic!("{model} has no fast rate"));
+            assert!(near(fast.input_per_m, 8.0) && near(fast.output_per_m, 40.0), "{model}: {fast:?}");
+            assert!(near(fast.cache_read_per_m, 0.40), "{model}: {fast:?}");
+            assert!(near(fast.cache_creation_per_m, 10.0) && near(fast.cache_creation_1h_per_m, 16.0), "{model}: {fast:?}");
+            assert_eq!(prices_at_speed(model, builtin_prices(model), Some("fast")), Some(fast), "{model}");
+        }
         // A user-edited base price scales.
         let mut edited = builtin_prices("claude-opus-5").unwrap();
         edited.input_per_m = 3.0;
         assert!(near(fast_prices("claude-opus-5", edited).unwrap().input_per_m, 6.0));
         // Any other model in fast mode is unpriced — never the standard rate.
-        for model in ["claude-opus-5-5", "claude-opus-4-7", "claude-sonnet-5-5", "claude-fable-5-1", "gpt-4o"] {
+        for model in ["claude-opus-4-7", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1", "gpt-4o"] {
             let base = builtin_prices(model);
             assert!(base.is_some(), "{model}");
             assert_eq!(fast_prices(model, base.unwrap()), None, "{model}");
@@ -21663,8 +21685,9 @@ mod unpriced_ledger_tests {
         let rows = vec![
             row(1, "claude-opus-5", Some("fast")),
             row(2, "claude-opus-5", None),
-            row(3, "claude-opus-5-5", Some("fast")),
-            row(4, "claude-opus-5-5", Some("standard")),
+            row(3, "claude-sonnet-5-5", Some("fast")),
+            row(4, "claude-sonnet-5-5", Some("standard")),
+            row(5, "claude-opus-5-5", Some("fast")),
         ];
         let plan = plan_reprice(&rows, &crate::token_engine::builtin_prices);
         let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
@@ -21673,7 +21696,8 @@ mod unpriced_ledger_tests {
         assert!(near(cost(2), (1_000.0 * 5.0 + 100.0 * 25.0) / 1e6), "{plan:?}");
         assert_eq!(cost(3), None);
         assert_eq!(plan.unpriced, vec![3]);
-        assert!(near(cost(4), (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6), "{plan:?}");
+        assert!(near(cost(4), (1_000.0 * 2.0 + 100.0 * 10.0) / 1e6), "{plan:?}");
+        assert!(near(cost(5), (1_000.0 * 8.0 + 100.0 * 40.0) / 1e6), "{plan:?}");
     }
 
     #[test]
@@ -33083,8 +33107,12 @@ mod inference_geo_tests {
         assert!(near(p.input_per_m, 17.6) && near(p.output_per_m, 88.0), "{p:?}");
         assert!(near(p.cache_read_per_m, 0.44) && near(p.cache_creation_per_m, 22.0), "{p:?}");
         // Fast mode on a model without a fast rate stays unpriced at any geo.
+        let sonnet = builtin_prices("claude-sonnet-5-5");
+        assert_eq!(prices_at_geo("claude-sonnet-5-5", prices_at_speed("claude-sonnet-5-5", sonnet, Some("fast")), Some("us")), None);
+        // Fast Opus 5.5 $8 / $40, then 1.1×: $8.80 / $44.
         let opus = builtin_prices("claude-opus-5-5");
-        assert_eq!(prices_at_geo("claude-opus-5-5", prices_at_speed("claude-opus-5-5", opus, Some("fast")), Some("us")), None);
+        let p = prices_at_geo("claude-opus-5-5", prices_at_speed("claude-opus-5-5", opus, Some("fast")), Some("us")).unwrap();
+        assert!(near(p.input_per_m, 8.8) && near(p.output_per_m, 44.0), "{p:?}");
     }
 
     #[test]
