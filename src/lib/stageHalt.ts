@@ -19,10 +19,48 @@ export function isDeferredToolUnavailable(error: string | null): boolean {
   return !!error && error.includes(DEFERRED_MARKERS[1]);
 }
 
+/** The marker `parse_cli_result` (cli_runner.rs `COMPACTION_THRASH`) puts on a
+ *  stage Claude Code gave up on because its auto-compaction kept thrashing. */
+const THRASH_MARKER = "(halt: compaction_thrash)";
+
+/** Whether a stage error is a compaction thrash (#1455): the fixed context
+ *  every request carries leaves too little room. */
+export function isCompactionThrash(error: string | null): boolean {
+  return !!error && error.split("\n").includes(THRASH_MARKER);
+}
+
+/** The instruction files a thrash halt names (its `file: ` lines, in order;
+ *  `cli_runner::compaction_thrash_files`). Paths only. */
+export function thrashFiles(error: string | null): string[] {
+  const lines = (error ?? "").split("\n");
+  const files: string[] = [];
+  for (const line of lines.slice(lines.indexOf(THRASH_MARKER) + 1)) {
+    if (!line.startsWith("file: ")) break;
+    files.push(line.slice("file: ".length));
+  }
+  return isCompactionThrash(error) ? files : [];
+}
+
+/** A thrash halt's cause. Its first line is "Claude Code kept compacting: …
+ *  leaves too little room.", on an old Claude Code followed by the note
+ *  that recommends 2.1.335. */
+function thrashCause(raw: string): HaltCause {
+  const line = raw.split("\n")[0];
+  const end = line.indexOf("leaves too little room");
+  const title = end < 0 ? line : line.slice(0, end + "leaves too little room".length);
+  const note = end < 0 ? "" : line.slice(end + "leaves too little room.".length).trim();
+  const again = "A retry or a bigger model carries the same context and would compact the same way, so the run waits for you.";
+  const remedy = thrashFiles(raw).length > 0
+    ? `${again} Trim the files it names, or move detail the stage rarely needs out of them, then resume.`
+    : `${again} ${note ? `${note} ` : ""}Trim the instruction files, MCP servers and skills every request carries, then resume.`;
+  return { title, remedy };
+}
+
 /** Map a backend stage error string to a plain-English cause + remedy. */
 export function haltCause(error: string | null, maxIterations: number): HaltCause {
   const raw = (error ?? "").trim();
   if (!raw) return { title: "Stage halted" };
+  if (isCompactionThrash(raw)) return thrashCause(raw);
   if (isDeferredToolHalt(raw)) {
     // The backend's first line is the whole explanation: "<cause>. <remedy>"
     // (the tool name can hold dots, the remedy can't).

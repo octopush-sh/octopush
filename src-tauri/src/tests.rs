@@ -6943,6 +6943,74 @@ mod orchestrator_tests {
     }
 
     #[tokio::test]
+    async fn a_compaction_thrash_halts_with_its_session_and_never_escalates() {
+        // #1455: the same fixed context thrashes on any model, so neither an
+        // escalation nor a retry runs; the director trims, then resumes.
+        use crate::orchestrator::cli_runner::is_compaction_thrash;
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"sess-thr",
+            "total_cost_usd":0.4,"result":"Autocompact is thrashing. Loaded every turn: CLAUDE.md"}"#;
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(DeferredRunner { line, exit_success: false, calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation and no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        assert!(stage.error.as_deref().is_some_and(is_compaction_thrash), "{:?}", stage.error);
+        assert_eq!(stage.session_id.as_deref(), Some("sess-thr"), "Resume stays available");
+        // The run journal names the cause, with the file.
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(
+            log.iter().any(|e| e.contains(
+                "Stage halted — Claude Code kept compacting: its fixed context (CLAUDE.md) leaves too little room."
+            )),
+            "{log:?}"
+        );
+        assert!(!crate::fleet_status::is_transient_halt(stage.error.as_deref()), "never a transient wait");
+    }
+
+    #[test]
+    fn thrash_files_keep_only_the_paths_each_once() {
+        use crate::orchestrator::cli_runner::{compaction_thrash_line, thrash_files};
+        let msg = "Autocompact is thrashing: CLAUDE.md, `docs/AGENTS.md` and CLAUDE.md again; see \
+                   https://example.com/memory.md. Not README.mdx, not notes.md5.";
+        assert_eq!(thrash_files(msg), ["CLAUDE.md", "docs/AGENTS.md"]);
+        assert!(thrash_files("Autocompact is thrashing.").is_empty());
+        let many: Vec<String> = (0..20).map(|i| format!("d{i}/CLAUDE.md")).collect();
+        assert_eq!(thrash_files(&many.join(" ")).len(), 12, "at most 12 kept");
+        assert_eq!(
+            compaction_thrash_line(&["CLAUDE.md".to_string(), "AGENTS.md".to_string()]),
+            "Claude Code kept compacting: its fixed context (CLAUDE.md, AGENTS.md) leaves too little room."
+        );
+        assert_eq!(
+            compaction_thrash_line(&[]),
+            "Claude Code kept compacting: its fixed context leaves too little room."
+        );
+    }
+
+    #[test]
+    fn a_thrash_reads_from_errors_or_stderr_but_never_overrides_a_budget_stop() {
+        use crate::orchestrator::cli_runner::{compaction_thrash_files, is_budget_stop, is_compaction_thrash, parse_cli_result};
+        let from_errors = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":4,
+            "result":"","errors":["Auto-compact is thrashing (CLAUDE.md)"]}"#;
+        let err = parse_cli_result(from_errors, false, ArtifactKind::Diff, "").unwrap().error.unwrap();
+        assert!(is_compaction_thrash(&err) && compaction_thrash_files(&err) == ["CLAUDE.md"], "{err}");
+        let bare = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":4,"result":""}"#;
+        let err = parse_cli_result(bare, false, ArtifactKind::Diff, "Error: Autocompact is thrashing").unwrap().error.unwrap();
+        assert!(is_compaction_thrash(&err), "{err}");
+        // A success that only mentions it is not a halt.
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"Fixed the autocompact is thrashing bug."}"#;
+        assert!(parse_cli_result(ok, true, ArtifactKind::Diff, "").unwrap().error.is_none());
+        let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":1.0}"#;
+        let err = parse_cli_result(budget, true, ArtifactKind::Diff, "Autocompact is thrashing").unwrap().error.unwrap();
+        assert!(is_budget_stop(&err) && !is_compaction_thrash(&err), "{err}");
+    }
+
+    #[tokio::test]
     async fn a_blocked_stage_never_escalates_even_with_a_policy() {
         let (db, run) = esc_run(None, Some("strong-m"), None);
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });

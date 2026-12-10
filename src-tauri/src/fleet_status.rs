@@ -85,11 +85,14 @@ pub fn calm_plan_wait(resume_at: Option<i64>, other_hold: bool) -> bool {
 /// (a rate limit, an overload, a 5xx inside an `API error` framing, a dropped
 /// connection or a time-out, the relaunch's `interrupted` stamp, a Claude plan
 /// limit) rather than a standing one: Mission Control's `stalled`. Never a
-/// hook-deferred tool halt, whatever its stderr tail says. Mirrors TS
-/// `isTransientHalt` (runStatus.ts); `src/lib/transientHalt.fixtures.json`
-/// pins the two. Word boundaries are ASCII, as in JavaScript.
+/// hook-deferred tool halt or a compaction thrash, whatever its stderr tail
+/// says. Mirrors TS `isTransientHalt` (runStatus.ts);
+/// `src/lib/transientHalt.fixtures.json` pins the two. Word boundaries are
+/// ASCII, as in JavaScript.
 pub fn is_transient_halt(error: Option<&str>) -> bool {
-    use crate::orchestrator::cli_runner::{is_deferred_tool_unavailable, is_plan_limit, is_tool_deferred};
+    use crate::orchestrator::cli_runner::{
+        is_compaction_thrash, is_deferred_tool_unavailable, is_plan_limit, is_tool_deferred,
+    };
     static TRANSIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?-u:\b)rate[\s_-]?limit",
@@ -104,7 +107,7 @@ pub fn is_transient_halt(error: Option<&str>) -> bool {
     let Some(error) = error.filter(|e| !e.is_empty()) else {
         return false;
     };
-    if is_tool_deferred(error) || is_deferred_tool_unavailable(error) {
+    if is_tool_deferred(error) || is_deferred_tool_unavailable(error) || is_compaction_thrash(error) {
         return false;
     }
     if is_plan_limit(error) {

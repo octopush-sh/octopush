@@ -1,6 +1,40 @@
 import { describe, it, expect } from "vitest";
-import { haltCause, isDeferredToolUnavailable } from "./stageHalt";
+import { haltCause, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "./stageHalt";
 import { isTransientHalt } from "./runStatus";
+
+describe("compaction thrash (#1455)", () => {
+  const named =
+    "Claude Code kept compacting: its fixed context (CLAUDE.md, packages/api/CLAUDE.md, ~/.claude/CLAUDE.md, …) leaves too little room.\n(halt: compaction_thrash)\nfile: CLAUDE.md\nfile: packages/api/CLAUDE.md\nfile: ~/.claude/CLAUDE.md\nfile: .claude/rules/testing.md\n— stderr —\nfile: not-a-file.md";
+  const oldCli =
+    "Claude Code kept compacting: its fixed context leaves too little room. Claude Code before 2.1.335 doesn't name the files; update it to see which ones.\n(halt: compaction_thrash)";
+
+  it("names the files on its line and asks to trim them, then resume", () => {
+    expect(isCompactionThrash(named)).toBe(true);
+    expect(thrashFiles(named)).toEqual(["CLAUDE.md", "packages/api/CLAUDE.md", "~/.claude/CLAUDE.md", ".claude/rules/testing.md"]);
+    const c = haltCause(named, 25);
+    expect(c.title).toBe("Claude Code kept compacting: its fixed context (CLAUDE.md, packages/api/CLAUDE.md, ~/.claude/CLAUDE.md, …) leaves too little room");
+    expect(c.remedy).toBe(
+      "A retry or a bigger model carries the same context and would compact the same way, so the run waits for you. Trim the files it names, or move detail the stage rarely needs out of them, then resume.",
+    );
+    // Resume is the way on, not a fresh attempt.
+    expect(c.preferRerun).toBeUndefined();
+  });
+
+  it("says an older Claude Code names no files and recommends 2.1.335", () => {
+    expect(thrashFiles(oldCli)).toEqual([]);
+    const c = haltCause(oldCli, 25);
+    expect(c.title).toBe("Claude Code kept compacting: its fixed context leaves too little room");
+    expect(c.remedy).toBe(
+      "A retry or a bigger model carries the same context and would compact the same way, so the run waits for you. Claude Code before 2.1.335 doesn't name the files; update it to see which ones. Trim the instruction files, MCP servers and skills every request carries, then resume.",
+    );
+  });
+
+  it("is never a transient wait, and other errors are not thrashes", () => {
+    expect(isTransientHalt(`${named}\nrequest timed out`)).toBe(false);
+    expect(isCompactionThrash("Autocompact is thrashing")).toBe(false);
+    expect(thrashFiles("file: CLAUDE.md")).toEqual([]);
+  });
+});
 
 describe("haltCause", () => {
   it("names a Claude Code release to skip on a gateway max_tokens failure", () => {

@@ -1060,13 +1060,18 @@ pub fn plan_window_name(kind: &str) -> String {
 /// and [`PLAN_LIMIT_MARKER`], its spend and session kept for Resume, and
 /// `cli.plan_limit` set so the drive parks it. A result that only *looks*
 /// finished (the CLI's own limit notice as the reply) is a stop too. A
-/// budget stop, a deferred tool and an unsaved session keep their own cause.
+/// budget stop, a deferred tool, an unsaved session and a compaction thrash
+/// keep their own cause.
 pub(crate) fn apply_plan_limit(mut outcome: StageOutcome, watch: &PlanLimitWatch) -> StageOutcome {
     let Some(limit) = watch.limit().cloned() else {
         return outcome;
     };
     let own_cause = outcome.error.as_deref().is_some_and(|e| {
-        is_budget_stop(e) || is_tool_deferred(e) || is_deferred_tool_unavailable(e) || is_session_not_saved(e)
+        is_budget_stop(e)
+            || is_tool_deferred(e)
+            || is_deferred_tool_unavailable(e)
+            || is_session_not_saved(e)
+            || is_compaction_thrash(e)
     });
     if own_cause {
         return outcome;
@@ -1573,6 +1578,113 @@ pub fn is_deferred_tool_unavailable(error: &str) -> bool {
     error.contains(&terminal_reason_marker(DEFERRED_TOOL_UNAVAILABLE))
 }
 
+/// The marker line [`parse_cli_result`] puts in the error of a stage Claude
+/// Code gave up on because its auto-compaction kept thrashing (#1455): the
+/// fixed context every request carries (instruction files, MCP tool schemas,
+/// skills) left too little room, so it compacted over and over. The files it
+/// named follow, one `file: <path>` line each.
+pub const COMPACTION_THRASH: &str = "(halt: compaction_thrash)";
+
+/// The first Claude Code whose "Autocompact is thrashing" error names the
+/// instruction files (changelog 2.1.335).
+pub const CLAUDE_THRASH_NAMES_FILES: &str = "2.1.335";
+
+/// The most named files a thrash halt keeps, and how many its first line shows.
+const THRASH_FILES_MAX: usize = 12;
+const THRASH_FILES_IN_LINE: usize = 3;
+
+/// True when a stage error is a compaction thrash ([`COMPACTION_THRASH`]):
+/// the drive must not escalate it — a bigger model carries the same context
+/// and thrashes again. Its session is kept for a Resume once the files are
+/// trimmed.
+pub fn is_compaction_thrash(error: &str) -> bool {
+    error.contains(COMPACTION_THRASH)
+}
+
+/// Where Claude Code's thrashing error starts in `text` (any casing, with or
+/// without the hyphen in "auto-compact"), to its end. `None` without one.
+fn thrash_message(text: &str) -> Option<&str> {
+    static THRASH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)auto-?compact(?:ion)? is thrashing").expect("thrash pattern")
+    });
+    THRASH.find(text).map(|m| &text[m.start()..])
+}
+
+/// The thrashing error in a result: its `result` text, else an `errors`
+/// entry, else stderr. `None` when none of them holds one.
+fn thrash_source<'a>(result: &'a str, errors: Option<&'a Value>, stderr: &'a str) -> Option<&'a str> {
+    let errors = errors.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    std::iter::once(result).chain(errors).chain(std::iter::once(stderr)).find_map(thrash_message)
+}
+
+/// The instruction files a thrashing error names: every `.md` path in its
+/// first 2,000 characters, in order, each once, at most [`THRASH_FILES_MAX`].
+/// Only the paths are kept, never anything else the message says. A path
+/// with a space is cut at it; a URL is not a file. Pure.
+pub(crate) fn thrash_files(message: &str) -> Vec<String> {
+    static PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)[\w@.~+/\\-]*\w\.md\b").expect("instruction file pattern")
+    });
+    let head: String = message.chars().take(2000).collect();
+    let mut files: Vec<String> = Vec::new();
+    for m in PATH.find_iter(&head) {
+        let path = m.as_str();
+        // `https://host/a.md` matches from its `//`.
+        if path.starts_with("//") || files.iter().any(|f| f == path) {
+            continue;
+        }
+        files.push(path.chars().take(200).collect());
+        if files.len() == THRASH_FILES_MAX {
+            break;
+        }
+    }
+    files
+}
+
+/// The first line of a thrash halt — the sentence the verdict and the run
+/// journal show — naming up to [`THRASH_FILES_IN_LINE`] files, `…` for more.
+pub(crate) fn compaction_thrash_line(files: &[String]) -> String {
+    if files.is_empty() {
+        return "Claude Code kept compacting: its fixed context leaves too little room.".to_string();
+    }
+    let mut named = files.iter().take(THRASH_FILES_IN_LINE).cloned().collect::<Vec<_>>();
+    if files.len() > THRASH_FILES_IN_LINE {
+        named.push("…".to_string());
+    }
+    format!("Claude Code kept compacting: its fixed context ({}) leaves too little room.", named.join(", "))
+}
+
+/// The files a thrash halt's error names (its `file: ` lines), in order.
+pub fn compaction_thrash_files(error: &str) -> Vec<String> {
+    error
+        .lines()
+        .skip_while(|l| *l != COMPACTION_THRASH)
+        .skip(1)
+        .map_while(|l| l.strip_prefix("file: "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a thrash halt says when Claude Code named no files and is older than
+/// [`CLAUDE_THRASH_NAMES_FILES`] (appended to its first line).
+pub const THRASH_OLD_CLI_NOTE: &str = "Claude Code before 2.1.335 doesn't name the files; update it to see which ones.";
+
+/// A thrash halt with no named files, on a `cli_version` older than
+/// [`CLAUDE_THRASH_NAMES_FILES`]: its first line says so and recommends the
+/// update. Any other outcome (and an unknown version) is unchanged.
+pub(crate) fn with_thrash_version_note(mut outcome: StageOutcome, cli_version: Option<&str>) -> StageOutcome {
+    let old = cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, CLAUDE_THRASH_NAMES_FILES));
+    let Some(error) = outcome.error.as_deref().filter(|e| old && is_compaction_thrash(e)) else {
+        return outcome;
+    };
+    if !compaction_thrash_files(error).is_empty() || error.contains(THRASH_OLD_CLI_NOTE) {
+        return outcome;
+    }
+    let (first, rest) = error.split_once('\n').unwrap_or((error, ""));
+    outcome.error = Some(format!("{first} {THRASH_OLD_CLI_NOTE}\n{rest}"));
+    outcome
+}
+
 /// How a deferred tool is named in a halt: `mcp__‹server›__‹tool›` reads
 /// `‹tool› (MCP server ‹server›)`. Any other name — a built-in tool, or one
 /// whose server or tool part itself holds `__`, which can't be split safely —
@@ -1902,6 +2014,47 @@ fn outcome_of_result(
         };
     }
 
+    // Claude Code gave up because auto-compaction kept thrashing (#1455): the
+    // fixed context left too little room. Its own halt, not a generic
+    // failure: the session is kept for a Resume once the files are trimmed,
+    // and the drive never escalates it ([`is_compaction_thrash`]). A budget
+    // or max-turns stop keeps its own cause.
+    let failed = parsed.is_error || !exit_success || bad_subtype.is_some();
+    let own_stop = matches!(bad_subtype, Some(BUDGET_STOP_SUBTYPE) | Some("error_max_turns"));
+    if let Some(message) =
+        thrash_source(&parsed.result, parsed.errors.as_ref(), stderr_text).filter(|_| failed && !own_stop)
+    {
+        let files = thrash_files(message);
+        let mut error = format!("{}\n{COMPACTION_THRASH}", compaction_thrash_line(&files));
+        for f in &files {
+            error.push_str(&format!("\nfile: {f}"));
+        }
+        let tail = stderr_tail(stderr_text, 10);
+        let error = if tail.is_empty() { error } else { format!("{error}\n— stderr —\n{tail}") };
+        return StageOutcome {
+            cli: Default::default(),
+            peer_spend: Vec::new(),
+            artifact: StageArtifact {
+                kind: ArtifactKind::Note,
+                text: String::new(),
+                payload: None,
+                refs_worktree: false,
+            },
+            input_tokens: parsed.usage.input_tokens,
+            output_tokens: parsed.usage.output_tokens,
+            cache_read_tokens: parsed.usage.cache_read_input_tokens,
+            cache_creation_tokens: parsed.usage.cache_creation_input_tokens,
+            cost_usd: parsed.total_cost_usd,
+            status: StageStatus::Failed,
+            tool_calls: vec![],
+            error: Some(error),
+            verdict: None,
+            session_id: parsed.session_id.clone(),
+            blocked: None,
+            blocked_transcript: None,
+        };
+    }
+
     // The CLI finished the work and reported success, then exited non-zero:
     // since 2.1.317 that means it could not save its session (full disk or
     // quota). Fail with that cause, not the agent's own summary, and keep the
@@ -1949,7 +2102,6 @@ fn outcome_of_result(
     // to resume. Never a budget stop or a max-turns stop, nor a session that
     // ran turns: those keep their own handling below.
     let ran_turns = parsed.num_turns.is_some_and(|n| n > 0);
-    let own_stop = matches!(bad_subtype, Some(BUDGET_STOP_SUBTYPE) | Some("error_max_turns"));
     if (parsed.is_error || !exit_success) && !ran_turns && !own_stop {
         if let Some(line) =
             refused_setting(parsed.errors.as_ref(), stderr_text, parsed.startup_failure_reason.as_deref())
@@ -5020,6 +5172,8 @@ impl CliRunner {
                             &stage.agent_model,
                             cli_version.as_ref().and_then(|v| v.version.as_deref()),
                         );
+                        let outcome =
+                            with_thrash_version_note(outcome, cli_version.as_ref().and_then(|v| v.version.as_deref()));
                         let (refused, decisive) = {
                             let w = sandbox_watch.lock();
                             (w.refused(), w.decisive())

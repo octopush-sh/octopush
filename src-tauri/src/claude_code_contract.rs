@@ -561,6 +561,69 @@ fn stream_json_refused_settings_name_the_setting() {
     assert!(!is_settings_refused(outcome.error.as_deref().unwrap_or_default()), "[{fx}]");
 }
 
+const THRASH_REL: &str = "stream-json/autocompact-thrashing.jsonl";
+
+/// A thrash result line (synthetic, see the 2.1.335 README) through
+/// `parse_cli_result` at exit 1, then the version note of `cli_version`.
+fn thrash_outcome(version: &str, cli_version: &str) -> (String, Value, crate::orchestrator::types::StageOutcome) {
+    let rec = synthesized(version);
+    let fx = rec.label(THRASH_REL);
+    let events = rec.jsonl(THRASH_REL);
+    let r = result_event(&fx, &events).clone();
+    for f in ["subtype", "is_error", "result", "session_id", "total_cost_usd"] {
+        require(&fx, &r, f);
+    }
+    let outcome = parse_cli_result(&serde_json::to_string(&r).unwrap(), false, ArtifactKind::Diff, "")
+        .unwrap_or_else(|e| panic!("[{fx}] parse_cli_result rejected the result event: {e}"));
+    let outcome = crate::orchestrator::cli_runner::with_thrash_version_note(outcome, Some(cli_version));
+    (fx, r, outcome)
+}
+
+#[test]
+fn stream_json_autocompact_thrashing_names_the_files_and_keeps_the_session() {
+    use crate::orchestrator::cli_runner::{
+        compaction_thrash_files, is_budget_stop, is_compaction_thrash, is_session_not_saved, THRASH_OLD_CLI_NOTE,
+    };
+    // Claude Code 2.1.335 names the instruction files in its thrashing error.
+    let (fx, r, outcome) = thrash_outcome("2.1.335", "2.1.335");
+    assert!(require_str(&fx, &r, "result").starts_with("Autocompact is thrashing"), "[{fx}]");
+    assert_eq!(outcome.status, StageStatus::Failed, "[{fx}]");
+    let err = outcome.error.as_deref().unwrap_or_default();
+    assert!(is_compaction_thrash(err) && !is_session_not_saved(err) && !is_budget_stop(err), "[{fx}] {err}");
+    assert_eq!(
+        err.lines().next().unwrap(),
+        "Claude Code kept compacting: its fixed context (CLAUDE.md, packages/api/CLAUDE.md, ~/.claude/CLAUDE.md, …) \
+         leaves too little room.",
+        "[{fx}] {err}"
+    );
+    assert_eq!(
+        compaction_thrash_files(err),
+        ["CLAUDE.md", "packages/api/CLAUDE.md", "~/.claude/CLAUDE.md", ".claude/rules/testing.md"],
+        "[{fx}] {err}"
+    );
+    assert!(!err.contains("Shorten those files"), "[{fx}] only the paths are kept: {err}");
+    assert!(!err.contains(THRASH_OLD_CLI_NOTE), "[{fx}] {err}");
+    assert_eq!(outcome.session_id.as_deref(), Some(require_str(&fx, &r, "session_id")), "[{fx}] Resume needs the session");
+    assert!(outcome.artifact.text.is_empty(), "[{fx}]");
+    assert!((outcome.cost_usd - 1.2841).abs() < 1e-9, "[{fx}] the spend stays on the meter");
+
+    // Before 2.1.335 the message names no files: the line says so and
+    // recommends the update.
+    let (fx, _, outcome) = thrash_outcome("2.1.334", "2.1.334");
+    let err = outcome.error.as_deref().unwrap_or_default();
+    assert!(is_compaction_thrash(err), "[{fx}] {err}");
+    assert!(compaction_thrash_files(err).is_empty(), "[{fx}] {err}");
+    assert_eq!(
+        err.lines().next().unwrap(),
+        format!("Claude Code kept compacting: its fixed context leaves too little room. {THRASH_OLD_CLI_NOTE}"),
+        "[{fx}] {err}"
+    );
+    // The same message on a CLI that should have named files (or an unknown
+    // one) gets no update note.
+    let (fx, _, outcome) = thrash_outcome("2.1.334", "2.1.336");
+    assert!(!outcome.error.as_deref().unwrap_or_default().contains(THRASH_OLD_CLI_NOTE), "[{fx}]");
+}
+
 const SKILL_SHELL_OFF_VERSION: &str = "2.1.332";
 const SKILL_SHELL_OFF_REL: &str = "stream-json/skill-shell-disabled.jsonl";
 /// Claude Code's OpenTelemetry logs export, as OTLP/HTTP JSON (#1304).
