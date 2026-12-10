@@ -4678,10 +4678,10 @@ mod tests {
     fn the_hosts_start_commands_behind_the_barrier() {
         let agentic = include_str!("orchestrator/agentic.rs");
         assert!(agentic.contains("let ships_nothing = gate.is_some_and(|g| g.ships_nothing());"));
-        assert!(agentic.contains("check.as_ref(), ships_nothing);"));
+        assert!(agentic.contains("check.as_ref(), ships_nothing, &env);"));
         let engine = include_str!("chat_engine.rs");
         assert!(engine.contains("match crate::ship_barrier::Barrier::for_workspace(workspace_path) {"));
-        assert!(engine.contains("run_command_kept(workspace_path, input, sandbox_roots, cancel, ships_nothing);"));
+        assert!(engine.contains("run_command_kept(workspace_path, input, sandbox_roots, cancel, ships_nothing, env);"));
         let cli = include_str!("orchestrator/cli_runner.rs");
         assert!(cli.contains("let barrier = if ctx.ships_nothing {"));
         assert!(cli.contains("barrier.as_ref().map(|b| (b, path_env.as_str())),"));

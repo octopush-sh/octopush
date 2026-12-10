@@ -2,7 +2,7 @@
 //! (`build_llm_tools`, `execute_tool`) but, unlike `chat_engine::send_agentic`,
 //! it persists nothing and emits no events — it just runs and returns a result.
 
-use crate::chat_engine::{build_llm_tools, execute_tool_checked};
+use crate::chat_engine::{build_llm_tools, execute_tool_with_env};
 use crate::error::{AppResult, ProviderErrorKind};
 use crate::orchestrator::types::{BlockedAsk, BlockedQuestion, ToolCallLog};
 use crate::providers::{
@@ -799,7 +799,7 @@ pub trait ToolGate: Send + Sync {
     /// A First build's stage tools (#1318): when `Some`, every workspace
     /// tool call this gate lets through runs on them (confined reads,
     /// writes and edits, commands under the proven profile) instead of
-    /// `execute_tool_checked`, and the loop journals what the boundary
+    /// `execute_tool_with_env`, and the loop journals what the boundary
     /// refused.
     fn first_build(&self) -> Option<std::sync::Arc<crate::orchestrator::first_build::StageTools>> {
         None
@@ -852,7 +852,7 @@ pub async fn run_agentic_loop(
     run_agentic_loop_billed(
         provider, api_base, api_key, client, model, system, initial_messages, workspace_path,
         max_iterations, cancel, emitter, allowed_tools, effort, sandbox_roots, verdict_tool,
-        spend_limit, peers, gate, external,
+        spend_limit, peers, gate, external, &[],
     )
     .await
     .map_err(|f| f.error)
@@ -906,6 +906,9 @@ pub async fn run_agentic_loop_billed(
     // Optional caller-owned tools (see [`ExternalTools`]) — offered as given,
     // outside the workspace allowlist, executed by the caller.
     external: Option<&dyn ExternalTools>,
+    // Variables every `run_command` starts with: a crew stage's workspace
+    // port block (#1303). Empty for everyone else.
+    command_env: &[(String, String)],
 ) -> Result<AgenticResult, Box<LoopFailure>> {
     let mut tools = build_llm_tools();
     if let Some(allowed) = allowed_tools {
@@ -1294,6 +1297,7 @@ pub async fn run_agentic_loop_billed(
                 // the process barrier (#1238).
                 let ships_nothing = gate.is_some_and(|g| g.ships_nothing());
                 let seen = std::sync::Arc::clone(&file_seen);
+                let env = command_env.to_vec();
                 tokio::task::spawn_blocking(move || {
                     if let Some(tools) = &first_build {
                         let done = tools.execute(&wp, &name, &input, &cancel_flag, &seen);
@@ -1305,7 +1309,7 @@ pub async fn run_agentic_loop_billed(
                         return (refusal, false, None);
                     }
                     let (result, ok) =
-                        execute_tool_checked(&wp, &name, &input, roots.as_deref(), Some(&cancel_flag), check.as_ref(), ships_nothing);
+                        execute_tool_with_env(&wp, &name, &input, roots.as_deref(), Some(&cancel_flag), check.as_ref(), ships_nothing, &env);
                     crate::file_seen::note(&seen, &wp, &name, &input, ok);
                     (result, ok, None)
                 })

@@ -75,6 +75,12 @@ pub struct StageContext {
     /// boundary proof of this drive segment. An API stage runs every
     /// workspace tool call through them (`first_build::FirstBuildGate`).
     pub first_build: Option<Arc<crate::orchestrator::first_build::StageTools>>,
+    /// The run's workspace's port block (#1303), read (or allocated) from the
+    /// DB when the stage starts; the block is stored, so a resumed stage gets
+    /// the same one. A CLI stage's process and an API stage's `run_command`
+    /// get `OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT` and `CONDUCTOR_PORT`, and
+    /// the stage's prompt names the range. `None` runs without them.
+    pub ports: Option<crate::workspace_ports::PortBlock>,
 }
 
 /// An API stage's MCP servers, resolved in the app process: the registry
@@ -422,6 +428,8 @@ impl AgentRunner for ApiRunner {
         // literal `/slug` the agent would have to guess at — resolved here, at
         // the moment this role actually runs.
         system.push_str(&crate::skills::skill_prompt_section(&ctx.skills));
+        // The workspace's ports (#1303), which its `run_command` gets.
+        system.push_str(&crate::workspace_ports::prompt_section(ctx.ports));
         // Its tool results come marked untrusted, as Talk's do (#1147). Last,
         // after the repo's conventions and skills, which are repo content.
         system.push_str(crate::chat_history::UNTRUSTED_OUTPUT_NOTE);
@@ -535,6 +543,7 @@ impl AgentRunner for ApiRunner {
             &ctx.peers,
             gate,
             mcp_tools.as_ref().map(|t| t as &dyn crate::orchestrator::agentic::ExternalTools),
+            &ctx.ports.map(|b| b.env()).unwrap_or_default(),
         )
         .await;
 

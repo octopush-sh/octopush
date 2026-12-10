@@ -3861,6 +3861,14 @@ pub(crate) fn apply_stage_env(
     }
 }
 
+/// The workspace's port block (#1303) as a stage's CLI process gets it, fresh
+/// or `--resume`d: `OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT` and
+/// `CONDUCTOR_PORT`, a value the login shell already exports kept
+/// (`PortBlock::env_over`). Empty without a block.
+pub(crate) fn stage_port_env(ports: Option<crate::workspace_ports::PortBlock>) -> Vec<(String, String)> {
+    ports.map(|b| b.env_over(login_shell_env())).unwrap_or_default()
+}
+
 /// A variable as the stage's CLI process sees it: the login-shell env, which
 /// the spawn sets over the app's own, else the app's. Also the best the app
 /// can say for a Run terminal's Claude Code, whose shell reads the same
@@ -4321,6 +4329,7 @@ impl CliRunner {
         // not that, so the body is inlined here rather than hoping the CLI
         // reads the token out of the brief.
         system.push_str(&crate::skills::skill_prompt_section(&ctx.skills));
+        system.push_str(&crate::workspace_ports::prompt_section(ctx.ports));
         let read_only = stage_is_read_only(stage);
         // The MODEL selects the CLI dialect (B6): claude-* → Claude Code,
         // OpenAI-family ids → Codex CLI. See `dialect_for_model`.
@@ -4552,6 +4561,11 @@ impl CliRunner {
             .args(&exec_args)
             .current_dir(&ctx.workspace_path);
         for (k, v) in login_shell_env() {
+            command.env(k, v);
+        }
+        // The workspace's port block (#1303), so a dev server or e2e run the
+        // stage starts doesn't fight another crew's.
+        for (k, v) in stage_port_env(ctx.ports) {
             command.env(k, v);
         }
         // Sandboxed, or a Codex writer in its own sandbox: redirect build-tool

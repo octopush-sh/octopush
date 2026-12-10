@@ -3253,7 +3253,7 @@ pub(crate) async fn run_confined(
     ships_nothing: bool,
 ) -> (String, bool) {
     let (wp, input, flag) = (workspace.to_path_buf(), input.clone(), std::sync::Arc::clone(cancel));
-    tokio::task::spawn_blocking(move || run_command_kept(&wp, &input, roots.as_deref(), Some(&flag), ships_nothing))
+    tokio::task::spawn_blocking(move || run_command_kept(&wp, &input, roots.as_deref(), Some(&flag), ships_nothing, &[]))
         .await
         .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), false))
 }
@@ -3514,13 +3514,16 @@ pub(crate) fn execute_tool(
 /// seatbelt, fail-closed; `cancel` kills its process group. In a mission
 /// that `ships_nothing` it starts behind the process barrier
 /// (`ship_barrier::Barrier::apply`: the PATH shims first, the push rewrite,
-/// the token scrub), fail-closed too.
+/// the token scrub), fail-closed too. `env` is set on the command's process
+/// (a crew stage's workspace ports, #1303); the command's own assignments
+/// still win.
 fn run_command_kept(
     workspace_path: &Path,
     input: &serde_json::Value,
     sandbox_roots: Option<&[String]>,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ships_nothing: bool,
+    env: &[(String, String)],
 ) -> (String, bool) {
     let cmd = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
     // Only Talk's director keeps a command running (#1160): every loop that
@@ -3564,6 +3567,7 @@ fn run_command_kept(
     };
     // Git uses a bare repository only when named (#1231).
     command.envs(crate::talk_shell::git_hardening_env());
+    command.envs(env.iter().cloned());
     if ships_nothing {
         // After the hardening, whose `GIT_CONFIG_*` entries the barrier's
         // follow.
@@ -3607,11 +3611,27 @@ pub(crate) fn execute_tool_checked(
     check: Option<&crate::talk_guard::WriteCheck>,
     ships_nothing: bool,
 ) -> (String, bool) {
+    execute_tool_with_env(workspace_path, name, input, sandbox_roots, cancel, check, ships_nothing, &[])
+}
+
+/// [`execute_tool_checked`] with variables a `run_command` starts with: a
+/// crew stage's workspace ports (#1303).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_tool_with_env(
+    workspace_path: &Path,
+    name: &str,
+    input: &serde_json::Value,
+    sandbox_roots: Option<&[String]>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    check: Option<&crate::talk_guard::WriteCheck>,
+    ships_nothing: bool,
+    env: &[(String, String)],
+) -> (String, bool) {
     match name {
         // Sub-agents and stages read the head and tail; Talk keeps the
         // whole output for recall (`run_command_kept`).
         "run_command" => {
-            let (out, ok) = run_command_kept(workspace_path, input, sandbox_roots, cancel, ships_nothing);
+            let (out, ok) = run_command_kept(workspace_path, input, sandbox_roots, cancel, ships_nothing, env);
             (crate::chat_history::command_excerpt(&out, crate::chat_history::COMMAND_SHOWN_BYTES, !ok, ""), ok)
         }
         "read_file" => {
@@ -8194,19 +8214,33 @@ mod continuation_tests {
         let path = crate::orchestrator::cli_runner::resolved_cli_path();
         let probe = serde_json::json!({ "command": "printf '%s|%s|%s' \"$PATH\" \"$GIT_CONFIG_COUNT\" \"${GIT_ASKPASS-unset}\"" });
         let hardening = crate::talk_shell::git_hardening_env()[0].1.clone();
-        let (out, ok) = run_command_kept(ws.path(), &probe, None, None, false);
+        let (out, ok) = run_command_kept(ws.path(), &probe, None, None, false, &[]);
         assert!(ok && out == format!("{path}|{hardening}|{}", std::env::var("GIT_ASKPASS").unwrap_or_else(|_| "unset".into())), "{out}");
         let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
-        let (out, ok) = run_command_kept(ws.path(), &probe, None, None, true);
+        let (out, ok) = run_command_kept(ws.path(), &probe, None, None, true, &[]);
         let fields: Vec<&str> = out.split('|').collect();
         assert!(ok && fields[0] == barrier.path(&path), "{out}");
         assert!(fields[1].parse::<usize>().unwrap() > hardening.parse::<usize>().unwrap(), "{out}");
         assert_eq!(fields[2], barrier.askpass().display().to_string(), "{out}");
         let push = serde_json::json!({ "command": "git push origin main" });
-        let (out, ok) = run_command_kept(ws.path(), &push, None, None, true);
+        let (out, ok) = run_command_kept(ws.path(), &push, None, None, true, &[]);
         assert!(!ok && out.contains("Octopush refused `git`"), "{out}");
-        let (out, _) = run_command_kept(ws.path(), &push, None, None, false);
+        let (out, _) = run_command_kept(ws.path(), &push, None, None, false, &[]);
         assert!(!out.contains("Octopush refused"), "a Build or Fix mission's push isn't the barrier's: {out}");
+    }
+
+    /// A crew stage's `run_command` starts with its workspace's ports
+    /// (#1303), and a port the command sets itself still wins.
+    #[test]
+    fn a_stage_command_gets_the_workspace_ports() {
+        let ws = tempfile::tempdir().unwrap();
+        let env = crate::workspace_ports::PortBlock::new(40040).env();
+        let probe = serde_json::json!({ "command": "printf '%s|%s|%s' \"$OCTOPUSH_PORT\" \"$OCTOPUSH_PORT_COUNT\" \"$CONDUCTOR_PORT\"" });
+        let (out, ok) = execute_tool_with_env(ws.path(), "run_command", &probe, None, None, None, false, &env);
+        assert!(ok && out.contains("40040|10|40040"), "{out}");
+        let own = serde_json::json!({ "command": "OCTOPUSH_PORT=3000; printf '%s' \"$OCTOPUSH_PORT\"" });
+        let (out, ok) = run_command_kept(ws.path(), &own, None, None, false, &env);
+        assert!(ok && out.starts_with("3000"), "{out}");
     }
 
     #[test]
@@ -8215,7 +8249,7 @@ mod continuation_tests {
         // A real capture over 4 MB keeps its last line with room to spare.
         let ws = tempfile::tempdir().unwrap();
         let input = serde_json::json!({"command": "head -c 4500000 /dev/zero | tr '\\0' x; echo; echo 'error: LAST LINE'; exit 3"});
-        let (out, ok) = run_command_kept(ws.path(), &input, None, None, false);
+        let (out, ok) = run_command_kept(ws.path(), &input, None, None, false, &[]);
         assert!(!ok && out.len() <= COMMAND_CAPTURE_BYTES + 100, "{}", out.len());
         assert!(out.ends_with("error: LAST LINE\n"), "{:?}", &out[out.len().saturating_sub(80)..]);
         // The shared shell's capture, its exit code and the isolated-shell
