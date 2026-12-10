@@ -10,6 +10,7 @@ import {
   EMPTY_RUN_LAYOUT,
   MAX_SLOTS,
   assign,
+  backToGrid,
   besideAction,
   besideReplaces,
   besideSlot,
@@ -19,6 +20,9 @@ import {
   prune,
   pruneTalk,
   seatTalk,
+  settleSolo,
+  show,
+  shownId,
   toggleTalk,
   useTerminalLayoutStore,
   type RunLayout,
@@ -199,8 +203,9 @@ export function moveSession(ids: readonly string[], id: string, overId: string):
 
 interface TerminalsStore {
   terminalsByWs: Record<string, TerminalState[]>;
-  /** The focused Run slot's session, derived from `terminalLayoutStore`.
-   *  Written only by `updateLayout`. */
+  /** The Run session on screen with the focus: the one shown on its own,
+   *  else the focused slot's. Derived from `terminalLayoutStore`; written only
+   *  by `updateLayout`. */
   activeByWs: Record<string, string | null>;
   /** Setup-script runs by terminal id (src/lib/setupRun.ts). Live state: after
    *  a restart the replayed exit marker restores it, without a toast. */
@@ -212,10 +217,12 @@ interface TerminalsStore {
 
   // Actions
   loadTerminals: (workspaceId: string) => Promise<void>;
-  /** Create a session. It goes in the focused pane, or in the slot
-   *  `targetSlot` picks from the layout once the session exists (so a layout
-   *  that changed meanwhile is respected; `slots.length` appends a new slot).
-   *  A slot that can't take it (e.g. -1) leaves it unseated. */
+  /** Create a session. It is shown as a click on its tab would show it
+   *  (`show`: on its own while the grid has two or more panes, in the one pane
+   *  otherwise), or put in the slot `targetSlot` picks from the layout once
+   *  the session exists (so a layout that changed meanwhile is respected;
+   *  `slots.length` appends a new slot). A slot that can't take it (e.g. -1)
+   *  leaves it unseated. */
   createTerminal: (
     workspaceId: string,
     label?: string,
@@ -227,8 +234,15 @@ interface TerminalsStore {
    *  puts the old order back and says so. */
   reorderTerminals: (workspaceId: string, ids: string[]) => Promise<void>;
   deleteTerminal: (workspaceId: string, id: string) => Promise<void>;
-  /** Focus `id`'s pane if it is on screen; otherwise put it in the focused pane. */
+  /** Show `id` (`show`): focus its pane when it is in the grid; otherwise
+   *  show it on its own over the grid, or in the one pane there is. Never
+   *  replaces a session the user placed in the grid. */
   setActive: (workspaceId: string, id: string | null) => void;
+  /** End a solo view: the grid comes back, focused where it was. */
+  backToGrid: (workspaceId: string) => void;
+  /** Put `id` in slot `slot` (Show in pane…), replacing the session there,
+   *  which keeps running, and focus it. The grid comes back on screen. */
+  showInPane: (workspaceId: string, id: string, slot: number) => void;
   /** The one path that changes Run's layout; derives `activeByWs` from it. */
   updateLayout: (workspaceId: string, fn: (layout: RunLayout) => RunLayout) => void;
   /** What Open beside does now: open the pairing switcher (`"pair"`), leave
@@ -463,7 +477,7 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
       };
     });
     get().updateLayout(workspaceId, (layout) =>
-      assign(layout, targetSlot ? targetSlot(layout) : layout.focused, newTerminal.id),
+      targetSlot ? assign(layout, targetSlot(layout), newTerminal.id) : show(layout, newTerminal.id),
     );
 
     return newTerminal;
@@ -545,11 +559,14 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
     });
     useTerminalLayoutStore.getState().forget(workspaceId, id);
 
-    // A shown session's slot goes exactly as leaving it would, and a focused
-    // one hands focus to the next pane. With no pane left showing a session
-    // (it was alone, or beside only an empty seat), one pane takes a
-    // neighbour — the one after, else the one before — never one on screen.
+    // The session shown on its own goes back to the grid, focused where it
+    // was. A shown session's slot goes exactly as leaving it would, and a
+    // focused one hands focus to the next pane. With no pane left showing a
+    // session (it was alone, or beside only an empty seat), the session shown
+    // on its own takes the one pane (`settleSolo`), else a neighbour does —
+    // the one after, else the one before — never one on screen.
     get().updateLayout(workspaceId, (layout) => {
+      if (layout.solo === id) return backToGrid(layout);
       const slot = layout.slots.indexOf(id);
       if (slot === -1) return layout;
       const left = leave(layout, slot);
@@ -561,13 +578,19 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
     });
   },
 
-  setActive: (workspaceId, id) =>
-    get().updateLayout(workspaceId, (layout) => assign(layout, layout.focused, id)),
+  setActive: (workspaceId, id) => get().updateLayout(workspaceId, (layout) => show(layout, id)),
+
+  backToGrid: (workspaceId) => get().updateLayout(workspaceId, backToGrid),
+
+  showInPane: (workspaceId, id, slot) =>
+    get().updateLayout(workspaceId, (layout) =>
+      slot >= 0 && slot < layout.slots.length ? assign(layout, slot, id) : layout,
+    ),
 
   updateLayout: (workspaceId, fn) => {
-    const next = fn(runOf(workspaceId));
+    const next = settleSolo(fn(runOf(workspaceId)));
     useTerminalLayoutStore.getState().commitRun(workspaceId, next);
-    const id = focusedId(next);
+    const id = shownId(next);
     const byWs = get().activeByWs;
     if (workspaceId in byWs && byWs[workspaceId] === id) return;
     set((s) => ({ activeByWs: { ...s.activeByWs, [workspaceId]: id } }));
@@ -782,10 +805,11 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
         [id]: { workspaceId, status: "running", exitCode: null },
       },
     }));
-    // Never replaces a session on screen: with more than one pane open it
-    // starts unseated, and its tab marks it as usual.
+    // Never replaces a session on screen: with more than one pane open, or a
+    // session shown on its own, it starts unseated, and its tab marks it as
+    // usual.
     get().updateLayout(workspaceId, (layout) =>
-      layout.slots.length > 1 ? layout : assign(layout, layout.focused, id),
+      layout.slots.length > 1 || layout.solo !== undefined ? layout : assign(layout, layout.focused, id),
     );
   },
 

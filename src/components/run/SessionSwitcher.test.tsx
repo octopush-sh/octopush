@@ -149,7 +149,7 @@ describe("SessionSwitcher — pairing", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("says a pick replaces the focused pane when there is no room left", () => {
+  it("says which pane and session a pick replaces when there is no room left", () => {
     seed(FIVE);
     show(["a", "b", "c"], 0);
     const { unmount } = render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
@@ -160,10 +160,27 @@ describe("SessionSwitcher — pairing", () => {
     show(["a", "b", "c", "d"], 0);
     render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
     expect(screen.getByTestId("session-switcher-replaces").textContent).toBe(
-      "Replaces the session in the focused pane",
+      "Replaces Label a in the top-left pane",
     );
     fireEvent.click(screen.getByTestId("session-switcher-row-e"));
     expect(slots()).toEqual(["e", "b", "c", "d"]);
+  });
+
+  it("names the focused pane of the grid while a session is shown on its own", () => {
+    seed([...FIVE, { id: "f", label: "Label f" }]);
+    show(["a", "b", "c", "d"], 3);
+    act(() => useTerminalsStore.getState().setActive(WS, "e"));
+    expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBe("e");
+    render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
+    // The pane it replaces is hidden behind the solo view: it is named.
+    expect(screen.getByTestId("session-switcher-replaces").textContent).toBe(
+      "Replaces Label d in the bottom-right pane",
+    );
+    // The session shown on its own is not in the grid: it can be placed.
+    expect(screen.getByTestId("session-switcher-row-e")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("session-switcher-row-f"));
+    expect(slots()).toEqual(["a", "b", "c", "f"]);
+    expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBeUndefined();
   });
 
   it("opens a new session straight into the empty seat", async () => {
@@ -226,7 +243,7 @@ describe("SessionSwitcher — pairing", () => {
 
     show(["a", "b", "c", "d"], 0);
     render(<SessionSwitcher workspaceId={WS} onClose={() => {}} />);
-    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Replace");
+    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Replace top-left");
     // The header line stays a pairing-mode thing.
     expect(screen.queryByTestId("session-switcher-replaces")).toBeNull();
     const input = screen.getByTestId("session-switcher-input");

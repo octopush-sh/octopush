@@ -23,6 +23,11 @@ export interface RunLayout {
   ratios: number[];
   /** Index of the focused slot. */
   focused: number;
+  /** A session shown on its own, outside the grid (`show`): the slots stay
+   *  exactly as the user composed them, to come back to. Transient view
+   *  state, never persisted, so a relaunch restores the grid. Absent while
+   *  the grid is on screen. Never a session of `slots`. */
+  solo?: string;
 }
 
 export const EMPTY_RUN_LAYOUT: RunLayout = {
@@ -42,26 +47,60 @@ export function focusedId(layout: RunLayout): string | null {
   return layout.slots[layout.focused] ?? null;
 }
 
+/** The session on screen that has the focus: the one shown on its own, else
+ *  the focused slot's. What `activeByWs` holds. */
+export function shownId(layout: RunLayout): string | null {
+  return layout.solo ?? focusedId(layout);
+}
+
+/** The sessions on screen now: the one shown on its own, else the grid's. */
+export function onScreen(layout: RunLayout): readonly (string | null)[] {
+  return layout.solo !== undefined ? [layout.solo] : layout.slots;
+}
+
+/** The grid back on screen, focused where it was: ends a solo view. */
+export function backToGrid(layout: RunLayout): RunLayout {
+  if (layout.solo === undefined) return layout;
+  const { solo: _solo, ...grid } = layout;
+  return grid;
+}
+
+/**
+ * Keeps a solo view honest after the slots change: it ends once its session
+ * is in the grid, and when no slot shows a session any more (the grid's last
+ * one went), the solo session takes the one pane rather than leave Run blank.
+ */
+export function settleSolo(layout: RunLayout): RunLayout {
+  const solo = layout.solo;
+  if (solo === undefined) return layout;
+  if (layout.slots.includes(solo)) return backToGrid(layout);
+  if (layout.slots.every((s) => s === null)) return withSlots(backToGrid(layout), [solo], 0);
+  return layout;
+}
+
 /** A layout with `slots`, keeping the dividers when the count didn't change. */
 function withSlots(layout: RunLayout, slots: (string | null)[], focused: number): RunLayout {
   const ratios = slots.length === layout.slots.length ? layout.ratios : evenRatios(slots.length);
-  return { ...layout, slots, ratios, focused: clampIndex(focused, slots.length) };
+  return settleSolo({ ...layout, slots, ratios, focused: clampIndex(focused, slots.length) });
 }
 
 function clampIndex(i: number, length: number): number {
   return Math.max(0, Math.min(length - 1, i));
 }
 
-/** Focus a slot. Focus never moves a session between slots. */
+/** Focus a slot. Focus never moves a session between slots. Focusing a pane
+ *  of the grid brings the grid back if a session was shown on its own. */
 export function focus(layout: RunLayout, slot: number): RunLayout {
-  const focused = clampIndex(slot, layout.slots.length);
-  return focused === layout.focused ? layout : { ...layout, focused };
+  const grid = backToGrid(layout);
+  const focused = clampIndex(slot, grid.slots.length);
+  return focused === grid.focused ? grid : { ...grid, focused };
 }
 
 /**
  * Put `id` in `slot` and focus it. `slot === slots.length` appends a new slot
  * (up to four). A session already on screen is only focused where it is: a
- * session is in at most one slot.
+ * session is in at most one slot. Placing a session is a change to the grid,
+ * so the grid comes back on screen; a slot that can't take it changes nothing.
  */
 export function assign(layout: RunLayout, slot: number, id: string | null): RunLayout {
   if (id !== null) {
@@ -70,12 +109,34 @@ export function assign(layout: RunLayout, slot: number, id: string | null): RunL
   }
   if (slot === layout.slots.length) {
     if (slot >= MAX_SLOTS) return layout;
-    return withSlots(layout, [...layout.slots, id], slot);
+    return withSlots(backToGrid(layout), [...layout.slots, id], slot);
   }
   if (slot < 0 || slot > layout.slots.length) return layout;
   const slots = layout.slots.slice();
   slots[slot] = id;
-  return withSlots(layout, slots, slot);
+  return withSlots(backToGrid(layout), slots, slot);
+}
+
+/**
+ * Show `id`: a click on its tab, `⌘⌥N`, the switcher's `⏎`, `⌘⌥←/→`, a new
+ * session. The grid is a layout the user composed, so this never changes it:
+ *
+ *  - a session in the grid: its pane takes the focus (and the grid comes
+ *    back if another session was shown on its own);
+ *  - while a session is shown on its own, another one off the grid takes
+ *    its place there;
+ *  - with one pane, it shows in that pane, as it always did;
+ *  - with the focus on an empty seat, it takes the seat: nothing is replaced;
+ *  - otherwise it is shown on its own, over the grid, which keeps its slots,
+ *    dividers and focus to come back to (`backToGrid`).
+ */
+export function show(layout: RunLayout, id: string | null): RunLayout {
+  if (id === null) return assign(layout, layout.focused, null);
+  const at = layout.slots.indexOf(id);
+  if (at !== -1) return focus(layout, at);
+  if (layout.solo !== undefined) return layout.solo === id ? layout : { ...layout, solo: id };
+  if (layout.slots.length === 1 || layout.slots[layout.focused] === null) return assign(layout, layout.focused, id);
+  return { ...layout, solo: id };
 }
 
 /** True when Open beside has no seat and no room left (`max` panes, none
@@ -111,13 +172,14 @@ export function besideAction(
 /**
  * Open beside: `id` goes in the first empty seat, else a new slot at the end;
  * with `max` panes and no empty seat it replaces the focused pane. `null` adds
- * an empty seat (at most one, never past `max`) and keeps focus.
+ * an empty seat (at most one, never past `max`) and keeps focus. It changes
+ * the grid, so the grid comes back on screen.
  */
 export function openBeside(layout: RunLayout, id: string | null, max = MAX_SLOTS): RunLayout {
   const seat = layout.slots.indexOf(null);
   if (id === null) {
     if (seat !== -1 || layout.slots.length >= max) return layout;
-    return withSlots(layout, [...layout.slots, null], layout.focused);
+    return withSlots(backToGrid(layout), [...layout.slots, null], layout.focused);
   }
   if (layout.slots.includes(id)) return assign(layout, layout.slots.indexOf(id), id);
   return assign(layout, besideSlot(layout, max), id);
@@ -246,14 +308,23 @@ export function setPaneCount(
 }
 
 /** A pick from the layout button: the pane count, and for the two-pane
- *  layouts the orientation the user asked for (an override, as before). */
+ *  layouts the orientation the user asked for (an override, as before).
+ *  It lays out the grid, so a solo view ends: *One pane* keeps the session
+ *  on screen (the one shown on its own), and a larger grid takes it first
+ *  for a new pane. */
 export function choosePaneLayout(
   layout: RunLayout,
   choice: PaneLayout,
   order: readonly string[],
   max = MAX_SLOTS,
 ): RunLayout {
-  const sized = setPaneCount(layout, PANE_LAYOUT_COUNT[choice], order, max);
+  let base = layout;
+  if (layout.solo !== undefined) {
+    const solo = layout.solo;
+    base = PANE_LAYOUT_COUNT[choice] === 1 ? withSlots(backToGrid(layout), [solo], 0) : backToGrid(layout);
+    order = [solo, ...order.filter((id) => id !== solo)];
+  }
+  const sized = setPaneCount(base, PANE_LAYOUT_COUNT[choice], order, max);
   if (choice === "two-side") return setOrientation(sized, "side");
   if (choice === "two-stacked") return setOrientation(sized, "stacked");
   return sized;
@@ -299,6 +370,21 @@ export function resolveOrientation(layout: RunLayout, width: number, cellWidth: 
  *  count on screen now: what the layout button shows and checks. */
 export function splitOrientation(layout: RunLayout, width: number, cellWidth: number): "side" | "stacked" {
   return resolveOrientation({ ...layout, slots: [null, null] }, width, cellWidth);
+}
+
+const SLOT_NAMES: Record<2 | 3, Record<"side" | "stacked", readonly string[]>> = {
+  2: { side: ["left", "right"], stacked: ["top", "bottom"] },
+  3: { side: ["left", "top-right", "bottom-right"], stacked: ["top", "bottom-left", "bottom-right"] },
+};
+const FOUR_SLOT_NAMES = ["top-left", "top-right", "bottom-left", "bottom-right"] as const;
+
+/** Where slot `slot` sits among `count` panes, in words ("top-right"), as
+ *  `paneGrid` lays them out; null for a lone pane or a slot that isn't one. */
+export function slotName(count: number, orientation: "side" | "stacked", slot: number): string | null {
+  if (slot < 0 || slot >= count) return null;
+  if (count === 4) return FOUR_SLOT_NAMES[slot];
+  if (count === 2 || count === 3) return SLOT_NAMES[count][orientation][slot];
+  return null;
 }
 
 /** A slot's place in `paneGrid`: 1-based grid lines, `[start, end]`. */
@@ -348,9 +434,10 @@ export function paneGrid(
   };
 }
 
-/** Drop every slot whose session no longer exists, exactly as leaving it. */
+/** Drop every slot whose session no longer exists, exactly as leaving it,
+ *  and a solo view whose session went. */
 export function prune(layout: RunLayout, exists: (id: string) => boolean): RunLayout {
-  let next = layout;
+  let next = layout.solo !== undefined && !exists(layout.solo) ? backToGrid(layout) : layout;
   for (let i = next.slots.length - 1; i >= 0; i--) {
     const id = next.slots[i];
     if (id !== null && !exists(id)) next = leave(next, i);
@@ -563,13 +650,13 @@ export const useTerminalLayoutStore = create<TerminalLayoutStore>((set, get) => 
   getMru: (workspaceId) => get().mruByWs[workspaceId] ?? EMPTY_MRU,
 
   recentNotShown: (workspaceId, exists) => {
-    const shown = get().getRun(workspaceId).slots;
+    const shown = onScreen(get().getRun(workspaceId));
     return get().getMru(workspaceId).find((id) => exists(id) && !shown.includes(id)) ?? null;
   },
 
   commitRun: (workspaceId, layout) =>
     set((s) => {
-      const id = focusedId(layout);
+      const id = shownId(layout);
       const mru = s.mruByWs[workspaceId] ?? EMPTY_MRU;
       const nextMru = id === null ? mru : touchMru(mru, id);
       if (s.runByWs[workspaceId] === layout && nextMru === mru) return s;
@@ -610,8 +697,10 @@ export const useTerminalLayoutStore = create<TerminalLayoutStore>((set, get) => 
 }));
 
 // Every layout change is written through: a restart reopens the same panes.
+// A solo view is not: it is how the grid is being looked at, not the grid.
 useTerminalLayoutStore.subscribe((s, prev) => {
   if (s.runByWs !== prev.runByWs || s.talkByWs !== prev.talkByWs) {
-    saveLayouts({ run: s.runByWs, talk: s.talkByWs });
+    const run = Object.fromEntries(Object.entries(s.runByWs).map(([ws, l]) => [ws, backToGrid(l)]));
+    saveLayouts({ run, talk: s.talkByWs });
   }
 });

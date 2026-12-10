@@ -1288,8 +1288,8 @@ and the caption's `⋯` held the actions far from the name. Now:
 
 - **The tab is the session's one home.** Its role icon, its name, a status
   dot and a chevron; its state in words and its `⌘⌥N` in the tab's `title`;
-  rename on double-click or `F2`; its menu (Rename, Open beside, Swap with…,
-  Leave the view, Close session) from the chevron, a right-click, `⇧F10` or
+  rename on double-click or `F2`; its menu (Rename, Open beside, Show in pane…,
+  Swap with…, Leave the view, Close session) from the chevron, a right-click, `⇧F10` or
   the context-menu key; a middle-click closes it. A fact with two homes
   drifts.
 - **One `+`.** The strip's `+` (*New session*) is the only one; Run has no
@@ -1380,7 +1380,36 @@ The rules, reusable wherever a set of live things needs a compact switcher:
 - **The layout button shows the layout.** Its glyph is the panes on screen
   (`PaneLayoutIcon`: one frame and its dividers, a single family for one to
   four panes). Pane count and orientation are chosen there, not in a
-  session's menu: they belong to the view, not to a session.
+  session's menu: they belong to the view, not to a session. While a
+  session is shown on its own, it shows the grid, which is what it edits.
+- **The grid stays put** (owner report, 2026-12-10). The grid is a layout
+  the user composed, and it changes only when the user changes it: a click,
+  `⌘⌥N`, the switcher or `+` never puts a session in place of one the user
+  placed. A session off the grid is **shown on its own** instead: the card's
+  whole body, with the grid kept behind it (its slots unmounted, its tracks
+  where they were, so coming back is the panes fading in where they were).
+  Replacing a pane's session is always named: ⌥-click with four panes full,
+  or a session menu's *Show in pane…*, opens a `MenuSurface` that lists the
+  slots as mini-maps with the session each shows.
+- **The solo strip** (`SoloStrip`, `RunPanes.tsx`): the pattern for a view
+  that stands in for a layout the user will want back. A 28px line at the
+  top of the pane, on the terminal ground over a `hairline-soft` line,
+  exactly where a pane label sits, entering with `.octo-rise-in`: what the
+  view is (*Shown on its own*, sans 12.5/500 ivory), what waits
+  (*· your 4 panes wait in the grid*, mute, truncating first), and one ghost
+  `sm` button back (**Back to the grid**, the grid's own `PaneLayoutIcon`
+  as its glyph, `⌘[` as its key, since `⌘[` is the Mac's Back). No brass:
+  nothing here is live or begins; no focus line: there is one pane.
+- **The slot glyph** says where a thing sits in a layout: `PaneLayoutIcon`
+  with `slot`, the layout's frame and dividers with that slot's cell filled
+  (`currentColor`, 2 units inside its lines, at the cell `paneGrid` gives
+  the slot at even splits, so glyph and panes always agree). 11px after a
+  session tab's dot, in the tab's ink, while the grid has two or more panes;
+  13px on a row of the Show in pane picker. Its place is reserved on every
+  named tab while there is a grid (`SLOT_PX`), so a session entering or
+  leaving the grid never moves a tab, and its words (*· top-right pane*,
+  `slotName`) are in the tab's `title` and accessible name, and in an icon
+  tab's instant label, which has no room for the glyph.
 - **Narrow, it sheds whole atoms, down to a floor** (E2). The names shed
   first (the focused one last); then the tabs fold from the left into one
   `N sessions` button that opens `⌘⌥K`; narrower still that button is a list

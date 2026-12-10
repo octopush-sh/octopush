@@ -32,6 +32,7 @@ function press(p: Press) {
 
 function ctx(over: Partial<ShortcutContext> & { modeNow?: WorkspaceMode } = {}): ShortcutContext {
   const { modeNow = "talk", ...rest } = over;
+  const active = rest.activeTerminalId ?? (() => "t1");
   return {
     mode: () => modeNow,
     workspaceIds: ["w1", "w2"],
@@ -58,9 +59,13 @@ function ctx(over: Partial<ShortcutContext> & { modeNow?: WorkspaceMode } = {}):
     toggleTalkSeat: vi.fn(() => true),
     terminalIds: () => ["t1", "t2", "t3"],
     shownTerminalIds: () => ["t1"],
-    activeTerminalId: () => "t1",
+    activeTerminalId: active,
+    // The grid's focused pane holds the active session unless a test shows
+    // one on its own.
+    paneTerminalId: active,
     setActiveTerminal: vi.fn(),
     stepPaneFocus: vi.fn(),
+    backToGrid: vi.fn(() => false),
     ...rest,
   };
 }
@@ -424,6 +429,34 @@ describe("handleShortcut", () => {
       handleShortcut(e1, one);
       expect(one.stepPaneFocus).not.toHaveBeenCalled();
       expect(e1.preventDefault).not.toHaveBeenCalled();
+    });
+
+    it("⌘[ / ⌘] go back to the grid while a session is shown on its own", () => {
+      for (const key of ["[", "]"]) {
+        const c = ctx({ modeNow: "run", shownTerminalIds: () => ["t1", "t2"], backToGrid: vi.fn(() => true) });
+        const e = press({ key, code: key === "[" ? "BracketLeft" : "BracketRight" });
+        handleShortcut(e, c);
+        expect(c.backToGrid).toHaveBeenCalledTimes(1);
+        // Back to the pane that had the focus: no step on top of it.
+        expect(c.stepPaneFocus).not.toHaveBeenCalled();
+        expect(e.preventDefault).toHaveBeenCalled();
+      }
+    });
+
+    it("⌘⌥←/→ from a session shown on its own cycle back round to the grid's focused pane", () => {
+      // Grid: t1 (focused) and t2; t3 and t4 off the grid; t3 shown on its own.
+      const c = ctx({
+        modeNow: "run",
+        terminalIds: () => ["t1", "t2", "t3", "t4"],
+        shownTerminalIds: () => ["t1", "t2"],
+        activeTerminalId: () => "t3",
+        paneTerminalId: () => "t1",
+      });
+      handleShortcut(press({ key: "ArrowRight", alt: true }), c);
+      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t4");
+      // Back: the focused pane's session, never t2, which another pane holds.
+      handleShortcut(press({ key: "ArrowLeft", alt: true }), c);
+      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t1");
     });
 
     it("⌘⌥←/→ leave the key alone with fewer than two sessions", () => {

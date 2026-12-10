@@ -1185,11 +1185,127 @@ describe("the single setActive path", () => {
     expect(useTerminalsStore.getState().getActiveId(ws)).toBe("b");
   });
 
-  it("setActive puts a session not on screen in the focused pane", () => {
+  it("setActive shows a session off the grid on its own, and the grid keeps its slots", () => {
     seed(["a", "b", "c"], ["a", "b"], 1);
     useTerminalsStore.getState().setActive(ws, "c");
-    expect(run().slots).toEqual(["a", "c"]);
+    expect(run().slots).toEqual(["a", "b"]);
+    expect(run().focused).toBe(1);
+    expect(run().solo).toBe("c");
     expect(useTerminalsStore.getState().getActiveId(ws)).toBe("c");
+  });
+
+  it("with one pane, setActive puts the session in it, as before", () => {
+    seed(["a", "b"], ["a"]);
+    useTerminalsStore.getState().setActive(ws, "b");
+    expect(run().slots).toEqual(["b"]);
+    expect(run().solo).toBeUndefined();
+    expect(useTerminalsStore.getState().getActiveId(ws)).toBe("b");
+  });
+
+  describe("the grid stays put", () => {
+    const grid4 = ["a", "b", "c", "d"];
+    const all = ["a", "b", "c", "d", "e", "f"];
+
+    it("a session off a four-pane grid is shown on its own; the slots don't change", () => {
+      seed(all, grid4, 2);
+      const before = run();
+      useTerminalsStore.getState().setActive(ws, "e");
+      expect(run().slots).toEqual(grid4);
+      expect(run().ratios).toBe(before.ratios);
+      expect(run().focused).toBe(2);
+      expect(run().solo).toBe("e");
+      // From solo, another one off the grid changes only the solo view.
+      useTerminalsStore.getState().setActive(ws, "f");
+      expect(run().slots).toEqual(grid4);
+      expect(run().solo).toBe("f");
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("f");
+    });
+
+    it("a session of the grid, picked from solo, brings the grid back with its pane focused", () => {
+      seed(all, grid4, 2);
+      useTerminalsStore.getState().setActive(ws, "e");
+      useTerminalsStore.getState().setActive(ws, "b");
+      expect(run().solo).toBeUndefined();
+      expect(run().slots).toEqual(grid4);
+      expect(run().focused).toBe(1);
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("b");
+    });
+
+    it("Back to the grid restores the pane that had the focus", () => {
+      seed(all, grid4, 3);
+      useTerminalsStore.getState().setActive(ws, "e");
+      useTerminalsStore.getState().backToGrid(ws);
+      expect(run().solo).toBeUndefined();
+      expect(run().slots).toEqual(grid4);
+      expect(run().focused).toBe(3);
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("d");
+    });
+
+    it("+ from the grid opens the new session on its own", async () => {
+      seed(all, grid4, 0);
+      mockIpc.createTerminal.mockResolvedValueOnce(makeRecord(ws, "Terminal 7", 6));
+      const t = await useTerminalsStore.getState().createTerminal(ws);
+      expect(run().slots).toEqual(grid4);
+      expect(run().solo).toBe(t.id);
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe(t.id);
+    });
+
+    it("closing the solo session returns to the grid, focused where it was", async () => {
+      seed(all, grid4, 1);
+      useTerminalsStore.getState().setActive(ws, "e");
+      mockIpc.deleteTerminal.mockResolvedValueOnce(undefined);
+      await useTerminalsStore.getState().deleteTerminal(ws, "e");
+      expect(run().solo).toBeUndefined();
+      expect(run().slots).toEqual(grid4);
+      expect(run().focused).toBe(1);
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("b");
+    });
+
+    it("closing a session of the grid while another is shown on its own keeps the solo view", async () => {
+      seed(all, grid4, 1);
+      useTerminalsStore.getState().setActive(ws, "e");
+      mockIpc.deleteTerminal.mockResolvedValueOnce(undefined);
+      await useTerminalsStore.getState().deleteTerminal(ws, "a");
+      expect(run().slots).toEqual(["b", "c", "d"]);
+      expect(run().solo).toBe("e");
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("e");
+    });
+
+    it("Show in pane puts the session in exactly that slot; the one it replaces keeps running", () => {
+      seed(all, grid4, 0);
+      useTerminalsStore.getState().setActive(ws, "e");
+      useTerminalsStore.getState().showInPane(ws, "e", 2);
+      expect(run().slots).toEqual(["a", "b", "e", "d"]);
+      expect(run().focused).toBe(2);
+      expect(run().solo).toBeUndefined();
+      expect(useTerminalsStore.getState().getTerminals(ws).map((t) => t.id)).toContain("c");
+      expect(mockIpc.deleteTerminal).not.toHaveBeenCalled();
+      // A slot that isn't one changes nothing.
+      const before = run();
+      useTerminalsStore.getState().showInPane(ws, "f", 7);
+      expect(run()).toBe(before);
+    });
+
+    it("a setup terminal never replaces the session shown on its own", () => {
+      seed(["a", "b", "c"], ["a"], 0);
+      useTerminalsStore.getState().updateLayout(ws, (l) => ({ ...l, solo: "b" }));
+      useTerminalsStore.getState().trackSetup(ws, "setup");
+      expect(run().slots).toEqual(["a"]);
+      expect(run().solo).toBe("b");
+    });
+
+    it("a reload drops a solo view whose session is gone and keeps the grid", async () => {
+      seed(["a", "b", "c"], ["a", "b"], 1);
+      useTerminalsStore.getState().setActive(ws, "c");
+      mockIpc.listTerminals.mockResolvedValueOnce([
+        { id: "a", workspaceId: ws, label: "a", position: 0, createdAt: 0 },
+        { id: "b", workspaceId: ws, label: "b", position: 1, createdAt: 0 },
+      ]);
+      await useTerminalsStore.getState().loadTerminals(ws);
+      expect(run().solo).toBeUndefined();
+      expect(run().slots).toEqual(["a", "b"]);
+      expect(useTerminalsStore.getState().getActiveId(ws)).toBe("b");
+    });
   });
 
   it("tracks the most recently used sessions", () => {

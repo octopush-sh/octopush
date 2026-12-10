@@ -31,6 +31,7 @@ const {
   MAX_CELLS,
   NAMED_FRAME_PX,
   CHEVRON_PX,
+  SLOT_PX,
   TAB_HOVER_MIX,
   LINE_FLOOR_PX,
   LINE_LAST_PX,
@@ -466,13 +467,42 @@ describe("SessionTabs — the ⌥ peek", () => {
 });
 
 describe("SessionTabs — click, ⌥-click and the one +", () => {
-  it("click shows an off-screen session in the focused pane", () => {
+  it("click shows a session off the grid on its own, and the grid keeps its slots", () => {
     seed([{ id: "a", label: "a" }, { id: "b", label: "b" }, { id: "c", label: "c" }], ["a", "b"], 1);
     renderTabs();
     fireEvent.click(tab("c"));
-    expect(run().slots).toEqual(["a", "c"]);
+    expect(run().slots).toEqual(["a", "b"]);
     expect(run().focused).toBe(1);
+    expect(run().solo).toBe("c");
     expect(useTerminalsStore.getState().getActiveId(WS)).toBe("c");
+    // On screen now: the solo session alone. The grid's sessions keep their
+    // slot glyph, but not aria-current: they are in the grid, not on screen.
+    expect(tab("c")).toHaveAttribute("aria-current", "true");
+    expect(tab("c")).toHaveAttribute("aria-selected", "true");
+    expect(tab("a")).not.toHaveAttribute("aria-current");
+    expect(tab("b")).not.toHaveAttribute("aria-current");
+    expect(tab("b")).toHaveAttribute("aria-selected", "false");
+    expect(tab("a").getAttribute("aria-label")).toContain("· left pane");
+    expect(underline("c")).toHaveAttribute("data-focus", "true");
+    expect(underline("b")).toHaveAttribute("data-focus", "false");
+    // A click on a session of the grid brings the grid back, its pane focused.
+    fireEvent.click(tab("a"));
+    expect(run().solo).toBeUndefined();
+    expect(run().slots).toEqual(["a", "b"]);
+    expect(run().focused).toBe(0);
+    expect(tab("a")).toHaveAttribute("aria-current", "true");
+    expect(tab("b")).toHaveAttribute("aria-current", "true");
+  });
+
+  it("click with one pane shows the session in it, as it always did", () => {
+    seed([{ id: "a", label: "a" }, { id: "b", label: "b" }], ["a"]);
+    renderTabs();
+    fireEvent.click(tab("b"));
+    expect(run().slots).toEqual(["b"]);
+    expect(run().solo).toBeUndefined();
+    // One pane: no slot glyph, nothing about a pane in the names.
+    expect(screen.queryByTestId("session-slot-a")).toBeNull();
+    expect(tab("a").getAttribute("aria-label")).not.toContain("pane");
   });
 
   it("click on a session already on screen only focuses its pane", () => {
@@ -483,7 +513,7 @@ describe("SessionTabs — click, ⌥-click and the one +", () => {
     expect(run().focused).toBe(0);
   });
 
-  it("⌥-click opens the session beside, up to four panes, then replaces the focused one", () => {
+  it("⌥-click opens the session beside up to four panes, then asks which pane it takes", () => {
     seed(many(6), ["s1"]);
     renderTabs();
     fireEvent.click(tab("s2"), { altKey: true });
@@ -492,10 +522,46 @@ describe("SessionTabs — click, ⌥-click and the one +", () => {
     fireEvent.click(tab("s3"), { altKey: true });
     fireEvent.click(tab("s4"), { altKey: true });
     expect(run().slots).toEqual(["s1", "s2", "s3", "s4"]);
-    // No room left: it takes the focused pane, and no session is closed.
+    expect(run().focused).toBe(3);
+    // No room left: nothing is replaced until a pane is named.
     fireEvent.click(tab("s5"), { altKey: true });
-    expect(run().slots).toEqual(["s1", "s2", "s3", "s5"]);
+    expect(run().slots).toEqual(["s1", "s2", "s3", "s4"]);
+    const picker = screen.getByRole("menu", { name: "Show in pane" });
+    expect(picker.className).toContain("octo-menu-enter");
+    expect(within(picker).getAllByRole("menuitem").map((r) => r.textContent)).toEqual([
+      "Session 1top-left",
+      "Session 2top-right",
+      "Session 3bottom-left",
+      "Session 4bottom-right",
+    ]);
+    // Each row's mini-map fills its own slot.
+    [0, 1, 2, 3].forEach((i) =>
+      expect(screen.getByTestId(`pane-picker-slot-${i}`).querySelector("svg")).toHaveAttribute("data-slot", String(i)),
+    );
+    expect(screen.getByTestId("pane-picker-slot-1")).toHaveAttribute(
+      "title",
+      "Show Session 5 in the top-right pane · Session 2 keeps running",
+    );
+    // The pick replaces exactly that slot, and the replaced session runs on.
+    fireEvent.click(screen.getByTestId("pane-picker-slot-1"));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(run().slots).toEqual(["s1", "s5", "s3", "s4"]);
+    expect(run().focused).toBe(1);
     expect(useTerminalsStore.getState().getTerminals(WS)).toHaveLength(6);
+    expect(mockIpc.deleteTerminal).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(tab("s5"));
+  });
+
+  it("⌥Enter with four panes full opens the same picker; Escape changes nothing", () => {
+    seed(many(5), ["s1", "s2", "s3", "s4"], 2);
+    renderTabs();
+    fireEvent.keyDown(tab("s5"), { key: "Enter", altKey: true });
+    expect(screen.getByRole("menu", { name: "Show in pane" })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(run().slots).toEqual(["s1", "s2", "s3", "s4"]);
+    expect(run().focused).toBe(2);
+    expect(document.activeElement).toBe(tab("s5"));
   });
 
   it("opens a new session from its one +, titled New session", async () => {
@@ -517,6 +583,92 @@ describe("SessionTabs — click, ⌥-click and the one +", () => {
     });
     expect(mockIpc.createTerminal).toHaveBeenCalledWith(WS, "Terminal 2");
     expect(useTerminalsStore.getState().getActiveId(WS)).toBe("n");
+  });
+});
+
+describe("SessionTabs — where each session lives (the slot glyph)", () => {
+  it("marks each session of the grid with its slot, in a glyph and in words", () => {
+    seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+    renderTabs();
+    const names = ["top-left", "top-right", "bottom-left", "bottom-right"];
+    names.forEach((name, i) => {
+      const id = `s${i + 1}`;
+      const glyph = screen.getByTestId(`session-slot-${id}`);
+      expect(glyph).toHaveAttribute("aria-hidden", "true");
+      expect(glyph).toHaveAttribute("data-slot", name);
+      const svg = glyph.querySelector("svg");
+      expect(svg).toHaveAttribute("data-layout", "four");
+      expect(svg).toHaveAttribute("data-slot", String(i));
+      expect(svg?.querySelector("rect[data-fill]")).not.toBeNull();
+      expect(tab(id)).toHaveAttribute("title", `Session ${i + 1} · shell at the prompt · ${name} pane · ⌘⌥${i + 1}`);
+      expect(tab(id)).toHaveAttribute("aria-label", `Session ${i + 1} — shell at the prompt · ${name} pane · ⌘⌥${i + 1}`);
+    });
+    // A session off the grid keeps the glyph's place, empty, and no pane in its name.
+    const off = screen.getByTestId("session-slot-s5");
+    expect(off.querySelector("svg")).toBeNull();
+    expect(off).not.toHaveAttribute("data-slot");
+    expect(off.className).toContain("w-[11px]");
+    expect(tab("s5").getAttribute("aria-label")).not.toContain("pane");
+    expect(screen.getByTestId("session-slot-s1")).toHaveAttribute("data-tour", "run-session-slot");
+  });
+
+  it("names two and three panes by how they sit", () => {
+    seed(many(3), ["s1", "s2"]);
+    act(() => useTerminalLayoutStore.getState().setSplit(WS, "stacked"));
+    const { unmount } = renderTabs();
+    expect(screen.getByTestId("session-slot-s1")).toHaveAttribute("data-slot", "top");
+    expect(screen.getByTestId("session-slot-s2")).toHaveAttribute("data-slot", "bottom");
+    expect(screen.getByTestId("session-slot-s2").querySelector("svg")).toHaveAttribute("data-layout", "two-stacked");
+    unmount();
+
+    seed(many(3), ["s1", "s2", "s3"]);
+    act(() => useTerminalLayoutStore.getState().setSplit(WS, "side"));
+    renderTabs();
+    expect(["s1", "s2", "s3"].map((id) => screen.getByTestId(`session-slot-${id}`).getAttribute("data-slot"))).toEqual([
+      "left",
+      "top-right",
+      "bottom-right",
+    ]);
+  });
+
+  it("an icon tab says its slot in its instant label and its name", () => {
+    iconTrack(3);
+    seed(many(3), ["s1", "s2"]);
+    renderTabs();
+    expect(screen.queryByTestId("session-slot-s2")).toBeNull();
+    expect(tab("s2")).toHaveAttribute("aria-label", "Session 2 — shell at the prompt · right pane · ⌘⌥2");
+    fireEvent.mouseEnter(box("s2"));
+    expect(screen.getByTestId("session-label-slot")).toHaveTextContent("· right pane");
+    fireEvent.mouseLeave(box("s2"));
+  });
+
+  it("keeps the glyph's place on every named tab while the grid has two or more panes", () => {
+    expect(SLOT_PX).toBe(6 + 11);
+    expect(namedCellWidth("dev", true)).toBe(namedCellWidth("dev") + SLOT_PX);
+    expect(namedLineWidth(["ab", "cd"], false, -1, true)).toBe(namedLineWidth(["ab", "cd"]) + 2 * SLOT_PX);
+    expect(namedLineWidth(["ab", "cd"], false, 0, true)).toBe(namedLineWidth(["ab", "cd"], false, 0) + SLOT_PX);
+    // Where every name fits without the glyph's place, the slotted strip
+    // sheds a step down the ladder rather than overflow.
+    const labels = ["alpha", "beta"];
+    const tight = namedLineWidth(labels);
+    expect(planLine(tight, 2, false, labels, 0).named).toBe("all");
+    expect(planLine(tight, 2, false, labels, 0, true).named).toBe("focused");
+  });
+
+  it("never moves a tab as its session enters or leaves the grid", () => {
+    seed(many(4), ["s1", "s2"]);
+    renderTabs();
+    const before = box("s3").className;
+    const slotBefore = screen.getByTestId("session-slot-s3").className;
+    fireEvent.click(tab("s3"), { altKey: true });
+    expect(run().slots).toEqual(["s1", "s2", "s3"]);
+    expect(screen.getByTestId("session-slot-s3").querySelector("svg")).not.toBeNull();
+    // Same box, same place for the glyph: only the glyph inside it changed.
+    expect(screen.getByTestId("session-slot-s3").className).toBe(slotBefore);
+    // Presence (the ground) changes; nothing that sizes or places the tab does.
+    const layoutClasses = (c: string) =>
+      c.split(/\s+/).filter((x) => x && !/^(bg-octo-card|shadow-|hover:)/.test(x)).sort().join(" ");
+    expect(layoutClasses(box("s3").className)).toBe(layoutClasses(before));
   });
 });
 
@@ -680,20 +832,54 @@ describe("SessionTabs — the session menu", () => {
     expect(mockIpc.deleteTerminal).not.toHaveBeenCalled();
   });
 
-  it("with no room left offers Replace in this pane…, which takes that pane's focus first", () => {
+  it("with no room left, a session off the grid offers Show in pane…, and no pane offers to be replaced blind", () => {
     seed(many(5), ["s1", "s2", "s3", "s4"], 0);
     const onOpenBeside = vi.fn();
     renderTabs({ onOpenBeside });
     fireEvent.contextMenu(box("s3"), { clientX: 1, clientY: 1 });
-    expect(screen.queryByRole("menuitem", { name: /Open beside/ })).toBeNull();
-    fireEvent.click(screen.getByRole("menuitem", { name: /Replace in this pane…/ }));
-    expect(onOpenBeside).toHaveBeenCalledTimes(1);
-    expect(run().focused).toBe(2);
+    expect(screen.queryByRole("menuitem", { name: /Open beside|Replace in this pane|Show in pane/ })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
-    // Off screen with no room: a click already shows it in the focused pane,
-    // so its menu doesn't repeat that.
     fireEvent.contextMenu(box("s5"), { clientX: 1, clientY: 1 });
-    expect(menuRows()).toEqual(["Renamedouble-click", "Close sessionmiddle-click"]);
+    expect(menuRows()).toEqual(["Renamedouble-click", "Show in pane…⌥-click", "Close sessionmiddle-click"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Show in pane…/ }));
+    expect(screen.getByRole("menu", { name: "Show in pane" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("pane-picker-slot-3"));
+    expect(run().slots).toEqual(["s1", "s2", "s3", "s5"]);
+    expect(run().focused).toBe(3);
+    expect(onOpenBeside).not.toHaveBeenCalled();
+  });
+
+  it("offers Show in pane… beside Open beside while the grid has room, and puts the pick in that pane", () => {
+    seed(many(3), ["s1", "s2"], 0);
+    renderTabs();
+    fireEvent.click(chevron("s3"));
+    expect(menuRows()).toEqual([
+      "Renamedouble-click",
+      "Open beside⌥-click",
+      "Show in pane…",
+      "Close sessionmiddle-click",
+    ]);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Show in pane…/ }));
+    expect(within(screen.getByRole("menu", { name: "Show in pane" })).getAllByRole("menuitem").map((r) => r.textContent)).toEqual([
+      "Session 1left",
+      "Session 2right",
+    ]);
+    fireEvent.click(screen.getByTestId("pane-picker-slot-0"));
+    expect(run().slots).toEqual(["s3", "s2"]);
+  });
+
+  it("from solo, places the session shown on its own and ends the solo view", () => {
+    seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+    renderTabs();
+    fireEvent.click(tab("s5"));
+    expect(run().solo).toBe("s5");
+    fireEvent.click(chevron("s5"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Show in pane…/ }));
+    fireEvent.click(screen.getByTestId("pane-picker-slot-2"));
+    expect(run().solo).toBeUndefined();
+    expect(run().slots).toEqual(["s1", "s2", "s5", "s4"]);
+    expect(useTerminalsStore.getState().getActiveId(WS)).toBe("s5");
   });
 
   it("offers no Open beside when it could do nothing", () => {

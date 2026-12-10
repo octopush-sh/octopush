@@ -7,12 +7,14 @@ import { CSS } from "@dnd-kit/utilities";
 import { RUN_PANES, moveSession, useTerminalsStore, type TerminalState } from "../../stores/terminalsStore";
 import {
   PANE_LAYOUT_COUNT,
+  besideReplaces,
   choosePaneLayout,
-  focus as focusSlot,
   leaveView,
   maxPaneCount,
+  onScreen,
   paneLayoutOf,
   setOrientation,
+  slotName,
   swap,
   useTerminalLayoutStore,
   type PaneLayout,
@@ -76,6 +78,11 @@ export const CHEVRON_PX = 16 + 4;
 /** A named tab around its name: 8px in, the 13px icon, a 6px gap, the name,
  *  a 6px gap, the 6px status dot, 4px, then the chevron's slot. */
 export const NAMED_FRAME_PX = 8 + 13 + 6 + 6 + 6 + 4 + CHEVRON_PX;
+/** The slot glyph's place in a named tab while the grid has two or more
+ *  panes: a 6px gap and the 11px glyph, after the dot. Every named tab keeps
+ *  it then, its session in the grid or not, so a session entering or leaving
+ *  the grid never moves a tab. */
+export const SLOT_PX = 6 + 11;
 
 /**
  * The sessions that get a tab, in session order. Up to `capacity` all do;
@@ -114,9 +121,12 @@ export interface LinePlan {
 const row = (...atoms: number[]) => atoms.reduce((sum, w) => sum + w, 0) + Math.max(0, atoms.length - 1) * GAP_PX;
 
 /** A tab's width with its session's name: the name truncates past
- *  `NAME_MAX_CH` characters, so a long one costs no more than that. */
-export function namedCellWidth(label: string): number {
-  return Math.ceil(NAMED_FRAME_PX + Math.min([...label].length, NAME_MAX_CH) * NAME_CH_PX);
+ *  `NAME_MAX_CH` characters, so a long one costs no more than that. With
+ *  `slotted` (a grid of two or more panes), its slot glyph's place too. */
+export function namedCellWidth(label: string, slotted = false): number {
+  return Math.ceil(
+    NAMED_FRAME_PX + (slotted ? SLOT_PX : 0) + Math.min([...label].length, NAME_MAX_CH) * NAME_CH_PX,
+  );
 }
 
 /** The strip's width with `cells` icon tabs (and the `+N` tab), beside its
@@ -129,8 +139,13 @@ export function lineWidth(cells: number, hasMore: boolean): number {
  *  `onlyIndex`, a named tab for that one and icon tabs for the rest. A named
  *  tab's width holds its chevron's slot (`NAMED_FRAME_PX`), so nothing it
  *  reveals can push the controls out of the head's clip. */
-export function namedLineWidth(labels: readonly string[], hasMore = false, onlyIndex = -1): number {
-  const tabs = labels.map((l, i) => (onlyIndex === -1 || i === onlyIndex ? namedCellWidth(l) : CELL_PX));
+export function namedLineWidth(
+  labels: readonly string[],
+  hasMore = false,
+  onlyIndex = -1,
+  slotted = false,
+): number {
+  const tabs = labels.map((l, i) => (onlyIndex === -1 || i === onlyIndex ? namedCellWidth(l, slotted) : CELL_PX));
   return row(...tabs, ...(hasMore ? [MORE_PX] : []), CONTROL_PX, ...TAIL_PX);
 }
 
@@ -166,13 +181,19 @@ export function planLine(
   hasMore: boolean,
   labels: readonly string[] = [],
   focusedIndex = -1,
+  slotted = false,
 ): LinePlan {
   const counter = hasMore ? "more" : "none";
   const nameable = labels.length > 0 && labels.length === cells;
-  if (nameable && (available <= 0 || namedLineWidth(labels, hasMore) <= available)) {
+  if (nameable && (available <= 0 || namedLineWidth(labels, hasMore, -1, slotted) <= available)) {
     return { cells: "all", counter, named: "all" };
   }
-  if (nameable && cells > 1 && focusedIndex >= 0 && namedLineWidth(labels, hasMore, focusedIndex) <= available) {
+  if (
+    nameable &&
+    cells > 1 &&
+    focusedIndex >= 0 &&
+    namedLineWidth(labels, hasMore, focusedIndex, slotted) <= available
+  ) {
     return { cells: "all", counter, named: "focused" };
   }
   if (available <= 0 || lineWidth(cells, hasMore) <= available) {
@@ -473,6 +494,10 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   // (`useAnchoredMenu`'s rule, here for one menu shared by every tab).
   const closedBy = useRef<Event | undefined>(undefined);
   const closedByThisPress = useRef(false);
+  /** The Show in pane picker: for which session, and where it opens. */
+  const [placing, setPlacing] = useState<MenuAt | null>(null);
+  const placingIdRef = useRef<string | null>(null);
+  placingIdRef.current = placing?.id ?? null;
   const [rename, setRename] = useState<{ id: string; draft: string } | null>(null);
   const renameOpenedAt = useRef(0);
   /** The tab to give the keyboard back to once a rename ends from the keys. */
@@ -496,7 +521,17 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
     return () => ro.disconnect();
   }, []);
 
-  const shownIds = layout?.slots ?? [focusedId];
+  /** The grid as the user composed it, also while a session is shown on its
+   *  own over it; and the sessions on screen now. */
+  const grid = layout?.slots ?? [focusedId];
+  const shownIds = layout ? onScreen(layout) : grid;
+  /** Two or more panes: every named tab keeps a place for its slot glyph. */
+  const slotted = grid.length > 1;
+  const count = grid.length;
+  const orientation = split ?? (layout?.orientation === "stacked" ? "stacked" : "side");
+  const current = paneLayoutOf(count, orientation);
+  /** Where a session sits in the grid, in words ("top-right"), or null. */
+  const whereOf = (id: string) => (slotted ? slotName(count, orientation, grid.indexOf(id)) : null);
   const ringingId = flag?.kind === "terminal" ? (flag.terminalId ?? null) : null;
   const waitOf = (id: string) => waits[id]?.reason ?? waitingOnScreen[id] ?? null;
   /** Rang while it wasn't the one in focus. */
@@ -507,7 +542,14 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const ids = terminals.map((t) => t.id);
   const all = visibleSessions(ids, focusedId);
   const shownLabels = all.shown.map((id) => terminals.find((t) => t.id === id)?.label ?? "");
-  const plan = planLine(available, all.shown.length, all.more > 0, shownLabels, all.shown.indexOf(focusedId ?? ""));
+  const plan = planLine(
+    available,
+    all.shown.length,
+    all.more > 0,
+    shownLabels,
+    all.shown.indexOf(focusedId ?? ""),
+    slotted,
+  );
   const folded = plan.cells !== "all";
   /** The last rung: the list button is the whole strip. */
   const bare = plan.cells === "none";
@@ -526,16 +568,17 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const stopsOnCounter = stopId === null && plan.counter !== "none";
   const stopsOnNew = stopId === null && !stopsOnCounter;
 
-  const count = layout?.slots.length ?? 1;
-  const orientation = split ?? (layout?.orientation === "stacked" ? "stacked" : "side");
-  const current = paneLayoutOf(count, orientation);
   const reachable = maxPaneCount(terminals.length, RUN_PANES);
   const automatic = (layout?.orientation ?? "auto") === "auto";
 
-  /** Click: focus the session's pane, or show it in the focused one.
-   *  ⌥-click: open it beside (a new pane up to four, then the focused one). */
+  /** Click: show the session (`show`): its pane when it is in the grid,
+   *  else on its own over the grid, or in the one pane there is.
+   *  ⌥-click: open it beside (the empty seat, a new pane up to four); with
+   *  four panes full it asks which pane it takes (Show in pane…), never
+   *  replacing one silently. */
   const activate = (id: string, beside: boolean) => {
-    if (beside) openBeside(workspaceId, id);
+    if (beside && !grid.includes(id) && !!layout && besideReplaces(layout, RUN_PANES)) openPickerAtTab(id);
+    else if (beside) openBeside(workspaceId, id);
     else setActive(workspaceId, id);
   };
 
@@ -614,13 +657,33 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
     run();
   };
 
-  /** The menu under a tab: from the chevron and from the keyboard. */
-  const openMenuAtTab = (id: string) => {
+  /** Where a menu opens under a tab. */
+  const underTab = (id: string): MenuAt => {
     const box = rootRef.current?.querySelector<HTMLElement>(`[data-testid="session-tab-box-${id}"]`);
     const r = box?.getBoundingClientRect();
-    label.dismiss();
-    setMenu({ id, x: r ? r.left : 0, y: r ? r.bottom + 6 : 0 });
+    return { id, x: r ? r.left : 0, y: r ? r.bottom + 6 : 0 };
   };
+
+  /** The menu under a tab: from the chevron and from the keyboard. */
+  const openMenuAtTab = (id: string) => {
+    label.dismiss();
+    setMenu(underTab(id));
+  };
+
+  /** Show in pane…, under a tab (⌥-click with four panes full). */
+  function openPickerAtTab(id: string) {
+    label.dismiss();
+    setMenu(null);
+    setPlacing(underTab(id));
+  }
+
+  /** The picker closing (Escape, a press elsewhere, a pick) gives the
+   *  keyboard back to the session's tab. */
+  const closePicker = useCallback(() => {
+    const id = placingIdRef.current;
+    setPlacing(null);
+    focusTab(id, true);
+  }, [focusTab]);
 
   const startRename = (id: string) => {
     const t = terminals.find((s) => s.id === id);
@@ -652,6 +715,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const cellsKey = cellIds.join("\n");
   useEffect(() => {
     if (menu && !ids.includes(menu.id)) setMenu(null);
+    if (placing && !ids.includes(placing.id)) setPlacing(null);
     if (rename && !cellIds.includes(rename.id)) setRename(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the id lists
   }, [idsKey, cellsKey]);
@@ -676,6 +740,9 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const tipSession = label.tip ? cells.find((t) => t.id === label.tip?.id) : undefined;
   const tipIndex = tipSession ? ids.indexOf(tipSession.id) : -1;
   const menuSession = menu ? terminals.find((t) => t.id === menu.id) : undefined;
+  const placingSession = placing ? terminals.find((t) => t.id === placing.id) : undefined;
+  // The tour points at the first tab that carries a slot glyph.
+  const firstSlottedId = slotted ? (cells.find((t) => isNamed(t.id) && grid.includes(t.id))?.id ?? null) : null;
 
   const counter = (text: string | null, name: string, title: string) => (
     <button
@@ -752,7 +819,9 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
           const tone = toneOf(t);
           const doing = doingOf(t);
           const restored = t.restored ? " · reattached from the previous run" : "";
-          const words = `${doing}${restored}${jump ? ` · ${jump}` : ""}`;
+          const slotIndex = grid.indexOf(t.id);
+          const where = whereOf(t.id);
+          const words = `${doing}${restored}${where ? ` · ${where} pane` : ""}${jump ? ` · ${jump}` : ""}`;
           const ink = shown ? "text-octo-ivory" : "text-octo-mute group-hover/tab:text-octo-ivory";
           // The icon's 13px slot holds the number while ⌥ is held, so a
           // name beside it never shifts.
@@ -923,6 +992,25 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                     </span>
                   )}
                   {(named || tone !== "rest") && dot}
+                  {/* The slot glyph: where the session sits in the grid, a
+                      mini-map of the layout with its slot filled. Its place
+                      is kept on every named tab while the grid has two or
+                      more panes, so a session entering or leaving the grid
+                      never moves a tab. An icon tab has no room: its
+                      instant label and accessible name say it. */}
+                  {named && slotted && (
+                    <span
+                      aria-hidden
+                      data-testid={`session-slot-${t.id}`}
+                      data-slot={where ?? undefined}
+                      data-tour={t.id === firstSlottedId ? tourId("run-session-slot") : undefined}
+                      className="flex w-[11px] shrink-0 items-center justify-center"
+                    >
+                      {slotIndex !== -1 && (
+                        <PaneLayoutIcon layout={current} orientation={orientation} slot={slotIndex} size={11} />
+                      )}
+                    </span>
+                  )}
                 </button>
               )}
 
@@ -1093,7 +1181,9 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
           at={menu}
           session={menuSession}
           workspaceId={workspaceId}
-          slots={layout?.slots ?? [focusedId]}
+          slots={grid}
+          onScreen={shownIds.includes(menuSession.id)}
+          onShowInPane={() => setPlacing({ ...menu })}
           labelOf={(id) => terminals.find((t) => t.id === id)?.label ?? ""}
           asksFirst={closeAsksFirst(menuSession, waitOf(menuSession.id))}
           waits={waitOf(menuSession.id) !== null}
@@ -1106,6 +1196,22 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
             // Closed at once, the tab went with the focus: give it to the
             // strip's tab stop once the tabs have settled.
             requestAnimationFrame(() => focusTab(null));
+          }}
+        />
+      )}
+
+      {placing && placingSession && (
+        <PanePicker
+          at={placing}
+          session={placingSession}
+          slots={grid}
+          layout={current}
+          orientation={orientation}
+          labelOf={(id) => terminals.find((t) => t.id === id)?.label ?? ""}
+          onDismiss={closePicker}
+          onPick={(slot) => {
+            closePicker();
+            useTerminalsStore.getState().showInPane(workspaceId, placingSession.id, slot);
           }}
         />
       )}
@@ -1123,6 +1229,11 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
               {tipSession.label}
             </span>
             <span className="min-w-0 truncate font-mono text-[10px] text-octo-mute">{doingOf(tipSession)}</span>
+            {whereOf(tipSession.id) && (
+              <span data-testid="session-label-slot" className="shrink-0 font-mono text-[10px] text-octo-mute">
+                · {whereOf(tipSession.id)} pane
+              </span>
+            )}
             {tipIndex < 9 && (
               <span className="shrink-0 font-mono text-[10px] text-octo-mute">· ⌘⌥{tipIndex + 1}</span>
             )}
@@ -1140,8 +1251,13 @@ interface SessionMenuProps {
   at: MenuAt;
   session: TerminalState;
   workspaceId: string;
-  /** The panes on screen, in slot order (empty seats are null). */
+  /** The grid's panes, in slot order (empty seats are null), also while a
+   *  session is shown on its own over it. */
   slots: readonly (string | null)[];
+  /** The session is on screen now (in a pane, or shown on its own). */
+  onScreen: boolean;
+  /** Show in pane…: the picker that asks which pane the session takes. */
+  onShowInPane: () => void;
   labelOf: (id: string) => string;
   /** Closing asks first (`closeAsksFirst`): the row carries an ellipsis. */
   asksFirst: boolean;
@@ -1158,16 +1274,20 @@ interface SessionMenuProps {
 /**
  * A session's menu — the "…" menu the line under the tabs carried, now opened
  * from its tab (the chevron, a right-click, ⇧F10 or the context-menu key). It
- * reads the session's place on screen: off screen it offers Open beside (what
- * ⌥-click does); in a pane, Open beside… asks for a session to sit beside it
- * (⌘D's pairing switcher), and in a split view it offers Swap with… and Leave
- * the view. Close is by name, at the foot, sage until pointed at.
+ * reads the session's place: off the grid it offers Open beside (what ⌥-click
+ * does, while there is room) and, with two or more panes, Show in pane…,
+ * which asks which pane it takes; on screen in a pane, Open beside… asks for
+ * a session to sit beside it (⌘D's pairing switcher); in the grid of a split
+ * view it offers Swap with… and Leave the view. Close is by name, at the
+ * foot, sage until pointed at.
  */
 function SessionMenu({
   at,
   session,
   workspaceId,
   slots,
+  onScreen,
+  onShowInPane,
   labelOf,
   asksFirst,
   waits,
@@ -1180,7 +1300,7 @@ function SessionMenu({
   const openBeside = useTerminalsStore((s) => s.openBeside);
   const updateLayout = useTerminalsStore((s) => s.updateLayout);
   // Read when the menu opens: the layout and the session list, which decide
-  // both answers, can't change under an open menu without closing it.
+  // these answers, can't change under an open menu without closing it.
   const beside = useTerminalsStore.getState().besideAction(workspaceId);
   const replaces = useTerminalsStore.getState().besideReplaces(workspaceId);
   const slot = slots.indexOf(session.id);
@@ -1209,24 +1329,31 @@ function SessionMenu({
           <span className={MENU_HINT}>⌥-click</span>
         </button>
       )}
-      {slot !== -1 && beside !== null && (
+      {slot === -1 && split && (
+        // Replacing a pane's session is chosen here, pane by pane: it is no
+        // longer what a pick does to whichever pane had the focus.
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="session-menu-show-in-pane"
+          title="Choose the pane this session takes; the session there keeps running"
+          className={MENU_ITEM}
+          onClick={pick(onShowInPane)}
+        >
+          Show in pane…
+          {replaces && <span className={MENU_HINT}>⌥-click</span>}
+        </button>
+      )}
+      {slot !== -1 && onScreen && beside !== null && !replaces && (
         <button
           type="button"
           role="menuitem"
           data-testid="session-menu-beside"
-          title={
-            replaces
-              ? "Choose the session that takes this pane · ⌘D"
-              : "Choose a session to sit beside this one · ⌘D"
-          }
+          title="Choose a session to sit beside this one · ⌘D"
           className={MENU_ITEM}
-          onClick={pick(() => {
-            // With no room left the pick replaces the focused pane: this one.
-            if (replaces) updateLayout(workspaceId, (l) => focusSlot(l, slot));
-            onOpenBeside();
-          })}
+          onClick={pick(onOpenBeside)}
         >
-          {replaces ? "Replace in this pane…" : "Open beside…"}
+          Open beside…
           <span className={MENU_HINT}>⌘D</span>
         </button>
       )}
@@ -1283,6 +1410,65 @@ function SessionMenu({
         {asksFirst ? "Close session…" : "Close session"}
         <span className={MENU_HINT}>middle-click</span>
       </button>
+    </MenuSurface>
+  );
+}
+
+// ─── Show in pane… ────────────────────────────────────────────────
+
+interface PanePickerProps {
+  at: MenuAt;
+  session: TerminalState;
+  /** The grid's panes, in slot order (empty seats are null). */
+  slots: readonly (string | null)[];
+  layout: PaneLayout;
+  orientation: "side" | "stacked";
+  labelOf: (id: string) => string;
+  onDismiss: () => void;
+  onPick: (slot: number) => void;
+}
+
+/**
+ * Show in pane…: which pane of the grid a session takes. One row per slot, in
+ * reading order: a mini-map of the layout with that slot filled, the session
+ * the pane shows now (or *Empty seat*) and where the pane is. The pick puts
+ * the session there; the one it replaces keeps running, off the grid. It is
+ * what ⌥-click opens when four panes are full, so a pane's session is never
+ * replaced without the user naming the pane.
+ */
+function PanePicker({ at, session, slots, layout, orientation, labelOf, onDismiss, onPick }: PanePickerProps) {
+  return (
+    <MenuSurface x={at.x} y={at.y} ariaLabel="Show in pane" onDismiss={onDismiss} widthClass="w-[248px]">
+      <div className={MENU_HEADER} data-testid="pane-picker" data-tour={tourId("run-pane-picker")}>
+        Show in pane
+      </div>
+      {slots.map((id, i) => {
+        const where = slotName(slots.length, orientation, i) ?? "";
+        const name = id === null ? "Empty seat" : labelOf(id);
+        return (
+          <button
+            key={i}
+            type="button"
+            role="menuitem"
+            data-testid={`pane-picker-slot-${i}`}
+            title={
+              id === null
+                ? `Show ${session.label} in the empty ${where} seat`
+                : `Show ${session.label} in the ${where} pane · ${name} keeps running`
+            }
+            className={MENU_ITEM}
+            onClick={() => onPick(i)}
+          >
+            <PaneLayoutIcon layout={layout} orientation={orientation} slot={i} className="shrink-0" />
+            <span className="min-w-0 truncate">{name}</span>
+            <span className={MENU_HINT}>{where}</span>
+          </button>
+        );
+      })}
+      <div className={MENU_SEP} />
+      <p className="px-3 pb-1 pt-2 text-[11.5px] leading-[1.5] text-octo-mute">
+        {session.label} takes the pane you pick; the session there keeps running.
+      </p>
     </MenuSurface>
   );
 }
