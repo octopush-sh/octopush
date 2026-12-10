@@ -307,6 +307,10 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
         "fixes crew stages and subagents waiting up to 10 minutes on a slow git status before the first request",
         RecommendedAudience::Any,
     ),
+    // #1457: a crew stage is stopped with SIGINT then SIGTERM
+    // (`cli_runner::stop_cli_child`) and resumed on a loop-back; before it,
+    // the resumed session's transcript lacks the running command's result.
+    ("2.1.335", "fixes a stopped claude -p stage losing its running command's result before a resume", RecommendedAudience::Any),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -2236,7 +2240,11 @@ mod tests {
             ("2.1.332".to_string(), Any),
             ("2.1.333".to_string(), Any),
             ("2.1.333".to_string(), Any),
+            ("2.1.335".to_string(), Any),
         ];
+        // Ascending: the table itself is kept oldest first.
+        let keys: Vec<_> = CLAUDE_RECOMMENDED_FIXES.iter().map(|(v, _, _)| version_key(v)).collect();
+        assert!(keys.iter().all(Option::is_some) && keys.windows(2).all(|w| w[0] <= w[1]), "{CLAUDE_RECOMMENDED_FIXES:?}");
         // #1065: a 2.1.329 user still learns about ExitWorktree, not only the newest fix.
         assert_eq!(missing("2.1.329"), all);
         assert_eq!(missing("2.1.330"), all[2..].to_vec());
@@ -2247,7 +2255,12 @@ mod tests {
         let reasons = claude_recommended_fixes("2.1.332", CLAUDE_RECOMMENDED_FIXES);
         assert!(reasons[0].reason.contains("losing the end of its output"), "{reasons:?}");
         assert!(reasons[1].reason.contains("slow git status"), "{reasons:?}");
-        assert_eq!(missing("2.1.333"), vec![]);
+        // #1457: a stopped stage's running command result, kept for the resume.
+        assert_eq!(missing("2.1.333"), all[6..].to_vec());
+        assert_eq!(missing("2.1.334"), all[6..].to_vec());
+        let reasons = claude_recommended_fixes("2.1.334", CLAUDE_RECOMMENDED_FIXES);
+        assert!(reasons[0].reason.contains("running command's result"), "{reasons:?}");
+        assert_eq!(missing("2.1.335"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
 
@@ -2259,6 +2272,8 @@ mod tests {
         assert!(fixes[3].reason.contains("after it had already reset"));
         assert!(fixes[4].reason.contains("losing the end of its output"));
         assert!(fixes[5].reason.contains("slow git status"));
+        assert!(fixes[6].reason.contains("running command's result"));
+        assert!(fixes.iter().all(|f| !f.reason.ends_with('.')), "{fixes:?}");
 
         // Oldest first whatever the table order; a row keeps its audience.
         let table = [("2.1.9", "fixes b", Any), ("2.1.2", "fixes a", Run)];
