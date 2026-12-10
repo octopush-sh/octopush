@@ -2409,11 +2409,13 @@ fn codex_writer_runs_in_its_workspace_write_sandbox() {
     // Inside a sandboxed mission the bypass flag stays (Seatbelt confines it).
     let mission = CliDialect::Codex.argv("gpt-6.1-terra", "system", 25, false, CodexWriteScope::MissionSandbox, "/ws");
     assert_eq!(mission, [&head[..], &["--dangerously-bypass-approvals-and-sandbox", "-"][..]].concat(), "{mission:?}");
-    // Read-only is unchanged, in or out of a sandboxed mission (inside one the
-    // stage is refused before launch: Codex's sandbox can't nest there).
+    // Read-only is the same in or out of a sandboxed mission (inside one the
+    // stage is refused before launch: Codex's sandbox can't nest there), and
+    // pins its approval policy too (0.174.0 honors the configured one).
     for scope in [CODEX_WS, CodexWriteScope::MissionSandbox] {
         let ro = CliDialect::Codex.argv("gpt-6.1-terra", "system", 25, true, scope, "/ws");
-        assert_eq!(ro, [&head[..], &["--sandbox", "read-only", "-"][..]].concat(), "{ro:?}");
+        let read_only = ["--sandbox", "read-only", "-c", "approval_policy=\"never\"", "-"];
+        assert_eq!(ro, [&head[..], &read_only[..]].concat(), "{ro:?}");
     }
 }
 

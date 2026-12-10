@@ -14274,6 +14274,36 @@ mod cli_dialect_tests {
     }
 
     #[test]
+    fn every_codex_stage_pins_its_approval_policy() {
+        // Since 0.174.0 `codex exec` honors the configured approval policy and
+        // a resume keeps the saved one: nothing may be left to config.toml.
+        let d = CliDialect::Codex;
+        for (read_only, scope) in [
+            (true, CodexWriteScope::Workspace),
+            (true, CodexWriteScope::MissionSandbox),
+            (false, CodexWriteScope::Workspace),
+            (false, CodexWriteScope::MissionSandbox),
+        ] {
+            let fresh = d.argv("gpt-5.5", "sys", 25, read_only, scope, "/ws");
+            let resumed = d.resume_argv("gpt-5.5", "sess", 25, read_only, scope, "/ws").unwrap();
+            for argv in [fresh, resumed] {
+                let policies = argv.windows(2).filter(|w| w[0] == "-c" && w[1].starts_with("approval_policy=")).count();
+                let bypass = argv.iter().filter(|a| *a == "--dangerously-bypass-approvals-and-sandbox").count();
+                assert_eq!(policies + bypass, 1, "exactly one approval policy: {argv:?}");
+                if read_only || scope == CodexWriteScope::Workspace {
+                    assert_eq!(policies, 1, "{argv:?}");
+                    assert!(argv.windows(2).any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\""), "{argv:?}");
+                }
+                assert!(!argv.iter().any(|a| a == "--ask-for-approval" || a == "-a"), "{argv:?}");
+                if let Some(at) = argv.iter().position(|a| a == "resume") {
+                    // Read by `codex exec`, before the subcommand.
+                    assert!(argv[..at].iter().any(|a| a.starts_with("approval_policy=") || a.starts_with("--dangerously")), "{argv:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_runner_picks_codexs_sandbox_only_outside_a_sandboxed_mission() {
         use crate::orchestrator::cli_runner::{codex_write_scope, guards_git_entry};
         assert_eq!(codex_write_scope("sandbox"), CodexWriteScope::MissionSandbox);
