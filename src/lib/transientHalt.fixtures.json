@@ -1,5 +1,5 @@
 {
-  "$comment": "Pins TS `isTransientHalt` (runStatus.ts) to Rust `fleet_status::is_transient_halt` (the menu bar Octo's `stalled`). Both test suites read this file. Transient: a fault Resume answers (rate limit, overload, 5xx inside an `API error` framing, a dropped connection, a time-out, the relaunch's `interrupted` stamp, a Claude plan limit). Never a hook-deferred tool halt, whatever its tail says; network words only on word boundaries; numbers only inside the `API error <code>` framing.",
+  "$comment": "Pins TS `isTransientHalt` (runStatus.ts) to Rust `fleet_status::is_transient_halt` (the menu bar Octo's `stalled`). Both test suites read this file. Transient: a fault Resume answers (rate limit, overload, 5xx inside an `API error` framing, a dropped connection, a time-out, the relaunch's `interrupted` stamp, a Claude plan limit). Never a hook-deferred tool halt or a compaction thrash, whatever its tail says; network words only on word boundaries; numbers only inside the `API error <code>` framing.",
   "transient": [
     "Anthropic API error 429 Too Many Requests: rate_limit_error",
     "Anthropic API error 529: overloaded_error",
@@ -28,6 +28,7 @@
     "workspace has no worktree_path",
     "A hook paused mcp__cloudflare-dns__create_record before it ran. Resume once it may run, or re-run the stage.\n(terminal_reason: tool_deferred)",
     "The resumed session was waiting to run echo (MCP server srv), which isn't available anymore. Reconnect it and resume, or re-run the stage fresh.\n(terminal_reason: tool_deferred_unavailable)\n— stderr —\nrequest timed out; connection refused",
+    "Claude Code kept compacting: its fixed context (CLAUDE.md) leaves too little room.\n(halt: compaction_thrash)\nfile: CLAUDE.md\n— stderr —\nAPI request timed out; rate_limit retried",
     "tool mcp__cloudflare-dns__create_record crashed",
     "wrote dnsmasq.conf",
     "subrequest failedover",
