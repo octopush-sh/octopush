@@ -1,0 +1,10 @@
+{
+  "session_id": "aaaaaaaa-0000-4000-8000-000000000335",
+  "transcript_path": "/Users/dev/.claude/projects/-Users-dev-project/aaaaaaaa-0000-4000-8000-000000000335.jsonl",
+  "cwd": "/Users/dev/project",
+  "permission_mode": "default",
+  "hook_event_name": "StopFailure",
+  "error": "billing_error",
+  "error_details": "402 Payment Required",
+  "last_assistant_message": "API Error: credit balance is too low"
+}

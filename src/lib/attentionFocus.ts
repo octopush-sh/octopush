@@ -7,7 +7,7 @@
 // part and App is not a testable place to keep it.
 
 import { isApprovalFlag, type AttentionFlag } from "../stores/attentionStore";
-import type { ClaudeWaitReason } from "./claudeWaiting";
+import { claudeWaitReason, type ClaudeWaitReason } from "./claudeWaiting";
 import type { WorkspaceMode } from "./modes";
 import type { PtyAttentionReason } from "./types";
 
@@ -53,8 +53,9 @@ export type ShownWaitingEvent =
   | { type: "input" }
   /** The pane became the one the user works in. */
   | { type: "focus" }
-  /** `pty://settled`: Claude Code's `Stop` hook — the turn is over. */
-  | { type: "settled" }
+  /** `pty://settled`: Claude Code's `Stop` hook — the turn is over — or its
+   *  `Interrupt` hook (`ending: "interrupted"`): the user stopped it. */
+  | { type: "settled"; ending?: "interrupted" }
   /** The pane left the screen (left the view, mode switch, closed). */
   | { type: "hidden" };
 
@@ -84,6 +85,24 @@ export function nextShownWaiting(
 ): ClaudeWaitReason | null {
   if (event.type !== "attention") return null;
   if (!event.shown) return null;
-  const r = event.reason;
-  return r === "permission" || r === "input" ? r : current;
+  return claudeWaitReason(event.reason) ?? current;
+}
+
+/**
+ * Whether a session reads "stopped by you" after `event`, on screen or off.
+ * Claude Code's `Interrupt` hook marks it; the next thing that happens in the
+ * session clears it: another turn ending, a hook wait, the user typing.
+ * Looking at it, or the pane leaving the screen, changes nothing.
+ */
+export function nextStopped(current: boolean, event: ShownWaitingEvent): boolean {
+  switch (event.type) {
+    case "settled":
+      return event.ending === "interrupted";
+    case "input":
+      return false;
+    case "attention":
+      return claudeWaitReason(event.reason) ? false : current;
+    default:
+      return current;
+  }
 }

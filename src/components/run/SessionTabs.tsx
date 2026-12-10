@@ -444,6 +444,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   // (`waitingByTerminal`, which the line under the tabs used to read).
   const waits = useAttentionStore((s) => s.waitsByTerminal);
   const waitingOnScreen = useAttentionStore((s) => s.waitingByTerminal);
+  const stoppedByTerminal = useAttentionStore((s) => s.stoppedByTerminal);
   const peek = useModifierPeek();
   const label = useInstantLabel();
   const ground = useTerminalPrefs((s) => s.ground);
@@ -570,11 +571,17 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
    *  is only a colour. */
   const doingOf = (t: TerminalState) => {
     const wait = waitOf(t.id);
-    const doing = sessionDoing(t, { wait, setup: setupByTerminal[t.id] }).text;
+    const stopped = t.id in stoppedByTerminal;
+    const doing = sessionDoing(t, { wait, setup: setupByTerminal[t.id], stopped }).text;
     return !wait && rang(t.id) ? `${doing} · rang` : doing;
   };
   const toneOf = (t: TerminalState) =>
-    sessionDotTone(t, { wait: waitOf(t.id), setup: setupByTerminal[t.id], rang: rang(t.id) });
+    sessionDotTone(t, {
+      wait: waitOf(t.id),
+      setup: setupByTerminal[t.id],
+      rang: rang(t.id),
+      stopped: t.id in stoppedByTerminal,
+    });
 
   /** Give the keyboard back to a tab, or, when it went (closed, folded), to
    *  the strip's tab stop. Unless `always` (a menu of the strip closing,

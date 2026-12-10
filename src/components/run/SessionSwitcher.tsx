@@ -7,7 +7,7 @@ import { iconForSessionRole } from "../../lib/roleIcons";
 import { ROLE_WORD } from "../../lib/sessionRole";
 import { tourId } from "../../lib/tour/ids";
 import { useAttentionStore, type TerminalWait } from "../../stores/attentionStore";
-import { claudeWaitingCopy, type ClaudeWaitReason } from "../../lib/claudeWaiting";
+import { claudeWaitingCopy, isClaudeFailure, STOPPED_BY_YOU, type ClaudeWaitReason } from "../../lib/claudeWaiting";
 import { useCloseSession } from "./useCloseSession";
 
 /** What a session is waiting on, for ordering: `since` is null when the wait
@@ -131,6 +131,7 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
 
   const waits = useAttentionStore((s) => s.waitsByTerminal);
   const shownWaiting = useAttentionStore((s) => s.waitingByTerminal);
+  const stopped = useAttentionStore((s) => s.stoppedByTerminal);
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -287,12 +288,27 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
                         data-testid={`session-switcher-waiting-${t.id}`}
                         // Waiting rows sort first, so row 0 is the oldest wait.
                         data-tour={i === 0 ? tourId("run-switcher-waiting") : undefined}
-                        title="Claude Code is waiting on you in this session"
+                        title={
+                          isClaudeFailure(wait.reason)
+                            ? "Claude Code's turn stopped on an error in this session"
+                            : "Claude Code is waiting on you in this session"
+                        }
                         className="octo-fade-in flex shrink-0 items-center gap-1.5 whitespace-nowrap pl-1.5"
                       >
                         <span aria-hidden>·</span>
                         <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-octo-brass" />
                         {claudeWaitingCopy(wait.reason)}
+                      </span>
+                    )}
+                    {!wait && t.id in stopped && (
+                      // A turn the user stopped: the same suffix, without the dot.
+                      <span
+                        data-testid={`session-switcher-stopped-${t.id}`}
+                        title="You stopped Claude Code's turn in this session"
+                        className="octo-fade-in flex shrink-0 items-center gap-1.5 whitespace-nowrap pl-1.5"
+                      >
+                        <span aria-hidden>·</span>
+                        {STOPPED_BY_YOU}
                       </span>
                     )}
                   </span>

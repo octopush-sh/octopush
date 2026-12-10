@@ -299,6 +299,9 @@ pub fn record_hook_at(
             }
             (HookSignal::SessionEnded, Some(session))
         }
+        // A `claude -p` the agent runs stopping or failing says nothing about
+        // the terminal's own turn.
+        (false, false) if event.signal.is_turn_cut() => return false,
         (false, false) => (event.signal, None),
     };
     db.insert_hook_signal_at(terminal, signal.as_str(), session, &at.to_rfc3339()).is_ok()
@@ -433,6 +436,9 @@ enum HookEmit {
     Attention(&'static str),
     /// `pty://settled`.
     Settled,
+    /// `pty://settled` with `ending: "interrupted"`: the user stopped the
+    /// turn. Not an attention signal: the user is the one who acted.
+    Interrupted,
     /// `pty://claude-session`: the terminal's Claude Code session started,
     /// changed or ended.
     SessionChanged,
@@ -441,7 +447,8 @@ enum HookEmit {
 /// The poller's per-row step: `signal` becomes the event to emit. An
 /// attention signal also marks `terminal` as reporting through hooks; a
 /// session starting or ending says nothing about attention and leaves that
-/// as it was.
+/// as it was. A turn that failed is an attention signal (its reason names
+/// the failure, `failed-rate-limit`…): the user has something to do.
 fn deliver_one(hooked: &mut HashSet<String>, terminal: &str, signal: HookSignal) -> HookEmit {
     if signal.is_session() {
         return HookEmit::SessionChanged;
@@ -449,6 +456,7 @@ fn deliver_one(hooked: &mut HashSet<String>, terminal: &str, signal: HookSignal)
     hooked.insert(terminal.to_string());
     match signal {
         HookSignal::Settled => HookEmit::Settled,
+        HookSignal::Interrupted => HookEmit::Interrupted,
         s => HookEmit::Attention(s.as_str()),
     }
 }
@@ -457,7 +465,7 @@ fn deliver_one(hooked: &mut HashSet<String>, terminal: &str, signal: HookSignal)
 struct HookAttentionEvent {
     #[serde(rename = "sessionId")]
     session_id: String,
-    /// `permission` | `input`.
+    /// `permission` | `input` | `failed-<kind>`.
     reason: &'static str,
 }
 
@@ -465,6 +473,15 @@ struct HookAttentionEvent {
 struct HookSettledEvent {
     #[serde(rename = "sessionId")]
     session_id: String,
+    /// How the turn ended, when not by finishing: `interrupted`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ending: Option<&'static str>,
+}
+
+impl HookSettledEvent {
+    fn new(session_id: String) -> Self {
+        Self { session_id, ending: None }
+    }
 }
 
 /// Drain `hook_signals` every second and re-emit each row for its terminal.
@@ -488,8 +505,12 @@ pub fn spawn_poller(app: AppHandle, db: Arc<Mutex<Db>>) {
             for (terminal, signal) in rows {
                 let emit = deliver_one(&mut hooked().lock(), &terminal, signal);
                 let _ = match emit {
-                    HookEmit::Settled => app.emit("pty://settled", HookSettledEvent { session_id: terminal }),
-                    HookEmit::SessionChanged => app.emit("pty://claude-session", HookSettledEvent { session_id: terminal }),
+                    HookEmit::Settled => app.emit("pty://settled", HookSettledEvent::new(terminal)),
+                    HookEmit::Interrupted => app.emit(
+                        "pty://settled",
+                        HookSettledEvent { session_id: terminal, ending: Some(HookSignal::Interrupted.as_str()) },
+                    ),
+                    HookEmit::SessionChanged => app.emit("pty://claude-session", HookSettledEvent::new(terminal)),
                     HookEmit::Attention(reason) => {
                         app.emit("pty://attention", HookAttentionEvent { session_id: terminal, reason })
                     }
@@ -610,6 +631,40 @@ mod tests {
             ("t1".to_string(), HookSignal::NeedsInput),
             ("t1".to_string(), HookSignal::Settled),
         ]);
+    }
+
+    #[test]
+    fn an_interrupted_or_failed_turn_is_queued_and_delivered_by_its_kind() {
+        let (_tmp, db) = test_db();
+        let interrupt = r#"{"hook_event_name":"Interrupt","session_id":"s1","cwd":"/w"}"#;
+        let limited = r#"{"hook_event_name":"StopFailure","error":"rate_limit","error_details":"secret detail","session_id":"s1"}"#;
+        assert!(record_hook(&db, Some("t1"), None, interrupt));
+        assert!(record_hook(&db, Some("t1"), None, limited));
+        // A `claude -p` the agent runs in the terminal says nothing about its turn.
+        assert!(!record_hook_from(&db, Some("t1"), None, Some("sdk-cli"), interrupt));
+        assert!(!record_hook_from(&db, Some("t1"), None, Some("sdk-cli"), limited));
+
+        let rows = db.drain_hook_signals().unwrap();
+        let got: Vec<_> = rows.iter().map(|r| (r.signal.as_str(), r.session_id.as_deref())).collect();
+        assert_eq!(got, [("interrupted", Some("s1")), ("failed-rate-limit", Some("s1"))]);
+        assert!(!format!("{rows:?}").contains("secret detail"), "the error's details are never stored");
+
+        let mut hooked = HashSet::new();
+        let emits: Vec<_> = deliverable(rows, true, Utc::now())
+            .into_iter()
+            .map(|(terminal, signal)| deliver_one(&mut hooked, &terminal, signal))
+            .collect();
+        // Stopped by the user: the turn is over, nobody is called. Failed: the
+        // user has something to do.
+        assert_eq!(emits, [HookEmit::Interrupted, HookEmit::Attention("failed-rate-limit")]);
+        assert!(hooked.contains("t1"));
+        // `pty://settled` says how the turn ended only when it didn't finish.
+        let json = |e: HookSettledEvent| serde_json::to_value(e).unwrap();
+        assert_eq!(json(HookSettledEvent::new("t1".into())), serde_json::json!({ "sessionId": "t1" }));
+        assert_eq!(
+            json(HookSettledEvent { session_id: "t1".into(), ending: Some("interrupted") }),
+            serde_json::json!({ "sessionId": "t1", "ending": "interrupted" })
+        );
     }
 
     #[test]

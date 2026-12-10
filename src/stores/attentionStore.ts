@@ -24,7 +24,7 @@
 
 import { create } from "zustand";
 import type { PtyAttentionReason } from "../lib/types";
-import type { ClaudeWaitReason } from "../lib/claudeWaiting";
+import { claudeWaitReason, type ClaudeWaitReason } from "../lib/claudeWaiting";
 
 export type AttentionKind = "chat" | "terminal";
 
@@ -97,6 +97,12 @@ interface AttentionState {
    * session by `clearWait` (rule: `clearsWait`, lib/attentionFocus.ts).
    */
   waitsByTerminal: Record<string, TerminalWait>;
+  /**
+   * Sessions whose last turn the user stopped (Claude Code's `Interrupt`
+   * hook): they read "stopped by you" until anything else happens there. Not
+   * a wait, so never a flag or a brass dot. Absent = not stopped.
+   */
+  stoppedByTerminal: Record<string, true>;
   /** User preference — defaults to on; toggle in Settings → General. */
   soundEnabled: boolean;
   /** Internal: last chime timestamp, used for rate-limiting. */
@@ -132,6 +138,8 @@ interface AttentionState {
   clearWait: (terminalId: string) => void;
   /** Set (or, with null, clear) what an on-screen session is waiting on. */
   setShownWaiting: (terminalId: string, reason: ClaudeWaitReason | null) => void;
+  /** Mark (or unmark) a session whose turn the user stopped. */
+  setStopped: (terminalId: string, stopped: boolean) => void;
   /** Persisted toggle. */
   setSoundEnabled: (v: boolean) => void;
 }
@@ -161,6 +169,7 @@ export const useAttentionStore = create<AttentionState>((set, get) => {
     flagsByWs: {},
     waitingByTerminal: {},
     waitsByTerminal: {},
+    stoppedByTerminal: {},
     soundEnabled: readSoundPref(),
     lastChimeAt: 0,
 
@@ -168,12 +177,10 @@ export const useAttentionStore = create<AttentionState>((set, get) => {
       const now = Date.now();
       set((s) => {
         const existing = s.flagsByWs[workspaceId];
-        // Only Claude Code's own hook reasons open a per-session wait; a bell or
-        // the daemon's idle guess leaves any wait as it was.
-        const waitReason =
-          kind === "terminal" && terminalId && (reason === "permission" || reason === "input")
-            ? reason
-            : null;
+        // Only Claude Code's own hook reasons (a prompt, or a failed turn) open
+        // a per-session wait; a bell or the daemon's idle guess leaves any wait
+        // as it was.
+        const waitReason = kind === "terminal" && terminalId ? claudeWaitReason(reason) : null;
         const prevWait = terminalId ? s.waitsByTerminal[terminalId] : undefined;
         // A waiting approval card outranks any ping: its flag stays until the
         // card is answered (the per-session wait above is still kept).
@@ -251,12 +258,15 @@ export const useAttentionStore = create<AttentionState>((set, get) => {
       set((s) => {
         const flag = s.flagsByWs[workspaceId];
         const ownsFlag = !!flag && flag.terminalId === terminalId;
-        if (!ownsFlag && !(terminalId in s.waitsByTerminal)) return s;
+        const stopped = terminalId in s.stoppedByTerminal;
+        if (!ownsFlag && !(terminalId in s.waitsByTerminal) && !stopped) return s;
         const flags = { ...s.flagsByWs };
         if (ownsFlag) delete flags[workspaceId];
         const waits = { ...s.waitsByTerminal };
         delete waits[terminalId];
-        return { flagsByWs: flags, waitsByTerminal: waits };
+        const stops = { ...s.stoppedByTerminal };
+        delete stops[terminalId];
+        return { flagsByWs: flags, waitsByTerminal: waits, stoppedByTerminal: stops };
       }),
 
     clearWait: (terminalId) =>
@@ -271,7 +281,8 @@ export const useAttentionStore = create<AttentionState>((set, get) => {
         const sameWait =
           flag?.kind === "terminal" &&
           flag.terminalId === terminalId &&
-          (flag.reason === "permission" || flag.reason === "input");
+          flag.reason !== "approval" &&
+          claudeWaitReason(flag.reason) !== null;
         if (!sameWait) return { waitsByTerminal: waits };
         const flags = { ...s.flagsByWs };
         delete flags[wait.workspaceId];
@@ -285,6 +296,15 @@ export const useAttentionStore = create<AttentionState>((set, get) => {
         if (reason) next[terminalId] = reason;
         else delete next[terminalId];
         return { waitingByTerminal: next };
+      }),
+
+    setStopped: (terminalId, stopped) =>
+      set((s) => {
+        if ((terminalId in s.stoppedByTerminal) === stopped) return s;
+        const next = { ...s.stoppedByTerminal };
+        if (stopped) next[terminalId] = true;
+        else delete next[terminalId];
+        return { stoppedByTerminal: next };
       }),
 
     setSoundEnabled: (v) => {

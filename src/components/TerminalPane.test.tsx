@@ -944,6 +944,54 @@ describe("TerminalPane — shown and focused", () => {
     expect(waiting()).toBeUndefined();
   });
 
+  it("reads a turn the user stopped, and one that failed, from Claude Code's hooks", async () => {
+    const { useAttentionStore } = await import("../stores/attentionStore");
+    useAttentionStore.setState({ waitingByTerminal: {}, waitsByTerminal: {}, stoppedByTerminal: {}, flagsByWs: {} });
+    const stopped = () => "t-end" in useAttentionStore.getState().stoppedByTerminal;
+    const waiting = () => useAttentionStore.getState().waitingByTerminal["t-end"];
+    const props = { terminalId: "t-end", workspaceId: "ws", workspacePath: "/ws", label: "L" };
+    const { rerender, unmount } = render(<TerminalPane {...props} shown focused={false} />);
+    const term = xtermHoisted.last!;
+
+    // Esc mid-permission-prompt: the wait ends and the session reads stopped by you.
+    act(() => emitEvent("pty://attention", { sessionId: "t-end", reason: "permission" }));
+    act(() => emitEvent("pty://settled", { sessionId: "t-end", ending: "interrupted" }));
+    expect(waiting()).toBeUndefined();
+    expect(stopped()).toBe(true);
+    // Another session's ending changes nothing; looking at it doesn't either.
+    act(() => emitEvent("pty://settled", { sessionId: "other" }));
+    rerender(<TerminalPane {...props} shown focused />);
+    expect(stopped()).toBe(true);
+    // The next prompt typed clears it.
+    act(() => term.dataHandler?.("y"));
+    expect(stopped()).toBe(false);
+
+    // A turn that ends on an API error waits on the user like a prompt, and
+    // replaces "stopped by you".
+    rerender(<TerminalPane {...props} shown focused={false} />);
+    act(() => emitEvent("pty://settled", { sessionId: "t-end", ending: "interrupted" }));
+    act(() => emitEvent("pty://attention", { sessionId: "t-end", reason: "failed-rate-limit" }));
+    expect(waiting()).toBe("failed-rate-limit");
+    expect(stopped()).toBe(false);
+    expect(claudeWaitingMock.notifyClaudeWaiting).toHaveBeenLastCalledWith("ws", "failed-rate-limit", true);
+    // A finished turn after it clears both.
+    act(() => emitEvent("pty://settled", { sessionId: "t-end" }));
+    expect(waiting()).toBeUndefined();
+    expect(stopped()).toBe(false);
+
+    // Off screen a failure raises the needs-you flag and the session's wait.
+    rerender(<TerminalPane {...props} shown={false} focused={false} />);
+    act(() => emitEvent("pty://attention", { sessionId: "t-end", reason: "failed-billing" }));
+    expect(useAttentionStore.getState().waitsByTerminal["t-end"]?.reason).toBe("failed-billing");
+    expect(useAttentionStore.getState().flagsByWs["ws"]?.reason).toBe("failed-billing");
+    // An interrupt off screen raises nothing, and ends that wait.
+    act(() => emitEvent("pty://settled", { sessionId: "t-end", ending: "interrupted" }));
+    expect(useAttentionStore.getState().waitsByTerminal["t-end"]).toBeUndefined();
+    expect(useAttentionStore.getState().flagsByWs["ws"]).toBeUndefined();
+    expect(stopped()).toBe(true);
+    unmount();
+  });
+
   it("holds the PTY's size while a divider is dragged and sends it on release", async () => {
     const { useTerminalLayoutStore } = await import("../stores/terminalLayoutStore");
     const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);

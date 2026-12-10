@@ -30,6 +30,17 @@ describe("sessionDoing", () => {
     expect(sessionDoing(busy, { wait: "input" }).text).toBe("waiting on your input");
   });
 
+  it("no longer reads as running once the turn was stopped or failed", () => {
+    const busy = { ...session, busy: true, command: "claude", role: "agent" as const };
+    expect(sessionDoing(busy, { stopped: true })).toEqual({ text: "stopped by you", tone: "quiet" });
+    expect(sessionDoing(busy, { wait: "failed-rate-limit" })).toEqual({ text: "stopped: rate limit", tone: "quiet" });
+    // A wait that came after is what the session reads.
+    expect(sessionDoing(busy, { wait: "permission", stopped: true }).text).toBe("waiting on permission");
+    // A failed turn needs the user (brass); one the user stopped doesn't.
+    expect(sessionDotTone(busy, { wait: "failed-billing" })).toBe("attention");
+    expect(sessionDotTone(busy, { stopped: true })).toBe("rest");
+  });
+
   it("lets a setup run speak for its session until it succeeds", () => {
     const run = { workspaceId: "ws", exitCode: null };
     expect(sessionDoing(session, { setup: { ...run, status: "running" } })).toEqual({

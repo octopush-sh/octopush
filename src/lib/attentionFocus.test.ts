@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { clearsWait, modeForFlag, nextShownWaiting, shouldClearAttention } from "./attentionFocus";
+import { clearsWait, modeForFlag, nextShownWaiting, nextStopped, shouldClearAttention } from "./attentionFocus";
 import type { AttentionFlag } from "../stores/attentionStore";
 
 describe("clearsWait", () => {
@@ -80,6 +80,37 @@ describe("nextShownWaiting", () => {
       expect(nextShownWaiting("permission", { type })).toBeNull();
       expect(nextShownWaiting(null, { type })).toBeNull();
     }
+    // An interrupted turn is over too.
+    expect(nextShownWaiting("permission", { type: "settled", ending: "interrupted" })).toBeNull();
+    expect(clearsWait({ type: "settled", ending: "interrupted" })).toBe(true);
+  });
+
+  it("marks a pane whose turn stopped on an API error: it waits on the user", () => {
+    expect(nextShownWaiting(null, { type: "attention", reason: "failed-rate-limit", shown: true })).toBe(
+      "failed-rate-limit",
+    );
+    expect(nextShownWaiting("permission", { type: "attention", reason: "failed-billing", shown: true })).toBe(
+      "failed-billing",
+    );
+  });
+});
+
+describe("nextStopped", () => {
+  it("marks a turn the user stopped, and only that ending", () => {
+    expect(nextStopped(false, { type: "settled", ending: "interrupted" })).toBe(true);
+    expect(nextStopped(true, { type: "settled" })).toBe(false);
+  });
+
+  it("clears on the user typing and on a hook wait, never on looking", () => {
+    expect(nextStopped(true, { type: "input" })).toBe(false);
+    expect(nextStopped(true, { type: "attention", reason: "permission", shown: true })).toBe(false);
+    expect(nextStopped(true, { type: "attention", reason: "failed-server", shown: false })).toBe(false);
+    // The daemon's idle guess, a bell-less event, focus and leaving the screen keep it.
+    expect(nextStopped(true, { type: "attention", reason: "idle", shown: true })).toBe(true);
+    expect(nextStopped(true, { type: "attention", reason: null, shown: true })).toBe(true);
+    expect(nextStopped(true, { type: "focus" })).toBe(true);
+    expect(nextStopped(true, { type: "hidden" })).toBe(true);
+    expect(nextStopped(false, { type: "focus" })).toBe(false);
   });
 });
 
