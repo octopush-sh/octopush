@@ -18,7 +18,7 @@
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`) | `skills`, `skills::agents` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
-//! | `Notification` / `Stop` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
+//! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
 //! | OpenTelemetry logs export, OTLP/HTTP JSON (`claude_code.api_request`) | `otel_receiver::parse_logs` |
@@ -3181,6 +3181,38 @@ fn hook_payloads_map_to_attention_signals() {
         assert_eq!((rows[0].terminal_id.as_str(), rows[0].signal.as_str()), ("term-1", want.as_str()), "[{fx}]");
         if let Some(message) = payload["message"].as_str() {
             assert!(!format!("{rows:?}").contains(message), "[{fx}] message text must not be stored");
+        }
+    }
+}
+
+/// `Interrupt` (new in 2.1.335) and `StopFailure`: the two turn endings that
+/// aren't `Stop`. Synthetic fixtures (see the 2.1.335 README): the error
+/// type's field name is the documented one, not yet a recorded one.
+#[test]
+fn interrupt_and_stop_failure_payloads_end_the_turn() {
+    use crate::agent_adapter::{parse_hook_event, HookFailure, HookSignal};
+    let rec = synthesized("2.1.335");
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db = crate::db::Db::open(tmp.path()).unwrap();
+    for (rel, want) in [
+        ("hooks/interrupt.json", HookSignal::Interrupted),
+        ("hooks/stop-failure-rate-limit.json", HookSignal::Failed(HookFailure::RateLimit)),
+        ("hooks/stop-failure-billing.json", HookSignal::Failed(HookFailure::Billing)),
+    ] {
+        let fx = rec.label(rel);
+        let payload = rec.json(rel);
+        let session = require_str(&fx, &payload, "session_id");
+        let event = parse_hook_event(&payload, None).unwrap_or_else(|| panic!("[{fx}] maps to no signal"));
+        assert_eq!((event.signal, event.session_id.as_deref()), (want, Some(session)), "[{fx}]");
+        // Queued by kind only: the error's details and message never are.
+        assert!(crate::claude_hooks::record_hook(&db, Some("term-1"), None, &rec.text(rel)), "[{fx}]");
+        let rows = db.drain_hook_signals().unwrap();
+        assert_eq!(rows.len(), 1, "[{fx}]");
+        assert_eq!(rows[0].signal, want.as_str(), "[{fx}]");
+        for field in ["error_details", "last_assistant_message"] {
+            if let Some(text) = payload[field].as_str() {
+                assert!(!format!("{rows:?}").contains(text), "[{fx}] {field} must not be stored");
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Minus, Plus } from "lucide-react";
 import { useTerminalsStore } from "../../stores/terminalsStore";
+import { useAttentionStore } from "../../stores/attentionStore";
 import {
   EMPTY_RUN_LAYOUT,
   evenRatios,
@@ -322,9 +323,10 @@ interface LabelProps {
 function PaneLabel({ workspaceId, slot, terminalId, focused, onFocus, onLeave }: LabelProps) {
   const terminals = useTerminalsStore((s) => s.getTerminals(workspaceId));
   const setup = useTerminalsStore((s) => (terminalId ? s.setupByTerminal[terminalId] : undefined));
+  const stopped = useAttentionStore((s) => (terminalId ? terminalId in s.stoppedByTerminal : false));
   const session = terminals.find((t) => t.id === terminalId) ?? null;
   const Icon = iconForSessionRole(session?.role ?? "shell");
-  const doing = session ? sessionDoing(session, { setup }).text : null;
+  const doing = session ? sessionDoing(session, { setup, stopped }).text : null;
 
   return (
     <div

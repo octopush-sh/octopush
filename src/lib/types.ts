@@ -330,8 +330,18 @@ export interface PtyReattachedEvent {
 
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from
  *  Claude Code's own hooks (#287) `permission` (a tool use to approve) or
- *  `input` (it finished and is waiting on you). */
-export type PtyAttentionReason = "idle" | "permission" | "input";
+ *  `input` (it finished and is waiting on you), or `failed-<kind>` (its turn
+ *  ended on an API error, Claude Code's `StopFailure` hook). */
+export type PtyAttentionReason = "idle" | "permission" | "input" | ClaudeFailureReason;
+
+/** A turn that ended on an API error, by the error's type. */
+export type ClaudeFailureReason =
+  | "failed-rate-limit"
+  | "failed-auth"
+  | "failed-billing"
+  | "failed-server"
+  | "failed-output-limit"
+  | "failed-unknown";
 
 /** Payload of the `pty://attention` Tauri event. Emitted by the
  *  daemon when a session has been idle long enough after a
@@ -344,9 +354,11 @@ export interface PtyAttentionEvent {
 }
 
 /** Payload of the `pty://settled` Tauri event: Claude Code's `Stop` hook
- *  reported that the session's turn ended. Never sent without the hooks. */
+ *  reported that the session's turn ended, or its `Interrupt` hook that the
+ *  user stopped it (`ending: "interrupted"`). Never sent without the hooks. */
 export interface PtySettledEvent {
   sessionId: string;
+  ending?: "interrupted";
 }
 
 /** Payload of the `pty://foreground` Tauri event. Emitted when the PTY's

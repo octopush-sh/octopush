@@ -4,7 +4,7 @@
 
 import { ROLE_WORD } from "./sessionRole";
 import { describeSetup, type SetupRun } from "./setupRun";
-import { claudeWaitingCopy, type ClaudeWaitReason } from "./claudeWaiting";
+import { claudeWaitingCopy, STOPPED_BY_YOU, type ClaudeWaitReason } from "./claudeWaiting";
 import type { TerminalState } from "../stores/terminalsStore";
 
 type Session = Pick<TerminalState, "role" | "busy" | "command" | "failed" | "starting" | "running" | "exited">;
@@ -21,7 +21,9 @@ export interface SessionDoing {
 /**
  * The phrase and its tone. In order: a session that didn't start says so; one
  * whose shell hasn't drawn yet is starting; one whose shell exited says so;
- * Claude Code blocked on the user comes before what it runs; a setup run
+ * Claude Code blocked on the user (a prompt, or a turn stopped on an API
+ * error) comes before what it runs, then a turn the user stopped ("stopped
+ * by you", `stopped`), which no longer reads as running; a setup run
  * speaks for its session until it succeeds; a busy session reports its
  * command — "running" when the platform couldn't resolve one, never the role
  * phrase, which would read "shell at the prompt" while a build runs;
@@ -34,12 +36,17 @@ export interface SessionDoing {
  */
 export function sessionDoing(
   session: Session,
-  { wait, setup }: { wait?: ClaudeWaitReason | null; setup?: SetupRun | null } = {},
+  {
+    wait,
+    setup,
+    stopped = false,
+  }: { wait?: ClaudeWaitReason | null; setup?: SetupRun | null; stopped?: boolean } = {},
 ): SessionDoing {
   if (session.failed) return { text: "didn't start", tone: "failed" };
   if (session.starting) return { text: "starting", tone: "quiet" };
   if (!session.running && session.exited) return { text: "exited", tone: "quiet" };
   if (wait) return { text: claudeWaitingCopy(wait), tone: "quiet" };
+  if (stopped) return { text: STOPPED_BY_YOU, tone: "quiet" };
   if (setup && setup.status !== "ok") {
     return { text: describeSetup(setup), tone: setup.status === "failed" ? "failed" : "live" };
   }
@@ -70,9 +77,14 @@ export type SessionDotTone = "failed" | "off" | "attention" | "live" | "rest";
 
 export function sessionDotTone(
   session: Session,
-  { wait, setup, rang = false }: { wait?: ClaudeWaitReason | null; setup?: SetupRun | null; rang?: boolean } = {},
+  {
+    wait,
+    setup,
+    rang = false,
+    stopped = false,
+  }: { wait?: ClaudeWaitReason | null; setup?: SetupRun | null; rang?: boolean; stopped?: boolean } = {},
 ): SessionDotTone {
-  const doing = sessionDoing(session, { wait, setup });
+  const doing = sessionDoing(session, { wait, setup, stopped });
   if (doing.tone === "failed") return "failed";
   if (session.starting || (!session.running && session.exited)) return "off";
   if (wait || rang) return "attention";
