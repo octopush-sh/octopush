@@ -9,8 +9,10 @@
 # credentials: Node and the Claude Code CLI are a root-owned, read-only copy
 # (scripts/routines/frozen-node.sh), and before each step that runs after the
 # agent, `frozen-node.sh guard` proves the sandbox user gone and nothing the
-# runner executes changed or open to it. Runs every two hours (at :07, Bogotá even hours); an
-# empty queue costs a minute and no agent.
+# runner executes changed or open to it. Runs every two hours (at :07, Bogotá odd hours); an
+# empty queue costs a minute and no agent. After a job, the `chain` job starts
+# the next run at once while the queue has work (docs/ROUTINES.md "Chaining the
+# lanes"); the cron is the fallback.
 name: nightly-build
 
 on:
@@ -37,6 +39,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      # For the chain job: publish-build exited 0 — published, or parked because the agent
+      # stopped. A park for output it refused exits 1 and starts nothing.
+      done: ${{ steps.publish.outputs.done }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -204,6 +210,7 @@ jobs:
           PATH="$job_path" /usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" guard "$RUNNER_TEMP/routines" "$RUNNER_TEMP/repo.git"
 
       - name: Publish
+        id: publish
         if: steps.pick.outputs.kind != '' && !cancelled() && steps.sandbox-gone.outcome == 'success'
         shell: /usr/bin/bash --noprofile --norc -e {0}
         env:
@@ -220,6 +227,8 @@ jobs:
         run: |
           /usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" guard "$RUNNER_TEMP/routines" "$RUNNER_TEMP/repo.git"
           node "$RUNNER_TEMP/routines/publish-build.mjs" "$KIND" "$NUM" "$BRANCH"
+          # For the chain job: only once publishing succeeded (this shell runs with -e).
+          echo "done=true" >> "$GITHUB_OUTPUT"
 
       - name: Release the claim
         if: always() && steps.pick.outputs.kind != ''
@@ -240,3 +249,49 @@ jobs:
         run: |
           /usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" end "$GITHUB_WORKSPACE"
           /usr/bin/bash "$RUNNER_TEMP/routines/frozen-node.sh" guard "$RUNNER_TEMP/routines"
+
+  chain:
+    # Keep the lane going (docs/ROUTINES.md "Chaining the lanes"). Only after a
+    # job was done; a run with nothing to build, or whose publishing failed,
+    # starts nothing. A fresh runner: no agent ran here, and the scripts are
+    # main's. The review needs no start from here: the PR's CI starts it once
+    # green (ci.yml review-next). `jobs.mjs check` is what the next run's
+    # `jobs.mjs next` would take, read-only, with its pauses (while main is red,
+    # red-CI rounds wait except on the PR that fixes main). Its one write is
+    # starting nightly-build again, guarded by chain.mjs; main's fix past the
+    # daily cap, never past the busy check.
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.done == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read          # the `ready` queue, claims and the "main is red" issue
+      pull-requests: read   # the builder's PRs: fix rounds and claims
+      actions: write        # start nightly-build (dispatch); read main's and the PRs' CI
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: See what has work
+        id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          R=scripts/routines
+          # Exit 3 (jobs.mjs CHECK_MAIN_RED): the job is main's fix, which is started past the daily cap.
+          node "$R/jobs.mjs" --repo "$OCTOPUSH_ROUTINE_REPO" check && rc=0 || rc=$?
+          if [ "$rc" = 0 ]; then echo "builder=yes" >> "$GITHUB_OUTPUT"; elif [ "$rc" = 3 ]; then echo "builder=main-red" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Start the next build (never while one runs or waits; capped per day, but for main's fix)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILDER: ${{ steps.next.outputs.builder }}
+        run: |
+          if [ "$BUILDER" = main-red ]; then node scripts/routines/chain.mjs dispatch nightly-build.yml --main-red; elif [ "$BUILDER" = yes ]; then node scripts/routines/chain.mjs dispatch nightly-build.yml; else echo "nothing more to build"; fi

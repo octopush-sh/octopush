@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Job picker for the nightly builders (docs/ROUTINES.md §2).
 //
-//   jobs.mjs check                 exit 0 when there is a job (read-only, fast)
+//   jobs.mjs check                 exit 0 when there is a job (read-only, fast); in the app repo, exit 3
+//                                  (CHECK_MAIN_RED) when that job is main's fix while main is red, which
+//                                  the chain jobs start past their daily cap (chain.mjs --main-red)
 //   jobs.mjs next                  print the next job, fixes first:
 //                                    pr<TAB>number<TAB>branch<TAB>title<TAB>url   (review sent back, red CI,
 //                                                                                  or conflicts with main)
@@ -149,8 +151,14 @@ export function orderedJobs(gh, repo, ids, now, { health, issue, opened = false 
   const headRed = headIsRed(health);
   const issues = issueJobs(gh, repo, ids, now);
   const fixesMain = (p) => !!issue && closingRefs(`${p.title}\n${p.body}`).includes(issue.number);
-  const fixes = fixJobs(gh, repo, ids, now).filter((j) => !headRed || j.reason !== "red-ci" || fixesMain(j.pr));
-  fixes.push(...behindMainJobs(gh, repo, ids, now, { health, issue }, fixes.map((j) => j.pr.number)));
+  const found = fixJobs(gh, repo, ids, now).filter((j) => !headRed || j.reason !== "red-ci" || fixesMain(j.pr));
+  found.push(...behindMainJobs(gh, repo, ids, now, { health, issue }, found.map((j) => j.pr.number)));
+  // While main is red (its head, or inherited), a round on the PR that closes its
+  // (takeable) issue is main's fix: it comes before every other fix, as the issue
+  // comes before every other job, and the chain jobs start it past their daily
+  // cap (`mainRed`). Bounded by the one issue and MAX_FIX_ROUNDS.
+  const forMain = (j) => health?.state === "red" && takeable(issue) && fixesMain(j.pr);
+  const fixes = [...found.filter(forMain).map((j) => ({ ...j, mainRed: true })), ...found.filter((j) => !forMain(j))];
   // Just opened: nobody can have claimed it yet, even if the list hasn't caught up.
   const top = headRed && takeable(issue) ? issues.find((i) => i.number === issue.number) ?? (opened ? issue : null) : null;
   return { top, fixes, issues: top ? issues.filter((i) => i.number !== top.number) : issues };
@@ -223,34 +231,20 @@ async function main() {
   const now = Date.now();
   if (repo === WEB_REPO) return webMain({ cmd, kind, num, gh, ids, baseIds, now });
   if (cmd === "check") {
-    const state = mainState(gh, repo, ids);
+    const j = appWork(gh, repo, ids, now);
+    if (!j) { console.log(`no review fixes and no unclaimed ready issues in ${repo}`); return 1; }
     // Red with no issue yet: `next` opens it, so that is work.
-    if (headIsRed(state.health) && !state.issue) { console.log("work: main is red (its issue is opened by the next build)"); return 0; }
-    const { top, fixes, issues } = orderedJobs(gh, repo, ids, now, state);
-    if (top) { console.log(`work: issue #${top.number} (main is red)`); return 0; }
-    const f = fixes.filter((j) => !j.stale);
-    if (f.length) { console.log(`work: pr #${f[0].pr.number} (${f[0].reason})`); return 0; }
-    if (issues.length) { console.log(`work: issue #${issues[0].number}`); return 0; }
-    console.log(`no review fixes and no unclaimed ready issues in ${repo}`);
-    return 1;
+    if (j.kind === "main-red") console.log("work: main is red (its issue is opened by the next build)");
+    else console.log(`work: ${j.kind} #${j.n}${j.reason ? ` (${j.reason})` : ""}`);
+    if (checkExit(j) === CHECK_MAIN_RED) console.log("main's fix: the chain starts it past its daily cap");
+    return checkExit(j);
   }
   assertActingAs(gh, ids.builder, ids);
   if (cmd === "next") {
-    const { top, fixes, issues } = orderedJobs(gh, repo, ids, now, mainState(gh, repo, ids, { write: true }));
-    if (top) { console.log(jobLine({ kind: "issue", n: top.number, title: top.title, url: top.html_url }, repo)); return 0; }
-    for (const j of fixes) {
-      if (j.stale) {
-        gh.send("POST", `repos/${repo}/issues/${j.pr.number}/labels`, { labels: ["needs-owner"] });
-        gh.send("POST", `repos/${repo}/issues/${j.pr.number}/comments`, { body: `Still failing after ${MAX_FIX_ROUNDS} fix rounds or a week of red CI — parking for the owner.\n\n<!-- octopush-jobs:stale -->` });
-        continue;
-      }
-      console.log(jobLine({ kind: "pr", n: j.pr.number, branch: j.pr.head.ref, title: j.pr.title, url: j.pr.html_url }, repo));
-      return 0;
-    }
-    const [i] = issues;
-    if (i) { console.log(jobLine({ kind: "issue", n: i.number, title: i.title, url: i.html_url }, repo)); return 0; }
-    console.error(`nothing to do in ${repo}`);
-    return 1;
+    const j = nextAppJob(gh, repo, ids, now);
+    if (!j) { console.error(`nothing to do in ${repo}`); return 1; }
+    console.log(jobLine(j, repo));
+    return 0;
   }
   if ((cmd === "claim" || cmd === "release") && ["issue", "pr"].includes(kind) && /^\d+$/.test(num ?? "")) {
     if (cmd === "claim") gh.send("POST", `repos/${repo}/issues/${num}/labels`, { labels: ["in-progress"] });
@@ -260,6 +254,54 @@ async function main() {
   }
   console.error("usage: jobs.mjs check | next | claim issue|pr <n> | release issue|pr <n>");
   return 64;
+}
+
+/** `jobs.mjs check`'s exit code when the job is main's fix (`mainRed`): the chain jobs start it past their daily cap. */
+export const CHECK_MAIN_RED = 3;
+/** `jobs.mjs check`'s exit code for appWork's answer: 1 nothing, 0 work, CHECK_MAIN_RED main's fix. */
+export const checkExit = (j) => (!j ? 1 : j.mainRed === true ? CHECK_MAIN_RED : 0);
+
+/**
+ * The builder's next job in the app repo (and Epiku's), read-only (`check`;
+ * the chain jobs): what nextAppJob would pick, without opening the "main is
+ * red" issue or parking a stale PR (`next` does both; here a stale PR is only
+ * skipped). `{ kind, n, reason?, mainRed? }`; `{ kind: "main-red", n: null }`
+ * when main's head is red and its issue isn't open yet (`next` opens it and
+ * takes it); or null. The pauses are orderedJobs': while main's head is red,
+ * red-CI rounds wait, except on the PR that fixes main. `mainRed: true` marks
+ * main's fix — its issue, or a round on the PR that closes it while main is
+ * red — which the chain jobs start past their daily cap (never past their busy
+ * check). Only the app repo has a "main is red" issue.
+ */
+export function appWork(gh, repo, ids, now, state = mainState(gh, repo, ids)) {
+  if (headIsRed(state.health) && !state.issue) return { kind: "main-red", n: null, mainRed: true };
+  const { top, fixes, issues } = orderedJobs(gh, repo, ids, now, state);
+  if (top) return { kind: "issue", n: top.number, reason: "main is red", mainRed: true };
+  const f = fixes.find((j) => !j.stale);
+  if (f) return { kind: "pr", n: f.pr.number, reason: f.reason, ...(f.mainRed ? { mainRed: true } : {}) };
+  const [i] = issues;
+  return i ? { kind: "issue", n: i.number } : null;
+}
+
+/**
+ * The builder's queue in the app repo (and Epiku's), for `next`: the "main is
+ * red" issue while main's head is red (opened or updated here), then fixes (a
+ * stale one is parked and skipped), then the oldest unclaimed `ready` issue.
+ * `{ kind, n, branch?, title, url }` or null.
+ */
+export function nextAppJob(gh, repo, ids, now) {
+  const { top, fixes, issues } = orderedJobs(gh, repo, ids, now, mainState(gh, repo, ids, { write: true }));
+  if (top) return { kind: "issue", n: top.number, title: top.title, url: top.html_url };
+  for (const j of fixes) {
+    if (j.stale) {
+      gh.send("POST", `repos/${repo}/issues/${j.pr.number}/labels`, { labels: ["needs-owner"] });
+      gh.send("POST", `repos/${repo}/issues/${j.pr.number}/comments`, { body: `Still failing after ${MAX_FIX_ROUNDS} fix rounds or a week of red CI — parking for the owner.\n\n<!-- octopush-jobs:stale -->` });
+      continue;
+    }
+    return { kind: "pr", n: j.pr.number, branch: j.pr.head.ref, title: j.pr.title, url: j.pr.html_url };
+  }
+  const [i] = issues;
+  return i ? { kind: "issue", n: i.number, title: i.title, url: i.html_url } : null;
 }
 
 /**

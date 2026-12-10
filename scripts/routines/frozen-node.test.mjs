@@ -128,11 +128,15 @@ for (const b of BUILDERS) {
     }[b.file];
     assert.ok(text.replace(/[ \t]+#[^\n]*$/gm, "").includes(perms), "the workflow's permissions");
     assert.doesNotMatch(jobText(text, "build"), /\n\s*permissions:/, "the job that runs the agent never widens them");
-    // The website and Epiku builders end with a `chain` job (chain.mjs) on a fresh runner: it may
-    // start this repo's workflows (actions: write) and read, nothing else. No other job widens them.
+    // Every builder ends with a `chain` job (chain.mjs) on a fresh runner: it may start this
+    // repo's workflows (actions: write) and read, nothing else. No other job widens them.
     const chain = jobText(text, "chain");
-    const chainPerms = { "web-build.yml": { contents: "read", issues: "read", actions: "write" }, "epiku-build.yml": { contents: "read", actions: "write" } }[b.file];
-    assert.equal(!!chain, !!chainPerms, "a chain job only in the lanes that chain this way");
+    const chainPerms = {
+      "nightly-build.yml": { contents: "read", issues: "read", "pull-requests": "read", actions: "write" },
+      "web-build.yml": { contents: "read", issues: "read", actions: "write" },
+      "epiku-build.yml": { contents: "read", actions: "write" },
+    }[b.file];
+    assert.ok(chain && chainPerms, "a chain job in every builder");
     assert.equal((text.match(/\n\s*permissions:/g) ?? []).length, chain ? 2 : 1, "no job widens them but the chain job");
     if (chain) {
       const block = /\n    permissions:\n((?:      [a-z-]+: [a-z]+[^\n]*\n)+)/.exec(chain);
