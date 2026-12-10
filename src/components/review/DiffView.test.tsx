@@ -47,7 +47,7 @@ describe("DiffView", () => {
     const onOpen = vi.fn();
     const unshown = [
       { path: "src/components/settings/AccountPane.tsx", status: "modified" as const, why: "Past the diff's 1 MB limit, so its lines aren't shown." },
-      { path: "src/gone.ts", status: "deleted" as const, why: "The diff has no lines for this file yet." },
+      { path: "src/gone.ts", status: "deleted" as const, why: "Git lists this file as changed, but its diff has no lines." },
     ];
     const { container, getByText, getAllByRole } = render(
       <DiffView files={files} unshown={unshown} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={onOpen} />,
@@ -58,6 +58,8 @@ describe("DiffView", () => {
     // A deleted file has nothing to open.
     const open = getAllByRole("button", { name: "Open the file" });
     expect(open).toHaveLength(1);
+    // The ghost action beside the line (#1470).
+    expect(open[0]).toHaveAttribute("data-variant", "ghost");
     fireEvent.click(open[0]);
     expect(onOpen).toHaveBeenCalledWith("src/components/settings/AccountPane.tsx", 1);
   });
@@ -70,12 +72,27 @@ describe("DiffView", () => {
     expect(getByText("A new folder the diff doesn't list file by file.")).toBeTruthy();
     expect(queryByRole("button", { name: "Open the file" })).toBeNull();
   });
+  it("shows a file whose lines are still on their way as reading, not as a bare sentence (#1470)", () => {
+    const unshown = [{ path: "src/AccountPane.tsx", status: "modified" as const, why: "Reading this file's changes…", reading: true }];
+    const { getByTestId, getByRole } = render(
+      <DiffView files={files} unshown={unshown} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />,
+    );
+    const reading = getByTestId("review-file-reading");
+    expect(reading).toHaveAttribute("role", "status");
+    expect(reading).toHaveAttribute("aria-busy", "true");
+    expect(reading).toHaveAttribute("data-tour", "review-file-no-lines");
+    expect(reading).toHaveTextContent("Reading this file's changes…");
+    // It fades in after a beat, so a diff that lands at once never flashes it.
+    expect(reading).toHaveClass("octo-fade-in");
+    expect(reading.style.animationDelay).toBe("120ms");
+    expect(getByRole("button", { name: "Open the file" })).toHaveAttribute("data-variant", "ghost");
+  });
   it("shows the cards instead of the empty state when no changed file has lines (#1407)", () => {
-    const unshown = [{ path: "notes.md", status: "modified" as const, why: "The diff has no lines for this file yet." }];
+    const unshown = [{ path: "notes.md", status: "modified" as const, why: "Git lists this file as changed, but its diff has no lines." }];
     const props = { workspacePath: "/w", onAccept: vi.fn(), onReject: vi.fn(), onWhy: vi.fn(), onOpen: vi.fn() };
     const { container, getByText, rerender } = render(<DiffView files={[]} unshown={unshown} {...props} />);
     expect(container.querySelectorAll("[data-file-card]")).toHaveLength(1);
-    expect(getByText("The diff has no lines for this file yet.")).toBeTruthy();
+    expect(getByText("Git lists this file as changed, but its diff has no lines.")).toBeTruthy();
     // Still loading or failed: that state wins over cards from a stale status.
     rerender(<DiffView files={[]} unshown={unshown} status="loading" {...props} />);
     expect(container.querySelectorAll("[data-file-card]")).toHaveLength(0);

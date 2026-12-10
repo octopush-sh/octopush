@@ -17,6 +17,8 @@ import { ReviewCanvas, REVIEWBAR_MORE_BELOW } from "./ReviewCanvas";
 import { ipc } from "../lib/ipc";
 import { useReviewPrefs } from "../stores/reviewPrefsStore";
 import { useEditorStore } from "../stores/editorStore";
+import { useReviewUnshown } from "../stores/reviewUnshownStore";
+import { READING_GRACE_MS } from "../lib/unshownChanges";
 import type { OpenFile } from "../stores/editorStore";
 
 // ─── Mock ipc ─────────────────────────────────────────────────────
@@ -708,10 +710,26 @@ describe("ReviewCanvas misc", () => {
     });
     const quietCards = () => document.querySelectorAll("[data-unshown]");
 
-    it("gives a file status lists and the diff doesn't a card that names no cause", () => {
-      renderCanvas({ gitStatus: status("src/foo.ts", "notes.md"), diffWorkspaceId: "ws-1" });
-      expect(quietCards()).toHaveLength(1);
-      expect(screen.getByText("The diff has no lines for this file yet.")).toBeInTheDocument();
+    it("reads a file status lists and the diff doesn't as on its way, then says plainly it has no lines (#1470)", () => {
+      vi.useFakeTimers();
+      try {
+        const { unmount } = renderCanvas({ gitStatus: status("src/foo.ts", "notes.md"), diffWorkspaceId: "ws-1" });
+        expect(quietCards()).toHaveLength(1);
+        expect(screen.getByTestId("review-file-reading")).toHaveTextContent("Reading this file's changes…");
+        // The Companion's count leaves it out while Review is on screen.
+        expect(useReviewUnshown.getState().byWs["ws-1"]).toEqual({ reading: 1, empty: 0 });
+
+        act(() => vi.advanceTimersByTime(READING_GRACE_MS));
+        expect(screen.queryByTestId("review-file-reading")).toBeNull();
+        expect(screen.getByText("Git lists this file as changed, but its diff has no lines.")).toBeInTheDocument();
+        expect(useReviewUnshown.getState().byWs["ws-1"]).toEqual({ reading: 0, empty: 1 });
+
+        // Leaving Review hands the full count back to the Companion.
+        unmount();
+        expect(useReviewUnshown.getState().byWs["ws-1"]).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("gives an untracked folder no card once the diff has its files", () => {

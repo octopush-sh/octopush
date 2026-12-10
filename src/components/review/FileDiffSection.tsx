@@ -270,9 +270,10 @@ export function FileDiffSection({
 }
 
 /** A changed file the diff has no lines for (#1407): the file card's frame
- *  and header (status letter, path), and one quiet line saying why, with a
- *  way to open the file (none for a deleted file or a folder entry). No
- *  fold, no viewed mark: there is nothing to read. */
+ *  and header (status letter, path), and one quiet line saying why (a
+ *  reading state while its lines are still on their way, #1470), with a
+ *  ghost way to open the file (none for a deleted file or a folder entry).
+ *  No fold, no viewed mark: there is nothing to read. */
 export function UnshownFileCard({ change, tour = false, onOpen }: { change: UnshownChange; tour?: boolean; onOpen?: () => void }) {
   const { status } = change;
   const statusColor =
@@ -298,14 +299,31 @@ export function UnshownFileCard({ change, tour = false, onOpen }: { change: Unsh
         </span>
       </div>
       <div className="flex items-center gap-2 px-3 py-2">
-        <span
-          data-tour={tour ? tourId("review-file-no-lines") : undefined}
-          className="min-w-0 flex-1 text-[12px] leading-[1.5] text-octo-mute"
-        >
-          {change.why}
-        </span>
+        {change.reading ? (
+          // Its lines are still on their way (#1470): the label and a
+          // skeleton row, faded in after a beat so a diff that lands at once
+          // never flashes it; never a bare sentence that reads as a failure.
+          <div
+            role="status"
+            aria-busy="true"
+            data-tour={tour ? tourId("review-file-no-lines") : undefined}
+            data-testid="review-file-reading"
+            className="octo-fade-in flex min-w-0 flex-1 flex-col gap-1.5"
+            style={{ animationDelay: "120ms" }}
+          >
+            <span className="text-[12px] leading-[1.5] text-octo-mute">{change.why}</span>
+            <div aria-hidden className="h-2 w-[55%] rounded-[4px] bg-octo-panel-2" />
+          </div>
+        ) : (
+          <span
+            data-tour={tour ? tourId("review-file-no-lines") : undefined}
+            className="min-w-0 flex-1 text-[12px] leading-[1.5] text-octo-mute"
+          >
+            {change.why}
+          </span>
+        )}
         {onOpen && (
-          <Button size="sm" onClick={onOpen} title={`Open ${change.path} in the editor`}>
+          <Button variant="ghost" size="sm" onClick={onOpen} title={`Open ${change.path} in the editor`}>
             Open the file
           </Button>
         )}

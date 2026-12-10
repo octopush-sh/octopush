@@ -46,6 +46,7 @@ import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedCont
 import { LIFTED_GROUND } from "../lib/menuStyles";
 import { baseName, commitCount, isDiffTruncated, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
 import { unshownChanges } from "../lib/unshownChanges";
+import { useSettledUnshown } from "../hooks/useSettledUnshown";
 import { isStaleHunkError, type TurnReadState, type TurnScope } from "../lib/turnChanges";
 
 // ─── Types ─────────────────────────────────────────────────────────
@@ -511,7 +512,7 @@ export function ReviewCanvas({
   // and once it was read with the Ignore whitespace option on screen, so a
   // toggle never pairs the new option with the old diff.
   const diffReadIgnoreWs = diffIgnoreWhitespace ?? ignoreWhitespace;
-  const unshown = useMemo(
+  const unshownRaw = useMemo(
     () =>
       source !== "working" || diffStatus || !gitStatus || diffReadIgnoreWs !== ignoreWhitespace
         ? []
@@ -521,6 +522,10 @@ export function ReviewCanvas({
           }),
     [source, diffStatus, gitStatus, diffFiles, gitDiff, diffReadIgnoreWs, ignoreWhitespace],
   );
+  // A file with no known cause reads as still on its way for a few git
+  // reads, then says plainly it has no lines; the Companion's count leaves
+  // such files out (#1470).
+  const unshown = useSettledUnshown(workspaceId, unshownRaw);
 
   const sbs = readingMode === "sbs";
 
