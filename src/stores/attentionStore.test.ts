@@ -110,6 +110,33 @@ describe("attentionStore — one wait per waiting session", () => {
     s.clearForTerminal("ws-a", "t1");
     expect(Object.keys(useAttentionStore.getState().waitsByTerminal)).toEqual(["t2"]);
   });
+
+  it("opens a wait for a turn that stopped on an API error, which clears like a prompt", () => {
+    const s = useAttentionStore.getState();
+    s.ping("ws-a", "terminal", "t1", "failed-rate-limit");
+    expect(useAttentionStore.getState().waitsByTerminal.t1?.reason).toBe("failed-rate-limit");
+    expect(useAttentionStore.getState().flagsByWs["ws-a"].reason).toBe("failed-rate-limit");
+    s.clearWait("t1");
+    expect(useAttentionStore.getState().waitsByTerminal.t1).toBeUndefined();
+    expect(useAttentionStore.getState().flagsByWs["ws-a"]).toBeUndefined();
+  });
+});
+
+describe("attentionStore — a turn the user stopped", () => {
+  beforeEach(() => {
+    useAttentionStore.setState({ flagsByWs: {}, waitsByTerminal: {}, stoppedByTerminal: {}, lastChimeAt: 0 });
+  });
+
+  it("is marked per session, raises no flag, and goes with the session", () => {
+    const s = useAttentionStore.getState();
+    s.setStopped("t1", true);
+    s.setStopped("t2", true);
+    s.setStopped("t2", false);
+    expect(useAttentionStore.getState().stoppedByTerminal).toEqual({ t1: true });
+    expect(useAttentionStore.getState().flagsByWs).toEqual({});
+    s.clearForTerminal("ws-a", "t1");
+    expect(useAttentionStore.getState().stoppedByTerminal).toEqual({});
+  });
 });
 
 describe("attentionStore — why a terminal wants you", () => {

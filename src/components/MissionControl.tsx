@@ -24,7 +24,7 @@ import { INTENT_ICON } from "../lib/missionIntent";
 import { runStatusMeta, isTransientHalt } from "../lib/runStatus";
 import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
 import { lastActivity } from "../lib/liveLine";
-import { claudeWaitReason, claudeWaitingCopy, type ClaudeWaitReason } from "../lib/claudeWaiting";
+import { claudeWaitReason, claudeWaitingCopy, claudeWaitingSentence, type ClaudeWaitReason } from "../lib/claudeWaiting";
 import { stageTitle } from "../lib/stageMeta";
 import { formatUsd } from "../lib/cost";
 import { OverlayRoom, RoomClose, RoomHeader } from "./primitives/OverlayRoom";
@@ -441,7 +441,7 @@ export function attentionCopy(
     };
   }
   if (item.flag === "chat") return { word: "waiting in Talk", brief: "A conversation finished — your move." };
-  if (item.waiting) return { word: claudeWaitingCopy(item.waiting), brief: `Claude Code is ${claudeWaitingCopy(item.waiting)}.` };
+  if (item.waiting) return { word: claudeWaitingCopy(item.waiting), brief: claudeWaitingSentence(item.waiting) };
   return { word: "terminal bell", brief: "A terminal is asking for input." };
 }
 

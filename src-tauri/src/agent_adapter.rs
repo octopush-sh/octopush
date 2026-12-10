@@ -1146,8 +1146,8 @@ pub fn hooks_restricted(mdm: Option<&serde_json::Value>, files: Option<&serde_js
 // ─── Claude Code hooks (Run-mode attention, #287) ─────────────────
 //
 // In a worktree Octopush created, `Notification` (`permission_prompt`,
-// `idle_prompt`, `elicitation_dialog`, `elicitation_url_dialog`) and `Stop`
-// hooks go into `.claude/settings.local.json`,
+// `idle_prompt`, `elicitation_dialog`, `elicitation_url_dialog`), `Stop`,
+// `StopFailure` and `Interrupt` hooks go into `.claude/settings.local.json`,
 // merged with whatever the user keeps there. Each runs `octopush-mcp hook`,
 // which reads the payload below from stdin. A `Notification` hook also passes
 // `--kind <signal>` for the matcher it is registered under, so the matcher
@@ -1190,6 +1190,59 @@ pub enum HookSignal {
     /// `SessionEnd` — the session the payload names is over: `/exit`,
     /// `/clear`, `/resume` to another, logout, or the process was signalled.
     SessionEnded,
+    /// `Interrupt` (Claude Code 2.1.335) — the user stopped the turn.
+    Interrupted,
+    /// `StopFailure` — the turn ended on an API error of this kind.
+    Failed(HookFailure),
+}
+
+/// Why a `StopFailure` turn ended: the payload's error type, reduced to the
+/// kinds Octopush words. Never the error's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookFailure {
+    RateLimit,
+    Auth,
+    Billing,
+    Server,
+    OutputLimit,
+    /// A type Octopush doesn't word, or a payload without one.
+    Unknown,
+}
+
+impl HookFailure {
+    /// The `StopFailure` error types Claude Code documents (its matcher
+    /// values); anything else is [`HookFailure::Unknown`].
+    pub fn from_error_type(error: Option<&str>) -> Self {
+        match error.map(str::trim) {
+            Some("rate_limit") => HookFailure::RateLimit,
+            Some("authentication_failed") => HookFailure::Auth,
+            Some("billing_error") => HookFailure::Billing,
+            Some("server_error") => HookFailure::Server,
+            Some("max_output_tokens") => HookFailure::OutputLimit,
+            _ => HookFailure::Unknown,
+        }
+    }
+
+    pub const ALL: [HookFailure; 6] = [
+        HookFailure::RateLimit,
+        HookFailure::Auth,
+        HookFailure::Billing,
+        HookFailure::Server,
+        HookFailure::OutputLimit,
+        HookFailure::Unknown,
+    ];
+
+    /// The signal's queued name, which is also the `pty://attention` reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookFailure::RateLimit => "failed-rate-limit",
+            HookFailure::Auth => "failed-auth",
+            HookFailure::Billing => "failed-billing",
+            HookFailure::Server => "failed-server",
+            HookFailure::OutputLimit => "failed-output-limit",
+            HookFailure::Unknown => "failed-unknown",
+        }
+    }
 }
 
 impl HookSignal {
@@ -1200,6 +1253,8 @@ impl HookSignal {
             HookSignal::Settled => "settled",
             HookSignal::SessionStarted => "session-start",
             HookSignal::SessionEnded => "session-end",
+            HookSignal::Interrupted => "interrupted",
+            HookSignal::Failed(kind) => kind.as_str(),
         }
     }
 
@@ -1210,8 +1265,15 @@ impl HookSignal {
             "settled" => Some(HookSignal::Settled),
             "session-start" => Some(HookSignal::SessionStarted),
             "session-end" => Some(HookSignal::SessionEnded),
-            _ => None,
+            "interrupted" => Some(HookSignal::Interrupted),
+            _ => HookFailure::ALL.into_iter().find(|k| k.as_str() == s).map(HookSignal::Failed),
         }
+    }
+
+    /// A turn that ended without finishing: stopped by the user, or on an
+    /// API error. Only the terminal's own interactive session may say so.
+    pub fn is_turn_cut(self) -> bool {
+        matches!(self, HookSignal::Interrupted | HookSignal::Failed(_))
     }
 
     /// The two signals that say which session a terminal runs, not that it
@@ -1245,9 +1307,16 @@ pub struct HookEvent {
     pub cwd: Option<String>,
 }
 
+/// The `StopFailure` payload field that holds the error type (`rate_limit`,
+/// `billing_error`, …), as Claude Code's hooks reference documents it. Not
+/// yet pinned by a live recording (fixtures `claude-code/2.1.335`): a payload
+/// without it still reads as a failure, of an unknown kind.
+pub const STOP_FAILURE_ERROR_FIELD: &str = "error";
+
 /// Read a hook's stdin payload. Keyed on `hook_event_name`; for a
 /// `Notification`, the `--kind` the hook was registered with (`kind`) wins,
-/// and only without one is `notification_type` read. Anything else is `None`.
+/// and only without one is `notification_type` read. A `StopFailure` keeps
+/// only its error type ([`STOP_FAILURE_ERROR_FIELD`]). Anything else is `None`.
 pub fn parse_hook_event(payload: &serde_json::Value, kind: Option<&str>) -> Option<HookEvent> {
     let signal = match payload.get("hook_event_name")?.as_str()? {
         "Notification" => match kind.and_then(HookSignal::parse) {
@@ -1260,6 +1329,10 @@ pub fn parse_hook_event(payload: &serde_json::Value, kind: Option<&str>) -> Opti
         "Stop" => HookSignal::Settled,
         "SessionStart" => HookSignal::SessionStarted,
         "SessionEnd" => HookSignal::SessionEnded,
+        "Interrupt" => HookSignal::Interrupted,
+        "StopFailure" => HookSignal::Failed(HookFailure::from_error_type(
+            payload.get(STOP_FAILURE_ERROR_FIELD).and_then(serde_json::Value::as_str),
+        )),
         _ => return None,
     };
     let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
@@ -1349,6 +1422,11 @@ pub fn merge_claude_hooks(settings: serde_json::Value, hook_bin: &Path) -> Optio
         add("Notification", json!({ "matcher": matcher, "hooks": [ours(Some(kind))] }))?;
     }
     add("Stop", json!({ "hooks": [ours(None)] }))?;
+    // The two other ways a turn ends: on an API error (no matcher, so every
+    // error type) and stopped by the user. A CLI that doesn't know an event
+    // ignores it.
+    add("StopFailure", json!({ "hooks": [ours(None)] }))?;
+    add("Interrupt", json!({ "hooks": [ours(None)] }))?;
     // Which session the terminal runs. No matcher: every source (startup,
     // resume, clear, compact, fork) and every reason counts. `SessionStart`
     // is async like the rest, so it never delays the prompt. `SessionEnd` is
@@ -1575,11 +1653,22 @@ mod tests {
             ("Notification".to_string(), Some("elicitation_dialog".to_string())),
             ("Notification".to_string(), Some("elicitation_url_dialog".to_string())),
             ("Notification".to_string(), Some("idle_prompt".to_string())),
+            ("Interrupt".to_string(), None),
             ("Notification".to_string(), Some("permission_prompt".to_string())),
             ("SessionEnd".to_string(), None),
             ("SessionStart".to_string(), None),
             ("Stop".to_string(), None),
+            ("StopFailure".to_string(), None),
         ]);
+        // The two other turn endings: async, no matcher (every error type),
+        // the same command as `Stop`.
+        for event in ["StopFailure", "Interrupt"] {
+            let group = &merged["hooks"][event][0];
+            assert!(group.get("matcher").is_none(), "{event}");
+            assert_eq!(group["hooks"][0], serde_json::json!({
+                "type": "command", "command": hook_command(Path::new(BIN), None), "async": true
+            }), "{event}");
+        }
         // The session hooks run the silent command. SessionStart is async;
         // SessionEnd is not, so it lands before the process is gone.
         let start = &merged["hooks"]["SessionStart"][0]["hooks"][0];
@@ -1647,6 +1736,8 @@ mod tests {
         // with nothing for the user to do.
         let events: Vec<_> = our_commands(&upgraded).into_iter().map(|(event, _)| event).collect();
         assert!(events.contains(&"SessionStart".to_string()) && events.contains(&"SessionEnd".to_string()), "{events:?}");
+        // And the turn endings added for Claude Code 2.1.335.
+        assert!(events.contains(&"StopFailure".to_string()) && events.contains(&"Interrupt".to_string()), "{events:?}");
         assert_eq!(upgraded["permissions"], old["permissions"]);
         assert_eq!(upgraded["hooks"]["Notification"][0], user_hook, "the user's hook stays first");
         // Another sweep changes nothing; removal gives the user's settings back.
@@ -1665,17 +1756,20 @@ mod tests {
             "permissions": { "allow": ["Bash(npm test)"] },
             "hooks": {
                 "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }],
+                "StopFailure": [{ "matcher": "rate_limit", "hooks": [{ "type": "command", "command": "say limited" }] }],
                 "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "./guard.sh" }] }]
             }
         });
         let once = merge_claude_hooks(user.clone(), Path::new("/old/octopush-mcp")).unwrap();
         // Re-installing from a moved app replaces ours instead of adding more.
         let twice = merge_claude_hooks(once, Path::new(BIN)).unwrap();
-        assert_eq!(our_commands(&twice).len(), 7);
+        assert_eq!(our_commands(&twice).len(), 9);
         assert!(!twice.to_string().contains("/old/octopush-mcp"));
         assert_eq!(twice["permissions"], user["permissions"]);
         assert_eq!(twice["hooks"]["PreToolUse"], user["hooks"]["PreToolUse"]);
         assert_eq!(twice["hooks"]["Stop"][0], user["hooks"]["Stop"][0], "the user's Stop hook stays first");
+        assert_eq!(twice["hooks"]["StopFailure"][0], user["hooks"]["StopFailure"][0], "the user's StopFailure hook stays first");
+        assert_eq!(twice["hooks"]["StopFailure"].as_array().unwrap().len(), 2);
         // Stripping gives the user's file back exactly.
         assert_eq!(strip_claude_hooks(twice), user);
     }
@@ -1841,7 +1935,7 @@ mod tests {
         // No file: created, then removed with its `.claude/` directory.
         assert!(install_claude_hooks(wt.path(), Path::new(BIN)).unwrap());
         let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(our_commands(&written).len(), 7);
+        assert_eq!(our_commands(&written).len(), 9);
         remove_claude_hooks(wt.path()).unwrap();
         assert!(!file.exists() && !wt.path().join(".claude").exists());
 
@@ -1884,6 +1978,39 @@ mod tests {
         for s in [HookSignal::NeedsPermission, HookSignal::NeedsInput, HookSignal::Settled] {
             assert_eq!(HookSignal::parse(s.as_str()), Some(s));
         }
+    }
+
+    #[test]
+    fn interrupt_and_stop_failure_end_the_turn_and_keep_only_the_error_type() {
+        let p = |v: serde_json::Value| parse_hook_event(&v, None).map(|e| e.signal);
+        assert_eq!(p(serde_json::json!({ "hook_event_name": "Interrupt" })), Some(HookSignal::Interrupted));
+        let failed = |error: &str| p(serde_json::json!({ "hook_event_name": "StopFailure", "error": error }));
+        assert_eq!(failed("rate_limit"), Some(HookSignal::Failed(HookFailure::RateLimit)));
+        assert_eq!(failed("authentication_failed"), Some(HookSignal::Failed(HookFailure::Auth)));
+        assert_eq!(failed("billing_error"), Some(HookSignal::Failed(HookFailure::Billing)));
+        assert_eq!(failed("server_error"), Some(HookSignal::Failed(HookFailure::Server)));
+        assert_eq!(failed("max_output_tokens"), Some(HookSignal::Failed(HookFailure::OutputLimit)));
+        // An error type we don't word, or none at all, is still a failure.
+        assert_eq!(failed("invalid_request"), Some(HookSignal::Failed(HookFailure::Unknown)));
+        assert_eq!(p(serde_json::json!({ "hook_event_name": "StopFailure" })), Some(HookSignal::Failed(HookFailure::Unknown)));
+        assert_eq!(
+            p(serde_json::json!({ "hook_event_name": "StopFailure", "error": 429 })),
+            Some(HookSignal::Failed(HookFailure::Unknown))
+        );
+        // Only the kind is kept: never the message or the details.
+        let full = serde_json::json!({ "hook_event_name": "StopFailure", "session_id": "s1", "cwd": "/wt",
+            "error": "billing_error", "error_details": "secret detail", "last_assistant_message": "secret text" });
+        assert_eq!(
+            parse_hook_event(&full, Some("permission")),
+            Some(HookEvent { signal: HookSignal::Failed(HookFailure::Billing), session_id: Some("s1".into()), cwd: Some("/wt".into()) })
+        );
+        // Queued by name and read back; neither is a session signal, both cut a turn.
+        for s in HookFailure::ALL.map(HookSignal::Failed).into_iter().chain([HookSignal::Interrupted]) {
+            assert_eq!(HookSignal::parse(s.as_str()), Some(s));
+            assert!(!s.is_session() && s.is_turn_cut(), "{s:?}");
+        }
+        assert!(!HookSignal::Settled.is_turn_cut());
+        assert_eq!(HookSignal::parse("failed-bogus"), None);
     }
 
     #[test]

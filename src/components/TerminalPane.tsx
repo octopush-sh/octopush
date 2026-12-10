@@ -19,7 +19,7 @@ import type {
   PtySettledEvent,
 } from "../lib/types";
 import { useAttentionStore } from "../stores/attentionStore";
-import { clearsWait, nextShownWaiting, type ShownWaitingEvent } from "../lib/attentionFocus";
+import { clearsWait, nextShownWaiting, nextStopped, type ShownWaitingEvent } from "../lib/attentionFocus";
 import { claudeWaitReason, notifyClaudeWaiting } from "../lib/claudeWaiting";
 import { sessionAgent, useTerminalsStore } from "../stores/terminalsStore";
 import { useTerminalPrefs, type TerminalGround, type TerminalPrefs } from "../stores/terminalPrefsStore";
@@ -266,6 +266,8 @@ export function TerminalPane({
       if (next !== current) store.setShownWaiting(terminalId, next);
       // The same answers end the wait the session tabs mark while it is off screen.
       if (clearsWait(event)) store.clearWait(terminalId);
+      // "stopped by you", after Claude Code's `Interrupt` hook.
+      store.setStopped(terminalId, nextStopped(terminalId in store.stoppedByTerminal, event));
     },
     [terminalId],
   );
@@ -667,10 +669,11 @@ export function TerminalPane({
     });
 
     // Claude Code's `Stop` hook: the turn ended, so it is no longer waiting.
+    // Its `Interrupt` hook ends it too, and the session reads "stopped by you".
     let unlistenSettled: UnlistenFn | undefined;
     listen<PtySettledEvent>("pty://settled", (ev) => {
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
-      applyShownWaiting({ type: "settled" });
+      applyShownWaiting({ type: "settled", ending: ev.payload.ending === "interrupted" ? "interrupted" : undefined });
     }).then((u) => {
       unlistenSettled = u;
     });

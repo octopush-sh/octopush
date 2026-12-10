@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTerminalsStore, type TerminalState } from "../../stores/terminalsStore";
 import { useAttentionStore } from "../../stores/attentionStore";
-import { claudeWaitingCopy, type ClaudeWaitReason } from "../../lib/claudeWaiting";
+import { claudeWaitingCopy, isClaudeFailure, type ClaudeWaitReason } from "../../lib/claudeWaiting";
 import { ModalShell } from "../ModalShell";
 import { Button } from "../controls/Button";
 import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE } from "../../lib/sheetStyles";
@@ -98,7 +98,12 @@ export function useCloseSession(
         ) : (
           "A command"
         )}{" "}
-        {pendingWait ? `is ${claudeWaitingCopy(pendingWait)}` : "is still running"} in{" "}
+        {pendingWait
+          ? isClaudeFailure(pendingWait)
+            ? claudeWaitingCopy(pendingWait)
+            : `is ${claudeWaitingCopy(pendingWait)}`
+          : "is still running"}{" "}
+        in{" "}
         <span className="text-octo-ivory">{pending.label}</span>. Closing ends it now, and the session can&apos;t be
         reopened: its scrollback goes with it.
       </p>
