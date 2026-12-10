@@ -28154,6 +28154,57 @@ mod refused_calls_tests {
         assert!(!failed.artifact.text.contains("refused"));
         assert_eq!(refused_handoff(&[]), "");
     }
+
+    #[test]
+    fn a_refused_command_naming_a_slashed_path_names_the_worktree_fix_on_an_old_cli() {
+        use crate::orchestrator::cli_runner::{
+            worktree_path_refusal_note, CLAUDE_WORKTREE_PATH_REFUSAL_FIX, WORKTREE_PATH_REFUSAL_NOTE,
+        };
+        let bash = |hint: &str| RefusedCall { tool: "Bash".into(), hint: hint.into(), count: 1 };
+        assert!(WORKTREE_PATH_REFUSAL_NOTE.starts_with(&format!("Claude Code {CLAUDE_WORKTREE_PATH_REFUSAL_FIX} fixes")));
+        assert!(WORKTREE_PATH_REFUSAL_NOTE.ends_with("Update Claude Code."));
+        assert!(!WORKTREE_PATH_REFUSAL_NOTE.starts_with(REFUSED_NOTICE_PREFIX), "the card's verdict line shows it");
+        // #1473: a relative path or a branch with a `/`, anywhere in the command.
+        for hint in [
+            "pytest tests/eval",
+            "git checkout feature/x",
+            "ls x/source/",
+            "./scripts/check.sh",
+            "cd ../shared && make",
+            "pytest --rootdir=tests/eval -q",
+            "EVAL_DIR=tests/eval pytest",
+            "cat 'docs/a b.md'",
+            "git diff origin/main...",
+        ] {
+            let calls = [bash(hint)];
+            assert_eq!(worktree_path_refusal_note(&calls, Some("2.1.336")), Some(WORKTREE_PATH_REFUSAL_NOTE), "{hint}");
+        }
+        // No slashed relative word: an absolute or home path, a URL, a
+        // redirection, a variable, a flag, or no slash at all.
+        for hint in [
+            "npm test",
+            "cat /etc/hosts",
+            "ls ~/projects/app",
+            "curl https://example.com/a/b",
+            "make 2>/dev/null",
+            "echo $HOME/x",
+            "rm -rf -- -a/b",
+            "",
+        ] {
+            assert_eq!(worktree_path_refusal_note(&[bash(hint)], Some("2.1.300")), None, "{hint}");
+        }
+        // Only a Bash call: a Read of tests/eval is another refusal.
+        let read = RefusedCall { tool: "Read".into(), hint: "tests/eval/a.py".into(), count: 1 };
+        assert_eq!(worktree_path_refusal_note(&[read.clone()], Some("2.1.336")), None);
+        // One matching call among others is enough.
+        let calls = [read, bash("npm test"), bash("pytest tests/eval")];
+        assert_eq!(worktree_path_refusal_note(&calls, Some("2.1.330")), Some(WORKTREE_PATH_REFUSAL_NOTE));
+        // The fixed CLI, a newer one, an unknown or unreadable version, and nothing refused stay silent.
+        for v in [Some("2.1.337"), Some("2.2.0"), None, Some("unknown")] {
+            assert_eq!(worktree_path_refusal_note(&calls, v), None, "{v:?}");
+        }
+        assert_eq!(worktree_path_refusal_note(&[], Some("2.1.336")), None);
+    }
 }
 
 #[cfg(test)]

@@ -1843,6 +1843,37 @@ pub fn refused_handoff(calls: &[RefusedCall]) -> String {
     s
 }
 
+/// The journal line a stage's refused calls add on a Claude Code older than
+/// [`CLAUDE_WORKTREE_PATH_REFUSAL_FIX`]. Not a [`REFUSED_NOTICE_PREFIX`]
+/// line, so a finished stage's card shows it as its verdict.
+pub const WORKTREE_PATH_REFUSAL_NOTE: &str =
+    "Claude Code 2.1.337 fixes worktree sessions refusing commands that name a path or branch like tests/eval. Update Claude Code.";
+
+/// Whether one word of a shell command names a relative path or a branch
+/// with a `/` (`tests/eval`, `feature/x`, `./run.sh`); for `--dir=a/b` or
+/// `DIR=a/b`, what follows the `=`. Not an absolute or home path, a URL, a
+/// redirection (`2>/dev/null`) or a variable.
+fn names_slashed_path(word: &str) -> bool {
+    static SLASHED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[\w.@+-]+(?:/[\w.@+-]*)+$").expect("slashed path pattern")
+    });
+    let word = word.trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ',' | '(' | ')'));
+    let word = word.split_once('=').map_or(word, |(_, v)| v.trim_matches(|c: char| c == '\'' || c == '"'));
+    !word.starts_with('-') && SLASHED.is_match(word)
+}
+
+/// [`WORKTREE_PATH_REFUSAL_NOTE`] when Claude Code refused a Bash call whose
+/// command names a relative path or branch with a `/` ([`names_slashed_path`])
+/// and the known `cli_version` is older than [`CLAUDE_WORKTREE_PATH_REFUSAL_FIX`].
+/// `None` otherwise, and always for an unknown version. Pure.
+pub(crate) fn worktree_path_refusal_note(calls: &[RefusedCall], cli_version: Option<&str>) -> Option<&'static str> {
+    let old = cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, CLAUDE_WORKTREE_PATH_REFUSAL_FIX));
+    let named = calls
+        .iter()
+        .any(|c| c.tool == "Bash" && c.hint.split_whitespace().any(names_slashed_path));
+    (old && named).then_some(WORKTREE_PATH_REFUSAL_NOTE)
+}
+
 /// Free space for an unprivileged user on the volume holding `path`.
 #[allow(clippy::unnecessary_cast)] // statvfs field widths differ between macOS and Linux
 pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
@@ -4068,6 +4099,13 @@ pub const CLAUDE_FIRST_REQUEST_HANG_FIX: &str = "2.1.327";
 /// most of a stage's idle window).
 pub const CLAUDE_SLOW_GIT_STATUS_FIX: &str = "2.1.333";
 
+/// The first Claude Code whose worktree sessions and subagents stop refusing
+/// commands that name a path or branch such as `tests/eval` or `x/source`
+/// (2.1.337, #1473). Every CLI stage runs in a worktree, so before it a stage
+/// that runs `pytest tests/eval` can have the call refused
+/// ([`worktree_path_refusal_note`]).
+pub const CLAUDE_WORKTREE_PATH_REFUSAL_FIX: &str = "2.1.337";
+
 /// Whether a stream line is Claude's `system/init`.
 fn is_init_event(v: &Value) -> bool {
     v.get("type").and_then(Value::as_str) == Some("system") && v.get("subtype").and_then(Value::as_str) == Some("init")
@@ -5171,6 +5209,12 @@ impl CliRunner {
                         outcome.cli.ran_model = ran_model.lock().clone();
                         for call in &outcome.cli.refused_calls {
                             emitter.notice(&refused_notice(call));
+                        }
+                        if let Some(note) = worktree_path_refusal_note(
+                            &outcome.cli.refused_calls,
+                            cli_version.as_ref().and_then(|v| v.version.as_deref()),
+                        ) {
+                            emitter.notice(note);
                         }
                         let outcome = with_known_bad_release(
                             outcome,
