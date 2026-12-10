@@ -1650,10 +1650,10 @@ mod tests {
         let mut ours = our_commands(&merged);
         ours.sort();
         assert_eq!(ours, [
+            ("Interrupt".to_string(), None),
             ("Notification".to_string(), Some("elicitation_dialog".to_string())),
             ("Notification".to_string(), Some("elicitation_url_dialog".to_string())),
             ("Notification".to_string(), Some("idle_prompt".to_string())),
-            ("Interrupt".to_string(), None),
             ("Notification".to_string(), Some("permission_prompt".to_string())),
             ("SessionEnd".to_string(), None),
             ("SessionStart".to_string(), None),
