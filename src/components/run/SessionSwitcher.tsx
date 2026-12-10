@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { SWITCHER_EMPTY, SWITCHER_META, SWITCHER_NAME, SWITCHER_NEW, SwitcherFrame, switcherRowClass } from "./SwitcherFrame";
 import { RUN_PANES, useTerminalsStore } from "../../stores/terminalsStore";
-import { besideReplaces, useTerminalLayoutStore } from "../../stores/terminalLayoutStore";
+import { besideReplaces, slotName, useTerminalLayoutStore } from "../../stores/terminalLayoutStore";
 import { iconForSessionRole } from "../../lib/roleIcons";
 import { ROLE_WORD } from "../../lib/sessionRole";
 import { tourId } from "../../lib/tour/ids";
@@ -93,10 +93,18 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
   const openBeside = useTerminalsStore((s) => s.openBeside);
   const deleteTerminal = useTerminalsStore((s) => s.deleteTerminal);
   const layout = useTerminalLayoutStore((s) => s.runByWs[workspaceId]);
+  const split = useTerminalLayoutStore((s) => s.splitByWs[workspaceId]);
   // With no room left, a beside pick (⏎ when pairing, ⌥⏎ when switching)
-  // replaces the focused pane's session.
+  // replaces the focused pane's session: the header and the hint name that
+  // pane and its session, so the replacement is never a guess (it may be
+  // hidden behind a session shown on its own).
   const replaces = !talk && !!layout && besideReplaces(layout, RUN_PANES);
   const full = replaces;
+  const replacedWhere = replaces && layout
+    ? slotName(layout.slots.length, split ?? (layout.orientation === "stacked" ? "stacked" : "side"), layout.focused)
+    : null;
+  const replacedId = replaces && layout ? layout.slots[layout.focused] : null;
+  const replacedLabel = allTerminals.find((t) => t.id === replacedId)?.label ?? null;
   // A new session never lands in the focused pane from here (spec): when Run
   // is full, pairing mode drops the "Open a new session beside" row.
   const showNew = !(pairing && full);
@@ -220,7 +228,9 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
             data-testid="session-switcher-replaces"
             className="octo-fade-in border-b border-octo-hairline-soft px-4 py-2 text-[12px] text-octo-sage"
           >
-            Replaces the session in the focused pane
+            {replacedLabel && replacedWhere
+              ? `Replaces ${replacedLabel} in the ${replacedWhere} pane`
+              : "Replaces the session in the focused pane"}
           </div>
         )
       }
@@ -229,11 +239,13 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
         <>
           <span>↑↓ · Move</span>
           {pairing ? (
-            <span>⏎ · {replaces ? "Replace" : "Beside"}</span>
+            <span>⏎ · {replaces ? (replacedWhere ? `Replace ${replacedWhere}` : "Replace") : "Beside"}</span>
           ) : (
             <>
               <span>⏎ · Switch</span>
-              <span data-testid="session-switcher-alt-hint">⌥⏎ · {replaces ? "Replace" : "Beside"}</span>
+              <span data-testid="session-switcher-alt-hint">
+                ⌥⏎ · {replaces ? (replacedWhere ? `Replace ${replacedWhere}` : "Replace") : "Beside"}
+              </span>
             </>
           )}
           <span>⌫ · Close</span>

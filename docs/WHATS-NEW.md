@@ -147,6 +147,8 @@ Current anchors:
 | `run-terminal-ground` | The Run card's head, before the layout button: the terminal ground toggle (Moon / Sun) | `run/SessionTabs.tsx` |
 | `run-session-line` · `run-session-cell` · `run-new-session` | The Run card's head: the session tabs (the tabs, `+`, the ground toggle and the layout button at the right end) · the focused session's tab (its name, status dot and chevron; an icon tab opens its instant label on hover or keyboard focus) · the one `+`, *New session* | `run/SessionTabs.tsx` |
 | `run-layout` · `run-layout-two` | Session tabs: the layout button · its menu's "Two, side by side" row (while the menu is open) | `run/SessionTabs.tsx` |
+| `run-session-slot` · `run-session-off-grid` · `run-pane-picker` | Session tabs, only while the grid has two or more panes: the slot glyph of the first named tab whose session is in the grid · the first tab whose session is neither in the grid nor on screen (a click shows it on its own) · the Show in pane picker's header (while it is open: ⌥-click with four panes full, a session menu's *Show in pane…*, or ⌘D on a session shown on its own with four panes full) | `run/SessionTabs.tsx` |
+| `run-solo-strip` · `run-solo-back` | Run canvas, only while a session is shown on its own over the grid: the strip "Shown on its own · your 4 panes wait in the grid" · its "Back to the grid" button | `run/RunPanes.tsx` |
 | `run-setup-session` | Session tabs: the tab of a workspace's setup terminal (only while the workspace has one) | `run/SessionTabs.tsx` |
 | `run-pane-caption` · `run-open-beside` | Run canvas, only with two or more panes: the first pane's label (a lone pane has none since the session tabs, owner feedback on v0.4.169) · the focused session tab's chevron, whose menu holds "Open beside" (tours that pointed at the old caption's `⋯`, or before it at the rail flyout's Open beside, land here) | `run/RunPanes.tsx` · `run/SessionTabs.tsx` |
 | `run-pane-divider` · `run-empty-seat` | Run canvas, only with two or more panes: the first (main) divider · the empty seat (only while there is one) | `run/RunPanes.tsx` |
@@ -345,6 +347,7 @@ cover.
 | `talk-work` | `default` with a longer Talk thread in the active workspace: an ask, narration and two rounds of tool calls (the second, six calls, folds into one summary row), a long answer with code and a list, then a short follow-up and its answer. Turn times are minutes before the page loads. |
 | `talk-mcp` | `default` with three MCP servers in the Companion's "can use" row: `docs-server` connected with 12 tools, `example-remote` failed to start, `issue-tracker` not started yet and off in the open conversation. Toggles last until the page reloads. |
 | `talk-mention-chats` | `default` with an older conversation in the active workspace ("Auth refactor": one ask and its answer, with a digest for `@chat:`) and a `parseToken` definition in `src/lib/tokens.ts` that a whole-word search finds, so Talk's `@` popover shows its Conversations and Definitions groups. |
+| `run-grid-solo` | `default` with five sessions in the active workspace, four of them already in Run's 2×2 grid (top-left focused), so a click on the fifth shows it on its own over the grid. |
 
 Setup, flags and how to add a scenario: [`scripts/clips/README.md`](../scripts/clips/README.md).
 

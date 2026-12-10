@@ -420,3 +420,79 @@ describe("RunPanes", () => {
     expect(document.body.style.cursor).toBe("");
   });
 });
+
+describe("RunPanes — a session shown on its own", () => {
+  const grid4 = ["a", "b", "c", "d"];
+
+  it("shows the solo session alone under a strip that says the grid is kept", () => {
+    seed(["a", "b", "c", "d", "e"], grid4, 2);
+    act(() => useTerminalsStore.getState().setActive(WS, "e"));
+    render(<RunPanes workspaceId={WS} onOpenBeside={noop} />);
+    // Only the solo session is drawn; the grid's sessions keep running, hidden.
+    expect(published()).toEqual(["e"]);
+    expect(screen.getByTestId("run-pane-solo")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-pane-0")).toBeNull();
+    expect(screen.queryByTestId("run-pane-caption-0")).toBeNull();
+    expect(screen.queryByRole("separator")).toBeNull();
+    const strip = screen.getByTestId("run-solo-strip");
+    expect(strip).toHaveTextContent("Shown on its own");
+    // The words are the status; the button beside them is not part of it.
+    expect(strip).not.toHaveAttribute("role");
+    const status = screen.getByRole("status");
+    expect(strip.contains(status)).toBe(true);
+    expect(status).toHaveTextContent("Shown on its own");
+    expect(status).toHaveTextContent("· your 4 panes wait in the grid");
+    expect(status.querySelector("button")).toBeNull();
+    expect(strip).toHaveTextContent("· your 4 panes wait in the grid");
+    expect(strip.className).toContain("octo-rise-in");
+    expect(strip).toHaveAttribute("data-tour", "run-solo-strip");
+    // The way back: a sans ghost button with the grid's own glyph and ⌘[.
+    const back = screen.getByRole("button", { name: /Back to the grid/ });
+    expect(back).toHaveAttribute("title", "Back to the grid · ⌘[");
+    expect(back).toHaveAttribute("data-variant", "ghost");
+    expect(back).toHaveAttribute("data-tour", "run-solo-back");
+    expect(back).toHaveTextContent("⌘[");
+    expect(back.querySelector("svg")).toHaveAttribute("data-layout", "four");
+    // The whole body, with the card's two bottom corners.
+    const solo = useTerminalSlotsStore.getState().slots;
+    expect(Object.values(solo)[0].radius).toBe(paneCorners({ column: [1, 3], row: [1, 3] }));
+  });
+
+  it("Back to the grid brings every pane back where it was, focused as it was", () => {
+    seed(["a", "b", "c", "d", "e"], grid4, 3);
+    act(() => useTerminalsStore.getState().setActive(WS, "e"));
+    render(<RunPanes workspaceId={WS} onOpenBeside={noop} />);
+    fireEvent.click(screen.getByRole("button", { name: /Back to the grid/ }));
+    expect(run().solo).toBeUndefined();
+    expect(run().slots).toEqual(grid4);
+    expect(run().focused).toBe(3);
+    expect(published()).toEqual(grid4);
+    expect(screen.queryByTestId("run-solo-strip")).toBeNull();
+    expect(screen.getByTestId("run-pane-caption-3").dataset.focused).toBe("true");
+    expect(screen.getAllByRole("separator")).toHaveLength(2);
+  });
+
+  it("keeps the grid's tracks while solo, so coming back moves nothing", () => {
+    seed(["a", "b", "c"], ["a", "b"], 0);
+    act(() => useTerminalsStore.getState().updateLayout(WS, (l) => ({ ...l, ratios: [0.3] })));
+    const { container } = render(<RunPanes workspaceId={WS} onOpenBeside={noop} />);
+    const area = container.firstElementChild as HTMLElement;
+    const columns = area.style.gridTemplateColumns;
+    act(() => useTerminalsStore.getState().setActive(WS, "c"));
+    expect(area.style.gridTemplateColumns).toBe(columns);
+    expect(run().ratios).toEqual([0.3]);
+    expect(screen.getByTestId("run-solo-strip")).toHaveTextContent("· your 2 panes wait in the grid");
+  });
+
+  it("closing the solo session returns to the grid", async () => {
+    seed(["a", "b", "c"], ["a", "b"], 1);
+    act(() => useTerminalsStore.getState().setActive(WS, "c"));
+    render(<RunPanes workspaceId={WS} onOpenBeside={noop} />);
+    await act(async () => {
+      await useTerminalsStore.getState().deleteTerminal(WS, "c");
+    });
+    expect(screen.queryByTestId("run-solo-strip")).toBeNull();
+    expect(published()).toEqual(["a", "b"]);
+    expect(useTerminalsStore.getState().getActiveId(WS)).toBe("b");
+  });
+});

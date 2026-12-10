@@ -24,6 +24,12 @@ import {
   setRatios,
   swap,
   touchMru,
+  backToGrid,
+  onScreen,
+  settleSolo,
+  show,
+  shownId,
+  slotName,
   choosePaneLayout,
   maxPaneCount,
   paneLayoutOf,
@@ -424,5 +430,201 @@ describe("pane count (the layout button)", () => {
     expect(localStorage.getItem(LAYOUTS_KEY)).toBeNull();
     useTerminalLayoutStore.getState().forgetWorkspace("ws-split");
     expect(useTerminalLayoutStore.getState().splitByWs["ws-split"]).toBeUndefined();
+  });
+});
+
+describe("the grid stays put: a session shown on its own", () => {
+  const four = () => layout(["A", "B", "C", "D"], 2);
+  const solo = (l: RunLayout, id: string): RunLayout => ({ ...l, solo: id });
+
+  it("show puts a session off the grid on its own, and the grid keeps every slot", () => {
+    const before = four();
+    const next = show(before, "E");
+    expect(next.solo).toBe("E");
+    // Same slots, same dividers, same orientation, same focused pane.
+    expect(next.slots).toEqual(["A", "B", "C", "D"]);
+    expect(next.ratios).toBe(before.ratios);
+    expect(next.orientation).toBe(before.orientation);
+    expect(next.focused).toBe(2);
+    expect(shownId(next)).toBe("E");
+    expect(focusedId(next)).toBe("C");
+    expect(onScreen(next)).toEqual(["E"]);
+  });
+
+  it("show on a session in the grid brings the grid back with that pane focused", () => {
+    const next = show(solo(four(), "E"), "B");
+    expect(next.solo).toBeUndefined();
+    expect("solo" in next).toBe(false);
+    expect(next.slots).toEqual(["A", "B", "C", "D"]);
+    expect(next.focused).toBe(1);
+    expect(shownId(next)).toBe("B");
+  });
+
+  it("from solo, another session off the grid only changes the solo view", () => {
+    const from = solo(four(), "E");
+    const next = show(from, "F");
+    expect(next.solo).toBe("F");
+    expect(next.slots).toBe(from.slots);
+    expect(next.focused).toBe(2);
+    // Showing the session already shown changes nothing.
+    expect(show(from, "E")).toBe(from);
+  });
+
+  it("with one pane, show puts the session in it, as it always did", () => {
+    const next = show(layout(["A"]), "B");
+    expect(next.slots).toEqual(["B"]);
+    expect(next.solo).toBeUndefined();
+  });
+
+  it("with an empty seat in focus, show fills the seat: nothing is replaced", () => {
+    const next = show(layout(["A", "B", null], 2), "C");
+    expect(next.slots).toEqual(["A", "B", "C"]);
+    expect(next.solo).toBeUndefined();
+    // Any other pane in focus: the session is shown on its own instead.
+    expect(show(layout(["A", "B", null], 0), "C").solo).toBe("C");
+  });
+
+  it("backToGrid restores the grid focused where it was", () => {
+    const back = backToGrid(solo(four(), "E"));
+    expect(back).toEqual(four());
+    expect("solo" in back).toBe(false);
+    const grid = four();
+    expect(backToGrid(grid)).toBe(grid);
+  });
+
+  it("placing a session in the grid ends the solo view", () => {
+    // The solo session itself, placed explicitly.
+    const placed = assign(solo(four(), "E"), 1, "E");
+    expect(placed.slots).toEqual(["A", "E", "C", "D"]);
+    expect(placed.solo).toBeUndefined();
+    expect(focusedId(placed)).toBe("E");
+    // Another one opened beside: the grid comes back to show it.
+    const beside = openBeside(solo(layout(["A", "B"]), "E"), "F");
+    expect(beside.slots).toEqual(["A", "B", "F"]);
+    expect(beside.solo).toBeUndefined();
+    // Focusing a pane is looking at the grid.
+    expect(focus(solo(four(), "E"), 0)).toEqual(layout(["A", "B", "C", "D"], 0));
+  });
+
+  it("swapping or leaving a pane keeps the session shown on its own", () => {
+    const swapped = swap(solo(four(), "E"), 0, 1);
+    expect(swapped.slots).toEqual(["B", "A", "C", "D"]);
+    expect(swapped.solo).toBe("E");
+    const left = leaveView(solo(four(), "E"), 0);
+    expect(left.slots).toEqual(["B", "C", "D"]);
+    expect(left.solo).toBe("E");
+  });
+
+  it("settleSolo ends solo once its session is in the grid, and gives it the pane when the grid empties", () => {
+    expect(settleSolo({ ...layout(["A", "E"]), solo: "E" }).solo).toBeUndefined();
+    const lone = leave(solo(layout(["A"]), "E"), 0);
+    expect(lone.slots).toEqual(["E"]);
+    expect(lone.solo).toBeUndefined();
+    const grid = solo(four(), "E");
+    expect(settleSolo(grid)).toBe(grid);
+  });
+
+  it("prune drops a solo view whose session is gone, and keeps one whose session lives", () => {
+    const gone = prune(solo(four(), "E"), (id) => id !== "E");
+    expect(gone).toEqual(four());
+    expect(prune(solo(four(), "E"), () => true).solo).toBe("E");
+  });
+
+  it("a layout pick from solo lays the grid out: One pane keeps the session on screen", () => {
+    const order = ["A", "B", "C", "D", "E", "F"];
+    const one = choosePaneLayout(solo(four(), "E"), "one", order);
+    expect(one.slots).toEqual(["E"]);
+    expect(one.solo).toBeUndefined();
+    // A larger grid takes the solo session first for its new pane.
+    const three = choosePaneLayout(solo(layout(["A", "B"]), "E"), "three", order);
+    expect(three.slots).toEqual(["A", "B", "E"]);
+    expect(three.solo).toBeUndefined();
+    // The grid's own layout picked again: just the grid, back.
+    expect(choosePaneLayout(solo(four(), "E"), "four", order)).toEqual(four());
+  });
+
+  it("a smaller layout from solo keeps the solo session on screen, as One pane does", () => {
+    const order = ["A", "B", "C", "D", "E"];
+    // Four panes, C focused, E shown on its own.
+    const two = choosePaneLayout(solo(four(), "E"), "two-stacked", order);
+    expect(two.slots).toEqual(["C", "E"]);
+    expect(focusedId(two)).toBe("E");
+    expect(two.solo).toBeUndefined();
+    expect(two.orientation).toBe("stacked");
+    const three = choosePaneLayout(solo(four(), "E"), "three", order);
+    // The trailing panes leave, sparing the focused one; E takes the last.
+    expect(three.slots).toEqual(["A", "C", "E"]);
+    expect(focusedId(three)).toBe("E");
+    expect(three.ratios).toEqual([0.5, 0.5]);
+    // An empty seat goes first, as from the grid.
+    const seated = choosePaneLayout(solo(layout(["A", null, "B"], 0), "E"), "two-side", order);
+    expect(seated.slots).toEqual(["A", "E"]);
+  });
+
+  it("commits solo as the session in use, and never writes it to disk", () => {
+    localStorage.removeItem(LAYOUTS_KEY);
+    const s = useTerminalLayoutStore.getState();
+    s.commitRun("ws-solo", solo(four(), "E"));
+    expect(s.getMru("ws-solo")[0]).toBe("E");
+    expect(s.recentNotShown("ws-solo", () => true)).toBeNull();
+    const saved = JSON.parse(localStorage.getItem(LAYOUTS_KEY) ?? "null");
+    expect(saved.run["ws-solo"]).toEqual(four());
+    expect("solo" in saved.run["ws-solo"]).toBe(false);
+    s.forgetWorkspace("ws-solo");
+  });
+
+  it("forgets a workspace's pending Show in pane request with the workspace", () => {
+    const s = useTerminalLayoutStore.getState();
+    s.pickPaneFor("ws-gone", "E");
+    s.pickPaneFor("ws-kept", "F");
+    expect(useTerminalLayoutStore.getState().pickPaneByWs["ws-gone"]).toBe("E");
+    s.forgetWorkspace("ws-gone");
+    expect("ws-gone" in useTerminalLayoutStore.getState().pickPaneByWs).toBe(false);
+    expect(useTerminalLayoutStore.getState().pickPaneByWs["ws-kept"]).toBe("F");
+    s.clearPickPane("ws-kept");
+    // Clearing nothing leaves the state as it is.
+    const before = useTerminalLayoutStore.getState();
+    s.clearPickPane("ws-kept");
+    expect(useTerminalLayoutStore.getState()).toBe(before);
+  });
+
+  it("reads old layouts as before, and a stray solo in storage as nothing", () => {
+    const read = readLayouts({
+      run: {
+        old: { slots: ["A", "B", "C", "D"], orientation: "auto", ratios: [0.4, 0.6], focused: 3 },
+        stray: { slots: ["A", "B"], orientation: "side", ratios: [0.5], focused: 0, solo: "E" },
+      },
+    });
+    expect(read.run.old).toEqual({ slots: ["A", "B", "C", "D"], orientation: "auto", ratios: [0.4, 0.6], focused: 3 });
+    expect(read.run.stray).toEqual({ slots: ["A", "B"], orientation: "side", ratios: [0.5], focused: 0 });
+    expect("solo" in read.run.stray).toBe(false);
+  });
+
+  it("names every slot by where it sits", () => {
+    expect(slotName(1, "side", 0)).toBeNull();
+    expect([0, 1].map((i) => slotName(2, "side", i))).toEqual(["left", "right"]);
+    expect([0, 1].map((i) => slotName(2, "stacked", i))).toEqual(["top", "bottom"]);
+    expect([0, 1, 2].map((i) => slotName(3, "side", i))).toEqual(["left", "top-right", "bottom-right"]);
+    expect([0, 1, 2].map((i) => slotName(3, "stacked", i))).toEqual(["top", "bottom-left", "bottom-right"]);
+    expect([0, 1, 2, 3].map((i) => slotName(4, "stacked", i))).toEqual([
+      "top-left",
+      "top-right",
+      "bottom-left",
+      "bottom-right",
+    ]);
+    expect(slotName(4, "side", 4)).toBeNull();
+    expect(slotName(2, "side", -1)).toBeNull();
+  });
+
+  it("names agree with where paneGrid puts each slot", () => {
+    // Left/right from the column, top/bottom from the row, for every layout.
+    for (const [count, orientation] of [[2, "side"], [2, "stacked"], [3, "side"], [3, "stacked"], [4, "side"]] as const) {
+      paneGrid(count, orientation, [0.5, 0.5]).areas.forEach((a, i) => {
+        const name = slotName(count, orientation, i) ?? "";
+        const full = (r: [number, number]) => r[0] === 1 && r[1] === 3;
+        if (!full(a.column)) expect(name).toContain(a.column[0] === 1 ? "left" : "right");
+        if (!full(a.row)) expect(name).toContain(a.row[0] === 1 ? "top" : "bottom");
+      });
+    }
   });
 });

@@ -50,12 +50,21 @@ export interface ShortcutContext {
    *  Returns false when it can't (another dialog is open). */
   toggleTalkSeat: () => boolean;
   terminalIds: () => readonly string[];
-  /** The sessions in Run's panes, in reading order (empty seats are null). */
+  /** The sessions in Run's grid, in reading order (empty seats are null),
+   *  also while another session is shown on its own over it. */
   shownTerminalIds: () => readonly (string | null)[];
+  /** The session on screen with the focus: the one shown on its own, else
+   *  the focused pane's. */
   activeTerminalId: () => string | null;
+  /** The session in the grid's focused pane, also while another session is
+   *  shown on its own over it. */
+  paneTerminalId: () => string | null;
   setActiveTerminal: (id: string) => void;
   /** Move focus to the previous (-1) or next (1) Run pane, wrapping. */
   stepPaneFocus: (step: -1 | 1) => void;
+  /** End a solo view, back to the grid focused where it was. Returns false
+   *  when no session is shown on its own. */
+  backToGrid: () => boolean;
 }
 
 export interface Shortcut {
@@ -303,8 +312,11 @@ export const GLOBAL_SHORTCUTS: readonly Shortcut[] = [
     run: (_e, c) => c.focusApproval(),
   },
   {
-    // Previous / next session in the focused pane, wrapping. Sessions in the
-    // other panes are skipped: a session is on screen at most once.
+    // Previous / next session in the focused pane's place, wrapping: the
+    // sessions off the grid and the focused pane's own. Sessions in the other
+    // panes are skipped: a session is on screen at most once. With a grid a
+    // step shows the next one on its own (`show`), and the cycle comes back
+    // round to the focused pane's session, which brings the grid back.
     id: "session-step",
     chords: ["⌘⌥←", "⌘⌥→"],
     scope: "run",
@@ -314,8 +326,9 @@ export const GLOBAL_SHORTCUTS: readonly Shortcut[] = [
     run: (e, c) => {
       if (!c.activeWorkspaceId) return false;
       const active = c.activeTerminalId();
+      const pane = c.paneTerminalId();
       const shown = c.shownTerminalIds();
-      const ids = c.terminalIds().filter((id) => id === active || !shown.includes(id));
+      const ids = c.terminalIds().filter((id) => id === active || id === pane || !shown.includes(id));
       if (ids.length < 2) return false;
       const at = ids.indexOf(active ?? "");
       const step = e.key === "ArrowRight" ? 1 : -1;
@@ -344,7 +357,9 @@ export const GLOBAL_SHORTCUTS: readonly Shortcut[] = [
   {
     // Previous / next pane in reading order. The physical bracket keys, so
     // layouts that print something else there (ISO, Spanish) behave the same.
-    // ⌘⌥[ / ⌘⌥] stay the editor's fold keys.
+    // ⌘⌥[ / ⌘⌥] stay the editor's fold keys. While a session is shown on its
+    // own, either one goes back to the grid, to the pane that had the focus
+    // (⌘[ is the Mac's Back).
     id: "pane-focus",
     chords: ["⌘[", "⌘]"],
     scope: "run",
@@ -352,7 +367,9 @@ export const GLOBAL_SHORTCUTS: readonly Shortcut[] = [
     alt: false,
     codes: ["BracketLeft", "BracketRight"],
     run: (e, c) => {
-      if (!c.activeWorkspaceId || c.shownTerminalIds().length < 2) return false;
+      if (!c.activeWorkspaceId) return false;
+      if (c.backToGrid()) return true;
+      if (c.shownTerminalIds().length < 2) return false;
       c.stepPaneFocus(e.code === "BracketLeft" ? -1 : 1);
       return true;
     },
