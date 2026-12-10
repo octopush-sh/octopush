@@ -3,7 +3,7 @@
 // focused dialogs, and an unsaved-changes bar reveals only when the working copy
 // diverges from what's on disk. Backend contract is unchanged: saveProviders
 // validates server-side, then keys/base-URLs merge into settings.json.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pencil, Plus, X, RefreshCw } from "lucide-react";
 import { formatContextTokens } from "../../lib/cost";
 import { tourId } from "../../lib/tour/ids";
@@ -132,6 +132,14 @@ export function ModelsPane() {
   const savedKey = providers.some((p) => !!savedKeys[p.name]?.trim());
   // Providers whose last key check here was refused, until one is accepted.
   const [refused, setRefused] = useState<Record<string, boolean>>({});
+  // A different key saved for a provider (here, or found on a reload) was
+  // never refused: its dot stops reading rouge.
+  const lastSavedKeys = useRef(savedKeys);
+  useEffect(() => {
+    const before = lastSavedKeys.current;
+    lastSavedKeys.current = savedKeys;
+    setRefused((r) => clearRefusedOnNewKey(r, before, savedKeys));
+  }, [savedKeys]);
 
   // Resolve the selected provider, falling back to the first if the selection
   // was removed (so the detail pane is never blank while providers exist).
@@ -725,7 +733,21 @@ export function providerKeyState(provider: ProviderConfig, keySaved: boolean, re
   return provider.local ? "local" : "none";
 }
 
-export const PROVIDER_KEY_DOT: Record<ProviderKeyState, { className: string; title: string }> = {
+/** `refused` without the providers whose saved key changed from `before` to
+ *  `after`; the same object when none did, so React skips the render. */
+export function clearRefusedOnNewKey(
+  refused: Record<string, boolean>,
+  before: Record<string, string>,
+  after: Record<string, string>,
+): Record<string, boolean> {
+  const stale = Object.keys(refused).filter((p) => refused[p] && (before[p] ?? "") !== (after[p] ?? ""));
+  if (stale.length === 0) return refused;
+  const next = { ...refused };
+  for (const p of stale) delete next[p];
+  return next;
+}
+
+export const PROVIDER_KEY_DOT:Record<ProviderKeyState, { className: string; title: string }> = {
   saved: { className: "bg-octo-verdigris", title: "Key saved" },
   refused: { className: "bg-octo-rouge", title: "The last key check failed" },
   local: { className: "bg-octo-mute", title: "Runs on this Mac · no key needed" },
