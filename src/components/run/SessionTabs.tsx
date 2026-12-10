@@ -721,6 +721,10 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
     layouts.clearPickPane(workspaceId);
     if (layouts.getRun(workspaceId).solo !== pickRequest) return;
     if (!terminals.some((t) => t.id === pickRequest)) return;
+    // Already open for this session (⌘D again, or a held key repeating):
+    // keep it, and keep the place the keyboard goes back to. Saving the
+    // picker's own row as that place would leave focus on <body> once it closes.
+    if (placingIdRef.current === pickRequest) return;
     openPickerAtTab(pickRequest);
     const active = document.activeElement;
     pickerReturnRef.current = active instanceof HTMLElement && active !== document.body ? active : null;

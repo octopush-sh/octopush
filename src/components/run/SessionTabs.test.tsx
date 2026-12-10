@@ -761,6 +761,25 @@ describe("SessionTabs — where each session lives (the slot glyph)", () => {
     }
   });
 
+  it("keeps the keyboard's way back when ⌘D comes again while its picker is open", () => {
+    seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+    act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+    const terminal = document.createElement("textarea");
+    document.body.appendChild(terminal);
+    renderTabs();
+    terminal.focus();
+    act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+    const picker = screen.getByRole("menu", { name: "Show in pane" });
+    expect(picker.contains(document.activeElement)).toBe(true);
+    // ⌘D again (or a held key repeating) while the picker has the keyboard.
+    act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+    expect(screen.getAllByRole("menu", { name: "Show in pane" })).toHaveLength(1);
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(terminal);
+    terminal.remove();
+  });
+
   it("falls back to the tab when the keyboard's old place went while the picker was open", () => {
     seed(many(5), ["s1", "s2", "s3", "s4"], 0);
     act(() => useTerminalsStore.getState().setActive(WS, "s5"));
