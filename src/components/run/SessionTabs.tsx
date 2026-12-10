@@ -507,6 +507,11 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const [placing, setPlacing] = useState<MenuAt | null>(null);
   const placingIdRef = useRef<string | null>(null);
   placingIdRef.current = placing?.id ?? null;
+  /** Where the keyboard was when the picker opened from a request (⌘D on a
+   *  solo view): the solo session's terminal, as a rule. Closing gives it
+   *  back there, since that session stays shown and focused, so its pane
+   *  never takes the keyboard again by itself. */
+  const pickerReturnRef = useRef<HTMLElement | null>(null);
   const [rename, setRename] = useState<{ id: string; draft: string } | null>(null);
   const renameOpenedAt = useRef(0);
   /** The tab to give the keyboard back to once a rename ends from the keys. */
@@ -683,28 +688,42 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
     setMenu(underTab(id));
   };
 
-  /** Show in pane…, under a tab (⌥-click with four panes full). */
+  /** Show in pane…, under a tab (⌥-click with four panes full; the tab has
+   *  the keyboard, and gets it back). */
   function openPickerAtTab(id: string) {
     label.dismiss();
     setMenu(null);
+    pickerReturnRef.current = null;
     setPlacing(underTab(id));
   }
 
   /** The picker closing (Escape, a press elsewhere, a pick) gives the
-   *  keyboard back to the session's tab. */
+   *  keyboard back where it was when a request opened it, else to the
+   *  session's tab. */
   const closePicker = useCallback(() => {
     const id = placingIdRef.current;
+    const back = pickerReturnRef.current;
+    pickerReturnRef.current = null;
     setPlacing(null);
-    focusTab(id, true);
+    if (back?.isConnected) back.focus({ preventScroll: true });
+    else focusTab(id, true);
   }, [focusTab]);
 
   // Show in pane… asked for from outside the strip (⌘D on a session shown on
-  // its own, four panes full): open it under that session's tab.
+  // its own, four panes full): open it under that session's tab. A request
+  // is answered once, and only while that session is still the one shown on
+  // its own: a stale one (the strip remounted after an error, the view
+  // changed meanwhile) is dropped, never opened later.
   const pickRequest = useTerminalLayoutStore((s) => s.pickPaneByWs[workspaceId]);
   useEffect(() => {
     if (pickRequest === undefined) return;
-    useTerminalLayoutStore.getState().clearPickPane(workspaceId);
-    if (terminals.some((t) => t.id === pickRequest)) openPickerAtTab(pickRequest);
+    const layouts = useTerminalLayoutStore.getState();
+    layouts.clearPickPane(workspaceId);
+    if (layouts.getRun(workspaceId).solo !== pickRequest) return;
+    if (!terminals.some((t) => t.id === pickRequest)) return;
+    openPickerAtTab(pickRequest);
+    const active = document.activeElement;
+    pickerReturnRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- answers the request alone
   }, [pickRequest, workspaceId]);
 
@@ -1471,7 +1490,9 @@ function SlotGlyph({
     null,
   );
   const last = useRef<{ layout: PaneLayout; orientation: "side" | "stacked"; slot: number } | null>(null);
-  useEffect(() => {
+  // Before paint: a leave that no click brought on (a delete landing after
+  // its IPC) must not draw one frame with no glyph before the fade.
+  useLayoutEffect(() => {
     if (slot !== null) {
       last.current = { layout, orientation, slot };
       setLeaving(null);

@@ -735,6 +735,88 @@ describe("SessionTabs — where each session lives (the slot glyph)", () => {
     expect(run().solo).toBeUndefined();
   });
 
+  it("gives the keyboard back to the terminal after ⌘D's picker closes, by Escape or by a pick", () => {
+    for (const how of ["escape", "pick"] as const) {
+      seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+      act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+      const terminal = document.createElement("textarea");
+      terminal.dataset.testid = "stand-in-terminal";
+      document.body.appendChild(terminal);
+      const { unmount } = renderTabs();
+      terminal.focus();
+      act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+      const picker = screen.getByRole("menu", { name: "Show in pane" });
+      expect(picker.contains(document.activeElement)).toBe(true);
+      if (how === "escape") {
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+        expect(run().solo).toBe("s5");
+      } else {
+        fireEvent.click(screen.getByTestId("pane-picker-slot-3"));
+        expect(run().slots).toEqual(["s1", "s2", "s3", "s5"]);
+      }
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(terminal);
+      unmount();
+      terminal.remove();
+    }
+  });
+
+  it("falls back to the tab when the keyboard's old place went while the picker was open", () => {
+    seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+    act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+    const terminal = document.createElement("textarea");
+    document.body.appendChild(terminal);
+    renderTabs();
+    terminal.focus();
+    act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+    terminal.remove();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(document.activeElement).toBe(tab("s5"));
+  });
+
+  it("drops a stale request: the session is no longer shown on its own", () => {
+    seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+    act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+    act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+    // The view changed before the strip could answer (it remounts later).
+    act(() => void useTerminalsStore.getState().backToGrid(WS));
+    renderTabs();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(WS in useTerminalLayoutStore.getState().pickPaneByWs).toBe(false);
+  });
+
+  it("opens the picker under the strip's start when the session has no tab", () => {
+    track(LINE_LAST_PX);
+    const rect = (r: Partial<DOMRect>) => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, ...r }) as DOMRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      return this.getAttribute("data-testid") === "session-line" ? rect({ left: 40, bottom: 100 }) : rect({});
+    });
+    seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+    act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+    renderTabs();
+    // The last rung: the list button alone, no tab for s5.
+    expect(screen.queryByTestId("session-tab-box-s5")).toBeNull();
+    act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+    const picker = screen.getByRole("menu", { name: "Show in pane" });
+    expect(picker.style.left).toBe("40px");
+    expect(picker.style.top).toBe("106px");
+  });
+
+  it("pops the glyph in again when only its slot changes (Swap with…)", () => {
+    seed(many(3), ["s1", "s2"]);
+    renderTabs();
+    const before = screen.getByTestId("session-slot-s1").querySelector("svg");
+    expect(before).toHaveAttribute("data-slot", "0");
+    fireEvent.click(chevron("s1"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Session 2" }));
+    expect(run().slots).toEqual(["s2", "s1"]);
+    const after = screen.getByTestId("session-slot-s1").querySelector("svg");
+    expect(after).toHaveAttribute("data-slot", "1");
+    // A new element, so its entrance plays again.
+    expect(after).not.toBe(before);
+    expect(after?.getAttribute("class")).toContain("octo-pop-in");
+  });
+
   it("never moves a tab as its session enters or leaves the grid", () => {
     seed(many(4), ["s1", "s2"]);
     renderTabs();

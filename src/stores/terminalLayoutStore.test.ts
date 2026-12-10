@@ -573,6 +573,21 @@ describe("the grid stays put: a session shown on its own", () => {
     s.forgetWorkspace("ws-solo");
   });
 
+  it("forgets a workspace's pending Show in pane request with the workspace", () => {
+    const s = useTerminalLayoutStore.getState();
+    s.pickPaneFor("ws-gone", "E");
+    s.pickPaneFor("ws-kept", "F");
+    expect(useTerminalLayoutStore.getState().pickPaneByWs["ws-gone"]).toBe("E");
+    s.forgetWorkspace("ws-gone");
+    expect("ws-gone" in useTerminalLayoutStore.getState().pickPaneByWs).toBe(false);
+    expect(useTerminalLayoutStore.getState().pickPaneByWs["ws-kept"]).toBe("F");
+    s.clearPickPane("ws-kept");
+    // Clearing nothing leaves the state as it is.
+    const before = useTerminalLayoutStore.getState();
+    s.clearPickPane("ws-kept");
+    expect(useTerminalLayoutStore.getState()).toBe(before);
+  });
+
   it("reads old layouts as before, and a stray solo in storage as nothing", () => {
     const read = readLayouts({
       run: {

@@ -436,6 +436,13 @@ describe("RunPanes — a session shown on its own", () => {
     expect(screen.queryByRole("separator")).toBeNull();
     const strip = screen.getByTestId("run-solo-strip");
     expect(strip).toHaveTextContent("Shown on its own");
+    // The words are the status; the button beside them is not part of it.
+    expect(strip).not.toHaveAttribute("role");
+    const status = screen.getByRole("status");
+    expect(strip.contains(status)).toBe(true);
+    expect(status).toHaveTextContent("Shown on its own");
+    expect(status).toHaveTextContent("· your 4 panes wait in the grid");
+    expect(status.querySelector("button")).toBeNull();
     expect(strip).toHaveTextContent("· your 4 panes wait in the grid");
     expect(strip.className).toContain("octo-rise-in");
     expect(strip).toHaveAttribute("data-tour", "run-solo-strip");
