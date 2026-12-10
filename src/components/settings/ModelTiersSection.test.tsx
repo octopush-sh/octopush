@@ -46,8 +46,35 @@ describe("ModelTiersSection", () => {
     for (const t of ["fast", "balanced", "strong"]) {
       expect(screen.getByTestId(`tier-${t}`)).toBeInTheDocument();
     }
-    expect(within(screen.getByTestId("tier-fast")).getByText("Select model")).toBeInTheDocument();
+    expect(within(screen.getByTestId("tier-fast")).getByText("Choose a model")).toBeInTheDocument();
     expect(screen.queryByLabelText("Clear fast tier")).toBeNull();
+  });
+
+  it("draws an unset tier as the Selector: a sans prompt in mute, a chevron, no stray glyph", async () => {
+    await act(async () => {
+      render(<ModelTiersSection />);
+    });
+    const trigger = within(screen.getByTestId("tier-fast")).getByRole("button", { name: "Choose a model" });
+    const prompt = within(trigger).getByText("Choose a model");
+    expect(prompt).toHaveClass("text-octo-mute");
+    expect(prompt).not.toHaveClass("text-octo-ivory");
+    // A label is not data: neither the prompt nor the trigger is mono.
+    expect(trigger.className).not.toContain("font-mono");
+    expect(prompt.className).not.toContain("font-mono");
+    // The Cpu icon and the ChevronDown, never a text glyph standing in for it.
+    expect(trigger.querySelectorAll("svg")).toHaveLength(2);
+    expect(trigger.textContent).toBe("Choose a model");
+  });
+
+  it("names a mapped tier's model in ivory", async () => {
+    getSettings.mockResolvedValue({ ...BASE, modelTiers: { strong: "gpt-4o" } });
+    await act(async () => {
+      render(<ModelTiersSection />);
+    });
+    const strong = screen.getByTestId("tier-strong");
+    const name = await within(strong).findByText("GPT-4o");
+    expect(name).toHaveClass("text-octo-ivory");
+    expect(within(strong).getByRole("button", { name: "Model: GPT-4o" })).toBeInTheDocument();
   });
 
   it("renders tier identifiers in mono, never as literal backticks", async () => {
@@ -88,7 +115,7 @@ describe("ModelTiersSection", () => {
     });
     const balanced = screen.getByTestId("tier-balanced");
     await act(async () => {
-      fireEvent.click(within(balanced).getByRole("button", { name: /select model/i }));
+      fireEvent.click(within(balanced).getByRole("button", { name: "Choose a model" }));
     });
     const option = await screen.findByText("GPT-4o");
     await act(async () => {

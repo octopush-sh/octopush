@@ -230,6 +230,7 @@ Current anchors:
 | `settings-nav-<tab>` | Settings nav item, for `general` `projects` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |
 | `settings-shortcuts-modes` | Settings › Shortcuts, Navigation: the first mode row ("Run mode" `⌘⇧1`) | `settings/ShortcutsPane.tsx` |
 | `settings-models-add-provider` · `settings-models-add-model` | Settings › Models: "Connect another provider" under the provider list · "Bring in another model" in the selected provider's Models header | `settings/ModelsPane.tsx` |
+| `settings-models-tier` | Settings › Models › Model tiers: the Fast tier's model selector (`Cpu`, the model's name or "Choose a model", a chevron) | `settings/ModelTiersSection.tsx` |
 | `settings-models-providers` | Settings › Models: the provider list (each line's dot says its key's state, #1289) | `settings/ModelsPane.tsx` |
 | `settings-models-list` | Settings › Models: the selected provider's list of models (only while it has one) | `settings/ModelsPane.tsx` |
 | `settings-models-uncompressed` · `settings-models-uncompressed-note` | Settings › Models, on an Anthropic gateway's card (or Anthropic's, with a base URL override): the "Ask for uncompressed replies" switch · its amber "Needs Claude Code 2.1.331 or newer" line (only on an older Claude Code) | `settings/ModelsPane.tsx` |

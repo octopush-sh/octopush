@@ -8,6 +8,7 @@
 import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { ipc } from "../../lib/ipc";
+import { tourId } from "../../lib/tour/ids";
 import { ModelPicker } from "../ModelPicker";
 import { IconAction } from "../controls/Button";
 import { SectionTitle, SettingRow, SettingsCard } from "./shared";
@@ -91,7 +92,12 @@ export function ModelTiersSection() {
             help={<TierDescription text={description} />}
             control={
               <>
-                <ModelPicker activeModel={tiers[tier] ?? ""} onSelectModel={(m) => setTier(tier, m)} />
+                <ModelPicker
+                  activeModel={tiers[tier] ?? ""}
+                  onSelectModel={(m) => setTier(tier, m)}
+                  variant="fact"
+                  tour={tier === "fast" ? tourId("settings-models-tier") : undefined}
+                />
                 {tiers[tier] && (
                   <IconAction icon={X} label={`Clear ${label.toLowerCase()} tier`} onClick={() => setTier(tier, null)} />
                 )}
