@@ -110,8 +110,8 @@ export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {
         Octopush
       </h1>
 
-      {/* Tagline */}
-      <div className="mt-2 font-mono text-[10px] uppercase tracking-[0.3em] text-octo-mute">
+      {/* Tagline, in the label voice: a label is not data, so no mono. */}
+      <div data-testid="welcome-tagline" className="octo-label mt-2">
         an atelier for agentic developers
       </div>
 
