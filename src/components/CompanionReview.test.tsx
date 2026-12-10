@@ -17,7 +17,8 @@ vi.mock("../lib/ipc", () => ({
 // The comments tray reads the runs and Talk stores; it has its own tests.
 vi.mock("./review/CommentTray", () => ({ CommentTray: () => null }));
 
-import { CompanionReview, SECRET_RESCAN_MS } from "./CompanionReview";
+import { CompanionReview, SECRET_RESCAN_MS, toReviewText } from "./CompanionReview";
+import { useReviewUnshown } from "../stores/reviewUnshownStore";
 import type { GitStatus } from "../lib/types";
 
 function gitStatus(over: Partial<GitStatus> = {}): GitStatus {
@@ -56,6 +57,33 @@ describe("CompanionReview", () => {
     expect(screen.getByText("2 files to review.")).toBeInTheDocument();
     rerender(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
     expect(screen.getByText("1 file to review.")).toBeInTheDocument();
+  });
+
+  it("leaves a file Review has no lines for yet out of the files to review, and names it apart (#1470)", () => {
+    const two = gitStatus({
+      changedFiles: [
+        { path: "src/sync.rs", status: "modified", staged: false, unstaged: true, conflicted: false },
+        { path: "src/AccountPane.tsx", status: "modified", staged: false, unstaged: true, conflicted: false },
+      ],
+    } as Partial<GitStatus>);
+    render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={two} />);
+    expect(screen.getByText("2 files to review.")).toBeInTheDocument();
+    act(() => useReviewUnshown.getState().set("w1", { reading: 1, empty: 0 }));
+    expect(screen.getByText("1 file to review · 1 still being read.")).toBeInTheDocument();
+    act(() => useReviewUnshown.getState().set("w1", { reading: 0, empty: 1 }));
+    expect(screen.getByText("1 file to review · 1 with no lines.")).toBeInTheDocument();
+    // Another workspace's counts never touch this one's.
+    act(() => useReviewUnshown.getState().clear("w1"));
+    act(() => useReviewUnshown.getState().set("w2", { reading: 2, empty: 0 }));
+    expect(screen.getByText("2 files to review.")).toBeInTheDocument();
+    act(() => useReviewUnshown.getState().clear("w2"));
+  });
+
+  it("words the To review verdict for each mix of files", () => {
+    expect(toReviewText(2, 0, 0)).toBe("2 files to review.");
+    expect(toReviewText(0, 1, 0)).toBe("1 file still being read.");
+    expect(toReviewText(0, 0, 2)).toBe("2 files with no lines.");
+    expect(toReviewText(1, 1, 1)).toBe("1 file to review · 1 still being read · 1 with no lines.");
   });
 
   it("titles the section by its state, asking 'Ready to commit?' only once something is staged (#1407)", () => {

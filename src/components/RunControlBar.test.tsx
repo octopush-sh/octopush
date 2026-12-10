@@ -227,6 +227,24 @@ describe("RunControlBar", () => {
     expect(screen.getByRole("button", { name: /^Re-run · 50 turns$/i })).toBeInTheDocument();
   });
 
+  it("compaction thrash: names the files, offers Resume first, and never reads as a retry (#1455)", () => {
+    const h = handlers();
+    render(<RunControlBar run={run("paused")}
+      blockedStage={stage({
+        status: "failed", substrate: "cli", sessionId: "abc123", maxIterations: 25,
+        error: "Claude Code kept compacting: its fixed context (CLAUDE.md) leaves too little room.\n(halt: compaction_thrash)\nfile: CLAUDE.md\n— stderr —\nrequest timed out",
+      })}
+      loopTargetRole={null} loopState={null} {...h} />);
+    expect(screen.queryByText(/awaiting retry/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Claude Code kept compacting: its fixed context \(CLAUDE\.md\) leaves too little room$/)).toBeInTheDocument();
+    const primary = screen.getByRole("button", { name: /^Resume · 50 turns$/i });
+    fireEvent.click(screen.getByRole("button", { name: /why this halted/i }));
+    expect(screen.getByText(/so the run waits for you\. Trim the files it names/)).toBeInTheDocument();
+    expect(screen.getByTestId("direct-halt-carry")).toHaveTextContent("Claude Code named CLAUDE.md");
+    fireEvent.click(primary);
+    expect(h.onResume).toHaveBeenCalledWith(50);
+  });
+
   it("halt banner with Re-run primary: Re-run with feedback opens the editor and passes turns", async () => {
     const h = handlers();
     render(<RunControlBar run={run("paused")}

@@ -1,5 +1,5 @@
 import type { Run, RunStageStatus, RunStatus } from "./ipc";
-import { isDeferredToolHalt } from "./stageHalt";
+import { isCompactionThrash, isDeferredToolHalt } from "./stageHalt";
 import { isPlanLimitHalt, isPlanWaiting } from "./planWait";
 
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "aborted", "failed"]);
@@ -117,6 +117,8 @@ export function isTransientHalt(error: string | null): boolean {
   // A hook-deferred tool halt is never transient, whatever its tool name or
   // stderr tail says ("cloudflare-dns", "timed out"): re-run is the way on.
   if (isDeferredToolHalt(error)) return false;
+  // Nor is a compaction thrash: the same context thrashes again until trimmed.
+  if (isCompactionThrash(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();

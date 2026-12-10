@@ -1080,6 +1080,16 @@ impl Orchestrator {
         }) {
             return Ok(false);
         }
+        // Claude Code kept compacting because the fixed context leaves too
+        // little room (#1455): a stronger model carries the same context and
+        // thrashes again. The director trims the files, then resumes.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_compaction_thrash)
+        {
+            return Ok(false);
+        }
         // A Claude plan limit: a stronger model meets the same wall.
         if fresh
             .error
