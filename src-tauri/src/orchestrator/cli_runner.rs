@@ -2018,11 +2018,16 @@ fn outcome_of_result(
     // fixed context left too little room. Its own halt, not a generic
     // failure: the session is kept for a Resume once the files are trimmed,
     // and the drive never escalates it ([`is_compaction_thrash`]). A budget
-    // or max-turns stop keeps its own cause.
-    let failed = parsed.is_error || !exit_success || bad_subtype.is_some();
+    // or max-turns stop keeps its own cause. The `result` text counts only
+    // when the result itself is an error: a successful result is the agent's
+    // own summary, which may quote the phrase, and one that exits non-zero is
+    // the unsaved session below, whose artifact must survive.
+    let result_failed = parsed.is_error || bad_subtype.is_some();
+    let failed = result_failed || !exit_success;
     let own_stop = matches!(bad_subtype, Some(BUDGET_STOP_SUBTYPE) | Some("error_max_turns"));
+    let result_text = if result_failed { parsed.result.as_str() } else { "" };
     if let Some(message) =
-        thrash_source(&parsed.result, parsed.errors.as_ref(), stderr_text).filter(|_| failed && !own_stop)
+        thrash_source(result_text, parsed.errors.as_ref(), stderr_text).filter(|_| failed && !own_stop)
     {
         let files = thrash_files(message);
         let mut error = format!("{}\n{COMPACTION_THRASH}", compaction_thrash_line(&files));

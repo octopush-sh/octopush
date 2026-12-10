@@ -6994,7 +6994,9 @@ mod orchestrator_tests {
 
     #[test]
     fn a_thrash_reads_from_errors_or_stderr_but_never_overrides_a_budget_stop() {
-        use crate::orchestrator::cli_runner::{compaction_thrash_files, is_budget_stop, is_compaction_thrash, parse_cli_result};
+        use crate::orchestrator::cli_runner::{
+            compaction_thrash_files, is_budget_stop, is_compaction_thrash, is_session_not_saved, parse_cli_result,
+        };
         let from_errors = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":4,
             "result":"","errors":["Auto-compact is thrashing (CLAUDE.md)"]}"#;
         let err = parse_cli_result(from_errors, false, ArtifactKind::Diff, "").unwrap().error.unwrap();
@@ -7005,6 +7007,12 @@ mod orchestrator_tests {
         // A success that only mentions it is not a halt.
         let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"Fixed the autocompact is thrashing bug."}"#;
         assert!(parse_cli_result(ok, true, ArtifactKind::Diff, "").unwrap().error.is_none());
+        // Nor is one that exits 1 because its session couldn't be saved: it
+        // stays that halt and keeps the finished work for Review.
+        let unsaved = parse_cli_result(ok, false, ArtifactKind::Diff, "").unwrap();
+        let err = unsaved.error.as_deref().unwrap();
+        assert!(is_session_not_saved(err) && !is_compaction_thrash(err), "{err}");
+        assert_eq!(unsaved.artifact.text, "Fixed the autocompact is thrashing bug.");
         let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":1.0}"#;
         let err = parse_cli_result(budget, true, ArtifactKind::Diff, "Autocompact is thrashing").unwrap().error.unwrap();
         assert!(is_budget_stop(&err) && !is_compaction_thrash(&err), "{err}");

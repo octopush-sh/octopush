@@ -64,9 +64,40 @@ describe("ThrashCarry", () => {
     expect(itemUsd(item({ tokens: 12_000 }), ctx({ measuredTokens: null }))).toBeNull();
   });
 
-  it("matches a named file by its path's end or its label", () => {
-    expect(isNamed(item({ path: "/repo/packages/api/CLAUDE.md" }), ["packages/api/CLAUDE.md"])).toBe(true);
-    expect(isNamed(item({ label: "~/.claude/CLAUDE.md", path: "/Users/me/.claude/CLAUDE.md" }), ["~/.claude/CLAUDE.md"])).toBe(true);
+  it("matches a named file by its label, or its path under the project root", () => {
+    const nested = item({ label: "packages/api/CLAUDE.md", path: "/repo/packages/api/CLAUDE.md" });
+    const user = item({ label: "~/.claude/CLAUDE.md", path: "/Users/me/.claude/CLAUDE.md" });
+    expect(isNamed(nested, ["packages/api/CLAUDE.md"])).toBe(true);
+    expect(isNamed(nested, ["./packages/api/CLAUDE.md"])).toBe(true);
+    expect(isNamed(user, ["~/.claude/CLAUDE.md"])).toBe(true);
+    expect(isNamed(user, ["/Users/me/.claude/CLAUDE.md"])).toBe(true);
     expect(isNamed(item({ path: "/repo/MYCLAUDE.md", label: "MYCLAUDE.md" }), ["CLAUDE.md"])).toBe(false);
+    // A path with a directory part, when the label differs (a symlinked root), anchored to the root.
+    const linked = item({ label: "/private/repo/docs/AGENTS.md", path: "/repo/docs/AGENTS.md" });
+    expect(isNamed(linked, ["docs/AGENTS.md"], "/repo/")).toBe(true);
+    expect(isNamed(linked, ["docs/AGENTS.md"], "/elsewhere")).toBe(false);
+    expect(isNamed(item({ label: "x/docs/AGENTS.md", path: "/repo/x/docs/AGENTS.md" }), ["docs/AGENTS.md"], "/repo")).toBe(false);
+  });
+
+  it("marks only the project's own CLAUDE.md when Claude Code names the bare file", async () => {
+    const root = item({ label: "CLAUDE.md", path: "/repo/CLAUDE.md", tokens: 12_000 });
+    const nested = item({ label: "packages/api/CLAUDE.md", path: "/repo/packages/api/CLAUDE.md", tokens: 3_000 });
+    const user = item({ label: "~/.claude/CLAUDE.md", path: "/Users/me/.claude/CLAUDE.md", tokens: 2_000 });
+    expect(isNamed(root, ["CLAUDE.md"], "/repo")).toBe(true);
+    expect(isNamed(nested, ["CLAUDE.md"], "/repo")).toBe(false);
+    expect(isNamed(user, ["CLAUDE.md"], "/repo")).toBe(false);
+    ipcMock.getRequestContext.mockResolvedValue(ctx({ items: [root, nested, user], measuredTokens: 17_000 }));
+    render(<ThrashCarry workspaceId="ws-1" files={["CLAUDE.md"]} />);
+    const rows = await screen.findAllByRole("listitem");
+    expect(rows.map((r) => r.textContent?.includes("named"))).toEqual([true, false, false]);
+  });
+
+  it("leaves an empty item's price blank rather than $0.00", async () => {
+    ipcMock.getRequestContext.mockResolvedValue(
+      ctx({ items: [item({ label: "CLAUDE.md", tokens: 48_000 }), item({ kind: "by_difference", label: "MCP and built-in tools, by difference", path: null, count: 0, tokens: 0 })] }),
+    );
+    render(<ThrashCarry workspaceId="ws-1" files={[]} />);
+    const rows = await screen.findAllByRole("listitem");
+    expect(rows[1]).toHaveTextContent(/^MCP and built-in tools, by difference0$/);
   });
 });
