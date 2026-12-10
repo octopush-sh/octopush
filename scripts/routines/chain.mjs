@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// Chaining for the website and Epiku lanes (docs/ROUTINES.md "The cycle").
+// Chaining for every lane: the app, the website and Epiku (docs/ROUTINES.md
+// "Chaining the lanes").
 //
 // GitHub runs scheduled workflows late, and sometimes not at all: on
 // 2026-12-08/09 web-build and epiku-build ran about twice a day instead of
-// every two hours. The app lane chains itself (ci.yml `review-next`,
-// nightly-review.yml "Keep the builder going"). These lanes do it from a
-// `chain` job at the end of each of their runs, on a fresh runner where no
-// agent and none of the lane's code ran:
+// every two hours, and nightly-build twice on 2026-12-09 with 45 `ready`
+// issues waiting. So each lane's builder and review end with a `chain` job, on
+// a fresh runner where no agent and none of the lane's code ran, that starts
+// the lane's next run while it has work. The crons stay, as the fallback.
 //
 //   chain.mjs --repo <lane> wait-ci [pr]          wait, at most CI_WAIT_MINUTES, for CI: on PR <pr>'s
 //                                                 head until it passes or fails (the PR a builder just
@@ -22,10 +23,13 @@
 //                                                 are the fallback.
 //
 // Whether the builder has work is `jobs.mjs --repo <lane> check`.
-// <lane> is octopush-sh/octopush-web (OCTOPUSH_WEB_TOKEN) or octopush-sh/epiku
-// (OCTOPUSH_EPIKU_TOKEN; numbers and commit ids only reach the log). `dispatch`
-// uses GH_TOKEN (this repo's GITHUB_TOKEN, actions: write) and nothing else.
-import { makeGh, ghForRepo, WEB_REPO, EPIKU_REPO, markPrivate, ciStatus, labelsOf, reportFatal } from "./gh.mjs";
+// <lane> is octopush-sh/octopush (this repo, GH_TOKEN), octopush-sh/octopush-web
+// (OCTOPUSH_WEB_TOKEN) or octopush-sh/epiku (OCTOPUSH_EPIKU_TOKEN; numbers and
+// commit ids only reach the log). `dispatch` uses GH_TOKEN (this repo's
+// GITHUB_TOKEN, actions: write) and nothing else. The app lane's own green CI
+// starts its review (ci.yml `review-next`), so its builder's chain job starts
+// only the builder again.
+import { makeGh, ghForRepo, APP_REPO, WEB_REPO, EPIKU_REPO, markPrivate, ciStatus, labelsOf, reportFatal } from "./gh.mjs";
 import { loadIdentities, requireIdentities, idsForRepo, sameLogin, ACTIONS_BOT } from "./identity.mjs";
 import { reviewQueue } from "./automerge.mjs";
 import { builderPrs } from "./jobs.mjs";
@@ -37,6 +41,7 @@ export const CI_WAIT_MINUTES = 30;
 export const CI_POLL_MS = 30e3;
 /** The workflows each lane may start: its builder and its review, nothing else. */
 export const LANE_WORKFLOWS = Object.freeze({
+  [APP_REPO]: Object.freeze(["nightly-build.yml", "nightly-review.yml"]),
   [WEB_REPO]: Object.freeze(["web-build.yml", "web-review.yml"]),
   [EPIKU_REPO]: Object.freeze(["epiku-build.yml", "epiku-review.yml"]),
 });
@@ -45,8 +50,14 @@ const TARGETS = Object.values(LANE_WORKFLOWS).flat();
 /** 00:00 UTC of `now`'s day, in ms. */
 export const utcDayStart = (now) => { const d = new Date(now); d.setUTCHours(0, 0, 0, 0); return d.getTime(); };
 
-/** A run started by a workflow's own token through workflow_dispatch: a chained run (crons and your manual runs aren't). */
-export const isChainedRun = (r) => r?.event === "workflow_dispatch" && sameLogin(r.triggering_actor?.login ?? r.actor?.login, ACTIONS_BOT);
+/**
+ * A run started by a workflow's own token through workflow_dispatch: a chained
+ * run (crons and your manual runs aren't). Counted by `actor`, who started the
+ * run, not `triggering_actor`, who started its latest attempt: a chained run
+ * someone re-runs still counts. A dispatched run whose actor can't be read
+ * counts too (fails closed).
+ */
+export const isChainedRun = (r) => r?.event === "workflow_dispatch" && (!r.actor?.login || sameLogin(r.actor.login, ACTIONS_BOT));
 
 /**
  * Whether to start a workflow, from its runs: `{ go, why }`.
@@ -123,7 +134,7 @@ export function waitForCi(gh, repo, ids, pr = null, { minutes = CI_WAIT_MINUTES,
   }
 }
 
-const USAGE = `usage: chain.mjs --repo ${WEB_REPO}|${EPIKU_REPO} wait-ci [pr] | review-left [n:sha …]
+const USAGE = `usage: chain.mjs --repo ${Object.keys(LANE_WORKFLOWS).join("|")} wait-ci [pr] | review-left [n:sha …]
        chain.mjs dispatch <${TARGETS.join("|")}>`;
 
 async function main() {
@@ -144,21 +155,23 @@ async function main() {
   const [flag, repo, cmd, ...rest] = argv;
   if (flag !== "--repo" || !Object.hasOwn(LANE_WORKFLOWS, repo ?? "")) { console.error(USAGE); return 64; }
   markPrivate(repo);
-  const tag = repo === EPIKU_REPO ? "epiku" : "web";
+  const tag = repo === EPIKU_REPO ? "epiku" : repo === WEB_REPO ? "web" : "app";
+  // This repo's PRs are #n in its own logs; the other lanes' carry their name.
+  const ref = (n) => (repo === APP_REPO ? `#${n}` : `${tag}#${n}`);
   const ids = idsForRepo(requireIdentities(loadIdentities()), repo);
   const gh = ghForRepo(repo);
   if (cmd === "wait-ci") {
     const pr = rest[0];
     if (pr !== undefined && !/^\d+$/.test(pr)) { console.error(USAGE); return 64; }
     const r = waitForCi(gh, repo, ids, pr ? Number(pr) : null);
-    const what = pr ? `${tag}#${pr}: CI` : `${tag} builder PRs: CI`;
+    const what = pr ? `${ref(pr)}: CI` : `${tag} builder PRs: CI`;
     console.log(`${what} ${r.state} after ${Math.round(r.waitedMs / 1000)}s${r.gaveUp ? ` (stopped waiting at ${CI_WAIT_MINUTES} min)` : ""}`);
     return 0;
   }
   if (cmd === "review-left") {
     const left = reviewLeft(reviewQueue(gh, ids, repo), parsePairs(rest));
     if (!left.length) { console.log(`nothing new for the ${tag} review`); return 1; }
-    console.log(`ready for the ${tag} review: ${left.map((p) => `${tag}#${p.number}`).join(" ")}`);
+    console.log(`ready for the ${tag} review: ${left.map((p) => ref(p.number)).join(" ")}`);
     return 0;
   }
   console.error(USAGE);
