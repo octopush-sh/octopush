@@ -35,7 +35,8 @@ vi.mock("../../lib/claudeCli", () => ({ resetClaudeCliVersionCache: vi.fn(), loa
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 vi.mock("./ModelTiersSection", () => ({ ModelTiersSection: () => <div /> }));
 
-const { ModelsPane } = await import("./ModelsPane");
+const { ModelsPane, providerKeyState, PROVIDER_KEY_DOT } = await import("./ModelsPane");
+type ProviderConfig = import("../../lib/types").ProviderConfig;
 const { useConnectionStore } = await import("../../stores/connectionStore");
 const { ipc } = await import("../../lib/ipc");
 
@@ -59,6 +60,47 @@ describe("ModelsPane — brass budget", () => {
       expect(btn.className).not.toContain("text-octo-brass");
       expect(btn.style.background).toBe("");
     }
+  });
+});
+
+describe("ModelsPane — provider dots say the key's state (#1289)", () => {
+  afterEach(() => {
+    vi.mocked(ipc.getSettings).mockResolvedValue({} as never);
+  });
+
+  it("is verdigris with a saved key and mute without one, each titled, with no vendor colour", async () => {
+    vi.mocked(ipc.getSettings).mockResolvedValue({ providerKeys: { anthropic: "sk-ant-saved" } } as never);
+    const { container } = render(<ModelsPane />);
+    await screen.findByText("claude-sonnet-5-5");
+    const saved = await screen.findByRole("img", { name: "Key saved" });
+    expect(container.querySelector('[data-tour="settings-models-providers"]')).toContainElement(saved);
+    expect(saved).toHaveAttribute("title", "Key saved");
+    expect(saved).toHaveClass("bg-octo-verdigris");
+    expect(screen.getByRole("button", { name: /Anthropic/ })).toContainElement(saved);
+    const none = screen.getByRole("img", { name: "No key saved" });
+    expect(none).toHaveClass("bg-octo-mute");
+    expect(screen.getByRole("button", { name: /OpenAI/ })).toContainElement(none);
+    for (const dot of [saved, none]) {
+      expect(dot.getAttribute("style") ?? "").not.toContain("--provider-");
+      expect(dot.className).not.toContain("rouge");
+    }
+  });
+});
+
+describe("providerKeyState", () => {
+  const cloud = { name: "anthropic", local: false } as ProviderConfig;
+  const local = { name: "ollama", local: true } as ProviderConfig;
+
+  it("is rouge only after a refused check, which outranks a saved key", () => {
+    expect(providerKeyState(cloud, true, true)).toBe("refused");
+    expect(providerKeyState(cloud, false, true)).toBe("refused");
+    expect(providerKeyState(cloud, true, false)).toBe("saved");
+    expect(providerKeyState(cloud, false, false)).toBe("none");
+    expect(providerKeyState(local, false, false)).toBe("local");
+    expect(PROVIDER_KEY_DOT.refused.className).toBe("bg-octo-rouge");
+    expect(PROVIDER_KEY_DOT.saved.className).toBe("bg-octo-verdigris");
+    expect(PROVIDER_KEY_DOT.none.className).toBe("bg-octo-mute");
+    expect(PROVIDER_KEY_DOT.local.className).toBe("bg-octo-mute");
   });
 });
 
