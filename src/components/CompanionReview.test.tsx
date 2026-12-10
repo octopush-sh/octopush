@@ -19,6 +19,8 @@ vi.mock("./review/CommentTray", () => ({ CommentTray: () => null }));
 
 import { CompanionReview, SECRET_RESCAN_MS, toReviewText } from "./CompanionReview";
 import { useReviewUnshown } from "../stores/reviewUnshownStore";
+import { resetChangedBy, useChangedBy } from "../stores/changedByStore";
+import { OUTSIDE } from "../lib/changedBy";
 import type { GitStatus } from "../lib/types";
 
 function gitStatus(over: Partial<GitStatus> = {}): GitStatus {
@@ -77,6 +79,29 @@ describe("CompanionReview", () => {
     act(() => useReviewUnshown.getState().set("w2", { reading: 2, empty: 0 }));
     expect(screen.getByText("2 files to review.")).toBeInTheDocument();
     act(() => useReviewUnshown.getState().clear("w2"));
+  });
+
+  it("lists the stages that changed the files and filters the canvas to one (#1477)", async () => {
+    const user = userEvent.setup();
+    render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
+    expect(screen.queryByText("Changed by")).toBeNull();
+    act(() =>
+      useChangedBy.getState().publish("w1", [
+        { key: "implement", label: "implement", files: 2 },
+        { key: OUTSIDE, label: "outside the crew", files: 1 },
+      ]),
+    );
+    expect(screen.getByText("Changed by")).toBeInTheDocument();
+    const implement = screen.getByRole("button", { name: /implement/ });
+    expect(implement).toHaveAttribute("aria-pressed", "false");
+    await user.click(implement);
+    expect(useChangedBy.getState().filterByWs.w1).toBe("implement");
+    expect(screen.getByRole("button", { name: /implement/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Showing 2 of 3 files.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /implement/ }));
+    expect(useChangedBy.getState().filterByWs.w1).toBeUndefined();
+    act(() => resetChangedBy());
+    expect(screen.queryByText("Changed by")).toBeNull();
   });
 
   it("words the To review verdict for each mix of files", () => {

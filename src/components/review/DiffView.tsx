@@ -8,6 +8,7 @@ import { pushToast } from "../Toasts";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { isFolderEntry, type UnshownChange } from "../../lib/unshownChanges";
 import { selectComments, useReviewComments } from "../../stores/reviewCommentsStore";
+import type { FileAttribution } from "../../lib/changedBy";
 
 export interface DiffAnchor { filePath: string; startLine: number; endLine: number; }
 
@@ -57,6 +58,9 @@ interface Props {
   /** Changed files the diff has no lines for (#1407): each gets a quiet
    *  card after the others, saying why, so none goes missing. */
   unshown?: UnshownChange[];
+  /** Changed by (#1477): each file's crew stage (null = changed outside the
+   *  crew). Absent when the workspace has no crew record: no line at all. */
+  changedBy?: Map<string, FileAttribution | null> | null;
 }
 
 export function DiffView(props: Props) {
@@ -255,6 +259,8 @@ export function DiffView(props: Props) {
             viewed={!!viewed[file.filePath]}
             collapsed={!!collapsed[file.filePath]}
             changedSinceViewed={!!changed[file.filePath] && !viewed[file.filePath]}
+            changedBy={props.changedBy ? props.changedBy.get(file.filePath) ?? null : undefined}
+            changedByTour={fi === 0}
             onAccept={(hi) => props.onAccept(file.filePath, hi)}
             onReject={(hi) => props.onReject(file.filePath, hi)}
             onWhy={(hi) => props.onWhy(file.filePath, hi)}

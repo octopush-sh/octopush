@@ -716,6 +716,8 @@ export interface CommitInfo {
   authorName: string;
   /** Author time, ms since epoch — format relatively in the UI. */
   timestampMs: number;
+  /** The whole message, trailers included (#1477). Absent from older builds. */
+  message?: string;
 }
 
 /** One stash entry (G7 slice IV). Index 0 is the most recent (`stash@{0}`). */

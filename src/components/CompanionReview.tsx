@@ -9,6 +9,8 @@
  *   1. Readiness — a one-line verdict synthesised from the working-tree state.
  *   1b. For the agent — the "Ask for a change" comments left on the diff, and
  *      one action that sends them to the agent (only while there is one).
+ *   1c. Changed by — the crew stages that last changed the files on the
+ *      canvas, each a filter to its files (only with a crew record, #1477).
  *   2. Provenance — the agentic story of the diff: which agent turns shaped it,
  *      expandable to the turn's model + message. Octopush's signature.
  *   3. Branch & publish — upstream / ahead-behind / last commit at a glance,
@@ -16,7 +18,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GitBranch, GitCompareArrows, Loader2, ChevronDown, GitCommit, GitCompare, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Check, GitBranch, GitCompareArrows, Loader2, ChevronDown, GitCommit, GitCompare, ShieldAlert, ShieldCheck } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { LastCommit } from "../lib/ipc";
 import type { GitStatus, FileEdit, ChatMessage } from "../lib/types";
@@ -27,6 +29,8 @@ import { useCollisionStore } from "../stores/collisionStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { useReviewSource } from "../stores/reviewSourceStore";
 import { useReviewUnshown } from "../stores/reviewUnshownStore";
+import { useChangedBy } from "../stores/changedByStore";
+import { OUTSIDE } from "../lib/changedBy";
 import { baseName, commitCount } from "../lib/reviewSource";
 import { Reveal } from "./primitives/Reveal";
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
@@ -89,6 +93,9 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
       {/* ── Comments for the agent (#956) ───────────────────────── */}
       <CommentTray workspaceId={workspaceId} workspacePath={workspacePath} onJump={onJump} />
 
+      {/* ── Changed by (#1477) ──────────────────────────────────── */}
+      <ChangedBy workspaceId={workspaceId} />
+
       {/* ── Provenance ──────────────────────────────────────────── */}
       <Provenance workspaceId={workspaceId} files={files} onJump={onJump} />
 
@@ -108,6 +115,47 @@ export function toReviewText(toReview: number, reading: number, empty: number): 
   if (reading > 0) parts.push(parts.length ? `${reading} still being read` : `${files(reading)} still being read`);
   if (empty > 0) parts.push(parts.length ? `${empty} with no lines` : `${files(empty)} with no lines`);
   return `${parts.join(" · ") || `${files(0)} to review`}.`;
+}
+
+// ─── Changed by (#1477) ───────────────────────────────────────────
+
+/** One chip per crew stage that last changed a file on Review's canvas (and
+ *  "outside the crew"), with its count; a click shows only that stage's
+ *  files, a second click every file again. Only while the canvas is on
+ *  screen and the workspace has a crew record. */
+export function ChangedBy({ workspaceId }: { workspaceId: string }) {
+  const groups = useChangedBy((s) => s.shownByWs[workspaceId]);
+  const picked = useChangedBy((s) => s.filterByWs[workspaceId] ?? null);
+  if (!groups || groups.length === 0) return null;
+  const filter = groups.find((g) => g.key === picked) ?? null;
+  const total = groups.reduce((n, g) => n + g.files, 0);
+  const setFilter = (key: string | null) => useChangedBy.getState().setFilter(workspaceId, key);
+  return (
+    <Section title="Changed by">
+      <div data-tour="review-companion-changed-by" className="flex flex-wrap gap-1">
+        {groups.map((g) => {
+          const on = filter?.key === g.key;
+          return (
+            <Chip
+              key={g.key}
+              pressed={on}
+              icon={on ? Check : undefined}
+              onClick={() => setFilter(on ? null : g.key)}
+              title={on ? "Show every file again" : `Show only the files ${g.key === OUTSIDE ? "changed outside the crew" : `${g.label} changed last`}`}
+            >
+              <span className="block min-w-0 truncate">{g.label}</span>
+              <span className="octo-tabular text-octo-mute">{g.files}</span>
+            </Chip>
+          );
+        })}
+      </div>
+      {filter && (
+        <p className="octo-fade-in mt-1.5 text-[12px] leading-snug text-octo-mute">
+          Showing {filter.files} of {total} file{total !== 1 ? "s" : ""}.
+        </p>
+      )}
+    </Section>
+  );
 }
 
 // ─── Collision radar (#732) ───────────────────────────────────────

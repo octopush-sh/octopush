@@ -31,11 +31,12 @@ type Common = {
 };
 
 type Props =
-  | (Common & { onClick?: undefined; title?: string })
-  | (Common & { onClick: () => void; title: string });
+  | (Common & { onClick?: undefined; title?: string; pressed?: undefined })
+  /** `pressed`: a chip that toggles (a filter), on; it reads ivory. */
+  | (Common & { onClick: () => void; title: string; pressed?: boolean });
 
-export function Chip({ children, icon: Icon, tour, className = "", title, onClick, strong = false, testId, "aria-label": ariaLabel }: Props) {
-  const ink = strong ? INK.strong : INK.quiet;
+export function Chip({ children, icon: Icon, tour, className = "", title, onClick, strong = false, testId, pressed, "aria-label": ariaLabel }: Props) {
+  const ink = strong || pressed ? INK.strong : INK.quiet;
   const body = (
     <>
       {Icon && <Icon size={12} aria-hidden className="shrink-0" />}
@@ -50,6 +51,7 @@ export function Chip({ children, icon: Icon, tour, className = "", title, onClic
         data-testid={testId}
         title={title}
         aria-label={ariaLabel}
+        aria-pressed={pressed}
         onClick={onClick}
         className={`${CHIP} ${ink} transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] hover:text-octo-ivory ${FOCUS_RING} ${className}`}
       >
