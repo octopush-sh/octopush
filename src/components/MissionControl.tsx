@@ -12,7 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { PrerequisiteCardLine } from "./PrerequisiteMark";
-import { ArrowDownUp, ChevronRight, GitCompareArrows, Hammer, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, X } from "lucide-react";
+import { ArrowDownUp, Check, ChevronRight, GitCompareArrows, Hammer, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, X } from "lucide-react";
 import type { DiffSize, Run, RunStage } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
 import { useWorkspaceStore, findWorkspaceName } from "../stores/workspaceStore";
@@ -503,7 +503,9 @@ function CrewCard({
   const planWaiting = isPlanWaiting(run);
 
   // A plan wait reuses the plan-limit bar's lucide `Hourglass` (with a
-  // tooltip), not a bespoke glyph.
+  // tooltip), not a bespoke glyph. A gate shows the brass `⟜` the gate card
+  // carries, cut like every other gate mark (mono 12px, leading-none, with a
+  // tooltip); a done run shows the lucide `Check`, not a typed tick.
   const glyph: { label: React.ReactNode; cls: string; word: string; title?: string } =
     planWaiting
       ? {
@@ -519,8 +521,20 @@ function CrewCard({
         : band === "needs-you" && askedStage
           ? { label: "?", cls: "text-octo-brass", word: "asked you" }
           : band === "needs-you" && gateStage
-            ? { label: "⟜", cls: "text-octo-brass", word: "at the gate" }
-            : { label: meta.glyph, cls: meta.className, word: meta.word };
+            ? {
+                label: "⟜",
+                cls: "text-[12px] leading-none text-octo-brass",
+                word: "at the gate",
+                title: "Paused at a checkpoint — waiting for your approval",
+              }
+            : run.status === "completed"
+              ? {
+                  label: <Check size={12} strokeWidth={1.75} aria-hidden />,
+                  cls: "inline-flex items-center text-octo-mute",
+                  word: meta.word,
+                  title: "Finished",
+                }
+              : { label: meta.glyph, cls: meta.className, word: meta.word };
 
   // Needs-you cards carry the brass border; everything else stays hairline
   // (position in the band is the salience). Law 2 fleet scope: exactly one
