@@ -122,6 +122,14 @@ describe("WelcomeScreen — prompt genesis", () => {
     }
   });
 
+  it("sets the tagline in the label voice, not the retired mono eyebrow (#1438)", () => {
+    render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
+    const tagline = screen.getByTestId("welcome-tagline");
+    expect(tagline).toHaveTextContent("an atelier for agentic developers");
+    expect(tagline).toHaveClass("octo-label");
+    expect(tagline.className).not.toMatch(/font-mono|tracking-/);
+  });
+
   it("the folder icon, and ⌘O, reveal the path field", () => {
     const { unmount } = render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Open a folder from disk" }));
