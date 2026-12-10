@@ -729,6 +729,31 @@ describe("MissionControl", () => {
     expect(screen.getByText("⟜").className).toContain("text-octo-brass");
   });
 
+  it("marks a gated card with the gate's ⟜, cut like every gate mark, never a typed arrow", () => {
+    const run = mkRun("a", "paused");
+    const stages = [mkStage("s1", "a", 0, "done"), mkStage("s2", "a", 1, "awaiting_checkpoint")];
+    useRunsStore.setState({ runsByWs: { "ws-a": [run] }, detailByRun: { a: { run, stages } } });
+    const { container } = renderRoom();
+    const mark = screen.getByText("⟜");
+    expect(mark.className).toContain("text-[12px]");
+    expect(mark.className).toContain("leading-none");
+    expect(mark.getAttribute("title")).toBe("Paused at a checkpoint — waiting for your approval");
+    expect(container.textContent).not.toMatch(/[←→]/);
+  });
+
+  it("marks a done card with the lucide Check in mute, not a typed tick", () => {
+    useRunsStore.setState({
+      runsByWs: { "ws-c": [mkRun("c", "completed")] },
+      settledAt: { c: Date.now() - 60_000 },
+    });
+    const { container } = renderRoom();
+    expect(screen.getByText("done")).toBeTruthy();
+    const mark = screen.getByTitle("Finished");
+    expect(mark.querySelector("svg")).toBeTruthy();
+    expect(mark.className).toContain("text-octo-mute");
+    expect(container.textContent).not.toContain("✓");
+  });
+
   it("sets the header's fleet spend in ivory, not brass", () => {
     const run = mkRun("a", "running", { costUsd: 2.87 });
     useRunsStore.setState({
