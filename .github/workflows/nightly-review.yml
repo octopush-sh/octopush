@@ -70,12 +70,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node scripts/routines/automerge.mjs queue | head -n "$MAX_PRS" > "$RUNNER_TEMP/queue.tsv"
+          # The whole queue first, then its first MAX_PRS: `| head` could close the pipe on a longer
+          # queue and fail this step (SIGPIPE under pipefail).
+          node scripts/routines/automerge.mjs queue > "$RUNNER_TEMP/queue-all.tsv"
+          head -n "$MAX_PRS" "$RUNNER_TEMP/queue-all.tsv" > "$RUNNER_TEMP/queue.tsv"
           # Started by an agent branch's CI (ci.yml review-next), that CI run may
           # not count as finished for a few seconds yet: look again once.
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ ! -s "$RUNNER_TEMP/queue.tsv" ]; then
             sleep 60
-            node scripts/routines/automerge.mjs queue | head -n "$MAX_PRS" > "$RUNNER_TEMP/queue.tsv"
+            node scripts/routines/automerge.mjs queue > "$RUNNER_TEMP/queue-all.tsv"
+            head -n "$MAX_PRS" "$RUNNER_TEMP/queue-all.tsv" > "$RUNNER_TEMP/queue.tsv"
           fi
           echo "count=$(wc -l < "$RUNNER_TEMP/queue.tsv" | tr -d ' ')" >> "$GITHUB_OUTPUT"
           echo "looked=$(cut -f1,2 "$RUNNER_TEMP/queue.tsv" | tr '\t' ':' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
@@ -240,7 +244,8 @@ jobs:
     # whether the review succeeded. An approved PR whose merge is paused (main
     # red, a release PR open, the merge queue) is work for neither, so a pause
     # starts nothing: the next run, whatever starts it, retries the merge. Its
-    # one write is starting nightly-build and nightly-review, guarded by chain.mjs.
+    # one write is starting nightly-build and nightly-review, guarded by chain.mjs;
+    # main's fix past the daily cap, never past the busy check.
     needs: [review, merge]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
@@ -269,15 +274,17 @@ jobs:
           R=scripts/routines
           # The pairs as one argument: chain.mjs splits them and drops anything that isn't number:sha.
           if node "$R/chain.mjs" --repo "$OCTOPUSH_ROUTINE_REPO" review-left "$LOOKED"; then echo "review=yes" >> "$GITHUB_OUTPUT"; fi
-          if node "$R/jobs.mjs" --repo "$OCTOPUSH_ROUTINE_REPO" check; then echo "builder=yes" >> "$GITHUB_OUTPUT"; fi
+          # Exit 3 (jobs.mjs CHECK_MAIN_RED): the job is main's fix, which is started past the daily cap.
+          node "$R/jobs.mjs" --repo "$OCTOPUSH_ROUTINE_REPO" check && rc=0 || rc=$?
+          if [ "$rc" = 0 ]; then echo "builder=yes" >> "$GITHUB_OUTPUT"; elif [ "$rc" = 3 ]; then echo "builder=main-red" >> "$GITHUB_OUTPUT"; fi
 
-      - name: Start the builder and the next review (never while one runs or waits; capped per day)
+      - name: Start the builder and the next review (never while one runs or waits; capped per day, but for main's fix)
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW: ${{ steps.next.outputs.review }}
           BUILDER: ${{ steps.next.outputs.builder }}
           REVIEWED: ${{ needs.review.result }}
         run: |
-          if [ "$BUILDER" = yes ]; then node scripts/routines/chain.mjs dispatch nightly-build.yml; else echo "nothing for the builder"; fi
+          if [ "$BUILDER" = main-red ]; then node scripts/routines/chain.mjs dispatch nightly-build.yml --main-red; elif [ "$BUILDER" = yes ]; then node scripts/routines/chain.mjs dispatch nightly-build.yml; else echo "nothing for the builder"; fi
           # A review run that failed doesn't start another: that would only fail again.
           if [ "$REVIEW" = yes ] && [ "$REVIEWED" = success ]; then node scripts/routines/chain.mjs dispatch nightly-review.yml; else echo "no next review from here"; fi

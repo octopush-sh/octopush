@@ -117,7 +117,9 @@ jobs:
           set -euo pipefail
           echo "bot=${OCTOPUSH_APP_BOT_LOGIN}" >> "$GITHUB_OUTPUT"
           # For Epiku the queue is `number<TAB>head-sha` and nothing else.
-          node "$RUNNER_TEMP/routines/automerge.mjs" --repo "$EPIKU_REPO" queue | head -n "$MAX_PRS" > "$RUNNER_TEMP/queue.tsv"
+          # The whole queue first, then its first MAX_PRS (a `| head` could fail this step on SIGPIPE).
+          node "$RUNNER_TEMP/routines/automerge.mjs" --repo "$EPIKU_REPO" queue > "$RUNNER_TEMP/queue-all.tsv"
+          head -n "$MAX_PRS" "$RUNNER_TEMP/queue-all.tsv" > "$RUNNER_TEMP/queue.tsv"
           echo "count=$(wc -l < "$RUNNER_TEMP/queue.tsv" | tr -d ' ')" >> "$GITHUB_OUTPUT"
           echo "looked=$(cut -f1,2 "$RUNNER_TEMP/queue.tsv" | tr '\t' ':' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
           cut -f1,2 "$RUNNER_TEMP/queue.tsv"

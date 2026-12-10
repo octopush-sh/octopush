@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Job picker for the nightly builders (docs/ROUTINES.md §2).
 //
-//   jobs.mjs check                 exit 0 when there is a job (read-only, fast)
+//   jobs.mjs check                 exit 0 when there is a job (read-only, fast); in the app repo, exit 3
+//                                  (CHECK_MAIN_RED) when that job is main's fix while main is red, which
+//                                  the chain jobs start past their daily cap (chain.mjs --main-red)
 //   jobs.mjs next                  print the next job, fixes first:
 //                                    pr<TAB>number<TAB>branch<TAB>title<TAB>url   (review sent back, red CI,
 //                                                                                  or conflicts with main)
@@ -149,8 +151,14 @@ export function orderedJobs(gh, repo, ids, now, { health, issue, opened = false 
   const headRed = headIsRed(health);
   const issues = issueJobs(gh, repo, ids, now);
   const fixesMain = (p) => !!issue && closingRefs(`${p.title}\n${p.body}`).includes(issue.number);
-  const fixes = fixJobs(gh, repo, ids, now).filter((j) => !headRed || j.reason !== "red-ci" || fixesMain(j.pr));
-  fixes.push(...behindMainJobs(gh, repo, ids, now, { health, issue }, fixes.map((j) => j.pr.number)));
+  const found = fixJobs(gh, repo, ids, now).filter((j) => !headRed || j.reason !== "red-ci" || fixesMain(j.pr));
+  found.push(...behindMainJobs(gh, repo, ids, now, { health, issue }, found.map((j) => j.pr.number)));
+  // While main is red (its head, or inherited), a round on the PR that closes its
+  // (takeable) issue is main's fix: it comes before every other fix, as the issue
+  // comes before every other job, and the chain jobs start it past their daily
+  // cap (`mainRed`). Bounded by the one issue and MAX_FIX_ROUNDS.
+  const forMain = (j) => health?.state === "red" && takeable(issue) && fixesMain(j.pr);
+  const fixes = [...found.filter(forMain).map((j) => ({ ...j, mainRed: true })), ...found.filter((j) => !forMain(j))];
   // Just opened: nobody can have claimed it yet, even if the list hasn't caught up.
   const top = headRed && takeable(issue) ? issues.find((i) => i.number === issue.number) ?? (opened ? issue : null) : null;
   return { top, fixes, issues: top ? issues.filter((i) => i.number !== top.number) : issues };
@@ -228,7 +236,8 @@ async function main() {
     // Red with no issue yet: `next` opens it, so that is work.
     if (j.kind === "main-red") console.log("work: main is red (its issue is opened by the next build)");
     else console.log(`work: ${j.kind} #${j.n}${j.reason ? ` (${j.reason})` : ""}`);
-    return 0;
+    if (checkExit(j) === CHECK_MAIN_RED) console.log("main's fix: the chain starts it past its daily cap");
+    return checkExit(j);
   }
   assertActingAs(gh, ids.builder, ids);
   if (cmd === "next") {
@@ -247,21 +256,29 @@ async function main() {
   return 64;
 }
 
+/** `jobs.mjs check`'s exit code when the job is main's fix (`mainRed`): the chain jobs start it past their daily cap. */
+export const CHECK_MAIN_RED = 3;
+/** `jobs.mjs check`'s exit code for appWork's answer: 1 nothing, 0 work, CHECK_MAIN_RED main's fix. */
+export const checkExit = (j) => (!j ? 1 : j.mainRed === true ? CHECK_MAIN_RED : 0);
+
 /**
  * The builder's next job in the app repo (and Epiku's), read-only (`check`;
  * the chain jobs): what nextAppJob would pick, without opening the "main is
  * red" issue or parking a stale PR (`next` does both; here a stale PR is only
- * skipped). `{ kind, n, reason? }`; `{ kind: "main-red", n: null }` when
- * main's head is red and its issue isn't open yet (`next` opens it and takes
- * it); or null. The pauses are orderedJobs': while main's head is red, red-CI
- * rounds wait, except on the PR that fixes main.
+ * skipped). `{ kind, n, reason?, mainRed? }`; `{ kind: "main-red", n: null }`
+ * when main's head is red and its issue isn't open yet (`next` opens it and
+ * takes it); or null. The pauses are orderedJobs': while main's head is red,
+ * red-CI rounds wait, except on the PR that fixes main. `mainRed: true` marks
+ * main's fix — its issue, or a round on the PR that closes it while main is
+ * red — which the chain jobs start past their daily cap (never past their busy
+ * check). Only the app repo has a "main is red" issue.
  */
 export function appWork(gh, repo, ids, now, state = mainState(gh, repo, ids)) {
-  if (headIsRed(state.health) && !state.issue) return { kind: "main-red", n: null };
+  if (headIsRed(state.health) && !state.issue) return { kind: "main-red", n: null, mainRed: true };
   const { top, fixes, issues } = orderedJobs(gh, repo, ids, now, state);
-  if (top) return { kind: "issue", n: top.number, reason: "main is red" };
+  if (top) return { kind: "issue", n: top.number, reason: "main is red", mainRed: true };
   const f = fixes.find((j) => !j.stale);
-  if (f) return { kind: "pr", n: f.pr.number, reason: f.reason };
+  if (f) return { kind: "pr", n: f.pr.number, reason: f.reason, ...(f.mainRed ? { mainRed: true } : {}) };
   const [i] = issues;
   return i ? { kind: "issue", n: i.number } : null;
 }

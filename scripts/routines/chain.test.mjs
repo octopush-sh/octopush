@@ -6,13 +6,13 @@
 // alone), the bounded CI wait, and the chain jobs' shape and permissions.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeGh, APP_REPO, WEB_REPO, EPIKU_REPO } from "./gh.mjs";
-import { CHAIN_DAILY_CAP, CI_WAIT_MINUTES, LANE_WORKFLOWS, dispatchDecision, dispatchIfIdle, isChainedRun, utcDayStart, parsePairs, reviewLeft, waitForCi } from "./chain.mjs";
-import { webWork, nextWebJob, appWork, nextAppJob } from "./jobs.mjs";
+import { CHAIN_DAILY_CAP, CHAIN_DAILY_CAPS, MAIN_RED_WORKFLOW, capFor, CI_WAIT_MINUTES, LANE_WORKFLOWS, dispatchDecision, dispatchIfIdle, isChainedRun, utcDayStart, parsePairs, reviewLeft, waitForCi } from "./chain.mjs";
+import { webWork, nextWebJob, appWork, nextAppJob, checkExit, CHECK_MAIN_RED, MAX_FIX_ROUNDS } from "./jobs.mjs";
 import { marker, reviewQueue, refusals } from "./automerge.mjs";
 import { MAIN_RED_MARK } from "./main-health.mjs";
 
@@ -112,9 +112,11 @@ test("dispatch: reads today's runs and the newest ones, starts only the lanes' w
   assert.deepEqual(LANE_WORKFLOWS[APP_REPO], ["nightly-build.yml", "nightly-review.yml"]);
   assert.deepEqual(LANE_WORKFLOWS[WEB_REPO], ["web-build.yml", "web-review.yml"]);
   assert.deepEqual(LANE_WORKFLOWS[EPIKU_REPO], ["epiku-build.yml", "epiku-review.yml"]);
-  // The app lane's workflows go through the same guards.
+  // The app lane's workflows go through the same guards, each with its own cap.
   for (const file of LANE_WORKFLOWS[APP_REPO]) {
-    const g = fakeGh([[new RegExp(`workflows/${file.replace(".", "\\.")}/runs`), { workflow_runs: chained(CHAIN_DAILY_CAP) }]]);
+    const below = fakeGh([[new RegExp(`workflows/${file.replace(".", "\\.")}/runs`), { workflow_runs: chained(capFor(file) - 1) }]]);
+    assert.equal(dispatchIfIdle(below.gh, "o/r", file, { now: NOW }).go, true, `${file}: below its cap`);
+    const g = fakeGh([[new RegExp(`workflows/${file.replace(".", "\\.")}/runs`), { workflow_runs: chained(capFor(file)) }]]);
     assert.equal(dispatchIfIdle(g.gh, "o/r", file, { now: NOW }).go, false, `${file}: capped`);
     assert.deepEqual(g.writes, []);
     const h = fakeGh([[new RegExp(`workflows/${file.replace(".", "\\.")}/runs`), { workflow_runs: [] }]]);
@@ -230,11 +232,11 @@ test("builder work (app): `jobs.mjs check` is the job `next` takes, and only rea
 test("builder work (app) while main is red: its fix comes first, red-CI rounds wait except the fix's, other work goes on", () => {
   // Main's head red, no issue yet: work (the next build opens the issue and takes it).
   let f = appRepo({ main: "failure", ready: [{ number: 5, labels: [{ name: "ready" }] }] });
-  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "main-red", n: null });
+  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "main-red", n: null, mainRed: true });
   assert.deepEqual(f.writes, [], "check doesn't open it");
   // Its issue open and takeable: first.
   f = appRepo({ main: "failure", mainRed: redIssue, ready: [{ number: 5, labels: [{ name: "ready" }] }, redIssue], prs: [apr(1)], runs: { h1: ok("failure") } });
-  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "issue", n: 60, reason: "main is red" });
+  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "issue", n: 60, reason: "main is red", mainRed: true });
   assert.equal(nextAppJob(f.gh, APP_REPO, aIds, APP_NOW).n, 60);
   // Claimed by its fix PR: a red-CI round on another PR waits (main is the likelier cause) ...
   const fix = apr(2, { body: "Closes #60" });
@@ -242,9 +244,9 @@ test("builder work (app) while main is red: its fix comes first, red-CI rounds w
   assert.equal(appWork(f.gh, APP_REPO, aIds, APP_NOW), null, "nothing the rules don't pause");
   // ... while the fix's own red CI is a round, and so is its falling behind main.
   f = appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue], prs: [apr(1), fix], runs: { h1: ok("failure"), h2: ok("failure") } });
-  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "pr", n: 2, reason: "red-ci" });
+  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "pr", n: 2, reason: "red-ci", mainRed: true });
   f = appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue], prs: [fix], behind: { h2: 1 } });
-  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "pr", n: 2, reason: "behind-main" });
+  assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "pr", n: 2, reason: "behind-main", mainRed: true });
   // Review rounds, conflicts and `ready` issues aren't paused by a red main.
   f = appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue, { number: 9, labels: [{ name: "ready" }] }], prs: [apr(1), fix], runs: { h1: ok("failure") } });
   assert.deepEqual(appWork(f.gh, APP_REPO, aIds, APP_NOW), { kind: "issue", n: 9 });
@@ -287,6 +289,139 @@ test("review-next and the review's chain never run two reviews at once; review-n
   // A PR the review just looked at is not "left" for another run, at that head; a moved head is.
   const q = [{ number: 1, head: { sha: "a".repeat(40) } }, { number: 2, head: { sha: "b".repeat(40) } }];
   assert.deepEqual(reviewLeft(q, parsePairs([`1:${"a".repeat(40)} 2:${"b".repeat(40)}`])), []);
+});
+
+test("caps: 20 chained app builds a day, 12 of every other lane workflow (budget limits on the shared subscription)", () => {
+  assert.deepEqual({ ...CHAIN_DAILY_CAPS }, { "nightly-build.yml": 20 });
+  assert.ok(Object.isFrozen(CHAIN_DAILY_CAPS));
+  const caps = Object.fromEntries(Object.values(LANE_WORKFLOWS).flat().map((f) => [f, capFor(f)]));
+  assert.deepEqual(caps, { "nightly-build.yml": 20, "nightly-review.yml": 12, "web-build.yml": 12, "web-review.yml": 12, "epiku-build.yml": 12, "epiku-review.yml": 12 });
+  assert.equal(capFor("constructor"), CHAIN_DAILY_CAP, "a prototype key is no workflow");
+  assert.equal(capFor("__proto__"), CHAIN_DAILY_CAP);
+  const runsOf = (n) => fakeGh([[/workflows\/nightly-build\.yml\/runs/, { workflow_runs: chained(n) }]]);
+  assert.equal(dispatchIfIdle(runsOf(19).gh, "o/r", "nightly-build.yml", { now: NOW }).go, true);
+  const capped = dispatchIfIdle(runsOf(20).gh, "o/r", "nightly-build.yml", { now: NOW });
+  assert.equal(capped.go, false);
+  assert.match(capped.why, /20 chained runs today: the daily cap \(20\) is reached/);
+});
+
+test("main's fix: past the daily cap, never past the busy check, and only for nightly-build.yml", () => {
+  const cap = capFor(MAIN_RED_WORKFLOW);
+  assert.equal(MAIN_RED_WORKFLOW, "nightly-build.yml");
+  // The decision.
+  assert.equal(dispatchDecision(chained(cap), { now: NOW, cap }).go, false, "ordinary work waits for the cron");
+  const past = dispatchDecision(chained(cap), { now: NOW, cap, mainRed: true });
+  assert.equal(past.go, true, "main's fix doesn't");
+  assert.match(past.why, /^main's fix: past the daily cap \(20 chained runs today, cap 20\)$/);
+  assert.equal(dispatchDecision(chained(cap + 30), { now: NOW, cap, mainRed: true }).go, true);
+  for (const status of ["queued", "in_progress", "waiting", "pending"]) {
+    assert.equal(dispatchDecision([...chained(cap), run(1, { status })], { now: NOW, cap, mainRed: true }).go, false, `busy (${status}) stops it too`);
+  }
+  assert.equal(dispatchDecision([run(7, { status: "in_progress" })], { now: NOW, cap, mainRed: true, self: 7 }).go, true, "a build may queue its own next one");
+  for (const notTrue of ["yes", 1, "true", {}]) assert.equal(dispatchDecision(chained(cap), { now: NOW, cap, mainRed: notTrue }).go, false, `mainRed must be exactly true: ${JSON.stringify(notTrue)}`);
+  // The dispatch.
+  const at = (runs) => fakeGh([[/workflows\/nightly-build\.yml\/runs/, { workflow_runs: runs }]]);
+  let f = at(chained(cap));
+  assert.equal(dispatchIfIdle(f.gh, "o/r", MAIN_RED_WORKFLOW, { now: NOW }).go, false);
+  assert.deepEqual(f.writes, []);
+  f = at(chained(cap));
+  assert.equal(dispatchIfIdle(f.gh, "o/r", MAIN_RED_WORKFLOW, { now: NOW, mainRed: true }).go, true);
+  assert.deepEqual(f.writes, [{ method: "POST", path: "repos/o/r/actions/workflows/nightly-build.yml/dispatches", body: { ref: "main" } }]);
+  f = at([...chained(cap), run(1, { status: "queued" })]);
+  assert.equal(dispatchIfIdle(f.gh, "o/r", MAIN_RED_WORKFLOW, { now: NOW, mainRed: true }).go, false);
+  assert.deepEqual(f.writes, []);
+  // Refused for every other workflow, before anything is read.
+  for (const file of Object.values(LANE_WORKFLOWS).flat().filter((x) => x !== MAIN_RED_WORKFLOW)) {
+    const g = fakeGh([[/runs/, { workflow_runs: [] }]]);
+    assert.throws(() => dispatchIfIdle(g.gh, "o/r", file, { now: NOW, mainRed: true }), /--main-red is only for nightly-build\.yml/, file);
+    assert.deepEqual([g.reads, g.writes], [[], []], file);
+  }
+});
+
+test("chain.mjs dispatch: --main-red is refused for any other workflow, and any other flag, before gh is called", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chain-cli-"));
+  writeFileSync(join(dir, "gh"), `#!/bin/sh\necho "$@" >> "${join(dir, "calls")}"\necho '{"workflow_runs":[]}'\n`, { mode: 0o755 });
+  const cli = (...args) => spawnSync(process.execPath, [new URL("./chain.mjs", import.meta.url).pathname, "dispatch", ...args], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, OCTOPUSH_ROUTINE_REPO: "o/r", HOME: dir } });
+  for (const args of [["nightly-review.yml", "--main-red"], ["web-build.yml", "--main-red"], ["epiku-build.yml", "--main-red"], ["nightly-build.yml", "--uncapped"], ["nightly-build.yml", "--main-red", "x"], ["nightly-build.yml", "main-red"], ["ci.yml", "--main-red"]]) {
+    const r = cli(...args);
+    assert.equal(r.status, 64, `${args.join(" ")}: ${r.stderr}`);
+    assert.match(r.stderr, /usage: /);
+  }
+  assert.ok(!existsSync(join(dir, "calls")), "gh was never called");
+  // The right call reads the runs and starts the build.
+  const ok = cli("nightly-build.yml", "--main-red");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^started nightly-build\.yml \(chained run 1 of at most 20 today\)$/m);
+  assert.match(readFileSync(join(dir, "calls"), "utf8"), /actions\/workflows\/nightly-build\.yml\/dispatches/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("main's fix is what `check` and `next` both take first while main is red, and only then `check` exits CHECK_MAIN_RED", () => {
+  const sentBack = (n) => [{ user: { login: BOT }, body: marker(`h${n}`, "changes") }];
+  const fix = apr(2, { body: "Closes #60" });
+  // Another PR sent back comes first in the list; main's fix is taken first anyway.
+  let f = appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue], prs: [apr(1), fix], comments: { 1: sentBack(1), 2: sentBack(2) } });
+  let w = appWork(f.gh, APP_REPO, aIds, APP_NOW);
+  assert.deepEqual(w, { kind: "pr", n: 2, reason: "changes", mainRed: true });
+  assert.equal(checkExit(w), CHECK_MAIN_RED);
+  assert.equal(nextAppJob(f.gh, APP_REPO, aIds, APP_NOW).n, 2, "`next` takes the same");
+  // Inherited red (the head's CI still running): its fix is still main's fix.
+  f = appRepo({ main: null, mainRed: redIssue, ready: [redIssue], prs: [apr(1), fix], comments: { 1: sentBack(1), 2: sentBack(2) } });
+  const inherited = appWork(f.gh, APP_REPO, aIds, APP_NOW, { health: { state: "red", sha: "m".repeat(40), redSha: "q".repeat(40) }, issue: redIssue });
+  assert.deepEqual(inherited, { kind: "pr", n: 2, reason: "changes", mainRed: true });
+  // Green main: the list's order, ordinary work, capped.
+  f = appRepo({ mainRed: redIssue, ready: [], prs: [apr(1), fix], comments: { 1: sentBack(1), 2: sentBack(2) } });
+  w = appWork(f.gh, APP_REPO, aIds, APP_NOW);
+  assert.deepEqual(w, { kind: "pr", n: 1, reason: "changes" });
+  assert.equal(checkExit(w), 0);
+  // The issue parked by you: its PR's rounds are ordinary (capped) work.
+  f = appRepo({ main: "failure", mainRed: { ...redIssue, labels: [{ name: "needs-owner" }] }, ready: [], prs: [apr(1), fix], comments: { 1: sentBack(1), 2: sentBack(2) } });
+  w = appWork(f.gh, APP_REPO, aIds, APP_NOW);
+  assert.equal(w.mainRed, undefined);
+  assert.equal(checkExit(w), 0);
+  // Main red, but the work is an ordinary `ready` issue: capped.
+  f = appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue, { number: 9, labels: [{ name: "ready" }] }], prs: [fix] });
+  w = appWork(f.gh, APP_REPO, aIds, APP_NOW);
+  assert.deepEqual(w, { kind: "issue", n: 9 });
+  assert.equal(checkExit(w), 0);
+  // Main's fix out of rounds is parked by `next`, not taken past the cap again.
+  const rounds = Array.from({ length: MAX_FIX_ROUNDS }, () => ({ user: { login: BOT }, body: "Pushed fixes:\n\nx\n\n<!-- octopush-build:update -->" }));
+  f = appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue], prs: [fix], comments: { 2: [...rounds, ...sentBack(2)] } });
+  assert.equal(appWork(f.gh, APP_REPO, aIds, APP_NOW), null, "bounded by MAX_FIX_ROUNDS");
+  assert.equal(checkExit(null), 1);
+  // The issue itself, and a red head before it exists.
+  assert.equal(checkExit(appWork(appRepo({ main: "failure" }).gh, APP_REPO, aIds, APP_NOW)), CHECK_MAIN_RED);
+  assert.equal(checkExit(appWork(appRepo({ main: "failure", mainRed: redIssue, ready: [redIssue] }).gh, APP_REPO, aIds, APP_NOW)), CHECK_MAIN_RED);
+  assert.equal(checkExit({ kind: "issue", n: 1, mainRed: "yes" }), 0, "only exactly true");
+});
+
+test("workflows (app): `check`'s exit becomes the builder output, and main's fix is started with --main-red", () => {
+  for (const f of LANE_WORKFLOWS[APP_REPO]) {
+    const chain = job(wf(f), "chain");
+    const stepOf = (name) => { const i = chain.indexOf(`      - name: ${name}`); assert.ok(i > 0, `${f}: ${name}`); const j = chain.indexOf("\n      - ", i + 1); return chain.slice(i, j < 0 ? undefined : j); };
+    const block = (st) => st.slice(st.indexOf("        run: |\n") + 15).split("\n").map((l) => l.replace(/^ {10}/, "")).join("\n");
+    const see = block(stepOf("See what has work"));
+    const start = block(stepOf("Start the "));
+    for (const [rc, builder] of [[0, "yes"], [CHECK_MAIN_RED, "main-red"], [1, null], [2, null], [64, null]]) {
+      const dir = mkdtempSync(join(tmpdir(), "chain-step-"));
+      // node: jobs.mjs check exits $RC; anything else (review-left) finds nothing.
+      writeFileSync(join(dir, "node"), `#!/bin/sh\ncase "$1" in *jobs.mjs) exit ${rc};; esac\nexit 1\n`, { mode: 0o755 });
+      const out = join(dir, "out");
+      writeFileSync(out, "");
+      const r = spawnSync("/usr/bin/bash", ["-e", "-c", see], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_OUTPUT: out, OCTOPUSH_ROUTINE_REPO: "o/r", LOOKED: "" } });
+      assert.equal(r.status, 0, `${f}: exit ${rc}: ${r.stderr}`);
+      const got = /^builder=(.*)$/m.exec(readFileSync(out, "utf8"))?.[1] ?? null;
+      assert.equal(got, builder, `${f}: check exited ${rc}`);
+      // The start step, with what it was given.
+      writeFileSync(join(dir, "node"), `#!/bin/sh\necho "$*" >> "${join(dir, "calls")}"\n`, { mode: 0o755 });
+      const s2 = spawnSync("/usr/bin/bash", ["-e", "-c", start], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, BUILDER: builder ?? "", REVIEW: "", REVIEWED: "success" } });
+      assert.equal(s2.status, 0, s2.stderr);
+      const calls = existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").trim().split("\n") : [];
+      const want = builder === "main-red" ? ["scripts/routines/chain.mjs dispatch nightly-build.yml --main-red"] : builder === "yes" ? ["scripts/routines/chain.mjs dispatch nightly-build.yml"] : [];
+      assert.deepEqual(calls, want, `${f}: builder=${builder}`);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 // ---------------------------------------------------------------- the CI wait
@@ -357,6 +492,8 @@ const CHAIN_PERMISSIONS = Object.freeze({
   [WEB_REPO]: { contents: "read", issues: "read", actions: "write" },
   [EPIKU_REPO]: { contents: "read", actions: "write" },
 });
+/** How the app's chain jobs read `jobs.mjs check`: 0 work, CHECK_MAIN_RED main's fix (past the cap), anything else nothing. */
+const APP_CHECK = /\n {10}node "\$R\/jobs\.mjs" --repo "\$OCTOPUSH_ROUTINE_REPO" check && rc=0 \|\| rc=\$\?\n {10}if \[ "\$rc" = 0 \]; then echo "builder=yes" >> "\$GITHUB_OUTPUT"; elif \[ "\$rc" = 3 \]; then echo "builder=main-red" >> "\$GITHUB_OUTPUT"; fi\n/;
 /** The read App token the website and Epiku chain jobs mint (#1517). */
 const READ_TOKEN = Object.freeze({ "permission-issues": "read", "permission-pull-requests": "read", "permission-actions": "read" });
 
@@ -377,7 +514,10 @@ test("workflows: each lane workflow runs one at a time, keeps its cron, and chai
       assert.ok(!/\n  [a-z-]+:\n/.test(t.slice(t.indexOf("\n  chain:\n") + 2)), `${f}: the chain job is the last`);
       const own = f.endsWith("-build.yml") && app ? [files[0]] : [...files];
       assert.deepEqual([...new Set([...t.matchAll(/chain\.mjs dispatch ([a-z-]+\.yml)/g)].map((m) => m[1]))].sort(), own.sort(), `${f}: it starts its own lane's workflows, nothing else`);
-      assert.equal((chain.match(/chain\.mjs dispatch /g) ?? []).length, own.length);
+      // The app's chain jobs start the builder one more way: for main's fix, past the cap.
+      assert.equal((chain.match(/chain\.mjs dispatch /g) ?? []).length, own.length + (app ? 1 : 0));
+      assert.deepEqual([...t.matchAll(/chain\.mjs dispatch (\S+) --main-red/g)].map((m) => m[1]), app ? [MAIN_RED_WORKFLOW] : [], `${f}: --main-red only for ${MAIN_RED_WORKFLOW}`);
+      assert.equal((t.match(/--main-red/g) ?? []).length, app ? 1 : 0);
       assert.doesNotMatch(chain, /agent\.mjs|automerge\.mjs" (merge|review)|CLAUDE_CODE_OAUTH_TOKEN|frozen-node|octo-check|npm (ci|install)|repository: octopush-sh|git -C|fetch-depth|permission-[a-z-]+: write/, `${f}: no agent, no lane code, no write token of the lane`);
       // Exactly these permissions: reads, and starting workflows (#1517).
       assert.equal((chain.match(/\n\s*permissions:/g) ?? []).length, 1, `${f}: one permissions block`);
@@ -392,7 +532,9 @@ test("workflows: each lane workflow runs one at a time, keeps its cron, and chai
       assert.match(last, /\n          GH_TOKEN: \$\{\{ github\.token \}\}\n/);
       assert.doesNotMatch(last, /outputs\.token|OCTOPUSH_(WEB|EPIKU)_TOKEN|secrets\./, `${f}: never with the lane's token`);
       for (const line of last.slice(last.indexOf("run: |") + 6).split("\n").filter((l) => l.trim())) {
-        assert.match(line.trim(), new RegExp(`^if \\[ "\\$[A-Z]+" = yes \\]( && \\[ "\\$REVIEWED" = success \\])?; then node scripts/routines/chain\\.mjs dispatch (${files.map((x) => x.replace(".", "\\.")).join("|")}); else echo "[^"$\`]*"; fi$`), `${f}: the last step only starts the lane's workflows, through chain.mjs`);
+        const plain = new RegExp(`^if \\[ "\\$[A-Z]+" = yes \\]( && \\[ "\\$REVIEWED" = success \\])?; then node scripts/routines/chain\\.mjs dispatch (${files.map((x) => x.replace(".", "\\.")).join("|")}); else echo "[^"$\`]*"; fi$`);
+        const fix = /^if \[ "\$BUILDER" = main-red \]; then node scripts\/routines\/chain\.mjs dispatch nightly-build\.yml --main-red; elif \[ "\$BUILDER" = yes \]; then node scripts\/routines\/chain\.mjs dispatch nightly-build\.yml; else echo "[^"$`]*"; fi$/;
+        assert.ok(plain.test(line.trim()) || (app && fix.test(line.trim())), `${f}: the last step only starts the lane's workflows, through chain.mjs: ${line.trim()}`);
       }
       const timeout = Number(/\n    timeout-minutes: (\d+)\n/.exec(chain)?.[1]);
       if (app) {
@@ -416,7 +558,7 @@ test("workflows: each lane workflow runs one at a time, keeps its cron, and chai
     const b = code(wf(build)), bc = job(b, "chain");
     assert.match(bc, /\n    needs: build\n/);
     assert.match(bc, /\n    if: github\.ref == 'refs\/heads\/main' && needs\.build\.outputs\.done == 'true'\n/, `${build}: a run that built nothing, or failed to publish, starts nothing`);
-    assert.match(bc, new RegExp(`if node "\\$R/jobs\\.mjs" --repo ${lane} check; then echo "builder=yes" >> "\\$GITHUB_OUTPUT"; fi`));
+    assert.match(bc, app ? APP_CHECK : new RegExp(`if node "\\$R/jobs\\.mjs" --repo ${lane} check; then echo "builder=yes" >> "\\$GITHUB_OUTPUT"; fi`));
     const bj = job(b, "build");
     assert.match(bj, /\n        id: publish\n/);
     if (app) {
@@ -436,7 +578,7 @@ test("workflows: each lane workflow runs one at a time, keeps its cron, and chai
     if (app) assert.doesNotMatch(rc, /wait-ci/, `${review}: an agent branch's CI starts the review itself`);
     else assert.match(rc, new RegExp(`node "\\$R/chain\\.mjs" --repo ${lane} wait-ci \\|\\| true\\n`));
     assert.match(rc, new RegExp(`if node "\\$R/chain\\.mjs" --repo ${lane} review-left "\\$LOOKED"; then echo "review=yes"`));
-    assert.match(rc, new RegExp(`if node "\\$R/jobs\\.mjs" --repo ${lane} check; then echo "builder=yes" >> "\\$GITHUB_OUTPUT"; fi`));
+    assert.match(rc, app ? APP_CHECK : new RegExp(`if node "\\$R/jobs\\.mjs" --repo ${lane} check; then echo "builder=yes" >> "\\$GITHUB_OUTPUT"; fi`));
     assert.match(rc, /REVIEWED: \$\{\{ needs\.review\.result \}\}/);
     assert.match(rc, /if \[ "\$REVIEW" = yes \] && \[ "\$REVIEWED" = success \]; then node scripts\/routines\/chain\.mjs dispatch /);
     assert.match(job(r, "review"), /\n      looked: \$\{\{ steps\.queue\.outputs\.looked \}\}\n/);
@@ -524,5 +666,29 @@ test("workflows: a builder tells its chain job `done` only once publishing succe
       assert.equal(r.status === 0, done, `${f}: exit ${rc}: ${r.stderr}`);
       assert.equal(/^done=true$/m.test(readFileSync(out, "utf8")), done, `${f}: publish-build exited ${rc}`);
     }
+  }
+});
+
+test("workflows: a review's queue step takes the first MAX_PRS of a long queue without failing (no `| head` on a live pipe)", () => {
+  for (const f of ["nightly-review.yml", "web-review.yml", "epiku-review.yml"]) {
+    const t = wf(f);
+    const at = t.indexOf("\n        id: queue\n");
+    assert.ok(at > 0, f);
+    const st = t.slice(t.lastIndexOf("\n      - ", at), t.indexOf("\n      - ", at + 1));
+    const block = st.slice(st.indexOf("        run: |\n") + 15).split("\n").map((l) => l.replace(/^ {10}/, "")).join("\n");
+    assert.doesNotMatch(code(block), /automerge\.mjs"?[^\n]* queue[^\n]*\|/, `${f}: the queue is never piped`);
+    const dir = mkdtempSync(join(tmpdir(), "queue-step-"));
+    // A queue far longer than a pipe's buffer: a `| head` would close the pipe on it (SIGPIPE).
+    writeFileSync(join(dir, "node"), "#!/bin/bash\nseq 1 200000 | awk '{ printf \"%d\\t%040d\\tTitle %d\\thttps://x/%d\\n\", $1, $1, $1, $1 }'\n", { mode: 0o755 });
+    const out = join(dir, "out");
+    writeFileSync(out, "");
+    const env = { PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir, GITHUB_OUTPUT: out, GITHUB_EVENT_NAME: "schedule", MAX_PRS: "3", OCTOPUSH_APP_BOT_LOGIN: "octopush-cycle[bot]", WEB_REPO: "o/w", EPIKU_REPO: "o/e" };
+    const r = spawnSync("/usr/bin/bash", ["-c", block], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
+    assert.equal(r.status, 0, `${f}: ${r.stderr}`);
+    const o = readFileSync(out, "utf8");
+    assert.match(o, /^count=3$/m, f);
+    assert.match(o, new RegExp(`^looked=1:${"0".repeat(39)}1 2:${"0".repeat(39)}2 3:${"0".repeat(39)}3 $`, "m"), f);
+    assert.equal(readFileSync(join(dir, "queue.tsv"), "utf8").split("\n").filter(Boolean).length, 3);
+    rmSync(dir, { recursive: true, force: true });
   }
 });

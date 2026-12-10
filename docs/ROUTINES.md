@@ -21,7 +21,7 @@ and API are separate routines in those repos (`scripts/deploy-if-ready.sh`, see 
 
 ## The cycle (GitHub Actions)
 
-You approve ideas; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback (on 2026-12-09 `nightly-build` ran twice, on its cron, with 45 `ready` issues waiting). Each lane's builder and review end with a `chain` job that starts the builder again while it has work and the review while a PR is ready for it, guarded and capped ([Chaining the lanes](#chaining-the-lanes)). In the app lane an agent branch's green CI also starts the review at once (ci.yml `review-next`), and a red CI on `main` the builder (ci.yml `main-red`). Times are Bogotá (UTC−5).
+You approve ideas; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback. On 2026-12-09 both of `nightly-build`'s cron runs found nothing to do; the issues it could take became `ready` after 20:00 UTC, and then its cron didn't fire for five hours. Each lane's builder and review end with a `chain` job that starts the builder again while it has work and the review while a PR is ready for it, guarded and capped ([Chaining the lanes](#chaining-the-lanes)). A chain only keeps a lane going while it runs: it can't wake an idle one. A lane that has stopped starts again only from a cron, from ci.yml (an agent branch's green CI starts the review, `review-next`; a red CI on `main` starts the builder, `main-red`), or from a manual run. Times are Bogotá (UTC−5).
 
 | Time | Workflow | What happens |
 |---|---|---|
@@ -48,8 +48,9 @@ All six lane workflows (`nightly-build`, `nightly-review`, `web-build`, `web-rev
 ([`chain.mjs`](../scripts/routines/chain.mjs)), on a fresh runner where no agent ran and none of
 the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
 
-- **After a builder run that did a job** (opened a PR, pushed a fix round, or parked the job; a run
-  with nothing to build, or whose publishing failed, starts nothing):
+- **After a builder run that did a job** (opened a PR, pushed a fix round, or parked the job
+  because the agent stopped: `publish-build.mjs` exited 0). A run with nothing to build, or whose
+  publishing failed or refused the agent's output (a park that exits 1), starts nothing:
   - **the app**: it starts the builder again at once if it has work. It doesn't start the review:
     the PR's CI does that the moment it is green (ci.yml `review-next`), and a red one is a fix
     round the next build takes;
@@ -75,8 +76,18 @@ the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
     main's head is red, its issue comes first (before it exists, that is work too: the next build
     opens it), red-CI fix rounds wait except on the PR that closes it, and that PR gets a round if
     it fell behind `main`. Review rounds, conflicts and `ready` issues go on, as they do on the
-    cron. The fix itself doesn't depend on a chain: ci.yml `main-red` starts the builder directly,
-    so no busy check or cap stands between a red `main` and its fix.
+    cron. **Main's fix goes past the daily cap**, never past the busy check:
+    - its first round needs no chain: ci.yml `main-red` starts the builder directly, with no busy
+      check and no cap;
+    - every later one is started by a chain job past the cap: the "main is red" issue itself, and
+      while `main` is red (its head, or inherited) a round on the PR that closes that issue (the
+      review sent it back, its CI is red, it conflicts, it fell behind `main`). Those rounds come
+      before every other fix round, in `check` and `next` alike. `jobs.mjs check` exits 3
+      (`CHECK_MAIN_RED`) for such a job, and the chain job runs `chain.mjs dispatch
+      nightly-build.yml --main-red`, which skips the cap and keeps the busy check. The flag is
+      refused for every other workflow. It is bounded by the one issue and `MAX_FIX_ROUNDS` (3);
+    - an issue you parked (`needs-owner`) is not main's fix here: its PR's rounds are capped like
+      any other.
   - *A release PR open, main red, the merge queue paused* (no queue token, a ruleset that doesn't
     require the four checks, rules that can't be read): these pause merges only
     (`automerge.mjs`), not builds or reviews. An approved PR waiting on one is work for neither
@@ -91,14 +102,15 @@ the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
   - nothing is started while a run of the target workflow is queued, waiting or in progress. The
     run deciding is the one exception, so a builder can queue its own next run, which then waits
     for it to finish;
-  - **at most 12 chained runs per workflow per UTC day** (`CHAIN_DAILY_CAP`), counted from that
-    workflow's own runs created today that `github-actions[bot]` started (the run's `actor`, not
-    whoever re-ran it, so a chained run someone re-runs still counts) through
+  - **a daily cap per workflow**: at most **20** chained runs of `nightly-build` and **12** of every
+    other lane workflow per UTC day (`CHAIN_DAILY_CAPS`, `CHAIN_DAILY_CAP`; see [Costs](#costs)).
+    The count is that workflow's own runs created today that `github-actions[bot]` started (the
+    run's `actor`, not whoever re-ran it, so a chained run someone re-runs still counts) through
     `workflow_dispatch`. Crons and your manual runs don't count. In the app lane ci.yml's
     `review-next` and `main-red` start runs with the same token, so theirs count toward
-    `nightly-review`'s and `nightly-build`'s caps too, though the cap doesn't stop them. A run
-    whose date or actor can't be read counts, and if the runs can't be read at all nothing is
-    started;
+    `nightly-review`'s and `nightly-build`'s caps too, though the cap doesn't stop them; neither
+    does it stop main's fix (above). A run whose date or actor can't be read counts, and if the
+    runs can't be read at all nothing is started;
   - only the lane's own builder and review, on `main` (the app builder's chain starts only the
     builder);
   - `chain.mjs dispatch` never fails the run: whatever it doesn't start, the cron starts later.
@@ -270,7 +282,8 @@ failure. So:
 - **Right away, not at the next cron:** `ci.yml`'s `main-red` job starts the builder when a job of
   main's CI fails (push or dispatch on `main`, never a PR run). The builder's and the review's
   chain jobs keep it going under the same rules: they start a build only for a job `next` would
-  take ([Chaining the lanes](#chaining-the-lanes)).
+  take, and main's fix (its issue, its PR's rounds) past their daily cap
+  ([Chaining the lanes](#chaining-the-lanes)).
 
 ### The merge queue
 
@@ -961,6 +974,13 @@ cycle itself keeps the repo active.
 Claude usage comes from your subscription's limits (no API billing). Runner minutes are free on
 public repositories — the website lane runs here for that reason, even though it works on the
 private octopush-web. Per run: one build, up to three reviews per lane; one ideas run and one social run (two agents) a day.
+
+The chaining caps are deliberate budget limits on that shared Claude subscription, not only a
+guard against a loop: at most **20** chained app builds (`nightly-build`) and **12** chained runs of
+each other lane workflow (`nightly-review`, `web-build`, `web-review`, `epiku-build`,
+`epiku-review`) per UTC day, plus the crons. The only runs past them are those ci.yml starts
+(`review-next`, `main-red`) and main's fix ([Chaining the lanes](#chaining-the-lanes)). The
+builder's cap is 20 because on 2026-12-03 the old unguarded loop started it 20 times.
 
 ---
 
