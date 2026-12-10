@@ -75,6 +75,12 @@ pub struct StageContext {
     /// boundary proof of this drive segment. An API stage runs every
     /// workspace tool call through them (`first_build::FirstBuildGate`).
     pub first_build: Option<Arc<crate::orchestrator::first_build::StageTools>>,
+    /// The run's workspace's port block (#1303), read (or allocated) from the
+    /// DB when the stage starts; the block is stored, so a resumed stage gets
+    /// the same one. A CLI stage's process and an API stage's `run_command`
+    /// get `OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT` and `CONDUCTOR_PORT`, and
+    /// the stage's prompt names the range. `None` runs without them.
+    pub ports: Option<crate::workspace_ports::PortBlock>,
 }
 
 /// An API stage's MCP servers, resolved in the app process: the registry
@@ -396,6 +402,22 @@ pub fn parse_verdict(text: &str) -> Option<crate::orchestrator::types::ReviewVer
     found
 }
 
+/// An API stage's ports (#1303): the line its system prompt gets and the
+/// variables its `run_command` gets, a value the user's login shell exports
+/// kept, as a CLI stage keeps it (`cli_runner::stage_port_env`). A First
+/// build gets neither: its commands run inside its proven boundary
+/// (`first_build::StageTools`), which doesn't pass the variables on.
+pub(crate) fn api_stage_ports(
+    ports: Option<crate::workspace_ports::PortBlock>,
+    first_build: bool,
+) -> (String, Vec<(String, String)>) {
+    let ports = ports.filter(|_| !first_build);
+    (
+        crate::workspace_ports::prompt_section(ports),
+        crate::orchestrator::cli_runner::stage_port_env(ports),
+    )
+}
+
 /// The API substrate: runs a stage through the in-app LLM tool-loop.
 pub struct ApiRunner;
 
@@ -422,6 +444,9 @@ impl AgentRunner for ApiRunner {
         // literal `/slug` the agent would have to guess at — resolved here, at
         // the moment this role actually runs.
         system.push_str(&crate::skills::skill_prompt_section(&ctx.skills));
+        // The workspace's ports (#1303), which its `run_command` gets.
+        let (ports_section, command_env) = api_stage_ports(ctx.ports, ctx.first_build.is_some());
+        system.push_str(&ports_section);
         // Its tool results come marked untrusted, as Talk's do (#1147). Last,
         // after the repo's conventions and skills, which are repo content.
         system.push_str(crate::chat_history::UNTRUSTED_OUTPUT_NOTE);
@@ -535,6 +560,7 @@ impl AgentRunner for ApiRunner {
             &ctx.peers,
             gate,
             mcp_tools.as_ref().map(|t| t as &dyn crate::orchestrator::agentic::ExternalTools),
+            &command_env,
         )
         .await;
 

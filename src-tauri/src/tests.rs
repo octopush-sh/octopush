@@ -7605,6 +7605,162 @@ mod orchestrator_tests {
         );
     }
 
+    /// One attempt as [`PortsRecordingRunner`] saw it: the run, the session
+    /// it resumes, the port variables its CLI process gets and the stage's
+    /// block.
+    type PortsSeen = (String, Option<String>, Vec<(String, String)>, Option<crate::workspace_ports::PortBlock>);
+
+    /// Records what a CLI stage's spawn env would carry of the workspace's
+    /// ports (#1303), set the way `CliRunner` sets them (with no login-shell
+    /// export of its own); fails its first attempt (unless `failed` starts
+    /// true) with a session so the director can `--resume` it.
+    struct PortsRecordingRunner {
+        failed: std::sync::atomic::AtomicBool,
+        seen: Arc<Mutex<Vec<PortsSeen>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for PortsRecordingRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{stage_port_env, with_login_shell_env};
+            let mut command = tokio::process::Command::new("claude");
+            for (k, v) in with_login_shell_env(&[], || stage_port_env(ctx.ports)) {
+                command.env(k, v);
+            }
+            let mut env: Vec<(String, String)> = command
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+                .collect();
+            env.sort();
+            self.seen.lock().push((ctx.run_id.clone(), stage.resume_session.clone(), env, ctx.ports));
+            let first = !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(StageOutcome {
+                cli: Default::default(),
+                peer_spend: Vec::new(),
+                artifact: StageArtifact { kind: ArtifactKind::Plan, text: "done".into(), payload: None, refs_worktree: false },
+                input_tokens: 1, output_tokens: 1, cost_usd: 0.0,
+                cache_read_tokens: 0, cache_creation_tokens: 0,
+                status: if first { StageStatus::Failed } else { StageStatus::Done },
+                tool_calls: vec![],
+                error: first.then(|| crate::orchestrator::runner::unfinished_stage_error(true, 25)),
+                verdict: None,
+                session_id: Some("sess-ports".into()),
+                blocked: None, blocked_transcript: None,
+            })
+        }
+    }
+
+    /// #1303: a crew's CLI stage starts with its own workspace's port block
+    /// (`OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT`, `CONDUCTOR_PORT`), and the
+    /// stage `--resume`d after a failure gets the same block.
+    #[tokio::test]
+    async fn a_cli_stage_and_its_resume_get_the_workspace_ports() {
+        use crate::workspace_ports::{CONDUCTOR_PORT, PORT_COUNT_ENV, PORT_ENV};
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(PortsRecordingRunner { failed: Default::default(), seen: Arc::clone(&seen) }),
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        let status = orch
+            .resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None })
+            .await
+            .unwrap();
+        assert_eq!(status, RunStatus::Completed);
+
+        let block = crate::workspace_ports::ensure(&db.lock(), &ws).expect("the workspace has a block");
+        let base = block.base.to_string();
+        let mut want = vec![
+            (CONDUCTOR_PORT.to_string(), base.clone()),
+            (PORT_ENV.to_string(), base),
+            (PORT_COUNT_ENV.to_string(), "10".to_string()),
+        ];
+        want.sort();
+        let seen = seen.lock().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (run_id.clone(), None, want.clone(), Some(block)),
+                (run_id, Some("sess-ports".into()), want, Some(block)),
+            ],
+            "fresh then --resume, on the same block",
+        );
+    }
+
+    /// #1303: a port the user's login shell exports stays the stage's, and
+    /// a workspace without a block adds nothing.
+    #[test]
+    fn a_stage_keeps_a_port_its_login_shell_exports() {
+        use crate::orchestrator::cli_runner::{stage_port_env, with_login_shell_env};
+        use crate::workspace_ports::{PortBlock, CONDUCTOR_PORT, PORT_ENV};
+        let env = with_login_shell_env(&[(PORT_ENV, "3000")], || stage_port_env(Some(PortBlock::new(40020))));
+        assert!(env.contains(&(PORT_ENV.to_string(), "3000".to_string())), "{env:?}");
+        assert!(env.contains(&(CONDUCTOR_PORT.to_string(), "40020".to_string())), "{env:?}");
+        assert!(with_login_shell_env(&[], || stage_port_env(None)).is_empty());
+    }
+
+    /// #1303: an API stage's `run_command` keeps a port the login shell
+    /// exports, as a CLI stage does, and a First build stage, whose commands
+    /// run inside its boundary without the variables, isn't told about ports.
+    #[test]
+    fn an_api_stage_keeps_a_login_shell_port_and_a_first_build_gets_none() {
+        use crate::orchestrator::cli_runner::with_login_shell_env;
+        use crate::orchestrator::runner::api_stage_ports;
+        use crate::workspace_ports::{PortBlock, CONDUCTOR_PORT, PORT_ENV};
+        let block = Some(PortBlock::new(40020));
+        let (line, env) = with_login_shell_env(&[(PORT_ENV, "3000")], || api_stage_ports(block, false));
+        assert!(line.contains("40020 to 40029"), "{line}");
+        assert!(env.contains(&(PORT_ENV.to_string(), "3000".to_string())), "{env:?}");
+        assert!(env.contains(&(CONDUCTOR_PORT.to_string(), "40020".to_string())), "{env:?}");
+        let (line, env) = with_login_shell_env(&[], || api_stage_ports(block, true));
+        assert_eq!(line, "", "a First build's system prompt has no ports line");
+        assert!(env.is_empty(), "{env:?}");
+    }
+
+    /// #1303: two crews in two workspaces of one project run on different
+    /// port blocks, so their dev servers don't collide.
+    #[tokio::test]
+    async fn crews_in_two_workspaces_get_different_port_blocks() {
+        let (db, w1) = db_with_workspace();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.lock().conn_ref().execute(
+            "INSERT INTO workspaces (id,project_id,name,branch,worktree_path,created_at,last_active)
+             VALUES ('w2','p1','W2','feat','/tmp',?1,?1)", [&now]).unwrap();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run1 = db.lock().create_run(&w1, &pid, "t", None, None, &[]).unwrap();
+        let run2 = db.lock().create_run("w2", &pid, "t", None, None, &[]).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // Never fails: each run finishes in one attempt.
+        let failed = std::sync::atomic::AtomicBool::new(true);
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(PortsRecordingRunner { failed, seen: Arc::clone(&seen) }),
+        );
+        orch.run_to_pause(&run1).await.unwrap();
+        orch.run_to_pause(&run2).await.unwrap();
+
+        let seen = seen.lock().clone();
+        let port_of = |run: &str| {
+            let (_, _, env, block) = seen.iter().find(|(r, ..)| r == run).expect("the run's stage ran");
+            let port = env.iter().find(|(k, _)| k == crate::workspace_ports::PORT_ENV).map(|(_, v)| v.clone());
+            assert_eq!(port, block.map(|b| b.base.to_string()), "the spawn env carries the stage's own block");
+            port.expect("a port")
+        };
+        assert_ne!(port_of(&run1), port_of(&run2));
+    }
+
     /// #703: a detached segment — `drive_segment`, the entry point
     /// `octopush-run-worker` calls in its own process — reads the quiet
     /// setting from `settings.json` per stage, like the in-process drive.

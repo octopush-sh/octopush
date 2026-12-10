@@ -1428,6 +1428,7 @@ pub async fn run_subagent_core(
         &[],
         Some(&skill_gate as &dyn ToolGate),
         Some(&skill_tools as &dyn ExternalTools),
+        &[],
     )
     .await;
     // A loop that errored after real rounds still spent them: the outcome

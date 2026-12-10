@@ -260,7 +260,7 @@ export function ContextHeader({
   // The workspace's own ports (#1219), the range its terminals are handed.
   const ports = useWorkspacePorts(workspace?.id ?? null);
   const portsTitle = ports
-    ? `Ports ${portRange(ports)} for this workspace · terminals and the Talk shell get OCTOPUSH_PORT=${ports.base} and OCTOPUSH_PORT_COUNT=${ports.count}`
+    ? `Ports ${portRange(ports)} for this workspace · terminals, the Talk shell and crew stages get OCTOPUSH_PORT=${ports.base} and OCTOPUSH_PORT_COUNT=${ports.count}`
     : "";
   // What the popover describes: the mission, or the ticket a missionless
   // workspace follows, or the bare workspace.

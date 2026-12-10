@@ -1505,6 +1505,7 @@ impl Orchestrator {
                 }
             };
             let skill_shell_off = self.db.lock().workspace_skill_shell_off(&run.workspace_id).unwrap_or(false);
+            let ports = crate::workspace_ports::ensure(&self.db.lock(), &run.workspace_id);
             let ctx = StageContext {
                 workspace_path,
                 task: run.task.clone(),
@@ -1524,6 +1525,7 @@ impl Orchestrator {
                 skill_shell_off,
                 ships_nothing,
                 first_build: first_build_tools,
+                ports,
             };
             match &self.test_runner {
                 Some(r) => r.run(&spec, &input, &ctx).await,

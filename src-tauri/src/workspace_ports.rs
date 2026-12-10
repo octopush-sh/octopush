@@ -61,6 +61,30 @@ impl PortBlock {
             env.entry(k).or_insert(v);
         }
     }
+
+    /// [`Self::env`] as a process gets it when `already` holds the env it
+    /// would start with: a variable `already` sets keeps that value
+    /// ([`Self::apply_env`]). A crew stage's spawn (#1303).
+    pub fn env_over(&self, already: &[(String, String)]) -> Vec<(String, String)> {
+        let names: HashSet<String> = self.env().into_iter().map(|(k, _)| k).collect();
+        let mut env: HashMap<String, String> = already.iter().filter(|(k, _)| names.contains(k)).cloned().collect();
+        self.apply_env(&mut env);
+        let mut out: Vec<_> = env.into_iter().collect();
+        out.sort();
+        out
+    }
+}
+
+/// The line a crew stage's system prompt gets about its workspace's block
+/// (#1303), empty when the workspace has none.
+pub fn prompt_section(ports: Option<PortBlock>) -> String {
+    let Some(b) = ports else { return String::new() };
+    format!(
+        "\n\nThis workspace's ports are {} to {} (${PORT_ENV} to ${PORT_ENV}+${PORT_COUNT_ENV}-1); \
+         start servers there, not on a default port another workspace may be using.",
+        b.base,
+        b.base + b.count - 1,
+    )
 }
 
 /// Whether `port` can be bound on `127.0.0.1` right now (nothing listens on it).
@@ -149,5 +173,28 @@ mod tests {
         PortBlock::new(40020).apply_env(&mut env);
         assert_eq!(env[CONDUCTOR_PORT], "3000");
         assert_eq!(env[PORT_ENV], "40020");
+    }
+
+    #[test]
+    fn env_over_keeps_what_the_spawn_env_already_sets() {
+        let already = vec![(PORT_ENV.to_string(), "3000".to_string()), ("HOME".to_string(), "/h".to_string())];
+        let env: HashMap<_, _> = PortBlock::new(40020).env_over(&already).into_iter().collect();
+        assert_eq!(env.len(), 3, "only the block's variables: {env:?}");
+        assert_eq!(env[PORT_ENV], "3000");
+        assert_eq!(env[PORT_COUNT_ENV], "10");
+        assert_eq!(env[CONDUCTOR_PORT], "40020");
+        assert_eq!(PortBlock::new(40020).env_over(&[]), {
+            let mut all = PortBlock::new(40020).env();
+            all.sort();
+            all
+        });
+    }
+
+    #[test]
+    fn the_prompt_names_the_block_only_when_there_is_one() {
+        assert_eq!(prompt_section(None), "");
+        let line = prompt_section(Some(PortBlock::new(40020)));
+        assert!(line.contains("40020 to 40029"), "{line}");
+        assert!(line.contains("$OCTOPUSH_PORT to $OCTOPUSH_PORT+$OCTOPUSH_PORT_COUNT-1"), "{line}");
     }
 }
