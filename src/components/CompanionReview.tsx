@@ -26,6 +26,7 @@ import { collisionTooltip, notable, shownCount } from "../lib/collisions";
 import { useCollisionStore } from "../stores/collisionStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { useReviewSource } from "../stores/reviewSourceStore";
+import { useReviewUnshown } from "../stores/reviewUnshownStore";
 import { baseName, commitCount } from "../lib/reviewSource";
 import { Reveal } from "./primitives/Reveal";
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
@@ -46,6 +47,13 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
   const staged = files.filter((f) => f.staged).length;
   const conflicted = gitStatus?.conflicted ?? 0;
   const fileCount = files.length;
+  // Files Review's diff has no lines for yet, or none at all (#1470): kept
+  // out of the files to review and named apart, so the count is what can
+  // be read. Only set while Review's canvas is on screen.
+  const unshown = useReviewUnshown((s) => s.byWs[workspaceId]);
+  const reading = unshown?.reading ?? 0;
+  const empty = unshown?.empty ?? 0;
+  const toReview = Math.max(0, fileCount - reading - empty);
   const secret = useStagedSecretPreview(workspacePath, gitStatus);
   const held = secret ? Math.max(secret.total, secret.findings.length) > 0 || secret.partial : false;
 
@@ -64,7 +72,7 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
           ? { title: "Ready to commit?", text: `${staged} staged · the secret guard will ask first.`, tone: "text-octo-rouge" }
           : staged > 0
             ? { title: "Ready to commit?", text: `${staged} staged · ready to commit.`, tone: "text-octo-ivory" }
-            : { title: "To review", text: `${fileCount} file${fileCount !== 1 ? "s" : ""} to review.`, tone: "text-octo-ivory" };
+            : { title: "To review", text: toReviewText(toReview, reading, empty), tone: "text-octo-ivory" };
 
   return (
     // The Companion's body scrolls; these are its sections (Atelier,
@@ -88,6 +96,18 @@ export function CompanionReview({ workspaceId, workspacePath, gitStatus, onJump 
       <BranchPublish workspaceId={workspaceId} workspacePath={workspacePath} gitStatus={gitStatus} />
     </div>
   );
+}
+
+/** The "To review" verdict (#1470): the files with lines to read, then the
+ *  ones still being read and the ones with no lines, each only when there is
+ *  one. Exported for tests. */
+export function toReviewText(toReview: number, reading: number, empty: number): string {
+  const files = (n: number) => `${n} file${n !== 1 ? "s" : ""}`;
+  const parts: string[] = [];
+  if (toReview > 0) parts.push(`${files(toReview)} to review`);
+  if (reading > 0) parts.push(parts.length ? `${reading} still being read` : `${files(reading)} still being read`);
+  if (empty > 0) parts.push(parts.length ? `${empty} with no lines` : `${files(empty)} with no lines`);
+  return `${parts.join(" · ") || `${files(0)} to review`}.`;
 }
 
 // ─── Collision radar (#732) ───────────────────────────────────────
