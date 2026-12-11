@@ -33,7 +33,7 @@ export function repoHooksItems(notice: RepoHooksNotice): string[] {
 /** The heading over the files Claude Code won't load (`notice.wontLoad`),
  *  each listed by its path under it. */
 export const WONT_LOAD_LINE =
-  "Won't load in Claude CLI stages: frontmatter over 64 KB, which Claude Code 2.1.340 and newer skip. Talk still loads these skills.";
+  "Won't load in Claude CLI stages: frontmatter over 64 KB, which Claude Code 2.1.340 and newer skip. Talk still loads the skills and agents among them.";
 
 /** The launcher's opt-in and the line under it. */
 export const SKILL_SHELL_OFF_LABEL = "Don't run skill shell commands in crews";

@@ -740,7 +740,9 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(note).toHaveTextContent("Some of this repo's own Claude Code files won't load in Claude CLI stages.");
     const files = screen.getByTestId("launcher-wont-load");
     expect(files).toHaveAttribute("data-tour", "direct-launcher-wont-load");
-    expect(files).toHaveTextContent("Won't load in Claude CLI stages: frontmatter over 64 KB");
+    expect(files).toHaveTextContent(
+      "Won't load in Claude CLI stages: frontmatter over 64 KB, which Claude Code 2.1.340 and newer skip. Talk still loads the skills and agents among them.",
+    );
     expect(files).toHaveTextContent(".claude/skills/huge/SKILL.md");
     expect(files).toHaveTextContent(".claude/agents/huge.md");
     expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
