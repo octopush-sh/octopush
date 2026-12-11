@@ -5,14 +5,16 @@ Not a full recording. This directory holds a `SYNTHETIC` file instead of
 it; only the tests that name these files read them. When a full recording of
 2.1.340 (or later) is made, carry these files into it by hand.
 
-Two changes from Claude Code 2.1.340's changelog
+Changes from Claude Code 2.1.340's changelog
 ([CHANGELOG](https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md)):
 
 - skills, commands and agents from a project or plugin no longer load when the
   frontmatter at the top of their file is over 64 KB, and `/status` names the
   file;
 - a Team or Enterprise login that expires usually stops the run instead of
-  continuing on a saved Console sign-in.
+  continuing on a saved Console sign-in;
+- managed settings can lock (`lockedEffortLevel`) or cap (`maxEffortLevel`)
+  the effort level.
 
 ## Provenance
 
@@ -25,13 +27,8 @@ Two changes from Claude Code 2.1.340's changelog
 | `managed-settings/max-effort.json` | managed settings that cap Claude Code's effort level (`maxEffortLevel: "high"`) | **synthetic** — the same changelog names `maxEffortLevel` among the managed settings keys ("Fixed a mistyped `maxEffortLevel` … in managed settings being ignored without a warning"). The value's shape is **assumed**, as above |
 | `managed-settings/mistyped-effort.json` | managed settings whose effort keys don't read: `lockedEffortLevel` as a number, `maxEffortLevel` misspelt (`"hihg"`) | **synthetic** — the same changelog entry; Octopush reads such a value as unset |
 
-<<<<<<< HEAD
-The exit code isn't in `sign-in-expired.jsonl`; the tests pass it.
-||||||| b184440a
-The exit code isn't in the file; the tests pass it.
-=======
-The exit code isn't in the stream-json file; the tests pass it.
->>>>>>> origin/main
+The exit code isn't in the stream-json file `sign-in-expired.jsonl`; the tests
+pass it.
 
 Assumptions for the frontmatter files: "the frontmatter" is the bytes between
 the opening and closing `---` lines, line breaks included and the fences left
