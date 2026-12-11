@@ -34,6 +34,26 @@ function declarations(css: string, selector: string): string {
   return css.match(new RegExp(`(?:^|[\\s}])${escaped}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
 }
 
+/** Every rule with no rule nested in it, an at-rule's inner rules included. */
+function innermostRules(css: string): { selector: string; body: string }[] {
+  return [...css.matchAll(/([^{};]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
+}
+
+/** [ids, classes + attributes + pseudo-classes, types] of a plain selector. */
+function specificity(selector: string): [number, number, number] {
+  const ids = selector.match(/#[\w-]+/g)?.length ?? 0;
+  const classes = selector.match(/\.[\w-]+|\[[^\]]*\]|:(?!:)[\w-]+/g)?.length ?? 0;
+  const types = selector
+    .replace(/\[[^\]]*\]/g, " ")
+    .split(/[\s>+~]+/)
+    .filter((part) => /^[a-z]/i.test(part)).length;
+  return [ids, classes, types];
+}
+
+function compareSpecificity(a: [number, number, number], b: [number, number, number]): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
 describe("Reduce transparency → <html> attribute (#1355)", () => {
   beforeEach(() => {
     document.documentElement.removeAttribute(REDUCE_TRANSPARENCY_ATTR);
@@ -76,6 +96,25 @@ describe("Reduce transparency → <html> attribute (#1355)", () => {
     expect(document.documentElement.hasAttribute(REDUCE_TRANSPARENCY_ATTR)).toBe(true);
   });
 
+  it("ignores a change that lands after it was stopped", async () => {
+    getReduceTransparency.mockResolvedValue(false);
+    const stop = followReduceTransparency();
+    await settle();
+    stop();
+    changeHandler?.(true);
+    expect(document.documentElement.hasAttribute(REDUCE_TRANSPARENCY_ATTR)).toBe(false);
+  });
+
+  it("ignores a first read that answers after it was stopped", async () => {
+    let answer: (reduce: boolean) => void = () => {};
+    getReduceTransparency.mockReturnValue(new Promise((r) => (answer = r)));
+    const stop = followReduceTransparency();
+    stop();
+    answer(true);
+    await settle();
+    expect(document.documentElement.hasAttribute(REDUCE_TRANSPARENCY_ATTR)).toBe(false);
+  });
+
   it("stays off outside the app, where there is no core to ask", async () => {
     getReduceTransparency.mockRejectedValue(new Error("no core"));
     followReduceTransparency();
@@ -92,17 +131,25 @@ describe("the attribute's style: no blur, a denser scrim", () => {
     expect(rule).toMatch(/background:\s*var\(--scrim-dense\)/);
   });
 
-  it("reaches a sheet's scrim only while the attribute is set", () => {
-    // Its specificity, (0,2,1), also beats the reduced-motion rule's
-    // `.octo-scrim`, (0,1,0), whatever order the two come in.
+  it("reaches a sheet's scrim only while the attribute is set, over the blur", async () => {
+    const rules = innermostRules(await stylesheet());
+    const drop = rules.find((r) => r.selector.includes(REDUCE_TRANSPARENCY_ATTR) && /backdrop-filter:\s*none/.test(r.body));
+    const blur = rules.find((r) => /\.octo-scrim\b/.test(r.selector) && /backdrop-filter:\s*blur\(/.test(r.body));
+    expect(drop).toBeDefined();
+    expect(blur).toBeDefined();
+
     const scrim = document.createElement("div");
     scrim.className = "octo-scrim";
     document.body.appendChild(scrim);
     document.documentElement.setAttribute(REDUCE_TRANSPARENCY_ATTR, "");
-    expect(scrim.matches("html[data-reduce-transparency] .octo-scrim")).toBe(true);
+    expect(scrim.matches(drop!.selector)).toBe(true);
     document.documentElement.removeAttribute(REDUCE_TRANSPARENCY_ATTR);
-    expect(scrim.matches("html[data-reduce-transparency] .octo-scrim")).toBe(false);
+    expect(scrim.matches(drop!.selector)).toBe(false);
     scrim.remove();
+
+    // More specific than the reduced-motion blur, so it wins whatever order
+    // the two rules come in.
+    expect(compareSpecificity(specificity(drop!.selector), specificity(blur!.selector))).toBeGreaterThan(0);
   });
 
   it("gives --scrim-dense a first-paint value next to --scrim", async () => {
