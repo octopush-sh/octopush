@@ -1,0 +1,1 @@
+Warning: could not save transcript to /Users/dev/.claude/projects/-Users-dev-project/aaaaaaaa-0000-4000-8000-000000001504.jsonl: EACCES: permission denied

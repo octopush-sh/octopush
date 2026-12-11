@@ -6887,6 +6887,45 @@ mod orchestrator_tests {
         }
     }
 
+    /// A Claude stage that finished with exit 0 while Claude Code warned on
+    /// stderr that it couldn't save the transcript (2.1.340+, #1504).
+    struct TranscriptNotSavedRunner;
+    #[async_trait::async_trait]
+    impl AgentRunner for TranscriptNotSavedRunner {
+        async fn run(
+            &self,
+            _stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            crate::orchestrator::cli_runner::parse_cli_result(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"Implemented the feature.",
+                    "session_id":"sess-unsaved","total_cost_usd":0.2,"usage":{"input_tokens":30,"output_tokens":9}}"#,
+                true,
+                ArtifactKind::Diff,
+                "Warning: could not save transcript: EACCES: permission denied",
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn a_done_stage_whose_transcript_wasnt_saved_keeps_no_session_and_says_why() {
+        use crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE;
+        let (db, run) = esc_run(None, None, None);
+        // A session an earlier attempt left must not be resumed either.
+        let first = db.lock().list_run_stages(&run).unwrap().remove(0);
+        db.lock().set_stage_session(&first.id, Some("sess-stale")).unwrap();
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(TranscriptNotSavedRunner));
+        orch.run_to_pause(&run).await.unwrap();
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "done", "the work finished");
+        assert_eq!(stage.session_id, None, "a loop-back starts fresh instead of a --resume that fails");
+        assert!((stage.cost_usd - 0.2).abs() < 1e-9, "the spend stays on the meter");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert_eq!(log.iter().filter(|e| e.contains(TRANSCRIPT_NOT_SAVED_LINE)).count(), 1, "{log:?}");
+    }
+
     /// A Claude stage that ended on a hook-deferred tool call (Claude Code ≥
     /// 2.1.319), parsed by the real parser: `line` at exit `exit_success`.
     struct DeferredRunner {

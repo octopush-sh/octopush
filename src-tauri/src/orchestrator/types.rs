@@ -424,6 +424,10 @@ pub struct CliOutcomeMeta {
     /// (`Db::record_direct_peer_unpriced`), so a later price re-prices it at
     /// that model's rate, never the stage model's.
     pub peer_unpriced_rows: Vec<PeerUnpriced>,
+    /// Claude Code warned it couldn't save this attempt's transcript, so its
+    /// session was dropped (`cli_runner::drop_unsaved_transcript`): the drive
+    /// journals `cli_runner::TRANSCRIPT_NOT_SAVED_LINE`.
+    pub transcript_not_saved: bool,
 }
 
 /// `ask_stage` answers from one PEER model at one inference geo that came

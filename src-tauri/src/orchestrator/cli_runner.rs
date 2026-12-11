@@ -1558,6 +1558,65 @@ pub fn is_session_not_saved(error: &str) -> bool {
     error.contains(SESSION_NOT_SAVED)
 }
 
+// ─── A transcript Claude Code warned it couldn't save (#1504) ─────────────
+//
+// Since 2.1.340 `claude -p` warns when it can't save its transcript, and may
+// still exit 0 with a successful result. The work is done; the session is
+// not: a later `--resume` of it would fail. Unlike [`SESSION_NOT_SAVED`]
+// (a non-zero exit), the stage stays done and only loses its session, so a
+// loop-back starts fresh with a hand-off.
+
+/// The journal line of a done stage whose session was dropped because Claude
+/// Code warned it couldn't save the transcript.
+pub const TRANSCRIPT_NOT_SAVED_LINE: &str =
+    "Claude Code couldn't save this stage's transcript, so a loop-back starts a fresh session";
+
+/// Whether `text` holds Claude Code's warning that it couldn't save the
+/// session's transcript. The exact 2.1.340 wording isn't recorded yet, so
+/// this keys on "transcript" next to a failed save or write, in either
+/// order ("couldn't save transcript", "transcript could not be written").
+/// Pure.
+pub(crate) fn transcript_not_saved_text(text: &str) -> bool {
+    static NOT_SAVED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:couldn't|could not|can't|cannot|unable to|failed to)\s+(?:save|write|persist)\b[^\n]{0,60}?\btranscript\b|\btranscript\b[^\n]{0,60}?\b(?:couldn't|could not|can't|cannot|wasn't|was not|not)\s+(?:be\s+)?(?:saved|written|persisted)\b",
+        )
+        .expect("transcript pattern")
+    });
+    NOT_SAVED.is_match(text)
+}
+
+/// Whether one stream message is Claude Code's own unsaved-transcript
+/// warning: a top-level `system` message whose `text` or `message` says so
+/// ([`transcript_not_saved_text`]). A sub-agent's message, or the agent's
+/// own words in an assistant message, never is. Pure.
+pub(crate) fn transcript_not_saved_event(v: &Value) -> bool {
+    if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        return false;
+    }
+    if v.get("type").and_then(Value::as_str) != Some("system") {
+        return false;
+    }
+    ["text", "message"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(Value::as_str))
+        .any(transcript_not_saved_text)
+}
+
+/// Drop the session of a done (or question-parked) stage when Claude Code
+/// `warned` it couldn't save the transcript, so nothing `--resume`s it, and
+/// set `cli.transcript_not_saved` so the drive journals
+/// [`TRANSCRIPT_NOT_SAVED_LINE`]. A failed stage keeps its own handling.
+pub(crate) fn drop_unsaved_transcript(mut outcome: StageOutcome, warned: bool) -> StageOutcome {
+    if warned
+        && matches!(outcome.status, StageStatus::Done | StageStatus::AwaitingCheckpoint)
+        && outcome.session_id.take().is_some()
+    {
+        outcome.cli.transcript_not_saved = true;
+    }
+    outcome
+}
+
 /// The start of the error of a Claude stage that Claude Code refused to start
 /// because the stage's settings failed validation. Since 2.1.323 `claude -p`
 /// "stops at start-up and names the invalid setting" when `--settings` that
@@ -2056,6 +2115,10 @@ pub fn max_budget_args(cap: Option<f64>) -> Vec<String> {
 /// A `success` result with text but a non-zero exit is a finished stage whose
 /// session could not be saved: Failed with a [`SESSION_NOT_SAVED`] error, the
 /// artifact kept and no session id ([`is_session_not_saved`]).
+/// A successful result whose stderr carries Claude Code's unsaved-transcript
+/// warning (2.1.340+) stays done but loses its session id
+/// ([`drop_unsaved_transcript`]); the live run also reads the warning from
+/// the stream's `system` messages ([`transcript_not_saved_event`]).
 /// A [`TOOL_DEFERRED`] or [`DEFERRED_TOOL_UNAVAILABLE`] `terminal_reason` is
 /// read first, whatever the exit code and `is_error` say: Failed, the session
 /// kept for Resume ([`is_tool_deferred`], [`is_deferred_tool_unavailable`]).
@@ -2087,7 +2150,8 @@ pub fn parse_cli_result_redacting(
         AppError::Other(format!("could not parse claude output: {e}; got: {preview}"))
     })?;
     let refused = refused_calls(parsed.permission_denials.as_ref(), known);
-    let mut outcome = outcome_of_result(&parsed, exit_success, artifact_kind, stderr_text, known);
+    let outcome = outcome_of_result(&parsed, exit_success, artifact_kind, stderr_text, known);
+    let mut outcome = drop_unsaved_transcript(outcome, transcript_not_saved_text(stderr_text));
     if matches!(outcome.status, StageStatus::Done) && outcome.artifact.refs_worktree {
         outcome.artifact.text.push_str(&refused_handoff(&refused));
     }
@@ -5164,6 +5228,10 @@ impl CliRunner {
             &ctx.exec_isolation,
         )));
         let sandbox_watch_in_loop = std::sync::Arc::clone(&sandbox_watch);
+        // Claude Code warned in the stream that it couldn't save the
+        // transcript (2.1.340+): a done stage drops its session, below.
+        let transcript_warned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transcript_warned_in_loop = std::sync::Arc::clone(&transcript_warned);
         // Claude Code's own unattended retry mode, when the user turned it on
         // (#1478): a reported retry delay is waited out up to the hard cap.
         let retry_watchdog = dialect == CliDialect::Claude && stage_retry_watchdog(&ctx.workspace_path);
@@ -5171,6 +5239,9 @@ impl CliRunner {
         let on_event = |value: &Value| match dialect {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
+                if transcript_not_saved_event(value) {
+                    transcript_warned_in_loop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Some(note) = retry_watchdog_notice(value, &limits) {
                     emitter.notice(&note);
                 }
@@ -5460,13 +5531,15 @@ impl CliRunner {
                             emitter.notice(INNER_SANDBOX_OFF);
                         }
                         let watch = plan_watch.lock();
-                        Ok(apply_question_guard(name_inner_sandbox_off(
+                        let outcome = name_inner_sandbox_off(
                             apply_sign_in_expired(
                                 apply_plan_limit(with_free_space(outcome, || free_bytes(&ctx.workspace_path)), &watch),
                                 &watch,
                             ),
                             decisive,
-                        )))
+                        );
+                        let warned = transcript_warned.load(std::sync::atomic::Ordering::Relaxed);
+                        Ok(apply_question_guard(drop_unsaved_transcript(outcome, warned)))
                     }
                     Err(_) => Ok(failed_stage(&format!(
                         "claude produced no parseable result: {}",

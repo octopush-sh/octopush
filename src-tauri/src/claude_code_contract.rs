@@ -2771,6 +2771,107 @@ fn an_expired_sign_in_is_never_read_into_an_api_key_session_or_finished_work() {
     assert!(is_budget_stop(&err) && !is_sign_in_expired(&err), "[{fx}] {err}");
 }
 
+const TRANSCRIPT_REL: &str = "stream-json/transcript-not-saved.jsonl";
+const TRANSCRIPT_STDERR_REL: &str = "stream-json/transcript-not-saved.stderr.txt";
+
+#[test]
+fn an_unsaved_transcript_keeps_the_stage_done_and_drops_its_session() {
+    use crate::orchestrator::cli_runner::{drop_unsaved_transcript, transcript_not_saved_event};
+    // Synthetic (see the 2.1.340 README): Claude Code 2.1.340 warns when
+    // `claude -p` can't save its transcript, and may still exit 0.
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(TRANSCRIPT_REL);
+    let events = rec.jsonl(TRANSCRIPT_REL);
+    let stderr = rec.text(TRANSCRIPT_STDERR_REL);
+    let r = result_event(&fx, &events).to_string();
+    let sid = "aaaaaaaa-0000-4000-8000-000000001504";
+
+    // Without the warning, the same result is done and resumable.
+    let plain = parse_cli_result(&r, true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!((plain.status.clone(), plain.session_id.as_deref()), (StageStatus::Done, Some(sid)), "[{fx}]");
+    assert!(!plain.cli.transcript_not_saved);
+
+    // On stderr: done, the work kept, no session to `--resume`.
+    let out = parse_cli_result(&r, true, ArtifactKind::Diff, &stderr).unwrap();
+    assert_eq!(out.status, StageStatus::Done, "[{fx}] the work finished");
+    assert_eq!(out.error, None, "[{fx}]");
+    assert!(out.artifact.text.starts_with("Added the retry"), "[{fx}] {}", out.artifact.text);
+    assert_eq!(out.session_id, None, "[{fx}] the transcript was never written — no --resume");
+    assert!(out.cli.transcript_not_saved, "[{fx}] the drive journals why");
+    assert!((out.cost_usd - 0.0066).abs() < 1e-9, "[{fx}] spend kept");
+
+    // In the stream: the `system` notification is the warning; nothing else is.
+    let warned: Vec<&Value> = events.iter().filter(|e| transcript_not_saved_event(e)).collect();
+    assert_eq!(warned.len(), 1, "[{fx}]");
+    assert_eq!(warned[0]["subtype"], "notification", "[{fx}]");
+    let out = drop_unsaved_transcript(plain.clone(), !warned.is_empty());
+    assert_eq!((out.status.clone(), out.session_id.as_deref()), (StageStatus::Done, None), "[{fx}]");
+    assert!(out.cli.transcript_not_saved);
+    // Applied twice, it stays one drop.
+    let again = drop_unsaved_transcript(out.clone(), true);
+    assert_eq!((again.status, again.session_id, again.cli), (out.status, out.session_id, out.cli));
+}
+
+#[test]
+fn an_unsaved_transcript_is_never_read_into_other_words_or_a_failed_stage() {
+    use crate::orchestrator::cli_runner::{
+        drop_unsaved_transcript, is_session_not_saved, transcript_not_saved_event, transcript_not_saved_text,
+    };
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(TRANSCRIPT_REL);
+    let events = rec.jsonl(TRANSCRIPT_REL);
+    let stderr = rec.text(TRANSCRIPT_STDERR_REL);
+    let r = result_event(&fx, &events).clone();
+
+    for warning in [
+        "couldn't save the transcript",
+        "Could not write session transcript: ENOSPC",
+        "Failed to persist transcript",
+        "The transcript could not be saved",
+        "transcript was not written",
+    ] {
+        assert!(transcript_not_saved_text(warning), "{warning}");
+    }
+    for other in [
+        "Saved the transcript to ~/.claude/projects",
+        "couldn't save settings",
+        "Added a transcript viewer; it can't save drafts yet",
+        "",
+    ] {
+        assert!(!transcript_not_saved_text(other), "{other}");
+    }
+
+    // The agent's own words, or a sub-agent's notice, aren't Claude Code's warning.
+    let notice = events.iter().find(|e| e["subtype"] == "notification").unwrap().clone();
+    let mut assistant = events.iter().find(|e| e["type"] == "assistant").unwrap().clone();
+    assistant["message"]["content"][0]["text"] = Value::from("I couldn't save the transcript, sorry.");
+    assistant["text"] = Value::from("I couldn't save the transcript, sorry.");
+    assert!(!transcript_not_saved_event(&assistant), "[{fx}]");
+    let mut nested = notice.clone();
+    nested["parent_tool_use_id"] = Value::from("toolu_fixture");
+    assert!(!transcript_not_saved_event(&nested), "[{fx}]");
+    let mut under_message = notice.clone();
+    under_message.as_object_mut().unwrap().remove("text");
+    under_message["message"] = notice["text"].clone();
+    assert!(transcript_not_saved_event(&under_message), "[{fx}] the `message` field counts too");
+
+    // A failed stage keeps its own handling: the 2.1.317 non-zero exit is
+    // still "could not save its session", with the session already dropped.
+    let failed = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, &stderr).unwrap();
+    assert_eq!(failed.status, StageStatus::Failed, "[{fx}]");
+    assert!(is_session_not_saved(failed.error.as_deref().unwrap()), "[{fx}]");
+    assert!(!failed.cli.transcript_not_saved, "[{fx}] its error says why already");
+
+    // An error result with a session keeps it for Resume.
+    let mut err = r.clone();
+    err["is_error"] = Value::Bool(true);
+    let out = parse_cli_result(&err.to_string(), true, ArtifactKind::Diff, &stderr).unwrap();
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
+    assert!(out.session_id.is_some() && !out.cli.transcript_not_saved, "[{fx}]");
+    let kept = drop_unsaved_transcript(out.clone(), true);
+    assert_eq!((kept.session_id, kept.cli), (out.session_id, out.cli), "[{fx}]");
+}
+
 #[test]
 fn rate_limit_event_missing_fields_degrade_without_panicking() {
     let rec = recording("2.1.314");
