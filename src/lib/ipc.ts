@@ -2252,8 +2252,9 @@ export const ipc = {
       maxTokens?: number;
       /** Attributes the spend to this workspace in Usage dashboards. */
       workspaceId?: string;
-      /** Forces a schema'd tool call — the returned `text` is then
-       *  guaranteed-shape JSON matching this schema. */
+      /** Forces a schema'd tool call (structured outputs on models that
+       *  reject forcing) — the returned `text` is then guaranteed-shape JSON
+       *  matching this schema. */
       jsonSchema?: unknown;
     },
   ) =>

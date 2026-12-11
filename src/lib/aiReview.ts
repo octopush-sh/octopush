@@ -23,7 +23,8 @@ Respond with ONLY a JSON object, no prose outside it, matching exactly:
 Use file/line when a finding maps to a specific changed line; use null for changeset-level findings. Order findings by severity (high first). If the change is clean, return an empty findings array with a summary saying so.`;
 
 /** JSON schema for the review result — sent as `jsonSchema` to `ipc.aiComplete`
- *  so the backend forces a schema'd tool call and the response text is
+ *  so the backend forces a schema'd tool call (structured outputs on models
+ *  that reject forcing) and the response text is
  *  guaranteed-shape JSON. `parseAiReview` still runs on it (validation +
  *  enum coercion) and remains the fallback for prose responses. */
 export const AI_REVIEW_SCHEMA = {

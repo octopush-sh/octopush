@@ -626,12 +626,20 @@ fn anthropic_build_request_moves_a_forced_tool_to_structured_outputs_where_forci
         "claude-mythos-5-2",
         "anthropic.claude-opus-5-5-v1:0",
         "Claude-Opus-5-5",
+        "claude-opus-5-5-20261001",
+        // Gateway spellings.
+        "claude-opus-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "claude-fable-5.2[1m]",
     ] {
         let body = anthropic::build_request(&forced_result_request(model));
         assert!(body.get("tool_choice").is_none(), "{model}: no forced choice");
         assert_eq!(body["tools"], json!([]), "{model}: the result tool goes");
         let format = &body["output_config"]["format"];
         assert_eq!(format["type"], "json_schema", "{model}");
+        // No effort asked for: thinking held at low, as close as these
+        // models get to the forced call's none.
+        assert_eq!(body["output_config"]["effort"], "low", "{model}");
         // Every object schema gets additionalProperties:false, which the API
         // requires; a property named `type` and enum values are left alone.
         assert_eq!(
@@ -663,7 +671,17 @@ fn anthropic_build_request_moves_a_forced_tool_to_structured_outputs_where_forci
 
 #[test]
 fn anthropic_build_request_keeps_forcing_the_tool_where_the_model_accepts_it() {
-    for model in ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5", "claude-sonnet-4-6", "test-model"] {
+    for model in [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "claude-fable-5",
+        "claude-sonnet-4-6",
+        "test-model",
+        // Dated Fable 5 / Mythos 5 ids are not 5.2.
+        "claude-fable-5-20260301",
+        "anthropic.claude-mythos-5-20260301-v1:0",
+    ] {
         let body = anthropic::build_request(&forced_result_request(model));
         assert_eq!(body["tool_choice"], json!({ "type": "tool", "name": "emit_result" }), "{model}");
         assert_eq!(body["tools"][0]["name"], "emit_result", "{model}");
@@ -695,6 +713,27 @@ fn anthropic_structured_output_keeps_an_explicit_additional_properties() {
     let body = anthropic::build_request(&req);
     // Passed through as given, so the API says what it can't take.
     assert_eq!(body["output_config"]["format"]["schema"]["additionalProperties"], true);
+}
+
+#[test]
+fn anthropic_forced_tool_missing_from_tools_is_left_as_asked() {
+    // Only a forced tool the request carries can become the response format.
+    let mut req = forced_result_request("claude-opus-5-5");
+    req.tool_choice = Some("not_a_tool".into());
+    let body = anthropic::build_request(&req);
+    assert_eq!(body["tool_choice"], json!({ "type": "tool", "name": "not_a_tool" }));
+    assert_eq!(body["tools"][0]["name"], "emit_result");
+    assert!(body.get("output_config").is_none());
+}
+
+#[test]
+fn anthropic_structured_output_caches_the_last_remaining_tool() {
+    let mut req = forced_result_request("claude-opus-5-5");
+    req.tools.insert(0, sample_request().tools.remove(0));
+    req.cache = true;
+    let body = anthropic::build_request(&req);
+    assert_eq!(body["tools"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["tools"][0]["cache_control"], json!({ "type": "ephemeral" }));
 }
 
 #[test]

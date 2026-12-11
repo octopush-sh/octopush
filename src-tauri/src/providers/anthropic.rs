@@ -317,7 +317,12 @@ fn parse_rate_limit(headers: &HeaderMap) -> Option<RateLimitSnapshot> {
 /// Sonnet 5, Haiku 5.5, Fable 5 and Mythos 5 still accept it. On these models
 /// a forced call that only exists to get JSON back moves to structured
 /// outputs (`build_request`).
-fn rejects_forced_tool(id: &str) -> bool {
+///
+/// Matched on the normalized id, so gateway and cloud spellings
+/// (`claude-opus-5.5`, `anthropic.claude-…-v1:0`, `…[1m]`) count, and a dated
+/// Fable 5 or Mythos 5 id (`claude-fable-5-20260301`) is not read as 5.2.
+fn rejects_forced_tool(model: &str) -> bool {
+    let id = crate::token_engine::normalize_model_id(&model.to_ascii_lowercase());
     ["opus-5-5", "sonnet-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"]
         .iter()
         .any(|m| id.contains(m))
@@ -507,15 +512,18 @@ pub fn build_request(req: &LlmRequest) -> Value {
     let structured = req
         .tool_choice
         .as_deref()
-        .filter(|_| rejects_forced_tool(&req.model.to_ascii_lowercase()))
+        .filter(|_| rejects_forced_tool(&req.model))
         .and_then(|name| req.tools.iter().find(|t| t.name == name));
-    let mut tools: Vec<Value> = req.tools.iter()
+    let mut tools: Vec<Value> = req
+        .tools
+        .iter()
         .filter(|t| structured.is_none_or(|s| s.name != t.name))
         .map(|t| json!({
-        "name": t.name,
-        "description": t.description,
-        "input_schema": t.input_schema,
-    })).collect();
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.input_schema,
+        }))
+        .collect();
 
     // Prompt caching (Anthropic-native, opt-in per `req.cache`). Mark the stable
     // prefixes with ephemeral cache breakpoints so context re-sent within the
@@ -569,6 +577,13 @@ pub fn build_request(req: &LlmRequest) -> Value {
             "type": "json_schema",
             "schema": structured_output_schema(&tool.input_schema),
         });
+        // A forced call skipped thinking; these models think by default, and
+        // that thinking counts against the same `max_tokens`. With no effort
+        // asked for, keep it at `low` so a big diff isn't cut off before the
+        // JSON and the call costs about what it did.
+        if req.effort.is_none() {
+            output_config["effort"] = json!("low");
+        }
     }
     if output_config.as_object().is_some_and(|o| !o.is_empty()) {
         body["output_config"] = output_config;
