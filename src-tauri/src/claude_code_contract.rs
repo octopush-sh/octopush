@@ -2878,7 +2878,15 @@ fn auth_status_logged_in_is_read_on_every_cli() {
 const MODEL_PRICING_VERSION: &str = "2.1.242";
 
 fn rates(input: f64, output: f64, cache_read: f64, cache_write: f64) -> crate::agent_adapter::ModelRates {
-    crate::agent_adapter::ModelRates { input, output, cache_read, cache_write }
+    crate::agent_adapter::ModelRates {
+        input,
+        output,
+        cache_read,
+        cache_write: Some(cache_write),
+        cache_write_5m: Some(cache_write),
+        cache_write_1h: Some(cache_write),
+        long_prompt: None,
+    }
 }
 
 #[test]
@@ -2939,6 +2947,80 @@ fn model_pricing_drops_a_malformed_row_and_keeps_the_rest() {
     ] {
         assert_eq!(parse_model_pricing(&junk), None, "{junk}");
     }
+}
+
+#[test]
+fn model_pricing_reads_split_cache_writes_and_long_prompts() {
+    // Claude Code 2.1.334 added `cacheWrite5m`, `cacheWrite1h` and, for
+    // Haiku 5.5, `longPrompt`. A row with the split keys alone must stay.
+    use crate::agent_adapter::{parse_model_pricing, LongPromptRates, ModelRates};
+    let rec = synthesized("2.1.334");
+    let rel = "managed-settings/split-cache-writes.json";
+    let fx = rec.label(rel);
+    let doc = rec.json(rel);
+    let table = parse_model_pricing(require(&fx, &doc, "modelPricing")).expect("a table");
+    let split = |input, output, cache_read, w, w5, w1| ModelRates {
+        input,
+        output,
+        cache_read,
+        cache_write: w,
+        cache_write_5m: w5,
+        cache_write_1h: w1,
+        long_prompt: None,
+    };
+    let ids: Vec<&str> = table.overrides.keys().map(String::as_str).collect();
+    assert_eq!(
+        ids,
+        ["claude-haiku-5-5", "claude-opus-4-6", "claude-opus-5-5", "claude-sonnet-5-5", "gateway-haiku"],
+        "[{fx}] a split rate out of range or no cache-write rate drops the row"
+    );
+    // (a) Split keys only: both, or one with the other not set.
+    assert_eq!(table.overrides["claude-sonnet-5-5"], split(2.4, 12.0, 0.24, None, Some(3.0), Some(4.8)), "[{fx}]");
+    assert_eq!(table.overrides["claude-opus-5-5"], split(4.0, 20.0, 0.4, None, None, Some(8.0)), "[{fx}]");
+    // (b) Split plus the legacy key: the missing split rate falls back to it.
+    assert_eq!(table.overrides["claude-opus-4-6"], split(4.0, 20.0, 0.4, Some(5.0), Some(5.0), Some(8.0)), "[{fx}]");
+    // (c) Haiku 5.5's long-prompt rates are kept for display.
+    let haiku = table.overrides["claude-haiku-5-5"];
+    assert_eq!(
+        haiku.long_prompt,
+        Some(LongPromptRates {
+            input: Some(1.6),
+            output: Some(6.0),
+            cache_read: Some(0.16),
+            cache_write: None,
+            cache_write_5m: Some(2.0),
+            cache_write_1h: Some(3.2),
+        }),
+        "[{fx}]"
+    );
+    assert_eq!(ModelRates { long_prompt: None, ..haiku }, split(0.8, 4.0, 0.08, None, Some(1.0), Some(1.6)), "[{fx}]");
+    // (d) A malformed `longPrompt` drops the block alone, never the row.
+    assert_eq!(table.overrides["gateway-haiku"], rates(0.8, 4.0, 0.08, 1.0), "[{fx}]");
+
+    // Other malformed blocks: not an object, empty, a rate out of range.
+    for block in [
+        serde_json::json!(1.6),
+        serde_json::json!({}),
+        serde_json::json!({ "input": 1.6, "cacheWrite1h": -1 }),
+        serde_json::json!({ "output": 20000 }),
+        Value::Null,
+    ] {
+        let row = serde_json::json!({ "input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "longPrompt": block });
+        let t = parse_model_pricing(&serde_json::json!({ "overrides": { "m": row } })).expect("the row stays");
+        assert_eq!(t.overrides["m"], rates(1.0, 1.0, 1.0, 1.0), "{block}");
+    }
+    // A long-prompt `cacheWrite` fills the block's split rates too.
+    let row = serde_json::json!({ "input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "longPrompt": { "cacheWrite": 2 } });
+    let t = parse_model_pricing(&serde_json::json!({ "overrides": { "m": row } })).unwrap();
+    let lp = t.overrides["m"].long_prompt.expect("a block");
+    assert_eq!((lp.cache_write_5m, lp.cache_write_1h, lp.input), (Some(2.0), Some(2.0), None));
+
+    // What the UI reads.
+    let wire = serde_json::to_value(&table).unwrap();
+    assert_eq!(wire["overrides"]["claude-opus-5-5"]["cacheWrite5m"], Value::Null);
+    assert_eq!(wire["overrides"]["claude-opus-5-5"]["cacheWrite1h"], 8.0);
+    assert_eq!(wire["overrides"]["claude-haiku-5-5"]["longPrompt"]["cacheRead"], 0.16);
+    assert_eq!(wire["overrides"]["claude-sonnet-5-5"]["longPrompt"], Value::Null);
 }
 
 #[test]
