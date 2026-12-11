@@ -1,25 +1,35 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
-import { cleanup, render, screen, fireEvent, within, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, fireEvent, within, waitFor } from "@testing-library/react";
 
 // ModelPicker (rendered by the escalate-model control) fetches providers on
 // mount — stub it so these tests don't reach real Tauri IPC.
 const cliVersionMock = vi.hoisted(() => vi.fn());
+const managedEffortMock = vi.hoisted(() => vi.fn());
 vi.mock("../../lib/ipc", async () => {
   const actual = await vi.importActual<any>("../../lib/ipc");
   return {
     ...actual,
-    ipc: { ...actual.ipc, listProviders: vi.fn().mockResolvedValue([]), claudeCliVersion: cliVersionMock },
+    ipc: {
+      ...actual.ipc,
+      listProviders: vi.fn().mockResolvedValue([]),
+      claudeCliVersion: cliVersionMock,
+      managedClaudeEffort: managedEffortMock,
+    },
   };
 });
 
 const { StageInspector } = await import("./StageInspector");
 const { newStageData } = await import("./graph");
 const { resetClaudeCliVersionCache } = await import("../../lib/claudeCli");
+const { loadManagedClaudeEffort, resetManagedClaudeEffortCache } = await import("../../lib/managedEffort");
 
 beforeEach(() => {
   resetClaudeCliVersionCache();
+  resetManagedClaudeEffortCache();
   cliVersionMock.mockReset();
   cliVersionMock.mockResolvedValue({ version: "2.1.316", floor: "2.1.314", belowFloor: false });
+  managedEffortMock.mockReset();
+  managedEffortMock.mockResolvedValue({ locked: null, max: null });
 });
 import type { StageNode, StageNodeData } from "./graph";
 
@@ -264,5 +274,49 @@ describe("StageInspector — Atelier, refined (#1352 PR 8)", () => {
     const close = screen.getByRole("button", { name: "Close inspector" });
     expect(close).toHaveAttribute("title", "Close inspector");
     expect(close).toHaveClass("h-7", "w-7");
+  });
+});
+
+describe("StageInspector — effort set by an organization (#1502)", () => {
+  it("shows a Claude Code stage's locked level, disabled, with the note", async () => {
+    managedEffortMock.mockResolvedValue({ locked: "medium", max: null });
+    const onPatch = renderInspector({ substrate: "cli", agentModel: "claude-opus-5-5", effort: "max" });
+    const note = await screen.findByText("Effort set by your organization: medium");
+    expect(note.getAttribute("data-tour")).toBe("builder-stage-managed-effort");
+    const group = screen.getByRole("radiogroup", { name: "Reasoning effort" });
+    expect(group.getAttribute("aria-disabled")).toBe("true");
+    expect(within(group).getByText("Med").getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(within(group).getByText("Low"));
+    expect(onPatch).not.toHaveBeenCalledWith({ effort: "low" });
+  });
+
+  it("notes a cap below the stage's level and keeps the control", async () => {
+    managedEffortMock.mockResolvedValue({ locked: null, max: "high" });
+    renderInspector({ substrate: "cli", agentModel: "claude-opus-5-5", effort: "max" });
+    await screen.findByText("Effort capped by your organization: high");
+    const group = screen.getByRole("radiogroup", { name: "Reasoning effort" });
+    expect(group.getAttribute("aria-disabled")).not.toBe("true");
+    expect(within(group).getByText("Max").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("leaves API and Codex stages alone", async () => {
+    managedEffortMock.mockResolvedValue({ locked: "medium", max: null });
+    // The same lock reaches a Claude Code stage, so the read has landed …
+    renderInspector({ substrate: "cli", agentModel: "claude-opus-5-5", effort: "high" });
+    await screen.findByText("Effort set by your organization: medium");
+    cleanup();
+    // … and binds neither a Codex nor an API stage.
+    for (const over of [
+      { substrate: "cli" as const, agentModel: "gpt-5.5" },
+      { substrate: "api" as const, agentModel: "claude-opus-5-5" },
+    ]) {
+      renderInspector({ ...over, effort: "high" });
+      await act(() => loadManagedClaudeEffort());
+      expect(screen.queryByText(/by your organization/)).toBeNull();
+      const group = screen.getByRole("radiogroup", { name: "Reasoning effort" });
+      expect(group.getAttribute("aria-disabled")).not.toBe("true");
+      expect(within(group).getByText("High").getAttribute("aria-checked")).toBe("true");
+      cleanup();
+    }
   });
 });

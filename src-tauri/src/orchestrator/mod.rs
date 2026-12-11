@@ -89,6 +89,24 @@ pub(crate) fn escalation_changes_tier_on(stage: &RunStageRow, claude_cli_below_f
     model_changes || effort_changes
 }
 
+/// The effort a stage on `substrate` running `model` runs at once an
+/// organization's managed effort (#1502) applies: only a Claude Code CLI
+/// stage reads it ([`crate::agent_adapter::ManagedEffort::effective`]); API
+/// and Codex stages keep `effort`. Pure.
+pub(crate) fn managed_stage_effort(
+    substrate: &str,
+    model: &str,
+    effort: Option<crate::providers::Effort>,
+    managed: &crate::agent_adapter::ManagedEffort,
+    cli_version: Option<&str>,
+) -> Option<crate::providers::Effort> {
+    if substrate == "cli" && cli_runner::dialect_for_model(model) == cli_runner::CliDialect::Claude {
+        managed.effective(effort, cli_version)
+    } else {
+        effort
+    }
+}
+
 /// The transitive ancestors of the stage at `position`, following the recorded
 /// `parents` (flow-edge) links. Excludes `position` itself. Cycle-safe (the
 /// `seen` set bounds the walk) even though saved graphs are acyclic.
@@ -1240,6 +1258,19 @@ impl Orchestrator {
             }
         };
         let drop_deferred = self.db.lock().get_stage_drop_deferred(&stage.id)?;
+        // An organization's lock or cap on Claude Code's effort (#1502): the
+        // stage runs at, and records, the level Claude Code really uses, which
+        // is what the estimate keys its history on.
+        let managed_effort = if stage.substrate == "cli" {
+            tokio::task::spawn_blocking(crate::agent_adapter::read_managed_effort).await.unwrap_or_default()
+        } else {
+            crate::agent_adapter::ManagedEffort::default()
+        };
+        let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
+        let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stage.effort, &managed_effort, cli_version.as_deref());
+        if base_effort != stage.effort {
+            self.db.lock().set_run_stage_effort(&stage.id, base_effort)?;
+        }
         let spec = StageSpec {
             position: stage.position,
             role: stage.role.clone(),
@@ -1253,7 +1284,17 @@ impl Orchestrator {
             } else {
                 stage.agent_model.clone()
             },
-            effort: if stage.escalated { stage.escalate_effort.or(stage.effort) } else { stage.effort },
+            effort: if stage.escalated {
+                managed_stage_effort(
+                    &stage.substrate,
+                    Self::effective_model(stage),
+                    stage.escalate_effort.or(stage.effort),
+                    &managed_effort,
+                    cli_version.as_deref(),
+                )
+            } else {
+                base_effort
+            },
             substrate,
             checkpoint: stage.checkpoint,
             feedback: stage.feedback.clone(),

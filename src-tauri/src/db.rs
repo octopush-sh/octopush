@@ -8356,6 +8356,17 @@ impl Db {
         Ok(())
     }
 
+    /// Record the effort a run stage really runs at (#1502): an organization's
+    /// managed effort can lock or cap a Claude Code stage's own. The pipeline
+    /// template keeps the author's level.
+    pub fn set_run_stage_effort(&self, stage_id: &str, effort: Option<crate::providers::Effort>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET effort = ?2 WHERE id = ?1",
+            params![stage_id, effort.as_ref().map(|e| e.as_str())],
+        )?;
+        Ok(())
+    }
+
     /// Tokens of the `limit` most recent stages of `role` at `effort` in
     /// completed runs, each summed over every attempt the ledger recorded
     /// (loop-backs and re-runs included — that is what the stage cost).

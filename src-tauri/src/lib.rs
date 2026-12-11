@@ -546,6 +546,7 @@ pub fn run() {
             commands::connection_lineup,
             commands::claude_cli_version,
             commands::managed_model_pricing,
+            commands::managed_claude_effort,
             commands::claude_model_floor_note,
             commands::claude_known_bad_note,
             commands::codex_trust_note,
