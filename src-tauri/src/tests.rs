@@ -35012,8 +35012,11 @@ mod run_provenance_facts_tests {
         assert!(!crate::git_ops::head_commit_made_since(dir.path(), "not a sha", 0));
         git(dir.path(), &["checkout", "-q", "--detach", first.as_str()], None);
         assert_eq!(crate::git_ops::head_branch(dir.path()), None);
-        // A checkout to an existing commit is a move, not a commit.
-        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
+        // A checkout to an existing commit is a move, not a commit: inside
+        // the window it is the only entry for `first`. With `since = 0` the
+        // setup's own commit of `first` counts (#1524).
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, now - 5));
+        assert!(crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(crate::git_ops::head_branch(empty.path()), None);
         assert!(!crate::git_ops::head_commit_made_since(empty.path(), &first, 0));
