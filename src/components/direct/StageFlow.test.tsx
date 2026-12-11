@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 
 vi.mock("../ModelPicker", () => ({
@@ -7,7 +7,20 @@ vi.mock("../ModelPicker", () => ({
   ),
 }));
 
+const managedEffortMock = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/ipc", async () => {
+  const actual = await vi.importActual<any>("../../lib/ipc");
+  return { ...actual, ipc: { ...actual.ipc, managedClaudeEffort: managedEffortMock } };
+});
+
 const { StageFlow } = await import("./StageFlow");
+const { resetManagedClaudeEffortCache } = await import("../../lib/managedEffort");
+
+beforeEach(() => {
+  resetManagedClaudeEffortCache();
+  managedEffortMock.mockReset();
+  managedEffortMock.mockResolvedValue({ locked: null, max: null });
+});
 
 const stages = [
   {
@@ -70,5 +83,36 @@ describe("StageFlow — quiet crew line", () => {
     const cli = [{ ...stages[1], agentModel: "claude-sonnet-5-5", effort: "low", loopTargetPosition: null }];
     render(<StageFlow stages={cli} overrides={{ 1: "gpt-5.5" }} onOverride={vi.fn()} />);
     expect(screen.getByText("· low")).toBeInTheDocument();
+  });
+
+  it("shows the level an organization locked a Claude Code stage at, with its note (#1502)", async () => {
+    managedEffortMock.mockResolvedValue({ locked: "medium", max: null });
+    const cli = [
+      { ...stages[1], agentModel: "claude-sonnet-5-5", effort: "max", loopTargetPosition: null },
+      { ...stages[0], id: "s2", position: 2, substrate: "cli", agentModel: "gpt-5.5", effort: "high" },
+    ];
+    render(<StageFlow stages={cli} overrides={{}} onOverride={vi.fn()} />);
+    const pill = await screen.findByText("· medium");
+    expect(pill.getAttribute("title")).toBe("Effort set by your organization: medium");
+    expect(screen.queryByText("· max")).toBeNull();
+    // A Codex stage doesn't read Claude Code's managed settings.
+    expect(screen.getByText("· high")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    // One note, on the Claude Code stage's card only.
+    const notes = document.querySelectorAll('[data-tour="direct-launcher-managed-effort"]');
+    expect(notes).toHaveLength(1);
+    expect(notes[0].textContent).toBe("Effort set by your organization: medium");
+  });
+
+  it("caps a Claude Code stage above the organization's max and leaves Auto alone", async () => {
+    managedEffortMock.mockResolvedValue({ locked: null, max: "high" });
+    const cli = [
+      { ...stages[1], agentModel: "claude-sonnet-5-5", effort: "xhigh", loopTargetPosition: null },
+      { ...stages[0], id: "s2", position: 2, substrate: "cli", agentModel: "claude-opus-5-5", effort: null },
+    ];
+    render(<StageFlow stages={cli} overrides={{}} onOverride={vi.fn()} />);
+    const pill = await screen.findByText("· high");
+    expect(pill.getAttribute("title")).toBe("Effort capped by your organization: high");
+    expect(screen.getAllByText(/^· /)).toHaveLength(1);
   });
 });

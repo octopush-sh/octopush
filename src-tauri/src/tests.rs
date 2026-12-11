@@ -4748,6 +4748,38 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn a_managed_effort_is_recorded_on_the_run_stage_and_keys_its_history() {
+        // #1502: an organization locked Claude Code at medium, so a stage
+        // set to max ran at medium. The run stage records medium, the
+        // estimate reads it under medium, and the template keeps max.
+        use crate::providers::Effort;
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25).unwrap();
+        db.conn_ref()
+            .execute("UPDATE pipeline_stages SET effort = 'max' WHERE pipeline_id = ?1", [&pid])
+            .unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let st = db.list_run_stages(&run).unwrap();
+        assert_eq!(st[0].effort, Some(Effort::Max));
+
+        let lock = crate::agent_adapter::ManagedEffort { locked: Some(Effort::Medium), max: None };
+        let ran = crate::orchestrator::managed_stage_effort(&st[0].substrate, &st[0].agent_model, st[0].effort, &lock, None);
+        db.set_run_stage_effort(&st[0].id, ran).unwrap();
+        db.complete_run_stage(&st[0].id, "done", 5_000, 500, 0, 0, 0.1, None).unwrap();
+        db.set_run_status(&run, "completed", true).unwrap();
+
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].effort, Some(Effort::Medium));
+        assert_eq!(db.stage_token_samples("implement", Some("medium"), 20).unwrap().len(), 1);
+        assert!(db.stage_token_samples("implement", Some("max"), 20).unwrap().is_empty());
+        assert_eq!(db.get_pipeline_stages(&pid).unwrap()[0].effort, Some(Effort::Max));
+        // Clearing goes back to no effort.
+        db.set_run_stage_effort(&st[0].id, None).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].effort, None);
+    }
+
+    #[test]
     fn migrate_clears_the_effort_codex_stages_never_got_once() {
         // #613: Codex CLI stages took no effort before, so a stored effort on
         // one that already ran is false history. The upgrade clears it ONCE,
@@ -6380,6 +6412,44 @@ mod orchestrator_tests {
         let (db, run) = esc_run(Some("low"), None, Some("high"));
         let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
         assert!(escalation_changes_tier_on(&stage, true));
+    }
+
+    #[test]
+    fn managed_effort_flattens_an_effort_only_escalation() {
+        // An organization's lock or cap (#1502) can leave the escalated level
+        // the same as the base: the retry would run identically, so no tier change.
+        use crate::agent_adapter::ManagedEffort;
+        use crate::orchestrator::escalation_changes_tier_managed as changes;
+        use crate::providers::Effort;
+        let lock = ManagedEffort { locked: Some(Effort::Medium), max: None };
+        let cap = ManagedEffort { locked: None, max: Some(Effort::High) };
+        // Lock at medium: low → max runs at medium both times.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("low"), None, Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &Default::default(), None), "unmanaged: a real bump");
+        assert!(!changes(&stage, false, &lock, None), "locked ⇒ same level");
+        // A Claude Code older than the lock's floor ignores it, so the bump is real.
+        assert!(changes(&stage, false, &lock, Some("2.1.339")));
+        // Cap at high: the base ran at high (`max` recorded as `high`), and an
+        // xhigh escalation is capped to high too.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("high"), None, Some("xhigh"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!changes(&stage, false, &cap, None), "capped ⇒ same level");
+        // A cap above the base still lets the escalation raise it.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("low"), None, Some("xhigh"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &cap, None), "low → high under the cap");
+        // A model escalation under a lock still escalates.
+        let (db, run) = esc_run_on("cli", "claude-haiku-5-5", Some("low"), Some("claude-opus-5-5"), Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "model swap under a lock");
+        // API and Codex stages don't read the managed effort.
+        let (db, run) = esc_run(Some("low"), None, Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "API keeps its own effort");
+        let (db, run) = esc_run_on("cli", "gpt-5.5", Some("low"), None, Some("high"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "Codex keeps its own effort");
     }
 
     #[test]
