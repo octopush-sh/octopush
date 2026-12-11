@@ -1600,7 +1600,7 @@ mod tests {
         assert!(!claude.unattended_capable);
         let codex = candidate(&c, ConnectionId::Codex);
         assert_eq!((codex.state, codex.detail.as_deref()), (CandidateState::Detected, Some("0.169.0")));
-        assert_eq!(codex.update_to.as_deref(), Some("0.172.0"), "the newest fix it lacks");
+        assert_eq!(codex.update_to.as_deref(), Some("0.174.0"), "the newest fix it lacks");
         // Found, never active: its sign-in is checked only on a click.
         assert_eq!(c.active, None);
 
@@ -2129,9 +2129,9 @@ mod tests {
 
     #[test]
     fn codex_reads_the_exit_code_only() {
-        let v = || exited("codex-cli 0.172.0");
+        let v = || exited("codex-cli 0.174.0");
         let got = codex_connect(Probe::Exited { success: true, output: String::new() }, v());
-        assert_eq!((got.installed, got.sign_in, got.version.as_deref(), got.update_to), (true, SignIn::SignedIn, Some("0.172.0"), None));
+        assert_eq!((got.installed, got.sign_in, got.version.as_deref(), got.update_to), (true, SignIn::SignedIn, Some("0.174.0"), None));
         let got = codex_connect(Probe::Exited { success: false, output: String::new() }, v());
         assert_eq!((got.sign_in, got.sign_in_command.as_deref()), (SignIn::SignedOut, Some("codex login")));
         let got = codex_connect(Probe::TimedOut, v());

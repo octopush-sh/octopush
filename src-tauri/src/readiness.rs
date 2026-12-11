@@ -1513,9 +1513,9 @@ mod tests {
     #[test]
     fn codex_found_signed_in_signed_out_missing_and_timeout() {
         // The automatic pass never asks: found is all it knows.
-        let found = codex_check(true, None, Some("0.172.0"));
+        let found = codex_check(true, None, Some("0.174.0"));
         assert_eq!((found.id.as_str(), found.label.as_str()), ("codex", "Codex CLI"));
-        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.172.0", None));
+        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.174.0", None));
 
         let missing = codex_check(false, None, None);
         assert_eq!((missing.status, missing.value.as_str()), (CheckStatus::Warn, "Not found"));
@@ -1526,8 +1526,8 @@ mod tests {
         let ask = |script: &str| run_status_probe_terminating(sh(script), CHECK_TIMEOUT, CODEX_TERM_GRACE, OnQuit::Kill);
         let printed = ask("echo 'Logged in using ChatGPT'; exit 0");
         assert_eq!(printed, Probe::Exited { success: true, output: String::new() });
-        let signed_in = codex_check(true, Some(printed), Some("0.172.0"));
-        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.172.0", None));
+        let signed_in = codex_check(true, Some(printed), Some("0.174.0"));
+        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.174.0", None));
 
         // Signing in comes before the version.
         let signed_out = codex_check(true, Some(ask("echo 'Not logged in' >&2; exit 1")), Some("0.169.0"));
@@ -1550,20 +1550,35 @@ mod tests {
             old.fix.as_deref(),
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
-                 0.172.0 names which OpenAI spend limit stopped a stage."
+                 0.172.0 names which OpenAI spend limit stopped a stage; \
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again."
             )
         );
         assert_eq!(old.command.as_deref(), Some(INSTALL_CODEX));
         // The automatic pass (no login probe) warns too.
         assert_eq!(codex_check(true, None, Some("0.169.0")).status, CheckStatus::Warn);
 
-        // Past the sandbox fix, 0.172.0 is still recommended.
+        // Past the sandbox fix, 0.172.0 and 0.174.0 are still recommended.
         let past_sandbox = codex_check(true, None, Some("0.171.0"));
         assert_eq!((past_sandbox.status, past_sandbox.value.as_str()), (CheckStatus::Warn, "Found · 0.171.0"));
-        assert_eq!(past_sandbox.fix.as_deref(), Some("Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage."));
+        assert_eq!(
+            past_sandbox.fix.as_deref(),
+            Some(
+                "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again."
+            )
+        );
         assert_eq!(past_sandbox.command.as_deref(), Some(INSTALL_CODEX));
 
-        let at_fix = codex_check(true, None, Some("0.172.0"));
+        // Past the spend-limit fix, the read-only resume is the one left.
+        let past_spend = codex_check(true, None, Some("0.172.0"));
+        assert_eq!((past_spend.status, past_spend.value.as_str()), (CheckStatus::Warn, "Found · 0.172.0"));
+        assert_eq!(
+            past_spend.fix.as_deref(),
+            Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again.")
+        );
+
+        let at_fix = codex_check(true, None, Some("0.174.0"));
         assert_eq!((at_fix.status, at_fix.fix), (CheckStatus::Ok, None));
 
         let unknown = codex_check(true, Some(Probe::Exited { success: true, output: String::new() }), None);

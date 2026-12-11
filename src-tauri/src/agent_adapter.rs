@@ -347,12 +347,16 @@ pub fn claude_recommended_fixes(version: &str, table: &[(&str, &str, Recommended
 /// matters in one line). 0.170.0 fixes a sandbox escape (Codex writer stages
 /// run in Codex's own `workspace-write` sandbox); 0.172.0 names the OpenAI
 /// spend limit that stopped a stage, which `cli_runner::codex_spend_limit`
-/// reads to stop the stage once. The Readiness card's Codex row warns below
-/// the newest and names every row missing. Codex has no tested floor; this
-/// list is all it gets.
+/// reads to stop the stage once; 0.174.0 keeps a read-only thread read-only
+/// across repeated resumes, which a review loop does to a Codex reviewer
+/// (`cli_runner::resume_argv` still passes `--sandbox read-only` on every
+/// resume; this is defence in depth). The Readiness card's Codex row warns
+/// below the newest and names every row missing. Codex has no tested floor;
+/// this list is all it gets.
 pub const CODEX_RECOMMENDED_FIXES: &[(&str, &str)] = &[
     ("0.170.0", "fixes permission updates and child threads losing sandbox restrictions"),
     ("0.172.0", "names which OpenAI spend limit stopped a stage"),
+    ("0.174.0", "keeps a read-only review stage read-only when a review loop resumes it again"),
 ];
 
 /// Models a Claude Code CLI stage can only launch on a new enough CLI:
@@ -546,7 +550,7 @@ pub fn missing_fixes<'a>(version: &str, fixes: &[(&'a str, &'a str)]) -> Vec<(&'
     missing
 }
 
-/// "Update Codex: 0.172.0 names …" when the known Codex `version` lacks a
+/// "Update Codex: 0.174.0 keeps …" when the known Codex `version` lacks a
 /// [`CODEX_RECOMMENDED_FIXES`] row, every missing row oldest first and
 /// joined by "; "; `None` otherwise. Never blocks a run.
 pub fn codex_update_notice(version: &str) -> Option<String> {
@@ -2187,24 +2191,36 @@ mod tests {
         for (v, reason) in CODEX_RECOMMENDED_FIXES {
             assert!(!reason.trim().is_empty() && !reason.ends_with('.') && !reason.contains(';'), "{v}: one line, no full stop");
         }
-        // Below both: the sandbox fix is still named, then the spend limit.
+        // Below all three: the sandbox fix is still named, then the spend
+        // limit, then the read-only resume.
         assert_eq!(
             codex_update_notice("0.169.0").as_deref(),
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
-                 0.172.0 names which OpenAI spend limit stopped a stage"
+                 0.172.0 names which OpenAI spend limit stopped a stage; \
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
             )
         );
         for v in ["0.170.0", "0.171.3"] {
             assert_eq!(
                 codex_update_notice(v).as_deref(),
-                Some("Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage"),
+                Some(
+                    "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
+                     0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
+                ),
+                "{v}"
+            );
+        }
+        for v in ["0.172.0", "0.173.1"] {
+            assert_eq!(
+                codex_update_notice(v).as_deref(),
+                Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"),
                 "{v}"
             );
         }
         assert!(codex_update_notice("0.9.99").is_some());
-        assert_eq!(codex_update_notice("0.172.0"), None);
-        assert_eq!(codex_update_notice("0.173.1"), None);
+        assert_eq!(codex_update_notice("0.174.0"), None);
+        assert_eq!(codex_update_notice("0.175.2"), None);
         assert_eq!(codex_update_notice("1.0.0"), None);
         assert_eq!(codex_update_notice("version unknown"), None, "an unparseable version never warns");
         // Every missing fix, oldest first.
