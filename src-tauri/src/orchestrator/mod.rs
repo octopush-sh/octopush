@@ -57,15 +57,35 @@ pub(crate) fn cap_diff(text: &str) -> String {
 /// Code CLI older than the tested floor gets no `--effort`, so there an
 /// effort-only change is inert; the version is the last one probed (the
 /// failed attempt already probed it, and a Readiness check doesn't clear it),
-/// read without waiting and never a fresh probe.
+/// read without waiting and never a fresh probe. An organization's lock or cap
+/// on Claude Code's effort (#1502) applies to both sides, so an effort-only
+/// escalation it flattens to the same level is no change either.
 pub(crate) fn escalation_changes_tier(stage: &RunStageRow) -> bool {
-    let old_cli = crate::agent_adapter::claude_cli_version_cached().is_some_and(|v| v.below_floor);
-    escalation_changes_tier_on(stage, old_cli)
+    let cached = crate::agent_adapter::claude_cli_version_cached();
+    let old_cli = cached.as_ref().is_some_and(|v| v.below_floor);
+    let cli_version = cached.and_then(|v| v.version);
+    let managed = if stage.substrate == "cli" {
+        crate::agent_adapter::read_managed_effort()
+    } else {
+        crate::agent_adapter::ManagedEffort::default()
+    };
+    escalation_changes_tier_managed(stage, old_cli, &managed, cli_version.as_deref())
 }
 
 /// [`escalation_changes_tier`] with the installed Claude Code CLI's
-/// below-floor state given explicitly (tests).
+/// below-floor state given explicitly and no managed effort (tests).
 pub(crate) fn escalation_changes_tier_on(stage: &RunStageRow, claude_cli_below_floor: bool) -> bool {
+    escalation_changes_tier_managed(stage, claude_cli_below_floor, &Default::default(), None)
+}
+
+/// [`escalation_changes_tier`] with the CLI's state and the organization's
+/// managed effort given explicitly. Pure.
+pub(crate) fn escalation_changes_tier_managed(
+    stage: &RunStageRow,
+    claude_cli_below_floor: bool,
+    managed: &crate::agent_adapter::ManagedEffort,
+    cli_version: Option<&str>,
+) -> bool {
     let model_changes = stage
         .escalate_model
         .as_deref()
@@ -78,10 +98,14 @@ pub(crate) fn escalation_changes_tier_on(stage: &RunStageRow, claude_cli_below_f
     let effort_reaches = cli_runner::effort_applies(&stage.substrate, target_model)
         && !(stage.substrate == "cli" && below_floor);
     // On the CLI, compare the levels each CLI actually gets (Codex clamps to
-    // the model's listed levels, so xhigh → max on gpt-5.5 is no change).
+    // the model's listed levels, so xhigh → max on gpt-5.5 is no change), after
+    // the managed effort: under a lock, or a cap below both levels, they match.
     let effort_differs = match stage.substrate.as_str() {
         "cli" => {
-            let level = |m: &str, e| cli_runner::dialect_for_model(m).effort_level(m, e);
+            let level = |m: &str, e| {
+                let e = managed_stage_effort("cli", m, e, managed, cli_version);
+                cli_runner::dialect_for_model(m).effort_level(m, e)
+            };
             level(target_model, stage.escalate_effort) != level(&stage.agent_model, stage.effort)
         }
         _ => stage.escalate_effort != stage.effort,

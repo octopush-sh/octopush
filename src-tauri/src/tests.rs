@@ -6415,6 +6415,44 @@ mod orchestrator_tests {
     }
 
     #[test]
+    fn managed_effort_flattens_an_effort_only_escalation() {
+        // An organization's lock or cap (#1502) can leave the escalated level
+        // the same as the base: the retry would run identically, so no tier change.
+        use crate::agent_adapter::ManagedEffort;
+        use crate::orchestrator::escalation_changes_tier_managed as changes;
+        use crate::providers::Effort;
+        let lock = ManagedEffort { locked: Some(Effort::Medium), max: None };
+        let cap = ManagedEffort { locked: None, max: Some(Effort::High) };
+        // Lock at medium: low → max runs at medium both times.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("low"), None, Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &Default::default(), None), "unmanaged: a real bump");
+        assert!(!changes(&stage, false, &lock, None), "locked ⇒ same level");
+        // A Claude Code older than the lock's floor ignores it, so the bump is real.
+        assert!(changes(&stage, false, &lock, Some("2.1.339")));
+        // Cap at high: the base ran at high (`max` recorded as `high`), and an
+        // xhigh escalation is capped to high too.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("high"), None, Some("xhigh"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!changes(&stage, false, &cap, None), "capped ⇒ same level");
+        // A cap above the base still lets the escalation raise it.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("low"), None, Some("xhigh"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &cap, None), "low → high under the cap");
+        // A model escalation under a lock still escalates.
+        let (db, run) = esc_run_on("cli", "claude-haiku-5-5", Some("low"), Some("claude-opus-5-5"), Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "model swap under a lock");
+        // API and Codex stages don't read the managed effort.
+        let (db, run) = esc_run(Some("low"), None, Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "API keeps its own effort");
+        let (db, run) = esc_run_on("cli", "gpt-5.5", Some("low"), None, Some("high"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "Codex keeps its own effort");
+    }
+
+    #[test]
     fn try_escalate_refuses_when_escalate_model_equals_base() {
         // escalate_model identical to the base ⇒ the retry would be identical.
         let (db, run) = esc_run(None, Some("base-m"), None);
