@@ -74,6 +74,11 @@ pub struct RepoHooks {
     pub skill_shells: Vec<RepoSkillShell>,
     /// Lowercase hex SHA-256 over the canonical JSON of every entry above.
     pub hash: String,
+    /// The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
+    /// Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB
+    /// (`skills::CLI_FRONTMATTER_MAX_BYTES`). They run nothing, so the hash
+    /// leaves them out.
+    pub wont_load: Vec<String>,
 }
 
 fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -251,6 +256,17 @@ pub fn from_texts(settings: &str, mcp: &str) -> Option<RepoHooks> {
 /// `(skill name, file text)` pair in the order to list them. `None` when
 /// nothing runs. A repo without skill shell commands hashes as before. Pure.
 pub fn from_sources(settings: &str, mcp: &str, skills: &[(String, String)]) -> Option<RepoHooks> {
+    with_wont_load(settings, mcp, skills, Vec::new())
+}
+
+/// [`from_sources`] plus the files Claude Code won't load (`wont_load`, not
+/// hashed). `None` when nothing runs and every file loads. Pure.
+pub fn with_wont_load(
+    settings: &str,
+    mcp: &str,
+    skills: &[(String, String)],
+    wont_load: Vec<String>,
+) -> Option<RepoHooks> {
     let (hooks, hook_raw): (Vec<_>, Vec<_>) = parse_settings(settings).into_iter().unzip();
     let (servers, server_raw): (Vec<_>, Vec<_>) = parse_mcp(mcp).into_iter().unzip();
     let skill_shells: Vec<RepoSkillShell> = skills
@@ -259,7 +275,7 @@ pub fn from_sources(settings: &str, mcp: &str, skills: &[(String, String)]) -> O
             parse_skill_shell(text).into_iter().map(|command| RepoSkillShell { skill: skill.clone(), command })
         })
         .collect();
-    if hooks.is_empty() && servers.is_empty() && skill_shells.is_empty() {
+    if hooks.is_empty() && servers.is_empty() && skill_shells.is_empty() && wont_load.is_empty() {
         return None;
     }
     let mut covered = serde_json::json!({ "hooks": hook_raw, "servers": server_raw });
@@ -270,7 +286,7 @@ pub fn from_sources(settings: &str, mcp: &str, skills: &[(String, String)]) -> O
     }
     let canonical = canonical_json(&covered);
     let hash: String = Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    Some(RepoHooks { hooks, servers, skill_shells, hash })
+    Some(RepoHooks { hooks, servers, skill_shells, hash, wont_load })
 }
 
 fn read_small(path: &Path) -> String {
@@ -288,11 +304,12 @@ fn sorted_entries(dir: &Path) -> Vec<std::fs::DirEntry> {
     entries
 }
 
-/// `(name, text)` of each `.claude/skills/<name>/SKILL.md`, then of each
-/// `.claude/commands/**/<name>.md` (named by its path there, without `.md`).
-/// Symlinked folders under `commands` are not followed; each file is read
-/// as [`read_small`] does, and at most [`MAX_SKILL_FILES`] of them. Blocking.
-fn skill_texts(worktree: &Path) -> Vec<(String, String)> {
+/// `(name, path, text)` of each `.claude/skills/<name>/SKILL.md`, then of
+/// each `.claude/commands/**/<name>.md` (named by its path there, without
+/// `.md`); the path is the file's under the worktree. Symlinked folders under
+/// `commands` are not followed; each file is read as [`read_small`] does,
+/// and at most [`MAX_SKILL_FILES`] of them. Blocking.
+fn skill_texts(worktree: &Path) -> Vec<(String, String, String)> {
     let claude = worktree.join(".claude");
     let mut out = Vec::new();
     for entry in sorted_entries(&claude.join("skills")) {
@@ -300,11 +317,12 @@ fn skill_texts(worktree: &Path) -> Vec<(String, String)> {
             return out;
         }
         if entry.path().is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
             let text = read_small(&entry.path().join("SKILL.md"));
-            out.push((entry.file_name().to_string_lossy().into_owned(), text));
+            out.push((name.clone(), format!(".claude/skills/{name}/SKILL.md"), text));
         }
     }
-    fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<(String, String)>) {
+    fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<(String, String, String)>) {
         for entry in sorted_entries(dir) {
             if out.len() >= MAX_SKILL_FILES {
                 return;
@@ -316,7 +334,7 @@ fn skill_texts(worktree: &Path) -> Vec<(String, String)> {
                     walk(&entry.path(), &format!("{prefix}{name}/"), depth + 1, out);
                 }
             } else if let Some(stem) = name.strip_suffix(".md").filter(|s| !s.is_empty()) {
-                out.push((format!("{prefix}{stem}"), read_small(&entry.path())));
+                out.push((format!("{prefix}{stem}"), format!(".claude/commands/{prefix}{name}"), read_small(&entry.path())));
             }
         }
     }
@@ -324,14 +342,37 @@ fn skill_texts(worktree: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// The paths under the worktree of its `.claude/agents/*.md` files whose
+/// frontmatter Claude Code won't load, in name order; at most
+/// [`MAX_SKILL_FILES`] files are read, as [`read_small`] does. Blocking.
+fn agents_wont_load(worktree: &Path) -> Vec<String> {
+    sorted_entries(&worktree.join(".claude").join("agents"))
+        .into_iter()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md") && e.path().is_file())
+        .take(MAX_SKILL_FILES)
+        .filter(|e| crate::skills::over_cli_frontmatter_limit(&read_small(&e.path())))
+        .map(|e| format!(".claude/agents/{}", e.file_name().to_string_lossy()))
+        .collect()
+}
+
 /// What `worktree`'s `.claude/settings.json`, `.mcp.json`, skills and
-/// commands run, or `None` when none runs anything (or all are missing or
-/// malformed). Blocking.
+/// commands run, and the skill, command and agent files Claude Code won't
+/// load, or `None` when none runs anything and every file loads (or all are
+/// missing or malformed). Blocking.
 pub fn read(worktree: &Path) -> Option<RepoHooks> {
-    from_sources(
+    let files = skill_texts(worktree);
+    let mut wont_load: Vec<String> = files
+        .iter()
+        .filter(|(_, _, text)| crate::skills::over_cli_frontmatter_limit(text))
+        .map(|(_, path, _)| path.clone())
+        .collect();
+    wont_load.extend(agents_wont_load(worktree));
+    let skills: Vec<(String, String)> = files.into_iter().map(|(name, _, text)| (name, text)).collect();
+    with_wont_load(
         &read_small(&worktree.join(".claude").join("settings.json")),
         &read_small(&worktree.join(".mcp.json")),
-        &skill_texts(worktree),
+        &skills,
+        wont_load,
     )
 }
 
@@ -534,5 +575,28 @@ mod tests {
         let big = format!("!`git log -1`{}", " ".repeat(MAX_FILE_BYTES as usize));
         std::fs::write(claude.join("skills/deploy/SKILL.md"), big).unwrap();
         assert_eq!(read(wt).unwrap().skill_shells.len(), 2);
+        assert!(read(wt).unwrap().wont_load.is_empty());
+    }
+
+    #[test]
+    fn names_the_files_whose_frontmatter_claude_code_wont_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let claude = wt.join(".claude");
+        for dir in ["skills/big", "skills/small", "commands/db", "agents"] {
+            std::fs::create_dir_all(claude.join(dir)).unwrap();
+        }
+        let over = format!("---\ndescription: {}\n---\nbody", "x".repeat(crate::skills::CLI_FRONTMATTER_MAX_BYTES));
+        std::fs::write(claude.join("skills/big/SKILL.md"), &over).unwrap();
+        std::fs::write(claude.join("skills/small/SKILL.md"), "---\nname: small\n---\nbody").unwrap();
+        std::fs::write(claude.join("commands/db/reset.md"), &over).unwrap();
+        std::fs::write(claude.join("agents/huge.md"), &over).unwrap();
+        std::fs::write(claude.join("agents/fine.md"), "---\nname: fine\n---\nbody").unwrap();
+        let got = read(wt).expect("a file that won't load is reported, though nothing runs");
+        assert_eq!(got.wont_load, [".claude/skills/big/SKILL.md", ".claude/commands/db/reset.md", ".claude/agents/huge.md"]);
+        assert!(got.hooks.is_empty() && got.servers.is_empty() && got.skill_shells.is_empty());
+        // They run nothing: the hash is the one an empty config has.
+        assert_eq!(got.hash, with_wont_load("", "", &[], vec!["x".into()]).unwrap().hash);
+        assert_eq!(with_wont_load("", "", &[], Vec::new()), None);
     }
 }

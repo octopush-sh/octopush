@@ -41,6 +41,10 @@ pub struct SkillMeta {
     pub description: String,
     /// "project" or "user" — where the SKILL.md was found.
     pub source: String,
+    /// Why Claude Code CLI stages won't load it, when they won't
+    /// ([`CLI_FRONTMATTER_REASON`]); Talk still does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_note: Option<String>,
 }
 
 /// A fully-parsed skill, including its instruction body.
@@ -52,6 +56,8 @@ pub struct Skill {
     /// When present, the chat turn is restricted to these tool names.
     pub allowed_tools: Option<Vec<String>>,
     pub source: String,
+    /// Why Claude Code CLI stages won't load it, when they won't.
+    pub cli_note: Option<String>,
 }
 
 impl Skill {
@@ -60,8 +66,43 @@ impl Skill {
             name: self.name.clone(),
             description: self.description.clone(),
             source: self.source.clone(),
+            cli_note: self.cli_note.clone(),
         }
     }
+}
+
+/// Claude Code 2.1.340 and newer don't load a skill, command or agent from a
+/// project (or a plugin) whose frontmatter passes this many bytes; the
+/// user's own `~/.claude` files are not limited.
+pub const CLI_FRONTMATTER_MAX_BYTES: usize = 64 * 1024;
+
+/// The reason such a file carries, in the log, Talk's skill picker and the
+/// scan's [`DefinitionScan::cli_skipped`].
+pub const CLI_FRONTMATTER_REASON: &str = "frontmatter over 64 KB: Claude Code 2.1.340+ won't load it";
+
+/// The size in bytes of a markdown file's frontmatter: the lines between its
+/// opening and closing `---` fences, line breaks included, as written (a
+/// `\r\n` counts two). `None` when the fence is missing or unclosed, as
+/// [`split_frontmatter`] reads it.
+pub fn frontmatter_bytes(content: &str) -> Option<usize> {
+    let mut lines = content.split_inclusive('\n');
+    if lines.next().map(str::trim) != Some("---") {
+        return None;
+    }
+    let mut bytes = 0usize;
+    for line in lines {
+        if line.trim() == "---" {
+            return Some(bytes);
+        }
+        bytes += line.len();
+    }
+    None
+}
+
+/// Whether Claude Code 2.1.340+ won't load this file from a project for the
+/// size of its frontmatter ([`CLI_FRONTMATTER_MAX_BYTES`]).
+pub fn over_cli_frontmatter_limit(content: &str) -> bool {
+    frontmatter_bytes(content).is_some_and(|b| b > CLI_FRONTMATTER_MAX_BYTES)
 }
 
 /// A skill or agent file that was found but never read, and why.
@@ -86,11 +127,15 @@ pub struct SkippedDefinition {
 pub struct DefinitionScan<T> {
     pub found: Vec<T>,
     pub skipped: Vec<SkippedDefinition>,
+    /// Project files read (and kept in `found` when they parse) that Claude
+    /// Code CLI stages won't load: their frontmatter is over
+    /// [`CLI_FRONTMATTER_MAX_BYTES`].
+    pub cli_skipped: Vec<SkippedDefinition>,
 }
 
 impl<T> Default for DefinitionScan<T> {
     fn default() -> Self {
-        Self { found: Vec::new(), skipped: Vec::new() }
+        Self { found: Vec::new(), skipped: Vec::new(), cli_skipped: Vec::new() }
     }
 }
 
@@ -103,6 +148,22 @@ impl<T> DefinitionScan<T> {
             path: path.display().to_string(),
             reason: why.as_str().to_string(),
         });
+    }
+
+    /// Note `content`, read from `path`, when Claude Code won't load it for
+    /// its frontmatter's size; only a project's files are limited. Whether
+    /// it was noted.
+    fn cli_skip(&mut self, root: &DefinitionRoot, name: &str, rel: &str, path: &Path, content: &str) -> bool {
+        if root.source != "project" || !over_cli_frontmatter_limit(content) {
+            return false;
+        }
+        self.cli_skipped.push(SkippedDefinition {
+            name: name.to_string(),
+            label: format!("{}/{rel}", root.shown),
+            path: path.display().to_string(),
+            reason: CLI_FRONTMATTER_REASON.to_string(),
+        });
+        true
     }
 }
 
@@ -250,14 +311,17 @@ pub fn parse_skill(content: &str, source: &str) -> Option<Skill> {
         body,
         allowed_tools,
         source: source.to_string(),
+        cli_note: None,
     })
 }
 
 /// Discover all skills for a worktree (project ∪ user), project shadowing
-/// user. Skipped entries go to the log ([`log_skipped`]).
+/// user. Skipped entries, and those Claude Code CLI stages won't load, go to
+/// the log ([`log_skipped`]).
 pub fn scan_skills(worktree: &Path) -> Vec<Skill> {
     let scan = scan_skills_in(worktree, dirs::home_dir().as_deref());
     log_skipped("skill", &scan.skipped);
+    log_skipped("skill", &scan.cli_skipped);
     scan.found
 }
 
@@ -266,6 +330,9 @@ pub fn scan_skills(worktree: &Path) -> Vec<Skill> {
 /// over 4 MiB ([`definition_roots`], [`read_definition`]). A skill directory
 /// may be a link: where its `SKILL.md` resolves decides. Entries are read in
 /// name order, so which of two same-named skills in one root wins is stable.
+/// A project skill whose frontmatter is over 64 KB is kept, with its
+/// `cli_note`, and noted in `cli_skipped`: Talk loads it, Claude Code 2.1.340+
+/// doesn't.
 pub fn scan_skills_in(worktree: &Path, home: Option<&Path>) -> DefinitionScan<Skill> {
     let mut scan: DefinitionScan<Skill> = DefinitionScan::default();
     for root in definition_roots(worktree, home, "skills") {
@@ -283,12 +350,14 @@ pub fn scan_skills_in(worktree: &Path, home: Option<&Path>) -> DefinitionScan<Sk
                     continue;
                 }
             };
-            if let Some(skill) = parse_skill(&content, root.source) {
+            let cli_skipped = scan.cli_skip(&root, &name, &format!("{name}/SKILL.md"), &md, &content);
+            if let Some(mut skill) = parse_skill(&content, root.source) {
                 // Project shadows user: skip a user skill whose name a project
                 // skill already claimed.
                 if scan.found.iter().any(|s| s.name == skill.name) {
                     continue;
                 }
+                skill.cli_note = cli_skipped.then(|| CLI_FRONTMATTER_REASON.to_string());
                 scan.found.push(skill);
             }
         }
@@ -801,6 +870,20 @@ mod tests {
     }
 
     #[test]
+    fn frontmatter_bytes_counts_between_the_fences() {
+        assert_eq!(frontmatter_bytes("---\nname: s\n---\nbody"), Some("name: s\n".len()));
+        assert_eq!(frontmatter_bytes("---\r\nname: s\r\n---\r\nbody"), Some("name: s\r\n".len()));
+        assert_eq!(frontmatter_bytes("---\n---\nbody"), Some(0));
+        assert_eq!(frontmatter_bytes("---\nname: s\nno fence"), None);
+        assert_eq!(frontmatter_bytes("name: s"), None);
+        // A `---` rule in the body is not counted.
+        assert_eq!(frontmatter_bytes("---\na: b\n---\n---\nbody"), Some(5));
+        let at = |n: usize| format!("---\n{}\n---\nbody", "x".repeat(n - 1));
+        assert!(!over_cli_frontmatter_limit(&at(CLI_FRONTMATTER_MAX_BYTES)));
+        assert!(over_cli_frontmatter_limit(&at(CLI_FRONTMATTER_MAX_BYTES + 1)));
+    }
+
+    #[test]
     fn no_name_is_rejected() {
         assert!(parse_skill("---\ndescription: x\n---\nbody", "user").is_none());
         assert!(parse_skill("no frontmatter here", "user").is_none());
@@ -813,6 +896,7 @@ mod tests {
             body: format!("Body of {name}."),
             allowed_tools: allowed.map(|a| a.iter().map(|t| t.to_string()).collect()),
             source: "project".to_string(),
+            cli_note: None,
         }
     }
 

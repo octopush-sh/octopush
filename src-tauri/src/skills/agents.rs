@@ -329,11 +329,12 @@ fn parse_max_cost(value: &str) -> Option<f64> {
 
 /// Discover every agent definition for a worktree (project ∪ user ∪
 /// builtin), project shadowing user shadowing builtin on a name clash,
-/// sorted by name. Skipped files go to the log (`skills::log_skipped`):
-/// agents have no list in the UI.
+/// sorted by name. Skipped files, and those Claude Code CLI stages won't
+/// load, go to the log (`skills::log_skipped`): agents have no list in the UI.
 pub fn scan_agent_definitions(worktree: &Path) -> Vec<AgentDefinition> {
     let scan = scan_agent_files_in(worktree, dirs::home_dir().as_deref());
     super::log_skipped("agent", &scan.skipped);
+    super::log_skipped("agent", &scan.cli_skipped);
     let mut out = scan.found;
     for def in super::builtin_agents::builtin_agent_definitions() {
         if !out.iter().any(|d| d.name.eq_ignore_ascii_case(&def.name)) {
@@ -347,7 +348,9 @@ pub fn scan_agent_definitions(worktree: &Path) -> Vec<AgentDefinition> {
 /// The on-disk definitions only (project ∪ user), project shadowing user,
 /// with the user's home given, and the files left unread: a project file
 /// that resolves outside the project, or one over 4 MiB. Read the way a
-/// skill is (`skills::definition_roots`, `skills::read_definition`).
+/// skill is (`skills::definition_roots`, `skills::read_definition`). A
+/// project file whose frontmatter is over 64 KB is kept, and noted in
+/// `cli_skipped`: Claude Code 2.1.340+ won't load it.
 pub fn scan_agent_files_in(worktree: &Path, home: Option<&Path>) -> DefinitionScan<AgentDefinition> {
     let mut scan: DefinitionScan<AgentDefinition> = DefinitionScan::default();
     for root in definition_roots(worktree, home, "agents") {
@@ -359,16 +362,17 @@ pub fn scan_agent_files_in(worktree: &Path, home: Option<&Path>) -> DefinitionSc
             .collect();
         files.sort();
         for path in files {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let content = match read_definition(&path, root.limit.as_deref()) {
                 Ok(Some(content)) => content,
                 Ok(None) => continue,
                 Err(why) => {
-                    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     scan.skip(&root, &name, &file, &path, why);
                     continue;
                 }
             };
+            scan.cli_skip(&root, &name, &file, &path, &content);
             if let Some(def) = parse_agent_definition(&content, root.source) {
                 if scan.found.iter().any(|d| d.name == def.name) {
                     continue;

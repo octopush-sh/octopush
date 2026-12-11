@@ -34,10 +34,13 @@ interface Props {
  * `/name` token into the message — it rides with that message only. A skill
  * file the backend left unread (it resolves outside the project, or is over
  * 4 MiB) is named below the skills as "skipped: …", muted and not selectable.
+ * A project skill Claude Code CLI stages won't load (its frontmatter is over
+ * 64 KB) stays selectable, with the reason as a mute line under it.
  */
 export function SlashMenu({ items, skipped = [], activeIndex, onSelect, onHover, placement = "up" }: Props) {
   const shown = skipped.slice(0, MAX_SKIPPED_ROWS);
   const more = skipped.length - shown.length;
+  const firstNoted = items.findIndex((s) => s.cliNote);
   return (
     <div
       className={`octo-menu-enter ${placement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5"} absolute left-0 z-20 max-h-64 w-[min(30rem,100%)] overflow-y-auto rounded-pop border border-octo-hairline bg-octo-panel py-1 shadow-[var(--lift-float)]`}
@@ -86,6 +89,15 @@ export function SlashMenu({ items, skipped = [], activeIndex, onSelect, onHover,
               {skill.description && (
                 <span className="truncate pl-4 text-[10px] leading-tight text-octo-sage">
                   {skill.description}
+                </span>
+              )}
+              {skill.cliNote && (
+                <span
+                  data-tour={i === firstNoted ? "talk-slash-cli-note" : undefined}
+                  title={`Talk loads it; a crew's Claude Code stages don't. ${skill.cliNote}`}
+                  className="truncate pl-4 text-[10px] leading-tight text-octo-mute"
+                >
+                  {skill.cliNote}
                 </span>
               )}
             </button>

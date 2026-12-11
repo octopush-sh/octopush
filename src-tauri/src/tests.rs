@@ -33098,7 +33098,7 @@ mod skills_containment_tests {
     }
 
     fn named(name: &str, body: String) -> Skill {
-        Skill { name: name.into(), description: String::new(), body, allowed_tools: None, source: "project".into() }
+        Skill { name: name.into(), description: String::new(), body, allowed_tools: None, source: "project".into(), cli_note: None }
     }
 
     /// The skill bodies one turn carries share a cap: what fits goes whole,

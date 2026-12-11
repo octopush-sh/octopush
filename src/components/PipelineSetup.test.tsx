@@ -707,6 +707,7 @@ describe("PipelineSetup Claude Code version preflight", () => {
       servers: [{ name: "db", runs: "npx -y db-mcp" }],
       skillShells: [],
       hash: "ab".repeat(32),
+      wontLoad: [],
     });
     storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
     const onBegin = vi.fn();
@@ -725,8 +726,28 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(onBegin).toHaveBeenCalled();
   });
 
+  it("names the repo's skill and agent files Claude CLI stages won't load, though nothing runs", async () => {
+    repoHooksMock.mockResolvedValue({
+      hooks: [],
+      servers: [],
+      skillShells: [],
+      hash: "ef".repeat(32),
+      wontLoad: [".claude/skills/huge/SKILL.md", ".claude/agents/huge.md"],
+    });
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    const note = await screen.findByTestId("launcher-repo-hooks");
+    expect(note).toHaveTextContent("Some of this repo's own Claude Code files won't load in Claude CLI stages.");
+    const files = screen.getByTestId("launcher-wont-load");
+    expect(files).toHaveAttribute("data-tour", "direct-launcher-wont-load");
+    expect(files).toHaveTextContent("Won't load in Claude CLI stages: frontmatter over 64 KB");
+    expect(files).toHaveTextContent(".claude/skills/huge/SKILL.md");
+    expect(files).toHaveTextContent(".claude/agents/huge.md");
+    expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
+  });
+
   it("does not read the repo's hooks for a crew without a Claude Code stage", async () => {
-    repoHooksMock.mockResolvedValue({ hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [{ skill: "s", command: "ls" }], hash: "h" });
+    repoHooksMock.mockResolvedValue({ hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [{ skill: "s", command: "ls" }], hash: "h", wontLoad: [] });
     skillShellOffMock.mockResolvedValue(true);
     storeState.pipelines = [cliPipe("gpt-5-codex")];
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
@@ -743,6 +764,7 @@ describe("PipelineSetup Claude Code version preflight", () => {
       servers: [],
       skillShells: [{ skill: "deploy", command: "git status --short" }],
       hash: "cd".repeat(32),
+      wontLoad: [],
     });
     storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
