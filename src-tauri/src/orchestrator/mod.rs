@@ -1707,6 +1707,16 @@ impl Orchestrator {
                 self.journal_notice(&run.id, &stage.id, crate::orchestrator::cli_runner::USAGE_UNREPORTED);
             }
         }
+        // Claude Code warned it couldn't save the transcript: the runner
+        // dropped the session, so the Done branch below clears the stored one
+        // and a loop-back starts fresh with a hand-off. Say why — but only of
+        // a stage that ended done or parked: a later pass (a plan limit) can
+        // still have failed it, and then no loop-back follows.
+        if outcome.cli.transcript_not_saved
+            && matches!(outcome.status, StageStatus::Done | StageStatus::AwaitingCheckpoint)
+        {
+            self.journal_notice(&run.id, &stage.id, crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE);
+        }
 
         // Escape valve: the stage called `ask_director`. Persist its questions
         // and the spend it burned asking, then park it as `awaiting_checkpoint`
@@ -1742,7 +1752,9 @@ impl Orchestrator {
             // asked — persist it so the answered re-run `--resume`s that
             // session (the CLI's own continuation channel) instead of
             // re-paying the whole exploration.
-            if outcome.session_id.is_some() {
+            // One whose transcript wasn't saved clears the stored session
+            // too, so the answered re-run starts fresh, not on an older one.
+            if outcome.session_id.is_some() || outcome.cli.transcript_not_saved {
                 self.db.lock().set_stage_session(&stage.id, outcome.session_id.as_deref())?;
             }
             self.recompute_run_cost(&run.id)?;

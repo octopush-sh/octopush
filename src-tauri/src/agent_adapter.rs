@@ -319,6 +319,13 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
         "fixes crew stages and subagents in a worktree refusing commands that name a path or branch such as tests/eval",
         RecommendedAudience::Any,
     ),
+    // #1504: a crew stage is stopped mid-reply (`cli_runner::stop_cli_child`)
+    // and resumed later; before it, the resumed session can miss messages.
+    (
+        "2.1.340",
+        "fixes a crew stage that was stopped and resumed missing messages from its conversation",
+        RecommendedAudience::Any,
+    ),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -2402,6 +2409,7 @@ mod tests {
             ("2.1.333".to_string(), Any),
             ("2.1.335".to_string(), Any),
             ("2.1.337".to_string(), Any),
+            ("2.1.340".to_string(), Any),
         ];
         // Ascending: the table itself is kept oldest first.
         let keys: Vec<_> = CLAUDE_RECOMMENDED_FIXES.iter().map(|(v, _, _)| version_key(v)).collect();
@@ -2426,7 +2434,12 @@ mod tests {
         assert_eq!(missing("2.1.336"), all[7..].to_vec());
         let reasons = claude_recommended_fixes("2.1.336", CLAUDE_RECOMMENDED_FIXES);
         assert!(reasons[0].reason.contains("tests/eval"), "{reasons:?}");
-        assert_eq!(missing("2.1.337"), vec![]);
+        // #1504: a stopped and resumed crew stage missing messages.
+        assert_eq!(missing("2.1.337"), all[8..].to_vec());
+        assert_eq!(missing("2.1.339"), all[8..].to_vec());
+        let reasons = claude_recommended_fixes("2.1.339", CLAUDE_RECOMMENDED_FIXES);
+        assert!(reasons[0].reason.contains("stopped and resumed"), "{reasons:?}");
+        assert_eq!(missing("2.1.340"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
 
@@ -2440,6 +2453,7 @@ mod tests {
         assert!(fixes[5].reason.contains("slow git status"));
         assert!(fixes[6].reason.contains("running command's result"));
         assert!(fixes[7].reason.contains("worktree refusing commands"));
+        assert!(fixes[8].reason.contains("missing messages"));
         assert!(fixes.iter().all(|f| !f.reason.ends_with('.')), "{fixes:?}");
 
         // Oldest first whatever the table order; a row keeps its audience.
