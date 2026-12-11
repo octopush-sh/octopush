@@ -76,6 +76,9 @@ pub enum Reason {
     Stalled,
     /// A stage failed on a standing fault and halted the run.
     Halted,
+    /// An expired Claude sign-in stopped a stage: sign in again, then
+    /// resume (#1501).
+    SignInExpired,
     /// A Claude plan limit stopped a stage and it waits for the director.
     PlanLimit,
     /// A stage asked the director questions.
@@ -96,6 +99,7 @@ impl Reason {
         match self {
             Reason::Stalled => "stalled",
             Reason::Halted => "halted",
+            Reason::SignInExpired => "sign-in expired",
             Reason::PlanLimit => "plan limit",
             Reason::Asked => "asked you",
             Reason::SecretHold => "possible secret",
@@ -116,6 +120,9 @@ pub fn reason(stages: &[&ParkedStage], budget_spent: bool) -> (Reason, Option<St
         Some(s.title.clone()).filter(|t| !t.trim().is_empty())
     }
     if let Some(s) = stages.iter().find(|s| s.status == "failed" && !s.plan_limited) {
+        if s.error.as_deref().is_some_and(crate::orchestrator::cli_runner::is_sign_in_expired) {
+            return (Reason::SignInExpired, title(s));
+        }
         let transient = crate::fleet_status::is_transient_halt(s.error.as_deref());
         return (if transient { Reason::Stalled } else { Reason::Halted }, title(s));
     }
@@ -740,9 +747,20 @@ mod tests {
         // A halt outranks a plan limit, a question and a gate beside it.
         assert_eq!(r(&[&gate, &asked, &plan, &failed], false), (Reason::Halted, "Tester".into()));
         assert_eq!(r(&[&gate, &asked], false), (Reason::Asked, "Planner".into()));
+        // An expired sign-in says so, whatever its tail reads (#1501).
+        let signed_out = ParkedStage {
+            error: Some(format!(
+                "{}\n{}\nOAuth token has expired · request timed out",
+                crate::orchestrator::cli_runner::SIGN_IN_EXPIRED_LINE,
+                crate::orchestrator::cli_runner::SIGN_IN_EXPIRED
+            )),
+            ..stage("failed", "Coder")
+        };
+        assert_eq!(r(&[&gate, &signed_out], false), (Reason::SignInExpired, "Coder".into()));
         let words: Vec<&str> = [
             Reason::Stalled,
             Reason::Halted,
+            Reason::SignInExpired,
             Reason::PlanLimit,
             Reason::Asked,
             Reason::SecretHold,
@@ -753,7 +771,7 @@ mod tests {
         .iter()
         .map(|r| r.word())
         .collect();
-        assert_eq!(words, ["stalled", "halted", "plan limit", "asked you", "possible secret", "budget reached", "at the gate", "paused"]);
+        assert_eq!(words, ["stalled", "halted", "sign-in expired", "plan limit", "asked you", "possible secret", "budget reached", "at the gate", "paused"]);
     }
 
     #[test]

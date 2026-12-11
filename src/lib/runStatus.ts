@@ -1,5 +1,5 @@
 import type { Run, RunStageStatus, RunStatus } from "./ipc";
-import { isCompactionThrash, isDeferredToolHalt } from "./stageHalt";
+import { isCompactionThrash, isDeferredToolHalt, isSignInExpired } from "./stageHalt";
 import { isPlanLimitHalt, isPlanWaiting } from "./planWait";
 
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "aborted", "failed"]);
@@ -119,6 +119,8 @@ export function isTransientHalt(error: string | null): boolean {
   if (isDeferredToolHalt(error)) return false;
   // Nor is a compaction thrash: the same context thrashes again until trimmed.
   if (isCompactionThrash(error)) return false;
+  // Nor is an expired sign-in: it stops again until you sign in.
+  if (isSignInExpired(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();

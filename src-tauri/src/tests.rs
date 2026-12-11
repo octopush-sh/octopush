@@ -9826,6 +9826,35 @@ mod orchestrator_tests {
         assert!(!matches!(outcome, FireOutcome::Skipped(SkipReason::PlanLimit { .. })), "{outcome:?}");
     }
 
+    /// #1501: an expired Claude sign-in holds only crews that run Claude Code,
+    /// and the routine's history says why.
+    #[tokio::test]
+    async fn a_sign_in_stop_never_holds_a_crew_without_claude_code() {
+        use crate::routines::{runs_claude_code, FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        crate::claude_login::mark_stopped(&db.lock(), chrono::Utc::now().timestamp()).unwrap();
+        let api = db.lock().insert_pipeline("RApi", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&api, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-api", &routine_input(&api, "interval", "3600"), Some(past), true).unwrap();
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            sink.clone(),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+        let outcome = orch.run_routine_now("r-api").await.unwrap();
+        assert!(!matches!(outcome, FireOutcome::Skipped(SkipReason::SignInExpired)), "{outcome:?}");
+        assert!(crate::claude_login::stopped(&db.lock()).unwrap().is_some(), "no check ran, so the stop stands");
+
+        let crew = |sub: &str, model: &str| vec![(sub.to_string(), model.to_string())];
+        assert!(runs_claude_code(&crew("cli", "claude-sonnet-5")));
+        assert!(!runs_claude_code(&crew("api", "claude-sonnet-5")));
+        assert!(!runs_claude_code(&crew("cli", "gpt-5-codex")));
+        assert_eq!(SkipReason::SignInExpired.token(), "sign_in_expired");
+        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude /login");
+    }
+
     #[test]
     fn plan_wall_needs_a_claude_code_stage_and_a_future_uncovered_rejection() {
         use crate::orchestrator::cli_runner::PlanWindow;
