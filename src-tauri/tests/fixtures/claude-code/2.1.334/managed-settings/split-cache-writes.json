@@ -1,0 +1,26 @@
+{
+  "modelPricing": {
+    "overrides": {
+      "claude-sonnet-5-5": { "input": 2.4, "output": 12, "cacheRead": 0.24, "cacheWrite5m": 3, "cacheWrite1h": 4.8 },
+      "claude-opus-5-5": { "input": 4, "output": 20, "cacheRead": 0.4, "cacheWrite1h": 8 },
+      "claude-opus-4-6": { "input": 4, "output": 20, "cacheRead": 0.4, "cacheWrite": 5, "cacheWrite1h": 8 },
+      "claude-haiku-5-5": {
+        "input": 0.8,
+        "output": 4,
+        "cacheRead": 0.08,
+        "cacheWrite5m": 1,
+        "cacheWrite1h": 1.6,
+        "longPrompt": { "input": 1.6, "output": 6, "cacheRead": 0.16, "cacheWrite5m": 2, "cacheWrite1h": 3.2 }
+      },
+      "gateway-haiku": {
+        "input": 0.8,
+        "output": 4,
+        "cacheRead": 0.08,
+        "cacheWrite": 1,
+        "longPrompt": { "input": "1.6", "output": 6 }
+      },
+      "gateway-sonnet": { "input": 2.4, "output": 12, "cacheRead": 0.24, "cacheWrite5m": 20000, "cacheWrite1h": 4.8 },
+      "gateway-opus": { "input": 4, "output": 20, "cacheRead": 0.4 }
+    }
+  }
+}

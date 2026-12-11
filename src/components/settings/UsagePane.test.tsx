@@ -33,7 +33,7 @@ vi.mock("../../lib/ipc", () => ({
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 
 import { UsagePane, periodRange, pricingAgeDays } from "./UsagePane";
-import { managedPricingSummary } from "./ManagedPricingNote";
+import { managedPricingRows, managedPricingSummary } from "./ManagedPricingNote";
 
 const slice = (over: Partial<UsageReport["totals"]> = {}): UsageReport["totals"] => ({
   inputTokens: 10_000,
@@ -89,7 +89,17 @@ beforeEach(() => {
 describe("managed Claude Code pricing note", () => {
   const DOCS_EXAMPLE = {
     multiplier: 0.85,
-    overrides: { "claude-sonnet-4-6": { input: 2.4, output: 12, cacheRead: 0.24, cacheWrite: 3 } },
+    overrides: {
+      "claude-sonnet-4-6": {
+        input: 2.4,
+        output: 12,
+        cacheRead: 0.24,
+        cacheWrite: 3,
+        cacheWrite5m: 3,
+        cacheWrite1h: 3,
+        longPrompt: null,
+      },
+    },
   };
 
   it("says finished Claude Code stages use the organization's rates while the rest uses list prices", async () => {
@@ -118,6 +128,42 @@ describe("managed Claude Code pricing note", () => {
       }),
     ).toBe("own rates for 2 models");
     expect(managedPricingSummary({ multiplier: 0.7, overrides: {} })).toBe("0.7× every cost");
+  });
+
+  it("splits cache writes, says when one isn't set, and notes long-prompt rates", () => {
+    const pricing = {
+      multiplier: null,
+      overrides: {
+        "claude-haiku-5-5": {
+          input: 0.8,
+          output: 4,
+          cacheRead: 0.08,
+          cacheWrite: null,
+          cacheWrite5m: 1,
+          cacheWrite1h: 1.6,
+          longPrompt: { input: 1.6, output: 6, cacheRead: null, cacheWrite: null, cacheWrite5m: 2, cacheWrite1h: 2 },
+        },
+        "claude-opus-5-5": {
+          input: 4,
+          output: 20,
+          cacheRead: 0.4,
+          cacheWrite: null,
+          cacheWrite5m: null,
+          cacheWrite1h: 8,
+          longPrompt: null,
+        },
+      },
+    };
+    expect(managedPricingRows(pricing)).toBe(
+      [
+        "claude-haiku-5-5: $0.8 in · $4 out · $0.08 cache read · $1 5-minute cache write · $1.6 1-hour cache write per MTok",
+        "claude-haiku-5-5, long prompts: $1.6 in · $6 out · $2 cache write per MTok",
+        "claude-opus-5-5: $4 in · $20 out · $0.4 cache read · 5-minute cache write not set · $8 1-hour cache write per MTok",
+      ].join("\n"),
+    );
+    expect(managedPricingSummary(pricing)).toBe("own rates for 2 models (long prompts priced separately)");
+    const haiku = { multiplier: null, overrides: { "claude-haiku-5-5": pricing.overrides["claude-haiku-5-5"] } };
+    expect(managedPricingSummary(haiku)).toBe("own rates for claude-haiku-5-5 (long prompts priced separately)");
   });
 
   it("stays hidden with no table", async () => {

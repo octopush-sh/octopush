@@ -933,14 +933,34 @@ const MAX_PRICE_MULTIPLIER: f64 = 10.0;
 const MAX_OVERRIDE_RATE: f64 = 10_000.0;
 
 /// One `modelPricing.overrides` row, USD per million tokens. `cache_write`
-/// covers both 5-minute and 1-hour writes.
+/// is the single key that covers both cache writes; Claude Code 2.1.334 added
+/// `cacheWrite5m` and `cacheWrite1h`. Each split rate falls back to
+/// `cache_write`, and is `None` when neither is set.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRates {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
-    pub cache_write: f64,
+    pub cache_write: Option<f64>,
+    pub cache_write_5m: Option<f64>,
+    pub cache_write_1h: Option<f64>,
+    /// The row's own rates for long prompts (Claude Code 2.1.334, Haiku 5.5).
+    /// Read only to say so; `None` when absent or malformed.
+    pub long_prompt: Option<LongPromptRates>,
+}
+
+/// A row's `longPrompt` block, USD per million tokens. Every key is optional;
+/// the split cache writes fall back to the block's `cache_write`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LongPromptRates {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub cache_write_5m: Option<f64>,
+    pub cache_write_1h: Option<f64>,
 }
 
 /// The `modelPricing` table in effect: a `multiplier` Claude Code applies on
@@ -953,19 +973,60 @@ pub struct ModelPricing {
     pub overrides: std::collections::BTreeMap<String, ModelRates>,
 }
 
+/// An optional rate under `key`: `Some(None)` when absent, `Some(Some(r))`
+/// for a number in range, `None` when present but not one.
+fn optional_rate(obj: &serde_json::Value, key: &str) -> Option<Option<f64>> {
+    match obj.get(key) {
+        None => Some(None),
+        Some(v) => v.as_f64().filter(|r| (0.0..=MAX_OVERRIDE_RATE).contains(r)).map(Some),
+    }
+}
+
+/// A `longPrompt` block: an object with at least one rate and every rate it
+/// sets in range, else `None`.
+fn parse_long_prompt(block: &serde_json::Value) -> Option<LongPromptRates> {
+    block.as_object()?;
+    let cache_write = optional_rate(block, "cacheWrite")?;
+    let rates = LongPromptRates {
+        input: optional_rate(block, "input")?,
+        output: optional_rate(block, "output")?,
+        cache_read: optional_rate(block, "cacheRead")?,
+        cache_write,
+        cache_write_5m: optional_rate(block, "cacheWrite5m")?.or(cache_write),
+        cache_write_1h: optional_rate(block, "cacheWrite1h")?.or(cache_write),
+    };
+    [rates.input, rates.output, rates.cache_read, rates.cache_write_5m, rates.cache_write_1h]
+        .iter()
+        .any(Option::is_some)
+        .then_some(rates)
+}
+
+/// A row needs `input`, `output`, `cacheRead` and a cache-write rate
+/// (`cacheWrite`, `cacheWrite5m` or `cacheWrite1h`); every rate it sets must
+/// be in range. A malformed `longPrompt` is dropped alone, never the row.
 fn parse_model_rates(row: &serde_json::Value) -> Option<ModelRates> {
     let rate = |key: &str| row.get(key)?.as_f64().filter(|r| (0.0..=MAX_OVERRIDE_RATE).contains(r));
+    let cache_write = optional_rate(row, "cacheWrite")?;
+    let cache_write_5m = optional_rate(row, "cacheWrite5m")?;
+    let cache_write_1h = optional_rate(row, "cacheWrite1h")?;
+    if cache_write.is_none() && cache_write_5m.is_none() && cache_write_1h.is_none() {
+        return None;
+    }
     Some(ModelRates {
         input: rate("input")?,
         output: rate("output")?,
         cache_read: rate("cacheRead")?,
-        cache_write: rate("cacheWrite")?,
+        cache_write,
+        cache_write_5m: cache_write_5m.or(cache_write),
+        cache_write_1h: cache_write_1h.or(cache_write),
+        long_prompt: row.get("longPrompt").and_then(parse_long_prompt),
     })
 }
 
 /// Read a `modelPricing` value. A multiplier out of range and a row missing
-/// a rate or with one out of range are dropped; the rest is kept. `None`
-/// when nothing usable is left (or it isn't an object).
+/// a rate (or every cache-write rate) or with one out of range are dropped;
+/// the rest is kept. `None` when nothing usable is left (or it isn't an
+/// object).
 pub fn parse_model_pricing(value: &serde_json::Value) -> Option<ModelPricing> {
     let obj = value.as_object()?;
     let multiplier = obj

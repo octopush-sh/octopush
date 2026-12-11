@@ -2606,8 +2606,24 @@ export interface ManagedModelRates {
   input: number;
   output: number;
   cacheRead: number;
-  /** Both 5-minute and 1-hour cache writes. */
-  cacheWrite: number;
+  /** The single key for both cache writes, when the row sets it. */
+  cacheWrite: number | null;
+  /** 5-minute and 1-hour cache writes (Claude Code 2.1.334+); each falls
+   *  back to `cacheWrite`, null when neither is set. */
+  cacheWrite5m: number | null;
+  cacheWrite1h: number | null;
+  /** The row's own long-prompt rates (Haiku 5.5), shown only. */
+  longPrompt: ManagedLongPromptRates | null;
+}
+
+/** A row's `longPrompt` block, USD per million tokens; every key optional. */
+export interface ManagedLongPromptRates {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  cacheWrite5m: number | null;
+  cacheWrite1h: number | null;
 }
 
 /** Claude Code's managed `modelPricing` (`agent_adapter::ModelPricing`): a
