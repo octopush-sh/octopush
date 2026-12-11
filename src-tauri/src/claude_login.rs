@@ -50,10 +50,72 @@ pub fn state(expires_at: i64, now: i64) -> LoginState {
 }
 
 /// Store the latest reported end, stamped `seen_at`. The latest report wins:
-/// signing in again moves the date forward.
+/// signing in again moves the date forward. An end still ahead also lifts a
+/// stage's sign-in stop ([`clear_stopped`]): the sign-in works again.
 pub fn record(db: &Db, expires_at: i64, seen_at: &str) -> AppResult<()> {
     let v = LoginExpiry { expires_at, seen_at: seen_at.to_string() };
-    db.meta_set(KEY, &serde_json::to_string(&v)?)
+    db.meta_set(KEY, &serde_json::to_string(&v)?)?;
+    if expires_at > chrono::Utc::now().timestamp() {
+        clear_stopped(db)?;
+    }
+    Ok(())
+}
+
+// ─── A stage stopped by an expired sign-in (#1501) ───────────────────────
+
+const STOPPED_KEY: &str = "claude_login:stopped";
+
+/// A Claude Code stage stopped because its sign-in expired, at `at` (epoch
+/// seconds). Routines hold their Claude Code fires until a sign-in check
+/// passes ([`sign_in_check`]).
+pub fn mark_stopped(db: &Db, at: i64) -> AppResult<()> {
+    db.meta_set(STOPPED_KEY, &at.to_string())
+}
+
+/// When a stage last stopped on an expired sign-in, while no check has
+/// passed since; `None` otherwise.
+pub fn stopped(db: &Db) -> AppResult<Option<i64>> {
+    Ok(db.meta_get(STOPPED_KEY)?.and_then(|v| v.trim().parse().ok()))
+}
+
+/// A sign-in check passed, or a stage reported a sign-in end still ahead.
+pub fn clear_stopped(db: &Db) -> AppResult<()> {
+    db.meta_delete(STOPPED_KEY)
+}
+
+/// What one `claude auth status --json` says about signing in again:
+/// `Some(false)` when it is signed out or its sign-in end is past,
+/// `Some(true)` when it is signed in (with an end ahead, or none given),
+/// `None` when nothing is known (not found, timed out, unreadable). Pure.
+pub fn sign_in_check(s: crate::agent_adapter::ClaudeSignIn, now: i64) -> Option<bool> {
+    if s.logged_in == Some(false) {
+        return Some(false);
+    }
+    match s.login {
+        ClaudeLoginProbe::SignedOut => Some(false),
+        ClaudeLoginProbe::SignedIn(end) => Some(end > now),
+        ClaudeLoginProbe::Unknown => s.logged_in,
+    }
+}
+
+/// Run the Readiness sign-in check (`claude auth status`, up to 15 s), keep
+/// what it says as Readiness does ([`apply_probe`]), and lift the stop when
+/// it passes. Returns [`sign_in_check`]'s answer. Blocking.
+pub fn recheck(db: &std::sync::Arc<parking_lot::Mutex<Db>>) -> Option<bool> {
+    let probe = crate::agent_adapter::probe_claude_sign_in();
+    let now = chrono::Utc::now().timestamp();
+    let ok = sign_in_check(probe, now);
+    let seen_at = chrono::Utc::now().to_rfc3339();
+    let db = db.lock();
+    if let Err(e) = apply_probe(&db, probe.login, &seen_at) {
+        tracing::warn!(error = %e, "sign-in check: storing the sign-in end failed");
+    }
+    if ok == Some(true) {
+        if let Err(e) = clear_stopped(&db) {
+            tracing::warn!(error = %e, "sign-in check: lifting the stop failed");
+        }
+    }
+    ok
 }
 
 /// Forget the stored end: a Claude Code stage ran as an API-key session, so
@@ -145,6 +207,41 @@ mod tests {
         clear(&db).unwrap();
         assert_eq!(load(&db).unwrap(), None);
         clear(&db).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_stop_holds_until_a_check_or_a_stage_reports_a_sign_in_ahead() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(stopped(&db).unwrap(), None);
+        mark_stopped(&db, 1_800_000_000).unwrap();
+        assert_eq!(stopped(&db).unwrap(), Some(1_800_000_000));
+        // The stage that stopped may report its own, past, end: the stop stands.
+        record(&db, now - 60, "2026-12-08T02:10:00Z").unwrap();
+        assert_eq!(stopped(&db).unwrap(), Some(1_800_000_000));
+        // Signed in again: a later stage (or the check) reports an end ahead.
+        record(&db, now + 30 * 86_400, "2026-12-09T08:00:00Z").unwrap();
+        assert_eq!(stopped(&db).unwrap(), None);
+        mark_stopped(&db, 1).unwrap();
+        clear_stopped(&db).unwrap();
+        assert_eq!(stopped(&db).unwrap(), None);
+    }
+
+    #[test]
+    fn the_sign_in_check_fails_only_on_a_clear_no() {
+        use crate::agent_adapter::ClaudeSignIn;
+        let now = 1_800_000_000;
+        let probe = |logged_in: Option<bool>, login: ClaudeLoginProbe| ClaudeSignIn { found: true, timed_out: false, logged_in, login };
+        assert_eq!(sign_in_check(probe(Some(false), ClaudeLoginProbe::SignedOut), now), Some(false));
+        assert_eq!(sign_in_check(probe(Some(false), ClaudeLoginProbe::Unknown), now), Some(false));
+        assert_eq!(sign_in_check(probe(Some(true), ClaudeLoginProbe::SignedIn(now - 1)), now), Some(false), "its end is past");
+        assert_eq!(sign_in_check(probe(Some(true), ClaudeLoginProbe::SignedIn(now + 3_600)), now), Some(true));
+        assert_eq!(sign_in_check(probe(None, ClaudeLoginProbe::SignedIn(now + 3_600)), now), Some(true));
+        assert_eq!(sign_in_check(probe(Some(true), ClaudeLoginProbe::Unknown), now), Some(true), "an older CLI gives no end");
+        assert_eq!(sign_in_check(probe(None, ClaudeLoginProbe::Unknown), now), None);
+        let timed_out = ClaudeSignIn { found: true, timed_out: true, logged_in: None, login: ClaudeLoginProbe::Unknown };
+        assert_eq!(sign_in_check(timed_out, now), None);
     }
 
     #[test]

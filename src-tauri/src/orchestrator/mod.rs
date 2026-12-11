@@ -19,6 +19,7 @@ pub mod read_only;
 pub mod roles;
 pub mod runner;
 pub mod sandbox;
+pub mod sign_in;
 pub mod types;
 pub mod worker;
 
@@ -1098,6 +1099,15 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // An expired Claude sign-in (#1501): a stronger model runs on the
+        // same sign-in. The director signs in again, then resumes.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_sign_in_expired)
+        {
+            return Ok(false);
+        }
         // An OpenAI spend limit: the director raises it, then retries or
         // re-runs on another model; an automatic retry meets the same limit.
         if fresh
@@ -1762,6 +1772,12 @@ impl Orchestrator {
                 // (the stage keeps its spend and session for the Resume).
                 if let Some(limit) = outcome.cli.plan_limit.as_ref() {
                     self.park_for_plan(&run.id, &stage.id, limit)?;
+                }
+                // An expired Claude sign-in parks the run for the director
+                // (#1501): Routines hold their fires until a sign-in check
+                // passes, and the journal says nothing ran on another sign-in.
+                if crate::orchestrator::cli_runner::is_sign_in_expired(&err) {
+                    self.park_for_sign_in(&run.id, &stage.id);
                 }
                 // A Claude Code budget stop parks with the budget gate's own
                 // notice; its session (persisted above) lets Resume continue.

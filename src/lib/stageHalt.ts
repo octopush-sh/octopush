@@ -29,6 +29,16 @@ export function isCompactionThrash(error: string | null): boolean {
   return !!error && error.split("\n").includes(THRASH_MARKER);
 }
 
+/** The marker `cli_runner::apply_sign_in_expired` (`SIGN_IN_EXPIRED`) puts on
+ *  a stage an expired Claude sign-in stopped (#1501). */
+const SIGN_IN_MARKER = "(halt: sign_in_expired)";
+
+/** Whether a stage error is an expired Claude sign-in: no retry or model
+ *  fixes it; the director signs in again, then resumes. */
+export function isSignInExpired(error: string | null): boolean {
+  return !!error && error.split("\n").includes(SIGN_IN_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -61,6 +71,13 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
   const raw = (error ?? "").trim();
   if (!raw) return { title: "Stage halted" };
   if (isCompactionThrash(raw)) return thrashCause(raw);
+  if (isSignInExpired(raw)) {
+    return {
+      title: "Claude sign-in expired",
+      remedy:
+        "Claude Code stopped instead of going on with another sign-in. Run claude /login in a terminal, then resume: Resume checks the sign-in first and continues the same session, with its spend and checkpoints kept.",
+    };
+  }
   if (isDeferredToolHalt(raw)) {
     // The backend's first line is the whole explanation: "<cause>. <remedy>"
     // (the tool name can hold dots, the remedy can't).

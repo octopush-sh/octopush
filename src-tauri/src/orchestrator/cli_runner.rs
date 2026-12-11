@@ -981,8 +981,9 @@ pub struct PlanLimit {
     pub resets_at: i64,
 }
 
-/// Watches one Claude stage's stream for a plan limit. Fed only for a session
-/// that is not API-key authenticated, so API-key users see no change.
+/// Watches one Claude stage's stream for a plan limit, and for an expired
+/// sign-in (#1501). Fed only for a session that is not API-key
+/// authenticated, so API-key users see no change.
 #[derive(Default, Debug)]
 pub(crate) struct PlanLimitWatch {
     rejected: Option<PlanLimit>,
@@ -991,6 +992,11 @@ pub(crate) struct PlanLimitWatch {
     /// The last rate-limit event seen was that rejection: nothing allowed a
     /// request after it, so it is what ended the turn.
     rejection_last: bool,
+    /// At least one message was fed: the session is not API-key
+    /// authenticated (its `system/init` comes first).
+    fed: bool,
+    /// The CLI wrote its own sign-in failure (`error: "authentication_failed"`).
+    auth_failed: bool,
 }
 
 impl PlanLimitWatch {
@@ -1001,6 +1007,7 @@ impl PlanLimitWatch {
         if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return;
         }
+        self.fed = true;
         let windows = plan_windows_from_stream_event(v);
         if !windows.is_empty() {
             // A rate-limit event: the rejection is the last one only if this
@@ -1031,6 +1038,9 @@ impl PlanLimitWatch {
                 .and_then(Value::as_str);
             if err == Some("rate_limit") {
                 self.limit_notice = true;
+            }
+            if err == Some(AUTH_FAILED_ERROR) {
+                self.auth_failed = true;
             }
         }
     }
@@ -1112,6 +1122,106 @@ pub(crate) fn apply_plan_limit(mut outcome: StageOutcome, watch: &PlanLimitWatch
         refs_worktree: false,
     };
     outcome.cli.plan_limit = Some(limit);
+    outcome
+}
+
+// ─── An expired Claude sign-in (a stage stopped mid-run, #1501) ───────────
+//
+// Since 2.1.340 Claude Code "usually" stops when a Team or Enterprise login
+// expires, instead of carrying on on a saved Console sign-in. The stage ends
+// on an error no model can fix: the director signs in again
+// (`claude /login`), then resumes the same session.
+
+/// The `error` of the synthetic assistant message Claude Code writes when the
+/// API refuses its credentials (also a documented `StopFailure` matcher value).
+pub const AUTH_FAILED_ERROR: &str = "authentication_failed";
+
+/// The marker line in the error of a stage an expired Claude sign-in stopped
+/// ([`is_sign_in_expired`]).
+pub const SIGN_IN_EXPIRED: &str = "(halt: sign_in_expired)";
+
+/// The first line of such a halt: what the journal, the run bar, Mission
+/// Control and the menu bar show.
+pub const SIGN_IN_EXPIRED_LINE: &str = "Claude sign-in expired: run `claude /login`, then resume.";
+
+/// True when a stage error is an expired Claude sign-in: never escalated (a
+/// stronger model meets the same sign-in), never transient, and resumable
+/// once signed in again.
+pub fn is_sign_in_expired(error: &str) -> bool {
+    error.lines().any(|l| l == SIGN_IN_EXPIRED)
+}
+
+/// Whether `text` holds Claude Code's own words for an expired or refused
+/// sign-in. The exact 2.1.340 wording isn't recorded yet, so this keys on the
+/// phrases its auth errors use ("OAuth token has expired", "Please run
+/// /login") and on a login or sign-in that "expired". Pure.
+pub(crate) fn sign_in_expired_text(text: &str) -> bool {
+    static SIGN_IN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\boauth token (?:has )?expired\b|\b(?:log-?in|sign[- ]?in) (?:has )?expired\b|\bplease run /login\b",
+        )
+        .expect("sign-in pattern")
+    });
+    SIGN_IN.is_match(text)
+}
+
+/// Mark `outcome` as stopped by an expired Claude sign-in: a stage of a
+/// signed-in (not API-key) session that didn't finish, with the CLI's own
+/// `authentication_failed` notice or its words for an expired sign-in in the
+/// error. A reply that only *looks* finished (the notice as the result) is a
+/// stop too. The spend and session are kept for Resume. A plan limit, a
+/// budget or turn stop and every other named halt keep their own cause.
+pub(crate) fn apply_sign_in_expired(mut outcome: StageOutcome, watch: &PlanLimitWatch) -> StageOutcome {
+    if !watch.fed || outcome.cli.plan_limit.is_some() {
+        return outcome;
+    }
+    let own_cause = outcome.error.as_deref().is_some_and(|e| {
+        is_plan_limit(e)
+            || is_budget_stop(e)
+            || e.contains("error_max_turns")
+            || is_tool_deferred(e)
+            || is_deferred_tool_unavailable(e)
+            || is_session_not_saved(e)
+            || is_compaction_thrash(e)
+            || is_settings_refused(e)
+            || is_sign_in_expired(e)
+    });
+    if own_cause {
+        return outcome;
+    }
+    let stopped = match outcome.status {
+        StageStatus::Failed => {
+            watch.auth_failed || outcome.error.as_deref().is_some_and(sign_in_expired_text)
+        }
+        // The reply is the CLI's own sign-in notice, not the agent's work.
+        StageStatus::Done | StageStatus::AwaitingCheckpoint => {
+            watch.auth_failed && sign_in_expired_text(&outcome.artifact.text)
+        }
+        _ => false,
+    };
+    if !stopped {
+        return outcome;
+    }
+    let detail = outcome
+        .error
+        .take()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| Some(outcome.artifact.text.trim().to_string()).filter(|t| !t.is_empty()));
+    let mut error = format!("{SIGN_IN_EXPIRED_LINE}\n{SIGN_IN_EXPIRED}");
+    if let Some(d) = detail {
+        error.push('\n');
+        error.push_str(&d);
+    }
+    outcome.status = StageStatus::Failed;
+    outcome.error = Some(error);
+    outcome.verdict = None;
+    outcome.blocked = None;
+    outcome.artifact = StageArtifact {
+        kind: ArtifactKind::Note,
+        text: String::new(),
+        payload: None,
+        refs_worktree: false,
+    };
     outcome
 }
 
@@ -5240,10 +5350,11 @@ impl CliRunner {
                         if refused {
                             emitter.notice(INNER_SANDBOX_OFF);
                         }
+                        let watch = plan_watch.lock();
                         Ok(apply_question_guard(name_inner_sandbox_off(
-                            apply_plan_limit(
-                                with_free_space(outcome, || free_bytes(&ctx.workspace_path)),
-                                &plan_watch.lock(),
+                            apply_sign_in_expired(
+                                apply_plan_limit(with_free_space(outcome, || free_bytes(&ctx.workspace_path)), &watch),
+                                &watch,
                             ),
                             decisive,
                         )))
@@ -5291,7 +5402,8 @@ impl CliRunner {
                     if refused {
                         emitter.notice(INNER_SANDBOX_OFF);
                     }
-                    Ok(name_inner_sandbox_off(apply_plan_limit(out, &plan_watch.lock()), decisive))
+                    let watch = plan_watch.lock();
+                    Ok(name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive))
                 }
             },
         }

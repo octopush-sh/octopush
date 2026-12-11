@@ -1,6 +1,26 @@
 import { describe, it, expect } from "vitest";
-import { haltCause, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "./stageHalt";
+import { haltCause, isCompactionThrash, isDeferredToolUnavailable, isSignInExpired, thrashFiles } from "./stageHalt";
 import { isTransientHalt } from "./runStatus";
+
+describe("expired Claude sign-in (#1501)", () => {
+  const signIn =
+    "Claude sign-in expired: run `claude /login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · Please run /login\n— stderr —\nrequest timed out";
+
+  it("says to sign in again, then resume the same session", () => {
+    expect(isSignInExpired(signIn)).toBe(true);
+    const c = haltCause(signIn, 25);
+    expect(c.title).toBe("Claude sign-in expired");
+    expect(c.remedy).toContain("claude /login");
+    expect(c.remedy).toContain("Resume checks the sign-in first");
+    expect(c.preferRerun).toBeUndefined();
+  });
+
+  it("is never a transient wait, and the words alone are not the halt", () => {
+    expect(isTransientHalt(signIn)).toBe(false);
+    expect(isSignInExpired("OAuth token has expired · Please run /login")).toBe(false);
+    expect(isSignInExpired(null)).toBe(false);
+  });
+});
 
 describe("compaction thrash (#1455)", () => {
   const named =

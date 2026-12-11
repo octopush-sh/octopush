@@ -22,6 +22,7 @@ import { isApprovalFlag, useAttentionStore } from "../stores/attentionStore";
 import { useMissionsStore } from "../stores/missionsStore";
 import { INTENT_ICON } from "../lib/missionIntent";
 import { runStatusMeta, isTransientHalt } from "../lib/runStatus";
+import { isSignInExpired } from "../lib/stageHalt";
 import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
 import { lastActivity } from "../lib/liveLine";
 import { claudeWaitReason, claudeWaitingCopy, claudeWaitingSentence, type ClaudeWaitReason } from "../lib/claudeWaiting";
@@ -516,6 +517,13 @@ function CrewCard({
         }
       : band === "needs-you" && stalled
       ? { label: "⟳", cls: "text-octo-warning", word: "stalled" }
+      : band === "needs-you" && failedStage && isSignInExpired(failedStage.error)
+      ? {
+          label: "✕",
+          cls: "text-octo-rouge",
+          word: "sign-in expired",
+          title: "Claude sign-in expired — run claude /login, then resume",
+        }
       : band === "needs-you" && failedStage
         ? { label: "✕", cls: "text-octo-rouge", word: "halted" }
         : band === "needs-you" && askedStage
@@ -759,11 +767,12 @@ function LiveSlot({
   const planTitle = planLine && isPlanWaiting(run)
     ? "Paused by your Claude plan — it continues the same session once the window resets"
     : undefined;
+  const signIn = band === "needs-you" && !stalled && !!failed && isSignInExpired(failed.error);
   return (
     <span
       className={`block h-4 truncate text-[12px] leading-4 ${cls}`}
       title={planTitle ?? (text || undefined)}
-      data-tour={planTitle ? "mission-control-plan-wait" : undefined}
+      data-tour={planTitle ? "mission-control-plan-wait" : signIn ? tourId("mission-control-sign-in") : undefined}
     >
       {text}
     </span>
