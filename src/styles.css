@@ -404,17 +404,6 @@
     color: var(--color-octo-mute);
   }
 
-  /* A sheet's backdrop (ModalShell): the theme's scrim, and a 6px blur only
-     for someone who hasn't asked for reduced motion. A full-window blur over
-     moving content (xterm, streaming text, the beacon) is a known WebKit cost
-     on a large Retina window. The blur is unmeasured in a real WebKit build so
-     far. Under macOS "Reduce transparency" the blur goes and the scrim turns
-     denser (`--scrim-dense`), so what lies behind a sheet recedes instead of
-     showing through. No Safari version supports
-     `prefers-reduced-transparency`, so the core reads the setting
-     (`accessibilityDisplayShouldReduceTransparency`) and mirrors it as
-     `data-reduce-transparency` on <html> (#1355, lib/reduceTransparency.ts).
-     The media query stays for engines that support it. */
   /* A palette's group headings (⌘K, ⌘P, ⌘⇧F; `PALETTE_FRAME` in
      lib/sheetStyles.ts): cmdk draws them with no class of ours, so they take
      the label voice here. The keyboard's row is marked by variants on the row
@@ -431,6 +420,17 @@
     color: var(--color-octo-mute);
   }
 
+  /* A sheet's backdrop (ModalShell): the theme's scrim, and a 6px blur only
+     for someone who hasn't asked for reduced motion. A full-window blur over
+     moving content (xterm, streaming text, the beacon) is a known WebKit cost
+     on a large Retina window. The blur is unmeasured in a real WebKit build so
+     far. Under macOS "Reduce transparency" the blur goes and the scrim turns
+     denser (`--scrim-dense`), so what lies behind a sheet recedes instead of
+     showing through. No Safari version supports
+     `prefers-reduced-transparency`, so the core reads the setting
+     (`accessibilityDisplayShouldReduceTransparency`) and mirrors it as
+     `data-reduce-transparency` on <html> (#1355, lib/reduceTransparency.ts).
+     The media query stays for engines that support it. */
   .octo-scrim {
     background: var(--scrim);
   }

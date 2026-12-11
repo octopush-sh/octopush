@@ -502,6 +502,14 @@ pub async fn list_themes() -> AppResult<Vec<crate::theme::ThemeConfig>> {
     Ok(crate::theme::builtin_themes())
 }
 
+/// macOS "Reduce transparency", as last read (#1355), for the webview's first
+/// paint; later changes arrive as `octo://reduce-transparency`. `false` off
+/// macOS.
+#[tauri::command]
+pub fn get_reduce_transparency() -> bool {
+    crate::reduce_transparency::current()
+}
+
 // ─── Export ───────────────────────────────────────────────────────
 
 #[derive(serde::Serialize)]
@@ -6745,14 +6753,6 @@ pub async fn connection_lineup(
 #[tauri::command]
 pub fn get_default_providers() -> Vec<crate::provider_router::ProviderConfig> {
     crate::provider_router::default_providers_list()
-}
-
-/// macOS "Reduce transparency", as last read (#1355), for the webview's first
-/// paint; later changes arrive as `octo://reduce-transparency`. `false` off
-/// macOS.
-#[tauri::command]
-pub fn get_reduce_transparency() -> bool {
-    crate::reduce_transparency::current()
 }
 
 // ─── Issue tracker commands ───────────────────────────────────────

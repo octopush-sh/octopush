@@ -76,6 +76,16 @@ beforeEach(() => {
 });
 
 describe("EditorSearch", () => {
+  it("drops its blur and turns opaque under Reduce transparency (#1355)", () => {
+    render(<EditorSearch view={makeView()} focusSignal={1} onClose={() => {}} />);
+    const bar = screen.getByRole("search");
+    expect(bar).toHaveClass("backdrop-blur-sm", "bg-octo-panel/95");
+    expect(bar).toHaveClass(
+      "[html[data-reduce-transparency]_&]:backdrop-blur-none",
+      "[html[data-reduce-transparency]_&]:bg-octo-panel",
+    );
+  });
+
   it("renders the find field and pushes the query into the editor", async () => {
     const view = makeView();
     render(<EditorSearch view={view} focusSignal={1} onClose={() => {}} />);

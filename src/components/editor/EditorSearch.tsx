@@ -167,7 +167,9 @@ export function EditorSearch({ view, focusSignal, scope = "file", onClose }: Pro
       // max-w rather than a fixed width: the scratchpad's column can be squeezed
       // to 20% of the canvas, where a hard 320px is clipped by two nested
       // overflow-hidden ancestors and loses the left edge of the input.
-      className="octo-modal-enter absolute right-3 top-3 z-20 w-full max-w-[320px] rounded-md border border-octo-hairline bg-octo-panel/95 p-2 shadow-2xl backdrop-blur-sm"
+      // Under macOS "Reduce transparency" (#1355, lib/reduceTransparency.ts)
+      // the bar drops its blur and turns opaque, like a sheet's scrim.
+      className="octo-modal-enter absolute right-3 top-3 z-20 w-full max-w-[320px] rounded-md border border-octo-hairline bg-octo-panel/95 p-2 shadow-2xl backdrop-blur-sm [html[data-reduce-transparency]_&]:bg-octo-panel [html[data-reduce-transparency]_&]:backdrop-blur-none"
     >
       {/* ── Find row ─────────────────────────────────────────────── */}
       <div className="flex items-center gap-1.5">
