@@ -6996,6 +6996,39 @@ mod orchestrator_tests {
         assert_eq!(log.iter().filter(|e| e.contains(TRANSCRIPT_NOT_SAVED_LINE)).count(), 1, "{log:?}");
     }
 
+    /// The same unsaved transcript, but a later pass (a plan limit) failed
+    /// the stage after the session was dropped.
+    struct TranscriptNotSavedThenFailedRunner;
+    #[async_trait::async_trait]
+    impl AgentRunner for TranscriptNotSavedThenFailedRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            input: &StageInput,
+            ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            let mut outcome = TranscriptNotSavedRunner.run(stage, input, ctx).await?;
+            assert!(outcome.cli.transcript_not_saved);
+            outcome.status = StageStatus::Failed;
+            outcome.error = Some("You've hit your plan's usage limit.".into());
+            Ok(outcome)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_stage_whose_transcript_wasnt_saved_doesnt_promise_a_fresh_loop_back() {
+        use crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE;
+        let (db, run) = esc_run(None, None, None);
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch =
+            Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(TranscriptNotSavedThenFailedRunner));
+        orch.run_to_pause(&run).await.unwrap();
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_ne!(stage.status, "done");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(!log.iter().any(|e| e.contains(TRANSCRIPT_NOT_SAVED_LINE)), "{log:?}");
+    }
+
     /// A Claude stage that ended on a hook-deferred tool call (Claude Code ≥
     /// 2.1.319), parsed by the real parser: `line` at exit `exit_success`.
     struct DeferredRunner {

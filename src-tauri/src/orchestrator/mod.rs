@@ -1709,8 +1709,12 @@ impl Orchestrator {
         }
         // Claude Code warned it couldn't save the transcript: the runner
         // dropped the session, so the Done branch below clears the stored one
-        // and a loop-back starts fresh with a hand-off. Say why.
-        if outcome.cli.transcript_not_saved {
+        // and a loop-back starts fresh with a hand-off. Say why — but only of
+        // a stage that ended done or parked: a later pass (a plan limit) can
+        // still have failed it, and then no loop-back follows.
+        if outcome.cli.transcript_not_saved
+            && matches!(outcome.status, StageStatus::Done | StageStatus::AwaitingCheckpoint)
+        {
             self.journal_notice(&run.id, &stage.id, crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE);
         }
 
