@@ -4126,6 +4126,20 @@ pub async fn resolve_checkpoint(
         "discard" => CheckpointAction::Discard,
         other => return Err(crate::error::AppError::Other(format!("unknown action: {other}"))),
     };
+    // A run an expired Claude sign-in parked resumes only once Readiness's
+    // sign-in check doesn't fail (#1501): a resume while still signed out
+    // would stop again at once. A check that can't tell lets it go.
+    if matches!(action, CheckpointAction::Resume { .. }) && orch.run_holds_sign_in_stop(&run_id) {
+        let db = Arc::clone(orch.db());
+        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db))
+            .await
+            .unwrap_or(None);
+        if ok == Some(false) {
+            return Err(crate::error::AppError::Other(
+                crate::orchestrator::sign_in::STILL_SIGNED_OUT.into(),
+            ));
+        }
+    }
     // `stage_id` names the stage the director decided on (the Direct canvas
     // passes the one its decision bar shows), so a run holding several
     // stages never resolves a different one. A named stage that was already

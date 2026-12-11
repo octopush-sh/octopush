@@ -140,6 +140,14 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
             : "The project's setup script failed in the fresh workspace, so no crew ran.",
           timeout: 10000,
         });
+      } else if (outcome.skip === "sign_in_expired") {
+        // Nothing runs until the sign-in works again: say how to fix it.
+        pushToast({
+          level: "info",
+          title: "Claude sign-in expired",
+          body: "Run claude /login in a terminal, then run it again. Routines on Claude Code skip their fires until the sign-in check passes.",
+          timeout: 10000,
+        });
       } else {
         // Honest skip: show exactly why (condition not met/error, workspace
         // busy/unavailable, launch refused) so "Run now" is a real test.

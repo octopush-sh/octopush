@@ -207,7 +207,8 @@ export interface FireOutcomeView {
     | "workspace_unavailable"
     | "launch_refused"
     | "setup_failed"
-    | "plan_limit";
+    | "plan_limit"
+    | "sign_in_expired";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */
