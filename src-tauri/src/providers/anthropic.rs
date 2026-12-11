@@ -310,6 +310,64 @@ fn parse_rate_limit(headers: &HeaderMap) -> Option<RateLimitSnapshot> {
     })
 }
 
+/// Whether a model rejects forced tool use: a `tool_choice` of `any` or a
+/// named tool is a 400 ("tool_choice: type \"tool\" and \"any\" are not
+/// supported for this model.") on Opus 5.5, Sonnet 5.5, Fable 5.1/5.2 and
+/// Mythos 5.1/5.2 (Claude's "Define tools" page, forcing tool use). Opus 5,
+/// Sonnet 5, Haiku 5.5, Fable 5 and Mythos 5 still accept it. On these models
+/// a forced call that only exists to get JSON back moves to structured
+/// outputs (`build_request`).
+///
+/// Matched on the normalized id, so gateway and cloud spellings
+/// (`claude-opus-5.5`, `anthropic.claude-…-v1:0`, `…[1m]`) count, and a dated
+/// Fable 5 or Mythos 5 id (`claude-fable-5-20260301`) is not read as 5.2.
+fn rejects_forced_tool(model: &str) -> bool {
+    let id = crate::token_engine::normalize_model_id(&model.to_ascii_lowercase());
+    ["opus-5-5", "sonnet-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"]
+        .iter()
+        .any(|m| id.contains(m))
+}
+
+/// A JSON schema as structured outputs takes it: every object schema that
+/// doesn't say otherwise gets `additionalProperties: false`, which the API
+/// requires of objects (Claude's structured-outputs page, JSON Schema
+/// limitations). Everything else passes through, so a schema the API can't
+/// take still fails loudly with its 400 rather than being quietly rewritten.
+fn structured_output_schema(schema: &Value) -> Value {
+    let Value::Object(map) = schema else {
+        return schema.clone();
+    };
+    // Walk only the keywords that hold subschemas, so a property that happens
+    // to be named `type` or `properties`, or an `enum`/`default` value, is
+    // never mistaken for a schema.
+    let mut out = map.clone();
+    for key in ["properties", "$defs", "definitions"] {
+        if let Some(Value::Object(subs)) = map.get(key) {
+            let walked = subs.iter().map(|(k, v)| (k.clone(), structured_output_schema(v))).collect();
+            out.insert(key.into(), Value::Object(walked));
+        }
+    }
+    for key in ["items", "additionalProperties", "not"] {
+        if let Some(sub @ Value::Object(_)) = map.get(key) {
+            out.insert(key.into(), structured_output_schema(sub));
+        }
+    }
+    for key in ["anyOf", "allOf", "oneOf", "prefixItems"] {
+        if let Some(Value::Array(subs)) = map.get(key) {
+            out.insert(key.into(), Value::Array(subs.iter().map(structured_output_schema).collect()));
+        }
+    }
+    let is_object = match map.get("type") {
+        Some(Value::String(t)) => t == "object",
+        Some(Value::Array(ts)) => ts.iter().any(|t| t == "object"),
+        _ => map.contains_key("properties"),
+    };
+    if is_object && !out.contains_key("additionalProperties") {
+        out.insert("additionalProperties".into(), Value::Bool(false));
+    }
+    Value::Object(out)
+}
+
 /// Whether a model takes the GA `output_config.effort` + `thinking:{adaptive}`
 /// path. This is an ALLOWLIST, not "anything that isn't budget-only": a legacy
 /// id (`claude-3-5-sonnet`) or an unknown id must NOT get thinking params (it
@@ -447,11 +505,25 @@ pub fn thinking_json(
 /// Exported so tests in Task 6 can call it directly.
 pub fn build_request(req: &LlmRequest) -> Value {
     let mut messages: Vec<Value> = req.messages.iter().map(message_to_anthropic).collect();
-    let mut tools: Vec<Value> = req.tools.iter().map(|t| json!({
-        "name": t.name,
-        "description": t.description,
-        "input_schema": t.input_schema,
-    })).collect();
+    // A forced tool on a model that rejects forced tool use: the tool only
+    // exists to get its input back as JSON (`build_ai_request`), so its schema
+    // becomes the response format instead, and the tool and the choice go.
+    // The JSON comes back as the text, which `ai_response_text` already reads.
+    let structured = req
+        .tool_choice
+        .as_deref()
+        .filter(|_| rejects_forced_tool(&req.model))
+        .and_then(|name| req.tools.iter().find(|t| t.name == name));
+    let mut tools: Vec<Value> = req
+        .tools
+        .iter()
+        .filter(|t| structured.is_none_or(|s| s.name != t.name))
+        .map(|t| json!({
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.input_schema,
+        }))
+        .collect();
 
     // Prompt caching (Anthropic-native, opt-in per `req.cache`). Mark the stable
     // prefixes with ephemeral cache breakpoints so context re-sent within the
@@ -488,7 +560,7 @@ pub fn build_request(req: &LlmRequest) -> Value {
         "tools": tools,
         "messages": messages,
     });
-    if let Some(name) = &req.tool_choice {
+    if let (Some(name), None) = (&req.tool_choice, structured) {
         body["tool_choice"] = json!({ "type": "tool", "name": name });
     }
     // Reasoning effort → thinking / output_config, per the model matrix. NOTE:
@@ -498,7 +570,22 @@ pub fn build_request(req: &LlmRequest) -> Value {
     if let Some(thinking) = thinking {
         body["thinking"] = thinking;
     }
-    if let Some(output_config) = output_config {
+    // `effort` and `format` share the one `output_config` object.
+    let mut output_config = output_config.unwrap_or_else(|| json!({}));
+    if let Some(tool) = structured {
+        output_config["format"] = json!({
+            "type": "json_schema",
+            "schema": structured_output_schema(&tool.input_schema),
+        });
+        // A forced call skipped thinking; these models think by default, and
+        // that thinking counts against the same `max_tokens`. With no effort
+        // asked for, keep it at `low` so a big diff isn't cut off before the
+        // JSON and the call costs about what it did.
+        if req.effort.is_none() {
+            output_config["effort"] = json!("low");
+        }
+    }
+    if output_config.as_object().is_some_and(|o| !o.is_empty()) {
         body["output_config"] = output_config;
     }
     body

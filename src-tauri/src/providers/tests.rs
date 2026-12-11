@@ -583,6 +583,169 @@ fn anthropic_build_request_forces_named_tool() {
     assert_eq!(body["tool_choice"]["name"], "emit_result");
 }
 
+/// The AI primitive's forced-result request (`build_ai_request` with a schema)
+/// on a given model: one `emit_result` tool, forced.
+fn forced_result_request(model: &str) -> LlmRequest {
+    let mut req = sample_request();
+    req.model = model.into();
+    req.tools = vec![LlmTool {
+        name: "emit_result".into(),
+        description: "Return the final result.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string" },
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": { "type": ["string", "null"] },
+                            "type": { "type": "string", "enum": ["object", "properties"] }
+                        },
+                        "required": ["file", "type"]
+                    }
+                }
+            },
+            "required": ["summary", "findings"]
+        }),
+    }];
+    req.tool_choice = Some("emit_result".into());
+    req
+}
+
+#[test]
+fn anthropic_build_request_moves_a_forced_tool_to_structured_outputs_where_forcing_is_rejected() {
+    // These reject a tool_choice of `tool` or `any` with a 400.
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "anthropic.claude-opus-5-5-v1:0",
+        "Claude-Opus-5-5",
+        "claude-opus-5-5-20261001",
+        // Gateway spellings.
+        "claude-opus-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "claude-fable-5.2[1m]",
+    ] {
+        let body = anthropic::build_request(&forced_result_request(model));
+        assert!(body.get("tool_choice").is_none(), "{model}: no forced choice");
+        assert_eq!(body["tools"], json!([]), "{model}: the result tool goes");
+        let format = &body["output_config"]["format"];
+        assert_eq!(format["type"], "json_schema", "{model}");
+        // No effort asked for: thinking held at low, as close as these
+        // models get to the forced call's none.
+        assert_eq!(body["output_config"]["effort"], "low", "{model}");
+        // Every object schema gets additionalProperties:false, which the API
+        // requires; a property named `type` and enum values are left alone.
+        assert_eq!(
+            format["schema"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file": { "type": ["string", "null"] },
+                                "type": { "type": "string", "enum": ["object", "properties"] }
+                            },
+                            "required": ["file", "type"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["summary", "findings"],
+                "additionalProperties": false
+            }),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_build_request_keeps_forcing_the_tool_where_the_model_accepts_it() {
+    for model in [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "claude-fable-5",
+        "claude-sonnet-4-6",
+        "test-model",
+        // Dated Fable 5 / Mythos 5 ids are not 5.2.
+        "claude-fable-5-20260301",
+        "anthropic.claude-mythos-5-20260301-v1:0",
+    ] {
+        let body = anthropic::build_request(&forced_result_request(model));
+        assert_eq!(body["tool_choice"], json!({ "type": "tool", "name": "emit_result" }), "{model}");
+        assert_eq!(body["tools"][0]["name"], "emit_result", "{model}");
+        assert!(body.get("output_config").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn anthropic_structured_output_shares_output_config_with_effort_and_keeps_other_tools() {
+    let mut req = forced_result_request("claude-opus-5-5");
+    req.tools.insert(0, sample_request().tools.remove(0));
+    req.effort = Some(super::Effort::High);
+    let body = anthropic::build_request(&req);
+    assert_eq!(body["output_config"]["effort"], "high");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(body["tools"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["tools"][0]["name"], "read_file");
+    assert!(body.get("tool_choice").is_none());
+}
+
+#[test]
+fn anthropic_structured_output_keeps_an_explicit_additional_properties() {
+    let mut req = forced_result_request("claude-sonnet-5-5");
+    req.tools[0].input_schema = json!({
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "additionalProperties": true
+    });
+    let body = anthropic::build_request(&req);
+    // Passed through as given, so the API says what it can't take.
+    assert_eq!(body["output_config"]["format"]["schema"]["additionalProperties"], true);
+}
+
+#[test]
+fn anthropic_forced_tool_missing_from_tools_is_left_as_asked() {
+    // Only a forced tool the request carries can become the response format.
+    let mut req = forced_result_request("claude-opus-5-5");
+    req.tool_choice = Some("not_a_tool".into());
+    let body = anthropic::build_request(&req);
+    assert_eq!(body["tool_choice"], json!({ "type": "tool", "name": "not_a_tool" }));
+    assert_eq!(body["tools"][0]["name"], "emit_result");
+    assert!(body.get("output_config").is_none());
+}
+
+#[test]
+fn anthropic_structured_output_caches_the_last_remaining_tool() {
+    let mut req = forced_result_request("claude-opus-5-5");
+    req.tools.insert(0, sample_request().tools.remove(0));
+    req.cache = true;
+    let body = anthropic::build_request(&req);
+    assert_eq!(body["tools"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["tools"][0]["cache_control"], json!({ "type": "ephemeral" }));
+}
+
+#[test]
+fn anthropic_plain_requests_on_a_forcing_rejecting_model_are_unchanged() {
+    let mut req = sample_request();
+    req.model = "claude-opus-5-5".into();
+    let body = anthropic::build_request(&req);
+    assert!(body.get("tool_choice").is_none());
+    assert!(body.get("output_config").is_none());
+    assert_eq!(body["tools"][0]["name"], "read_file");
+}
+
 #[test]
 fn openai_build_request_omits_tool_choice_by_default() {
     let body = openai_compat::build_request(&sample_request());

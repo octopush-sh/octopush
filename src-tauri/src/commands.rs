@@ -9504,7 +9504,9 @@ pub(crate) const AI_RESULT_TOOL: &str = "emit_result";
 
 /// Pure request builder — one user/text message. With `json_schema` the
 /// request carries a single forced tool whose input IS the schema, so the
-/// provider returns guaranteed-shape JSON instead of prose to scrape.
+/// provider returns guaranteed-shape JSON instead of prose to scrape (on
+/// models that reject forced tool use, `anthropic::build_request` sends the
+/// schema as structured outputs instead).
 /// Unit-testable.
 pub fn build_ai_request(
     model: &str,
@@ -9591,8 +9593,9 @@ pub(crate) fn ai_token_event(
 /// token counts + computed cost, and records the usage to `token_events`
 /// (attributed to `workspace_id` when given) so Usage dashboards see
 /// AI-review / draft / conflict spend. With `json_schema` the model is
-/// forced through a schema'd tool call, so `text` is guaranteed-shape JSON
-/// (callers keep their prose-scrape parser as a fallback).
+/// forced through a schema'd tool call (structured outputs on models that
+/// reject forcing), so `text` is guaranteed-shape JSON (callers keep their
+/// prose-scrape parser as a fallback).
 #[tauri::command]
 pub async fn ai_complete(
     state: State<'_, AppState>,
