@@ -58,6 +58,23 @@ describe("FileDiffSection", () => {
     expect(viewed).toHaveAttribute("aria-pressed", "true");
     expect(viewed).toHaveClass("text-octo-verdigris");
   });
+  it("Changed by (#1477): a muted line names the stage, or says no stage changed it; none without a crew record", () => {
+    const props = { file, focusedHunk: -1, viewed: false, collapsed: false,
+      onAccept: () => {}, onReject: () => {}, onWhy: () => {}, onToggleViewed: () => {}, onToggleCollapsed: () => {} };
+    const { queryByTestId, getByTestId, rerender } = render(<FileDiffSection {...props} />);
+    expect(queryByTestId("review-file-changed-by")).toBeNull();
+    const by = { last: { stage: "implement", model: "claude-haiku-5-5", loop: 2, task: null, commit: null }, earlier: [] };
+    rerender(<FileDiffSection {...props} changedBy={by} changedByTour />);
+    const line = getByTestId("review-file-changed-by");
+    expect(line).toHaveTextContent("implement · claude-haiku-5-5 · loop 2");
+    expect(line).toHaveClass("font-mono", "text-octo-mute");
+    expect(line).toHaveAttribute("data-tour", "review-file-changed-by");
+    expect(line.getAttribute("title")).toContain("Anthropic");
+    rerender(<FileDiffSection {...props} changedBy={null} />);
+    expect(getByTestId("review-file-changed-by")).toHaveTextContent("changed outside the crew");
+    expect(getByTestId("review-file-changed-by")).not.toHaveClass("font-mono");
+    expect(getByTestId("review-file-changed-by")).not.toHaveAttribute("data-tour");
+  });
   it("names the hunk's range as `Lines a–b`, keeping both sides in the title", () => {
     expect(fmtRange("@@ -12,7 +12,9 @@ fn")).toEqual({ label: "Lines 12–20", title: "Lines 12–18 before, 12–20 after" });
     expect(fmtRange("@@ -1 +1 @@")).toEqual({ label: "Line 1", title: "Line 1 before, 1 after" });

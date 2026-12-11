@@ -1320,6 +1320,9 @@ pub struct CommitInfo {
     /// Author time in milliseconds since the epoch — the UI formats it
     /// relatively ("3h ago") so locales/clock-skew stay a frontend concern.
     pub timestamp_ms: i64,
+    /// The whole message, trailers included: Review reads the provenance
+    /// trailers of a crew's commits from it (#1477).
+    pub message: String,
 }
 
 /// First-parent-ordered commit page from HEAD: newest first, `skip` commits
@@ -1350,6 +1353,7 @@ fn commit_info(commit: &git2::Commit) -> CommitInfo {
         summary: commit.summary().ok().flatten().unwrap_or("").to_string(),
         author_name: commit.author().name().unwrap_or("").to_string(),
         timestamp_ms: commit.time().seconds() * 1000,
+        message: commit.message().unwrap_or("").to_string(),
     }
 }
 
@@ -1870,6 +1874,16 @@ mod tests {
         let page2 = git_log(dir.path(), 2, 2).unwrap();
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].summary, "first");
+    }
+
+    #[test]
+    fn git_log_carries_the_whole_message_with_its_trailers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).unwrap();
+        commit_file(dir.path(), "a.txt", "one\n", "Add a\n\nAssisted-by: claude-haiku-5-5 (Claude Code)\n");
+        let all = git_log(dir.path(), 1, 0).unwrap();
+        assert_eq!(all[0].summary, "Add a");
+        assert!(all[0].message.contains("Assisted-by: claude-haiku-5-5 (Claude Code)"), "{}", all[0].message);
     }
 
     #[test]

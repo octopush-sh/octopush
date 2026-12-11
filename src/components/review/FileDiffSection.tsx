@@ -13,6 +13,7 @@ import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
 import { commentLocation, type CommentDraft, type ReviewComment } from "../../lib/reviewComments";
 import type { UnshownChange } from "../../lib/unshownChanges";
 import { tourId } from "../../lib/tour/ids";
+import { changedByLine, changedByTitle, type FileAttribution } from "../../lib/changedBy";
 
 /** The file header's icon buttons: the icon button's frame (28px, 6px,
  *  `panel-2` under the pointer) with no pressed fill, since an open fold and
@@ -32,6 +33,11 @@ interface Props {
   collapsed: boolean;
   /** This file changed after it was marked viewed (cleared on re-mark). */
   changedSinceViewed?: boolean;
+  /** Changed by (#1477): the crew stage that last changed the file, or null
+   *  when none did. Absent (no crew record): no line. */
+  changedBy?: FileAttribution | null;
+  /** This card carries the line's tour anchor (the first card). */
+  changedByTour?: boolean;
   /** Committed changes (#851): the hunk rails carry no Accept / Reject. */
   readOnly?: boolean;
   /** The This turn view (#1152): the hunk rails carry Revert only. */
@@ -67,6 +73,8 @@ export function FileDiffSection({
   viewed,
   collapsed,
   changedSinceViewed = false,
+  changedBy,
+  changedByTour = false,
   readOnly = false,
   revertOnly = false,
   onAccept,
@@ -198,6 +206,19 @@ export function FileDiffSection({
           <Check size={15} aria-hidden />
         </button>
       </div>
+      {/* Changed by (#1477): one muted line under the path, aligned with
+          it. Data (stage, model, loop) is mono; the sentence for a file no
+          stage changed is sans. */}
+      {changedBy !== undefined && (
+        <div
+          data-tour={changedByTour ? tourId("review-file-changed-by") : undefined}
+          data-testid="review-file-changed-by"
+          title={changedByTitle(changedBy)}
+          className={`octo-fade-in truncate bg-octo-card-head pb-1.5 pl-[38px] pr-3 text-[11px] leading-[1.4] text-octo-mute ${changedBy ? "font-mono" : ""}`}
+        >
+          {changedByLine(changedBy)}
+        </div>
+      )}
 
       {/* ── Collapsible content — grid-rows 0fr↔1fr idiom ──────────── */}
       <div

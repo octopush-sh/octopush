@@ -47,6 +47,8 @@ import { LIFTED_GROUND } from "../lib/menuStyles";
 import { baseName, commitCount, isDiffTruncated, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
 import { unshownChanges } from "../lib/unshownChanges";
 import { useSettledUnshown } from "../hooks/useSettledUnshown";
+import { useChangedByView } from "../hooks/useChangedByView";
+import { changedByKey } from "../lib/changedBy";
 import { isStaleHunkError, type TurnReadState, type TurnScope } from "../lib/turnChanges";
 
 // ─── Types ─────────────────────────────────────────────────────────
@@ -527,6 +529,18 @@ export function ReviewCanvas({
   // such files out (#1470).
   const unshown = useSettledUnshown(workspaceId, unshownRaw);
 
+  // Changed by (#1477): the crew stage that last changed each file, and the
+  // Companion's filter to one stage's files. Not in the This turn view.
+  const changedPaths = useMemo(
+    () => [...diffFiles.map((f) => f.filePath), ...unshown.map((u) => u.path)],
+    [diffFiles, unshown],
+  );
+  const changedBy = useChangedByView(workspaceId, workspacePath, commitsAhead, changedPaths, turnView ? null : readOnly ? "committed" : "working");
+  const inFilter = (path: string) =>
+    changedBy.filter === null || changedByKey(changedBy.byPath?.get(path) ?? null) === changedBy.filter;
+  const shownFiles = changedBy.filter === null ? diffFiles : diffFiles.filter((f) => inFilter(f.filePath));
+  const shownUnshown = changedBy.filter === null ? unshown : unshown.filter((u) => inFilter(u.path));
+
   const sbs = readingMode === "sbs";
 
   return (
@@ -770,7 +784,8 @@ export function ReviewCanvas({
             // and focus start fresh rather than reading as "changed since viewed".
             key={diffKey}
             active={active}
-            files={diffFiles}
+            files={shownFiles}
+            changedBy={changedBy.byPath}
             workspacePath={workspacePath}
             workspaceId={workspaceId}
             diffWorkspaceId={diffWorkspaceId}
@@ -781,7 +796,7 @@ export function ReviewCanvas({
             diskContext={turnView ? false : !readOnly || workingCount === 0}
             empty={{ source, commitsAhead, base, workingCount, ignoreWhitespace, turnRead: turnView ? turnRead : null }}
             status={diffStatus}
-            unshown={unshown}
+            unshown={shownUnshown}
             onRetry={onRetryDiff}
             onShowCommitted={() => onSourceChange?.("committed")}
             stagedCount={

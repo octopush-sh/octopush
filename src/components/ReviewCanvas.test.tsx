@@ -18,6 +18,8 @@ import { ipc } from "../lib/ipc";
 import { useReviewPrefs } from "../stores/reviewPrefsStore";
 import { useEditorStore } from "../stores/editorStore";
 import { useReviewUnshown } from "../stores/reviewUnshownStore";
+import { resetChangedBy, useChangedBy } from "../stores/changedByStore";
+import { OUTSIDE } from "../lib/changedBy";
 import { READING_GRACE_MS } from "../lib/unshownChanges";
 import type { OpenFile } from "../stores/editorStore";
 
@@ -951,5 +953,62 @@ describe("ReviewCanvas source toggle", () => {
     expect(screen.getByText(/committed: 4 commits since main/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Read what was committed" }));
     expect(onSourceChange).toHaveBeenCalledWith("committed");
+  });
+});
+
+// ─── Changed by (#1477) ───────────────────────────────────────────
+
+describe("ReviewCanvas — Changed by", () => {
+  const TWO_FILES = `${SAMPLE_DIFF}diff --git a/src/bar.ts b/src/bar.ts
+--- a/src/bar.ts
++++ b/src/bar.ts
+@@ -1 +1 @@
+-a
++b
+`;
+  const touch = (stage: string, model: string, loop = 1) => ({ last: { stage, model, loop, task: null, commit: null }, earlier: [] });
+
+  beforeEach(() => {
+    resetChangedBy();
+    useChangedBy.setState({
+      dataByWs: {
+        "ws-1": {
+          key: "seeded",
+          data: { snapshots: { "src/foo.ts": touch("implement", "claude-haiku-5-5", 2) }, trailers: {}, crew: true },
+        },
+      },
+    });
+  });
+
+  it("puts the stage on each card, publishes the groups and shows only the picked stage's files", () => {
+    renderCanvas({
+      gitDiff: TWO_FILES,
+      gitStatus: {
+        ...SAMPLE_GIT_STATUS,
+        changedFiles: [
+          ...SAMPLE_GIT_STATUS.changedFiles,
+          { path: "src/bar.ts", status: "modified" as const, staged: false, unstaged: true, conflicted: false },
+        ],
+      },
+    });
+    const lines = screen.getAllByTestId("review-file-changed-by");
+    expect(lines.map((l) => l.textContent)).toEqual(["implement · claude-haiku-5-5 · loop 2", "changed outside the crew"]);
+    expect(useChangedBy.getState().shownByWs["ws-1"]).toEqual([
+      { key: "implement", label: "implement", files: 1 },
+      { key: OUTSIDE, label: "outside the crew", files: 1 },
+    ]);
+    act(() => useChangedBy.getState().setFilter("ws-1", "implement"));
+    expect(screen.getByText("src/foo.ts")).toBeInTheDocument();
+    expect(screen.queryByText("src/bar.ts")).toBeNull();
+    act(() => useChangedBy.getState().setFilter("ws-1", null));
+    expect(screen.getByText("src/bar.ts")).toBeInTheDocument();
+  });
+
+  it("says nothing in the This turn view", () => {
+    renderCanvas({
+      source: "turn",
+      turn: { threadId: "t1", messageId: 2, label: "Fix it" },
+    });
+    expect(screen.queryByTestId("review-file-changed-by")).toBeNull();
   });
 });
