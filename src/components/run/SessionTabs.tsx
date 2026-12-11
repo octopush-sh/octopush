@@ -35,6 +35,7 @@ import { MenuSurface } from "../MenuSurface";
 import { PaneLayoutIcon } from "../icons/PaneLayoutIcon";
 import { ICON_BUTTON_CLASS } from "../controls/Button";
 import { closeAsksFirst, useCloseSession } from "./useCloseSession";
+import { MENU_HINT, PaneRows, paneNote } from "./PaneRows";
 
 interface Props {
   workspaceId: string;
@@ -406,9 +407,6 @@ const DOT: Record<SessionDotTone, string> = {
  *  `hover:bg-octo-card/50`, half the head-to-card step a shown tab takes, so
  *  hover always sits below the shown tab. Keep the class and this in step. */
 export const TAB_HOVER_MIX = 0.5;
-
-/** A menu row's right-hand hint: a shortcut, or how else to get there. */
-const MENU_HINT = "ml-auto shrink-0 pl-3 text-[10.5px] text-octo-mute";
 
 /** How long after a rename opens a lost focus is the pane taking it, not the
  *  user leaving: activating a tab hands the keyboard to its terminal 50ms
@@ -1549,9 +1547,8 @@ interface PanePickerProps {
 }
 
 /**
- * Show in pane…: which pane of the grid a session takes. One row per slot, in
- * reading order: a mini-map of the layout with that slot filled, the session
- * the pane shows now (or *Empty seat*) and where the pane is. The pick puts
+ * Show in pane…: which pane of the grid a session takes, one `PaneRows` row
+ * per slot (the pairing switcher's second step lists the same). The pick puts
  * the session there; the one it replaces keeps running, off the grid. It is
  * what ⌥-click opens when four panes are full, so a pane's session is never
  * replaced without the user naming the pane.
@@ -1562,33 +1559,16 @@ function PanePicker({ at, session, slots, layout, orientation, labelOf, onDismis
       <div className={MENU_HEADER} data-testid="pane-picker" data-tour={tourId("run-pane-picker")}>
         Show in pane
       </div>
-      {slots.map((id, i) => {
-        const where = slotName(slots.length, orientation, i) ?? "";
-        const name = id === null ? "Empty seat" : labelOf(id);
-        return (
-          <button
-            key={i}
-            type="button"
-            role="menuitem"
-            data-testid={`pane-picker-slot-${i}`}
-            title={
-              id === null
-                ? `Show ${session.label} in the empty ${where} seat`
-                : `Show ${session.label} in the ${where} pane · ${name} keeps running`
-            }
-            className={MENU_ITEM}
-            onClick={() => onPick(i)}
-          >
-            <PaneLayoutIcon layout={layout} orientation={orientation} slot={i} className="shrink-0" />
-            <span className="min-w-0 truncate">{name}</span>
-            <span className={MENU_HINT}>{where}</span>
-          </button>
-        );
-      })}
+      <PaneRows
+        sessionLabel={session.label}
+        slots={slots}
+        layout={layout}
+        orientation={orientation}
+        labelOf={labelOf}
+        onPick={onPick}
+      />
       <div className={MENU_SEP} />
-      <p className="px-3 pb-1 pt-2 text-[11.5px] leading-[1.5] text-octo-mute">
-        {session.label} takes the pane you pick; the session there keeps running.
-      </p>
+      <p className="px-3 pb-1 pt-2 text-[11.5px] leading-[1.5] text-octo-mute">{paneNote(session.label)}</p>
     </MenuSurface>
   );
 }

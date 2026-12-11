@@ -864,12 +864,14 @@ pub fn head_branch(path: &Path) -> Option<String> {
 }
 
 /// Whether HEAD's move to `after` wrote that commit (#1425), read from
-/// HEAD's reflog: the newest entry that moved HEAD to `after` decides
-/// ([`reflog_made`]). `false` when it only moved HEAD to a commit that
-/// already existed, when that entry is older than `since` (seconds since the
-/// epoch: the move wasn't this one), and when the reflog can't be read or
-/// has no such entry. It can't tell who ran the command: a commit made in
-/// the same worktree by another process in that time counts too.
+/// HEAD's reflog: `true` when any entry since `since` (seconds since the
+/// epoch) that moved HEAD to `after` made it ([`reflog_made`]), so a
+/// `git stash`, `reset` or `checkout -b` onto the commit afterwards doesn't
+/// hide it (#1524). `false` when those entries only moved HEAD to a commit
+/// that already existed, when the commit was made before `since` (the move
+/// wasn't this one), and when the reflog can't be read or has no such entry.
+/// It can't tell who ran the command: a commit made in the same worktree by
+/// another process in that time counts too.
 pub fn head_commit_made_since(path: &Path, after: &str, since: i64) -> bool {
     let Ok(repo) = open_repo(path) else { return false };
     let Ok(oid) = git2::Oid::from_str(after) else { return false };
@@ -882,9 +884,8 @@ pub fn head_commit_made_since(path: &Path, after: &str, since: i64) -> bool {
             return false;
         }
         let message = entry.message_bytes().map(String::from_utf8_lossy).unwrap_or_default();
-        match reflog_made(&message) {
-            Some(made) => return made,
-            None => continue,
+        if reflog_made(&message) == Some(true) {
+            return true;
         }
     }
     false
@@ -896,13 +897,19 @@ pub fn head_commit_made_since(path: &Path, after: &str, since: i64) -> bool {
 /// rebase's replayed step (`rebase (pick)`, `(continue)`, `(squash)`…) and a
 /// merge or pull that made a merge commit. Moved, not made (`Some(false)`):
 /// a fast-forward merge or pull, `reset:`, `checkout:` and anything else.
-/// `None` for a rebase's own `(start)` and `(finish)` entries, which point
-/// HEAD at a commit an older entry made, or at the upstream: the caller
-/// reads on. Pure.
+/// `None` for a rebase's own `(start)` and `(finish)` entries, and the
+/// older wording without those markers (`rebase: checkout …`,
+/// `rebase finished: …`, #1524), which point HEAD at a commit an older entry
+/// made, or at the upstream: the caller reads on. Pure.
 pub fn reflog_made(message: &str) -> Option<bool> {
     let m = message.trim_start();
     if m.starts_with("rebase") || m.starts_with("pull --rebase") {
-        return if m.contains("(start)") || m.contains("(finish)") { None } else { Some(true) };
+        let (action, subject) = m.split_once(": ").unwrap_or((m, ""));
+        let bookkeeping = action.contains("(start)")
+            || action.contains("(finish)")
+            || action.ends_with(" finished")
+            || (!action.contains('(') && subject.starts_with("checkout "));
+        return if bookkeeping { None } else { Some(true) };
     }
     if m.starts_with("commit") || m.starts_with("cherry-pick") || m.starts_with("revert") {
         return Some(true);

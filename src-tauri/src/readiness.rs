@@ -1391,26 +1391,33 @@ mod tests {
         }
         let ok = claude_check(probe("echo '2.1.325 (Claude Code)'"), "2.1.314");
         assert_eq!((ok.status, ok.fix.as_deref()), (CheckStatus::Ok, None));
-        assert_eq!(versions(&ok), ["2.1.330", "2.1.330", "2.1.331", "2.1.332", "2.1.333", "2.1.333", "2.1.335", "2.1.337"]);
+        assert_eq!(
+            versions(&ok),
+            ["2.1.330", "2.1.330", "2.1.331", "2.1.332", "2.1.333", "2.1.333", "2.1.335", "2.1.337", "2.1.340"]
+        );
         assert!(ok.recommended[0].reason.contains("ExitWorktree"), "{:?}", ok.recommended);
         let old = claude_check(probe("echo '2.1.307 (Claude Code)'"), "2.1.314");
-        assert_eq!((old.status, versions(&old).len()), (CheckStatus::Warn, 8));
+        assert_eq!((old.status, versions(&old).len()), (CheckStatus::Warn, 9));
         let two_short = claude_check(probe("echo '2.1.332 (Claude Code)'"), "2.1.314");
         assert_eq!(
             (two_short.status, versions(&two_short)),
-            (CheckStatus::Ok, vec!["2.1.333", "2.1.333", "2.1.335", "2.1.337"])
+            (CheckStatus::Ok, vec!["2.1.333", "2.1.333", "2.1.335", "2.1.337", "2.1.340"])
         );
         // #1424: a crew in a big repo learns 2.1.333 ends the slow git status wait.
         assert!(two_short.recommended[1].reason.contains("slow git status"), "{:?}", two_short.recommended);
         // #1457: a crew whose stages are stopped and resumed learns 2.1.335 keeps the command result.
         let one_short = claude_check(probe("echo '2.1.333 (Claude Code)'"), "2.1.314");
-        assert_eq!((one_short.status, versions(&one_short)), (CheckStatus::Ok, vec!["2.1.335", "2.1.337"]));
+        assert_eq!((one_short.status, versions(&one_short)), (CheckStatus::Ok, vec!["2.1.335", "2.1.337", "2.1.340"]));
         assert!(one_short.recommended[0].reason.contains("running command's result"), "{:?}", one_short.recommended);
         // #1473: a crew in a worktree learns 2.1.337 stops refusing commands that name tests/eval.
-        let last_short = claude_check(probe("echo '2.1.335 (Claude Code)'"), "2.1.314");
-        assert_eq!((last_short.status, versions(&last_short)), (CheckStatus::Ok, vec!["2.1.337"]));
-        assert!(last_short.recommended[0].reason.contains("tests/eval"), "{:?}", last_short.recommended);
-        for current in ["2.1.337", "2.2.0"] {
+        let worktree_short = claude_check(probe("echo '2.1.335 (Claude Code)'"), "2.1.314");
+        assert_eq!((worktree_short.status, versions(&worktree_short)), (CheckStatus::Ok, vec!["2.1.337", "2.1.340"]));
+        assert!(worktree_short.recommended[0].reason.contains("tests/eval"), "{:?}", worktree_short.recommended);
+        // #1504: a crew whose stages are stopped and resumed learns 2.1.340 keeps their messages.
+        let last_short = claude_check(probe("echo '2.1.337 (Claude Code)'"), "2.1.314");
+        assert_eq!((last_short.status, versions(&last_short)), (CheckStatus::Ok, vec!["2.1.340"]));
+        assert!(last_short.recommended[0].reason.contains("stopped and resumed"), "{:?}", last_short.recommended);
+        for current in ["2.1.340", "2.2.0"] {
             let row = claude_check(probe(&format!("echo '{current} (Claude Code)'")), "2.1.314");
             assert_eq!((row.status, row.recommended), (CheckStatus::Ok, vec![]), "{current}");
         }
@@ -1513,9 +1520,9 @@ mod tests {
     #[test]
     fn codex_found_signed_in_signed_out_missing_and_timeout() {
         // The automatic pass never asks: found is all it knows.
-        let found = codex_check(true, None, Some("0.172.0"));
+        let found = codex_check(true, None, Some("0.174.0"));
         assert_eq!((found.id.as_str(), found.label.as_str()), ("codex", "Codex CLI"));
-        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.172.0", None));
+        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.174.0", None));
 
         let missing = codex_check(false, None, None);
         assert_eq!((missing.status, missing.value.as_str()), (CheckStatus::Warn, "Not found"));
@@ -1526,8 +1533,8 @@ mod tests {
         let ask = |script: &str| run_status_probe_terminating(sh(script), CHECK_TIMEOUT, CODEX_TERM_GRACE, OnQuit::Kill);
         let printed = ask("echo 'Logged in using ChatGPT'; exit 0");
         assert_eq!(printed, Probe::Exited { success: true, output: String::new() });
-        let signed_in = codex_check(true, Some(printed), Some("0.172.0"));
-        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.172.0", None));
+        let signed_in = codex_check(true, Some(printed), Some("0.174.0"));
+        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.174.0", None));
 
         // Signing in comes before the version.
         let signed_out = codex_check(true, Some(ask("echo 'Not logged in' >&2; exit 1")), Some("0.169.0"));
@@ -1550,20 +1557,35 @@ mod tests {
             old.fix.as_deref(),
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
-                 0.172.0 names which OpenAI spend limit stopped a stage."
+                 0.172.0 names which OpenAI spend limit stopped a stage; \
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again."
             )
         );
         assert_eq!(old.command.as_deref(), Some(INSTALL_CODEX));
         // The automatic pass (no login probe) warns too.
         assert_eq!(codex_check(true, None, Some("0.169.0")).status, CheckStatus::Warn);
 
-        // Past the sandbox fix, 0.172.0 is still recommended.
+        // Past the sandbox fix, 0.172.0 and 0.174.0 are still recommended.
         let past_sandbox = codex_check(true, None, Some("0.171.0"));
         assert_eq!((past_sandbox.status, past_sandbox.value.as_str()), (CheckStatus::Warn, "Found · 0.171.0"));
-        assert_eq!(past_sandbox.fix.as_deref(), Some("Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage."));
+        assert_eq!(
+            past_sandbox.fix.as_deref(),
+            Some(
+                "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again."
+            )
+        );
         assert_eq!(past_sandbox.command.as_deref(), Some(INSTALL_CODEX));
 
-        let at_fix = codex_check(true, None, Some("0.172.0"));
+        // Past the spend-limit fix, the read-only resume is the one left.
+        let past_spend = codex_check(true, None, Some("0.172.0"));
+        assert_eq!((past_spend.status, past_spend.value.as_str()), (CheckStatus::Warn, "Found · 0.172.0"));
+        assert_eq!(
+            past_spend.fix.as_deref(),
+            Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again.")
+        );
+
+        let at_fix = codex_check(true, None, Some("0.174.0"));
         assert_eq!((at_fix.status, at_fix.fix), (CheckStatus::Ok, None));
 
         let unknown = codex_check(true, Some(Probe::Exited { success: true, output: String::new() }), None);

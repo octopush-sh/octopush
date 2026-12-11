@@ -22,7 +22,8 @@ import {
   runsOnClaudeCode,
 } from "../../lib/claudeCli";
 import { apiEffortOffTitle, EFFORT_OFF_TITLE } from "../../lib/apiEffort";
-import type { ClaudeCliVersion, Effort } from "../../lib/ipc";
+import { managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
+import type { ClaudeCliVersion, Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS, gateMarkClass } from "../../lib/directStyles";
 
 /** A field's name, in the label voice (Atelier, refined, #1352). */
@@ -94,22 +95,32 @@ function EffortControl({
   substrate,
   model,
   cli,
+  managed,
   value,
   onChange,
   ariaLabel,
+  noteTourId,
 }: {
   substrate: "api" | "cli";
   model: string;
   cli: ClaudeCliVersion | null;
+  /** An organization's lock or cap on Claude Code's effort (#1502). */
+  managed: ManagedClaudeEffort | null;
   value: Effort | null;
   onChange: (v: Effort | null) => void;
   ariaLabel: string;
+  /** The managed-effort note's tour id; only the control that shows the note has one. */
+  noteTourId?: string;
 }) {
   const isCli = substrate === "cli";
-  const applies = effortApplies(substrate, model);
   // Auto on the CLI, where the null state is the CLI's own default.
   const claudeCli = isCli && runsOnClaudeCode(model);
   const tooOld = claudeCli && cliTooOldForEffort(cli);
+  // A lock decides the level: the control shows it and can't change it.
+  const binding = claudeCli ? managed : null;
+  const locked = binding?.locked ?? null;
+  const note = managedEffortNote(binding, value);
+  const applies = effortApplies(substrate, model) && !locked;
   const options = !isCli ? apiEffortOptions(model) : claudeCli ? CLI_EFFORT_OPTIONS : codexEffortOptions(model);
   return (
     <>
@@ -118,19 +129,28 @@ function EffortControl({
             reason rides this wrapper, and the pointer passes through the
             disabled control to it. */}
         <div
-          title={!applies ? (codexEffortOffTitle(model) ?? undefined) : undefined}
+          title={note ?? (!applies ? (codexEffortOffTitle(model) ?? undefined) : undefined)}
           className={!applies ? "cursor-not-allowed *:pointer-events-none" : undefined}
         >
           <SegmentedControl
             fill
             disabled={!applies}
             options={options}
-            value={value ?? "off"}
+            value={locked ?? value ?? "off"}
             onChange={(v) => onChange(v === "off" ? null : v)}
             ariaLabel={ariaLabel}
           />
         </div>
       </Reveal>
+      {/* Said once, under the stage's own effort; the escalation control
+          carries it in its tooltip. */}
+      {noteTourId && (
+        <Reveal open={!tooOld && note !== null}>
+          <span className={HINT} data-tour={noteTourId}>
+            {note}
+          </span>
+        </Reveal>
+      )}
       <Reveal open={tooOld}>
         <span className={HINT}>
           Update Claude Code ({cli?.floor} or newer) to set reasoning on this stage.
@@ -190,6 +210,8 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
     void loadClaudeCliVersion().then((v) => { if (alive) setCli(v); });
     return () => { alive = false; };
   }, [isCli]);
+  // An organization's lock or cap on Claude Code's effort, once a CLI stage is open.
+  const managed = useManagedClaudeEffort(isCli);
 
   // Escalate on failure — collapsed until configured; ~180px of controls that
   // most stages never touch stay out of the scroll path.
@@ -294,9 +316,11 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
               substrate={data.substrate}
               model={data.agentModel}
               cli={cli}
+              managed={managed}
               value={data.effort}
               onChange={(v) => onPatch({ effort: v })}
               ariaLabel="Reasoning effort"
+              noteTourId="builder-stage-managed-effort"
             />
           </div>
 
@@ -353,6 +377,7 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
                   substrate={data.substrate}
                   model={data.escalateModel || data.agentModel}
                   cli={cli}
+                  managed={managed}
                   value={data.escalateEffort}
                   onChange={(v) => onPatch({ escalateEffort: v })}
                   ariaLabel="Escalation effort"

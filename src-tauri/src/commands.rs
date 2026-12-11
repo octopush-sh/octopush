@@ -502,6 +502,14 @@ pub async fn list_themes() -> AppResult<Vec<crate::theme::ThemeConfig>> {
     Ok(crate::theme::builtin_themes())
 }
 
+/// macOS "Reduce transparency", as last read (#1355), for the webview's first
+/// paint; later changes arrive as `octo://reduce-transparency`. `false` off
+/// macOS.
+#[tauri::command]
+pub fn get_reduce_transparency() -> bool {
+    crate::reduce_transparency::current()
+}
+
 // ─── Export ───────────────────────────────────────────────────────
 
 #[derive(serde::Serialize)]
@@ -4126,6 +4134,20 @@ pub async fn resolve_checkpoint(
         "discard" => CheckpointAction::Discard,
         other => return Err(crate::error::AppError::Other(format!("unknown action: {other}"))),
     };
+    // A run an expired Claude sign-in parked resumes only once Readiness's
+    // sign-in check doesn't fail (#1501): a resume while still signed out
+    // would stop again at once. A check that can't tell lets it go.
+    if matches!(action, CheckpointAction::Resume { .. }) && orch.run_holds_sign_in_stop(&run_id) {
+        let db = Arc::clone(orch.db());
+        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db))
+            .await
+            .unwrap_or(None);
+        if ok == Some(false) {
+            return Err(crate::error::AppError::Other(
+                crate::orchestrator::sign_in::STILL_SIGNED_OUT.into(),
+            ));
+        }
+    }
     // `stage_id` names the stage the director decided on (the Direct canvas
     // passes the one its decision bar shows), so a run holding several
     // stages never resolves a different one. A named stage that was already
@@ -4395,6 +4417,12 @@ pub async fn estimate_run_cost(
     // prices what will run; one that isn't `api` | `cli` is ignored here
     // (`create_run` refuses it).
     let substrates = stage_substrates.unwrap_or_default();
+    // An organization's lock or cap on Claude Code's effort (#1502): a
+    // Claude Code stage's history is read at the level it will really run at.
+    let managed_effort = tokio::task::spawn_blocking(crate::agent_adapter::read_managed_effort)
+        .await
+        .unwrap_or_default();
+    let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
     // Gather each stage's model, this Mac's token history for its
     // (role, effort) and the role's prior under the DB lock, then price
     // them without it.
@@ -4423,8 +4451,7 @@ pub async fn estimate_run_cost(
                 .map_or(s.substrate.as_str(), |(_, v)| v.as_str());
             // Effort keys the history only where it reaches the agent (API, or
             // a CLI stage: Claude Code's `--effort`, Codex's `-c` override).
-            let effort = s
-                .effort
+            let effort = crate::orchestrator::managed_stage_effort(substrate, &model, s.effort, &managed_effort, cli_version.as_deref())
                 .filter(|_| crate::orchestrator::cli_runner::effort_applies(substrate, &model))
                 .map(|e| e.as_str().to_string());
             let samples = db.stage_token_samples(
@@ -6726,14 +6753,6 @@ pub async fn connection_lineup(
 #[tauri::command]
 pub fn get_default_providers() -> Vec<crate::provider_router::ProviderConfig> {
     crate::provider_router::default_providers_list()
-}
-
-/// macOS "Reduce transparency", as last read (#1355), for the webview's first
-/// paint; later changes arrive as `octo://reduce-transparency`. `false` off
-/// macOS.
-#[tauri::command]
-pub fn get_reduce_transparency() -> bool {
-    crate::reduce_transparency::current()
 }
 
 // ─── Issue tracker commands ───────────────────────────────────────
@@ -10053,6 +10072,22 @@ pub async fn managed_model_pricing() -> AppResult<Option<crate::agent_adapter::M
     tokio::task::spawn_blocking(crate::agent_adapter::read_managed_model_pricing)
         .await
         .map_err(|e| AppError::Other(format!("pricing task failed: {e}")))
+}
+
+/// Pipeline builder and Direct launcher: the effort an organization locked or
+/// capped in Claude Code's managed settings on this Mac (read-only, #1502),
+/// for the note on a Claude Code stage's effort. The lock is left out on a
+/// known Claude Code older than the release that honours it.
+#[tauri::command]
+pub async fn managed_claude_effort() -> AppResult<crate::agent_adapter::ManagedEffort> {
+    let mut managed = tokio::task::spawn_blocking(crate::agent_adapter::read_managed_effort)
+        .await
+        .map_err(|e| AppError::Other(format!("effort task failed: {e}")))?;
+    let version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
+    if version.is_some_and(|v| !crate::agent_adapter::version_at_least(&v, crate::agent_adapter::LOCKED_EFFORT_FLOOR)) {
+        managed.locked = None;
+    }
+    Ok(managed)
 }
 
 /// Direct launcher: the one crew model (Claude Code CLI stages and their

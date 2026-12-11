@@ -207,7 +207,8 @@ export interface FireOutcomeView {
     | "workspace_unavailable"
     | "launch_refused"
     | "setup_failed"
-    | "plan_limit";
+    | "plan_limit"
+    | "sign_in_expired";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */
@@ -2292,6 +2293,10 @@ export const ipc = {
    *  Code's managed settings on this Mac, read-only; null when none is set. */
   managedModelPricing: () =>
     invoke<ManagedModelPricing | null>("managed_model_pricing"),
+  /** Pipeline builder and Direct launcher: the effort an organization locked
+   *  or capped in Claude Code's managed settings on this Mac (read-only). */
+  managedClaudeEffort: () =>
+    invoke<ManagedClaudeEffort>("managed_claude_effort"),
   /** Direct launcher: the one model among `models` the installed Claude Code
    *  is too old to launch (`agent_adapter::CLAUDE_MODEL_FLOORS`), read from the
    *  cached version without probing; null when none or the version is unknown. */
@@ -2608,8 +2613,32 @@ export interface ManagedModelRates {
   input: number;
   output: number;
   cacheRead: number;
-  /** Both 5-minute and 1-hour cache writes. */
-  cacheWrite: number;
+  /** The single key for both cache writes, when the row sets it. */
+  cacheWrite: number | null;
+  /** 5-minute and 1-hour cache writes (Claude Code 2.1.334+); each falls
+   *  back to `cacheWrite`, null when neither is set. */
+  cacheWrite5m: number | null;
+  cacheWrite1h: number | null;
+  /** The row's own long-prompt rates (Haiku 5.5), shown only. */
+  longPrompt: ManagedLongPromptRates | null;
+}
+
+/** A row's `longPrompt` block, USD per million tokens; every key optional. */
+export interface ManagedLongPromptRates {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  cacheWrite5m: number | null;
+  cacheWrite1h: number | null;
+}
+
+/** Claude Code's managed effort (`agent_adapter::ManagedEffort`): the level
+ *  every Claude Code stage runs at (`lockedEffortLevel`) and the level none
+ *  runs above (`maxEffortLevel`); null when unset. */
+export interface ManagedClaudeEffort {
+  locked: Effort | null;
+  max: Effort | null;
 }
 
 /** Claude Code's managed `modelPricing` (`agent_adapter::ModelPricing`): a
@@ -2656,6 +2685,9 @@ export interface RepoHooksNotice {
   skillShells: { skill: string; command: string }[];
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
+  /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
+   *  Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB. */
+  wontLoad: string[];
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

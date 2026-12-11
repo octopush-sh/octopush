@@ -29,6 +29,16 @@ export function isCompactionThrash(error: string | null): boolean {
   return !!error && error.split("\n").includes(THRASH_MARKER);
 }
 
+/** The marker `cli_runner::apply_sign_in_expired` (`SIGN_IN_EXPIRED`) puts on
+ *  a stage an expired Claude sign-in stopped (#1501). */
+const SIGN_IN_MARKER = "(halt: sign_in_expired)";
+
+/** Whether a stage error is an expired Claude sign-in: no retry or model
+ *  fixes it; the director signs in again, then resumes. */
+export function isSignInExpired(error: string | null): boolean {
+  return !!error && error.split("\n").includes(SIGN_IN_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -61,6 +71,13 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
   const raw = (error ?? "").trim();
   if (!raw) return { title: "Stage halted" };
   if (isCompactionThrash(raw)) return thrashCause(raw);
+  if (isSignInExpired(raw)) {
+    return {
+      title: "Claude sign-in expired",
+      remedy:
+        "Claude Code stopped instead of going on with another sign-in. Run claude /login in a terminal, then resume: Resume checks the sign-in first and continues the same session, with its spend and checkpoints kept.",
+    };
+  }
   if (isDeferredToolHalt(raw)) {
     // The backend's first line is the whole explanation: "<cause>. <remedy>"
     // (the tool name can hold dots, the remedy can't).
@@ -130,6 +147,18 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
     return {
       title: `${stalled[1]} gave no result for ${stalled[2]}`,
       remedy: "Claude Code was still waiting on it. Check why it hangs, then resume or re-run.",
+    };
+  }
+  // "claude timed out — Claude Code was still waiting out an API outage
+  // (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes" (`retry_watchdog_timeout_message`).
+  const outage = /still waiting out an API outage \(CLAUDE_CODE_RETRY_WATCHDOG\) after (\d+ minutes?)/.exec(
+    raw.split("\n")[0],
+  );
+  if (outage) {
+    return {
+      title: `The API was still down after ${outage[1]}`,
+      remedy:
+        "Claude Code's unattended retry mode (CLAUDE_CODE_RETRY_WATCHDOG) was still waiting for the API. Check the provider's status, then resume or re-run.",
     };
   }
   // "claude timed out — no output for 10 minutes after an API retry (overloaded)".

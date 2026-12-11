@@ -19,6 +19,7 @@ pub mod read_only;
 pub mod roles;
 pub mod runner;
 pub mod sandbox;
+pub mod sign_in;
 pub mod types;
 pub mod worker;
 
@@ -56,15 +57,35 @@ pub(crate) fn cap_diff(text: &str) -> String {
 /// Code CLI older than the tested floor gets no `--effort`, so there an
 /// effort-only change is inert; the version is the last one probed (the
 /// failed attempt already probed it, and a Readiness check doesn't clear it),
-/// read without waiting and never a fresh probe.
+/// read without waiting and never a fresh probe. An organization's lock or cap
+/// on Claude Code's effort (#1502) applies to both sides, so an effort-only
+/// escalation it flattens to the same level is no change either.
 pub(crate) fn escalation_changes_tier(stage: &RunStageRow) -> bool {
-    let old_cli = crate::agent_adapter::claude_cli_version_cached().is_some_and(|v| v.below_floor);
-    escalation_changes_tier_on(stage, old_cli)
+    let cached = crate::agent_adapter::claude_cli_version_cached();
+    let old_cli = cached.as_ref().is_some_and(|v| v.below_floor);
+    let cli_version = cached.and_then(|v| v.version);
+    let managed = if stage.substrate == "cli" {
+        crate::agent_adapter::read_managed_effort()
+    } else {
+        crate::agent_adapter::ManagedEffort::default()
+    };
+    escalation_changes_tier_managed(stage, old_cli, &managed, cli_version.as_deref())
 }
 
 /// [`escalation_changes_tier`] with the installed Claude Code CLI's
-/// below-floor state given explicitly (tests).
+/// below-floor state given explicitly and no managed effort (tests).
 pub(crate) fn escalation_changes_tier_on(stage: &RunStageRow, claude_cli_below_floor: bool) -> bool {
+    escalation_changes_tier_managed(stage, claude_cli_below_floor, &Default::default(), None)
+}
+
+/// [`escalation_changes_tier`] with the CLI's state and the organization's
+/// managed effort given explicitly. Pure.
+pub(crate) fn escalation_changes_tier_managed(
+    stage: &RunStageRow,
+    claude_cli_below_floor: bool,
+    managed: &crate::agent_adapter::ManagedEffort,
+    cli_version: Option<&str>,
+) -> bool {
     let model_changes = stage
         .escalate_model
         .as_deref()
@@ -77,16 +98,38 @@ pub(crate) fn escalation_changes_tier_on(stage: &RunStageRow, claude_cli_below_f
     let effort_reaches = cli_runner::effort_applies(&stage.substrate, target_model)
         && !(stage.substrate == "cli" && below_floor);
     // On the CLI, compare the levels each CLI actually gets (Codex clamps to
-    // the model's listed levels, so xhigh → max on gpt-5.5 is no change).
+    // the model's listed levels, so xhigh → max on gpt-5.5 is no change), after
+    // the managed effort: under a lock, or a cap below both levels, they match.
     let effort_differs = match stage.substrate.as_str() {
         "cli" => {
-            let level = |m: &str, e| cli_runner::dialect_for_model(m).effort_level(m, e);
+            let level = |m: &str, e| {
+                let e = managed_stage_effort("cli", m, e, managed, cli_version);
+                cli_runner::dialect_for_model(m).effort_level(m, e)
+            };
             level(target_model, stage.escalate_effort) != level(&stage.agent_model, stage.effort)
         }
         _ => stage.escalate_effort != stage.effort,
     };
     let effort_changes = effort_reaches && stage.escalate_effort.is_some() && effort_differs;
     model_changes || effort_changes
+}
+
+/// The effort a stage on `substrate` running `model` runs at once an
+/// organization's managed effort (#1502) applies: only a Claude Code CLI
+/// stage reads it ([`crate::agent_adapter::ManagedEffort::effective`]); API
+/// and Codex stages keep `effort`. Pure.
+pub(crate) fn managed_stage_effort(
+    substrate: &str,
+    model: &str,
+    effort: Option<crate::providers::Effort>,
+    managed: &crate::agent_adapter::ManagedEffort,
+    cli_version: Option<&str>,
+) -> Option<crate::providers::Effort> {
+    if substrate == "cli" && cli_runner::dialect_for_model(model) == cli_runner::CliDialect::Claude {
+        managed.effective(effort, cli_version)
+    } else {
+        effort
+    }
 }
 
 /// The transitive ancestors of the stage at `position`, following the recorded
@@ -1098,6 +1141,15 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // An expired Claude sign-in (#1501): a stronger model runs on the
+        // same sign-in. The director signs in again, then resumes.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_sign_in_expired)
+        {
+            return Ok(false);
+        }
         // An OpenAI spend limit: the director raises it, then retries or
         // re-runs on another model; an automatic retry meets the same limit.
         if fresh
@@ -1240,6 +1292,19 @@ impl Orchestrator {
             }
         };
         let drop_deferred = self.db.lock().get_stage_drop_deferred(&stage.id)?;
+        // An organization's lock or cap on Claude Code's effort (#1502): the
+        // stage runs at, and records, the level Claude Code really uses, which
+        // is what the estimate keys its history on.
+        let managed_effort = if stage.substrate == "cli" {
+            tokio::task::spawn_blocking(crate::agent_adapter::read_managed_effort).await.unwrap_or_default()
+        } else {
+            crate::agent_adapter::ManagedEffort::default()
+        };
+        let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
+        let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stage.effort, &managed_effort, cli_version.as_deref());
+        if base_effort != stage.effort {
+            self.db.lock().set_run_stage_effort(&stage.id, base_effort)?;
+        }
         let spec = StageSpec {
             position: stage.position,
             role: stage.role.clone(),
@@ -1253,7 +1318,17 @@ impl Orchestrator {
             } else {
                 stage.agent_model.clone()
             },
-            effort: if stage.escalated { stage.escalate_effort.or(stage.effort) } else { stage.effort },
+            effort: if stage.escalated {
+                managed_stage_effort(
+                    &stage.substrate,
+                    Self::effective_model(stage),
+                    stage.escalate_effort.or(stage.effort),
+                    &managed_effort,
+                    cli_version.as_deref(),
+                )
+            } else {
+                base_effort
+            },
             substrate,
             checkpoint: stage.checkpoint,
             feedback: stage.feedback.clone(),
@@ -1632,6 +1707,16 @@ impl Orchestrator {
                 self.journal_notice(&run.id, &stage.id, crate::orchestrator::cli_runner::USAGE_UNREPORTED);
             }
         }
+        // Claude Code warned it couldn't save the transcript: the runner
+        // dropped the session, so the Done branch below clears the stored one
+        // and a loop-back starts fresh with a hand-off. Say why — but only of
+        // a stage that ended done or parked: a later pass (a plan limit) can
+        // still have failed it, and then no loop-back follows.
+        if outcome.cli.transcript_not_saved
+            && matches!(outcome.status, StageStatus::Done | StageStatus::AwaitingCheckpoint)
+        {
+            self.journal_notice(&run.id, &stage.id, crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE);
+        }
 
         // Escape valve: the stage called `ask_director`. Persist its questions
         // and the spend it burned asking, then park it as `awaiting_checkpoint`
@@ -1667,7 +1752,9 @@ impl Orchestrator {
             // asked — persist it so the answered re-run `--resume`s that
             // session (the CLI's own continuation channel) instead of
             // re-paying the whole exploration.
-            if outcome.session_id.is_some() {
+            // One whose transcript wasn't saved clears the stored session
+            // too, so the answered re-run starts fresh, not on an older one.
+            if outcome.session_id.is_some() || outcome.cli.transcript_not_saved {
                 self.db.lock().set_stage_session(&stage.id, outcome.session_id.as_deref())?;
             }
             self.recompute_run_cost(&run.id)?;
@@ -1762,6 +1849,12 @@ impl Orchestrator {
                 // (the stage keeps its spend and session for the Resume).
                 if let Some(limit) = outcome.cli.plan_limit.as_ref() {
                     self.park_for_plan(&run.id, &stage.id, limit)?;
+                }
+                // An expired Claude sign-in parks the run for the director
+                // (#1501): Routines hold their fires until a sign-in check
+                // passes, and the journal says nothing ran on another sign-in.
+                if crate::orchestrator::cli_runner::is_sign_in_expired(&err) {
+                    self.park_for_sign_in(&run.id, &stage.id);
                 }
                 // A Claude Code budget stop parks with the budget gate's own
                 // notice; its session (persisted above) lets Resume continue.

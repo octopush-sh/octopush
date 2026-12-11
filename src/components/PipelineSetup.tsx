@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
-import { repoHooksItems, repoHooksLine, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE } from "../lib/repoHooks";
+import { repoHooksItems, repoHooksLine, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
@@ -731,6 +731,16 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                       <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
                     ))}
                   </ul>
+                  {repoHooks.wontLoad.length > 0 && (
+                    <div data-tour="direct-launcher-wont-load" data-testid="launcher-wont-load" className="mt-1">
+                      <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{WONT_LOAD_LINE}</p>
+                      <ul className="m-0 mt-0.5 list-none p-0">
+                        {repoHooks.wontLoad.map((path) => (
+                          <li key={path} title={path} className="truncate font-mono text-[11px] text-octo-mute">{path}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

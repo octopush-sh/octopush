@@ -232,6 +232,7 @@ pub fn run() {
             commands::get_theme,
             commands::set_theme,
             commands::list_themes,
+            commands::get_reduce_transparency,
             // Projects
             commands::open_project,
             commands::path_is_dir,
@@ -421,7 +422,6 @@ pub fn run() {
             // Provider catalog
             commands::save_providers,
             commands::get_default_providers,
-            commands::get_reduce_transparency,
             // Terminals
             commands::list_terminals,
             commands::create_terminal,
@@ -546,6 +546,7 @@ pub fn run() {
             commands::connection_lineup,
             commands::claude_cli_version,
             commands::managed_model_pricing,
+            commands::managed_claude_effort,
             commands::claude_model_floor_note,
             commands::claude_known_bad_note,
             commands::codex_trust_note,

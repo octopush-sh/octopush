@@ -319,6 +319,13 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
         "fixes crew stages and subagents in a worktree refusing commands that name a path or branch such as tests/eval",
         RecommendedAudience::Any,
     ),
+    // #1504: a crew stage is stopped mid-reply (`cli_runner::stop_cli_child`)
+    // and resumed later; before it, the resumed session can miss messages.
+    (
+        "2.1.340",
+        "fixes a crew stage that was stopped and resumed missing messages from its conversation",
+        RecommendedAudience::Any,
+    ),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -347,12 +354,16 @@ pub fn claude_recommended_fixes(version: &str, table: &[(&str, &str, Recommended
 /// matters in one line). 0.170.0 fixes a sandbox escape (Codex writer stages
 /// run in Codex's own `workspace-write` sandbox); 0.172.0 names the OpenAI
 /// spend limit that stopped a stage, which `cli_runner::codex_spend_limit`
-/// reads to stop the stage once. The Readiness card's Codex row warns below
-/// the newest and names every row missing. Codex has no tested floor; this
-/// list is all it gets.
+/// reads to stop the stage once; 0.174.0 keeps a read-only thread read-only
+/// across repeated resumes, which a review loop does to a Codex reviewer
+/// (`cli_runner::resume_argv` still passes `--sandbox read-only` on every
+/// resume; this is defence in depth). The Readiness card's Codex row warns
+/// below the newest and names every row missing. Codex has no tested floor;
+/// this list is all it gets.
 pub const CODEX_RECOMMENDED_FIXES: &[(&str, &str)] = &[
     ("0.170.0", "fixes permission updates and child threads losing sandbox restrictions"),
     ("0.172.0", "names which OpenAI spend limit stopped a stage"),
+    ("0.174.0", "keeps a read-only review stage read-only when a review loop resumes it again"),
 ];
 
 /// Models a Claude Code CLI stage can only launch on a new enough CLI:
@@ -546,7 +557,7 @@ pub fn missing_fixes<'a>(version: &str, fixes: &[(&'a str, &'a str)]) -> Vec<(&'
     missing
 }
 
-/// "Update Codex: 0.172.0 names …" when the known Codex `version` lacks a
+/// "Update Codex: 0.174.0 keeps …" when the known Codex `version` lacks a
 /// [`CODEX_RECOMMENDED_FIXES`] row, every missing row oldest first and
 /// joined by "; "; `None` otherwise. Never blocks a run.
 pub fn codex_update_notice(version: &str) -> Option<String> {
@@ -933,14 +944,34 @@ const MAX_PRICE_MULTIPLIER: f64 = 10.0;
 const MAX_OVERRIDE_RATE: f64 = 10_000.0;
 
 /// One `modelPricing.overrides` row, USD per million tokens. `cache_write`
-/// covers both 5-minute and 1-hour writes.
+/// is the single key that covers both cache writes; Claude Code 2.1.334 added
+/// `cacheWrite5m` and `cacheWrite1h`. Each split rate falls back to
+/// `cache_write`, and is `None` when neither is set.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRates {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
-    pub cache_write: f64,
+    pub cache_write: Option<f64>,
+    pub cache_write_5m: Option<f64>,
+    pub cache_write_1h: Option<f64>,
+    /// The row's own rates for long prompts (Claude Code 2.1.334, Haiku 5.5).
+    /// Read only to say so; `None` when absent or malformed.
+    pub long_prompt: Option<LongPromptRates>,
+}
+
+/// A row's `longPrompt` block, USD per million tokens. Every key is optional;
+/// the split cache writes fall back to the block's `cache_write`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LongPromptRates {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub cache_write_5m: Option<f64>,
+    pub cache_write_1h: Option<f64>,
 }
 
 /// The `modelPricing` table in effect: a `multiplier` Claude Code applies on
@@ -953,19 +984,60 @@ pub struct ModelPricing {
     pub overrides: std::collections::BTreeMap<String, ModelRates>,
 }
 
+/// An optional rate under `key`: `Some(None)` when absent, `Some(Some(r))`
+/// for a number in range, `None` when present but not one.
+fn optional_rate(obj: &serde_json::Value, key: &str) -> Option<Option<f64>> {
+    match obj.get(key) {
+        None => Some(None),
+        Some(v) => v.as_f64().filter(|r| (0.0..=MAX_OVERRIDE_RATE).contains(r)).map(Some),
+    }
+}
+
+/// A `longPrompt` block: an object with at least one rate and every rate it
+/// sets in range, else `None`.
+fn parse_long_prompt(block: &serde_json::Value) -> Option<LongPromptRates> {
+    block.as_object()?;
+    let cache_write = optional_rate(block, "cacheWrite")?;
+    let rates = LongPromptRates {
+        input: optional_rate(block, "input")?,
+        output: optional_rate(block, "output")?,
+        cache_read: optional_rate(block, "cacheRead")?,
+        cache_write,
+        cache_write_5m: optional_rate(block, "cacheWrite5m")?.or(cache_write),
+        cache_write_1h: optional_rate(block, "cacheWrite1h")?.or(cache_write),
+    };
+    [rates.input, rates.output, rates.cache_read, rates.cache_write_5m, rates.cache_write_1h]
+        .iter()
+        .any(Option::is_some)
+        .then_some(rates)
+}
+
+/// A row needs `input`, `output`, `cacheRead` and a cache-write rate
+/// (`cacheWrite`, `cacheWrite5m` or `cacheWrite1h`); every rate it sets must
+/// be in range. A malformed `longPrompt` is dropped alone, never the row.
 fn parse_model_rates(row: &serde_json::Value) -> Option<ModelRates> {
     let rate = |key: &str| row.get(key)?.as_f64().filter(|r| (0.0..=MAX_OVERRIDE_RATE).contains(r));
+    let cache_write = optional_rate(row, "cacheWrite")?;
+    let cache_write_5m = optional_rate(row, "cacheWrite5m")?;
+    let cache_write_1h = optional_rate(row, "cacheWrite1h")?;
+    if cache_write.is_none() && cache_write_5m.is_none() && cache_write_1h.is_none() {
+        return None;
+    }
     Some(ModelRates {
         input: rate("input")?,
         output: rate("output")?,
         cache_read: rate("cacheRead")?,
-        cache_write: rate("cacheWrite")?,
+        cache_write,
+        cache_write_5m: cache_write_5m.or(cache_write),
+        cache_write_1h: cache_write_1h.or(cache_write),
+        long_prompt: row.get("longPrompt").and_then(parse_long_prompt),
     })
 }
 
 /// Read a `modelPricing` value. A multiplier out of range and a row missing
-/// a rate or with one out of range are dropped; the rest is kept. `None`
-/// when nothing usable is left (or it isn't an object).
+/// a rate (or every cache-write rate) or with one out of range are dropped;
+/// the rest is kept. `None` when nothing usable is left (or it isn't an
+/// object).
 pub fn parse_model_pricing(value: &serde_json::Value) -> Option<ModelPricing> {
     let obj = value.as_object()?;
     let multiplier = obj
@@ -1022,6 +1094,13 @@ pub fn merge_managed_files(docs: &[serde_json::Value]) -> Option<serde_json::Val
 /// applies. `managedSourcesBehavior` is read from the first source that sets
 /// it. Pure.
 pub fn managed_model_pricing(mdm: Option<&serde_json::Value>, files: Option<&serde_json::Value>) -> Option<ModelPricing> {
+    parse_model_pricing(managed_setting(mdm, files, "modelPricing")?)
+}
+
+/// The value of managed setting `key` Claude Code would apply from the
+/// configuration profile (`mdm`) and the merged files (`files`), by the
+/// source rules [`managed_model_pricing`] describes. Pure.
+fn managed_setting<'a>(mdm: Option<&'a serde_json::Value>, files: Option<&'a serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
     let sources: Vec<&serde_json::Map<String, serde_json::Value>> =
         [mdm, files].into_iter().flatten().filter_map(serde_json::Value::as_object).collect();
     let merge = sources
@@ -1029,16 +1108,84 @@ pub fn managed_model_pricing(mdm: Option<&serde_json::Value>, files: Option<&ser
         .find_map(|s| s.get("managedSourcesBehavior"))
         .and_then(serde_json::Value::as_str)
         == Some("merge");
-    let pricing = if merge {
-        sources.iter().find_map(|s| s.get("modelPricing"))
+    if merge {
+        sources.iter().find_map(|s| s.get(key))
     } else {
         sources
             .iter()
             .copied()
             .find(|s| s.keys().any(|k| !NON_POLICY_KEYS.contains(&k.as_str())))?
-            .get("modelPricing")
+            .get(key)
+    }
+}
+
+// ─── Managed effort (#1502) ─────────────────────────────────────────────
+//
+// An organization can lock Claude Code's effort level (`lockedEffortLevel`,
+// Claude Code 2.1.340+) or cap it (`maxEffortLevel`). A Claude Code stage
+// then runs at that level whatever its own `--effort` says, so the stage
+// records the level it really ran at: the estimate and the crew report key
+// on it. Only Claude Code reads these; API, Codex and Talk stages don't.
+
+/// The first Claude Code release that honours `lockedEffortLevel`.
+pub const LOCKED_EFFORT_FLOOR: &str = "2.1.340";
+
+/// The effort an organization set for Claude Code: a level every stage runs
+/// at (`locked`) and a level none runs above (`max`). A value that isn't one
+/// of Claude Code's levels is read as unset, as a mistyped key is.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedEffort {
+    pub locked: Option<crate::providers::Effort>,
+    pub max: Option<crate::providers::Effort>,
+}
+
+/// An effort's place in Claude Code's order, lowest first.
+fn effort_rank(e: crate::providers::Effort) -> u8 {
+    use crate::providers::Effort;
+    match e {
+        Effort::Least | Effort::Low => 0,
+        Effort::Medium => 1,
+        Effort::High => 2,
+        Effort::Xhigh => 3,
+        Effort::Max => 4,
+    }
+}
+
+impl ManagedEffort {
+    /// The effort a Claude Code stage asking for `effort` runs at on Claude
+    /// Code `cli_version` (`None`: unknown, read as current): the locked level
+    /// when set and the CLI honours it, else `effort` capped at `max`. A stage
+    /// with no effort keeps the CLI's own default under a cap.
+    pub fn effective(&self, effort: Option<crate::providers::Effort>, cli_version: Option<&str>) -> Option<crate::providers::Effort> {
+        let honours_lock = cli_version.is_none_or(|v| version_at_least(v, LOCKED_EFFORT_FLOOR));
+        if let Some(locked) = self.locked.filter(|_| honours_lock) {
+            return Some(locked);
+        }
+        match (effort, self.max) {
+            (Some(e), Some(m)) if effort_rank(e) > effort_rank(m) => Some(m),
+            _ => effort,
+        }
+    }
+}
+
+/// [`ManagedEffort`] from these sources, by the same rules as
+/// [`managed_model_pricing`], each key on its own. Pure.
+pub fn managed_effort(mdm: Option<&serde_json::Value>, files: Option<&serde_json::Value>) -> ManagedEffort {
+    let level = |key: &str| {
+        managed_setting(mdm, files, key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::providers::Effort::from_str)
     };
-    parse_model_pricing(pricing?)
+    ManagedEffort { locked: level("lockedEffortLevel"), max: level("maxEffortLevel") }
+}
+
+/// The managed effort on this Mac, read-only; both unset when no managed
+/// source Octopush can see sets one.
+pub fn read_managed_effort() -> ManagedEffort {
+    let mdm = read_managed_preferences(Path::new(MANAGED_PREFERENCES_PLIST));
+    let files = merge_managed_files(&read_managed_settings_files(Path::new(MANAGED_SETTINGS_DIR)));
+    managed_effort(mdm.as_ref(), files.as_ref())
 }
 
 /// The JSON documents in a managed settings directory, in the order Claude
@@ -2187,24 +2334,36 @@ mod tests {
         for (v, reason) in CODEX_RECOMMENDED_FIXES {
             assert!(!reason.trim().is_empty() && !reason.ends_with('.') && !reason.contains(';'), "{v}: one line, no full stop");
         }
-        // Below both: the sandbox fix is still named, then the spend limit.
+        // Below all three: the sandbox fix is still named, then the spend
+        // limit, then the read-only resume.
         assert_eq!(
             codex_update_notice("0.169.0").as_deref(),
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
-                 0.172.0 names which OpenAI spend limit stopped a stage"
+                 0.172.0 names which OpenAI spend limit stopped a stage; \
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
             )
         );
         for v in ["0.170.0", "0.171.3"] {
             assert_eq!(
                 codex_update_notice(v).as_deref(),
-                Some("Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage"),
+                Some(
+                    "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
+                     0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
+                ),
+                "{v}"
+            );
+        }
+        for v in ["0.172.0", "0.173.1"] {
+            assert_eq!(
+                codex_update_notice(v).as_deref(),
+                Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"),
                 "{v}"
             );
         }
         assert!(codex_update_notice("0.9.99").is_some());
-        assert_eq!(codex_update_notice("0.172.0"), None);
-        assert_eq!(codex_update_notice("0.173.1"), None);
+        assert_eq!(codex_update_notice("0.174.0"), None);
+        assert_eq!(codex_update_notice("0.175.2"), None);
         assert_eq!(codex_update_notice("1.0.0"), None);
         assert_eq!(codex_update_notice("version unknown"), None, "an unparseable version never warns");
         // Every missing fix, oldest first.
@@ -2250,6 +2409,7 @@ mod tests {
             ("2.1.333".to_string(), Any),
             ("2.1.335".to_string(), Any),
             ("2.1.337".to_string(), Any),
+            ("2.1.340".to_string(), Any),
         ];
         // Ascending: the table itself is kept oldest first.
         let keys: Vec<_> = CLAUDE_RECOMMENDED_FIXES.iter().map(|(v, _, _)| version_key(v)).collect();
@@ -2274,7 +2434,12 @@ mod tests {
         assert_eq!(missing("2.1.336"), all[7..].to_vec());
         let reasons = claude_recommended_fixes("2.1.336", CLAUDE_RECOMMENDED_FIXES);
         assert!(reasons[0].reason.contains("tests/eval"), "{reasons:?}");
-        assert_eq!(missing("2.1.337"), vec![]);
+        // #1504: a stopped and resumed crew stage missing messages.
+        assert_eq!(missing("2.1.337"), all[8..].to_vec());
+        assert_eq!(missing("2.1.339"), all[8..].to_vec());
+        let reasons = claude_recommended_fixes("2.1.339", CLAUDE_RECOMMENDED_FIXES);
+        assert!(reasons[0].reason.contains("stopped and resumed"), "{reasons:?}");
+        assert_eq!(missing("2.1.340"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
 
@@ -2288,6 +2453,7 @@ mod tests {
         assert!(fixes[5].reason.contains("slow git status"));
         assert!(fixes[6].reason.contains("running command's result"));
         assert!(fixes[7].reason.contains("worktree refusing commands"));
+        assert!(fixes[8].reason.contains("missing messages"));
         assert!(fixes.iter().all(|f| !f.reason.ends_with('.')), "{fixes:?}");
 
         // Oldest first whatever the table order; a row keeps its audience.

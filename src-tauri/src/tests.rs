@@ -4748,6 +4748,38 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn a_managed_effort_is_recorded_on_the_run_stage_and_keys_its_history() {
+        // #1502: an organization locked Claude Code at medium, so a stage
+        // set to max ran at medium. The run stage records medium, the
+        // estimate reads it under medium, and the template keeps max.
+        use crate::providers::Effort;
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25).unwrap();
+        db.conn_ref()
+            .execute("UPDATE pipeline_stages SET effort = 'max' WHERE pipeline_id = ?1", [&pid])
+            .unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let st = db.list_run_stages(&run).unwrap();
+        assert_eq!(st[0].effort, Some(Effort::Max));
+
+        let lock = crate::agent_adapter::ManagedEffort { locked: Some(Effort::Medium), max: None };
+        let ran = crate::orchestrator::managed_stage_effort(&st[0].substrate, &st[0].agent_model, st[0].effort, &lock, None);
+        db.set_run_stage_effort(&st[0].id, ran).unwrap();
+        db.complete_run_stage(&st[0].id, "done", 5_000, 500, 0, 0, 0.1, None).unwrap();
+        db.set_run_status(&run, "completed", true).unwrap();
+
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].effort, Some(Effort::Medium));
+        assert_eq!(db.stage_token_samples("implement", Some("medium"), 20).unwrap().len(), 1);
+        assert!(db.stage_token_samples("implement", Some("max"), 20).unwrap().is_empty());
+        assert_eq!(db.get_pipeline_stages(&pid).unwrap()[0].effort, Some(Effort::Max));
+        // Clearing goes back to no effort.
+        db.set_run_stage_effort(&st[0].id, None).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].effort, None);
+    }
+
+    #[test]
     fn migrate_clears_the_effort_codex_stages_never_got_once() {
         // #613: Codex CLI stages took no effort before, so a stored effort on
         // one that already ran is false history. The upgrade clears it ONCE,
@@ -6383,6 +6415,44 @@ mod orchestrator_tests {
     }
 
     #[test]
+    fn managed_effort_flattens_an_effort_only_escalation() {
+        // An organization's lock or cap (#1502) can leave the escalated level
+        // the same as the base: the retry would run identically, so no tier change.
+        use crate::agent_adapter::ManagedEffort;
+        use crate::orchestrator::escalation_changes_tier_managed as changes;
+        use crate::providers::Effort;
+        let lock = ManagedEffort { locked: Some(Effort::Medium), max: None };
+        let cap = ManagedEffort { locked: None, max: Some(Effort::High) };
+        // Lock at medium: low → max runs at medium both times.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("low"), None, Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &Default::default(), None), "unmanaged: a real bump");
+        assert!(!changes(&stage, false, &lock, None), "locked ⇒ same level");
+        // A Claude Code older than the lock's floor ignores it, so the bump is real.
+        assert!(changes(&stage, false, &lock, Some("2.1.339")));
+        // Cap at high: the base ran at high (`max` recorded as `high`), and an
+        // xhigh escalation is capped to high too.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("high"), None, Some("xhigh"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!changes(&stage, false, &cap, None), "capped ⇒ same level");
+        // A cap above the base still lets the escalation raise it.
+        let (db, run) = esc_run_on("cli", "claude-opus-5-5", Some("low"), None, Some("xhigh"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &cap, None), "low → high under the cap");
+        // A model escalation under a lock still escalates.
+        let (db, run) = esc_run_on("cli", "claude-haiku-5-5", Some("low"), Some("claude-opus-5-5"), Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "model swap under a lock");
+        // API and Codex stages don't read the managed effort.
+        let (db, run) = esc_run(Some("low"), None, Some("max"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "API keeps its own effort");
+        let (db, run) = esc_run_on("cli", "gpt-5.5", Some("low"), None, Some("high"));
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(changes(&stage, false, &lock, None), "Codex keeps its own effort");
+    }
+
+    #[test]
     fn try_escalate_refuses_when_escalate_model_equals_base() {
         // escalate_model identical to the base ⇒ the retry would be identical.
         let (db, run) = esc_run(None, Some("base-m"), None);
@@ -6885,6 +6955,78 @@ mod orchestrator_tests {
             let log = db.lock().list_stage_log(&stage.id).unwrap();
             assert_eq!(log.iter().filter(|e| e.contains(USAGE_UNREPORTED)).count(), generic_lines, "{log:?}");
         }
+    }
+
+    /// A Claude stage that finished with exit 0 while Claude Code warned on
+    /// stderr that it couldn't save the transcript (2.1.340+, #1504).
+    struct TranscriptNotSavedRunner;
+    #[async_trait::async_trait]
+    impl AgentRunner for TranscriptNotSavedRunner {
+        async fn run(
+            &self,
+            _stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            crate::orchestrator::cli_runner::parse_cli_result(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"Implemented the feature.",
+                    "session_id":"sess-unsaved","total_cost_usd":0.2,"usage":{"input_tokens":30,"output_tokens":9}}"#,
+                true,
+                ArtifactKind::Diff,
+                "Warning: could not save transcript: EACCES: permission denied",
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn a_done_stage_whose_transcript_wasnt_saved_keeps_no_session_and_says_why() {
+        use crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE;
+        let (db, run) = esc_run(None, None, None);
+        // A session an earlier attempt left must not be resumed either.
+        let first = db.lock().list_run_stages(&run).unwrap().remove(0);
+        db.lock().set_stage_session(&first.id, Some("sess-stale")).unwrap();
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(TranscriptNotSavedRunner));
+        orch.run_to_pause(&run).await.unwrap();
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "done", "the work finished");
+        assert_eq!(stage.session_id, None, "a loop-back starts fresh instead of a --resume that fails");
+        assert!((stage.cost_usd - 0.2).abs() < 1e-9, "the spend stays on the meter");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert_eq!(log.iter().filter(|e| e.contains(TRANSCRIPT_NOT_SAVED_LINE)).count(), 1, "{log:?}");
+    }
+
+    /// The same unsaved transcript, but a later pass (a plan limit) failed
+    /// the stage after the session was dropped.
+    struct TranscriptNotSavedThenFailedRunner;
+    #[async_trait::async_trait]
+    impl AgentRunner for TranscriptNotSavedThenFailedRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            input: &StageInput,
+            ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            let mut outcome = TranscriptNotSavedRunner.run(stage, input, ctx).await?;
+            assert!(outcome.cli.transcript_not_saved);
+            outcome.status = StageStatus::Failed;
+            outcome.error = Some("You've hit your plan's usage limit.".into());
+            Ok(outcome)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_stage_whose_transcript_wasnt_saved_doesnt_promise_a_fresh_loop_back() {
+        use crate::orchestrator::cli_runner::TRANSCRIPT_NOT_SAVED_LINE;
+        let (db, run) = esc_run(None, None, None);
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch =
+            Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(TranscriptNotSavedThenFailedRunner));
+        orch.run_to_pause(&run).await.unwrap();
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_ne!(stage.status, "done");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(!log.iter().any(|e| e.contains(TRANSCRIPT_NOT_SAVED_LINE)), "{log:?}");
     }
 
     /// A Claude stage that ended on a hook-deferred tool call (Claude Code ≥
@@ -9824,6 +9966,35 @@ mod orchestrator_tests {
         db.lock().insert_routine("r-api", &routine_input(&api, "interval", "3600"), Some(past), true).unwrap();
         let outcome = orch.run_routine_now("r-api").await.unwrap();
         assert!(!matches!(outcome, FireOutcome::Skipped(SkipReason::PlanLimit { .. })), "{outcome:?}");
+    }
+
+    /// #1501: an expired Claude sign-in holds only crews that run Claude Code,
+    /// and the routine's history says why.
+    #[tokio::test]
+    async fn a_sign_in_stop_never_holds_a_crew_without_claude_code() {
+        use crate::routines::{runs_claude_code, FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        crate::claude_login::mark_stopped(&db.lock(), chrono::Utc::now().timestamp()).unwrap();
+        let api = db.lock().insert_pipeline("RApi", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&api, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-api", &routine_input(&api, "interval", "3600"), Some(past), true).unwrap();
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            sink.clone(),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+        let outcome = orch.run_routine_now("r-api").await.unwrap();
+        assert!(!matches!(outcome, FireOutcome::Skipped(SkipReason::SignInExpired)), "{outcome:?}");
+        assert!(crate::claude_login::stopped(&db.lock()).unwrap().is_some(), "no check ran, so the stop stands");
+
+        let crew = |sub: &str, model: &str| vec![(sub.to_string(), model.to_string())];
+        assert!(runs_claude_code(&crew("cli", "claude-sonnet-5")));
+        assert!(!runs_claude_code(&crew("api", "claude-sonnet-5")));
+        assert!(!runs_claude_code(&crew("cli", "gpt-5-codex")));
+        assert_eq!(SkipReason::SignInExpired.token(), "sign_in_expired");
+        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude /login");
     }
 
     #[test]
@@ -13458,6 +13629,7 @@ wait
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
+            retry_watchdog: false,
         };
         let end = tokio::time::timeout(
             Duration::from_secs(10),
@@ -16043,6 +16215,7 @@ mod live_tests {
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
+            retry_watchdog: false,
         };
         // Read a stream to EOF the way the runner does, keyed by message id.
         let read = |events: &[serde_json::Value]| {
@@ -24153,7 +24326,8 @@ mod crew_tests {
 #[cfg(test)]
 mod cli_command_idle_tests {
     use crate::orchestrator::cli_runner::{
-        command_idle_window, idle_timeout_message, long_command_notice, read_stream, retry_idle_window, CliDialect,
+        command_idle_window, idle_timeout_message, long_command_notice, read_stream, retry_idle_window,
+        retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message, stage_retry_watchdog, CliDialect,
         IdleStall, OpenTool, OpenTools, ReadEnd, ReadLimits,
     };
     use serde_json::{json, Value};
@@ -24165,6 +24339,7 @@ mod cli_command_idle_tests {
         command_idle: Duration::from_millis(1500),
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
+        retry_watchdog: false,
     };
 
     fn tool_use(id: &str, name: &str, command: &str) -> Value {
@@ -24346,15 +24521,137 @@ mod cli_command_idle_tests {
 
     #[test]
     fn the_retry_window_is_the_delay_plus_the_plain_window() {
-        let idle = ReadLimits::STAGE.idle;
+        let stage = ReadLimits::STAGE;
+        let idle = stage.idle;
         // `CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS` at its 2.1.323 maximum.
-        assert_eq!(retry_idle_window(idle, Duration::from_millis(300_000)), Duration::from_secs(600));
-        assert_eq!(retry_idle_window(idle, Duration::ZERO), idle);
-        // Longer waits (a 429 Retry-After, CLAUDE_CODE_RETRY_WATCHDOG) are
-        // capped at the 300s overload ceiling: about 10 minutes at most.
-        assert_eq!(retry_idle_window(idle, Duration::from_secs(301)), Duration::from_secs(600));
-        assert_eq!(retry_idle_window(idle, Duration::from_secs(3_600)), Duration::from_secs(600));
-        assert_eq!(retry_idle_window(idle, Duration::MAX), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::from_millis(300_000)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::ZERO), idle);
+        // Longer waits (a 429 Retry-After) are capped at the 300s overload
+        // ceiling without CLAUDE_CODE_RETRY_WATCHDOG: about 10 minutes at most.
+        assert_eq!(retry_idle_window(&stage, Duration::from_secs(301)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::from_secs(1_500)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::from_secs(3_600)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::MAX), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn under_the_retry_watchdog_the_retry_window_reaches_the_hard_cap() {
+        let watchdog = ReadLimits::for_stage(None, true);
+        assert!(watchdog.retry_watchdog);
+        assert!(!ReadLimits::for_stage(None, false).retry_watchdog);
+        assert_eq!(watchdog.cap, Duration::from_secs(3_600), "the stage's hard cap");
+        let idle = watchdog.idle;
+        // Short delays read the same either way.
+        assert_eq!(retry_idle_window(&watchdog, Duration::ZERO), idle);
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(300)), Duration::from_secs(600));
+        // A 25-minute wait is honoured, not cut to 5.
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(1_500)), Duration::from_secs(1_500) + idle);
+        // A delay above the hard cap stops at it; the cap itself ends the stage.
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(3_600)), watchdog.cap + idle);
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(7_200)), watchdog.cap + idle);
+        assert_eq!(retry_idle_window(&watchdog, Duration::MAX), watchdog.cap + idle);
+    }
+
+    #[tokio::test]
+    async fn under_the_retry_watchdog_a_retry_delay_past_the_cap_ends_at_the_cap() {
+        let limits = ReadLimits { cap: Duration::from_millis(600), retry_watchdog: true, ..LIMITS };
+        let (rx, task) = stdout(vec![Some(api_retry(3_600_000, "overloaded"))], Duration::ZERO, false);
+        let end = tokio::time::timeout(Duration::from_secs(10), read_stream(rx, CliDialect::Claude, limits, |_| {}, |_| {}))
+            .await
+            .expect("read_stream never ended");
+        task.abort();
+        assert!(matches!(end, ReadEnd::AbsCap(None, _)), "got {end:?}");
+    }
+
+    #[test]
+    fn a_long_wait_under_the_retry_watchdog_is_journaled_as_it_starts() {
+        let watchdog = ReadLimits::for_stage(None, true);
+        assert_eq!(
+            retry_watchdog_notice(&api_retry(1_500_000, "overloaded"), &watchdog).as_deref(),
+            Some("waiting 25 min for the API, as CLAUDE_CODE_RETRY_WATCHDOG asks")
+        );
+        // Past the hard cap, the line names the cap.
+        assert_eq!(
+            retry_watchdog_notice(&api_retry(7_200_000, "overloaded"), &watchdog).as_deref(),
+            Some("waiting 60 min for the API, as CLAUDE_CODE_RETRY_WATCHDOG asks")
+        );
+        // A wait the plain window covers, any other line, or no watchdog: nothing.
+        assert_eq!(retry_watchdog_notice(&api_retry(300_000, "overloaded"), &watchdog), None);
+        assert_eq!(retry_watchdog_notice(&result(), &watchdog), None);
+        assert_eq!(retry_watchdog_notice(&api_retry(1_500_000, "overloaded"), &ReadLimits::STAGE), None);
+    }
+
+    #[test]
+    fn a_stall_under_the_retry_watchdog_says_claude_code_was_waiting_out_an_outage() {
+        let stall = IdleStall {
+            tool: None,
+            window: Duration::from_secs(1_800),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        let watchdog = ReadLimits::for_stage(None, true);
+        assert_eq!(
+            retry_watchdog_timeout_message(&stall, &watchdog).as_deref(),
+            Some("timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes")
+        );
+        assert_eq!(retry_watchdog_timeout_message(&stall, &ReadLimits::STAGE), None, "without the variable");
+        let no_retry = IdleStall { after_retry: None, ..stall.clone() };
+        assert_eq!(retry_watchdog_timeout_message(&no_retry, &watchdog), None);
+        let bash = OpenTool { id: "a".into(), name: "Bash".into(), command: Some("npm test".into()) };
+        assert_eq!(retry_watchdog_timeout_message(&IdleStall { tool: Some(bash), ..stall }, &watchdog), None);
+    }
+
+    #[test]
+    fn a_short_retry_under_the_retry_watchdog_keeps_the_plain_retry_message() {
+        // A 10s retry under the watchdog gets the plain window: the variable
+        // lengthened nothing, so the stall reads as any stall after a retry.
+        let watchdog = ReadLimits::for_stage(None, true);
+        let stall = IdleStall {
+            tool: None,
+            window: retry_idle_window(&watchdog, Duration::from_secs(10)),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        assert_eq!(retry_watchdog_timeout_message(&stall, &watchdog), None);
+        assert_eq!(
+            idle_timeout_message(&stall, None),
+            "timed out — no output for 6 minutes after an API retry (overloaded)"
+        );
+        // Up to the 300s a retry gets without the variable: still plain.
+        let at_plain_ceiling = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(300)), ..stall.clone() };
+        assert_eq!(retry_watchdog_timeout_message(&at_plain_ceiling, &watchdog), None);
+        // Past it, the wait is the watchdog's doing.
+        let lengthened = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(301)), ..stall };
+        assert!(retry_watchdog_timeout_message(&lengthened, &watchdog).is_some());
+    }
+
+    #[test]
+    fn the_retry_watchdog_is_read_from_the_env_and_settings_env_blocks() {
+        let env = |v: Value| json!({ "env": { "CLAUDE_CODE_RETRY_WATCHDOG": v } });
+        assert!(!retry_watchdog_on(None, &[]));
+        assert!(retry_watchdog_on(Some("1"), &[]));
+        assert!(retry_watchdog_on(Some("true"), &[json!({"env": {"OTHER": "1"}}), json!({})]));
+        assert!(!retry_watchdog_on(Some("0"), &[]));
+        assert!(!retry_watchdog_on(Some("  "), &[]));
+        assert!(retry_watchdog_on(None, &[env(json!("1"))]));
+        assert!(retry_watchdog_on(None, &[env(json!(true))]));
+        assert!(retry_watchdog_on(None, &[env(json!(1))]));
+        assert!(!retry_watchdog_on(None, &[env(json!(false))]));
+        // The highest-precedence document that names it decides, over the env.
+        assert!(!retry_watchdog_on(Some("1"), &[env(json!("0")), env(json!("1"))]));
+        assert!(retry_watchdog_on(Some("0"), &[json!({}), env(json!("on"))]));
+    }
+
+    #[test]
+    fn a_stage_reads_the_retry_watchdog_from_its_worktree_settings() {
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"env": {"CLAUDE_CODE_RETRY_WATCHDOG": "1"}}"#).unwrap();
+        assert!(stage_retry_watchdog(ws.path()));
+        // The local file ranks above the shared one.
+        std::fs::write(claude.join("settings.local.json"), r#"{"env": {"CLAUDE_CODE_RETRY_WATCHDOG": "0"}}"#).unwrap();
+        assert!(!stage_retry_watchdog(ws.path()));
     }
 
     #[test]
@@ -24412,8 +24709,8 @@ mod cli_command_idle_tests {
         assert_eq!(command_idle_window(Some(" 1200000 ")), Duration::from_secs(1260));
         assert_eq!(command_idle_window(Some("junk")), Duration::from_secs(660));
         assert_eq!(command_idle_window(Some("0")), Duration::from_secs(660));
-        assert_eq!(ReadLimits::for_stage(Some("900000")).command_idle, Duration::from_secs(960));
-        assert_eq!(ReadLimits::for_stage(None).cap, ReadLimits::STAGE.cap);
+        assert_eq!(ReadLimits::for_stage(Some("900000"), false).command_idle, Duration::from_secs(960));
+        assert_eq!(ReadLimits::for_stage(None, false).cap, ReadLimits::STAGE.cap);
     }
 
     #[test]
@@ -25412,7 +25709,7 @@ mod secret_guard_tests {
         assert!(!starts_like_zip_within(&git, "server.key", id("server.key"), 1 << 20));
         // No blob in git: the worktree file's first bytes.
         std::fs::write(dir.path().join("New.key"), &keynote).unwrap();
-        assert!(starts_like_zip_within(&git, "New.key", git2::Oid::zero(), 16));
+        assert!(starts_like_zip_within(&git, "New.key", git2::Oid::ZERO_SHA1, 16));
     }
 
     #[test]
@@ -32972,7 +33269,7 @@ mod skills_containment_tests {
     }
 
     fn named(name: &str, body: String) -> Skill {
-        Skill { name: name.into(), description: String::new(), body, allowed_tools: None, source: "project".into() }
+        Skill { name: name.into(), description: String::new(), body, allowed_tools: None, source: "project".into(), cli_note: None }
     }
 
     /// The skill bodies one turn carries share a cap: what fits goes whole,
@@ -34715,11 +35012,49 @@ mod run_provenance_facts_tests {
         assert!(!crate::git_ops::head_commit_made_since(dir.path(), "not a sha", 0));
         git(dir.path(), &["checkout", "-q", "--detach", first.as_str()], None);
         assert_eq!(crate::git_ops::head_branch(dir.path()), None);
-        // A checkout to an existing commit is a move, not a commit.
-        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
+        // A checkout to an existing commit is a move, not a commit: inside
+        // the window it is the only entry for `first`. With `since = 0` the
+        // setup's own commit of `first` counts (#1524).
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, now - 5));
+        assert!(crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(crate::git_ops::head_branch(empty.path()), None);
         assert!(!crate::git_ops::head_commit_made_since(empty.path(), &first, 0));
+    }
+
+    /// A free local model in the catalog prices equal to `ModelPrices::FREE`
+    /// on every column, the 1-hour write included, a `claude-` id too, so
+    /// the provenance export names it as free, not unpriced (#1524).
+    #[test]
+    fn a_free_local_model_prices_exactly_free() {
+        use crate::connection::{compatible_plan, compatible_provider, named_model};
+        use crate::provider_router::{builtin_providers, ProviderRouter};
+        use crate::token_engine::{prices_in, ModelPrices};
+        let plan = compatible_plan("http://localhost:1234/v1", false, "llama-on-mac", &[]).unwrap();
+        let mut local = compatible_provider(&plan);
+        local.models.push(named_model("claude-on-mac", true));
+        let name = local.name.clone();
+        let mut map = builtin_providers();
+        map.insert(name.clone(), local);
+        let router = ProviderRouter::from_map(map);
+        for model in ["llama-on-mac".to_string(), "claude-on-mac".to_string(), format!("{name}/not-listed")] {
+            assert_eq!(prices_in(Some(&router), &model), Some(ModelPrices::FREE), "{model}");
+        }
+    }
+
+    /// A reset or a new branch onto the commit a stage just made is newer in
+    /// the reflog than the commit, but doesn't hide that it was made (#1524).
+    #[test]
+    fn a_move_onto_a_made_commit_does_not_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, second) = repo_with_history(dir.path());
+        git(dir.path(), &["reset", "-q", "--hard", "HEAD"], None);
+        git(dir.path(), &["checkout", "-q", "-b", "feat/other"], None);
+        assert_eq!(crate::git_ops::head_sha(dir.path()).unwrap(), second);
+        assert!(crate::git_ops::head_commit_made_since(dir.path(), &second, 0));
+        // The moves are recent, but the commit was made before `since`.
+        let now = chrono::Utc::now().timestamp();
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &second, now - 5));
     }
 
     /// What each kind of HEAD reflog entry says about the commit it moved to.
@@ -34739,6 +35074,9 @@ mod run_provenance_facts_tests {
             "pull --rebase (pick): add a feature",
             "merge feat/x: Merge made by the 'ort' strategy.",
             "pull: Merge made by the 'ort' strategy.",
+            // The apply backend replays a step under its subject.
+            "rebase: add a feature",
+            "rebase (pick): checkout the docs",
         ] {
             assert_eq!(reflog_made(made), Some(true), "{made}");
         }
@@ -34754,7 +35092,17 @@ mod run_provenance_facts_tests {
         ] {
             assert_eq!(reflog_made(moved), Some(false), "{moved}");
         }
-        for bookkeeping in ["rebase (start): checkout main", "rebase (finish): returning to refs/heads/feat/x", "pull --rebase (finish): returning to refs/heads/x"] {
+        for bookkeeping in [
+            "rebase (start): checkout main",
+            "rebase (finish): returning to refs/heads/feat/x",
+            "pull --rebase (finish): returning to refs/heads/x",
+            // Older git and the apply backend, without the markers.
+            "rebase: checkout main",
+            "rebase -i: checkout main",
+            "rebase finished: returning to refs/heads/feat/x",
+            "rebase -i finished: returning to refs/heads/feat/x",
+            "rebase finished: refs/heads/feat/x onto 1a2b3c",
+        ] {
             assert_eq!(reflog_made(bookkeeping), None, "{bookkeeping}");
         }
     }

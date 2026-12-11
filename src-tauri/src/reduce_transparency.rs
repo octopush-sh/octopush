@@ -83,13 +83,15 @@ mod macos {
         let handle = app.clone();
         let block = RcBlock::new(move |_note: NonNull<NSNotification>| super::record(&handle, read()));
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
-        // SAFETY: the name is AppKit's own constant, a valid NSString for the
-        // life of the process. No `object` filter is passed. A `None` queue
-        // runs the block on the thread that posts the notification: AppKit
-        // posts this one on the main thread, and the block only reads a
-        // property and calls `emit`, which is thread-safe. The block owns
-        // what it captures (an `AppHandle`), so it is `'static`, and the
-        // center copies it.
+        // SAFETY: the binding asks that `obj` be of the right type, that
+        // `queue` meet its own requirements, and that the block be sendable.
+        // `obj` and `queue` are `None`, so the first two have nothing to
+        // check. The block is sendable: it captures only an `AppHandle`,
+        // which is `Send + Sync`, and on whatever thread it runs it only
+        // reads an `NSWorkspace` property, swaps an atomic and calls `emit`.
+        // The name is AppKit's own constant, a valid NSString for the life
+        // of the process. The block owns what it captures, so it is
+        // `'static`, and the center copies it.
         let observer = unsafe {
             center.addObserverForName_object_queue_usingBlock(
                 Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),

@@ -1,8 +1,9 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { SWITCHER_EMPTY, SWITCHER_META, SWITCHER_NAME, SWITCHER_NEW, SwitcherFrame, switcherRowClass } from "./SwitcherFrame";
 import { RUN_PANES, useTerminalsStore } from "../../stores/terminalsStore";
-import { besideReplaces, slotName, useTerminalLayoutStore } from "../../stores/terminalLayoutStore";
+import { besideReplaces, paneLayoutOf, useTerminalLayoutStore } from "../../stores/terminalLayoutStore";
+import { PaneRows, paneNote } from "./PaneRows";
 import { iconForSessionRole } from "../../lib/roleIcons";
 import { ROLE_WORD } from "../../lib/sessionRole";
 import { tourId } from "../../lib/tour/ids";
@@ -72,8 +73,10 @@ interface Props {
  * ⌥⏎ opens the selected session beside instead of switching to it.
  *
  * In pairing mode (⌘D, Open beside) it leaves out the sessions already on
- * screen, and a pick goes beside the panes — or, with no room left, replaces
- * the focused pane's session, which its header line says.
+ * screen, and a pick goes beside the panes. With no room left (four panes,
+ * no empty seat), a beside pick (⏎ there, ⌥⏎ here) goes to a second step
+ * that lists the panes as Show in pane… does (`PaneRows`), the focused one
+ * preselected so ⏎⏎ stays quick; ⌫ goes back to the sessions.
  *
  * Design records: docs/superpowers/plans/2026-08-15-run-terminal-navigation-design.md,
  * docs/superpowers/specs/2026-11-03-run-session-pair-design.md
@@ -92,19 +95,20 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
   const createInTalkSeat = useTerminalsStore((s) => s.createInTalkSeat);
   const openBeside = useTerminalsStore((s) => s.openBeside);
   const deleteTerminal = useTerminalsStore((s) => s.deleteTerminal);
+  const showInPane = useTerminalsStore((s) => s.showInPane);
   const layout = useTerminalLayoutStore((s) => s.runByWs[workspaceId]);
   const split = useTerminalLayoutStore((s) => s.splitByWs[workspaceId]);
+  const orientation = split ?? (layout?.orientation === "stacked" ? "stacked" : "side");
   // With no room left, a beside pick (⏎ when pairing, ⌥⏎ when switching)
-  // replaces the focused pane's session: the header and the hint name that
-  // pane and its session, so the replacement is never a guess (it may be
-  // hidden behind a session shown on its own).
+  // replaces a pane's session: it goes to a second step that lists the panes,
+  // so the pane is always named by the user, never implied (it may be hidden
+  // behind a session shown on its own).
   const replaces = !talk && !!layout && besideReplaces(layout, RUN_PANES);
   const full = replaces;
-  const replacedWhere = replaces && layout
-    ? slotName(layout.slots.length, split ?? (layout.orientation === "stacked" ? "stacked" : "side"), layout.focused)
-    : null;
-  const replacedId = replaces && layout ? layout.slots[layout.focused] : null;
-  const replacedLabel = allTerminals.find((t) => t.id === replacedId)?.label ?? null;
+  // The second step: the session picked, and the pane the keyboard is on.
+  const [placing, setPlacing] = useState<{ id: string; label: string } | null>(null);
+  const [paneSel, setPaneSel] = useState(0);
+  const labelOf = (id: string) => allTerminals.find((t) => t.id === id)?.label ?? "";
   // A new session never lands in the focused pane from here (spec): when Run
   // is full, pairing mode drops the "Open a new session beside" row.
   const showNew = !(pairing && full);
@@ -176,12 +180,56 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
     }
     const row = matches[index];
     if (!row) return;
+    if (beside && replaces && layout && !layout.slots.includes(row.t.id)) {
+      // No room left: ask which pane, the focused one preselected (⏎⏎). A
+      // session already in a pane is only focused there (`openBeside`).
+      setPlacing({ id: row.t.id, label: row.t.label });
+      setPaneSel(layout.focused);
+      return;
+    }
     if (beside) openBeside(workspaceId, row.t.id);
     else setActive(workspaceId, row.t.id);
     onClose();
   };
 
+  /** The second step's pick: the session takes that pane; the one there
+   *  keeps running, off the grid. */
+  const place = (slot: number) => {
+    if (!placing) return;
+    showInPane(workspaceId, placing.id, slot);
+    onClose();
+  };
+
+  const paneCount = layout?.slots.length ?? 0;
+
+  // A click on a row moves the keyboard off the input, and that row goes
+  // with the step: give the keyboard back to the input, where the keys are.
+  useEffect(() => {
+    inputRef.current?.focus({ preventScroll: true });
+  }, [placing]);
+
+  const onPaneKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setPaneSel((s) => Math.min(paneCount - 1, s + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setPaneSel((s) => Math.max(0, s - 1));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      place(paneSel);
+    } else if (e.key === "Backspace") {
+      // Back to the sessions, the query and selection as they were.
+      e.preventDefault();
+      setPlacing(null);
+    }
+  };
+
   const onKeyDown = (e: React.KeyboardEvent) => {
+    if (placing) {
+      onPaneKeyDown(e);
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setSel((s) => Math.min(maxSel, s + 1));
@@ -211,47 +259,70 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
       ariaLabel={pairing ? "Open a session beside" : "Switch session"}
       glyph={pairing ? "⌘D" : "⌘⌥K"}
       inputRef={inputRef}
-      query={query}
+      // The second step keeps the query for the way back, and can't edit it.
+      query={placing ? "" : query}
+      readOnly={!!placing}
       onQuery={(value) => {
         setQuery(value);
         setSel(0);
       }}
       onKeyDown={onKeyDown}
-      placeholder={pairing ? "Which session sits beside this one?" : "Find a session…"}
-      inputLabel={pairing ? "Which session sits beside this one?" : "Find a session"}
+      placeholder={
+        placing ? `Which pane does ${placing.label} take?` : pairing ? "Which session sits beside this one?" : "Find a session…"
+      }
+      inputLabel={
+        placing ? `Which pane does ${placing.label} take?` : pairing ? "Which session sits beside this one?" : "Find a session"
+      }
       inputTestId="session-switcher-input"
       inputTour={pairing && !talk ? tourId("run-pair-input") : undefined}
       banner={
-        pairing &&
-        replaces && (
+        (placing || (pairing && replaces)) && (
           <div
+            key={placing ? "pane" : "session"}
             data-testid="session-switcher-replaces"
             className="octo-fade-in border-b border-octo-hairline-soft px-4 py-2 text-[12px] text-octo-sage"
           >
-            {replacedLabel && replacedWhere
-              ? `Replaces ${replacedLabel} in the ${replacedWhere} pane`
-              : "Replaces the session in the focused pane"}
+            {placing ? paneNote(placing.label) : "Four panes are full: you pick the pane next."}
           </div>
         )
       }
-      listLabel="Open sessions"
+      listLabel={placing ? "Panes" : "Open sessions"}
       hints={
-        <>
-          <span>↑↓ · Move</span>
-          {pairing ? (
-            <span>⏎ · {replaces ? (replacedWhere ? `Replace ${replacedWhere}` : "Replace") : "Beside"}</span>
-          ) : (
-            <>
-              <span>⏎ · Switch</span>
-              <span data-testid="session-switcher-alt-hint">
-                ⌥⏎ · {replaces ? (replacedWhere ? `Replace ${replacedWhere}` : "Replace") : "Beside"}
-              </span>
-            </>
-          )}
-          <span>⌫ · Close</span>
-        </>
+        placing ? (
+          <>
+            <span>↑↓ · Move</span>
+            <span>⏎ · Show here</span>
+            <span>⌫ · Back</span>
+          </>
+        ) : (
+          <>
+            <span>↑↓ · Move</span>
+            {pairing ? (
+              <span>⏎ · {replaces ? "Pick a pane" : "Beside"}</span>
+            ) : (
+              <>
+                <span>⏎ · Switch</span>
+                <span data-testid="session-switcher-alt-hint">⌥⏎ · {replaces ? "Pick a pane" : "Beside"}</span>
+              </>
+            )}
+            <span>⌫ · Close</span>
+          </>
+        )
       }
     >
+      {placing && layout ? (
+        <PaneRows
+          sessionLabel={placing.label}
+          slots={layout.slots}
+          layout={paneLayoutOf(layout.slots.length, orientation)}
+          orientation={orientation}
+          labelOf={labelOf}
+          onPick={place}
+          selected={Math.max(0, Math.min(paneSel, paneCount - 1))}
+          onSelect={setPaneSel}
+        />
+      ) : (
+        <>
           {matches.length === 0 && query.trim() !== "" && (
             <div className={SWITCHER_EMPTY}>
               No session matches that.
@@ -347,6 +418,8 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
             </span>
           </button>
           )}
+        </>
+      )}
     </SwitcherFrame>
   );
 

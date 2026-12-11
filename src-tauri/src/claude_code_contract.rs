@@ -15,12 +15,13 @@
 //! | `claude -p --output-format stream-json --verbose` (+ `--resume`) | `orchestrator::cli_runner`, `orchestrator::live` |
 //! | transcript JSONL (`~/.claude/projects/<cwd>/<session>.jsonl`) | `transcripts` |
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
-//! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`) | `skills`, `skills::agents` |
+//! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
+//! | managed settings `lockedEffortLevel`, `maxEffortLevel` (same sources) | `agent_adapter::managed_effort`, `orchestrator::managed_stage_effort` |
 //! | OpenTelemetry logs export, OTLP/HTTP JSON (`claude_code.api_request`) | `otel_receiver::parse_logs` |
 
 use serde_json::Value;
@@ -992,7 +993,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -1819,6 +1820,7 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     command_idle: std::time::Duration::from_secs(20),
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
+    retry_watchdog: false,
 };
 
 /// Feed `stream` to the production read loop, bounded so a regression that
@@ -2685,6 +2687,192 @@ fn a_window_allowed_again_clears_the_wall_and_other_failures_keep_their_cause() 
     }
 }
 
+// ─── An expired Team/Enterprise sign-in → sign-in park (#1501) ────────────
+
+const SIGN_IN_REL: &str = "stream-json/sign-in-expired.jsonl";
+
+#[test]
+fn an_expired_sign_in_halts_the_stage_for_the_director_and_keeps_its_session() {
+    use crate::orchestrator::cli_runner::{
+        apply_plan_limit, apply_sign_in_expired, is_compaction_thrash, is_plan_limit, is_sign_in_expired,
+        AUTH_FAILED_ERROR, SIGN_IN_EXPIRED_LINE,
+    };
+    // Synthetic (see the 2.1.340 README): Claude Code 2.1.340 stops a stage
+    // whose Team or Enterprise login expired instead of going on on Console.
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(SIGN_IN_REL);
+    let events = rec.jsonl(SIGN_IN_REL);
+    let init = events.iter().find(|e| e["subtype"] == "init").unwrap();
+    assert_eq!(cli_auth_from_init(init), Some(CliAuth::Subscription), "[{fx}]");
+    let notice = events.iter().find(|e| e["error"] == AUTH_FAILED_ERROR).expect("the CLI's sign-in notice");
+    assert_eq!(notice["message"]["model"], "<synthetic>", "[{fx}]");
+
+    let watch = plan_watch(&events);
+    assert_eq!(watch.limit(), None, "[{fx}] not a plan wall");
+    let r = result_event(&fx, &events).to_string();
+    let parsed = parse_cli_result(&r, false, ArtifactKind::Diff, "").unwrap();
+    let out = apply_sign_in_expired(apply_plan_limit(parsed, &watch), &watch);
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
+    let err = out.error.as_deref().unwrap();
+    assert!(is_sign_in_expired(err) && !is_plan_limit(err) && !is_compaction_thrash(err), "[{fx}] {err}");
+    assert_eq!(err.lines().next(), Some(SIGN_IN_EXPIRED_LINE), "[{fx}] {err}");
+    assert!(err.contains("OAuth token has expired"), "[{fx}] the CLI's own words follow: {err}");
+    assert_eq!(out.session_id.as_deref(), Some("aaaaaaaa-0000-4000-8000-000000001501"), "[{fx}] session kept for Resume");
+    assert!((out.cost_usd - 0.0061).abs() < 1e-9, "[{fx}] spend kept");
+    assert!(!crate::fleet_status::is_transient_halt(Some(err)), "[{fx}] Resume alone doesn't fix it");
+    // Applied twice (or after another pass), it stays one halt.
+    let again = apply_sign_in_expired(out.clone(), &watch);
+    assert_eq!(again.error, out.error);
+
+    // A success-shaped result whose reply is the notice is the same stop.
+    let mut ok = result_event(&fx, &events).clone();
+    ok["is_error"] = Value::Bool(false);
+    let parsed = parse_cli_result(&ok.to_string(), true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(parsed.status, StageStatus::Done);
+    let out = apply_sign_in_expired(parsed, &watch);
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}] success-shaped stop");
+    assert!(out.artifact.text.is_empty(), "[{fx}] the notice is not an artifact");
+
+    // The words alone (no notice, as on stderr) are enough for a failure.
+    let quiet: Vec<Value> = events.iter().filter(|e| e["error"] != AUTH_FAILED_ERROR).cloned().collect();
+    let watch = plan_watch(&quiet);
+    let parsed = parse_cli_result(&r, false, ArtifactKind::Diff, "").unwrap();
+    assert!(is_sign_in_expired(apply_sign_in_expired(parsed, &watch).error.as_deref().unwrap()), "[{fx}]");
+}
+
+#[test]
+fn an_expired_sign_in_is_never_read_into_an_api_key_session_or_finished_work() {
+    use crate::orchestrator::cli_runner::{apply_sign_in_expired, is_budget_stop, is_sign_in_expired, BUDGET_STOP_SUBTYPE};
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(SIGN_IN_REL);
+    let events = rec.jsonl(SIGN_IN_REL);
+    let r = result_event(&fx, &events).clone();
+
+    // An API-key session's stream never reaches the watch (`run_attempt`
+    // feeds it only past a non-API-key init): a revoked key isn't a sign-in.
+    let unfed = crate::orchestrator::cli_runner::PlanLimitWatch::default();
+    let parsed = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, "").unwrap();
+    assert!(!is_sign_in_expired(apply_sign_in_expired(parsed, &unfed).error.as_deref().unwrap()), "[{fx}]");
+
+    // Finished work that only talks about logins stays finished work.
+    let watch = plan_watch(&events[..2]);
+    let mut done = r.clone();
+    done["is_error"] = Value::Bool(false);
+    done["result"] = Value::from("Fixed the bug where a login expired silently; users now see Please run /login.");
+    let parsed = parse_cli_result(&done.to_string(), true, ArtifactKind::Note, "").unwrap();
+    let out = apply_sign_in_expired(parsed, &watch);
+    assert_eq!(out.status, StageStatus::Done, "[{fx}] no notice, no stop");
+
+    // A budget stop keeps its own cause, notice or not.
+    let watch = plan_watch(&events);
+    let mut budget = r.clone();
+    budget["subtype"] = Value::from(BUDGET_STOP_SUBTYPE);
+    let parsed = parse_cli_result(&budget.to_string(), true, ArtifactKind::Note, "").unwrap();
+    let err = apply_sign_in_expired(parsed, &watch).error.unwrap();
+    assert!(is_budget_stop(&err) && !is_sign_in_expired(&err), "[{fx}] {err}");
+}
+
+const TRANSCRIPT_REL: &str = "stream-json/transcript-not-saved.jsonl";
+const TRANSCRIPT_STDERR_REL: &str = "stream-json/transcript-not-saved.stderr.txt";
+
+#[test]
+fn an_unsaved_transcript_keeps_the_stage_done_and_drops_its_session() {
+    use crate::orchestrator::cli_runner::{drop_unsaved_transcript, transcript_not_saved_event};
+    // Synthetic (see the 2.1.340 README): Claude Code 2.1.340 warns when
+    // `claude -p` can't save its transcript, and may still exit 0.
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(TRANSCRIPT_REL);
+    let events = rec.jsonl(TRANSCRIPT_REL);
+    let stderr = rec.text(TRANSCRIPT_STDERR_REL);
+    let r = result_event(&fx, &events).to_string();
+    let sid = "aaaaaaaa-0000-4000-8000-000000001504";
+
+    // Without the warning, the same result is done and resumable.
+    let plain = parse_cli_result(&r, true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!((plain.status.clone(), plain.session_id.as_deref()), (StageStatus::Done, Some(sid)), "[{fx}]");
+    assert!(!plain.cli.transcript_not_saved);
+
+    // On stderr: done, the work kept, no session to `--resume`.
+    let out = parse_cli_result(&r, true, ArtifactKind::Diff, &stderr).unwrap();
+    assert_eq!(out.status, StageStatus::Done, "[{fx}] the work finished");
+    assert_eq!(out.error, None, "[{fx}]");
+    assert!(out.artifact.text.starts_with("Added the retry"), "[{fx}] {}", out.artifact.text);
+    assert_eq!(out.session_id, None, "[{fx}] the transcript was never written — no --resume");
+    assert!(out.cli.transcript_not_saved, "[{fx}] the drive journals why");
+    assert!((out.cost_usd - 0.0066).abs() < 1e-9, "[{fx}] spend kept");
+
+    // In the stream: the `system` notification is the warning; nothing else is.
+    let warned: Vec<&Value> = events.iter().filter(|e| transcript_not_saved_event(e)).collect();
+    assert_eq!(warned.len(), 1, "[{fx}]");
+    assert_eq!(warned[0]["subtype"], "notification", "[{fx}]");
+    let out = drop_unsaved_transcript(plain.clone(), !warned.is_empty());
+    assert_eq!((out.status.clone(), out.session_id.as_deref()), (StageStatus::Done, None), "[{fx}]");
+    assert!(out.cli.transcript_not_saved);
+    // Applied twice, it stays one drop.
+    let again = drop_unsaved_transcript(out.clone(), true);
+    assert_eq!((again.status, again.session_id, again.cli), (out.status, out.session_id, out.cli));
+}
+
+#[test]
+fn an_unsaved_transcript_is_never_read_into_other_words_or_a_failed_stage() {
+    use crate::orchestrator::cli_runner::{
+        drop_unsaved_transcript, is_session_not_saved, transcript_not_saved_event, transcript_not_saved_text,
+    };
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(TRANSCRIPT_REL);
+    let events = rec.jsonl(TRANSCRIPT_REL);
+    let stderr = rec.text(TRANSCRIPT_STDERR_REL);
+    let r = result_event(&fx, &events).clone();
+
+    for warning in [
+        "couldn't save the transcript",
+        "Could not write session transcript: ENOSPC",
+        "Failed to persist transcript",
+        "The transcript could not be saved",
+        "transcript was not written",
+    ] {
+        assert!(transcript_not_saved_text(warning), "{warning}");
+    }
+    for other in [
+        "Saved the transcript to ~/.claude/projects",
+        "couldn't save settings",
+        "Added a transcript viewer; it can't save drafts yet",
+        "",
+    ] {
+        assert!(!transcript_not_saved_text(other), "{other}");
+    }
+
+    // The agent's own words, or a sub-agent's notice, aren't Claude Code's warning.
+    let notice = events.iter().find(|e| e["subtype"] == "notification").unwrap().clone();
+    let mut assistant = events.iter().find(|e| e["type"] == "assistant").unwrap().clone();
+    assistant["message"]["content"][0]["text"] = Value::from("I couldn't save the transcript, sorry.");
+    assistant["text"] = Value::from("I couldn't save the transcript, sorry.");
+    assert!(!transcript_not_saved_event(&assistant), "[{fx}]");
+    let mut nested = notice.clone();
+    nested["parent_tool_use_id"] = Value::from("toolu_fixture");
+    assert!(!transcript_not_saved_event(&nested), "[{fx}]");
+    let mut under_message = notice.clone();
+    under_message.as_object_mut().unwrap().remove("text");
+    under_message["message"] = notice["text"].clone();
+    assert!(transcript_not_saved_event(&under_message), "[{fx}] the `message` field counts too");
+
+    // A failed stage keeps its own handling: the 2.1.317 non-zero exit is
+    // still "could not save its session", with the session already dropped.
+    let failed = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, &stderr).unwrap();
+    assert_eq!(failed.status, StageStatus::Failed, "[{fx}]");
+    assert!(is_session_not_saved(failed.error.as_deref().unwrap()), "[{fx}]");
+    assert!(!failed.cli.transcript_not_saved, "[{fx}] its error says why already");
+
+    // An error result with a session keeps it for Resume.
+    let mut err = r.clone();
+    err["is_error"] = Value::Bool(true);
+    let out = parse_cli_result(&err.to_string(), true, ArtifactKind::Diff, &stderr).unwrap();
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
+    assert!(out.session_id.is_some() && !out.cli.transcript_not_saved, "[{fx}]");
+    let kept = drop_unsaved_transcript(out.clone(), true);
+    assert_eq!((kept.session_id, kept.cli), (out.session_id, out.cli), "[{fx}]");
+}
+
 #[test]
 fn rate_limit_event_missing_fields_degrade_without_panicking() {
     let rec = recording("2.1.314");
@@ -2878,7 +3066,15 @@ fn auth_status_logged_in_is_read_on_every_cli() {
 const MODEL_PRICING_VERSION: &str = "2.1.242";
 
 fn rates(input: f64, output: f64, cache_read: f64, cache_write: f64) -> crate::agent_adapter::ModelRates {
-    crate::agent_adapter::ModelRates { input, output, cache_read, cache_write }
+    crate::agent_adapter::ModelRates {
+        input,
+        output,
+        cache_read,
+        cache_write: Some(cache_write),
+        cache_write_5m: Some(cache_write),
+        cache_write_1h: Some(cache_write),
+        long_prompt: None,
+    }
 }
 
 #[test]
@@ -2942,6 +3138,80 @@ fn model_pricing_drops_a_malformed_row_and_keeps_the_rest() {
 }
 
 #[test]
+fn model_pricing_reads_split_cache_writes_and_long_prompts() {
+    // Claude Code 2.1.334 added `cacheWrite5m`, `cacheWrite1h` and, for
+    // Haiku 5.5, `longPrompt`. A row with the split keys alone must stay.
+    use crate::agent_adapter::{parse_model_pricing, LongPromptRates, ModelRates};
+    let rec = synthesized("2.1.334");
+    let rel = "managed-settings/split-cache-writes.json";
+    let fx = rec.label(rel);
+    let doc = rec.json(rel);
+    let table = parse_model_pricing(require(&fx, &doc, "modelPricing")).expect("a table");
+    let split = |input, output, cache_read, w, w5, w1| ModelRates {
+        input,
+        output,
+        cache_read,
+        cache_write: w,
+        cache_write_5m: w5,
+        cache_write_1h: w1,
+        long_prompt: None,
+    };
+    let ids: Vec<&str> = table.overrides.keys().map(String::as_str).collect();
+    assert_eq!(
+        ids,
+        ["claude-haiku-5-5", "claude-opus-4-6", "claude-opus-5-5", "claude-sonnet-5-5", "gateway-haiku"],
+        "[{fx}] a split rate out of range or no cache-write rate drops the row"
+    );
+    // (a) Split keys only: both, or one with the other not set.
+    assert_eq!(table.overrides["claude-sonnet-5-5"], split(2.4, 12.0, 0.24, None, Some(3.0), Some(4.8)), "[{fx}]");
+    assert_eq!(table.overrides["claude-opus-5-5"], split(4.0, 20.0, 0.4, None, None, Some(8.0)), "[{fx}]");
+    // (b) Split plus the legacy key: the missing split rate falls back to it.
+    assert_eq!(table.overrides["claude-opus-4-6"], split(4.0, 20.0, 0.4, Some(5.0), Some(5.0), Some(8.0)), "[{fx}]");
+    // (c) Haiku 5.5's long-prompt rates are kept for display.
+    let haiku = table.overrides["claude-haiku-5-5"];
+    assert_eq!(
+        haiku.long_prompt,
+        Some(LongPromptRates {
+            input: Some(1.6),
+            output: Some(6.0),
+            cache_read: Some(0.16),
+            cache_write: None,
+            cache_write_5m: Some(2.0),
+            cache_write_1h: Some(3.2),
+        }),
+        "[{fx}]"
+    );
+    assert_eq!(ModelRates { long_prompt: None, ..haiku }, split(0.8, 4.0, 0.08, None, Some(1.0), Some(1.6)), "[{fx}]");
+    // (d) A malformed `longPrompt` drops the block alone, never the row.
+    assert_eq!(table.overrides["gateway-haiku"], rates(0.8, 4.0, 0.08, 1.0), "[{fx}]");
+
+    // Other malformed blocks: not an object, empty, a rate out of range.
+    for block in [
+        serde_json::json!(1.6),
+        serde_json::json!({}),
+        serde_json::json!({ "input": 1.6, "cacheWrite1h": -1 }),
+        serde_json::json!({ "output": 20000 }),
+        Value::Null,
+    ] {
+        let row = serde_json::json!({ "input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "longPrompt": block });
+        let t = parse_model_pricing(&serde_json::json!({ "overrides": { "m": row } })).expect("the row stays");
+        assert_eq!(t.overrides["m"], rates(1.0, 1.0, 1.0, 1.0), "{block}");
+    }
+    // A long-prompt `cacheWrite` fills the block's split rates too.
+    let row = serde_json::json!({ "input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "longPrompt": { "cacheWrite": 2 } });
+    let t = parse_model_pricing(&serde_json::json!({ "overrides": { "m": row } })).unwrap();
+    let lp = t.overrides["m"].long_prompt.expect("a block");
+    assert_eq!((lp.cache_write_5m, lp.cache_write_1h, lp.input), (Some(2.0), Some(2.0), None));
+
+    // What the UI reads.
+    let wire = serde_json::to_value(&table).unwrap();
+    assert_eq!(wire["overrides"]["claude-opus-5-5"]["cacheWrite5m"], Value::Null);
+    assert_eq!(wire["overrides"]["claude-opus-5-5"]["cacheWrite1h"], 8.0);
+    assert_eq!(wire["overrides"]["claude-haiku-5-5"]["longPrompt"]["cacheRead"], 0.16);
+    assert_eq!(wire["overrides"]["claude-sonnet-5-5"]["longPrompt"], Value::Null);
+}
+
+#[test]
 fn model_pricing_reads_managed_files_in_order() {
     use crate::agent_adapter::{managed_model_pricing, merge_managed_files, read_managed_settings_files};
     let rec = synthesized(MODEL_PRICING_VERSION);
@@ -2999,6 +3269,78 @@ fn model_pricing_follows_managed_source_precedence() {
     let table = managed_model_pricing(Some(&mdm_both), Some(&files)).unwrap();
     assert_eq!(table.multiplier, Some(0.7));
     assert!(table.overrides.is_empty());
+}
+
+// ─── Managed effort (`lockedEffortLevel`, `maxEffortLevel`, #1502) ─────────
+
+const MANAGED_EFFORT_VERSION: &str = "2.1.340";
+
+#[test]
+fn managed_effort_reads_a_lock_a_cap_and_drops_a_mistyped_value() {
+    use crate::agent_adapter::{managed_effort, ManagedEffort};
+    use crate::providers::Effort;
+    let rec = synthesized(MANAGED_EFFORT_VERSION);
+    let locked = rec.json("managed-settings/locked-effort.json");
+    let capped = rec.json("managed-settings/max-effort.json");
+    let mistyped = rec.json("managed-settings/mistyped-effort.json");
+    let fx = rec.label("managed-settings/locked-effort.json");
+    assert_eq!(require_str(&fx, &locked, "lockedEffortLevel"), "medium");
+
+    assert_eq!(managed_effort(None, Some(&locked)), ManagedEffort { locked: Some(Effort::Medium), max: None });
+    assert_eq!(managed_effort(Some(&capped), None), ManagedEffort { locked: None, max: Some(Effort::High) });
+    // A number and a misspelt level read as unset, never as a level.
+    assert_eq!(managed_effort(None, Some(&mistyped)), ManagedEffort::default());
+    assert_eq!(managed_effort(None, None), ManagedEffort::default());
+
+    // The same source rules as `modelPricing`: first-wins by default, so a
+    // profile that sets policy hides the files' lock …
+    assert_eq!(managed_effort(Some(&capped), Some(&locked)), ManagedEffort { locked: None, max: Some(Effort::High) });
+    // … and under "merge" each key comes from the first source that sets it.
+    let mut merge = capped.clone();
+    merge["managedSourcesBehavior"] = Value::from("merge");
+    assert_eq!(managed_effort(Some(&merge), Some(&locked)), ManagedEffort { locked: Some(Effort::Medium), max: Some(Effort::High) });
+
+    // Drop-ins merge into one document: a later file's lock wins.
+    let docs = [locked.clone(), serde_json::json!({ "lockedEffortLevel": "low" }), capped.clone()];
+    let files = crate::agent_adapter::merge_managed_files(&docs);
+    assert_eq!(managed_effort(None, files.as_ref()), ManagedEffort { locked: Some(Effort::Low), max: Some(Effort::High) });
+
+    // What the UI reads.
+    let wire = serde_json::to_value(managed_effort(Some(&merge), Some(&locked))).unwrap();
+    assert_eq!(wire, serde_json::json!({ "locked": "medium", "max": "high" }));
+}
+
+#[test]
+fn managed_effort_gives_the_level_a_claude_code_stage_runs_at() {
+    use crate::agent_adapter::ManagedEffort;
+    use crate::orchestrator::managed_stage_effort;
+    use crate::providers::Effort;
+    let lock = ManagedEffort { locked: Some(Effort::Medium), max: None };
+    let cap = ManagedEffort { locked: None, max: Some(Effort::High) };
+    let both = ManagedEffort { locked: Some(Effort::Low), max: Some(Effort::High) };
+    let claude = |m: &ManagedEffort, e, v| managed_stage_effort("cli", "claude-opus-5-5", e, m, v);
+
+    // A lock replaces the stage's own level, and gives one to a stage on Auto.
+    assert_eq!(claude(&lock, Some(Effort::Max), Some("2.1.340")), Some(Effort::Medium));
+    assert_eq!(claude(&lock, None, Some("2.1.341")), Some(Effort::Medium));
+    // An unknown version is read as current.
+    assert_eq!(claude(&lock, Some(Effort::High), None), Some(Effort::Medium));
+    // A Claude Code before 2.1.340 doesn't know the lock.
+    assert_eq!(claude(&lock, Some(Effort::High), Some("2.1.339")), Some(Effort::High));
+    // A cap lowers a level above it and leaves the rest, Auto included.
+    assert_eq!(claude(&cap, Some(Effort::Max), Some("2.1.340")), Some(Effort::High));
+    assert_eq!(claude(&cap, Some(Effort::Xhigh), Some("2.1.339")), Some(Effort::High));
+    assert_eq!(claude(&cap, Some(Effort::Low), None), Some(Effort::Low));
+    assert_eq!(claude(&cap, None, None), None);
+    // The lock beats the cap; without the lock the cap still applies.
+    assert_eq!(claude(&both, Some(Effort::Max), None), Some(Effort::Low));
+    assert_eq!(claude(&both, Some(Effort::Max), Some("2.1.330")), Some(Effort::High));
+    // Nothing set: the stage keeps its own.
+    assert_eq!(claude(&ManagedEffort::default(), Some(Effort::Max), None), Some(Effort::Max));
+
+    // Only Claude Code reads it: API and Codex stages keep their level.
+    assert_eq!(managed_stage_effort("api", "claude-opus-5-5", Some(Effort::Max), &both, None), Some(Effort::Max));
+    assert_eq!(managed_stage_effort("cli", "gpt-5.5", Some(Effort::Max), &both, None), Some(Effort::Max));
 }
 
 // ─── `system/init` `model` → the model a stage ran on (#791) ──
@@ -3570,6 +3912,84 @@ fn definitions_missing_fields_are_rejected_not_a_panic() {
     assert_eq!(d.max_turns, Some(4));
     // Removing `effort:` altogether is also fine.
     assert_eq!(crate::skills::agents::parse_agent_definition(&drop_line(&agent, "effort:"), "project").unwrap().effort, None);
+}
+
+const FRONTMATTER_LIMIT_VERSION: &str = "2.1.340";
+const LIMIT_SKILL_REL: &str = "skills/frontmatter-limit/SKILL.md";
+const LIMIT_AGENT_REL: &str = "agents/frontmatter-limit.md";
+
+/// `text` with its `description:` line padded so the frontmatter is exactly
+/// `bytes` long.
+fn frontmatter_of_size(fx: &str, text: &str, bytes: usize) -> String {
+    let now = crate::skills::frontmatter_bytes(text).unwrap_or_else(|| panic!("[{fx}] has no frontmatter"));
+    assert!(now < bytes, "[{fx}] frontmatter is already {now} bytes");
+    let at = text.find("\ndescription: ").unwrap_or_else(|| panic!("[{fx}] has no description")) + 1;
+    let end = at + text[at..].find('\n').unwrap();
+    let padded = format!("{}{}{}", &text[..end], "x".repeat(bytes - now), &text[end..]);
+    assert_eq!(crate::skills::frontmatter_bytes(&padded), Some(bytes), "[{fx}]");
+    padded
+}
+
+#[test]
+fn frontmatter_over_64_kb_wont_load_in_claude_code_stages() {
+    use crate::skills::{CLI_FRONTMATTER_MAX_BYTES, CLI_FRONTMATTER_REASON};
+    // Synthetic (see the 2.1.340 README): Claude Code 2.1.340+ doesn't load a
+    // project's skill, command or agent whose frontmatter is over 64 KB.
+    let rec = synthesized(FRONTMATTER_LIMIT_VERSION);
+    let (skill_fx, agent_fx) = (rec.label(LIMIT_SKILL_REL), rec.label(LIMIT_AGENT_REL));
+    let (skill, agent) = (rec.text(LIMIT_SKILL_REL), rec.text(LIMIT_AGENT_REL));
+    for (bytes, over) in [(CLI_FRONTMATTER_MAX_BYTES, false), (CLI_FRONTMATTER_MAX_BYTES + 1, true)] {
+        let wt = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let project_skill = wt.path().join(".claude/skills/frontmatter-limit/SKILL.md");
+        let project_agent = wt.path().join(".claude/agents/frontmatter-limit.md");
+        let user_skill = home.path().join(".claude/skills/mine/SKILL.md");
+        let user_padded = frontmatter_of_size(&skill_fx, &skill.replace("name: frontmatter-limit", "name: mine"), bytes);
+        for (to, text) in [
+            (&project_skill, frontmatter_of_size(&skill_fx, &skill, bytes)),
+            (&project_agent, frontmatter_of_size(&agent_fx, &agent, bytes)),
+            (&user_skill, user_padded),
+        ] {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, text).unwrap();
+        }
+        let skills = crate::skills::scan_skills_in(wt.path(), Some(home.path()));
+        let agents = crate::skills::agents::scan_agent_files_in(wt.path(), Some(home.path()));
+        let hooks = crate::repo_hooks::read(wt.path());
+        // Talk keeps every skill and agent either way: its own loader has no such limit.
+        let names: Vec<&str> = skills.found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["frontmatter-limit", "mine"], "[{skill_fx}] at {bytes} bytes");
+        assert!(skills.skipped.is_empty() && agents.skipped.is_empty(), "[{skill_fx}] never read is another list");
+        assert_eq!(agents.found.len(), 1, "[{agent_fx}] at {bytes} bytes");
+        // The user's own skill is never limited.
+        assert_eq!(skills.found[1].cli_note, None, "[{skill_fx}] a user skill at {bytes} bytes");
+        if !over {
+            assert_eq!(skills.found[0].cli_note, None, "[{skill_fx}] exactly 64 KB still loads");
+            assert!(skills.cli_skipped.is_empty() && agents.cli_skipped.is_empty(), "[{skill_fx}] exactly 64 KB");
+            assert_eq!(hooks, None, "[{skill_fx}] the launcher stays silent at exactly 64 KB");
+            continue;
+        }
+        assert_eq!(skills.found[0].cli_note.as_deref(), Some(CLI_FRONTMATTER_REASON), "[{skill_fx}]");
+        assert_eq!(skills.found[0].meta().cli_note.as_deref(), Some(CLI_FRONTMATTER_REASON), "[{skill_fx}] the picker's note");
+        let noted = |scan: &[crate::skills::SkippedDefinition]| -> Vec<(String, String)> {
+            scan.iter().map(|s| (s.label.clone(), s.reason.clone())).collect()
+        };
+        assert_eq!(
+            noted(&skills.cli_skipped),
+            [(".claude/skills/frontmatter-limit/SKILL.md".to_string(), CLI_FRONTMATTER_REASON.to_string())],
+            "[{skill_fx}]"
+        );
+        assert_eq!(
+            noted(&agents.cli_skipped),
+            [(".claude/agents/frontmatter-limit.md".to_string(), CLI_FRONTMATTER_REASON.to_string())],
+            "[{agent_fx}]"
+        );
+        let full = std::fs::canonicalize(&project_skill).unwrap();
+        assert_eq!(skills.cli_skipped[0].path, full.display().to_string(), "[{skill_fx}] the full path");
+        // The Direct launcher names both files, though neither runs anything.
+        let hooks = hooks.unwrap_or_else(|| panic!("[{skill_fx}] the launcher must name the files"));
+        assert_eq!(hooks.wont_load, [".claude/skills/frontmatter-limit/SKILL.md", ".claude/agents/frontmatter-limit.md"]);
+    }
 }
 
 // ─── `claude mcp add` argv ───────────────────────────────────────────────

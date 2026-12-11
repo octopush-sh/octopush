@@ -70,6 +70,10 @@ pub enum SkipReason {
     /// window is `rejected` until `resets_at` (epoch seconds): the fire would
     /// halt within seconds, so no worktree, setup, run or tokens (#731).
     PlanLimit { resets_at: i64 },
+    /// The crew runs Claude Code, a stage stopped on an expired Claude
+    /// sign-in, and Readiness's sign-in check hasn't passed since (#1501): the
+    /// fire would stop at once, so no worktree, setup, run or tokens.
+    SignInExpired,
 }
 
 impl SkipReason {
@@ -86,6 +90,7 @@ impl SkipReason {
                 "plan limit · resets {}",
                 crate::orchestrator::plan_wait::clock_label(*resets_at, Utc::now().timestamp())
             ),
+            SkipReason::SignInExpired => "Claude sign-in expired · run claude /login".to_string(),
         }
     }
 
@@ -100,6 +105,7 @@ impl SkipReason {
             SkipReason::LaunchRefused(_) => "launch_refused",
             SkipReason::SetupFailed(_) => "setup_failed",
             SkipReason::PlanLimit { .. } => "plan_limit",
+            SkipReason::SignInExpired => "sign_in_expired",
         }
     }
 }
@@ -976,6 +982,11 @@ impl Orchestrator {
         if let Some(resets_at) = self.routine_plan_wall(r)? {
             return Ok(FireOutcome::Skipped(SkipReason::PlanLimit { resets_at }));
         }
+        // A stage stopped on an expired sign-in: fire only once the sign-in
+        // check passes again (it lifts the stop).
+        if self.routine_sign_in_held(r).await? {
+            return Ok(FireOutcome::Skipped(SkipReason::SignInExpired));
+        }
         if r.workspace_mode == "fresh" {
             self.fire_fresh(r).await
         } else {
@@ -1003,6 +1014,36 @@ impl Orchestrator {
         let snapshots = crate::claude_plan::load(&self.db().lock())?;
         let now = Utc::now().timestamp();
         Ok(plan_wall(&crew, &fresh_plan_windows(&snapshots, now), now))
+    }
+
+    /// Whether the routine's fire waits on the Claude sign-in: its crew (its
+    /// own model overrides applied) has a Claude Code CLI stage, a stage
+    /// stopped on an expired sign-in, and the sign-in check run now doesn't
+    /// pass (a check that can't tell holds it too: the stop stands until a
+    /// check says otherwise). No stop on record: no check, no wait.
+    async fn routine_sign_in_held(&self, r: &RoutineRow) -> crate::error::AppResult<bool> {
+        if crate::claude_login::stopped(&self.db().lock())?.is_none() {
+            return Ok(false);
+        }
+        let overrides = parse_stage_overrides(r.stage_overrides.as_deref());
+        let stages = self.db().lock().get_pipeline_stages(&r.pipeline_id)?;
+        let crew: Vec<(String, String)> = stages
+            .iter()
+            .map(|s| {
+                let model = overrides
+                    .iter()
+                    .find(|(p, _)| *p == s.position)
+                    .map(|(_, m)| m.clone())
+                    .unwrap_or_else(|| s.agent_model.clone());
+                (s.substrate.clone(), model)
+            })
+            .collect();
+        if !runs_claude_code(&crew) {
+            return Ok(false);
+        }
+        let db = std::sync::Arc::clone(self.db());
+        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db)).await.unwrap_or(None);
+        Ok(ok != Some(true))
     }
 
     /// Fixed mode: resolve + guard the chosen workspace FIRST (so a deleted
@@ -1289,6 +1330,13 @@ pub(crate) fn fresh_plan_windows(
         })
         .map(|s| s.window.clone())
         .collect()
+}
+
+/// Pure: whether the crew — `(substrate, model)` per stage — has a Claude
+/// Code CLI stage, the only kind a Claude sign-in stops.
+pub(crate) fn runs_claude_code(crew: &[(String, String)]) -> bool {
+    use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
+    crew.iter().any(|(sub, model)| sub == "cli" && dialect_for_model(model) == CliDialect::Claude)
 }
 
 /// Pure: the latest future reset among `rejected` plan windows (not covered

@@ -29,6 +29,7 @@ import {
   settleSolo,
   show,
   shownId,
+  step,
   slotName,
   choosePaneLayout,
   maxPaneCount,
@@ -93,6 +94,21 @@ describe("terminalLayout reducers", () => {
     expect(openBeside(layout(["A", "B"], 1), "C", 2).slots).toEqual(["A", "C"]);
     const two = layout(["A", "B"]);
     expect(openBeside(two, null, 2)).toBe(two);
+  });
+
+  it("step leaves a focused empty seat empty and shows the session on its own", () => {
+    const seat = layout(["A", null], 1);
+    const first = step(seat, "C");
+    expect(first.slots).toEqual(["A", null]);
+    expect(first.solo).toBe("C");
+    expect(first.focused).toBe(1);
+    expect(step(first, "D").solo).toBe("D");
+    expect(step(first, "C")).toBe(first);
+    // A session in the grid is focused where it is, as `show` does.
+    expect(step(seat, "A")).toEqual(show(seat, "A"));
+    // Elsewhere a step is `show`: one pane still shows the session there.
+    expect(step(layout([null]), "C")).toEqual(show(layout([null]), "C"));
+    expect(step(layout(["A", "B"], 1), "C")).toEqual(show(layout(["A", "B"], 1), "C"));
   });
 
   it("besideSlot picks the seat, else the end, else the focused pane", () => {

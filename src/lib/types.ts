@@ -410,6 +410,9 @@ export interface SkillMeta {
   description: string;
   /** "project" or "user" — where the SKILL.md was found. */
   source: string;
+  /** Why Claude Code CLI stages won't load it, when they won't (a project
+   *  skill whose frontmatter is over 64 KB); Talk still does. */
+  cliNote?: string;
 }
 
 /** A skill file found but never read (`list_skipped_skills`): a project
