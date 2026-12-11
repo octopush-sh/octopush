@@ -91,7 +91,8 @@ describe("CompanionReview", () => {
         { key: OUTSIDE, label: "outside the crew", files: 1 },
       ]),
     );
-    expect(screen.getByText("Changed by")).toBeInTheDocument();
+    // It unfolds on the Reveal rather than popping in.
+    expect(screen.getByText("Changed by").closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "false");
     const implement = screen.getByRole("button", { name: /implement/ });
     expect(implement).toHaveAttribute("aria-pressed", "false");
     await user.click(implement);
@@ -100,8 +101,10 @@ describe("CompanionReview", () => {
     expect(screen.getByText("Showing 2 of 3 files.")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /implement/ }));
     expect(useChangedBy.getState().filterByWs.w1).toBeUndefined();
+    // Cleared groups fold away: the last chips stay mounted, hidden and inert.
     act(() => resetChangedBy());
-    expect(screen.queryByText("Changed by")).toBeNull();
+    expect(screen.getByText("Changed by").closest("[aria-hidden]")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.queryByRole("button", { name: /implement/ })).toBeNull();
   });
 
   it("words the To review verdict for each mix of files", () => {

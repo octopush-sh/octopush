@@ -122,39 +122,49 @@ export function toReviewText(toReview: number, reading: number, empty: number): 
 /** One chip per crew stage that last changed a file on Review's canvas (and
  *  "outside the crew"), with its count; a click shows only that stage's
  *  files, a second click every file again. Only while the canvas is on
- *  screen and the workspace has a crew record. */
+ *  screen and the workspace has a crew record. Unfolds on the grid-rows
+ *  Reveal; the last chips stay mounted while it folds away. */
 export function ChangedBy({ workspaceId }: { workspaceId: string }) {
-  const groups = useChangedBy((s) => s.shownByWs[workspaceId]);
+  const current = useChangedBy((s) => s.shownByWs[workspaceId]);
   const picked = useChangedBy((s) => s.filterByWs[workspaceId] ?? null);
-  if (!groups || groups.length === 0) return null;
-  const filter = groups.find((g) => g.key === picked) ?? null;
-  const total = groups.reduce((n, g) => n + g.files, 0);
+  const open = !!current && current.length > 0;
+  const [shown, setShown] = useState(current);
+  useEffect(() => {
+    if (current && current.length > 0) setShown(current);
+  }, [current]);
+  const groups = open ? current : shown;
+  const filter = groups?.find((g) => g.key === picked) ?? null;
+  const total = groups?.reduce((n, g) => n + g.files, 0) ?? 0;
   const setFilter = (key: string | null) => useChangedBy.getState().setFilter(workspaceId, key);
   return (
-    <Section title="Changed by">
-      <div data-tour="review-companion-changed-by" className="flex flex-wrap gap-1">
-        {groups.map((g) => {
-          const on = filter?.key === g.key;
-          return (
-            <Chip
-              key={g.key}
-              pressed={on}
-              icon={on ? Check : undefined}
-              onClick={() => setFilter(on ? null : g.key)}
-              title={on ? "Show every file again" : `Show only the files ${g.key === OUTSIDE ? "changed outside the crew" : `${g.label} changed last`}`}
-            >
-              <span className="block min-w-0 truncate">{g.label}</span>
-              <span className="octo-tabular text-octo-mute">{g.files}</span>
-            </Chip>
-          );
-        })}
-      </div>
-      {filter && (
-        <p className="octo-fade-in mt-1.5 text-[12px] leading-snug text-octo-mute">
-          Showing {filter.files} of {total} file{total !== 1 ? "s" : ""}.
-        </p>
+    <Reveal open={open}>
+      {groups && groups.length > 0 && (
+        <Section title="Changed by">
+          <div data-tour="review-companion-changed-by" className="flex flex-wrap gap-1">
+            {groups.map((g) => {
+              const on = filter?.key === g.key;
+              return (
+                <Chip
+                  key={g.key}
+                  pressed={on}
+                  icon={on ? Check : undefined}
+                  onClick={() => setFilter(on ? null : g.key)}
+                  title={on ? "Show every file again" : `Show only the files ${g.key === OUTSIDE ? "changed outside the crew" : `${g.label} changed last`}`}
+                >
+                  <span className="block min-w-0 truncate">{g.label}</span>
+                  <span className="octo-tabular text-octo-mute">{g.files}</span>
+                </Chip>
+              );
+            })}
+          </div>
+          {filter && (
+            <p className="octo-fade-in mt-1.5 text-[12px] leading-snug text-octo-mute">
+              Showing {filter.files} of {total} file{total !== 1 ? "s" : ""}.
+            </p>
+          )}
+        </Section>
       )}
-    </Section>
+    </Reveal>
   );
 }
 

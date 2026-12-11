@@ -21,11 +21,15 @@ export function useChangedByView(
   view: "working" | "committed" | null,
 ): ChangedByView {
   const key = `${commitsAhead}|${[...paths].sort().join("\n")}`;
+  // A crew stage update reads again even when the files stay the same.
+  const rev = useChangedBy((s) => s.revByWs[workspaceId] ?? 0);
   useEffect(() => {
-    if (view && paths.length > 0) void useChangedBy.getState().load(workspaceId, workspacePath, commitsAhead, key);
+    if (view && paths.length > 0) void useChangedBy.getState().load(workspaceId, workspacePath, commitsAhead, `${rev}|${key}`);
     // `key` carries `paths` and `commitsAhead`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId, workspacePath, key, view]);
+  }, [workspaceId, workspacePath, key, rev, view]);
+  // Opening Review again reads again: the record may have moved meanwhile.
+  useEffect(() => () => useChangedBy.getState().forget(workspaceId), [workspaceId]);
 
   const data = useChangedBy((s) => s.dataByWs[workspaceId]?.data);
   const byPath = useMemo(

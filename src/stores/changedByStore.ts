@@ -6,10 +6,15 @@
  * repeat asks nothing. `shownByWs` is set by ReviewCanvas while it is on
  * screen: one group per stage that last changed a file on the canvas (and
  * "outside the crew"), which the Companion lists as its filter. `filterByWs`
- * is the group the reader picked; the canvas shows only its files. Not
+ * is the group the reader picked; the canvas shows only its files.
+ * `revByWs` counts the workspace's crew stage updates (`run://stage-update`):
+ * it is part of what a read is keyed on, so a stage that finishes or loops
+ * back is read again even when the canvas's files stay the same. Not
  * persisted.
  */
 import { create } from "zustand";
+import { listen } from "@tauri-apps/api/event";
+import type { Run } from "../lib/ipc";
 import { loadCrewAttribution, type CrewAttribution } from "../lib/changedBy";
 
 export interface ChangedByGroup {
@@ -22,9 +27,15 @@ interface ChangedByState {
   dataByWs: Record<string, { key: string; data: CrewAttribution }>;
   shownByWs: Record<string, ChangedByGroup[]>;
   filterByWs: Record<string, string>;
-  /** Read the crew's record for `key` (the canvas's files and commits); a
-   *  key already read, or being read, asks nothing again. */
+  revByWs: Record<string, number>;
+  /** Read the crew's record for `key` (the canvas's files, commits and
+   *  `revByWs`); a key already read, or being read, asks nothing again. A
+   *  failed read is asked again next time. */
   load: (workspaceId: string, workspacePath: string, commitsAhead: number, key: string) => Promise<void>;
+  /** Let the next `load` read again whatever its key (the canvas left). */
+  forget: (workspaceId: string) => void;
+  /** A crew stage of the workspace changed: its record is read again. */
+  bump: (workspaceId: string) => void;
   /** The canvas's groups; equal groups are ignored. Empty clears them. */
   publish: (workspaceId: string, groups: ChangedByGroup[]) => void;
   /** Show only `key`'s files, or every file with null. */
@@ -39,13 +50,23 @@ export const useChangedBy = create<ChangedByState>((set, get) => ({
   dataByWs: {},
   shownByWs: {},
   filterByWs: {},
+  revByWs: {},
   load: async (workspaceId, workspacePath, commitsAhead, key) => {
     if (asked[workspaceId] === key) return;
     asked[workspaceId] = key;
     const data = await loadCrewAttribution(workspaceId, workspacePath, commitsAhead).catch(() => null);
-    if (!data || asked[workspaceId] !== key) return;
+    if (asked[workspaceId] !== key) return;
+    if (!data) {
+      delete asked[workspaceId];
+      return;
+    }
     set((s) => ({ dataByWs: { ...s.dataByWs, [workspaceId]: { key, data } } }));
   },
+  forget: (workspaceId) => {
+    delete asked[workspaceId];
+  },
+  bump: (workspaceId) =>
+    set((s) => ({ revByWs: { ...s.revByWs, [workspaceId]: (s.revByWs[workspaceId] ?? 0) + 1 } })),
   publish: (workspaceId, groups) => {
     const cur = get().shownByWs[workspaceId];
     if (groups.length === 0 && !cur) return;
@@ -69,5 +90,11 @@ export const useChangedBy = create<ChangedByState>((set, get) => ({
 /** Forget every read (tests). */
 export function resetChangedBy() {
   for (const k of Object.keys(asked)) delete asked[k];
-  useChangedBy.setState({ dataByWs: {}, shownByWs: {}, filterByWs: {} });
+  useChangedBy.setState({ dataByWs: {}, shownByWs: {}, filterByWs: {}, revByWs: {} });
 }
+
+// `RUN_EVENTS.stageUpdate`, named here so the many suites that mock the
+// whole ipc module can still import this store.
+void listen<{ runId: string; run: Run }>("run://stage-update", (ev) => {
+  useChangedBy.getState().bump(ev.payload.run.workspaceId);
+});
