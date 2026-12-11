@@ -35012,11 +35012,49 @@ mod run_provenance_facts_tests {
         assert!(!crate::git_ops::head_commit_made_since(dir.path(), "not a sha", 0));
         git(dir.path(), &["checkout", "-q", "--detach", first.as_str()], None);
         assert_eq!(crate::git_ops::head_branch(dir.path()), None);
-        // A checkout to an existing commit is a move, not a commit.
-        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
+        // A checkout to an existing commit is a move, not a commit: inside
+        // the window it is the only entry for `first`. With `since = 0` the
+        // setup's own commit of `first` counts (#1524).
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &first, now - 5));
+        assert!(crate::git_ops::head_commit_made_since(dir.path(), &first, 0));
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(crate::git_ops::head_branch(empty.path()), None);
         assert!(!crate::git_ops::head_commit_made_since(empty.path(), &first, 0));
+    }
+
+    /// A free local model in the catalog prices equal to `ModelPrices::FREE`
+    /// on every column, the 1-hour write included, a `claude-` id too, so
+    /// the provenance export names it as free, not unpriced (#1524).
+    #[test]
+    fn a_free_local_model_prices_exactly_free() {
+        use crate::connection::{compatible_plan, compatible_provider, named_model};
+        use crate::provider_router::{builtin_providers, ProviderRouter};
+        use crate::token_engine::{prices_in, ModelPrices};
+        let plan = compatible_plan("http://localhost:1234/v1", false, "llama-on-mac", &[]).unwrap();
+        let mut local = compatible_provider(&plan);
+        local.models.push(named_model("claude-on-mac", true));
+        let name = local.name.clone();
+        let mut map = builtin_providers();
+        map.insert(name.clone(), local);
+        let router = ProviderRouter::from_map(map);
+        for model in ["llama-on-mac".to_string(), "claude-on-mac".to_string(), format!("{name}/not-listed")] {
+            assert_eq!(prices_in(Some(&router), &model), Some(ModelPrices::FREE), "{model}");
+        }
+    }
+
+    /// A reset or a new branch onto the commit a stage just made is newer in
+    /// the reflog than the commit, but doesn't hide that it was made (#1524).
+    #[test]
+    fn a_move_onto_a_made_commit_does_not_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, second) = repo_with_history(dir.path());
+        git(dir.path(), &["reset", "-q", "--hard", "HEAD"], None);
+        git(dir.path(), &["checkout", "-q", "-b", "feat/other"], None);
+        assert_eq!(crate::git_ops::head_sha(dir.path()).unwrap(), second);
+        assert!(crate::git_ops::head_commit_made_since(dir.path(), &second, 0));
+        // The moves are recent, but the commit was made before `since`.
+        let now = chrono::Utc::now().timestamp();
+        assert!(!crate::git_ops::head_commit_made_since(dir.path(), &second, now - 5));
     }
 
     /// What each kind of HEAD reflog entry says about the commit it moved to.
@@ -35036,6 +35074,9 @@ mod run_provenance_facts_tests {
             "pull --rebase (pick): add a feature",
             "merge feat/x: Merge made by the 'ort' strategy.",
             "pull: Merge made by the 'ort' strategy.",
+            // The apply backend replays a step under its subject.
+            "rebase: add a feature",
+            "rebase (pick): checkout the docs",
         ] {
             assert_eq!(reflog_made(made), Some(true), "{made}");
         }
@@ -35051,7 +35092,17 @@ mod run_provenance_facts_tests {
         ] {
             assert_eq!(reflog_made(moved), Some(false), "{moved}");
         }
-        for bookkeeping in ["rebase (start): checkout main", "rebase (finish): returning to refs/heads/feat/x", "pull --rebase (finish): returning to refs/heads/x"] {
+        for bookkeeping in [
+            "rebase (start): checkout main",
+            "rebase (finish): returning to refs/heads/feat/x",
+            "pull --rebase (finish): returning to refs/heads/x",
+            // Older git and the apply backend, without the markers.
+            "rebase: checkout main",
+            "rebase -i: checkout main",
+            "rebase finished: returning to refs/heads/feat/x",
+            "rebase -i finished: returning to refs/heads/feat/x",
+            "rebase finished: refs/heads/feat/x onto 1a2b3c",
+        ] {
             assert_eq!(reflog_made(bookkeeping), None, "{bookkeeping}");
         }
     }
