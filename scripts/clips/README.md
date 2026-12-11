@@ -73,6 +73,7 @@ with `scenario:` (default: `default`).
 | `first-build-decision` | `default` with a First build waiting at its one decision in the active workspace: five stages, one review loop, three steps it took on its own, $0.62 of $2.00, its sandbox proven; the reviewer's two open notes are offered in Ask for changes (#1318). |
 | `run-two-sessions` | `default` with two sessions (`zsh`, `claude`) in the active workspace, so Run offers Open beside. |
 | `run-four-sessions` | `default` with four sessions (`zsh`, `claude`, `tests`, `dev`) in the active workspace, so Run can show three and four panes. |
+| `run-grid-solo` | `default` with five sessions (`zsh`, `claude`, `tests`, `dev`, `logs`) in the active workspace, the first four already in Run's 2×2 grid, so a click on `logs` shows it on its own and Back to the grid returns. |
 | `rail-groups` | `default` with eight missions and two mission groups in the rail ("Vulnerability fixes", "PR reviews"), a loose mission before them and one after. |
 | `rail-project-groups` | `default` with seven projects in the rail: the pinned `octopush`, two project groups ("Client work" with three projects, "Side projects" with two) and a loose project after them. Moves, pins and reorders last until the page reloads. |
 | `rail-groups-everywhere` | `default` with a project group ("Client work": `acme-api`, `acme-web`), a mission group ("Fixes") in `acme-api`, a crew at work in one of its missions (Mission Control reads `Fixes · fix-json-parser`) and an archived mission of the group. Moves and new groups last until the page reloads. |

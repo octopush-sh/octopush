@@ -8,6 +8,7 @@ import { firstBuildDecision } from "./first-build-decision";
 import { stress } from "./stress";
 import { runTwoSessions } from "./run-two-sessions";
 import { runFourSessions } from "./run-four-sessions";
+import { runGridSolo } from "./run-grid-solo";
 import { railGroups } from "./rail-groups";
 import { railProjectGroups } from "./rail-project-groups";
 import { railGroupsEverywhere } from "./rail-groups-everywhere";
@@ -28,6 +29,7 @@ export const SCENARIOS: Record<string, Scenario> = {
   stress,
   "run-two-sessions": runTwoSessions,
   "run-four-sessions": runFourSessions,
+  "run-grid-solo": runGridSolo,
   "rail-groups": railGroups,
   "rail-project-groups": railProjectGroups,
   "rail-groups-everywhere": railGroupsEverywhere,

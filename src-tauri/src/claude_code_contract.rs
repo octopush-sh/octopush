@@ -913,6 +913,47 @@ fn stream_json_permission_denials_are_journaled_and_handed_on() {
     }
 }
 
+const WORKTREE_PATH_REFUSED_REL: &str = "stream-json/worktree-path-refused.jsonl";
+
+#[test]
+fn stream_json_worktree_path_refusals_name_the_fix_on_an_older_cli() {
+    use crate::orchestrator::cli_runner::{
+        refused_notice, worktree_path_refusal_note, CLAUDE_WORKTREE_PATH_REFUSAL_FIX, WORKTREE_PATH_REFUSAL_NOTE,
+    };
+    // Synthetic fixture (see the 2.1.335 README): a worktree stage whose
+    // commands naming `tests/eval` and a `feature/…` branch were refused,
+    // which Claude Code 2.1.337 fixes (#1473).
+    let rec = synthesized("2.1.335");
+    let fx = rec.label(WORKTREE_PATH_REFUSED_REL);
+    let events = rec.jsonl(WORKTREE_PATH_REFUSED_REL);
+    check_stream_shape(&fx, &events);
+    let init = events.iter().find(|e| e.get("subtype").and_then(Value::as_str) == Some("init")).unwrap();
+    let cli_version = require_str(&fx, init, "claude_code_version");
+    let r = result_event(&fx, &events);
+    for f in ["permission_denials.0.tool_name", "permission_denials.0.tool_input.command"] {
+        require(&fx, r, f);
+    }
+    let outcome = parse_cli_result(&serde_json::to_string(r).unwrap(), true, ArtifactKind::Diff, "")
+        .unwrap_or_else(|e| panic!("[{fx}] parse_cli_result rejected the result event: {e}"));
+    assert_eq!(outcome.status, StageStatus::Done, "[{fx}] {:?}", outcome.error);
+    let notices: Vec<String> = outcome.cli.refused_calls.iter().map(refused_notice).collect();
+    assert_eq!(notices, ["refused · Bash · pytest tests/eval -q", "refused · Bash · git checkout feature/eval-split"], "[{fx}]");
+    // The CLI that recorded it lacks the fix: the stage's verdict names it.
+    assert_eq!(
+        worktree_path_refusal_note(&outcome.cli.refused_calls, Some(cli_version)),
+        Some(WORKTREE_PATH_REFUSAL_NOTE),
+        "[{fx}]"
+    );
+    // The fixed CLI and an unknown version stay silent.
+    for v in [Some(CLAUDE_WORKTREE_PATH_REFUSAL_FIX), None] {
+        assert_eq!(worktree_path_refusal_note(&outcome.cli.refused_calls, v), None, "[{fx}] {v:?}");
+    }
+    // The fix is also the one Readiness recommends.
+    assert!(crate::agent_adapter::CLAUDE_RECOMMENDED_FIXES
+        .iter()
+        .any(|(v, why, _)| *v == CLAUDE_WORKTREE_PATH_REFUSAL_FIX && why.contains("tests/eval")));
+}
+
 #[test]
 fn recorded_failures_are_never_read_as_refused_settings() {
     use crate::orchestrator::cli_runner::is_settings_refused;
@@ -2368,11 +2409,13 @@ fn codex_writer_runs_in_its_workspace_write_sandbox() {
     // Inside a sandboxed mission the bypass flag stays (Seatbelt confines it).
     let mission = CliDialect::Codex.argv("gpt-6.1-terra", "system", 25, false, CodexWriteScope::MissionSandbox, "/ws");
     assert_eq!(mission, [&head[..], &["--dangerously-bypass-approvals-and-sandbox", "-"][..]].concat(), "{mission:?}");
-    // Read-only is unchanged, in or out of a sandboxed mission (inside one the
-    // stage is refused before launch: Codex's sandbox can't nest there).
+    // Read-only is the same in or out of a sandboxed mission (inside one the
+    // stage is refused before launch: Codex's sandbox can't nest there), and
+    // pins its approval policy too (0.174.0 honors the configured one).
     for scope in [CODEX_WS, CodexWriteScope::MissionSandbox] {
         let ro = CliDialect::Codex.argv("gpt-6.1-terra", "system", 25, true, scope, "/ws");
-        assert_eq!(ro, [&head[..], &["--sandbox", "read-only", "-"][..]].concat(), "{ro:?}");
+        let read_only = ["--sandbox", "read-only", "-c", "approval_policy=\"never\"", "-"];
+        assert_eq!(ro, [&head[..], &read_only[..]].concat(), "{ro:?}");
     }
 }
 

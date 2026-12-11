@@ -8,6 +8,7 @@ import {
   focus,
   leaveView,
   paneGrid,
+  paneLayoutOf,
   resolveOrientation,
   setRatios,
   splitOrientation,
@@ -15,6 +16,7 @@ import {
   type GridArea,
   type RunLayout,
 } from "../../stores/terminalLayoutStore";
+import { PaneLayoutIcon } from "../icons/PaneLayoutIcon";
 import { iconForSessionRole } from "../../lib/roleIcons";
 import { ROLE_WORD } from "../../lib/sessionRole";
 import { sessionDoing } from "../../lib/sessionDoing";
@@ -46,6 +48,12 @@ const FINE_STEP = 0.01;
  * is only a `TerminalSlot`: `TerminalHost` draws the session's terminal over
  * it, with the card's corner where the pane sits in one. An empty seat (at
  * most one) invites a session instead.
+ *
+ * While a session is shown on its own (`RunLayout.solo`: a click on a session
+ * off the grid), the body is that one pane under a strip that says so and
+ * leads back to the grid (`SoloStrip`). The grid is kept, not drawn: its
+ * slots unmount (their terminals keep running, hidden), its tracks stay where
+ * they were, so coming back is the panes fading in where they were.
  */
 export function RunPanes({ workspaceId, onOpenBeside }: Props) {
   const activeId = useTerminalsStore((s) => s.getActiveId(workspaceId));
@@ -60,6 +68,7 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
   const layout: RunLayout = stored ?? { ...EMPTY_RUN_LAYOUT, slots: [activeId] };
   const slots = layout.slots;
   const paired = slots.length > 1;
+  const solo = layout.solo ?? null;
 
   useLayoutEffect(() => {
     const el = areaRef.current;
@@ -125,7 +134,7 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
         transition: glide(["grid-template-columns", "grid-template-rows"]),
       }}
     >
-      {grid.dividers.map((d) => {
+      {!solo && grid.dividers.map((d) => {
         const at = layout.ratios[d.ratio] ?? 0.5;
         const x = d.axis === "x";
         const onKey = (e: React.KeyboardEvent) => {
@@ -188,7 +197,24 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
           </div>
         );
       })}
-      {slots.map((id, i) => (
+      {solo !== null ? (
+        <div
+          key="solo"
+          data-testid="run-pane-solo"
+          className="flex min-h-0 min-w-0 flex-col overflow-hidden"
+          style={{ gridColumn: "1 / 3", gridRow: "1 / 3" }}
+        >
+          <SoloStrip
+            count={count}
+            layout={paneLayoutOf(count, orientation)}
+            orientation={orientation}
+            onBack={() => useTerminalsStore.getState().backToGrid(workspaceId)}
+          />
+          <div className="relative min-h-0 flex-1">
+            <TerminalSlot mode="run" terminalId={solo} radius={paneCorners(WHOLE)} />
+          </div>
+        </div>
+      ) : slots.map((id, i) => (
         <div
           key={i}
           data-testid={`run-pane-${i}`}
@@ -230,6 +256,59 @@ export function RunPanes({ workspaceId, onOpenBeside }: Props) {
 }
 
 const pct = (f: number) => `${f * 100}%`;
+
+/** The whole body: where a session shown on its own sits. */
+const WHOLE: GridArea = { column: [1, 3], row: [1, 3] };
+
+/**
+ * The strip over a session shown on its own (a click on a session that is not
+ * in the grid, while the grid has two or more panes): it says the view is
+ * outside the grid and leads back to it. A 28px line on the terminal ground,
+ * like a split view's pane label, so it reads as the top of the pane. The
+ * way back is a ghost button with the grid's own glyph (`⌘[`, the Mac's
+ * Back, which also goes back from the keyboard).
+ */
+export function SoloStrip({
+  count,
+  layout,
+  orientation,
+  onBack,
+}: {
+  count: number;
+  layout: ReturnType<typeof paneLayoutOf>;
+  orientation: "side" | "stacked";
+  onBack: () => void;
+}) {
+  const kept = count === 1 ? "your pane waits in the grid" : `your ${count} panes wait in the grid`;
+  return (
+    <div
+      data-testid="run-solo-strip"
+      data-tour={tourId("run-solo-strip")}
+      className="octo-rise-in flex h-7 shrink-0 items-center gap-2 border-b border-octo-hairline-soft bg-octo-terminal-bg pl-3 pr-1"
+    >
+      {/* The words are the status; the button beside them is not part of it. */}
+      <span role="status" className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="shrink-0 text-[12.5px] font-medium text-octo-ivory">Shown on its own</span>
+        <span data-testid="run-solo-kept" className="min-w-0 truncate text-[12.5px] text-octo-mute">
+          · {kept}
+        </span>
+      </span>
+      <Button
+        variant="ghost"
+        size="sm"
+        kbd="⌘["
+        title="Back to the grid · ⌘["
+        aria-keyshortcuts="Meta+["
+        data-testid="run-solo-back"
+        tour={tourId("run-solo-back")}
+        onClick={onBack}
+      >
+        <PaneLayoutIcon layout={layout} orientation={orientation} />
+        Back to the grid
+      </Button>
+    </div>
+  );
+}
 
 /** A pane's margins in its grid area: half a pixel to each divider it touches
  *  (any grid line but the outer ones, 1 and 3). */

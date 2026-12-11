@@ -1349,10 +1349,13 @@ function App() {
       // A card never takes the focus by itself; this is the user asking.
       focusApproval: () => !!activeWorkspaceId && !isModalOpen() && focusOldestCard(),
       // Open beside: the pairing switcher while a session is off screen,
-      // else an empty seat. Never under another dialog.
+      // else an empty seat. Never under another dialog. While a session is
+      // shown on its own, it is that session that goes beside: in the grid,
+      // or (four panes full) through the Show in pane picker.
       openBeside: () => {
         if (!activeWorkspaceId || isModalOpen()) return false;
         const store = useTerminalsStore.getState();
+        if (store.openSoloBeside(activeWorkspaceId)) return true;
         const action = store.besideAction(activeWorkspaceId);
         if (action === "pair") setSessionSwitcher("pair");
         else if (action === "seat") store.openBeside(activeWorkspaceId, null);
@@ -1374,6 +1377,8 @@ function App() {
         activeWorkspaceId ? useTerminalLayoutStore.getState().getRun(activeWorkspaceId).slots : [],
       activeTerminalId: () =>
         activeWorkspaceId ? useTerminalsStore.getState().getActiveId(activeWorkspaceId) : null,
+      paneTerminalId: () =>
+        activeWorkspaceId ? useTerminalsStore.getState().getPaneId(activeWorkspaceId) : null,
       setActiveTerminal: (id) => {
         if (activeWorkspaceId) setActiveTerminal(activeWorkspaceId, id);
       },
@@ -1383,6 +1388,7 @@ function App() {
           focusPane(l, (l.focused + step + l.slots.length) % l.slots.length),
         );
       },
+      backToGrid: () => !!activeWorkspaceId && useTerminalsStore.getState().backToGrid(activeWorkspaceId),
     }),
     [workspaces, selectWorkspace, setMode, project, toggleCompanion, activeWorkspaceId, setActiveTerminal, handleNewChat],
   );
@@ -1557,6 +1563,9 @@ function App() {
       const d = (e as CustomEvent<NavigateDetail>).detail;
       if (d?.kind !== "open-beside" || shortcutCtx.mode() !== "run") return;
       if (!activeWorkspaceId || isModalOpen()) return;
+      // A tour never changes the grid: with a session shown on its own, ⌘D
+      // would place it, so the surface does nothing.
+      if (useTerminalLayoutStore.getState().getRun(activeWorkspaceId).solo !== undefined) return;
       if (useTerminalsStore.getState().besideAction(activeWorkspaceId) === "pair") setSessionSwitcher("pair");
     };
     window.addEventListener(NAVIGATE_EVENT, onNavigate);

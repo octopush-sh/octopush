@@ -154,7 +154,12 @@ fn resume_argv_flags_sit_where_the_recorded_help_accepts_them() {
             assert!(before("-C", WORKTREE), "{a:?}");
             assert!(!a[at..].iter().any(|x| x == "-C" || x == "--cd"), "{a:?}");
             match (read_only, scope) {
-                (true, _) => assert!(before("--sandbox", "read-only"), "{a:?}"),
+                (true, _) => {
+                    assert!(before("--sandbox", "read-only"), "{a:?}");
+                    // Since 0.174.0 `codex exec` honors the configured
+                    // approval policy and a resume keeps the saved one.
+                    assert!(before("-c", "approval_policy=\"never\""), "{a:?}");
+                }
                 (false, CodexWriteScope::Workspace) => {
                     assert!(before("--sandbox", "workspace-write"), "{a:?}");
                     assert!(before("-c", "approval_policy=\"never\""), "{a:?}");

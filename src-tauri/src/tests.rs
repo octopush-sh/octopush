@@ -14274,6 +14274,36 @@ mod cli_dialect_tests {
     }
 
     #[test]
+    fn every_codex_stage_pins_its_approval_policy() {
+        // Since 0.174.0 `codex exec` honors the configured approval policy and
+        // a resume keeps the saved one: nothing may be left to config.toml.
+        let d = CliDialect::Codex;
+        for (read_only, scope) in [
+            (true, CodexWriteScope::Workspace),
+            (true, CodexWriteScope::MissionSandbox),
+            (false, CodexWriteScope::Workspace),
+            (false, CodexWriteScope::MissionSandbox),
+        ] {
+            let fresh = d.argv("gpt-5.5", "sys", 25, read_only, scope, "/ws");
+            let resumed = d.resume_argv("gpt-5.5", "sess", 25, read_only, scope, "/ws").unwrap();
+            for argv in [fresh, resumed] {
+                let policies = argv.windows(2).filter(|w| w[0] == "-c" && w[1].starts_with("approval_policy=")).count();
+                let bypass = argv.iter().filter(|a| *a == "--dangerously-bypass-approvals-and-sandbox").count();
+                assert_eq!(policies + bypass, 1, "exactly one approval policy: {argv:?}");
+                if read_only || scope == CodexWriteScope::Workspace {
+                    assert_eq!(policies, 1, "{argv:?}");
+                    assert!(argv.windows(2).any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\""), "{argv:?}");
+                }
+                assert!(!argv.iter().any(|a| a == "--ask-for-approval" || a == "-a"), "{argv:?}");
+                if let Some(at) = argv.iter().position(|a| a == "resume") {
+                    // Read by `codex exec`, before the subcommand.
+                    assert!(argv[..at].iter().any(|a| a.starts_with("approval_policy=") || a.starts_with("--dangerously")), "{argv:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_runner_picks_codexs_sandbox_only_outside_a_sandboxed_mission() {
         use crate::orchestrator::cli_runner::{codex_write_scope, guards_git_entry};
         assert_eq!(codex_write_scope("sandbox"), CodexWriteScope::MissionSandbox);
@@ -28153,6 +28183,57 @@ mod refused_calls_tests {
         assert_eq!(refused_total(&failed.cli.refused_calls), 1);
         assert!(!failed.artifact.text.contains("refused"));
         assert_eq!(refused_handoff(&[]), "");
+    }
+
+    #[test]
+    fn a_refused_command_naming_a_slashed_path_names_the_worktree_fix_on_an_old_cli() {
+        use crate::orchestrator::cli_runner::{
+            worktree_path_refusal_note, CLAUDE_WORKTREE_PATH_REFUSAL_FIX, WORKTREE_PATH_REFUSAL_NOTE,
+        };
+        let bash = |hint: &str| RefusedCall { tool: "Bash".into(), hint: hint.into(), count: 1 };
+        assert!(WORKTREE_PATH_REFUSAL_NOTE.starts_with(&format!("Claude Code {CLAUDE_WORKTREE_PATH_REFUSAL_FIX} fixes")));
+        assert!(WORKTREE_PATH_REFUSAL_NOTE.ends_with("Update Claude Code."));
+        assert!(!WORKTREE_PATH_REFUSAL_NOTE.starts_with(REFUSED_NOTICE_PREFIX), "the card's verdict line shows it");
+        // #1473: a relative path or a branch with a `/`, anywhere in the command.
+        for hint in [
+            "pytest tests/eval",
+            "git checkout feature/x",
+            "ls x/source/",
+            "./scripts/check.sh",
+            "cd ../shared && make",
+            "pytest --rootdir=tests/eval -q",
+            "EVAL_DIR=tests/eval pytest",
+            "cat 'docs/a b.md'",
+            "git diff origin/main...",
+        ] {
+            let calls = [bash(hint)];
+            assert_eq!(worktree_path_refusal_note(&calls, Some("2.1.336")), Some(WORKTREE_PATH_REFUSAL_NOTE), "{hint}");
+        }
+        // No slashed relative word: an absolute or home path, a URL, a
+        // redirection, a variable, a flag, or no slash at all.
+        for hint in [
+            "npm test",
+            "cat /etc/hosts",
+            "ls ~/projects/app",
+            "curl https://example.com/a/b",
+            "make 2>/dev/null",
+            "echo $HOME/x",
+            "rm -rf -- -a/b",
+            "",
+        ] {
+            assert_eq!(worktree_path_refusal_note(&[bash(hint)], Some("2.1.300")), None, "{hint}");
+        }
+        // Only a Bash call: a Read of tests/eval is another refusal.
+        let read = RefusedCall { tool: "Read".into(), hint: "tests/eval/a.py".into(), count: 1 };
+        assert_eq!(worktree_path_refusal_note(&[read.clone()], Some("2.1.336")), None);
+        // One matching call among others is enough.
+        let calls = [read, bash("npm test"), bash("pytest tests/eval")];
+        assert_eq!(worktree_path_refusal_note(&calls, Some("2.1.330")), Some(WORKTREE_PATH_REFUSAL_NOTE));
+        // The fixed CLI, a newer one, an unknown or unreadable version, and nothing refused stay silent.
+        for v in [Some("2.1.337"), Some("2.2.0"), None, Some("unknown")] {
+            assert_eq!(worktree_path_refusal_note(&calls, v), None, "{v:?}");
+        }
+        assert_eq!(worktree_path_refusal_note(&[], Some("2.1.336")), None);
     }
 }
 
