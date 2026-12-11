@@ -13458,6 +13458,7 @@ wait
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
+            retry_watchdog: false,
         };
         let end = tokio::time::timeout(
             Duration::from_secs(10),
@@ -16043,6 +16044,7 @@ mod live_tests {
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
+            retry_watchdog: false,
         };
         // Read a stream to EOF the way the runner does, keyed by message id.
         let read = |events: &[serde_json::Value]| {
@@ -24153,7 +24155,8 @@ mod crew_tests {
 #[cfg(test)]
 mod cli_command_idle_tests {
     use crate::orchestrator::cli_runner::{
-        command_idle_window, idle_timeout_message, long_command_notice, read_stream, retry_idle_window, CliDialect,
+        command_idle_window, idle_timeout_message, long_command_notice, read_stream, retry_idle_window,
+        retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message, stage_retry_watchdog, CliDialect,
         IdleStall, OpenTool, OpenTools, ReadEnd, ReadLimits,
     };
     use serde_json::{json, Value};
@@ -24165,6 +24168,7 @@ mod cli_command_idle_tests {
         command_idle: Duration::from_millis(1500),
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
+        retry_watchdog: false,
     };
 
     fn tool_use(id: &str, name: &str, command: &str) -> Value {
@@ -24346,15 +24350,137 @@ mod cli_command_idle_tests {
 
     #[test]
     fn the_retry_window_is_the_delay_plus_the_plain_window() {
-        let idle = ReadLimits::STAGE.idle;
+        let stage = ReadLimits::STAGE;
+        let idle = stage.idle;
         // `CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS` at its 2.1.323 maximum.
-        assert_eq!(retry_idle_window(idle, Duration::from_millis(300_000)), Duration::from_secs(600));
-        assert_eq!(retry_idle_window(idle, Duration::ZERO), idle);
-        // Longer waits (a 429 Retry-After, CLAUDE_CODE_RETRY_WATCHDOG) are
-        // capped at the 300s overload ceiling: about 10 minutes at most.
-        assert_eq!(retry_idle_window(idle, Duration::from_secs(301)), Duration::from_secs(600));
-        assert_eq!(retry_idle_window(idle, Duration::from_secs(3_600)), Duration::from_secs(600));
-        assert_eq!(retry_idle_window(idle, Duration::MAX), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::from_millis(300_000)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::ZERO), idle);
+        // Longer waits (a 429 Retry-After) are capped at the 300s overload
+        // ceiling without CLAUDE_CODE_RETRY_WATCHDOG: about 10 minutes at most.
+        assert_eq!(retry_idle_window(&stage, Duration::from_secs(301)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::from_secs(1_500)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::from_secs(3_600)), Duration::from_secs(600));
+        assert_eq!(retry_idle_window(&stage, Duration::MAX), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn under_the_retry_watchdog_the_retry_window_reaches_the_hard_cap() {
+        let watchdog = ReadLimits::for_stage(None, true);
+        assert!(watchdog.retry_watchdog);
+        assert!(!ReadLimits::for_stage(None, false).retry_watchdog);
+        assert_eq!(watchdog.cap, Duration::from_secs(3_600), "the stage's hard cap");
+        let idle = watchdog.idle;
+        // Short delays read the same either way.
+        assert_eq!(retry_idle_window(&watchdog, Duration::ZERO), idle);
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(300)), Duration::from_secs(600));
+        // A 25-minute wait is honoured, not cut to 5.
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(1_500)), Duration::from_secs(1_500) + idle);
+        // A delay above the hard cap stops at it; the cap itself ends the stage.
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(3_600)), watchdog.cap + idle);
+        assert_eq!(retry_idle_window(&watchdog, Duration::from_secs(7_200)), watchdog.cap + idle);
+        assert_eq!(retry_idle_window(&watchdog, Duration::MAX), watchdog.cap + idle);
+    }
+
+    #[tokio::test]
+    async fn under_the_retry_watchdog_a_retry_delay_past_the_cap_ends_at_the_cap() {
+        let limits = ReadLimits { cap: Duration::from_millis(600), retry_watchdog: true, ..LIMITS };
+        let (rx, task) = stdout(vec![Some(api_retry(3_600_000, "overloaded"))], Duration::ZERO, false);
+        let end = tokio::time::timeout(Duration::from_secs(10), read_stream(rx, CliDialect::Claude, limits, |_| {}, |_| {}))
+            .await
+            .expect("read_stream never ended");
+        task.abort();
+        assert!(matches!(end, ReadEnd::AbsCap(None, _)), "got {end:?}");
+    }
+
+    #[test]
+    fn a_long_wait_under_the_retry_watchdog_is_journaled_as_it_starts() {
+        let watchdog = ReadLimits::for_stage(None, true);
+        assert_eq!(
+            retry_watchdog_notice(&api_retry(1_500_000, "overloaded"), &watchdog).as_deref(),
+            Some("waiting 25 min for the API, as CLAUDE_CODE_RETRY_WATCHDOG asks")
+        );
+        // Past the hard cap, the line names the cap.
+        assert_eq!(
+            retry_watchdog_notice(&api_retry(7_200_000, "overloaded"), &watchdog).as_deref(),
+            Some("waiting 60 min for the API, as CLAUDE_CODE_RETRY_WATCHDOG asks")
+        );
+        // A wait the plain window covers, any other line, or no watchdog: nothing.
+        assert_eq!(retry_watchdog_notice(&api_retry(300_000, "overloaded"), &watchdog), None);
+        assert_eq!(retry_watchdog_notice(&result(), &watchdog), None);
+        assert_eq!(retry_watchdog_notice(&api_retry(1_500_000, "overloaded"), &ReadLimits::STAGE), None);
+    }
+
+    #[test]
+    fn a_stall_under_the_retry_watchdog_says_claude_code_was_waiting_out_an_outage() {
+        let stall = IdleStall {
+            tool: None,
+            window: Duration::from_secs(1_800),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        let watchdog = ReadLimits::for_stage(None, true);
+        assert_eq!(
+            retry_watchdog_timeout_message(&stall, &watchdog).as_deref(),
+            Some("timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes")
+        );
+        assert_eq!(retry_watchdog_timeout_message(&stall, &ReadLimits::STAGE), None, "without the variable");
+        let no_retry = IdleStall { after_retry: None, ..stall.clone() };
+        assert_eq!(retry_watchdog_timeout_message(&no_retry, &watchdog), None);
+        let bash = OpenTool { id: "a".into(), name: "Bash".into(), command: Some("npm test".into()) };
+        assert_eq!(retry_watchdog_timeout_message(&IdleStall { tool: Some(bash), ..stall }, &watchdog), None);
+    }
+
+    #[test]
+    fn a_short_retry_under_the_retry_watchdog_keeps_the_plain_retry_message() {
+        // A 10s retry under the watchdog gets the plain window: the variable
+        // lengthened nothing, so the stall reads as any stall after a retry.
+        let watchdog = ReadLimits::for_stage(None, true);
+        let stall = IdleStall {
+            tool: None,
+            window: retry_idle_window(&watchdog, Duration::from_secs(10)),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        assert_eq!(retry_watchdog_timeout_message(&stall, &watchdog), None);
+        assert_eq!(
+            idle_timeout_message(&stall, None),
+            "timed out — no output for 6 minutes after an API retry (overloaded)"
+        );
+        // Up to the 300s a retry gets without the variable: still plain.
+        let at_plain_ceiling = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(300)), ..stall.clone() };
+        assert_eq!(retry_watchdog_timeout_message(&at_plain_ceiling, &watchdog), None);
+        // Past it, the wait is the watchdog's doing.
+        let lengthened = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(301)), ..stall };
+        assert!(retry_watchdog_timeout_message(&lengthened, &watchdog).is_some());
+    }
+
+    #[test]
+    fn the_retry_watchdog_is_read_from_the_env_and_settings_env_blocks() {
+        let env = |v: Value| json!({ "env": { "CLAUDE_CODE_RETRY_WATCHDOG": v } });
+        assert!(!retry_watchdog_on(None, &[]));
+        assert!(retry_watchdog_on(Some("1"), &[]));
+        assert!(retry_watchdog_on(Some("true"), &[json!({"env": {"OTHER": "1"}}), json!({})]));
+        assert!(!retry_watchdog_on(Some("0"), &[]));
+        assert!(!retry_watchdog_on(Some("  "), &[]));
+        assert!(retry_watchdog_on(None, &[env(json!("1"))]));
+        assert!(retry_watchdog_on(None, &[env(json!(true))]));
+        assert!(retry_watchdog_on(None, &[env(json!(1))]));
+        assert!(!retry_watchdog_on(None, &[env(json!(false))]));
+        // The highest-precedence document that names it decides, over the env.
+        assert!(!retry_watchdog_on(Some("1"), &[env(json!("0")), env(json!("1"))]));
+        assert!(retry_watchdog_on(Some("0"), &[json!({}), env(json!("on"))]));
+    }
+
+    #[test]
+    fn a_stage_reads_the_retry_watchdog_from_its_worktree_settings() {
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"env": {"CLAUDE_CODE_RETRY_WATCHDOG": "1"}}"#).unwrap();
+        assert!(stage_retry_watchdog(ws.path()));
+        // The local file ranks above the shared one.
+        std::fs::write(claude.join("settings.local.json"), r#"{"env": {"CLAUDE_CODE_RETRY_WATCHDOG": "0"}}"#).unwrap();
+        assert!(!stage_retry_watchdog(ws.path()));
     }
 
     #[test]
@@ -24412,8 +24538,8 @@ mod cli_command_idle_tests {
         assert_eq!(command_idle_window(Some(" 1200000 ")), Duration::from_secs(1260));
         assert_eq!(command_idle_window(Some("junk")), Duration::from_secs(660));
         assert_eq!(command_idle_window(Some("0")), Duration::from_secs(660));
-        assert_eq!(ReadLimits::for_stage(Some("900000")).command_idle, Duration::from_secs(960));
-        assert_eq!(ReadLimits::for_stage(None).cap, ReadLimits::STAGE.cap);
+        assert_eq!(ReadLimits::for_stage(Some("900000"), false).command_idle, Duration::from_secs(960));
+        assert_eq!(ReadLimits::for_stage(None, false).cap, ReadLimits::STAGE.cap);
     }
 
     #[test]

@@ -132,6 +132,18 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
       remedy: "Claude Code was still waiting on it. Check why it hangs, then resume or re-run.",
     };
   }
+  // "claude timed out — Claude Code was still waiting out an API outage
+  // (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes" (`retry_watchdog_timeout_message`).
+  const outage = /still waiting out an API outage \(CLAUDE_CODE_RETRY_WATCHDOG\) after (\d+ minutes?)/.exec(
+    raw.split("\n")[0],
+  );
+  if (outage) {
+    return {
+      title: `The API was still down after ${outage[1]}`,
+      remedy:
+        "Claude Code's unattended retry mode (CLAUDE_CODE_RETRY_WATCHDOG) was still waiting for the API. Check the provider's status, then resume or re-run.",
+    };
+  }
   // "claude timed out — no output for 10 minutes after an API retry (overloaded)".
   const retried = /no output for (\d+ minutes?) after an API retry(?: \(([^)]+)\))?/.exec(raw.split("\n")[0]);
   if (retried) {

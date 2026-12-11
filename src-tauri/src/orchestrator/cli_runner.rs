@@ -4132,19 +4132,95 @@ pub(crate) fn shows_a_request(v: &Value) -> bool {
     }
 }
 
-/// The longest retry delay [`retry_idle_window`] waits out: 300s, the
-/// ceiling Claude Code 2.1.323 set for `CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS`
-/// (529 overload backoff). A 429 `Retry-After` or a wait under
-/// `CLAUDE_CODE_RETRY_WATCHDOG` can be longer; it is capped here too, so the
-/// window after a retry stays about 10 minutes at most.
+/// The longest retry delay [`retry_idle_window`] waits out without
+/// [`RETRY_WATCHDOG_ENV`]: 300s, the ceiling Claude Code 2.1.323 set for
+/// `CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS` (529 overload backoff). A 429
+/// `Retry-After` can be longer; it is capped here too, so the window after a
+/// retry stays about 10 minutes at most.
 pub(crate) const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Claude Code's unattended retry mode: "For unattended sessions that need to
+/// wait through longer outages, set `CLAUDE_CODE_RETRY_WATCHDOG` instead"
+/// (<https://code.claude.com/docs/en/env-vars>). Octopush never sets it; when
+/// the user did ([`stage_retry_watchdog`]), a stage waits out the delay a
+/// `system/api_retry` reports up to its hard cap, not [`MAX_RETRY_DELAY`]
+/// (#1478).
+pub const RETRY_WATCHDOG_ENV: &str = "CLAUDE_CODE_RETRY_WATCHDOG";
+
 /// How long a Claude stage may stay silent after a `system/api_retry` that
-/// says it waits `retry_delay` before the next attempt: that delay (capped at
-/// [`MAX_RETRY_DELAY`]) plus the plain window for the attempt itself, never
-/// below `idle`.
-pub(crate) fn retry_idle_window(idle: std::time::Duration, retry_delay: std::time::Duration) -> std::time::Duration {
-    retry_delay.min(MAX_RETRY_DELAY).saturating_add(idle).max(idle)
+/// says it waits `retry_delay` before the next attempt: that delay plus the
+/// plain window for the attempt itself, never below `limits.idle`. The delay
+/// is capped at [`MAX_RETRY_DELAY`], or at the stage's hard cap
+/// (`limits.cap`) under [`RETRY_WATCHDOG_ENV`].
+pub(crate) fn retry_idle_window(limits: &ReadLimits, retry_delay: std::time::Duration) -> std::time::Duration {
+    retry_delay.min(retry_delay_ceiling(limits)).saturating_add(limits.idle).max(limits.idle)
+}
+
+/// The longest retry delay a stage waits out ([`retry_idle_window`]).
+fn retry_delay_ceiling(limits: &ReadLimits) -> std::time::Duration {
+    if limits.retry_watchdog {
+        limits.cap
+    } else {
+        MAX_RETRY_DELAY
+    }
+}
+
+/// The journal line when a `system/api_retry` starts a wait longer than
+/// [`MAX_RETRY_DELAY`] that the stage waits out only because of
+/// [`RETRY_WATCHDOG_ENV`]: "waiting 25 min for the API, as
+/// CLAUDE_CODE_RETRY_WATCHDOG asks". `None` for any other line, or without
+/// the variable.
+pub(crate) fn retry_watchdog_notice(value: &Value, limits: &ReadLimits) -> Option<String> {
+    if !limits.retry_watchdog {
+        return None;
+    }
+    let delay = crate::orchestrator::live::api_retry_delay(value).filter(|d| *d > MAX_RETRY_DELAY)?;
+    Some(format!(
+        "waiting {} min for the API, as {RETRY_WATCHDOG_ENV} asks",
+        minutes(delay.min(retry_delay_ceiling(limits)))
+    ))
+}
+
+/// Whether [`RETRY_WATCHDOG_ENV`] is on for a stage, from `process` (its
+/// value in the env the stage's CLI process gets) and `settings`, the
+/// Claude Code settings documents whose `env` block it reads, highest
+/// precedence first. Claude Code applies a settings `env` block over the
+/// environment it inherits, so the first document that names the variable
+/// decides; otherwise the process env does. On/off as [`env_switch_on`]
+/// reads it. Pure.
+pub(crate) fn retry_watchdog_on(process: Option<&str>, settings: &[Value]) -> bool {
+    let in_settings = settings.iter().find_map(|doc| {
+        match doc.get("env").and_then(Value::as_object)?.get(RETRY_WATCHDOG_ENV)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        }
+    });
+    env_switch_on(in_settings.as_deref().or(process))
+}
+
+/// [`retry_watchdog_on`] for a stage in `workspace`: the login-shell or app
+/// env ([`stage_env_value`]), then the managed settings files, the
+/// worktree's `.claude/settings.local.json` and `.claude/settings.json`, and
+/// the user's settings. A file that is missing or doesn't read is skipped.
+pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
+    use crate::otel_run_cost::{read_settings_file, user_settings_path, SettingsFile};
+    let mut docs: Vec<Value> = crate::agent_adapter::merge_managed_files(&crate::agent_adapter::read_managed_settings_files(
+        std::path::Path::new(crate::agent_adapter::MANAGED_SETTINGS_DIR),
+    ))
+    .into_iter()
+    .collect();
+    let files = [
+        Some(workspace.join(".claude").join("settings.local.json")),
+        Some(workspace.join(".claude").join("settings.json")),
+        user_settings_path(),
+    ];
+    for path in files.into_iter().flatten() {
+        if let SettingsFile::Read(doc) = read_settings_file(&path) {
+            docs.push(doc);
+        }
+    }
+    retry_watchdog_on(stage_env_value(RETRY_WATCHDOG_ENV).as_deref(), &docs)
 }
 
 /// The stage error for an idle stall, after the CLI's name: "timed out — no
@@ -4187,6 +4263,26 @@ pub(crate) fn idle_timeout_message(stall: &IdleStall, cli_version: Option<&str>)
     }
 }
 
+/// The stage error for an idle stall that came while Claude Code waited out
+/// an API retry under [`RETRY_WATCHDOG_ENV`]: "timed out — Claude Code was
+/// still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 65
+/// minutes". Only when the variable lengthened the wait: the window is past
+/// the longest one a retry gets without it ([`MAX_RETRY_DELAY`] plus
+/// `limits.idle`). `None` without the variable, after a shorter retry, with
+/// a tool call open, or when the last line was no retry
+/// ([`idle_timeout_message`] then).
+pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
+    let lengthened = stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle);
+    if !limits.retry_watchdog || !lengthened || stall.tool.is_some() || stall.after_retry.is_none() {
+        return None;
+    }
+    let m = minutes(stall.window);
+    let unit = if m == 1 { "minute" } else { "minutes" };
+    Some(format!(
+        "timed out — Claude Code was still waiting out an API outage ({RETRY_WATCHDOG_ENV}) after {m} {unit}"
+    ))
+}
+
 /// The journal line when a stage stays silent past the plain idle window
 /// because a command is still running.
 pub(crate) fn long_command_notice(window: std::time::Duration) -> String {
@@ -4214,6 +4310,9 @@ pub(crate) struct ReadLimits {
     pub command_idle: std::time::Duration,
     pub cap: std::time::Duration,
     pub settle: std::time::Duration,
+    /// The user turned on [`RETRY_WATCHDOG_ENV`]: a retry's delay is waited
+    /// out up to `cap` ([`retry_idle_window`]).
+    pub retry_watchdog: bool,
 }
 
 impl ReadLimits {
@@ -4222,12 +4321,14 @@ impl ReadLimits {
         command_idle: std::time::Duration::from_secs(BASH_MAX_TIMEOUT_DEFAULT_MS / 1000 + COMMAND_RESULT_SLACK_SECS),
         cap: std::time::Duration::from_secs(ABS_CAP_SECS),
         settle: std::time::Duration::from_secs(SETTLE_AFTER_RESULT_SECS),
+        retry_watchdog: false,
     };
 
     /// [`ReadLimits::STAGE`] with the command window from the stage env's
-    /// `BASH_MAX_TIMEOUT_MS` ([`command_idle_window`]).
-    pub(crate) fn for_stage(bash_max_timeout_ms: Option<&str>) -> ReadLimits {
-        ReadLimits { command_idle: command_idle_window(bash_max_timeout_ms), ..ReadLimits::STAGE }
+    /// `BASH_MAX_TIMEOUT_MS` ([`command_idle_window`]) and whether
+    /// [`RETRY_WATCHDOG_ENV`] is on ([`stage_retry_watchdog`]).
+    pub(crate) fn for_stage(bash_max_timeout_ms: Option<&str>, retry_watchdog: bool) -> ReadLimits {
+        ReadLimits { command_idle: command_idle_window(bash_max_timeout_ms), retry_watchdog, ..ReadLimits::STAGE }
     }
 }
 
@@ -4347,7 +4448,7 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         };
         if dialect == CliDialect::Claude {
             retry_wait = crate::orchestrator::live::api_retry_cause(&value).zip(
-                crate::orchestrator::live::api_retry_delay(&value).map(|d| retry_idle_window(limits.idle, d)),
+                crate::orchestrator::live::api_retry_delay(&value).map(|d| retry_idle_window(&limits, d)),
             );
             open.observe(&value);
             if shows_a_request(&value) || is_result_event(&value) {
@@ -4953,9 +5054,16 @@ impl CliRunner {
             &ctx.exec_isolation,
         )));
         let sandbox_watch_in_loop = std::sync::Arc::clone(&sandbox_watch);
+        // Claude Code's own unattended retry mode, when the user turned it on
+        // (#1478): a reported retry delay is waited out up to the hard cap.
+        let retry_watchdog = dialect == CliDialect::Claude && stage_retry_watchdog(&ctx.workspace_path);
+        let limits = ReadLimits::for_stage(stage_env_value("BASH_MAX_TIMEOUT_MS").as_deref(), retry_watchdog);
         let on_event = |value: &Value| match dialect {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
+                if let Some(note) = retry_watchdog_notice(value, &limits) {
+                    emitter.notice(&note);
+                }
                 if let Some(ran) = substituted_model(&stage.agent_model, value) {
                     let catalog = crate::token_engine::catalog();
                     emitter.notice(&ran_on_notice(&stage.agent_model, &ran, catalog.as_deref()));
@@ -5027,7 +5135,6 @@ impl CliRunner {
                 codex_accum.lock().session_id.as_deref(),
             )
         };
-        let limits = ReadLimits::for_stage(stage_env_value("BASH_MAX_TIMEOUT_MS").as_deref());
         let on_long_wait = |window: std::time::Duration| emitter.notice(&long_command_notice(window));
         let read_loop = read_stream(stdout, dialect, limits, on_event, on_long_wait);
 
@@ -5103,7 +5210,9 @@ impl CliRunner {
             ReadEnd::Eof(r, t) => (r, t, None, false),
             ReadEnd::Idle(r, t, stall) => {
                 let known = cli_version.as_ref().and_then(|v| v.version.as_deref());
-                (r, t, Some(idle_timeout_message(&stall, known)), false)
+                let msg = retry_watchdog_timeout_message(&stall, &limits)
+                    .unwrap_or_else(|| idle_timeout_message(&stall, known));
+                (r, t, Some(msg), false)
             }
             ReadEnd::AbsCap(r, t) => (r, t, Some("exceeded the 60-minute cap".to_string()), false),
             ReadEnd::Settled(r, t) => (Some(r), t, None, true),
