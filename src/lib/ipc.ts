@@ -2291,6 +2291,10 @@ export const ipc = {
    *  Code's managed settings on this Mac, read-only; null when none is set. */
   managedModelPricing: () =>
     invoke<ManagedModelPricing | null>("managed_model_pricing"),
+  /** Pipeline builder and Direct launcher: the effort an organization locked
+   *  or capped in Claude Code's managed settings on this Mac (read-only). */
+  managedClaudeEffort: () =>
+    invoke<ManagedClaudeEffort>("managed_claude_effort"),
   /** Direct launcher: the one model among `models` the installed Claude Code
    *  is too old to launch (`agent_adapter::CLAUDE_MODEL_FLOORS`), read from the
    *  cached version without probing; null when none or the version is unknown. */
@@ -2625,6 +2629,14 @@ export interface ManagedLongPromptRates {
   cacheWrite: number | null;
   cacheWrite5m: number | null;
   cacheWrite1h: number | null;
+}
+
+/** Claude Code's managed effort (`agent_adapter::ManagedEffort`): the level
+ *  every Claude Code stage runs at (`lockedEffortLevel`) and the level none
+ *  runs above (`maxEffortLevel`); null when unset. */
+export interface ManagedClaudeEffort {
+  locked: Effort | null;
+  max: Effort | null;
 }
 
 /** Claude Code's managed `modelPricing` (`agent_adapter::ModelPricing`): a

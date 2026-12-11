@@ -103,6 +103,7 @@ Current anchors:
 | `direct-launcher-offline` | Direct launcher, under the headline while the Mac is offline: "You're offline. A crew on cloud models can't start; …" | `PipelineSetup.tsx` |
 | `direct-launcher-stage-line` · `direct-launcher-runs-left` | Direct launcher, under the ticket rail: the chosen crew's stage line (the card with the pencil that unfolds the crew editor) · the runs-left line ("21 runs left this month"; only once the usage is read) | `direct/StageFlow.tsx` · `PipelineSetup.tsx` |
 | `direct-launcher-estimate` | Direct launcher, the Crew line: the "est. $low–$high" range (hover for the per-stage breakdown; once the estimate arrives) | `PipelineSetup.tsx` |
+| `direct-launcher-managed-effort` | Direct launcher, crew editor (unfolded from the stage line's pencil): the line under a Claude Code CLI stage's card, "Effort set by your organization: medium" (only while Claude Code's managed settings lock the effort, or cap it below the stage's level; a tour finds the first) | `direct/StageFlow.tsx` |
 | `direct-launcher-suggestion` | Direct launcher, under the stage line: "1 suggestion · Plan escalates in 7 of 10 runs", which opens the suggestions (only when this Mac's runs of the crew support one) | `direct/CrewSuggestionLine.tsx` via `PipelineSetup.tsx` |
 | `direct-launcher-cli-version` | Direct launcher: the amber "Update Claude Code" note (only on an old CLI) | `PipelineSetup.tsx` |
 | `direct-launcher-model-floor` | Direct launcher: the amber "Fable 5.2 needs Claude Code 2.1.321 or newer" line (only when a Claude Code CLI stage's model or escalation model needs a newer CLI) | `PipelineSetup.tsx` |
@@ -139,6 +140,7 @@ Current anchors:
 | `palette-talk` | Command palette: the Talk group (New conversation · Switch conversation… · Copy conversation as Markdown · Focus the waiting approval card, only while one waits; only with an active workspace) | `CommandPalette.tsx` |
 | `talk-switcher-input` · `talk-switcher-row` | ⌘⌥K in Talk, while open: the conversation switcher's query input · its first conversation row (only with one) | `chat/ConversationSwitcher.tsx` |
 | `builder-stage-reasoning` | Pipeline builder, Stage inspector: the Reasoning control (label + effort segments) | `builder/StageInspector.tsx` |
+| `builder-stage-managed-effort` | Pipeline builder, Stage inspector, under the Reasoning control of a Claude Code CLI stage: "Effort set by your organization: medium" (or "Effort capped by your organization: high"; only while Claude Code's managed settings lock the effort, or cap it below the stage's level) | `builder/StageInspector.tsx` |
 | `builder-stage-mcp` | Pipeline builder, Stage inspector: the "MCP servers" field (one toggle chip per server, all off by default; disabled on a CLI stage) | `builder/StageMcpServers.tsx` via `StageInspector.tsx` |
 | `builder-stage-track-record` | Pipeline builder, Stage inspector of a saved stage: the Track record section (its toggle, the record, the micro-history and suggestions) | `builder/TrackRecord.tsx` via `StageInspector.tsx` |
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
