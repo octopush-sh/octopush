@@ -5,11 +5,14 @@ Not a full recording. This directory holds a `SYNTHETIC` file instead of
 it; only the tests that name these files read them. When a full recording of
 2.1.340 (or later) is made, carry these files into it by hand.
 
-<<<<<<< HEAD
-Claude Code 2.1.340's changelog: skills, commands and agents from a project or
-plugin no longer load when the frontmatter at the top of their file is over
-64 KB, and `/status` names the file
-([CHANGELOG](https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md)).
+Two changes from Claude Code 2.1.340's changelog
+([CHANGELOG](https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md)):
+
+- skills, commands and agents from a project or plugin no longer load when the
+  frontmatter at the top of their file is over 64 KB, and `/status` names the
+  file;
+- a Team or Enterprise login that expires usually stops the run instead of
+  continuing on a saved Console sign-in.
 
 ## Provenance
 
@@ -17,22 +20,16 @@ plugin no longer load when the frontmatter at the top of their file is over
 |---|---|---|
 | `skills/frontmatter-limit/SKILL.md` | a committed skill with a small frontmatter (`name`, `description`, `allowed-tools`) | **hand-written** for the test, in the documented syntax (code.claude.com/docs/en/skills). The test pads its `description` so the frontmatter is exactly 64 × 1024 bytes, then one byte more |
 | `agents/frontmatter-limit.md` | a committed agent with a small frontmatter (`name`, `description`, `tools`, `model`) | **hand-written**, as above (code.claude.com/docs/en/sub-agents) |
-
-Assumptions: "the frontmatter" is the bytes between the opening and closing
-`---` lines, line breaks included and the fences left out, and "64 KB" is
-65,536 bytes; a file of exactly that size still loads. Replace with a real
-capture (a `/status` line naming the file) when one is made.
-||||||| a9862660
-=======
-## Provenance
-
-| File | Surface | Source |
-|---|---|---|
 | `stream-json/sign-in-expired.jsonl` | a `claude -p --output-format stream-json --verbose` crew stage on a claude.ai sign-in (`apiKeySource: "none"`) whose Team or Enterprise login expired mid-run: some work, then a synthetic assistant message (`model: "<synthetic>"`, `error: "authentication_failed"`) and an error `result` that carries the same words; exit 1 | **synthetic** — the behaviour is from the 2.1.340 changelog ("Changed Claude Code to usually stop when a Team or Enterprise login expires, instead of continuing on a saved Console sign-in"). The shape follows the 2.1.314 `subscriber-rate-limit-rejected.jsonl` recording (its CLI notice and `is_error` result), and `authentication_failed` is a documented `StopFailure` matcher value. The message's exact wording is **assumed**: `cli_runner::apply_sign_in_expired` keys on the `authentication_failed` notice, or on the phrases "OAuth token has expired", "Please run /login" and a login or sign-in that "expired" in the error. Replace with a scrubbed real capture when one is made |
 
-The exit code isn't in the file; the tests pass it.
+The exit code isn't in `sign-in-expired.jsonl`; the tests pass it.
 
-## How to record it
+Assumptions for the frontmatter files: "the frontmatter" is the bytes between
+the opening and closing `---` lines, line breaks included and the fences left
+out, and "64 KB" is 65,536 bytes; a file of exactly that size still loads.
+Replace with a real capture (a `/status` line naming the file) when one is made.
+
+## How to record the sign-in expiry
 
 Sign Claude Code in with a Team or Enterprise account, start a long
 `claude -p --output-format stream-json --verbose` run in a scratch project, and
@@ -40,4 +37,3 @@ end the org login while it runs (an admin can revoke the session, or let it
 reach its end). Keep the run from `system/init` to the `result` line, and the
 CLI's stderr beside it as `sign-in-expired.stderr.txt` if it wrote any. Scrub
 ids, paths and the account as the 2.1.327 fixtures did.
->>>>>>> origin/main
