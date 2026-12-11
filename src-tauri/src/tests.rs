@@ -24418,15 +24418,40 @@ mod cli_command_idle_tests {
             after_retry: Some("overloaded".into()),
             before_first_request: false,
         };
+        let watchdog = ReadLimits::for_stage(None, true);
         assert_eq!(
-            retry_watchdog_timeout_message(&stall, true).as_deref(),
+            retry_watchdog_timeout_message(&stall, &watchdog).as_deref(),
             Some("timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes")
         );
-        assert_eq!(retry_watchdog_timeout_message(&stall, false), None, "without the variable");
+        assert_eq!(retry_watchdog_timeout_message(&stall, &ReadLimits::STAGE), None, "without the variable");
         let no_retry = IdleStall { after_retry: None, ..stall.clone() };
-        assert_eq!(retry_watchdog_timeout_message(&no_retry, true), None);
+        assert_eq!(retry_watchdog_timeout_message(&no_retry, &watchdog), None);
         let bash = OpenTool { id: "a".into(), name: "Bash".into(), command: Some("npm test".into()) };
-        assert_eq!(retry_watchdog_timeout_message(&IdleStall { tool: Some(bash), ..stall }, true), None);
+        assert_eq!(retry_watchdog_timeout_message(&IdleStall { tool: Some(bash), ..stall }, &watchdog), None);
+    }
+
+    #[test]
+    fn a_short_retry_under_the_retry_watchdog_keeps_the_plain_retry_message() {
+        // A 10s retry under the watchdog gets the plain window: the variable
+        // lengthened nothing, so the stall reads as any stall after a retry.
+        let watchdog = ReadLimits::for_stage(None, true);
+        let stall = IdleStall {
+            tool: None,
+            window: retry_idle_window(&watchdog, Duration::from_secs(10)),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        assert_eq!(retry_watchdog_timeout_message(&stall, &watchdog), None);
+        assert_eq!(
+            idle_timeout_message(&stall, None),
+            "timed out — no output for 6 minutes after an API retry (overloaded)"
+        );
+        // Up to the 300s a retry gets without the variable: still plain.
+        let at_plain_ceiling = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(300)), ..stall.clone() };
+        assert_eq!(retry_watchdog_timeout_message(&at_plain_ceiling, &watchdog), None);
+        // Past it, the wait is the watchdog's doing.
+        let lengthened = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(301)), ..stall };
+        assert!(retry_watchdog_timeout_message(&lengthened, &watchdog).is_some());
     }
 
     #[test]

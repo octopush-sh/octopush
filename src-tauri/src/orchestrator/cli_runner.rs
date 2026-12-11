@@ -4266,10 +4266,14 @@ pub(crate) fn idle_timeout_message(stall: &IdleStall, cli_version: Option<&str>)
 /// The stage error for an idle stall that came while Claude Code waited out
 /// an API retry under [`RETRY_WATCHDOG_ENV`]: "timed out — Claude Code was
 /// still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 65
-/// minutes". `None` without the variable, with a tool call open, or when
-/// the last line was no retry ([`idle_timeout_message`] then).
-pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, retry_watchdog: bool) -> Option<String> {
-    if !retry_watchdog || stall.tool.is_some() || stall.after_retry.is_none() {
+/// minutes". Only when the variable lengthened the wait: the window is past
+/// the longest one a retry gets without it ([`MAX_RETRY_DELAY`] plus
+/// `limits.idle`). `None` without the variable, after a shorter retry, with
+/// a tool call open, or when the last line was no retry
+/// ([`idle_timeout_message`] then).
+pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
+    let lengthened = stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle);
+    if !limits.retry_watchdog || !lengthened || stall.tool.is_some() || stall.after_retry.is_none() {
         return None;
     }
     let m = minutes(stall.window);
@@ -5206,7 +5210,7 @@ impl CliRunner {
             ReadEnd::Eof(r, t) => (r, t, None, false),
             ReadEnd::Idle(r, t, stall) => {
                 let known = cli_version.as_ref().and_then(|v| v.version.as_deref());
-                let msg = retry_watchdog_timeout_message(&stall, limits.retry_watchdog)
+                let msg = retry_watchdog_timeout_message(&stall, &limits)
                     .unwrap_or_else(|| idle_timeout_message(&stall, known));
                 (r, t, Some(msg), false)
             }
