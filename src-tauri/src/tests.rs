@@ -25637,7 +25637,7 @@ mod secret_guard_tests {
         assert!(!starts_like_zip_within(&git, "server.key", id("server.key"), 1 << 20));
         // No blob in git: the worktree file's first bytes.
         std::fs::write(dir.path().join("New.key"), &keynote).unwrap();
-        assert!(starts_like_zip_within(&git, "New.key", git2::Oid::zero(), 16));
+        assert!(starts_like_zip_within(&git, "New.key", git2::Oid::ZERO_SHA1, 16));
     }
 
     #[test]
