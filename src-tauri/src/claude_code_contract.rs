@@ -1819,6 +1819,7 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     command_idle: std::time::Duration::from_secs(20),
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
+    retry_watchdog: false,
 };
 
 /// Feed `stream` to the production read loop, bounded so a regression that

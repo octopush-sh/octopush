@@ -201,7 +201,7 @@ pub fn detect(
 
 /// Claude Code's user settings file: `$CLAUDE_CONFIG_DIR/settings.json`
 /// when that is an absolute path, else `~/.claude/settings.json`.
-fn user_settings_path() -> Option<std::path::PathBuf> {
+pub(crate) fn user_settings_path() -> Option<std::path::PathBuf> {
     let config = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR").filter(|d| d.starts_with('/'));
     match config {
         Some(dir) => Some(std::path::PathBuf::from(dir).join("settings.json")),

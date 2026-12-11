@@ -143,6 +143,14 @@ describe("haltCause", () => {
       "No answer for 6 minutes after an API retry",
     );
   });
+  it("names an outage Claude Code's retry watchdog was still waiting out", () => {
+    const c = haltCause(
+      "claude timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes\nlast lines…",
+      25,
+    );
+    expect(c.title).toBe("The API was still down after 30 minutes");
+    expect(c.remedy).toMatch(/CLAUDE_CODE_RETRY_WATCHDOG/);
+  });
   it("names a stall before the first request, and the update that fixes it", () => {
     const hint =
       "Claude Code 2.1.327 fixes a hang before the first request when a model's settings fetch stalls (for example at a proxy). Update Claude Code";
