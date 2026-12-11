@@ -298,6 +298,7 @@ Current anchors:
 | `usage-managed-pricing` | Settings › Usage, under the headline: "Your organization set Claude Code's rates on this Mac (…)" (only while managed Claude Code settings carry a `modelPricing` table) | `settings/ManagedPricingNote.tsx` via `settings/UsagePane.tsx` |
 | `fleet-chip` | Window bar, right track: the fleet chip (`2 needs you` · `1 in flight` · `✓ 3 done`; only while the board has something) | `RunsTray.tsx` |
 | `mission-control-away` | Mission Control header: "While you were away" line | `MissionControl.tsx` |
+| `mission-control-sign-in` | Mission Control, a needs-you card whose stage an expired Claude sign-in stopped: its live line "Claude sign-in expired: run `claude /login`, then resume." (only then) | `MissionControl.tsx` |
 | `rail-menu-start-after` | Mission menu (rail, not on the project's main workspace): "Start after…" (while the menu is open) | `WorkspaceContextMenu.tsx` |
 | `starts-after-dialog` · `starts-after-auto-start` | The Start after dialog, while open · its "Start the run on its own" switch (only when the project has another mission) | `StartsAfterDialog.tsx` |
 | `rail-prerequisite` · `mission-control-card-prerequisite` | Rail row meta: the mute hourglass of a mission waiting on another · that mission's Mission Control card: the "Starts after …" line (only while it waits and has a card) | `PrerequisiteMark.tsx` via `WorkspaceRail.tsx` · `MissionControl.tsx` |

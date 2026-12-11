@@ -2686,6 +2686,91 @@ fn a_window_allowed_again_clears_the_wall_and_other_failures_keep_their_cause() 
     }
 }
 
+// ─── An expired Team/Enterprise sign-in → sign-in park (#1501) ────────────
+
+const SIGN_IN_REL: &str = "stream-json/sign-in-expired.jsonl";
+
+#[test]
+fn an_expired_sign_in_halts_the_stage_for_the_director_and_keeps_its_session() {
+    use crate::orchestrator::cli_runner::{
+        apply_plan_limit, apply_sign_in_expired, is_compaction_thrash, is_plan_limit, is_sign_in_expired,
+        AUTH_FAILED_ERROR, SIGN_IN_EXPIRED_LINE,
+    };
+    // Synthetic (see the 2.1.340 README): Claude Code 2.1.340 stops a stage
+    // whose Team or Enterprise login expired instead of going on on Console.
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(SIGN_IN_REL);
+    let events = rec.jsonl(SIGN_IN_REL);
+    let init = events.iter().find(|e| e["subtype"] == "init").unwrap();
+    assert_eq!(cli_auth_from_init(init), Some(CliAuth::Subscription), "[{fx}]");
+    let notice = events.iter().find(|e| e["error"] == AUTH_FAILED_ERROR).expect("the CLI's sign-in notice");
+    assert_eq!(notice["message"]["model"], "<synthetic>", "[{fx}]");
+
+    let watch = plan_watch(&events);
+    assert_eq!(watch.limit(), None, "[{fx}] not a plan wall");
+    let r = result_event(&fx, &events).to_string();
+    let parsed = parse_cli_result(&r, false, ArtifactKind::Diff, "").unwrap();
+    let out = apply_sign_in_expired(apply_plan_limit(parsed, &watch), &watch);
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
+    let err = out.error.as_deref().unwrap();
+    assert!(is_sign_in_expired(err) && !is_plan_limit(err) && !is_compaction_thrash(err), "[{fx}] {err}");
+    assert_eq!(err.lines().next(), Some(SIGN_IN_EXPIRED_LINE), "[{fx}] {err}");
+    assert!(err.contains("OAuth token has expired"), "[{fx}] the CLI's own words follow: {err}");
+    assert_eq!(out.session_id.as_deref(), Some("aaaaaaaa-0000-4000-8000-000000001501"), "[{fx}] session kept for Resume");
+    assert!((out.cost_usd - 0.0061).abs() < 1e-9, "[{fx}] spend kept");
+    assert!(!crate::fleet_status::is_transient_halt(Some(err)), "[{fx}] Resume alone doesn't fix it");
+    // Applied twice (or after another pass), it stays one halt.
+    let again = apply_sign_in_expired(out.clone(), &watch);
+    assert_eq!(again.error, out.error);
+
+    // A success-shaped result whose reply is the notice is the same stop.
+    let mut ok = result_event(&fx, &events).clone();
+    ok["is_error"] = Value::Bool(false);
+    let parsed = parse_cli_result(&ok.to_string(), true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(parsed.status, StageStatus::Done);
+    let out = apply_sign_in_expired(parsed, &watch);
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}] success-shaped stop");
+    assert!(out.artifact.text.is_empty(), "[{fx}] the notice is not an artifact");
+
+    // The words alone (no notice, as on stderr) are enough for a failure.
+    let quiet: Vec<Value> = events.iter().filter(|e| e["error"] != AUTH_FAILED_ERROR).cloned().collect();
+    let watch = plan_watch(&quiet);
+    let parsed = parse_cli_result(&r, false, ArtifactKind::Diff, "").unwrap();
+    assert!(is_sign_in_expired(apply_sign_in_expired(parsed, &watch).error.as_deref().unwrap()), "[{fx}]");
+}
+
+#[test]
+fn an_expired_sign_in_is_never_read_into_an_api_key_session_or_finished_work() {
+    use crate::orchestrator::cli_runner::{apply_sign_in_expired, is_budget_stop, is_sign_in_expired, BUDGET_STOP_SUBTYPE};
+    let rec = synthesized("2.1.340");
+    let fx = rec.label(SIGN_IN_REL);
+    let events = rec.jsonl(SIGN_IN_REL);
+    let r = result_event(&fx, &events).clone();
+
+    // An API-key session's stream never reaches the watch (`run_attempt`
+    // feeds it only past a non-API-key init): a revoked key isn't a sign-in.
+    let unfed = crate::orchestrator::cli_runner::PlanLimitWatch::default();
+    let parsed = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, "").unwrap();
+    assert!(!is_sign_in_expired(apply_sign_in_expired(parsed, &unfed).error.as_deref().unwrap()), "[{fx}]");
+
+    // Finished work that only talks about logins stays finished work.
+    let watch = plan_watch(&events[..2]);
+    let mut done = r.clone();
+    done["is_error"] = Value::Bool(false);
+    done["result"] = Value::from("Fixed the bug where a login expired silently; users now see Please run /login.");
+    let parsed = parse_cli_result(&done.to_string(), true, ArtifactKind::Note, "").unwrap();
+    let out = apply_sign_in_expired(parsed, &watch);
+    assert_eq!(out.status, StageStatus::Done, "[{fx}] no notice, no stop");
+
+    // A budget stop keeps its own cause, notice or not.
+    let watch = plan_watch(&events);
+    let mut budget = r.clone();
+    budget["subtype"] = Value::from(BUDGET_STOP_SUBTYPE);
+    let parsed = parse_cli_result(&budget.to_string(), true, ArtifactKind::Note, "").unwrap();
+    let err = apply_sign_in_expired(parsed, &watch).error.unwrap();
+    assert!(is_budget_stop(&err) && !is_sign_in_expired(&err), "[{fx}] {err}");
+}
+
 #[test]
 fn rate_limit_event_missing_fields_degrade_without_panicking() {
     let rec = recording("2.1.314");
