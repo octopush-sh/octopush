@@ -109,7 +109,8 @@ describe("ResultCard", () => {
     previewWindowRefusal.mockReturnValue(new Promise((r) => (answer = r)));
     const { container } = mount(report());
     expect(await screen.findByText("checking the page…")).toBeInTheDocument();
-    expect(previewWindowRefusal).toHaveBeenCalledWith(WS, "/site/a.html");
+    // The ask runs in an effect that can land after the text paints (#1521).
+    await waitFor(() => expect(previewWindowRefusal).toHaveBeenCalledWith(WS, "/site/a.html"));
     expect(container.querySelector("iframe")).toBeNull();
     await act(async () => answer("it asks to open another page on its own (a meta refresh)"));
     expect(screen.getByText("The window doesn't show this page: it asks to open another page on its own (a meta refresh).")).toBeInTheDocument();
