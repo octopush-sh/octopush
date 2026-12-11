@@ -12,6 +12,9 @@ export function repoHooksLine(notice: RepoHooksNotice, sandboxed: boolean): stri
     notice.servers.length > 0 ? `${notice.servers.length} MCP ${notice.servers.length === 1 ? "server" : "servers"}` : "",
     shells > 0 ? `${shells} skill shell ${shells === 1 ? "command" : "commands"}` : "",
   ].filter(Boolean);
+  if (parts.length === 0) {
+    return `Some of this repo's own Claude Code files won't load in Claude CLI stages.`;
+  }
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
   return `This repo's own Claude Code config runs ${list}${sandboxed ? ", and it runs inside the sandbox" : ""}.`;
 }
@@ -26,6 +29,11 @@ export function repoHooksItems(notice: RepoHooksNotice): string[] {
     ...notice.skillShells.map((s) => `Runs as the skill loads · /${s.skill} · ${s.command.split("\n").join("; ")}`),
   ];
 }
+
+/** The heading over the files Claude Code won't load (`notice.wontLoad`),
+ *  each listed by its path under it. */
+export const WONT_LOAD_LINE =
+  "Won't load in Claude CLI stages: frontmatter over 64 KB, which Claude Code 2.1.340 and newer skip. Talk still loads the skills and agents among them.";
 
 /** The launcher's opt-in and the line under it. */
 export const SKILL_SHELL_OFF_LABEL = "Don't run skill shell commands in crews";

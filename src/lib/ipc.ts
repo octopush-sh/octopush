@@ -2683,6 +2683,9 @@ export interface RepoHooksNotice {
   skillShells: { skill: string; command: string }[];
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
+  /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
+   *  Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB. */
+  wontLoad: string[];
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

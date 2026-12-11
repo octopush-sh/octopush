@@ -6,7 +6,8 @@ const notice = (
   hooks: RepoHooksNotice["hooks"],
   servers: RepoHooksNotice["servers"],
   skillShells: RepoHooksNotice["skillShells"] = [],
-): RepoHooksNotice => ({ hooks, servers, skillShells, hash: "h" });
+  wontLoad: string[] = [],
+): RepoHooksNotice => ({ hooks, servers, skillShells, hash: "h", wontLoad });
 
 describe("repoHooksLine", () => {
   it("counts hooks, the status line and servers", () => {
@@ -30,6 +31,18 @@ describe("repoHooksLine", () => {
     expect(
       repoHooksLine(notice([{ event: "Stop", matcher: null, kind: "command", runs: "a" }], [{ name: "db", runs: "x" }], [...one, ...one]), false),
     ).toBe("This repo's own Claude Code config runs 1 hook, 1 MCP server and 2 skill shell commands.");
+  });
+
+  it("says files won't load when nothing runs", () => {
+    const huge = [".claude/skills/huge/SKILL.md"];
+    expect(repoHooksLine(notice([], [], [], huge), false)).toBe(
+      "Some of this repo's own Claude Code files won't load in Claude CLI stages.",
+    );
+    // Something runs: the line counts it, and the files are listed apart.
+    expect(repoHooksLine(notice([], [{ name: "db", runs: "x" }], [], huge), false)).toBe(
+      "This repo's own Claude Code config runs 1 MCP server.",
+    );
+    expect(repoHooksItems(notice([], [], [], huge))).toEqual([]);
   });
 });
 

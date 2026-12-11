@@ -15,7 +15,7 @@
 //! | `claude -p --output-format stream-json --verbose` (+ `--resume`) | `orchestrator::cli_runner`, `orchestrator::live` |
 //! | transcript JSONL (`~/.claude/projects/<cwd>/<session>.jsonl`) | `transcripts` |
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
-//! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`) | `skills`, `skills::agents` |
+//! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -3912,6 +3912,84 @@ fn definitions_missing_fields_are_rejected_not_a_panic() {
     assert_eq!(d.max_turns, Some(4));
     // Removing `effort:` altogether is also fine.
     assert_eq!(crate::skills::agents::parse_agent_definition(&drop_line(&agent, "effort:"), "project").unwrap().effort, None);
+}
+
+const FRONTMATTER_LIMIT_VERSION: &str = "2.1.340";
+const LIMIT_SKILL_REL: &str = "skills/frontmatter-limit/SKILL.md";
+const LIMIT_AGENT_REL: &str = "agents/frontmatter-limit.md";
+
+/// `text` with its `description:` line padded so the frontmatter is exactly
+/// `bytes` long.
+fn frontmatter_of_size(fx: &str, text: &str, bytes: usize) -> String {
+    let now = crate::skills::frontmatter_bytes(text).unwrap_or_else(|| panic!("[{fx}] has no frontmatter"));
+    assert!(now < bytes, "[{fx}] frontmatter is already {now} bytes");
+    let at = text.find("\ndescription: ").unwrap_or_else(|| panic!("[{fx}] has no description")) + 1;
+    let end = at + text[at..].find('\n').unwrap();
+    let padded = format!("{}{}{}", &text[..end], "x".repeat(bytes - now), &text[end..]);
+    assert_eq!(crate::skills::frontmatter_bytes(&padded), Some(bytes), "[{fx}]");
+    padded
+}
+
+#[test]
+fn frontmatter_over_64_kb_wont_load_in_claude_code_stages() {
+    use crate::skills::{CLI_FRONTMATTER_MAX_BYTES, CLI_FRONTMATTER_REASON};
+    // Synthetic (see the 2.1.340 README): Claude Code 2.1.340+ doesn't load a
+    // project's skill, command or agent whose frontmatter is over 64 KB.
+    let rec = synthesized(FRONTMATTER_LIMIT_VERSION);
+    let (skill_fx, agent_fx) = (rec.label(LIMIT_SKILL_REL), rec.label(LIMIT_AGENT_REL));
+    let (skill, agent) = (rec.text(LIMIT_SKILL_REL), rec.text(LIMIT_AGENT_REL));
+    for (bytes, over) in [(CLI_FRONTMATTER_MAX_BYTES, false), (CLI_FRONTMATTER_MAX_BYTES + 1, true)] {
+        let wt = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let project_skill = wt.path().join(".claude/skills/frontmatter-limit/SKILL.md");
+        let project_agent = wt.path().join(".claude/agents/frontmatter-limit.md");
+        let user_skill = home.path().join(".claude/skills/mine/SKILL.md");
+        let user_padded = frontmatter_of_size(&skill_fx, &skill.replace("name: frontmatter-limit", "name: mine"), bytes);
+        for (to, text) in [
+            (&project_skill, frontmatter_of_size(&skill_fx, &skill, bytes)),
+            (&project_agent, frontmatter_of_size(&agent_fx, &agent, bytes)),
+            (&user_skill, user_padded),
+        ] {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, text).unwrap();
+        }
+        let skills = crate::skills::scan_skills_in(wt.path(), Some(home.path()));
+        let agents = crate::skills::agents::scan_agent_files_in(wt.path(), Some(home.path()));
+        let hooks = crate::repo_hooks::read(wt.path());
+        // Talk keeps every skill and agent either way: its own loader has no such limit.
+        let names: Vec<&str> = skills.found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["frontmatter-limit", "mine"], "[{skill_fx}] at {bytes} bytes");
+        assert!(skills.skipped.is_empty() && agents.skipped.is_empty(), "[{skill_fx}] never read is another list");
+        assert_eq!(agents.found.len(), 1, "[{agent_fx}] at {bytes} bytes");
+        // The user's own skill is never limited.
+        assert_eq!(skills.found[1].cli_note, None, "[{skill_fx}] a user skill at {bytes} bytes");
+        if !over {
+            assert_eq!(skills.found[0].cli_note, None, "[{skill_fx}] exactly 64 KB still loads");
+            assert!(skills.cli_skipped.is_empty() && agents.cli_skipped.is_empty(), "[{skill_fx}] exactly 64 KB");
+            assert_eq!(hooks, None, "[{skill_fx}] the launcher stays silent at exactly 64 KB");
+            continue;
+        }
+        assert_eq!(skills.found[0].cli_note.as_deref(), Some(CLI_FRONTMATTER_REASON), "[{skill_fx}]");
+        assert_eq!(skills.found[0].meta().cli_note.as_deref(), Some(CLI_FRONTMATTER_REASON), "[{skill_fx}] the picker's note");
+        let noted = |scan: &[crate::skills::SkippedDefinition]| -> Vec<(String, String)> {
+            scan.iter().map(|s| (s.label.clone(), s.reason.clone())).collect()
+        };
+        assert_eq!(
+            noted(&skills.cli_skipped),
+            [(".claude/skills/frontmatter-limit/SKILL.md".to_string(), CLI_FRONTMATTER_REASON.to_string())],
+            "[{skill_fx}]"
+        );
+        assert_eq!(
+            noted(&agents.cli_skipped),
+            [(".claude/agents/frontmatter-limit.md".to_string(), CLI_FRONTMATTER_REASON.to_string())],
+            "[{agent_fx}]"
+        );
+        let full = std::fs::canonicalize(&project_skill).unwrap();
+        assert_eq!(skills.cli_skipped[0].path, full.display().to_string(), "[{skill_fx}] the full path");
+        // The Direct launcher names both files, though neither runs anything.
+        let hooks = hooks.unwrap_or_else(|| panic!("[{skill_fx}] the launcher must name the files"));
+        assert_eq!(hooks.wont_load, [".claude/skills/frontmatter-limit/SKILL.md", ".claude/agents/frontmatter-limit.md"]);
+    }
 }
 
 // ─── `claude mcp add` argv ───────────────────────────────────────────────
