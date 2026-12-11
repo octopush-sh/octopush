@@ -1094,6 +1094,13 @@ pub fn merge_managed_files(docs: &[serde_json::Value]) -> Option<serde_json::Val
 /// applies. `managedSourcesBehavior` is read from the first source that sets
 /// it. Pure.
 pub fn managed_model_pricing(mdm: Option<&serde_json::Value>, files: Option<&serde_json::Value>) -> Option<ModelPricing> {
+    parse_model_pricing(managed_setting(mdm, files, "modelPricing")?)
+}
+
+/// The value of managed setting `key` Claude Code would apply from the
+/// configuration profile (`mdm`) and the merged files (`files`), by the
+/// source rules [`managed_model_pricing`] describes. Pure.
+fn managed_setting<'a>(mdm: Option<&'a serde_json::Value>, files: Option<&'a serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
     let sources: Vec<&serde_json::Map<String, serde_json::Value>> =
         [mdm, files].into_iter().flatten().filter_map(serde_json::Value::as_object).collect();
     let merge = sources
@@ -1101,16 +1108,84 @@ pub fn managed_model_pricing(mdm: Option<&serde_json::Value>, files: Option<&ser
         .find_map(|s| s.get("managedSourcesBehavior"))
         .and_then(serde_json::Value::as_str)
         == Some("merge");
-    let pricing = if merge {
-        sources.iter().find_map(|s| s.get("modelPricing"))
+    if merge {
+        sources.iter().find_map(|s| s.get(key))
     } else {
         sources
             .iter()
             .copied()
             .find(|s| s.keys().any(|k| !NON_POLICY_KEYS.contains(&k.as_str())))?
-            .get("modelPricing")
+            .get(key)
+    }
+}
+
+// ─── Managed effort (#1502) ─────────────────────────────────────────────
+//
+// An organization can lock Claude Code's effort level (`lockedEffortLevel`,
+// Claude Code 2.1.340+) or cap it (`maxEffortLevel`). A Claude Code stage
+// then runs at that level whatever its own `--effort` says, so the stage
+// records the level it really ran at: the estimate and the crew report key
+// on it. Only Claude Code reads these; API, Codex and Talk stages don't.
+
+/// The first Claude Code release that honours `lockedEffortLevel`.
+pub const LOCKED_EFFORT_FLOOR: &str = "2.1.340";
+
+/// The effort an organization set for Claude Code: a level every stage runs
+/// at (`locked`) and a level none runs above (`max`). A value that isn't one
+/// of Claude Code's levels is read as unset, as a mistyped key is.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedEffort {
+    pub locked: Option<crate::providers::Effort>,
+    pub max: Option<crate::providers::Effort>,
+}
+
+/// An effort's place in Claude Code's order, lowest first.
+fn effort_rank(e: crate::providers::Effort) -> u8 {
+    use crate::providers::Effort;
+    match e {
+        Effort::Least | Effort::Low => 0,
+        Effort::Medium => 1,
+        Effort::High => 2,
+        Effort::Xhigh => 3,
+        Effort::Max => 4,
+    }
+}
+
+impl ManagedEffort {
+    /// The effort a Claude Code stage asking for `effort` runs at on Claude
+    /// Code `cli_version` (`None`: unknown, read as current): the locked level
+    /// when set and the CLI honours it, else `effort` capped at `max`. A stage
+    /// with no effort keeps the CLI's own default under a cap.
+    pub fn effective(&self, effort: Option<crate::providers::Effort>, cli_version: Option<&str>) -> Option<crate::providers::Effort> {
+        let honours_lock = cli_version.is_none_or(|v| version_at_least(v, LOCKED_EFFORT_FLOOR));
+        if let Some(locked) = self.locked.filter(|_| honours_lock) {
+            return Some(locked);
+        }
+        match (effort, self.max) {
+            (Some(e), Some(m)) if effort_rank(e) > effort_rank(m) => Some(m),
+            _ => effort,
+        }
+    }
+}
+
+/// [`ManagedEffort`] from these sources, by the same rules as
+/// [`managed_model_pricing`], each key on its own. Pure.
+pub fn managed_effort(mdm: Option<&serde_json::Value>, files: Option<&serde_json::Value>) -> ManagedEffort {
+    let level = |key: &str| {
+        managed_setting(mdm, files, key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::providers::Effort::from_str)
     };
-    parse_model_pricing(pricing?)
+    ManagedEffort { locked: level("lockedEffortLevel"), max: level("maxEffortLevel") }
+}
+
+/// The managed effort on this Mac, read-only; both unset when no managed
+/// source Octopush can see sets one.
+pub fn read_managed_effort() -> ManagedEffort {
+    let mdm = read_managed_preferences(Path::new(MANAGED_PREFERENCES_PLIST));
+    let files = merge_managed_files(&read_managed_settings_files(Path::new(MANAGED_SETTINGS_DIR)));
+    managed_effort(mdm.as_ref(), files.as_ref())
 }
 
 /// The JSON documents in a managed settings directory, in the order Claude

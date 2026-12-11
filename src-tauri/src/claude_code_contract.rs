@@ -21,6 +21,7 @@
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
+//! | managed settings `lockedEffortLevel`, `maxEffortLevel` (same sources) | `agent_adapter::managed_effort`, `orchestrator::managed_stage_effort` |
 //! | OpenTelemetry logs export, OTLP/HTTP JSON (`claude_code.api_request`) | `otel_receiver::parse_logs` |
 
 use serde_json::Value;
@@ -992,7 +993,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -3268,6 +3269,78 @@ fn model_pricing_follows_managed_source_precedence() {
     let table = managed_model_pricing(Some(&mdm_both), Some(&files)).unwrap();
     assert_eq!(table.multiplier, Some(0.7));
     assert!(table.overrides.is_empty());
+}
+
+// ─── Managed effort (`lockedEffortLevel`, `maxEffortLevel`, #1502) ─────────
+
+const MANAGED_EFFORT_VERSION: &str = "2.1.340";
+
+#[test]
+fn managed_effort_reads_a_lock_a_cap_and_drops_a_mistyped_value() {
+    use crate::agent_adapter::{managed_effort, ManagedEffort};
+    use crate::providers::Effort;
+    let rec = synthesized(MANAGED_EFFORT_VERSION);
+    let locked = rec.json("managed-settings/locked-effort.json");
+    let capped = rec.json("managed-settings/max-effort.json");
+    let mistyped = rec.json("managed-settings/mistyped-effort.json");
+    let fx = rec.label("managed-settings/locked-effort.json");
+    assert_eq!(require_str(&fx, &locked, "lockedEffortLevel"), "medium");
+
+    assert_eq!(managed_effort(None, Some(&locked)), ManagedEffort { locked: Some(Effort::Medium), max: None });
+    assert_eq!(managed_effort(Some(&capped), None), ManagedEffort { locked: None, max: Some(Effort::High) });
+    // A number and a misspelt level read as unset, never as a level.
+    assert_eq!(managed_effort(None, Some(&mistyped)), ManagedEffort::default());
+    assert_eq!(managed_effort(None, None), ManagedEffort::default());
+
+    // The same source rules as `modelPricing`: first-wins by default, so a
+    // profile that sets policy hides the files' lock …
+    assert_eq!(managed_effort(Some(&capped), Some(&locked)), ManagedEffort { locked: None, max: Some(Effort::High) });
+    // … and under "merge" each key comes from the first source that sets it.
+    let mut merge = capped.clone();
+    merge["managedSourcesBehavior"] = Value::from("merge");
+    assert_eq!(managed_effort(Some(&merge), Some(&locked)), ManagedEffort { locked: Some(Effort::Medium), max: Some(Effort::High) });
+
+    // Drop-ins merge into one document: a later file's lock wins.
+    let docs = [locked.clone(), serde_json::json!({ "lockedEffortLevel": "low" }), capped.clone()];
+    let files = crate::agent_adapter::merge_managed_files(&docs);
+    assert_eq!(managed_effort(None, files.as_ref()), ManagedEffort { locked: Some(Effort::Low), max: Some(Effort::High) });
+
+    // What the UI reads.
+    let wire = serde_json::to_value(managed_effort(Some(&merge), Some(&locked))).unwrap();
+    assert_eq!(wire, serde_json::json!({ "locked": "medium", "max": "high" }));
+}
+
+#[test]
+fn managed_effort_gives_the_level_a_claude_code_stage_runs_at() {
+    use crate::agent_adapter::ManagedEffort;
+    use crate::orchestrator::managed_stage_effort;
+    use crate::providers::Effort;
+    let lock = ManagedEffort { locked: Some(Effort::Medium), max: None };
+    let cap = ManagedEffort { locked: None, max: Some(Effort::High) };
+    let both = ManagedEffort { locked: Some(Effort::Low), max: Some(Effort::High) };
+    let claude = |m: &ManagedEffort, e, v| managed_stage_effort("cli", "claude-opus-5-5", e, m, v);
+
+    // A lock replaces the stage's own level, and gives one to a stage on Auto.
+    assert_eq!(claude(&lock, Some(Effort::Max), Some("2.1.340")), Some(Effort::Medium));
+    assert_eq!(claude(&lock, None, Some("2.1.341")), Some(Effort::Medium));
+    // An unknown version is read as current.
+    assert_eq!(claude(&lock, Some(Effort::High), None), Some(Effort::Medium));
+    // A Claude Code before 2.1.340 doesn't know the lock.
+    assert_eq!(claude(&lock, Some(Effort::High), Some("2.1.339")), Some(Effort::High));
+    // A cap lowers a level above it and leaves the rest, Auto included.
+    assert_eq!(claude(&cap, Some(Effort::Max), Some("2.1.340")), Some(Effort::High));
+    assert_eq!(claude(&cap, Some(Effort::Xhigh), Some("2.1.339")), Some(Effort::High));
+    assert_eq!(claude(&cap, Some(Effort::Low), None), Some(Effort::Low));
+    assert_eq!(claude(&cap, None, None), None);
+    // The lock beats the cap; without the lock the cap still applies.
+    assert_eq!(claude(&both, Some(Effort::Max), None), Some(Effort::Low));
+    assert_eq!(claude(&both, Some(Effort::Max), Some("2.1.330")), Some(Effort::High));
+    // Nothing set: the stage keeps its own.
+    assert_eq!(claude(&ManagedEffort::default(), Some(Effort::Max), None), Some(Effort::Max));
+
+    // Only Claude Code reads it: API and Codex stages keep their level.
+    assert_eq!(managed_stage_effort("api", "claude-opus-5-5", Some(Effort::Max), &both, None), Some(Effort::Max));
+    assert_eq!(managed_stage_effort("cli", "gpt-5.5", Some(Effort::Max), &both, None), Some(Effort::Max));
 }
 
 // ─── `system/init` `model` → the model a stage ran on (#791) ──

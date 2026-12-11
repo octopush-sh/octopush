@@ -6,6 +6,8 @@ import { iconForRole } from "../../lib/roleIcons";
 import { shortModel } from "../../lib/modelLabel";
 import { stageTitle } from "../../lib/stageMeta";
 import { effortApplies } from "../../lib/claudeCli";
+import { effectiveClaudeEffort, managedEffortBinds, managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
+import type { Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { ModelPicker } from "../ModelPicker";
 import { Reveal } from "../primitives/Reveal";
 import { IconAction } from "../controls/Button";
@@ -26,6 +28,16 @@ function escalationLabel(s: PipelineStage, model: string): string | null {
   return null;
 }
 
+/** The effort a stage running `model` really runs at, and the note saying an
+ *  organization set it (#1502; Claude Code CLI stages only), or no effort
+ *  where effort doesn't reach the agent. */
+function stageEffort(s: PipelineStage, model: string, managed: ManagedClaudeEffort | null): { effort: Effort | null; note: string | null } {
+  if (!effortApplies(s.substrate, model)) return { effort: null, note: null };
+  const binding = managedEffortBinds(s.substrate, model) ? managed : null;
+  const own = s.effort ?? null;
+  return { effort: effectiveClaudeEffort(binding, own), note: managedEffortNote(binding, own) };
+}
+
 /** The selected crew at two altitudes (Atelier, refined, #1352 PR 7: the
  *  stage line is a card, spec §4.4). At rest: ONE quiet line —
  *  role icon + name (+ the overridden model in mute), hairline connectors, the
@@ -41,6 +53,8 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
   // pencil is ever touched, no CrewCard/ModelPicker exists in the DOM at all
   // (the quiet line is the only crew content until the user asks for more).
   const [everOpened, setEverOpened] = useState(false);
+  // An organization's lock or cap on Claude Code's effort (#1502).
+  const managed = useManagedClaudeEffort(stages.some((s) => s.substrate === "cli"));
 
   return (
     <div>
@@ -55,6 +69,7 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
             const model = override ?? s.agentModel;
             const escLabel = escalationLabel(s, model);
             const looping = s.loopTargetPosition !== null;
+            const { effort, note } = stageEffort(s, model, managed);
             return (
               <span key={s.id} className="flex items-center">
                 {i > 0 && <span className="mx-2.5 h-px w-[22px] shrink-0 bg-octo-hairline" aria-hidden="true" />}
@@ -74,9 +89,9 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
                     · {override}
                   </span>
                 )}
-                {s.effort && effortApplies(s.substrate, model) && (
-                  <span className="ml-1.5 font-mono text-[10px] text-octo-mute" title="Reasoning effort for this stage">
-                    · {s.effort}
+                {effort && (
+                  <span className="ml-1.5 font-mono text-[10px] text-octo-mute" title={note ?? "Reasoning effort for this stage"}>
+                    · {effort}
                   </span>
                 )}
                 {escLabel && (
@@ -120,6 +135,7 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
                 stage={s}
                 index={i}
                 model={overrides[s.position] ?? s.agentModel}
+                managed={managed}
                 onModel={(m) => onOverride(s.position, m)}
               />
             ))}
@@ -134,11 +150,13 @@ function CrewCard({
   stage,
   index,
   model,
+  managed,
   onModel,
 }: {
   stage: PipelineStage;
   index: number;
   model: string;
+  managed: ManagedClaudeEffort | null;
   onModel: (m: string) => void;
 }) {
   const Icon = iconForRole(stage.role);
@@ -148,6 +166,7 @@ function CrewCard({
   const granted = (toolId: string) => cliManaged || !stage.tools || stage.tools.includes(toolId);
   const looping = stage.loopTargetPosition !== null;
   const escLabel = escalationLabel(stage, model);
+  const { effort, note } = stageEffort(stage, model, managed);
 
   return (
     <div
@@ -183,12 +202,12 @@ function CrewCard({
         >
           {stage.substrate}
         </span>
-        {stage.effort && effortApplies(stage.substrate, model) && (
+        {effort && (
           <span
             className="rounded-control bg-octo-panel-2 px-1.5 py-0.5 font-mono text-[10.5px] text-octo-sage"
-            title="Reasoning effort for this stage"
+            title={note ?? "Reasoning effort for this stage"}
           >
-            {stage.effort}
+            {effort}
           </span>
         )}
         {escLabel && (
@@ -221,6 +240,12 @@ function CrewCard({
           )}
         </span>
       </div>
+
+      {note && (
+        <span className="octo-fade-in text-[12px] leading-snug text-octo-mute" data-tour="direct-launcher-managed-effort">
+          {note}
+        </span>
+      )}
     </div>
   );
 }
