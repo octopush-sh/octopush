@@ -94,7 +94,7 @@ import { setPrerequisiteOpener, usePrerequisitesStore } from "./stores/prerequis
 import { useThemeStore } from "./stores/themeStore";
 import { useTokenStore } from "./stores/tokenStore";
 import { useTerminalsStore, type TerminalState } from "./stores/terminalsStore";
-import { focus as focusPane, useTerminalLayoutStore } from "./stores/terminalLayoutStore";
+import { focus as focusPane, step as stepLayout, useTerminalLayoutStore } from "./stores/terminalLayoutStore";
 import { useTerminalSlotsStore } from "./stores/terminalSlotsStore";
 import { useChatStore, workingTalkWorkspaces } from "./stores/chatStore";
 import { usePermissionModeStore } from "./stores/permissionModeStore";
@@ -1381,6 +1381,9 @@ function App() {
         activeWorkspaceId ? useTerminalsStore.getState().getPaneId(activeWorkspaceId) : null,
       setActiveTerminal: (id) => {
         if (activeWorkspaceId) setActiveTerminal(activeWorkspaceId, id);
+      },
+      stepTerminal: (id) => {
+        if (activeWorkspaceId) useTerminalsStore.getState().updateLayout(activeWorkspaceId, (l) => stepLayout(l, id));
       },
       stepPaneFocus: (step) => {
         if (!activeWorkspaceId) return;

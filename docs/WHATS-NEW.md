@@ -194,7 +194,7 @@ Current anchors:
 | `talk-composer-estimate` | Talk composer: the cost estimate beside Send ("≈ $0.02 · 3k tokens"; only once there is something to estimate) | `chat/ComposerEstimate.tsx` |
 | `run-session-waiting` | Session tabs: the brass status dot of the first session Claude Code's hooks say waits on you while it isn't in focus: on its tab, or on the `+N` / `N sessions` button when it has no tab (only while one does) | `run/SessionTabs.tsx` |
 | `run-switcher-waiting` | ⌘⌥K switcher (or Open beside), while open: the first row's "· waiting on permission" / "· waiting on your input" (only while a listed session waits) | `run/SessionSwitcher.tsx` |
-| `run-pair-input` · `run-pair-pick` | Pairing switcher (Open beside), while open: its query input · its first session row (only when a session is off screen) | `run/SessionSwitcher.tsx` |
+| `run-pair-input` · `run-pair-pick` · `run-pair-pane` | Pairing switcher (Open beside), while open: its query input · its first session row (only when a session is off screen) · with four panes full, after a pick (or `⌥⏎` in ⌘⌥K): the pane step's first pane row | `run/SessionSwitcher.tsx` · `run/PaneRows.tsx` |
 | `run-spawn-failed` · `run-spawn-retry` | Run canvas, only when a session didn't start: the rouge label · "Try the shell again" | `TerminalPane.tsx` |
 | `mission-setup-script` · `mission-setup-template` | New-mission wizard step 3: the setup-script field · the line saying it becomes the project's setup script | `MissionCreator.tsx` |
 | `mission-setup-conductor` | New-mission wizard step 3: "From .conductor/settings.toml · edit before it runs" (only while the field holds a Conductor repo's setup script exactly as read) | `MissionCreator.tsx` |
