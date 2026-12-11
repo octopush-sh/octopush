@@ -139,6 +139,18 @@ export function show(layout: RunLayout, id: string | null): RunLayout {
   return { ...layout, solo: id };
 }
 
+/**
+ * ⌘⌥←/→'s step to `id`: `show`, except that a focused empty seat of a grid
+ * stays empty and the session is shown on its own over the grid instead. A
+ * step is browsing, not placing: passing through a session never parks it in
+ * the grid, and the cycle comes back round to the seat (`backToGrid`).
+ */
+export function step(layout: RunLayout, id: string): RunLayout {
+  const seat = layout.slots.length > 1 && layout.slots[layout.focused] === null;
+  if (!seat || layout.slots.includes(id)) return show(layout, id);
+  return layout.solo === id ? layout : { ...layout, solo: id };
+}
+
 /** True when Open beside has no seat and no room left (`max` panes, none
  *  empty): a pick then replaces the session in the focused pane. */
 export function besideReplaces(layout: RunLayout, max = MAX_SLOTS): boolean {

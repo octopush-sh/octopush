@@ -60,6 +60,9 @@ export interface ShortcutContext {
    *  shown on its own over it. */
   paneTerminalId: () => string | null;
   setActiveTerminal: (id: string) => void;
+  /** ⌘⌥←/→'s step to a session (`step`): as `setActiveTerminal`, except
+   *  that a focused empty seat stays empty and the session shows on its own. */
+  stepTerminal: (id: string) => void;
   /** Move focus to the previous (-1) or next (1) Run pane, wrapping. */
   stepPaneFocus: (step: -1 | 1) => void;
   /** End a solo view, back to the grid focused where it was. Returns false
@@ -315,8 +318,11 @@ export const GLOBAL_SHORTCUTS: readonly Shortcut[] = [
     // Previous / next session in the focused pane's place, wrapping: the
     // sessions off the grid and the focused pane's own. Sessions in the other
     // panes are skipped: a session is on screen at most once. With a grid a
-    // step shows the next one on its own (`show`), and the cycle comes back
-    // round to the focused pane's session, which brings the grid back.
+    // step shows the next one on its own (`step`), and the cycle comes back
+    // round to the focused pane's session, which brings the grid back. A
+    // focused empty seat is a stop of its own: every step, the first one
+    // too, shows its session on its own and the seat stays empty, so
+    // browsing never fills the grid; the cycle comes back round to the seat.
     id: "session-step",
     chords: ["⌘⌥←", "⌘⌥→"],
     scope: "run",
@@ -328,12 +334,15 @@ export const GLOBAL_SHORTCUTS: readonly Shortcut[] = [
       const active = c.activeTerminalId();
       const pane = c.paneTerminalId();
       const shown = c.shownTerminalIds();
+      const seat = shown.length > 1 && pane === null;
       const ids = c.terminalIds().filter((id) => id === active || id === pane || !shown.includes(id));
-      if (ids.length < 2) return false;
-      const at = ids.indexOf(active ?? "");
+      const stops: (string | null)[] = seat ? [null, ...ids] : ids;
+      if (stops.length < 2) return false;
+      const at = stops.indexOf(seat ? active : (active ?? ""));
       const step = e.key === "ArrowRight" ? 1 : -1;
-      const next = ids[(at + step + ids.length) % ids.length];
-      if (next) c.setActiveTerminal(next);
+      const next = stops[(at + step + stops.length) % stops.length];
+      if (next === null) c.backToGrid();
+      else if (next) c.stepTerminal(next);
       return true;
     },
   },

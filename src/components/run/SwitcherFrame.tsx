@@ -18,6 +18,9 @@ interface Props {
   inputRef: RefObject<HTMLInputElement | null>;
   query: string;
   onQuery: (value: string) => void;
+  /** The query can't be edited (a step that lists no matches, such as the
+   *  pairing switcher's panes); the input keeps the keyboard. */
+  readOnly?: boolean;
   onKeyDown: (e: React.KeyboardEvent) => void;
   placeholder: string;
   inputLabel: string;
@@ -65,6 +68,7 @@ export function SwitcherFrame({
   inputRef,
   query,
   onQuery,
+  readOnly = false,
   onKeyDown,
   placeholder,
   inputLabel,
@@ -86,6 +90,7 @@ export function SwitcherFrame({
             data-testid={inputTestId}
             data-tour={inputTour}
             value={query}
+            readOnly={readOnly}
             onChange={(e) => onQuery(e.target.value)}
             onKeyDown={onKeyDown}
             placeholder={placeholder}

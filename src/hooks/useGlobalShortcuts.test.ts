@@ -64,6 +64,7 @@ function ctx(over: Partial<ShortcutContext> & { modeNow?: WorkspaceMode } = {}):
     // one on its own.
     paneTerminalId: active,
     setActiveTerminal: vi.fn(),
+    stepTerminal: vi.fn(),
     stepPaneFocus: vi.fn(),
     backToGrid: vi.fn(() => false),
     ...rest,
@@ -359,22 +360,63 @@ describe("handleShortcut", () => {
     it("⌘⌥←/→ step through sessions, wrapping", () => {
       const c = ctx({ modeNow: "run" });
       handleShortcut(press({ key: "ArrowLeft", alt: true }), c);
-      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t3");
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t3");
       handleShortcut(press({ key: "ArrowRight", alt: true }), c);
-      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t2");
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t2");
 
       const last = ctx({ modeNow: "run", activeTerminalId: () => "t3", shownTerminalIds: () => ["t3"] });
       handleShortcut(press({ key: "ArrowRight", alt: true }), last);
-      expect(last.setActiveTerminal).toHaveBeenLastCalledWith("t1");
+      expect(last.stepTerminal).toHaveBeenLastCalledWith("t1");
     });
 
     it("⌘⌥←/→ skip sessions shown in another pane", () => {
       const c = ctx({ modeNow: "run", shownTerminalIds: () => ["t1", "t2"] });
       handleShortcut(press({ key: "ArrowRight", alt: true }), c);
-      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t3");
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t3");
       const both = ctx({ modeNow: "run", terminalIds: () => ["t1", "t2"], shownTerminalIds: () => ["t1", "t2"] });
       handleShortcut(press({ key: "ArrowRight", alt: true }), both);
-      expect(both.setActiveTerminal).not.toHaveBeenCalled();
+      expect(both.stepTerminal).not.toHaveBeenCalled();
+    });
+
+    it("⌘⌥←/→ on a focused empty seat step through the sessions off the grid and come back to the seat", () => {
+      // Grid: t1 and an empty seat (focused); t2 and t3 off the grid.
+      let active: string | null = null;
+      const backToGrid = vi.fn(() => {
+        active = null;
+        return true;
+      });
+      const c = ctx({
+        modeNow: "run",
+        shownTerminalIds: () => ["t1", null],
+        activeTerminalId: () => active,
+        paneTerminalId: () => null,
+        backToGrid,
+      });
+      const right = () => handleShortcut(press({ key: "ArrowRight", alt: true }), c);
+      right();
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t2");
+      active = "t2";
+      right();
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t3");
+      active = "t3";
+      // Past the last session: the seat, with the grid back.
+      right();
+      expect(backToGrid).toHaveBeenCalledTimes(1);
+      expect(c.stepTerminal).toHaveBeenCalledTimes(2);
+      // ← from the seat goes to the last one.
+      handleShortcut(press({ key: "ArrowLeft", alt: true }), c);
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t3");
+      // A seat with nothing off the grid: nothing to step to.
+      const none = ctx({
+        modeNow: "run",
+        terminalIds: () => ["t1"],
+        shownTerminalIds: () => ["t1", null],
+        activeTerminalId: () => null,
+        paneTerminalId: () => null,
+      });
+      const e = press({ key: "ArrowRight", alt: true });
+      handleShortcut(e, none);
+      expect(e.preventDefault).not.toHaveBeenCalled();
     });
 
     it("⌘D opens beside in Run and toggles the seat in Talk, by physical key, and leaves the key alone elsewhere", () => {
@@ -453,17 +495,17 @@ describe("handleShortcut", () => {
         paneTerminalId: () => "t1",
       });
       handleShortcut(press({ key: "ArrowRight", alt: true }), c);
-      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t4");
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t4");
       // Back: the focused pane's session, never t2, which another pane holds.
       handleShortcut(press({ key: "ArrowLeft", alt: true }), c);
-      expect(c.setActiveTerminal).toHaveBeenLastCalledWith("t1");
+      expect(c.stepTerminal).toHaveBeenLastCalledWith("t1");
     });
 
     it("⌘⌥←/→ leave the key alone with fewer than two sessions", () => {
       const c = ctx({ modeNow: "run", terminalIds: () => ["t1"] });
       const e = press({ key: "ArrowRight", alt: true });
       handleShortcut(e, c);
-      expect(c.setActiveTerminal).not.toHaveBeenCalled();
+      expect(c.stepTerminal).not.toHaveBeenCalled();
       expect(e.preventDefault).not.toHaveBeenCalled();
     });
 

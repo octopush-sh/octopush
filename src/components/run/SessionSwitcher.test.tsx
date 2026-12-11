@@ -149,7 +149,7 @@ describe("SessionSwitcher — pairing", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("says which pane and session a pick replaces when there is no room left", () => {
+  it("with four panes full, a pick asks which pane next, the focused one preselected", () => {
     seed(FIVE);
     show(["a", "b", "c"], 0);
     const { unmount } = render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
@@ -157,23 +157,90 @@ describe("SessionSwitcher — pairing", () => {
     expect(screen.queryByTestId("session-switcher-replaces")).toBeNull();
     unmount();
 
-    show(["a", "b", "c", "d"], 0);
-    render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
+    const onClose = vi.fn();
+    show(["a", "b", "c", "d"], 2);
+    render(<SessionSwitcher workspaceId={WS} onClose={onClose} pairing />);
     expect(screen.getByTestId("session-switcher-replaces").textContent).toBe(
-      "Replaces Label a in the top-left pane",
+      "Four panes are full: you pick the pane next.",
     );
-    fireEvent.click(screen.getByTestId("session-switcher-row-e"));
-    expect(slots()).toEqual(["e", "b", "c", "d"]);
+    const input = screen.getByTestId("session-switcher-input");
+    fireEvent.keyDown(input, { key: "Enter" });
+    // Nothing moved yet: the second step lists the panes.
+    expect(slots()).toEqual(["a", "b", "c", "d"]);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("session-switcher-row-e")).toBeNull();
+    expect(screen.getByTestId("session-switcher-replaces").textContent).toBe(
+      "Label e takes the pane you pick; the session there keeps running.",
+    );
+    const panes = screen.getAllByRole("option");
+    expect(panes.map((p) => p.textContent)).toEqual([
+      "Label atop-left",
+      "Label btop-right",
+      "Label cbottom-left",
+      "Label dbottom-right",
+    ]);
+    // The same rows as Show in pane…: the layout's mini-map with the slot filled.
+    expect(panes[1].querySelector("svg")).toHaveAttribute("data-slot", "1");
+    expect(panes[1]).toHaveAttribute("title", "Show Label e in the top-right pane · Label b keeps running");
+    expect(panes[2]).toHaveAttribute("aria-selected", "true");
+    expect(panes[0]).toHaveAttribute("data-tour", "run-pair-pane");
+    // ⏎⏎: the focused pane.
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(slots()).toEqual(["a", "b", "e", "d"]);
+    expect(onClose).toHaveBeenCalled();
   });
 
-  it("names the grid's focused pane in ⌘⌥K's ⌥⏎ hint while a session is shown on its own", () => {
+  it("the pane step moves with the arrow keys, takes a click, and ⌫ goes back to the sessions", () => {
+    seed(FIVE);
+    show(["a", "b", "c", "d"], 0);
+    const { unmount } = render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
+    const input = screen.getByTestId("session-switcher-input");
+    fireEvent.click(screen.getByTestId("session-switcher-row-e"));
+    expect(input).toHaveAttribute("readonly");
+    expect(document.activeElement).toBe(input);
+    fireEvent.keyDown(input, { key: "Backspace" });
+    // Back, and nothing was closed or moved.
+    expect(mockIpc.deleteTerminal).not.toHaveBeenCalled();
+    expect(screen.getByTestId("session-switcher-row-e")).toBeTruthy();
+    expect(input).not.toHaveAttribute("readonly");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(slots()).toEqual(["a", "b", "e", "d"]);
+    unmount();
+
+    show(["a", "b", "c", "d"], 0);
+    render(<SessionSwitcher workspaceId={WS} onClose={() => {}} pairing />);
+    fireEvent.click(screen.getByTestId("session-switcher-row-e"));
+    fireEvent.click(screen.getByTestId("pane-picker-slot-3"));
+    expect(slots()).toEqual(["a", "b", "c", "e"]);
+  });
+
+  it("⌘⌥K's ⌥⏎ asks for the pane while a session is shown on its own over a full grid", () => {
     seed([...FIVE, { id: "f", label: "Label f" }]);
     show(["a", "b", "c", "d"], 3);
     act(() => useTerminalsStore.getState().setActive(WS, "e"));
     expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBe("e");
+    const { unmount } = render(<SessionSwitcher workspaceId={WS} onClose={() => {}} />);
+    // The focused pane is hidden behind the solo view: the pane is asked for.
+    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Pick a pane");
+    {
+      const input = screen.getByTestId("session-switcher-input");
+      for (let i = 0; i < 5; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter", altKey: true });
+      expect(screen.getByTestId("pane-picker-slot-3")).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(slots()).toEqual(["a", "b", "f", "d"]);
+      // The pick changed the grid, so the grid is back on screen.
+      expect(useTerminalLayoutStore.getState().getRun(WS).solo).toBeUndefined();
+    }
+    unmount();
+    show(["a", "b", "c", "d"], 3);
+    act(() => useTerminalsStore.getState().setActive(WS, "e"));
     render(<SessionSwitcher workspaceId={WS} onClose={() => {}} />);
-    // The pane ⌥⏎ would replace is hidden behind the solo view: it is named.
-    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Replace bottom-right");
     // ⏎ shows the pick as a tab click does: f takes the solo view, the grid stays.
     const input = screen.getByTestId("session-switcher-input");
     for (let i = 0; i < 5; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
@@ -233,7 +300,7 @@ describe("SessionSwitcher — pairing", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("the ⌘⌥K footer says ⌥⏎ replaces once there is no room left", () => {
+  it("the ⌘⌥K footer says ⌥⏎ asks for a pane once there is no room left", () => {
     seed(FIVE);
     show(["a"]);
     const { unmount } = render(<SessionSwitcher workspaceId={WS} onClose={() => {}} />);
@@ -242,13 +309,29 @@ describe("SessionSwitcher — pairing", () => {
 
     show(["a", "b", "c", "d"], 0);
     render(<SessionSwitcher workspaceId={WS} onClose={() => {}} />);
-    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Replace top-left");
-    // The header line stays a pairing-mode thing.
+    expect(screen.getByTestId("session-switcher-alt-hint").textContent).toBe("⌥⏎ · Pick a pane");
+    // The header line stays a pairing-mode thing until the pane step.
     expect(screen.queryByTestId("session-switcher-replaces")).toBeNull();
     const input = screen.getByTestId("session-switcher-input");
     for (let i = 0; i < 4; i++) fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    expect(slots()).toEqual(["a", "b", "c", "d"]);
+    // ⌥⏎ again on the preselected focused pane.
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
     expect(slots()).toEqual(["e", "b", "c", "d"]);
+  });
+
+  it("⌥⏎ on a session already in a full grid only focuses its pane, with no pane step", () => {
+    seed(FIVE);
+    show(["a", "b", "c", "d"], 0);
+    const onClose = vi.fn();
+    render(<SessionSwitcher workspaceId={WS} onClose={onClose} />);
+    const input = screen.getByTestId("session-switcher-input");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    expect(slots()).toEqual(["a", "b", "c", "d"]);
+    expect(useTerminalLayoutStore.getState().getRun(WS).focused).toBe(1);
+    expect(onClose).toHaveBeenCalled();
   });
 });
 
