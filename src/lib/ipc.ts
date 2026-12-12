@@ -82,6 +82,20 @@ export interface Prerequisite {
   autoStart: boolean;
 }
 
+/** The record of a mission started from another's branch (`app_meta`
+ *  `started_from:<id>`): the prerequisite's name, its branch, the commit. */
+export interface StartedFrom {
+  workspace: string;
+  branch: string;
+  sha: string;
+}
+
+/** `start_from_prerequisite_branch`: the record, or why it didn't move. */
+export interface StartFromOutcome {
+  startedFrom: StartedFrom | null;
+  reason: string | null;
+}
+
 // ─── Direct mode (orchestration) — types ──────────────────────────────────
 
 export type AgentSubstrate = "api" | "cli";
@@ -1093,9 +1107,17 @@ export const ipc = {
   listWorkspacePrerequisites: (projectId: string) =>
     invoke<Prerequisite[]>("list_workspace_prerequisites", { projectId }),
   /** Replaces any earlier link; refused (in English) for a cycle or an archived prerequisite. */
-  setWorkspacePrerequisite: (workspaceId: string, afterWorkspaceId: string, condition: PrerequisiteCondition, autoStart: boolean) =>
-    invoke<Prerequisite>("set_workspace_prerequisite", { workspaceId, afterWorkspaceId, condition, branchFromPrerequisite: false, autoStart }),
+  setWorkspacePrerequisite: (workspaceId: string, afterWorkspaceId: string, condition: PrerequisiteCondition,
+                             branchFromPrerequisite: boolean, autoStart: boolean) =>
+    invoke<Prerequisite>("set_workspace_prerequisite", { workspaceId, afterWorkspaceId, condition, branchFromPrerequisite, autoStart }),
   clearWorkspacePrerequisite: (workspaceId: string) => invoke<void>("clear_workspace_prerequisite", { workspaceId }),
+  /** Fast-forward the waiting mission to its prerequisite's branch (#1595),
+   *  read from its link: the record, or why it stays where it is. Call it
+   *  before the link is cleared. */
+  startFromPrerequisiteBranch: (workspaceId: string) =>
+    invoke<StartFromOutcome>("start_from_prerequisite_branch", { workspaceId }),
+  /** What a mission started from, when it started from another's branch. */
+  getStartedFrom: (workspaceId: string) => invoke<StartedFrom | null>("get_started_from", { workspaceId }),
 
   // ─── Workspaces ─────────────────────────────────────────────────
   createWorkspace: (projectId: string, projectPath: string, name: string, task: string,
