@@ -9,6 +9,8 @@ import {
   PANE_LAYOUT_COUNT,
   besideReplaces,
   choosePaneLayout,
+  gridsOf,
+  inGrid,
   leaveView,
   maxPaneCount,
   onScreen,
@@ -16,6 +18,7 @@ import {
   setOrientation,
   slotName,
   swap,
+  tabGroups,
   useTerminalLayoutStore,
   type PaneLayout,
 } from "../../stores/terminalLayoutStore";
@@ -56,6 +59,9 @@ const CELL_PX = 26;
  *  folded strip's list button): the 28px icon button of spec §3.8. */
 const CONTROL_PX = 28;
 const GAP_PX = 2;
+/** The room between one grid's tabs and the next group's (#1576): `ml-1.5`
+ *  beside the strip's 2px gap. Keep the class and this in step. */
+export const GROUP_GAP_PX = 6;
 /** The `+N` tab (mono 11px, two digits). */
 const MORE_PX = 34;
 /** The folded strip's `N sessions` button (mono 11px, two digits). */
@@ -296,6 +302,8 @@ interface SortableTabProps {
    *  renamed holds still under the caret. */
   disabled: boolean;
   className: string;
+  /** The tab starts a group after another (a grid's, or loose ones'). */
+  groupStart?: boolean;
   tour?: string;
   onMouseEnter: (el: HTMLElement) => void;
   onMouseLeave: () => void;
@@ -316,6 +324,7 @@ function SortableTab({
   id,
   disabled,
   className,
+  groupStart,
   tour,
   onMouseEnter,
   onMouseLeave,
@@ -337,6 +346,7 @@ function SortableTab({
       data-tour={tour}
       data-testid={`session-tab-box-${id}`}
       data-dragging={isDragging ? "true" : undefined}
+      data-group-start={groupStart ? "true" : undefined}
       style={{ transform: CSS.Translate.toString(transform && { ...transform, y: 0 }), transition }}
       className={`group/tab octo-session-tab octo-fade-in relative flex h-[26px] shrink-0 items-center rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${className} ${
         isDragging ? "z-[1] cursor-grabbing bg-octo-panel-2" : ""
@@ -542,9 +552,26 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const count = grid.length;
   const orientation = split ?? (layout?.orientation === "stacked" ? "stacked" : "side");
   const current = paneLayoutOf(count, orientation);
+  /** Every grid of the workspace, the one on screen first (#1576). */
+  const grids = layout ? gridsOf(layout) : [];
+  /** Where a session sits: its grid's shape and its slot there (for the slot
+   *  glyph), and, in a grid of two or more panes, the slot in words. */
+  const placeOf = (id: string) => {
+    for (const { grid: g, shown } of grids) {
+      const slot = g.slots.indexOf(id);
+      if (slot === -1) continue;
+      const o = shown || g.orientation === "auto" ? orientation : g.orientation;
+      const where = slotName(g.slots.length, o, slot);
+      return { slot, shape: shown ? current : paneLayoutOf(g.slots.length, o), orientation: o, where, shown };
+    }
+    return null;
+  };
   /** Where a session sits in a grid of two or more panes, in words
-   *  ("top-right"), or null. */
-  const whereOf = (id: string) => slotName(count, orientation, grid.indexOf(id));
+   *  ("top-right pane", "top-right pane of another grid"), or null. */
+  const whereOf = (id: string) => {
+    const place = placeOf(id);
+    return place?.where ? `${place.where} pane${place.shown ? "" : " of another grid"}` : null;
+  };
   const ringingId = flag?.kind === "terminal" ? (flag.terminalId ?? null) : null;
   const waitOf = (id: string) => waits[id]?.reason ?? waitingOnScreen[id] ?? null;
   /** Rang while it wasn't the one in focus. */
@@ -552,11 +579,22 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   /** Off-screen marks, for the buttons that stand for sessions without a tab. */
   const marked = (id: string) => id !== focusedId && (!!waits[id] || ringingId === id);
 
-  const ids = terminals.map((t) => t.id);
+  // Each grid's tabs together, in its reading order (`tabGroups`); ⌘⌥N
+  // follows this order too.
+  const groups = tabGroups(
+    terminals.map((t) => t.id),
+    layout,
+  );
+  const ids = groups.flatMap((g) => g.ids);
+  const groupOf = new Map(groups.flatMap((g, n) => g.ids.map((id) => [id, n] as const)));
+  /** A tab that starts a group after another: the gap goes before it. */
+  const startsGroup = (list: readonly string[], k: number) =>
+    k > 0 && groupOf.get(list[k]) !== groupOf.get(list[k - 1]);
   const all = visibleSessions(ids, focusedId);
   const shownLabels = all.shown.map((id) => terminals.find((t) => t.id === id)?.label ?? "");
+  const groupGaps = all.shown.filter((_, k) => startsGroup(all.shown, k)).length;
   const plan = planLine(
-    available,
+    available > 0 ? Math.max(1, available - groupGaps * GROUP_GAP_PX) : 0,
     all.shown.length,
     all.more > 0,
     shownLabels,
@@ -569,7 +607,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const isNamed = (id: string) => plan.named === "all" || (plan.named === "focused" && id === focusedId);
   const cellIds =
     plan.cells === "all" ? all.shown : plan.cells === "focused" ? all.shown.filter((id) => id === focusedId) : [];
-  const cells = terminals.filter((t) => cellIds.includes(t.id));
+  const cells = cellIds.flatMap((id) => terminals.find((t) => t.id === id) ?? []);
   const uncelled = terminals.filter((t) => !cellIds.includes(t.id));
   const uncelledMarked = uncelled.some((t) => marked(t.id));
   // The tour points at the first waiting session not in focus, wherever it shows.
@@ -789,11 +827,18 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
   const menuSession = menu ? terminals.find((t) => t.id === menu.id) : undefined;
   const placingSession = placing ? terminals.find((t) => t.id === placing.id) : undefined;
   // The tour points at the first tab that carries a slot glyph.
-  const firstSlottedId =
-    slotted && count > 1 ? (cells.find((t) => isNamed(t.id) && grid.includes(t.id))?.id ?? null) : null;
+  const firstSlottedId = slotted ? (cells.find((t) => isNamed(t.id) && placeOf(t.id) !== null)?.id ?? null) : null;
   // And at the first tab off the grid and off screen: a click shows it on its own.
   const firstOffGridId =
-    count > 1 ? (cells.find((t) => !grid.includes(t.id) && !shownIds.includes(t.id))?.id ?? null) : null;
+    count > 1
+      ? (cells.find((t) => !grid.includes(t.id) && !shownIds.includes(t.id) && !(layout && inGrid(layout, t.id)))
+          ?.id ?? null)
+      : null;
+  /** In no grid, while the workspace has one: its menu and the Show in pane
+   *  picker offer *Start a new grid*. With no grid yet, ⌘D starts the first
+   *  one, as it always did, and the menus stay as they were. */
+  const isLoose = (id: string) => grids.length > 0 && !!layout && !inGrid(layout, id);
+  const startGrid = (id: string) => useTerminalsStore.getState().startGrid(workspaceId, id);
 
   const counter = (text: string | null, name: string, title: string) => (
     <button
@@ -857,7 +902,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
         aria-orientation="horizontal"
         className="flex shrink-0 items-center gap-[2px]"
       >
-        {cells.map((t) => {
+        {cells.map((t, k) => {
           const i = ids.indexOf(t.id);
           const focused = t.id === focusedId;
           const shown = shownIds.includes(t.id);
@@ -870,9 +915,9 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
           const tone = toneOf(t);
           const doing = doingOf(t);
           const restored = t.restored ? " · reattached from the previous run" : "";
+          const place = placeOf(t.id);
           const where = whereOf(t.id);
-          const slotIndex = where === null ? -1 : grid.indexOf(t.id);
-          const words = `${doing}${restored}${where ? ` · ${where} pane` : ""}${jump ? ` · ${jump}` : ""}`;
+          const words = `${doing}${restored}${where ? ` · ${where}` : ""}${jump ? ` · ${jump}` : ""}`;
           const ink = shown ? "text-octo-ivory" : "text-octo-mute group-hover/tab:text-octo-ivory";
           // The icon's 13px slot holds the number while ⌥ is held, so a
           // name beside it never shifts.
@@ -911,10 +956,13 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
               // the pointer, an off-screen tab takes half that step, the
               // card's ground at 50% over the head: always a visible step,
               // always quieter than a shown tab, in every theme
-              // (`TAB_HOVER_MIX`; SessionTabs.test.tsx holds the order).
-              className={`${named ? "" : "w-[26px]"} ${
+              // (`TAB_HOVER_MIX`; SessionTabs.test.tsx holds the order). A
+              // small gap sets one grid's tabs apart from the next group's
+              // (`GROUP_GAP_PX`).
+              className={`${named ? "" : "w-[26px]"} ${startsGroup(cellIds, k) ? "ml-1.5" : ""} ${
                 shown ? "bg-octo-card shadow-[var(--lift-soft)]" : "hover:bg-octo-card/50"
               }`}
+              groupStart={startsGroup(cellIds, k)}
               onMouseEnter={(el) => {
                 if (!named) label.show(t.id, el);
               }}
@@ -1060,11 +1108,15 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
                     <span
                       aria-hidden
                       data-testid={`session-slot-${t.id}`}
-                      data-slot={where ?? undefined}
+                      data-slot={place?.where ?? undefined}
                       data-tour={t.id === firstSlottedId ? tourId("run-session-slot") : undefined}
                       className="flex w-[11px] shrink-0 items-center justify-center"
                     >
-                      <SlotGlyph layout={current} orientation={orientation} slot={slotIndex === -1 ? null : slotIndex} />
+                      <SlotGlyph
+                        layout={place?.shape ?? current}
+                        orientation={place?.orientation ?? orientation}
+                        slot={place ? place.slot : null}
+                      />
                     </span>
                   )}
                 </button>
@@ -1240,6 +1292,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
           slots={grid}
           onScreen={shownIds.includes(menuSession.id)}
           onShowInPane={() => setPlacing({ ...menu })}
+          onStartGrid={isLoose(menuSession.id) ? () => startGrid(menuSession.id) : undefined}
           labelOf={(id) => terminals.find((t) => t.id === id)?.label ?? ""}
           asksFirst={closeAsksFirst(menuSession, waitOf(menuSession.id))}
           waits={waitOf(menuSession.id) !== null}
@@ -1269,6 +1322,14 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
             closePicker();
             useTerminalsStore.getState().showInPane(workspaceId, placingSession.id, slot);
           }}
+          onStartGrid={
+            isLoose(placingSession.id)
+              ? () => {
+                  closePicker();
+                  startGrid(placingSession.id);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -1287,7 +1348,7 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
             <span className="min-w-0 truncate font-mono text-[10px] text-octo-mute">{doingOf(tipSession)}</span>
             {whereOf(tipSession.id) && (
               <span data-testid="session-label-slot" className="shrink-0 font-mono text-[10px] text-octo-mute">
-                · {whereOf(tipSession.id)} pane
+                · {whereOf(tipSession.id)}
               </span>
             )}
             {tipIndex < 9 && (
@@ -1314,6 +1375,8 @@ interface SessionMenuProps {
   onScreen: boolean;
   /** Show in pane…: the picker that asks which pane the session takes. */
   onShowInPane: () => void;
+  /** *Start a new grid* with the session: only for one in no grid. */
+  onStartGrid?: () => void;
   labelOf: (id: string) => string;
   /** Closing asks first (`closeAsksFirst`): the row carries an ellipsis. */
   asksFirst: boolean;
@@ -1344,6 +1407,7 @@ function SessionMenu({
   slots,
   onScreen,
   onShowInPane,
+  onStartGrid,
   labelOf,
   asksFirst,
   waits,
@@ -1398,6 +1462,21 @@ function SessionMenu({
         >
           Show in pane…
           {replaces && <span className={MENU_HINT}>⌥-click</span>}
+        </button>
+      )}
+      {onStartGrid && (
+        // A second grid beside the one composed: that grid keeps every
+        // session, and a click on any of its tabs shows it again (#1576).
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="session-menu-start-grid"
+          data-tour={tourId("run-start-grid")}
+          title="A grid of its own, starting with this session; the grid on screen stays as it is"
+          className={MENU_ITEM}
+          onClick={pick(onStartGrid)}
+        >
+          Start a new grid
         </button>
       )}
       {slot !== -1 && onScreen && beside !== null && !replaces && (
@@ -1547,6 +1626,8 @@ interface PanePickerProps {
   labelOf: (id: string) => string;
   onDismiss: () => void;
   onPick: (slot: number) => void;
+  /** The last row, *Start a new grid*: only for a session in no grid. */
+  onStartGrid?: () => void;
 }
 
 /**
@@ -1556,7 +1637,17 @@ interface PanePickerProps {
  * what ⌥-click opens when four panes are full, so a pane's session is never
  * replaced without the user naming the pane.
  */
-function PanePicker({ at, session, slots, layout, orientation, labelOf, onDismiss, onPick }: PanePickerProps) {
+function PanePicker({
+  at,
+  session,
+  slots,
+  layout,
+  orientation,
+  labelOf,
+  onDismiss,
+  onPick,
+  onStartGrid,
+}: PanePickerProps) {
   return (
     <MenuSurface x={at.x} y={at.y} ariaLabel="Show in pane" onDismiss={onDismiss} widthClass="w-[248px]">
       <div className={MENU_HEADER} data-testid="pane-picker" data-tour={tourId("run-pane-picker")}>
@@ -1570,6 +1661,21 @@ function PanePicker({ at, session, slots, layout, orientation, labelOf, onDismis
         labelOf={labelOf}
         onPick={onPick}
       />
+      {onStartGrid && (
+        <>
+          <div className={MENU_SEP} />
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="pane-picker-start-grid"
+            title="A grid of its own, starting with this session; the grid on screen stays as it is"
+            className={MENU_ITEM}
+            onClick={onStartGrid}
+          >
+            Start a new grid
+          </button>
+        </>
+      )}
       <div className={MENU_SEP} />
       <p className="px-3 pb-1 pt-2 text-[11.5px] leading-[1.5] text-octo-mute">{paneNote(session.label)}</p>
     </MenuSurface>

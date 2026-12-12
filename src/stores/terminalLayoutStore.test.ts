@@ -37,6 +37,12 @@ import {
   setPaneCount,
   splitOrientation,
   useTerminalLayoutStore,
+  inGrid,
+  isGrid,
+  settleGrids,
+  startGrid,
+  tabGroups,
+  tabOrder,
   type RunLayout,
 } from "./terminalLayoutStore";
 
@@ -642,5 +648,148 @@ describe("the grid stays put: a session shown on its own", () => {
         if (!full(a.row)) expect(name).toContain(a.row[0] === 1 ? "top" : "bottom");
       });
     }
+  });
+});
+
+describe("several grids per workspace (#1576)", () => {
+  // Grid 1 (A, B, C) on screen; D, E, F loose.
+  const one = () => layout(["A", "B", "C"], 1);
+
+  it("starts a one-pane grid of a loose session; the grid on screen keeps every pane", () => {
+    const shown = show(one(), "D");
+    expect(shown.solo).toBe("D");
+    const next = startGrid(shown, "D");
+    expect(next.slots).toEqual(["D"]);
+    expect(next.kept).toBe(true);
+    expect(next.solo).toBeUndefined();
+    expect(next.parked).toEqual([{ slots: ["A", "B", "C"], orientation: "auto", ratios: [0.5, 0.5], focused: 1 }]);
+    expect(isGrid(next)).toBe(true);
+    expect(inGrid(next, "A")).toBe(true);
+    expect(inGrid(next, "E")).toBe(false);
+  });
+
+  it("builds a second grid with Open beside, then switches by a click on any tab, changing neither", () => {
+    let l = startGrid(one(), "D");
+    l = openBeside(l, "E");
+    l = openBeside(l, "F");
+    expect(l.slots).toEqual(["D", "E", "F"]);
+    // A click on B shows grid 1 exactly as composed, focused on B.
+    l = show(l, "B");
+    expect(l.slots).toEqual(["A", "B", "C"]);
+    expect(l.focused).toBe(1);
+    expect(l.parked?.[0].slots).toEqual(["D", "E", "F"]);
+    // A click on F brings grid 2 back, focused on F.
+    l = show(l, "F");
+    expect(l.slots).toEqual(["D", "E", "F"]);
+    expect(focusedId(l)).toBe("F");
+    expect(l.parked?.[0].slots).toEqual(["A", "B", "C"]);
+    // Stepping through a session of the other grid shows that grid too.
+    expect(step(l, "A").slots).toEqual(["A", "B", "C"]);
+  });
+
+  it("a started one-pane grid shows a loose session on its own, not in its pane", () => {
+    const next = show(startGrid(one(), "D"), "E");
+    expect(next.slots).toEqual(["D"]);
+    expect(next.solo).toBe("E");
+    // One pane that is only the view still takes the session, as it always did.
+    expect(show(layout(["D"]), "E").slots).toEqual(["E"]);
+  });
+
+  it("moves a session from another grid, which closes the gap as leave does", () => {
+    let l = openBeside(startGrid(one(), "D"), "B");
+    expect(l.slots).toEqual(["D", "B"]);
+    expect(l.parked?.[0].slots).toEqual(["A", "C"]);
+    // Show in pane moves one too.
+    l = assign(l, 0, "C");
+    expect(l.slots).toEqual(["C", "B"]);
+    expect(l.parked?.[0].slots).toEqual(["A"]);
+    // Taking its last session ends that grid; nothing asks.
+    l = openBeside(l, "A");
+    expect(l.slots).toEqual(["C", "B", "A"]);
+    expect(l.parked).toBeUndefined();
+  });
+
+  it("fills new panes from the layout button with loose sessions only", () => {
+    const next = setPaneCount(startGrid(one(), "D"), 3, ["A", "B", "C", "D", "E"]);
+    expect(next.slots).toEqual(["D", "E", null]);
+    expect(next.parked?.[0].slots).toEqual(["A", "B", "C"]);
+  });
+
+  it("a grid whose last session closes is gone, and the grid shown before comes back", () => {
+    let l = prune(startGrid(one(), "D"), (id) => id !== "D");
+    expect(l.slots).toEqual(["A", "B", "C"]);
+    expect(l.parked).toBeUndefined();
+    // A session of the other grid closing leaves that grid, and only it.
+    l = prune(startGrid(l, "E"), (id) => id !== "B");
+    expect(l.slots).toEqual(["E"]);
+    expect(l.parked?.[0].slots).toEqual(["A", "C"]);
+    l = prune(l, (id) => !["A", "B", "C"].includes(id));
+    expect(l.slots).toEqual(["E"]);
+    expect(l.parked).toBeUndefined();
+  });
+
+  it("settleGrids keeps a session in one grid only", () => {
+    const l: RunLayout = { ...layout(["A", "B"]), parked: [layout(["B", "C"]), layout(["A"])] };
+    expect(settleGrids(l).parked).toEqual([{ slots: ["C"], orientation: "auto", ratios: [], focused: 0 }]);
+  });
+
+  it("groups the tabs: each grid's together in reading order, loose ones between", () => {
+    const l: RunLayout = { ...layout(["C", "A"]), parked: [layout(["F", "D"])] };
+    const ids = ["A", "B", "C", "D", "E", "F", "G"];
+    expect(tabGroups(ids, l)).toEqual([
+      { grid: true, ids: ["C", "A"] },
+      { grid: false, ids: ["B"] },
+      { grid: true, ids: ["F", "D"] },
+      { grid: false, ids: ["E", "G"] },
+    ]);
+    expect(tabOrder(ids, l)).toEqual(["C", "A", "B", "F", "D", "E", "G"]);
+    // One pane that is only the view is no grid: its session is loose.
+    expect(tabGroups(["A", "B"], layout(["B"]))).toEqual([{ grid: false, ids: ["A", "B"] }]);
+    expect(tabOrder(["A", "B"], undefined)).toEqual(["A", "B"]);
+  });
+
+  it("loads the one-grid value stored before several grids as that one grid, unchanged", () => {
+    const old = { slots: ["A", "B", null], orientation: "stacked", ratios: [0.3, 0.6], focused: 2 };
+    const read = readLayouts({ run: { ws: old }, talk: {} });
+    expect(read.run.ws).toEqual(old);
+    expect("parked" in read.run.ws).toBe(false);
+    expect("kept" in read.run.ws).toBe(false);
+  });
+
+  it("reads several grids back, dropping another grid that repeats a session or holds none", () => {
+    const read = readLayouts({
+      run: {
+        ws: {
+          slots: ["D"],
+          orientation: "auto",
+          ratios: [],
+          focused: 0,
+          kept: true,
+          parked: [
+            { slots: ["A", "B", "C"], orientation: "side", ratios: [0.4, 0.5], focused: 2 },
+            { slots: ["D", "E"], orientation: "auto", ratios: [0.5], focused: 0 },
+            { slots: [null], orientation: "auto", ratios: [], focused: 0 },
+            "nope",
+          ],
+        },
+      },
+    });
+    expect(read.run.ws).toEqual({
+      slots: ["D"],
+      orientation: "auto",
+      ratios: [],
+      focused: 0,
+      kept: true,
+      parked: [{ slots: ["A", "B", "C"], orientation: "side", ratios: [0.4, 0.5], focused: 2 }],
+    });
+  });
+
+  it("writes every grid through, without the solo view, so a relaunch restores both", () => {
+    const l = openBeside(openBeside(startGrid(one(), "D"), "E"), "F");
+    useTerminalLayoutStore.getState().commitRun("ws-grids", show(l, "G"));
+    const back = readLayouts(JSON.parse(localStorage.getItem(LAYOUTS_KEY) ?? "null")).run["ws-grids"];
+    expect(back.slots).toEqual(["D", "E", "F"]);
+    expect(back.solo).toBeUndefined();
+    expect(back.parked?.map((g) => g.slots)).toEqual([["A", "B", "C"]]);
   });
 });

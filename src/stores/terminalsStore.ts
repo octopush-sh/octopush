@@ -23,6 +23,7 @@ import {
   settleSolo,
   show,
   shownId,
+  startGrid,
   toggleTalk,
   useTerminalLayoutStore,
   type RunLayout,
@@ -253,6 +254,9 @@ interface TerminalsStore {
   /** Put `id` in slot `slot` (Show in pane…), replacing the session there,
    *  which keeps running, and focus it. The grid comes back on screen. */
   showInPane: (workspaceId: string, id: string, slot: number) => void;
+  /** *Start a new grid* with `id` (`startGrid`): a one-pane grid of it, shown;
+   *  the grid that was on screen keeps every session, to come back to. */
+  startGrid: (workspaceId: string, id: string) => void;
   /** The one path that changes Run's layout; derives `activeByWs` from it. */
   updateLayout: (workspaceId: string, fn: (layout: RunLayout) => RunLayout) => void;
   /** What Open beside does now: open the pairing switcher (`"pair"`), leave
@@ -573,12 +577,14 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
     // was. A shown session's slot goes exactly as leaving it would, and a
     // focused one hands focus to the next pane. With no pane left showing a
     // session (it was alone, or beside only an empty seat), the session shown
-    // on its own takes the one pane (`settleSolo`), else a neighbour does —
-    // the one after, else the one before — never one on screen.
+    // on its own takes the one pane (`settleSolo`), else the grid shown before
+    // comes back (`settleGrids`), else a neighbour does — the one after, else
+    // the one before — never one on screen. A session of another grid leaves
+    // it; a grid whose last session closed is gone.
     get().updateLayout(workspaceId, (layout) => {
       if (layout.solo === id) return backToGrid(layout);
       const slot = layout.slots.indexOf(id);
-      if (slot === -1) return layout;
+      if (slot === -1) return prune(layout, (x) => x !== id);
       const left = leave(layout, slot);
       if (left.slots.some((s) => s !== null)) return left;
       const idx = prev.findIndex((t) => t.id === id);
@@ -613,6 +619,8 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
     get().updateLayout(workspaceId, (layout) =>
       slot >= 0 && slot < layout.slots.length ? assign(layout, slot, id) : layout,
     ),
+
+  startGrid: (workspaceId, id) => get().updateLayout(workspaceId, (layout) => startGrid(layout, id)),
 
   updateLayout: (workspaceId, fn) => {
     const next = settleSolo(fn(runOf(workspaceId)));
@@ -836,7 +844,7 @@ export const useTerminalsStore = create<TerminalsStore>((set, get) => ({
     // session shown on its own, it starts unseated, and its tab marks it as
     // usual.
     get().updateLayout(workspaceId, (layout) =>
-      layout.slots.length > 1 || layout.solo !== undefined ? layout : assign(layout, layout.focused, id),
+      layout.slots.length > 1 || layout.solo !== undefined || layout.kept ? layout : assign(layout, layout.focused, id),
     );
   },
 

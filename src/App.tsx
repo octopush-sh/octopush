@@ -95,7 +95,7 @@ import { setPrerequisiteOpener, usePrerequisitesStore } from "./stores/prerequis
 import { useThemeStore } from "./stores/themeStore";
 import { useTokenStore } from "./stores/tokenStore";
 import { useTerminalsStore, type TerminalState } from "./stores/terminalsStore";
-import { focus as focusPane, step as stepLayout, useTerminalLayoutStore } from "./stores/terminalLayoutStore";
+import { focus as focusPane, step as stepLayout, tabOrder, useTerminalLayoutStore } from "./stores/terminalLayoutStore";
 import { useTerminalSlotsStore } from "./stores/terminalSlotsStore";
 import { useChatStore, workingTalkWorkspaces } from "./stores/chatStore";
 import { usePermissionModeStore } from "./stores/permissionModeStore";
@@ -1359,9 +1359,13 @@ function App() {
         if (result === "pick") setSessionSwitcher("talk");
         return result !== null;
       },
+      // The session tabs' order: each grid's sessions together (#1576).
       terminalIds: () =>
         activeWorkspaceId
-          ? useTerminalsStore.getState().getTerminals(activeWorkspaceId).map((t) => t.id)
+          ? tabOrder(
+              useTerminalsStore.getState().getTerminals(activeWorkspaceId).map((t) => t.id),
+              useTerminalLayoutStore.getState().runByWs[activeWorkspaceId],
+            )
           : [],
       shownTerminalIds: () =>
         activeWorkspaceId ? useTerminalLayoutStore.getState().getRun(activeWorkspaceId).slots : [],
