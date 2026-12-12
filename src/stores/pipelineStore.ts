@@ -10,6 +10,19 @@ interface PipelineState {
   save: (draft: PipelineDraft) => Promise<string>;
   /** Delete a custom pipeline; reloads the list. */
   remove: (pipelineId: string) => Promise<void>;
+  /** The launcher's "Resume after a plan limit" for one crew (#831): shown
+   *  at once, put back if saving it fails. */
+  setPlanAutoResume: (pipelineId: string, on: boolean) => Promise<void>;
+}
+
+function withPlanAutoResume(
+  pipelines: PipelineWithStages[],
+  pipelineId: string,
+  on: boolean | null | undefined,
+): PipelineWithStages[] {
+  return pipelines.map((p) =>
+    p.pipeline.id === pipelineId ? { ...p, pipeline: { ...p.pipeline, planAutoResume: on } } : p,
+  );
 }
 
 export const usePipelineStore = create<PipelineState>((set, get) => ({
@@ -32,5 +45,15 @@ export const usePipelineStore = create<PipelineState>((set, get) => ({
   remove: async (pipelineId) => {
     await ipc.deletePipeline(pipelineId);
     await get().load();
+  },
+  setPlanAutoResume: async (pipelineId, on) => {
+    const before = get().pipelines.find((p) => p.pipeline.id === pipelineId)?.pipeline.planAutoResume;
+    set({ pipelines: withPlanAutoResume(get().pipelines, pipelineId, on) });
+    try {
+      await ipc.setPipelinePlanAutoResume(pipelineId, on);
+    } catch (e) {
+      set({ pipelines: withPlanAutoResume(get().pipelines, pipelineId, before) });
+      throw e;
+    }
   },
 }));

@@ -102,6 +102,7 @@ Current anchors:
 | `direct-launcher-runs-in` · `direct-launcher-unattended` | Direct launcher, the brief bar: the **Runs in** fact (a sandbox / this Mac / read-only; only with a mission) · the unattended fact ("Runs unattended" on Pro, `Pro` with its upsell popover on Free) | `UnattendedReadiness.tsx` via `PipelineSetup.tsx` |
 | `direct-launcher-offline` | Direct launcher, under the headline while the Mac is offline: "You're offline. A crew on cloud models can't start; …" | `PipelineSetup.tsx` |
 | `direct-launcher-stage-line` · `direct-launcher-runs-left` | Direct launcher, under the ticket rail: the chosen crew's stage line (the card with the pencil that unfolds the crew editor) · the runs-left line ("21 runs left this month"; only once the usage is read) | `direct/StageFlow.tsx` · `PipelineSetup.tsx` |
+| `direct-launcher-plan-resume` | Direct launcher, under the chosen crew's stage line: the "Resume after a plan limit" switch and its note (only while the crew has a Claude Code CLI stage) | `PipelineSetup.tsx` |
 | `direct-launcher-estimate` | Direct launcher, the Crew line: the "est. $low–$high" range (hover for the per-stage breakdown; once the estimate arrives) | `PipelineSetup.tsx` |
 | `direct-launcher-managed-effort` | Direct launcher, crew editor (unfolded from the stage line's pencil): the line under a Claude Code CLI stage's card, "Effort set by your organization: medium" (only while Claude Code's managed settings lock the effort, or cap it below the stage's level; a tour finds the first) | `direct/StageFlow.tsx` |
 | `direct-launcher-suggestion` | Direct launcher, under the stage line: "1 suggestion · Plan escalates in 7 of 10 runs", which opens the suggestions (only when this Mac's runs of the crew support one) | `direct/CrewSuggestionLine.tsx` via `PipelineSetup.tsx` |
@@ -265,6 +266,7 @@ Current anchors:
 | `settings-menu-bar` | Settings › General › Attention: "Show in menu bar" (the menu bar Octo, #718) | `settings/GeneralPane.tsx` |
 | `settings-quiet-claude-code` | Settings › Privacy: the "Quiet Claude Code in crews and Routines" toggle | `settings/PrivacyPane.tsx` |
 | `settings-usage-telemetry` | Settings › Usage › Run cost: the "Read Run cost from Claude Code's telemetry" toggle | `settings/RunCostTelemetryRow.tsx` via `settings/UsagePane.tsx` |
+| `settings-plan-resume` | Settings › General › Crews: "Resume after a plan limit", the default of every crew that hasn't chosen | `settings/GeneralPane.tsx` |
 | `settings-secret-guard` | Settings › General › Safety: "Guard commits against secrets" | `settings/GeneralPane.tsx` |
 | `secret-guard-dialog` | The secret guard's confirm (only after a commit, push, PR or Talk `$` command is refused for a possible secret, or a Talk message's `@` block holds one): "Leave it out" · "Commit regardless" (for a message, "Send regardless") | `SecretGuardDialog.tsx` via `ChangesPanel.tsx` · `PrComposer.tsx` · `chat/Composer.tsx` |
 | `secret-guard-preview` | The secret guard's confirm, with one finding that has a masked preview: the mono `sk-ant-…9fQ2` line under the lead | `SecretGuardDialog.tsx` |

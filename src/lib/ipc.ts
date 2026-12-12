@@ -138,6 +138,9 @@ export interface Pipeline {
   description: string;
   isBuiltin: boolean;
   createdAt: string;
+  /** "Resume after a plan limit" for this crew on this Mac (#831); null
+   *  follows Settings › General's default. */
+  planAutoResume?: boolean | null;
 }
 export interface PipelineWithStages {
   pipeline: Pipeline;
@@ -2130,6 +2133,16 @@ export const ipc = {
    *  on the plan-limited stage.) */
   cancelPlanResume: (runId: string) =>
     invoke<void>("cancel_plan_resume", { runId }),
+  /** Settings › General's "Resume after a plan limit": the default of every
+   *  crew that hasn't chosen (#831). On unless turned off. */
+  planAutoResumeDefault: () =>
+    invoke<boolean>("plan_auto_resume_default"),
+  setPlanAutoResumeDefault: (on: boolean) =>
+    invoke<void>("set_plan_auto_resume_default", { on }),
+  /** The launcher's "Resume after a plan limit" for one crew; null follows
+   *  the default again. */
+  setPipelinePlanAutoResume: (pipelineId: string, on: boolean | null) =>
+    invoke<void>("set_pipeline_plan_auto_resume", { pipelineId, on }),
 
   /** Stop the run's in-flight stage (real cancellation). The stage lands in
    *  the normal failed/decision-strip recovery flow; the run itself survives. */
