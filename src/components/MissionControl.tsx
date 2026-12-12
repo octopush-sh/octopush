@@ -20,7 +20,7 @@ import { useGroupsStore } from "../stores/groupsStore";
 import { missionGroupNameOf } from "../lib/railGroups";
 import { isApprovalFlag, useAttentionStore } from "../stores/attentionStore";
 import { useMissionsStore } from "../stores/missionsStore";
-import { INTENT_ICON } from "../lib/missionIntent";
+import { INTENT_ICON, intentLabel } from "../lib/missionIntent";
 import { runStatusMeta, isTransientHalt } from "../lib/runStatus";
 import { isSignInExpired } from "../lib/stageHalt";
 import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
@@ -650,7 +650,7 @@ function CrewCard({
           (() => {
             const Icon = INTENT_ICON[missionIntent] ?? Hammer;
             return (
-              <span title={`${missionIntent} mission`} className="flex shrink-0 items-center">
+              <span title={`${intentLabel(missionIntent)} mission`} className="flex shrink-0 items-center">
                 <Icon size={13} aria-hidden className="text-octo-mute" />
               </span>
             );

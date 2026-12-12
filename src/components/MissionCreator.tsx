@@ -10,6 +10,7 @@ import {
   GitPullRequest,
   Hammer,
   Lock,
+  PackageX,
   Shield,
   Ticket,
   Wrench,
@@ -64,19 +65,22 @@ interface Props {
 }
 
 type Step = 1 | 2 | 3;
-/** Code intents (build/fix) write to a worktree; non-code intents (review/probe)
- *  are read-only-by-construction — their agents read the checkout but can't
- *  modify it (a `readonly` git-isolation enforced by the seatbelt sandbox). */
+/** Code intents (build/fix) write to a worktree; non-code intents (review,
+ *  probe — shown as Spike — and perf) never deliver: read-only by default (a
+ *  `readonly` git-isolation enforced by the seatbelt sandbox), or a throwaway
+ *  checkout that runs locally and ships nothing (`ephemeral`). */
 export type Intent = "build" | "fix" | "review" | "probe" | "perf" | "test";
-/** Intents that don't write code — the wizard forces `readonly` git isolation
- *  and hides the writer isolation controls for them. `perf` is a specialized
- *  read-only probe (chase a regression). */
-const READONLY_INTENTS: Intent[] = ["review", "probe", "perf"];
+/** Intents that don't deliver code — the wizard offers them Read-only (the
+ *  default) or Runs locally, ships nothing, never a writer isolation. `perf`
+ *  is a specialized probe (chase a regression). */
+const NO_SHIP_INTENTS: Intent[] = ["review", "probe", "perf"];
 /** Card order for keyboard navigation. */
 const INTENT_ORDER: Intent[] = ["build", "fix", "review", "probe", "perf", "test"];
 /** The manual git-isolation choices. `pr` is derived (picking a PR), never a
  *  Listbox option — one state, two entry points. */
 type GitIsolation = "worktree" | "ephemeral";
+/** The Git choice of a review, spike or perf mission. */
+type NoShipGit = "readonly" | "ephemeral";
 
 /** The execution-isolation choices offered in the wizard. `container`/`cloud`
  *  arrive with later movements — zero dead options until they're real. */
@@ -115,9 +119,9 @@ function worktreeDisplayPath(projectPath: string, branch: string): string {
 const INTENT_META: Record<Intent, { icon: LucideIcon; title: string; desc: string }> = {
   build: { icon: Hammer, title: "Build something new", desc: "A feature, a surface, a capability." },
   fix: { icon: Wrench, title: "Fix something broken", desc: "A bug, a regression, a rough edge." },
-  review: { icon: Eye, title: "Review the work", desc: "Read the code and judge it. Read-only." },
-  probe: { icon: FlaskConical, title: "Probe a question", desc: "Investigate. Changes nothing. Read-only." },
-  perf: { icon: Gauge, title: "Chase a regression", desc: "Profile it and find what got slow. Read-only." },
+  review: { icon: Eye, title: "Review the work", desc: "Read the code and judge it." },
+  probe: { icon: FlaskConical, title: "Spike a question", desc: "Investigate, and prototype if it helps. Ships nothing." },
+  perf: { icon: Gauge, title: "Chase a regression", desc: "Profile it and find what got slow." },
   test: { icon: ClipboardCheck, title: "Test a ticket", desc: "Build it, run it, ship nothing." },
 };
 
@@ -144,6 +148,12 @@ const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
  *  popover). */
 const SHIPS_NOTHING =
   "This workspace is thrown away when the mission is done. Talk's agents can build, run and edit config here. Octopush refuses the git pushes, pull requests, publishes, deploys, image pushes, cluster changes and remote shells their commands ask for. Talk runs plain commands only here, in a shell without your profile's aliases and functions: no shell expansions, nested shells or wrappers like sudo, env or xargs. Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, without publish or deploy tokens or saved git credentials, so a private remote over https can't be fetched here. Package scripts under npm, pnpm and Yarn 1 meet the check too, and terminals already open restart behind it. Crews run here, without Codex stages or the pull request, merge and release roles; their API and Claude Code stages meet the same check. A program run by its full path, a script under Bun or a later Yarn, or a program that opens its own connection, isn't caught.";
+
+/** Git: the choice of a mission that never delivers (review, spike, perf). */
+const NO_SHIP_GIT_OPTIONS: OptionItem<NoShipGit>[] = [
+  { value: "readonly", label: "Read-only", help: "Its agents read the code and never modify it: enforced by the sandbox rather than asked of the agent. The default." },
+  { value: "ephemeral", label: "Runs locally, ships nothing", help: SHIPS_NOTHING },
+];
 
 /** The sheet's text field (spec §3.6): 34px, the control edge, the ground. */
 const FIELD =
@@ -180,6 +190,8 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [prError, setPrError] = useState<string | null>(null);
   /** Manual git-isolation choice (overridden to `pr` when a PR is picked). */
   const [gitIsolation, setGitIsolation] = useState<GitIsolation>("worktree");
+  /** A review, spike or perf mission's Git choice: read-only unless chosen. */
+  const [noShipGit, setNoShipGit] = useState<NoShipGit>("readonly");
   /** Execution isolation — free security: sandbox confines the agent's writes. */
   const [execIsolation, setExecIsolation] = useState<ExecIsolation>("none");
   /** Base in effect before a PR retargeted it — restored when the chip clears. */
@@ -342,11 +354,12 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setCreating(true);
     setError(null);
     // Picking a PR overrides the manual isolation choice — one effective value.
-    // Review/probe missions are read-only-by-construction — always `readonly`,
-    // never a writer isolation (enforced in UI and backend). Testing a ticket
-    // is always a throwaway checkout, a PR's head included.
-    const gitIso: string = READONLY_INTENTS.includes(intent)
-      ? "readonly"
+    // Review, spike and perf missions never get a writer isolation (enforced
+    // in UI and backend): read-only, or a throwaway checkout that ships
+    // nothing. Testing a ticket is always a throwaway checkout. Either
+    // throwaway checkout of a PR starts from its head (the base).
+    const gitIso: string = NO_SHIP_INTENTS.includes(intent)
+      ? noShipGit
       : intent === "test"
         ? "ephemeral"
         : fromPr
@@ -377,7 +390,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         setupScript,
         intent,
         gitIso,
-        execIsolation,
+        // A read-only mission is sandboxed by its git isolation; a Runs in
+        // left over from the local choice doesn't apply.
+        gitIso === "readonly" ? "none" : execIsolation,
       );
     } catch (e) {
       setError(String(e));
@@ -498,7 +513,8 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           shareList.filter((r) => r.kind === "link" && r.checked).map((r) => r.name),
         );
 
-  const readOnly = READONLY_INTENTS.includes(intent);
+  const noShip = NO_SHIP_INTENTS.includes(intent);
+  const readOnly = noShip && noShipGit === "readonly";
   const cancel = () => {
     if (!creating) onCancel();
   };
@@ -647,16 +663,28 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     value={base}
                     onSelect={setBase}
                   />
-                  {readOnly ? (
-                    <div className="flex h-[42px] items-center px-2">
-                      <Chip
-                        icon={Lock}
-                        title="Its agents read the code and never modify it: enforced by the sandbox rather than asked of the agent."
-                        aria-label="Read-only: enforced by the sandbox rather than asked of the agent"
-                      >
-                        Read-only
-                      </Chip>
-                    </div>
+                  {noShip ? (
+                    // Review, spike, perf: read-only (the default), or a
+                    // throwaway checkout that runs locally and ships nothing;
+                    // from a PR, either starts from its head.
+                    <SheetSelector
+                      icon={readOnly ? Lock : PackageX}
+                      label="Git"
+                      listLabel="Git: read-only or runs locally"
+                      value={noShipGit}
+                      options={NO_SHIP_GIT_OPTIONS}
+                      title={
+                        readOnly
+                          ? "Read-only: its agents read the code and never modify it, enforced by the sandbox rather than asked of the agent"
+                          : "Runs locally, ships nothing: a throwaway checkout its agents can build and run in"
+                      }
+                      tour={tourId("mission-git-local")}
+                      wide
+                      open={openFact === "git"}
+                      onToggle={() => setOpenFact((f) => (f === "git" ? null : "git"))}
+                      onClose={closeFact}
+                      onChoose={setNoShipGit}
+                    />
                   ) : intent === "test" ? (
                     <Fact
                       icon={Lock}
@@ -979,6 +1007,8 @@ function SheetSelector<T extends string>({
   value,
   options,
   title,
+  tour,
+  wide,
   open,
   onToggle,
   onClose,
@@ -990,6 +1020,9 @@ function SheetSelector<T extends string>({
   value: T;
   options: readonly OptionItem<T>[];
   title: string;
+  tour?: string;
+  /** An option's help is a paragraph: the wider popover. */
+  wide?: boolean;
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
@@ -1006,20 +1039,24 @@ function SheetSelector<T extends string>({
         value={current?.label ?? value}
         title={title}
         popLabel={label}
+        tour={tour}
+        wide={wide}
         open={open}
         onToggle={onToggle}
         onClose={onClose}
       >
-        <OptionList
-          options={options}
-          value={value}
-          ariaLabel={listLabel}
-          onChoose={(v) => {
-            onClose();
-            onChoose(v);
-            wrap.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
-          }}
-        />
+        <div className={wide ? "max-h-[232px] overflow-y-auto pr-1" : undefined}>
+          <OptionList
+            options={options}
+            value={value}
+            ariaLabel={listLabel}
+            onChoose={(v) => {
+              onClose();
+              onChoose(v);
+              wrap.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
+            }}
+          />
+        </div>
       </Fact>
     </div>
   );
