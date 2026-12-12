@@ -29874,6 +29874,150 @@ mod prerequisite_tests {
     }
 }
 
+// ── "Starts after", slice 3 (#1595): start from the prerequisite's branch ──
+#[cfg(test)]
+mod start_from_tests {
+    use crate::db::Db;
+    use crate::start_from::{read, run, StartedFrom};
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tempfile::{tempdir, NamedTempFile, TempDir};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str, text: &str) -> String {
+        std::fs::write(dir.join(file), text).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A repo on `main` with two worktrees made from it: `auth-flow` (one
+    /// commit ahead) and `billing`, which waits on it and branches from it.
+    struct Fixture {
+        _dir: TempDir,
+        _db_file: NamedTempFile,
+        db: Mutex<Db>,
+        auth: PathBuf,
+        billing: PathBuf,
+        auth_tip: String,
+        main_tip: String,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@t.dev"]);
+        git(&root, &["config", "user.name", "T"]);
+        let main_tip = commit(&root, "README.md", "readme\n");
+        let auth = dir.path().join("wt-auth");
+        let billing = dir.path().join("wt-billing");
+        git(&root, &["worktree", "add", "-q", "-b", "auth-flow", auth.to_str().unwrap(), "main"]);
+        git(&root, &["worktree", "add", "-q", "-b", "billing", billing.to_str().unwrap(), "main"]);
+        let auth_tip = commit(&auth, "auth.ts", "export const auth = 1;\n");
+
+        let db_file = NamedTempFile::new().unwrap();
+        let db = Db::open(db_file.path()).unwrap();
+        db.insert_project("p1", "p1", root.to_str().unwrap()).unwrap();
+        db.insert_workspace("auth", "p1", "auth-flow", "", "auth-flow", auth.to_str(), "", Some("main")).unwrap();
+        db.insert_workspace("billing", "p1", "billing", "", "billing", billing.to_str(), "", Some("main")).unwrap();
+        db.set_workspace_prerequisite("billing", "auth", "run_finished", true, false).unwrap();
+        Fixture { _dir: dir, _db_file: db_file, db: Mutex::new(db), auth, billing, auth_tip, main_tip }
+    }
+
+    fn head(dir: &Path) -> String {
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn refusal(f: &Fixture) -> String {
+        run(&f.db, "billing").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_clean_branch_behind_the_prerequisite_fast_forwards_and_is_recorded() {
+        let f = fixture();
+        let outcome = run(&f.db, "billing").unwrap();
+        let expected = StartedFrom { workspace: "auth-flow".into(), branch: "auth-flow".into(), sha: f.auth_tip.clone() };
+        assert_eq!(outcome.reason, None);
+        assert_eq!(outcome.started_from.as_ref(), Some(&expected));
+        assert_eq!(head(&f.billing), f.auth_tip);
+        assert_eq!(git(&f.billing, &["rev-parse", "refs/heads/billing"]), f.auth_tip);
+        assert!(f.billing.join("auth.ts").exists());
+        // The prerequisite's worktree is untouched.
+        assert_eq!(head(&f.auth), f.auth_tip);
+
+        // The app_meta row.
+        let db = f.db.lock();
+        let raw = db.meta_get("started_from:billing").unwrap().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json, serde_json::json!({ "workspace": "auth-flow", "branch": "auth-flow", "sha": f.auth_tip }));
+        assert_eq!(read(&db, "billing").unwrap(), Some(expected));
+        assert_eq!(read(&db, "auth").unwrap(), None);
+    }
+
+    #[test]
+    fn a_branch_with_commits_of_its_own_is_left_unchanged() {
+        let f = fixture();
+        let own = commit(&f.billing, "billing.ts", "export const billing = 1;\n");
+        let outcome = run(&f.db, "billing").unwrap();
+        assert_eq!(outcome.started_from, None);
+        assert_eq!(outcome.reason.as_deref(), Some("billing has commits of its own, so it stays on main."));
+        assert_eq!(head(&f.billing), own);
+        assert!(!f.billing.join("auth.ts").exists());
+        assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_dirty_tree_is_left_unchanged() {
+        let f = fixture();
+        std::fs::write(f.billing.join("README.md"), "edited, not committed\n").unwrap();
+        let outcome = run(&f.db, "billing").unwrap();
+        assert_eq!(outcome.started_from, None);
+        assert_eq!(outcome.reason.as_deref(), Some("billing has uncommitted changes, so it stays on main."));
+        assert_eq!(head(&f.billing), f.main_tip);
+        assert_eq!(std::fs::read_to_string(f.billing.join("README.md")).unwrap(), "edited, not committed\n");
+        assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+
+    #[test]
+    fn another_projects_mission_a_missing_prerequisite_or_no_flag_is_refused() {
+        let f = fixture();
+        {
+            let db = f.db.lock();
+            db.insert_project("p2", "p2", "/tmp/octo-start-from-p2").unwrap();
+            db.insert_workspace("x1", "p2", "x1", "", "auth-flow", None, "", None).unwrap();
+            db.conn_ref()
+                .execute("UPDATE workspaces SET after_workspace_id = 'x1' WHERE id = 'billing'", [])
+                .unwrap();
+        }
+        assert_eq!(refusal(&f), "other: A mission can only start from a mission of its own project.");
+
+        f.db.lock()
+            .conn_ref()
+            .execute("UPDATE workspaces SET after_workspace_id = 'gone' WHERE id = 'billing'", [])
+            .unwrap();
+        assert_eq!(refusal(&f), "other: The mission it waits on was not found.");
+
+        f.db.lock().set_workspace_prerequisite("billing", "auth", "run_finished", false, false).unwrap();
+        assert_eq!(refusal(&f), "other: billing doesn't start from its prerequisite's branch.");
+
+        f.db.lock().clear_workspace_prerequisite("billing").unwrap();
+        assert_eq!(refusal(&f), "other: billing doesn't wait on another mission.");
+        assert_eq!(run(&f.db, "nope").unwrap_err().to_string(), "other: Mission not found.");
+
+        // Nothing moved and nothing was recorded.
+        assert_eq!(head(&f.billing), f.main_tip);
+        assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+}
+
 // ── Sync contract with octopush-api #24/#27/#28: run paging, run size cap,
 // library rejections, `no_detail`, library `?since=` (#799, #823) ─────────
 #[cfg(test)]

@@ -5751,6 +5751,29 @@ pub async fn clear_workspace_prerequisite(
     state.db.lock().clear_workspace_prerequisite(&workspace_id)
 }
 
+/// Start `workspace_id` from its prerequisite's branch (#1595): fast-forward
+/// only, under the waiting worktree's git lock. Both missions come from the
+/// database. Returns the record, or why the mission stays where it is.
+#[tauri::command]
+pub async fn start_from_prerequisite_branch(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<crate::start_from::StartOutcome> {
+    let worktree = crate::start_from::resolve(&state.db.lock(), &workspace_id)?.worktree;
+    let _guard = crate::git_lock::git_lock(&worktree).await;
+    crate::start_from::run(&state.db, &workspace_id)
+}
+
+/// What `workspace_id` started from, when it started from another mission's
+/// branch.
+#[tauri::command]
+pub async fn get_started_from(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Option<crate::start_from::StartedFrom>> {
+    crate::start_from::read(&state.db.lock(), &workspace_id)
+}
+
 #[tauri::command]
 pub async fn close_project(
     state: State<'_, AppState>,

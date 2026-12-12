@@ -79,6 +79,7 @@ pub mod github;
 pub mod orchestrator;
 pub mod routines;
 pub mod git_lock;
+pub mod start_from;
 pub mod mcp_setup;
 pub mod readiness;
 pub mod reduce_transparency;
@@ -262,6 +263,8 @@ pub fn run() {
             commands::set_workspace_prerequisite,
             commands::clear_workspace_prerequisite,
             commands::list_workspace_prerequisites,
+            commands::start_from_prerequisite_branch,
+            commands::get_started_from,
             // Workspaces
             commands::create_workspace,
             commands::set_project_setup_script,

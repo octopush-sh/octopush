@@ -5,6 +5,7 @@ import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader } from "./ContextHeade
 import { MidTruncate } from "./primitives/MidTruncate";
 import { useIssuesStore } from "../stores/issuesStore";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
+import { useStartedFromStore } from "../stores/startedFromStore";
 import { ipc } from "../lib/ipc";
 import type { Pr, Workspace } from "../lib/types";
 
@@ -23,6 +24,7 @@ vi.mock("../lib/ipc", () => ({
     getIssue: vi.fn().mockResolvedValue(null),
     openFileInSystem: vi.fn().mockResolvedValue(undefined),
     workspacePorts: vi.fn().mockResolvedValue(null),
+    getStartedFrom: vi.fn().mockResolvedValue(null),
   },
 }));
 
@@ -474,6 +476,19 @@ describe("ContextHeader", () => {
     it("omits the segment when fromBranch is null", () => {
       renderHeader({ workspace: makeWorkspace({ branch: "feat-x", fromBranch: null }) });
       expect(screen.queryByText(/from /)).toBeNull();
+    });
+
+    it("reads the prerequisite's branch when the mission started from it (#1595)", () => {
+      const workspace = makeWorkspace({ branch: "billing", fromBranch: "main" });
+      useStartedFromStore.setState({
+        byWs: { [workspace.id]: { workspace: "auth-flow", branch: "auth-flow", sha: "a1b2c3d4e5f6" } },
+      });
+      renderHeader({ workspace });
+      const seg = screen.getByText("auth-flow's branch (a1b2c3d)");
+      expect(seg.closest("dd")?.previousElementSibling).toHaveTextContent("Base");
+      expect(seg).toHaveAttribute("title", "Started from auth-flow's branch auth-flow at a1b2c3d");
+      expect(screen.queryByText("main")).toBeNull();
+      useStartedFromStore.setState({ byWs: {} });
     });
 
     it("omits the segment when fromBranch equals the branch itself", () => {

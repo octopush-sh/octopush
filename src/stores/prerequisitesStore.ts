@@ -7,6 +7,7 @@ import type { Workspace } from "../lib/types";
 import { pushToast } from "../components/Toasts";
 import { useWorkspaceStore } from "./workspaceStore";
 import { useRunsStore } from "./runsStore";
+import { useStartedFromStore } from "./startedFromStore";
 
 // "Starts after" (#960, slice 2). The links live in the backend
 // (`workspaces.after_*`); this store mirrors them, checks them on the app's
@@ -25,9 +26,10 @@ interface PrerequisitesState {
   queuedByWs: Record<string, string | null>;
   /** Replace these projects' links with the backend's, then check. */
   load: (projectIds: string[]) => Promise<void>;
-  /** Save a link; a refusal is toasted. Resolves to whether it was saved. */
+  /** Save a link; a refusal is toasted. Resolves to whether it was saved.
+   *  `branchFrom` only holds for `run_finished`. */
   save: (projectId: string, workspaceId: string, afterWorkspaceId: string,
-         condition: PrerequisiteCondition, autoStart: boolean) => Promise<boolean>;
+         condition: PrerequisiteCondition, branchFrom: boolean, autoStart: boolean) => Promise<boolean>;
   /** Clear a link; a refusal is toasted. Resolves to whether it was cleared. */
   clear: (workspaceId: string) => Promise<boolean>;
   /** Check every link; start the missions whose prerequisite is met. */
@@ -101,6 +103,22 @@ export const usePrerequisitesStore = create<PrerequisitesState>((set, get) => {
       return { queuedByWs: holder === undefined ? rest : { ...rest, [workspaceId]: holder } };
     });
 
+  /** Fast-forward the mission to its prerequisite's branch: the toast's
+   *  sentence saying it did, or why it didn't (" It starts from …"). */
+  const startFromBranch = async (workspaceId: string, afterName: string): Promise<string> => {
+    try {
+      const { startedFrom, reason } = await ipc.startFromPrerequisiteBranch(workspaceId);
+      if (startedFrom) {
+        useStartedFromStore.getState().record(workspaceId, startedFrom);
+        return ` It starts from ${afterName}'s branch.`;
+      }
+      return reason ? ` ${reason}` : "";
+    } catch (e) {
+      const text = refusalText(e).trim();
+      return ` It didn't start from ${afterName}'s branch: ${text}${/[.!?]$/.test(text) ? "" : "."}`;
+    }
+  };
+
   /** The condition holds: clear the link, then stage or begin the run. */
   const offerStart = async (link: Prerequisite, afterName: string) => {
     const ws = findWorkspace(link.workspaceId);
@@ -118,13 +136,18 @@ export const usePrerequisitesStore = create<PrerequisitesState>((set, get) => {
       return;
     }
     starting.add(ws.id);
+    // Before the link is cleared (the command reads it) and before anything
+    // is seeded or begun: move the branch to the prerequisite's, or say why not.
+    const branchNote = link.afterCondition === "run_finished" && link.branchFromPrerequisite
+      ? await startFromBranch(ws.id, afterName)
+      : "";
     try {
       await ipc.clearWorkspacePrerequisite(ws.id);
     } catch {
       return; // Still marked: the next check doesn't offer it again.
     }
     forget(ws.id);
-    const reason = metReason(link.afterCondition, afterName);
+    const reason = `${metReason(link.afterCondition, afterName)}${branchNote}`;
     const open = { label: "Open it", onClick: () => openMission(ws.id) };
     const runs = useRunsStore.getState();
     if (canBegin) {
@@ -200,9 +223,11 @@ export const usePrerequisitesStore = create<PrerequisitesState>((set, get) => {
       await get().check();
     },
 
-    save: async (projectId, workspaceId, afterWorkspaceId, condition, autoStart) => {
+    save: async (projectId, workspaceId, afterWorkspaceId, condition, branchFrom, autoStart) => {
       try {
-        const link = await ipc.setWorkspacePrerequisite(workspaceId, afterWorkspaceId, condition, autoStart);
+        const link = await ipc.setWorkspacePrerequisite(
+          workspaceId, afterWorkspaceId, condition, branchFrom && condition === "run_finished", autoStart,
+        );
         forget(workspaceId);
         projectOf.set(workspaceId, projectId);
         starting.delete(workspaceId);
