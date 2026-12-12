@@ -5120,6 +5120,8 @@ impl CliRunner {
             }
             Err(e) => return Ok(failed_stage(&format!("failed to launch {}: {e}", dialect.binary()))),
         };
+        // Counted as the workspace's while it runs, so its listeners are found (#1594).
+        let _stage_pid = crate::workspace_ports::track_stage(child.id(), &ctx.workspace_path);
         emitter.notice(&format!(
             "launching {} · {}{}{}{}{}{}{}{}{}{}{}{}",
             dialect.binary(),

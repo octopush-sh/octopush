@@ -1672,6 +1672,23 @@ pub async fn workspace_ports(
     Ok(crate::workspace_ports::ensure(&state.db.lock(), &workspace_id))
 }
 
+/// What the workspace is serving (#1594): the TCP ports its terminals, its
+/// runs' stages and their descendants listen on, sorted by port.
+#[tauri::command]
+pub async fn workspace_listeners(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Vec<crate::workspace_ports::Listener>> {
+    let live = state.pty.lock().list_live_sessions().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "workspace listeners: the terminal daemon can't be listed");
+        Vec::new()
+    });
+    let db = std::sync::Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::workspace_ports::listeners(&db, &workspace_id, &live))
+        .await
+        .map_err(|e| AppError::Other(format!("workspace listeners: {e}")))
+}
+
 /// The size of a workspace's diff against its base ([`crate::git_ops::DiffSize`]),
 /// for Mission Control's settled and needs-you cards. `None` when the
 /// workspace or its worktree is gone, it isn't a git repo, or the diff timed
