@@ -3674,13 +3674,15 @@ pub async fn get_sync_prefs() -> AppResult<crate::settings::SyncPrefs> {
 /// opt-in doesn't apply to the signed-in user answers `None`. With library sync
 /// on, it also lists the library items still unsent because the sync service
 /// refused them (#799), each with its local name; an item no longer in the
-/// local library is left out. Local read only.
+/// local library is left out. With history sync on, it also lists the runs and
+/// run details the service refused (#1603; kept in memory only). Local read only.
 #[tauri::command]
 pub async fn get_sync_status(state: State<'_, AppState>) -> AppResult<crate::sync::SyncStatus> {
     let prefs = crate::settings::current_sync_prefs()?;
     let mut status = crate::sync::status::snapshot();
     if !prefs.history_sync {
         status.history = None;
+        status.history_refused.clear();
     }
     if !prefs.library_sync {
         status.library = None;
@@ -3777,8 +3779,9 @@ pub async fn history_sync_pull(
 /// immediately — not only from the next run onward. Runs when the user turns
 /// history sync ON (and on launch while it stays on). No-op unless opted in
 /// AND Pro; the server
-/// upserts by run id so re-running it is idempotent. Returns the count pushed;
-/// errors when the metadata push itself failed (the detail heal stays silent).
+/// upserts by run id so re-running it is idempotent. Returns how many runs the
+/// service stored (a run it refused isn't counted, #1603); errors when the
+/// metadata push itself failed (the detail heal stays silent).
 #[tauri::command]
 pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usize> {
     if !crate::sync::sync_active(crate::sync::SyncKind::History) {
@@ -3796,13 +3799,14 @@ pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usiz
             .map(|r| crate::sync::build_run_payload(&db, r, &machine_id))
             .collect::<Vec<_>>()
     };
-    let count = runs.len();
     let client = crate::chat_engine::shared_http_client();
     // Report a failed metadata push (offline / 5xx / no session) so the first
     // backfill after turning sync on can say so; the launch caller ignores it.
-    if crate::sync::push_runs(client, runs).await.is_failure() {
+    let pushed = crate::sync::push_runs_report(client, runs).await;
+    if pushed.outcome.is_failure() {
         return Err(AppError::Other("Couldn't reach Octopush's sync service".into()));
     }
+    let count = pushed.stored;
 
     // Heal the B2 detail for the MOST RECENT terminal runs. The terminal-time
     // detail push is fire-and-forget with no retry — a run finishing offline

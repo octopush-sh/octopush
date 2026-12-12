@@ -25,7 +25,9 @@
 //!
 //! The outcome of the last push per kind ([`SyncAttempt`]: time, outcome,
 //! count, HTTP status — nothing else) is kept in memory and in `settings.json`
-//! for the status line under each Sync toggle.
+//! for the status line under each Sync toggle. What the service refused is
+//! listed under it too: library items ([`LibraryRejection`], also kept in
+//! `settings.json`) and runs or run details ([`HistoryRefusal`], in memory only).
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -164,6 +166,38 @@ pub struct LibraryRejection {
 /// At most this many rejected items are remembered (oldest dropped first).
 const MAX_LIBRARY_REJECTIONS_KEPT: usize = 50;
 
+/// One run, or one run's detail, that the sync service did not store (or
+/// that this Mac did not send because the service would refuse it), #1603.
+/// Kept **in memory only** until a later push of the same run (or detail) is
+/// stored, so Settings › Sync can say so; never written to `settings.json`.
+/// The launch backfill re-pushes the newest runs and details, so a refusal
+/// among them is found again after a restart.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryRefusal {
+    /// `"run"` (its metadata, `POST /api/sync-runs`) or `"detail"` (its
+    /// journals, artifacts and diffs, `POST /api/sync-run-detail`).
+    pub kind: String,
+    /// The run id.
+    pub id: String,
+    /// The service's reason code, an open set read as sent (`too_large`,
+    /// `invalid_value`, `run_cap`, …).
+    pub reason: String,
+}
+
+/// What a [`HistoryRefusal`] is about.
+pub const REFUSED_RUN: &str = "run";
+pub const REFUSED_DETAIL: &str = "detail";
+
+/// The reason of a new run refused because the account holds its run cap
+/// (octopush-api#49): the account keeps the runs it already holds.
+pub const RUN_CAP_REASON: &str = "run_cap";
+
+/// At most this many refused runs and details are remembered (oldest first
+/// out): one backfill's worth, so a backfill refused at the run cap is
+/// counted in full.
+const MAX_HISTORY_REFUSALS_KEPT: usize = MAX_PUSH;
+
 /// The last attempt per kind — the wire shape of `get_sync_status` and the
 /// `lastSyncAttempt` field of `settings.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -176,6 +210,17 @@ pub struct SyncStatus {
     /// Library items still unsent because the service refused them (#799).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_rejected: Vec<LibraryRejection>,
+    /// Runs and run details the service refused (#1603). Part of
+    /// `get_sync_status`'s answer, but in memory only: [`Self::for_disk`]
+    /// leaves it out of `settings.json` and [`Self::deserialize_lenient`]
+    /// never reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_refused: Vec<HistoryRefusal>,
+    /// The account's run cap, as the last run push answer gave it (`cap`,
+    /// octopush-api#49), for the line a `run_cap` refusal shows. In memory
+    /// only, like `history_refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_run_cap: Option<u64>,
 }
 
 impl SyncStatus {
@@ -203,21 +248,42 @@ impl SyncStatus {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(SyncStatus { history: entry("history"), library: entry("library"), library_rejected })
+        // `history_refused` and `history_run_cap` are in memory only: never
+        // read from disk.
+        Ok(SyncStatus {
+            history: entry("history"),
+            library: entry("library"),
+            library_rejected,
+            ..Default::default()
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.history.is_none() && self.library.is_none() && self.library_rejected.is_empty()
+        self.history.is_none()
+            && self.library.is_none()
+            && self.library_rejected.is_empty()
+            && self.history_refused.is_empty()
+            && self.history_run_cap.is_none()
     }
 
-    /// Forget everything recorded for one kind (its last attempt and, for the
-    /// library, its unsent items).
+    /// Forget everything recorded for one kind (its last attempt and its
+    /// refused items).
     pub fn clear(&mut self, kind: SyncKind) {
         self.set(kind, None);
-        if kind == SyncKind::Library {
-            self.library_rejected.clear();
+        match kind {
+            SyncKind::History => {
+                self.history_refused.clear();
+                self.history_run_cap = None;
+            }
+            SyncKind::Library => self.library_rejected.clear(),
         }
     }
+
+    /// The same record without what stays in memory only, for `settings.json`.
+    pub fn for_disk(self) -> Self {
+        SyncStatus { history_refused: Vec::new(), history_run_cap: None, ..self }
+    }
+
     pub fn get(&self, kind: SyncKind) -> Option<&SyncAttempt> {
         match kind {
             SyncKind::History => self.history.as_ref(),
@@ -326,6 +392,48 @@ pub(crate) fn record_library_rejections(accepted: &[(String, String)], rejected:
     }
 }
 
+/// Fold one run or detail push's results into the refused list: every
+/// `(kind, run id)` the service stored leaves it, every refused one joins it
+/// (or updates its reason). Returns whether the list changed. Pure.
+pub fn apply_history_refusals(
+    list: &mut Vec<HistoryRefusal>,
+    stored: &[(&str, &str)],
+    refused: Vec<HistoryRefusal>,
+) -> bool {
+    let before = list.clone();
+    list.retain(|r| !stored.iter().any(|(k, i)| r.kind == *k && r.id == *i));
+    for r in refused {
+        match list.iter_mut().find(|e| e.kind == r.kind && e.id == r.id) {
+            Some(e) => e.reason = r.reason,
+            None => list.push(r),
+        }
+    }
+    if list.len() > MAX_HISTORY_REFUSALS_KEPT {
+        let drop = list.len() - MAX_HISTORY_REFUSALS_KEPT;
+        list.drain(..drop);
+    }
+    *list != before
+}
+
+/// Record which runs (or details) a push got stored and which were refused,
+/// and the account's run cap when the answer gave it. In memory only, and
+/// nothing once the toggle is off.
+pub(crate) fn record_history_refusals(
+    stored: &[(&str, &str)],
+    refused: Vec<HistoryRefusal>,
+    run_cap: Option<u64>,
+) {
+    if !crate::settings::sync_flag_on(SyncKind::History) {
+        return;
+    }
+    status::with(|s| {
+        apply_history_refusals(&mut s.history_refused, stored, refused);
+        if run_cap.is_some() {
+            s.history_run_cap = run_cap;
+        }
+    });
+}
+
 /// Record what a push did. `Disabled`, `Empty` and `SignedOut` record nothing,
 /// and neither does an attempt that finishes after the user turned the toggle
 /// off (checked here, and again under the settings write lock when persisting).
@@ -368,7 +476,8 @@ pub(crate) fn record_detail_push(outcome: PushOutcome, http_status: Option<u16>)
 
 /// Fold the in-memory record into `settings` (called under the settings write
 /// lock). A kind whose flag is off on disk is forgotten in memory and kept off
-/// disk, so an attempt racing a toggle-off can never be re-added.
+/// disk, so an attempt racing a toggle-off can never be re-added. The refused
+/// runs and details stay in memory.
 pub(crate) fn merge_status_into(settings: &mut crate::settings::AppSettings) {
     let prefs = settings.sync_prefs();
     for (kind, on) in [(SyncKind::History, prefs.history_sync), (SyncKind::Library, prefs.library_sync)] {
@@ -376,7 +485,7 @@ pub(crate) fn merge_status_into(settings: &mut crate::settings::AppSettings) {
             status::forget(kind);
         }
     }
-    settings.last_sync_attempt = status::snapshot();
+    settings.last_sync_attempt = status::snapshot().for_disk();
 }
 
 /// The background persist's write itself (a read-modify-write that refuses to
@@ -660,11 +769,23 @@ fn cap_str(s: &str, max: usize) -> String {
 /// journal (the budget loop broke on it before admitting anything).
 const JOURNAL_ENTRY_TEXT_CAP: usize = 6_000;
 
-/// Serialized whole-payload budget, under the server's 1.5MB backstop with
-/// headroom for JSON string-escaping inflation. Enforced by degradation
-/// (oldest diffs drop first, then oldest journals) — a many-stage run must
-/// arrive trimmed, never be 413'd into silent loss.
+/// Serialized whole-payload budget, under the service's [`MAX_DETAIL_BYTES`]
+/// with headroom. Enforced by degradation (oldest diffs drop first, then
+/// oldest journals) — a many-stage run must arrive trimmed, not be refused.
 const DETAIL_TOTAL_BUDGET: usize = 1_200_000;
+
+/// The most a run detail may be on the service (octopush-api#47): the UTF-8
+/// bytes of its `data` JSON. A bigger one is answered 200 with the run named
+/// in `refused` (`too_large`) and not stored, so this Mac never sends one
+/// ([`push_run_detail`]). Measured as serde_json writes it ([`detail_json_len`]),
+/// which writes a float as `0.0` where the service writes `0`, so in practice
+/// it doesn't undercount.
+pub(crate) const MAX_DETAIL_BYTES: usize = 1_500_000;
+
+/// A detail's size as the service measures it, see [`MAX_DETAIL_BYTES`].
+pub(crate) fn detail_json_len(detail: &SyncRunDetail) -> usize {
+    serde_json::to_string(detail).map(|s| s.len()).unwrap_or(usize::MAX)
+}
 
 /// Build ONE stage's detail from its row + raw journal lines. Pure — no DB
 /// access — so the caller can read each stage's journal under its own short
@@ -724,14 +845,14 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
     }
 }
 
-/// Enforce the whole-payload budget by degradation, never by silent loss at
+/// Enforce the whole-payload budget by degradation, never by a refusal at
 /// the server: drop diffs oldest-first, then journals oldest-first, then
-/// artifacts oldest-first. The story survives trimmed; the 413 path is only
-/// ever a backstop for a hostile client.
+/// artifacts oldest-first. The story survives trimmed. A run with hundreds of
+/// stages can still be over budget after all three (its stage rows and errors
+/// alone); [`push_run_detail`] then keeps it on this Mac when it is over
+/// [`MAX_DETAIL_BYTES`].
 pub fn enforce_detail_budget(detail: &mut SyncRunDetail) {
-    fn size(d: &SyncRunDetail) -> usize {
-        serde_json::to_string(d).map(|s| s.len()).unwrap_or(usize::MAX)
-    }
+    let size = detail_json_len;
     if size(detail) <= DETAIL_TOTAL_BUDGET {
         return;
     }
@@ -753,11 +874,126 @@ pub fn enforce_detail_budget(detail: &mut SyncRunDetail) {
     }
 }
 
+/// One entry of a 2xx push answer's `refused` list (`POST /api/sync-runs`,
+/// octopush-api#42/#43; `POST /api/sync-run-detail`, octopush-api#47):
+/// `{ id, reason, field?, bytes?, limit? }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedEntry {
+    pub id: String,
+    pub reason: String,
+    /// The first invalid figure, for `invalid_value` (`stages[2].cost_usd`).
+    pub field: Option<String>,
+    /// The size the service measured, for `too_large`.
+    pub bytes: Option<u64>,
+    /// The service's limit, for a detail's `too_large`.
+    pub limit: Option<u64>,
+}
+
+impl RefusedEntry {
+    /// The reason with whatever the service added, for the log.
+    pub fn describe(&self) -> String {
+        let mut extra: Vec<String> = Vec::new();
+        if let Some(field) = &self.field {
+            extra.push(field.clone());
+        }
+        if let Some(bytes) = self.bytes {
+            extra.push(format!("{bytes} bytes"));
+        }
+        if let Some(limit) = self.limit {
+            extra.push(format!("limit {limit}"));
+        }
+        if extra.is_empty() {
+            self.reason.clone()
+        } else {
+            format!("{} ({})", self.reason, extra.join(", "))
+        }
+    }
+
+    fn refusal(&self, kind: &str) -> HistoryRefusal {
+        HistoryRefusal { kind: kind.to_string(), id: self.id.clone(), reason: self.reason.clone() }
+    }
+}
+
+/// What a run or detail push's 2xx answer says. Read leniently, so an older
+/// service's answer reads as before: with no `count` and no `refused` (or no
+/// JSON at all), every run sent was stored; with no `total` or `cap`, nothing
+/// is known about the account's run cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryPushAnswer {
+    /// `count`: how many runs the service stored, when it says.
+    pub count: Option<usize>,
+    /// `skipped`: runs it skipped for a malformed id (the app sends none).
+    pub skipped: usize,
+    /// `refused`: an entry with no string `id` is dropped. Its `reason` is an
+    /// open set, read as sent.
+    pub refused: Vec<RefusedEntry>,
+    /// `total`: the runs the account holds once the push is stored
+    /// (octopush-api#49).
+    pub total: Option<u64>,
+    /// `cap`: the most runs the account may hold (octopush-api#49).
+    pub cap: Option<u64>,
+}
+
+/// Read a 2xx answer of `POST /api/sync-runs` or `POST /api/sync-run-detail`.
+pub fn read_history_push_answer(body: &str) -> HistoryPushAnswer {
+    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(body) else {
+        return HistoryPushAnswer::default();
+    };
+    let text = |v: &serde_json::Value, key: &str, max: usize| {
+        v.get(key).and_then(|s| s.as_str()).map(|s| s.chars().take(max).collect::<String>())
+    };
+    let refused = obj
+        .get("refused")
+        .and_then(|r| r.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    Some(RefusedEntry {
+                        id: r.get("id")?.as_str()?.to_string(),
+                        reason: text(r, "reason", 32).unwrap_or_else(|| "refused".into()),
+                        field: text(r, "field", 64),
+                        bytes: r.get("bytes").and_then(|b| b.as_u64()),
+                        limit: r.get("limit").and_then(|l| l.as_u64()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let number = |key: &str| obj.get(key).and_then(|n| n.as_u64());
+    let size = |key: &str| number(key).map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    HistoryPushAnswer {
+        count: size("count"),
+        skipped: size("skipped").unwrap_or(0),
+        refused,
+        total: number("total"),
+        cap: number("cap"),
+    }
+}
+
 /// POST a run's detail blob. **Best-effort** — logs and returns on any error;
-/// the run (and its already-pushed metadata) are never affected.
+/// the run (and its already-pushed metadata) are never affected. A detail
+/// still over [`MAX_DETAIL_BYTES`] (after [`enforce_detail_budget`], which
+/// every caller runs first) is not sent, since the service would refuse it:
+/// it is recorded as refused (`too_large`) and the push answers `Empty`. A
+/// detail the service names in its answer's `refused` (octopush-api#47) is
+/// recorded the same way, and records no attempt: it was not stored.
 pub async fn push_run_detail(client: &reqwest::Client, detail: SyncRunDetail) -> PushOutcome {
     if !opted_in(SyncKind::History) {
         return PushOutcome::Disabled;
+    }
+    let bytes = detail_json_len(&detail);
+    if bytes > MAX_DETAIL_BYTES {
+        tracing::warn!(
+            "history sync: the detail of run {} is {bytes} bytes after trimming, over the sync service's {MAX_DETAIL_BYTES}; not sent",
+            detail.run_id
+        );
+        let refusal = HistoryRefusal {
+            kind: REFUSED_DETAIL.into(),
+            id: detail.run_id.clone(),
+            reason: "too_large".into(),
+        };
+        record_history_refusals(&[], vec![refusal], None);
+        return PushOutcome::Empty;
     }
     let Some(token) = access_token().await else {
         return PushOutcome::SignedOut; // signed out → skip silently
@@ -766,8 +1002,23 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: SyncRunDetail) ->
     let url = format!("{}/api/sync-run-detail", api_base());
     let (outcome, http_status) = match client.post(&url).bearer_auth(token).json(&body).send().await {
         Ok(resp) if resp.status().is_success() => {
-            tracing::debug!("history sync: pushed run detail");
-            (PushOutcome::Sent, None)
+            let answer = read_history_push_answer(&resp.text().await.unwrap_or_default());
+            match answer.refused.iter().find(|r| r.id == detail.run_id) {
+                Some(r) => {
+                    tracing::warn!(
+                        "history sync: the sync service refused the detail of run {}: {}",
+                        r.id,
+                        r.describe()
+                    );
+                    record_history_refusals(&[], vec![r.refusal(REFUSED_DETAIL)], None);
+                    return PushOutcome::Sent; // answered, not stored: no attempt to count
+                }
+                None => {
+                    tracing::debug!("history sync: pushed run detail");
+                    record_history_refusals(&[(REFUSED_DETAIL, detail.run_id.as_str())], Vec::new(), None);
+                    (PushOutcome::Sent, None)
+                }
+            }
         }
         Ok(resp) => {
             tracing::warn!("history sync detail push failed: HTTP {}", resp.status());
@@ -881,9 +1132,45 @@ pub(crate) fn sync_stage_of(s: &crate::db::RunStageRow) -> SyncStage {
     }
 }
 
-/// The service refuses a whole run batch (413) when any one run's JSON is over
-/// 256 KiB (262,144 bytes). Each run is capped under this, with headroom.
+/// The service refuses a run whose JSON is over 256 KiB (262,144 bytes): it
+/// answers 200 with the run named in `refused` (`too_large`, octopush-api#43)
+/// and stores the rest of the push. Each run is capped under this, with
+/// headroom, so the app's runs are never refused for size.
 pub(crate) const MAX_RUN_PAYLOAD_BYTES: usize = 250_000;
+
+/// The most one run push request may send, its `{"runs":[…]}` envelope and
+/// commas included. Vercel answers a request body over 4.5 MB with 413 before
+/// the service runs, which would lose the whole push; this leaves headroom.
+/// A run is at most [`MAX_RUN_PAYLOAD_BYTES`], so a request always fits one.
+pub(crate) const MAX_PUSH_BYTES: usize = 4_000_000;
+
+/// `{"runs":[]}`: what a push request adds around its runs.
+const RUN_PUSH_ENVELOPE_BYTES: usize = 11;
+
+/// Split capped runs into the requests [`push_runs`] sends, in order: each at
+/// most [`MAX_PUSH`] runs and [`MAX_PUSH_BYTES`] bytes (the envelope and the
+/// commas between runs included). Pure, so the split is testable.
+pub(crate) fn split_run_push(runs: Vec<SyncRun>) -> Vec<Vec<SyncRun>> {
+    let mut batches: Vec<Vec<SyncRun>> = Vec::new();
+    let mut batch: Vec<SyncRun> = Vec::new();
+    let mut bytes = RUN_PUSH_ENVELOPE_BYTES;
+    for run in runs {
+        let size = run_json_len(&run);
+        let with = |bytes: usize, batch: &[SyncRun]| {
+            bytes.saturating_add(size).saturating_add(usize::from(!batch.is_empty()))
+        };
+        if !batch.is_empty() && (batch.len() >= MAX_PUSH || with(bytes, &batch) > MAX_PUSH_BYTES) {
+            batches.push(std::mem::take(&mut batch));
+            bytes = RUN_PUSH_ENVELOPE_BYTES;
+        }
+        bytes = with(bytes, &batch);
+        batch.push(run);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
 
 /// What a cut-short text field ends with.
 pub const TRUNCATION_MARK: &str = "… (truncated)";
@@ -913,8 +1200,8 @@ fn run_json_len(run: &SyncRun) -> usize {
     serde_json::to_string(run).map(|s| s.len()).unwrap_or(usize::MAX)
 }
 
-/// Keep one run's payload under [`MAX_RUN_PAYLOAD_BYTES`] so it can't make the
-/// service refuse the whole batch (octopush-api#25). A run already under it is
+/// Keep one run's payload under [`MAX_RUN_PAYLOAD_BYTES`] so the service never
+/// refuses it for size (octopush-api#25, #43). A run already under it is
 /// untouched. Otherwise the short text fields are capped, then the `task` is
 /// cut to fit (but not below 4,096 bytes while stages remain), each cut field
 /// ending in "… (truncated)"; if that is not enough, trailing stage summaries
@@ -1033,21 +1320,45 @@ fn drop_trailing_stages(run: &mut SyncRun, unpriced_model: &dyn Fn(&str) -> bool
     // cost and whether any was unpriced are kept, so the order doesn't matter.
 }
 
-/// POST a batch of runs to the sync API. **Best-effort**: logs and returns on any
-/// error (signed-out, network, non-2xx). A failed sync must never surface to the
-/// run. The batch is capped at [`MAX_PUSH`], and each run under
-/// [`MAX_RUN_PAYLOAD_BYTES`] ([`cap_run_payload`]); the server upserts by run id
-/// so a re-push of an already-synced terminal run is a harmless no-op.
+/// What a run push did: its outcome, and how many runs the service stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunPushReport {
+    pub outcome: PushOutcome,
+    /// Runs the service stored, over every request that succeeded.
+    pub stored: usize,
+}
+
+/// POST runs to the sync API; see [`push_runs_report`].
 pub async fn push_runs(client: &reqwest::Client, runs: Vec<SyncRun>) -> PushOutcome {
+    push_runs_report(client, runs).await.outcome
+}
+
+/// POST runs to the sync API. **Best-effort**: logs and returns on any error
+/// (signed-out, network, non-2xx). A failed sync must never surface to the
+/// run. Each run is capped under [`MAX_RUN_PAYLOAD_BYTES`]
+/// ([`cap_run_payload`]), then the runs go in requests of at most
+/// [`MAX_PUSH`] runs and [`MAX_PUSH_BYTES`] bytes ([`split_run_push`]), one
+/// after another; the opt-in is re-checked before each. The server upserts by
+/// run id, so a re-push of an already-synced terminal run is a harmless no-op.
+///
+/// Each 2xx answer is read ([`read_history_push_answer`]): the runs stored are
+/// its `count`, and each run it names in `refused` is logged with its reason
+/// and kept in the refused list until a later push of it is stored. New runs
+/// refused at the account's run cap (`run_cap`, octopush-api#49) are logged
+/// as one line, and the answer's `cap` is kept for Settings › Sync. An older
+/// service's answer with none of these reads as every run stored. `Sent`
+/// records the runs stored; `Failed` (any request failed) records the runs
+/// attempted.
+pub async fn push_runs_report(client: &reqwest::Client, runs: Vec<SyncRun>) -> RunPushReport {
+    let report = |outcome: PushOutcome, stored: usize| RunPushReport { outcome, stored };
     if !opted_in(SyncKind::History) {
-        return PushOutcome::Disabled;
+        return report(PushOutcome::Disabled, 0);
     }
     if runs.is_empty() {
-        return PushOutcome::Empty;
+        return report(PushOutcome::Empty, 0);
     }
-    let batch: Vec<SyncRun> = runs
+    let runs: Vec<SyncRun> = runs
         .into_iter()
-        .take(MAX_PUSH)
         .map(|mut run| {
             if cap_run_payload(&mut run) {
                 tracing::debug!("history sync: a run was cut to fit the per-run size limit");
@@ -1055,28 +1366,82 @@ pub async fn push_runs(client: &reqwest::Client, runs: Vec<SyncRun>) -> PushOutc
             run
         })
         .collect();
-    let count = batch.len();
+    let attempted = runs.len();
     let Some(token) = access_token().await else {
-        return PushOutcome::SignedOut; // signed out / no valid token → skip silently
+        return report(PushOutcome::SignedOut, 0); // signed out / no valid token → skip silently
     };
-    let body = serde_json::json!({ "runs": batch });
     let url = format!("{}/api/sync-runs", api_base());
-    let (outcome, http_status) = match client.post(&url).bearer_auth(token).json(&body).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            tracing::debug!("history sync: pushed {count} run(s)");
-            (PushOutcome::Sent, None)
+    let mut outcome = PushOutcome::Sent;
+    let mut failed_status: Option<u16> = None;
+    let mut stored = 0usize;
+    let mut stored_ids: Vec<String> = Vec::new();
+    let mut refused: Vec<HistoryRefusal> = Vec::new();
+    let mut run_cap: Option<u64> = None;
+    for batch in split_run_push(runs) {
+        // Re-check between requests: turning sync off mid-backfill stops the rest.
+        if !opted_in(SyncKind::History) {
+            return report(PushOutcome::Disabled, stored);
         }
-        Ok(resp) => {
-            tracing::warn!("history sync push failed: HTTP {}", resp.status());
-            (PushOutcome::Failed, Some(resp.status().as_u16()))
+        let body = serde_json::json!({ "runs": batch });
+        match client.post(&url).bearer_auth(&token).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let answer = read_history_push_answer(&resp.text().await.unwrap_or_default());
+                let mut named: Vec<&RefusedEntry> = Vec::new();
+                for r in &answer.refused {
+                    if batch.iter().any(|run| run.run_id == r.id) && !named.iter().any(|n| n.id == r.id) {
+                        // At the cap every launch refuses a backfill's worth:
+                        // one summary line below, the ids at debug level.
+                        if r.reason == RUN_CAP_REASON {
+                            tracing::debug!("history sync: the sync service refused run {}: {}", r.id, r.describe());
+                        } else {
+                            tracing::warn!("history sync: the sync service refused run {}: {}", r.id, r.describe());
+                        }
+                        named.push(r);
+                    }
+                }
+                let at_cap = named.iter().filter(|r| r.reason == RUN_CAP_REASON).count();
+                if at_cap > 0 {
+                    let cap = answer.cap.map(|c| format!(" of {c}")).unwrap_or_default();
+                    tracing::warn!(
+                        "history sync: the account is at its run limit{cap}; the sync service refused {at_cap} new run(s) (run_cap)"
+                    );
+                }
+                if let (Some(total), Some(cap)) = (answer.total, answer.cap) {
+                    tracing::debug!("history sync: the account holds {total} of {cap} runs");
+                }
+                if answer.cap.is_some() {
+                    run_cap = answer.cap;
+                }
+                if answer.skipped > 0 {
+                    tracing::warn!("history sync: the sync service skipped {} run(s) with a malformed id", answer.skipped);
+                }
+                let here = answer.count.unwrap_or(batch.len() - named.len()).min(batch.len());
+                tracing::debug!("history sync: pushed {} run(s), {here} stored", batch.len());
+                stored += here;
+                for run in &batch {
+                    if !named.iter().any(|n| n.id == run.run_id) {
+                        stored_ids.push(run.run_id.clone());
+                    }
+                }
+                refused.extend(named.iter().map(|r| r.refusal(REFUSED_RUN)));
+            }
+            Ok(resp) => {
+                tracing::warn!("history sync push failed: HTTP {}", resp.status());
+                outcome = PushOutcome::Failed;
+                failed_status = Some(resp.status().as_u16());
+            }
+            Err(e) => {
+                tracing::warn!("history sync push error: {}", crate::tls::describe_request_error(&e));
+                outcome = PushOutcome::Failed;
+                failed_status = None; // the latest failure was a network error
+            }
         }
-        Err(e) => {
-            tracing::warn!("history sync push error: {}", crate::tls::describe_request_error(&e));
-            (PushOutcome::Failed, None)
-        }
-    };
-    record_push(SyncKind::History, outcome, count, http_status);
-    outcome
+    }
+    let stored_keys: Vec<(&str, &str)> = stored_ids.iter().map(|id| (REFUSED_RUN, id.as_str())).collect();
+    record_history_refusals(&stored_keys, refused, run_cap);
+    let recorded = if outcome == PushOutcome::Failed { attempted } else { stored };
+    record_push(SyncKind::History, outcome, recorded, failed_status);
+    report(outcome, stored)
 }
 
 /// Most pages one run pull follows. The service keeps at most 10,000 runs per

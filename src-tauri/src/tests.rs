@@ -30071,9 +30071,11 @@ mod start_from_tests {
 mod sync_contract_tests {
     use crate::settings::{test_settings_path, test_sync_override, AppSettings};
     use crate::sync::{
-        apply_library_rejections, cap_run_payload, library_item_bytes, library_since,
-        library_since_usable, status, test_net, LibraryRejection, PushOutcome, SyncKind,
-        SyncLibraryItem, SyncRun, MAX_LIBRARY_ITEM_BYTES, MAX_RUN_PAYLOAD_BYTES, TRUNCATION_MARK,
+        apply_history_refusals, apply_library_rejections, cap_run_payload, detail_json_len,
+        library_item_bytes, library_since, library_since_usable, read_history_push_answer,
+        split_run_push, status, test_net, HistoryRefusal, LibraryRejection, PushOutcome,
+        RunPushReport, SyncKind, SyncLibraryItem, SyncRun, SyncRunDetail, SyncStageDetail,
+        MAX_LIBRARY_ITEM_BYTES, MAX_RUN_PAYLOAD_BYTES, TRUNCATION_MARK,
     };
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -30138,6 +30140,16 @@ mod sync_contract_tests {
 
     /// An HTTP server answering requests in order from `script` (then 500).
     async fn scripted(script: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        scripted_with(script, None).await
+    }
+
+    /// [`scripted`], calling `on_request` with each request's index (from 0)
+    /// before it is answered. The server runs on the test's own thread, so the
+    /// hook can change thread-local test overrides mid-push.
+    async fn scripted_with(
+        script: Vec<(u16, String)>,
+        on_request: Option<fn(usize)>,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -30172,7 +30184,14 @@ mod sync_contract_tests {
                     };
                     let line = head.lines().next().unwrap_or_default().to_string();
                     let (code, answer) = {
-                        log.lock().unwrap().push(Seen { line, body });
+                        let index = {
+                            let mut log = log.lock().unwrap();
+                            log.push(Seen { line, body });
+                            log.len() - 1
+                        };
+                        if let Some(hook) = on_request {
+                            hook(index);
+                        }
                         queue.lock().unwrap().pop_front().unwrap_or((500, "{}".into()))
                     };
                     let resp = format!(
@@ -30587,6 +30606,8 @@ mod sync_contract_tests {
     #[test]
     fn only_the_no_detail_body_means_no_detail() {
         assert!(crate::sync::is_no_detail_body(&fixture("sync-run-detail.pull.404.response.json")));
+        // A detail stored too large to send back (octopush-api#47) is "no detail" too.
+        assert!(crate::sync::is_no_detail_body(&fixture("sync-run-detail.pull.404.too-large.response.json")));
         for body in ["", "{}", r#"{"error":"no detail for this run"}"#, r#"{"error":"not_found"}"#, "<html/>"] {
             assert!(!crate::sync::is_no_detail_body(body), "{body}");
         }
@@ -31560,6 +31581,394 @@ mod sync_contract_tests {
         let err = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
         assert!(err.contains("too many pages"), "{err}");
         assert_eq!(requests(&seen).len(), max);
+    }
+
+    // ── Push follow-ups: size split, refused runs and details (#1603) ───
+
+    fn run_id(n: usize) -> String {
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+
+    /// The ids the API's refusal fixtures use: `…-0000000f0102`.
+    fn fixture_id(n: usize) -> String {
+        format!("00000000-0000-4000-8000-0000000f{n:04}")
+    }
+
+    /// A run with id `id` whose JSON is exactly `bytes` bytes.
+    fn run_of_size(id: &str, bytes: usize) -> SyncRun {
+        let mut run = big_run(String::new());
+        run.run_id = id.into();
+        run.task = "t".repeat(bytes - json_len(&run));
+        assert_eq!(json_len(&run), bytes);
+        run
+    }
+
+    /// The log lines written on this thread while the guard lives (a tokio
+    /// test runs the push on its own thread).
+    #[derive(Clone)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogCapture {
+        fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+            let capture = LogCapture(Arc::new(Mutex::new(Vec::new())));
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish();
+            (capture, tracing::subscriber::set_default(subscriber))
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    #[test]
+    fn a_push_splits_at_exactly_4_000_000_bytes_and_at_500_runs() {
+        assert_eq!(crate::sync::MAX_PUSH_BYTES, 4_000_000);
+        let lens = |batches: Vec<Vec<SyncRun>>| batches.iter().map(Vec::len).collect::<Vec<_>>();
+        // 16 runs of 240,000 bytes and one that fills the request to the
+        // byte: `{"runs":[` and `]}` (11 bytes) and 16 commas.
+        let mut runs: Vec<SyncRun> = (0..16).map(|i| run_of_size(&run_id(i), 240_000)).collect();
+        let last = 4_000_000 - 11 - 16 - 16 * 240_000;
+        runs.push(run_of_size(&run_id(16), last));
+        assert_eq!(lens(split_run_push(runs.clone())), [17]);
+        runs[16] = run_of_size(&run_id(16), last + 1);
+        assert_eq!(lens(split_run_push(runs)), [16, 1]);
+        // By count too: 501 small runs are two requests, in order.
+        let small: Vec<SyncRun> = (0..501).map(|i| run_of_size(&run_id(i), 1_000)).collect();
+        let batches = split_run_push(small);
+        assert_eq!(lens(batches.clone()), [500, 1]);
+        assert_eq!(batches[1][0].run_id, run_id(500));
+    }
+
+    #[tokio::test]
+    async fn a_500_run_backfill_goes_in_requests_of_at_most_4_000_000_bytes() {
+        reset(true, false);
+        let runs: Vec<SyncRun> = (0..500).map(|i| run_of_size(&run_id(i), 20_000)).collect();
+        let sizes: Vec<usize> = split_run_push(runs.clone()).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [199, 199, 102], "10 MB in one request would be Vercel's 413");
+        // The service answers each request with the runs it stored.
+        let script = sizes
+            .iter()
+            .map(|n| (200, format!(r#"{{"ok":true,"count":{n},"skipped":0,"refused":[]}}"#)))
+            .collect();
+        let (base, seen) = scripted(script).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Sent, stored: 500 });
+        let mut sent: Vec<String> = Vec::new();
+        for (req, n) in requests(&seen).iter().zip(&sizes) {
+            assert!(req.body.len() <= 4_000_000, "{}", req.body.len());
+            assert_eq!(req.body.len(), 11 + n * 20_000 + (n - 1), "the envelope is counted");
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let runs = body["runs"].as_array().unwrap();
+            sent.extend(runs.iter().map(|r| r["run_id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(requests(&seen).len(), 3);
+        assert_eq!(sent, (0..500).map(run_id).collect::<Vec<_>>(), "every run once, in order");
+        assert_eq!(status::snapshot().history.unwrap().count, 500);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_mid_push_fails_the_push_and_the_rest_still_go() {
+        reset(true, false);
+        let runs: Vec<SyncRun> = (0..500).map(|i| run_of_size(&run_id(i), 20_000)).collect();
+        // Three requests of 199, 199 and 102 runs; the second one fails.
+        let (base, seen) = scripted(vec![
+            (200, r#"{"ok":true,"count":199,"skipped":0,"refused":[]}"#.into()),
+            (503, "{}".into()),
+            (200, r#"{"ok":true,"count":102,"skipped":0,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Failed, stored: 301 });
+        assert_eq!(requests(&seen).len(), 3, "the requests after the failed one are still sent");
+        // A failed push records the runs attempted, with the failed status.
+        let rec = status::snapshot().history.unwrap();
+        assert_eq!((rec.outcome, rec.count, rec.http_status), (crate::sync::AttemptOutcome::Failed, 500, Some(503)));
+    }
+
+    #[tokio::test]
+    async fn turning_history_sync_off_between_requests_stops_the_rest() {
+        reset(true, false);
+        let runs: Vec<SyncRun> = (0..500).map(|i| run_of_size(&run_id(i), 20_000)).collect();
+        let script = vec![(200, r#"{"ok":true,"count":199,"skipped":0,"refused":[]}"#.to_string()); 3];
+        // The user turns history sync off while the first request is in flight.
+        let off: fn(usize) = |i| {
+            if i == 0 {
+                test_sync_override::set(SyncKind::History, Some(false));
+            }
+        };
+        let (base, seen) = scripted_with(script, Some(off)).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Disabled, stored: 199 });
+        assert_eq!(requests(&seen).len(), 1, "no request after sync was turned off");
+        assert!(status::snapshot().history.is_none(), "nothing recorded once sync is off");
+    }
+
+    #[tokio::test]
+    async fn a_refused_run_is_not_counted_and_is_logged_with_its_reason() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let client = reqwest::Client::new();
+        let runs: Vec<SyncRun> = (1..=3).map(|n| run_of_size(&run_id(n), 2_000)).collect();
+        let (base, _) = scripted(vec![
+            (200, fixture("sync-runs.push.oversize.response.json")),
+            (200, r#"{"ok":true,"count":3,"skipped":0,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+
+        let report = crate::sync::push_runs_report(&client, runs.clone()).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Sent, stored: 2 });
+        let snap = status::snapshot();
+        assert_eq!(snap.history.unwrap().count, 2, "Last sent counts the stored runs only");
+        assert_eq!(
+            snap.history_refused,
+            [HistoryRefusal { kind: "run".into(), id: run_id(3), reason: "too_large".into() }]
+        );
+        let text = log.text();
+        assert!(
+            text.contains(&format!("the sync service refused run {}: too_large (262145 bytes)", run_id(3))),
+            "{text}"
+        );
+
+        // A later push that stores it takes it off the list.
+        crate::sync::push_runs_report(&client, runs).await;
+        assert!(status::snapshot().history_refused.is_empty());
+        assert_eq!(status::snapshot().history.unwrap().count, 3);
+    }
+
+    #[tokio::test]
+    async fn invalid_figures_are_refused_by_name_and_the_rest_counted() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let ids: Vec<String> = (101..=105).map(fixture_id).collect();
+        let runs: Vec<SyncRun> = ids.iter().map(|id| run_of_size(id, 2_000)).collect();
+        let (base, _) = scripted(vec![(200, fixture("sync-runs.push.invalid-values.response.json"))]).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report.stored, 2);
+        let refused: Vec<(String, String)> =
+            status::snapshot().history_refused.into_iter().map(|r| (r.id, r.reason)).collect();
+        assert_eq!(
+            refused,
+            [ids[1].clone(), ids[2].clone(), ids[3].clone()].map(|id| (id, "invalid_value".to_string()))
+        );
+        assert!(log.text().contains("invalid_value (stages[2].cost_usd)"), "{}", log.text());
+    }
+
+    #[tokio::test]
+    async fn new_runs_refused_at_the_run_cap_are_listed_with_the_cap() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let runs: Vec<SyncRun> = (1..=4).map(|n| run_of_size(&run_id(n), 2_000)).collect();
+        let (base, _) = scripted(vec![(200, fixture("sync-runs.push.run-cap.response.json"))]).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Sent, stored: 2 });
+        let snap = status::snapshot();
+        assert_eq!(snap.history.unwrap().count, 2);
+        let refused: Vec<(String, String)> = snap.history_refused.into_iter().map(|r| (r.id, r.reason)).collect();
+        assert_eq!(refused, [(run_id(2), "too_large".into()), (run_id(4), "run_cap".into())]);
+        assert_eq!(snap.history_run_cap, Some(10_000), "kept for the line in Settings › Sync");
+        let text = log.text();
+        assert!(
+            text.contains("the account is at its run limit of 10000; the sync service refused 1 new run(s) (run_cap)"),
+            "{text}"
+        );
+        // The ids of runs refused at the cap stay out of the warnings.
+        let id_lines: Vec<&str> = text.lines().filter(|l| l.contains(&format!("refused run {}", run_id(4)))).collect();
+        assert!(!id_lines.is_empty() && id_lines.iter().all(|l| l.contains("DEBUG")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_older_services_answer_reads_as_every_run_stored() {
+        reset(true, false);
+        let client = reqwest::Client::new();
+        let runs = || (1..=3).map(|n| run_of_size(&run_id(n), 2_000)).collect::<Vec<_>>();
+        // Before `refused` (and before `count`), or an answer this build
+        // can't read: every run sent counts, as before.
+        for answer in [r#"{"ok":true,"count":3,"skipped":0}"#, r#"{"ok":true}"#, "", "not json", r#"{"refused":7}"#] {
+            reset(true, false);
+            let (base, _) = scripted(vec![(200, answer.into())]).await;
+            test_net::set(Some(base), token());
+            let report = crate::sync::push_runs_report(&client, runs()).await;
+            assert_eq!(report, RunPushReport { outcome: PushOutcome::Sent, stored: 3 }, "{answer}");
+            assert_eq!(status::snapshot().history.unwrap().count, 3, "{answer}");
+            assert!(status::snapshot().history_refused.is_empty(), "{answer}");
+            assert_eq!(status::snapshot().history_run_cap, None, "no total or cap: nothing known");
+        }
+        // Its `count` is read when it sends one.
+        let (base, _) = scripted(vec![(200, r#"{"ok":true,"count":2,"skipped":1}"#.into())]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::push_runs_report(&client, runs()).await.stored, 2);
+        // A failed request still counts the runs attempted, with its status.
+        let (base, _) = scripted(vec![(503, "{}".into())]).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&client, runs()).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Failed, stored: 0 });
+        let rec = status::snapshot().history.unwrap();
+        assert_eq!((rec.count, rec.http_status), (3, Some(503)));
+    }
+
+    #[test]
+    fn the_push_answer_is_read_leniently() {
+        let a = read_history_push_answer(&fixture("sync-runs.push.run-cap.response.json"));
+        assert_eq!((a.count, a.total, a.cap), (Some(2), Some(10_000), Some(10_000)));
+        let reasons: Vec<&str> = a.refused.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(reasons, ["too_large", "run_cap"]);
+        // A reason is an open set: one this build doesn't know reads as sent.
+        let a = read_history_push_answer(r#"{"count":0,"refused":[{"id":"r1","reason":"a_new_reason"}]}"#);
+        assert_eq!((a.refused[0].reason.as_str(), a.total, a.cap), ("a_new_reason", None, None));
+        let a = read_history_push_answer(&fixture("sync-run-detail.push.too-large.response.json"));
+        assert_eq!(a.count, None);
+        assert_eq!(a.refused.len(), 1);
+        assert_eq!(a.refused[0].describe(), "too_large (1500001 bytes, limit 1500000)");
+        let a = read_history_push_answer(
+            r#"{"count":1,"refused":[{"reason":"too_large"},{"id":"r2"},{"id":"r3","reason":"x","field":"cost_usd"}]}"#,
+        );
+        assert_eq!(a.count, Some(1));
+        let got: Vec<(String, String)> = a.refused.iter().map(|r| (r.id.clone(), r.describe())).collect();
+        assert_eq!(got, [("r2".into(), "refused".into()), ("r3".into(), "x (cost_usd)".into())]);
+        assert_eq!(read_history_push_answer("[]"), crate::sync::HistoryPushAnswer::default());
+    }
+
+    /// A detail of `stages` stages that hold only an error of `chars`
+    /// characters each, which `enforce_detail_budget` can't drop (few, large
+    /// stages: the budget re-measures the whole detail once per stage).
+    fn detail_of_errors(id: &str, stages: usize, chars: usize) -> SyncRunDetail {
+        let stage = |i: usize| SyncStageDetail {
+            position: i as i64,
+            role: "builder".into(),
+            model: Some("sample-model".into()),
+            status: "failed".into(),
+            cost_usd: 0.0,
+            error: Some("e".repeat(chars)),
+            artifact: None,
+            journal: Vec::new(),
+            diff: None,
+        };
+        SyncRunDetail { run_id: id.into(), stages: (0..stages).map(stage).collect() }
+    }
+
+    #[tokio::test]
+    async fn a_detail_still_over_1_500_000_bytes_after_trimming_is_not_sent() {
+        reset(true, false);
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        let id = fixture_id(1);
+
+        let mut big = detail_of_errors(&id, 40, 40_000);
+        crate::sync::enforce_detail_budget(&mut big);
+        assert!(detail_json_len(&big) > 1_500_000, "{}", detail_json_len(&big));
+        assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Empty);
+        assert!(requests(&seen).is_empty(), "never sent");
+        let snap = status::snapshot();
+        assert_eq!(snap.history_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into() }]);
+        assert!(snap.history.is_none(), "no attempt to count");
+
+        // Over the 1,200,000-byte budget but under the service's limit: sent,
+        // and stored, so it leaves the list.
+        let mut fits = detail_of_errors(&id, 40, 32_000);
+        crate::sync::enforce_detail_budget(&mut fits);
+        let len = detail_json_len(&fits);
+        assert!(len > 1_200_000 && len <= 1_500_000, "{len}");
+        assert_eq!(crate::sync::push_run_detail(&client, fits).await, PushOutcome::Sent);
+        assert_eq!(requests(&seen).len(), 1);
+        assert!(status::snapshot().history_refused.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_detail_the_service_refuses_is_listed_and_logged() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let client = reqwest::Client::new();
+        let mut detail: SyncRunDetail =
+            serde_json::from_value(fixture_json("sync-run-detail.push.json")["data"].clone()).unwrap();
+        detail.run_id = fixture_id(1); // the id the refusal fixture names
+        let (base, _) = scripted(vec![
+            (200, fixture("sync-run-detail.push.too-large.response.json")),
+            (200, r#"{"ok":true,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        crate::sync::record_push(SyncKind::History, PushOutcome::Sent, 3, None);
+
+        assert_eq!(crate::sync::push_run_detail(&client, detail.clone()).await, PushOutcome::Sent);
+        let snap = status::snapshot();
+        assert_eq!(
+            snap.history_refused,
+            [HistoryRefusal { kind: "detail".into(), id: detail.run_id.clone(), reason: "too_large".into() }]
+        );
+        assert_eq!(snap.history.unwrap().count, 3, "the metadata's record stands");
+        let text = log.text();
+        assert!(
+            text.contains(&format!(
+                "refused the detail of run {}: too_large (1500001 bytes, limit 1500000)",
+                detail.run_id
+            )),
+            "{text}"
+        );
+
+        // Stored on a later push: off the list.
+        assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Sent);
+        assert!(status::snapshot().history_refused.is_empty());
+    }
+
+    #[test]
+    fn refused_runs_stay_in_memory_and_never_reach_settings_json() {
+        reset(true, false);
+        let refusal = |kind: &str, id: &str| HistoryRefusal { kind: kind.into(), id: id.into(), reason: "invalid_value".into() };
+        crate::sync::record_history_refusals(&[], vec![refusal("run", "refused-run-id")], Some(10_000));
+        let mut s = AppSettings::default();
+        s.set_sync_opted_in_by(SyncKind::History, true, "user_1");
+        crate::sync::merge_status_into(&mut s);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("historyRefused") && !json.contains("refused-run-id"), "{json}");
+        assert!(!json.contains("historyRunCap"), "{json}");
+        assert_eq!(status::snapshot().history_refused.len(), 1, "still listed in memory");
+        assert_eq!(status::snapshot().history_run_cap, Some(10_000));
+        // One that somehow reached disk is never read back.
+        let back: AppSettings = serde_json::from_str(
+            r#"{"lastSyncAttempt":{"historyRefused":[{"kind":"run","id":"refused-run-id","reason":"x"}]}}"#,
+        )
+        .unwrap();
+        assert!(back.last_sync_attempt.is_empty());
+        // Gone with the history toggle; nothing recorded while it is off.
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        reset(false, false);
+        crate::sync::record_history_refusals(&[], vec![refusal("run", "refused-run-id")], Some(10_000));
+        assert!(status::snapshot().is_empty());
+
+        // The merge rule: a run and its detail are separate entries, the
+        // newest reason wins, and the list is bounded.
+        let mut list = Vec::new();
+        assert!(apply_history_refusals(&mut list, &[], vec![refusal("run", "a"), refusal("detail", "a")]));
+        assert!(!apply_history_refusals(&mut list, &[("detail", "b")], vec![]));
+        assert!(apply_history_refusals(&mut list, &[("detail", "a")], vec![]));
+        assert_eq!(list, [refusal("run", "a")]);
+        // A whole backfill refused at the run cap is kept, so it is counted in full.
+        let many: Vec<_> = (0..520).map(|i| refusal("run", &format!("x{i}"))).collect();
+        apply_history_refusals(&mut list, &[], many);
+        assert_eq!(list.len(), crate::sync::MAX_PUSH);
+        assert_eq!(list.last().unwrap().id, "x519");
     }
 }
 

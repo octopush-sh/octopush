@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "count": 2,
+  "skipped": 0,
+  "refused": [
+    { "id": "00000000-0000-4000-8000-0000000f0102", "reason": "invalid_value", "field": "stages[2].cost_usd" },
+    { "id": "00000000-0000-4000-8000-0000000f0103", "reason": "invalid_value", "field": "cost_usd" },
+    { "id": "00000000-0000-4000-8000-0000000f0104", "reason": "invalid_value", "field": "input_tokens" }
+  ],
+  "total": 2,
+  "cap": 10000
+}
