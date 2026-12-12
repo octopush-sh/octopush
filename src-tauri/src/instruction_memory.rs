@@ -9,10 +9,12 @@
 //!   `O_NOFOLLOW`, so a link swapped in after the check fails the open and
 //!   a write never lands outside the worktree.
 //! - **Never a git-ignored file, but `CLAUDE.local.md`.** That file is
-//!   meant to stay out of the repository: when git doesn't ignore it yet,
-//!   `/CLAUDE.local.md` is added to the repository's `info/exclude` (the
-//!   common one, so a linked worktree's too) before the write, and a file
-//!   git would still track is refused. `CLAUDE.md` that git ignores would be
+//!   meant to stay out of the repository: when git doesn't ignore it yet, a
+//!   line anchored at the workspace's folder (`/CLAUDE.local.md` at the
+//!   repository's root, `/sub/CLAUDE.local.md` in a subfolder) is added to
+//!   the repository's `info/exclude` (the common one, so a linked
+//!   worktree's too) before the write, and a file git would still track is
+//!   refused, the exclude file put back. `CLAUDE.md` that git ignores would be
 //!   a rule nobody else gets, so it is refused with the reason.
 //! - **Line endings kept.** A file that uses CRLF gets the rule with CRLF,
 //!   and every other line stays byte for byte as it was.
@@ -218,30 +220,69 @@ fn git_path(dir: &Path, rel: &str) -> Option<PathBuf> {
     (!p.is_empty()).then(|| dir.join(p))
 }
 
+/// `dir`'s path inside its repository (`git rev-parse --show-prefix`):
+/// empty at the repository's root, `sub/dir/` in a subfolder. `None` outside
+/// a repository or without git.
+fn git_prefix(dir: &Path) -> Option<String> {
+    let out = Command::new("git").args(["rev-parse", "--show-prefix"]).current_dir(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(text.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// The `info/exclude` line that ignores `name` in the folder at `prefix`
+/// (from [`git_prefix`]) and nowhere else: anchored with a leading `/`, the
+/// prefix's glob characters escaped so they match only themselves.
+pub fn exclude_line(prefix: &str, name: &str) -> String {
+    let mut line = String::from("/");
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']') {
+            line.push('\\');
+        }
+        line.push(c);
+    }
+    line.push_str(name);
+    line
+}
+
 /// Make git ignore `CLAUDE.local.md` in `root` before it is written: when it
-/// doesn't yet, `/CLAUDE.local.md` is added to the repository's
-/// `info/exclude`, which every worktree of the repository shares. Outside a
-/// repository there is nothing to do. Refused when git still wouldn't
-/// ignore it (it is tracked, or a `.gitignore` un-ignores it), so the rule
-/// never lands in a file the repository keeps.
+/// doesn't yet, a line anchored at `root`'s folder in the repository
+/// ([`exclude_line`]) is added to the repository's `info/exclude`, which
+/// every worktree of the repository shares, unless that line is already
+/// there. Outside a repository there is nothing to do. Refused when git
+/// still wouldn't ignore it (it is tracked, or a `.gitignore` un-ignores
+/// it), so the rule never lands in a file the repository keeps; the exclude
+/// file is then put back as it was.
 fn keep_local_out_of_git(root: &Path) -> AppResult<()> {
     let name = InstructionTarget::Local.file_name();
     if git_ignores(root, name) {
         return Ok(());
     }
-    let Some(exclude) = git_path(root, "info/exclude") else {
+    let (Some(exclude), Some(prefix)) = (git_path(root, "info/exclude"), git_prefix(root)) else {
         return Ok(());
     };
+    let line = exclude_line(&prefix, name);
     let refused = || AppError::Other(format!("{name} couldn't be kept out of git here, so nothing was written."));
     if let Some(dir) = exclude.parent() {
         std::fs::create_dir_all(dir).map_err(|_| refused())?;
     }
-    let before = read_existing(&exclude).map_err(|_| refused())?.unwrap_or_default();
-    let sep = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
-    let mut text = before;
-    text.push_str(&format!("{sep}/{name}\n"));
-    write_no_follow(&exclude, &text).map_err(|_| refused())?;
+    let before = read_existing(&exclude).map_err(|_| refused())?;
+    let had = before.as_deref().unwrap_or("");
+    let added = !had.lines().any(|l| l == line);
+    if added {
+        let sep = if had.is_empty() || had.ends_with('\n') { "" } else { "\n" };
+        write_no_follow(&exclude, &format!("{had}{sep}{line}\n")).map_err(|_| refused())?;
+    }
     if !git_ignores(root, name) {
+        if added {
+            // Best effort: the refusal below is the answer either way.
+            let _ = match before.as_deref() {
+                Some(text) => write_no_follow(&exclude, text),
+                None => std::fs::remove_file(&exclude).map_err(AppError::from),
+            };
+        }
         return Err(AppError::Other(format!(
             "Git would still track {name} in this workspace, so nothing was written. Choose The project instead."
         )));

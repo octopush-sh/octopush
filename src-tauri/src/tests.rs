@@ -34110,7 +34110,7 @@ mod chat_title_tests {
 mod instruction_memory_tests {
     use crate::commands::bill_one_shot_reply;
     use crate::db::Db;
-    use crate::instruction_memory::{append, rule_line, undo, with_rule, InstructionTarget, HEADING, MEMORY_ORIGIN};
+    use crate::instruction_memory::{append, exclude_line, rule_line, undo, with_rule, InstructionTarget, HEADING, MEMORY_ORIGIN};
     use crate::providers::LlmResponse;
     use crate::token_engine::TokenEngine;
     use parking_lot::Mutex;
@@ -34221,9 +34221,44 @@ mod instruction_memory_tests {
         let path = ws.path().join("CLAUDE.local.md");
         std::fs::write(&path, "shared\n").unwrap();
         assert!(git(ws.path(), &["add", "CLAUDE.local.md"]));
-        let err = append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap_err().to_string();
-        assert!(err.contains("Git would still track CLAUDE.local.md"), "{err}");
+        let exclude_path = ws.path().join(".git/info/exclude");
+        let exclude_before = std::fs::read_to_string(&exclude_path).ok();
+        // Two refused attempts leave info/exclude exactly as it was.
+        for _ in 0..2 {
+            let err = append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap_err().to_string();
+            assert!(err.contains("Git would still track CLAUDE.local.md"), "{err}");
+            assert_eq!(std::fs::read_to_string(&exclude_path).ok(), exclude_before);
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "shared\n");
+    }
+
+    #[test]
+    fn the_local_file_is_kept_out_in_a_subfolder_of_a_repository() {
+        let repo = TempDir::new().unwrap();
+        if !git(repo.path(), &["init", "-q", "-b", "main"]) {
+            return; // git not available in this env
+        }
+        // A workspace folder inside the repository, with glob characters in its path.
+        let ws = repo.path().join("apps").join("web [v2]*");
+        std::fs::create_dir_all(&ws).unwrap();
+        append(&ws, InstructionTarget::Local, "Use pnpm.").unwrap();
+        assert!(ws.join("CLAUDE.local.md").is_file());
+        assert!(ignored(&ws, "CLAUDE.local.md"), "git ignores it in the subfolder");
+        assert!(!status(repo.path()).contains("CLAUDE.local.md"), "{}", status(repo.path()));
+        let exclude = std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
+        assert!(exclude.ends_with("/apps/web \\[v2\\]\\*/CLAUDE.local.md\n"), "{exclude}");
+        // Only that folder's file is ignored, not one at the root.
+        assert!(!ignored(repo.path(), "CLAUDE.local.md"));
+        // A second rule doesn't add the line again.
+        append(&ws, InstructionTarget::Local, "Run tests.").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap(), exclude);
+    }
+
+    #[test]
+    fn the_exclude_line_is_anchored_and_escaped() {
+        assert_eq!(exclude_line("", "CLAUDE.local.md"), "/CLAUDE.local.md");
+        assert_eq!(exclude_line("a/b/", "CLAUDE.local.md"), "/a/b/CLAUDE.local.md");
+        assert_eq!(exclude_line("x*?[y]\\/", "CLAUDE.local.md"), "/x\\*\\?\\[y\\]\\\\/CLAUDE.local.md");
     }
 
     #[test]
