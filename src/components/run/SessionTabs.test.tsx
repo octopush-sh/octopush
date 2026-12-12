@@ -32,6 +32,7 @@ const {
   NAMED_FRAME_PX,
   CHEVRON_PX,
   SLOT_PX,
+  GROUP_GAP_PX,
   reservesSlot,
   TAB_HOVER_MIX,
   LINE_FLOOR_PX,
@@ -537,6 +538,7 @@ describe("SessionTabs — click, ⌥-click and the one +", () => {
       "Session 2top-right",
       "Session 3bottom-left",
       "Session 4bottom-right",
+      "Start a new grid",
     ]);
     // Each row's mini-map fills its own slot.
     [0, 1, 2, 3].forEach((i) =>
@@ -638,7 +640,8 @@ describe("SessionTabs — where each session lives (the slot glyph)", () => {
   });
 
   it("an icon tab says its slot in its instant label and its name", () => {
-    iconTrack(3);
+    // Three icon tabs and the gap between the grid's tabs and the loose one.
+    track(lineWidth(3, false) + GROUP_GAP_PX + 2 * LINE_PAD_PX);
     seed(many(3), ["s1", "s2"]);
     renderTabs();
     expect(screen.queryByTestId("session-slot-s2")).toBeNull();
@@ -836,20 +839,79 @@ describe("SessionTabs — where each session lives (the slot glyph)", () => {
     expect(after?.getAttribute("class")).toContain("octo-pop-in");
   });
 
-  it("never moves a tab as its session enters or leaves the grid", () => {
+  it("never resizes a tab as its session enters or leaves the grid; the group's gap moves", () => {
     seed(many(4), ["s1", "s2"]);
     renderTabs();
     const before = box("s3").className;
     const slotBefore = screen.getByTestId("session-slot-s3").className;
+    expect(box("s3")).toHaveAttribute("data-group-start", "true");
     fireEvent.click(tab("s3"), { altKey: true });
     expect(run().slots).toEqual(["s1", "s2", "s3"]);
     expect(screen.getByTestId("session-slot-s3").querySelector("svg")).not.toBeNull();
     // Same box, same place for the glyph: only the glyph inside it changed.
     expect(screen.getByTestId("session-slot-s3").className).toBe(slotBefore);
-    // Presence (the ground) changes; nothing that sizes or places the tab does.
+    // Presence (the ground) changes, and the gap now sets the grid's tabs
+    // apart after it (#1576); nothing that sizes the tab does.
+    expect(box("s3")).not.toHaveAttribute("data-group-start");
+    expect(box("s4")).toHaveAttribute("data-group-start", "true");
     const layoutClasses = (c: string) =>
-      c.split(/\s+/).filter((x) => x && !/^(bg-octo-card|shadow-|hover:)/.test(x)).sort().join(" ");
+      c.split(/\s+/).filter((x) => x && !/^(bg-octo-card|shadow-|hover:|ml-1\.5$)/.test(x)).sort().join(" ");
     expect(layoutClasses(box("s3").className)).toBe(layoutClasses(before));
+  });
+});
+
+describe("SessionTabs — several grids (#1576)", () => {
+  const tabOrderOnScreen = () =>
+    screen.getAllByRole("tab").map((t) => t.getAttribute("data-testid")?.replace("session-tab-", ""));
+
+  it("starts a second grid from a loose session's menu; a click on any tab shows its grid unchanged", () => {
+    seed(many(7), ["s1", "s2", "s3"], 0);
+    renderTabs();
+    // Grid 1 on screen; s4 shown on its own over it.
+    fireEvent.click(tab("s4"));
+    expect(run().solo).toBe("s4");
+    fireEvent.click(chevron("s4"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Start a new grid" }));
+    expect(run().slots).toEqual(["s4"]);
+    expect(run().parked?.[0].slots).toEqual(["s1", "s2", "s3"]);
+    // ⌘D's way in: the pairing pick goes in the grid on screen.
+    act(() => useTerminalsStore.getState().openBeside(WS, "s5"));
+    act(() => useTerminalsStore.getState().openBeside(WS, "s6"));
+    expect(run().slots).toEqual(["s4", "s5", "s6"]);
+
+    fireEvent.click(tab("s2"));
+    expect(run().slots).toEqual(["s1", "s2", "s3"]);
+    expect(useTerminalsStore.getState().getActiveId(WS)).toBe("s2");
+    fireEvent.click(tab("s6"));
+    expect(run().slots).toEqual(["s4", "s5", "s6"]);
+    expect(useTerminalsStore.getState().getActiveId(WS)).toBe("s6");
+    expect(run().parked?.map((g) => g.slots)).toEqual([["s1", "s2", "s3"]]);
+  });
+
+  it("keeps each grid's tabs together, with its slot glyph, and a gap before the next group", () => {
+    seed(many(5), ["s3", "s1"], 0);
+    act(() => useTerminalLayoutStore.getState().setSplit(WS, "side"));
+    act(() => useTerminalsStore.getState().startGrid(WS, "s4"));
+    renderTabs();
+    // Grid 1 (s3, s1) in its reading order, then s2 loose, then grid 2, then s5.
+    expect(tabOrderOnScreen()).toEqual(["s3", "s1", "s2", "s4", "s5"]);
+    expect(["s3", "s1", "s2", "s4", "s5"].map((id) => box(id).getAttribute("data-group-start"))).toEqual([
+      null,
+      null,
+      "true",
+      "true",
+      "true",
+    ]);
+    expect(box("s2").className).toContain("ml-1.5");
+    // A grid not on screen keeps its glyph, and its tab says where it sits.
+    expect(screen.getByTestId("session-slot-s1").getAttribute("data-slot")).toBe("right");
+    expect(screen.getByTestId("session-slot-s1").querySelector("svg")).toHaveAttribute("data-slot", "1");
+    expect(tab("s1").getAttribute("aria-label")).toContain("right pane of another grid");
+    // ⌘⌥N follows the tabs: s1 is the second.
+    expect(tab("s1").getAttribute("aria-label")).toContain("⌘⌥2");
+    // A session already in a grid has no Start a new grid.
+    fireEvent.click(chevron("s1"));
+    expect(screen.queryByRole("menuitem", { name: "Start a new grid" })).toBeNull();
   });
 });
 
@@ -1022,7 +1084,12 @@ describe("SessionTabs — the session menu", () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
     fireEvent.contextMenu(box("s5"), { clientX: 1, clientY: 1 });
-    expect(menuRows()).toEqual(["Renamedouble-click", "Show in pane…⌥-click", "Close sessionmiddle-click"]);
+    expect(menuRows()).toEqual([
+      "Renamedouble-click",
+      "Show in pane…⌥-click",
+      "Start a new grid",
+      "Close sessionmiddle-click",
+    ]);
     fireEvent.click(screen.getByRole("menuitem", { name: /Show in pane…/ }));
     expect(screen.getByRole("menu", { name: "Show in pane" })).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("pane-picker-slot-3"));
@@ -1039,12 +1106,14 @@ describe("SessionTabs — the session menu", () => {
       "Renamedouble-click",
       "Open beside⌥-click",
       "Show in pane…",
+      "Start a new grid",
       "Close sessionmiddle-click",
     ]);
     fireEvent.click(screen.getByRole("menuitem", { name: /Show in pane…/ }));
     expect(within(screen.getByRole("menu", { name: "Show in pane" })).getAllByRole("menuitem").map((r) => r.textContent)).toEqual([
       "Session 1left",
       "Session 2right",
+      "Start a new grid",
     ]);
     fireEvent.click(screen.getByTestId("pane-picker-slot-0"));
     expect(run().slots).toEqual(["s3", "s2"]);
@@ -1325,7 +1394,8 @@ describe("SessionTabs — the instant label (icon tabs)", () => {
 
   it("goes on a click, and when the panes change or the tabs shift under it", () => {
     vi.useFakeTimers();
-    iconTrack(3);
+    // Room for the gap a grid's tabs take once there is one.
+    track(lineWidth(3, false) + GROUP_GAP_PX + 2 * LINE_PAD_PX);
     seed([{ id: "a", label: "first" }, { id: "b", label: "second" }, { id: "c", label: "third" }]);
     renderTabs();
     fireEvent.mouseEnter(box("b"));

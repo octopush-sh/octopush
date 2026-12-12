@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { SWITCHER_EMPTY, SWITCHER_META, SWITCHER_NAME, SWITCHER_NEW, SwitcherFrame, switcherRowClass } from "./SwitcherFrame";
 import { RUN_PANES, useTerminalsStore } from "../../stores/terminalsStore";
-import { besideReplaces, paneLayoutOf, useTerminalLayoutStore } from "../../stores/terminalLayoutStore";
+import {
+  besideReplaces,
+  inGrid,
+  paneLayoutOf,
+  tabOrder,
+  useTerminalLayoutStore,
+} from "../../stores/terminalLayoutStore";
 import { PaneRows, paneNote } from "./PaneRows";
 import { iconForSessionRole } from "../../lib/roleIcons";
 import { ROLE_WORD } from "../../lib/sessionRole";
@@ -149,14 +155,19 @@ export function SessionSwitcher({ workspaceId, onClose, pairing: pairingProp = f
     const q = query.trim().toLowerCase();
     // The number is the session's address in the session tabs (⌘⌥N), also when pairing
     // leaves some sessions out.
-    const rows = terminals.map((t) => ({ t, index: allTerminals.indexOf(t) }));
+    const order = talk ? allTerminals.map((t) => t.id) : tabOrder(allTerminals.map((t) => t.id), layout);
+    const rows = terminals.map((t) => ({ t, index: order.indexOf(t.id) }));
     const found = q
       ? rows.filter(({ t }) =>
           `${t.label} ${ROLE_WORD[t.role]} ${t.command ?? ""}`.toLowerCase().includes(q),
         )
       : rows;
-    return orderWaitingFirst(found, (id) => sessionWait(id, waits, shownWaiting));
-  }, [terminals, allTerminals, query, waits, shownWaiting]);
+    const sorted = orderWaitingFirst(found, (id) => sessionWait(id, waits, shownWaiting));
+    // Pairing for Run lists the loose sessions first: a pick from another grid
+    // moves it out of that grid (#1576). The sort is stable.
+    if (!pairing || talk || !layout) return sorted;
+    return sorted.sort((a, b) => Number(inGrid(layout, a.t.id)) - Number(inGrid(layout, b.t.id)));
+  }, [terminals, allTerminals, query, waits, shownWaiting, pairing, talk, layout]);
 
   // The "open a new session" row sits one past the matches, so the selection
   // range is [0, matches.length].
