@@ -782,7 +782,8 @@ describe("WorkspaceRail", () => {
         onCustomize={vi.fn()}
       />,
     );
-    const monogram = screen.getByTitle("probe mission · read-only · sandboxed");
+    // A probe reads as a spike; the stored intent stays `probe`.
+    const monogram = screen.getByTitle("spike mission · read-only · sandboxed");
     expect(monogram).toBe(screen.getByLabelText("Alpha"));
     expect(monogram.textContent).toBe("A");
     expect(monogram.querySelectorAll("svg")).toHaveLength(0);

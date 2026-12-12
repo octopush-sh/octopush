@@ -87,6 +87,7 @@ import {
 import { useAttentionStore, type AttentionFlag } from "../stores/attentionStore";
 import { useGroupsStore } from "../stores/groupsStore";
 import { useMissionsStore } from "../stores/missionsStore";
+import { intentLabel } from "../lib/missionIntent";
 import { useRailGroupUi } from "../stores/railGroupUiStore";
 import { useRailSelection } from "../stores/railSelectionStore";
 import { useRunsStore } from "../stores/runsStore";
@@ -2016,7 +2017,7 @@ function WorkspaceRow({
   // posture in full, so the rail spends no glyph slot on it.
   const posture = missionIntent
     ? [
-        `${missionIntent} mission`,
+        `${intentLabel(missionIntent)} mission`,
         missionGit === "readonly" ? "read-only" : null,
         missionExec === "sandbox" ? "sandboxed" : null,
       ]

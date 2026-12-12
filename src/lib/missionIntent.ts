@@ -16,6 +16,12 @@ export const INTENT_ICON: Record<string, LucideIcon> = {
   test: ClipboardCheck,
 };
 
+/** The word an intent shows as. The stored value stays: `probe` reads as a
+ *  spike (investigate, and prototype if it helps). */
+export function intentLabel(intent: string): string {
+  return intent === "probe" ? "spike" : intent;
+}
+
 /** Whether a mission ships nothing: Octopush refuses the pushes, pull requests
  *  and publishes its agents ask for. Mirrors `mission::ships_nothing`. */
 export function shipsNothing(intent: string | null, gitIsolation: string | null): boolean {

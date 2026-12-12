@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, Hammer, PackageX, Ticket, Wrench } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { INTENT_ICON, shipsNothing } from "../lib/missionIntent";
+import { INTENT_ICON, intentLabel, shipsNothing } from "../lib/missionIntent";
 import { checksTitle } from "../lib/prChecks";
 import type { ChecksState, GitStatus, Issue, Pr, PrState, StatusCategory, Workspace } from "../lib/types";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
@@ -290,9 +290,9 @@ export function ContextHeader({
       {IntentIcon && (
         <span
           role="img"
-          aria-label={`Mission intent: ${missionIntent}`}
+          aria-label={`Mission intent: ${intentLabel(missionIntent!)}`}
           className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
-          title={`Mission intent: ${missionIntent}`}
+          title={`Mission intent: ${intentLabel(missionIntent!)}`}
         >
           <IntentIcon size={14} aria-hidden />
         </span>
@@ -386,7 +386,7 @@ export function ContextHeader({
           <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5">
             {missionIntent && (
               <Row label="Intent">
-                <span>{missionIntent}</span>
+                <span>{intentLabel(missionIntent)}</span>
               </Row>
             )}
             <Row label="Branch">
