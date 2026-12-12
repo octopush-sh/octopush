@@ -277,8 +277,8 @@ Current anchors:
 | `about-acknowledgements` | Settings › About: the Acknowledgements section (each bundled font, its copyright notice and "Read the license") | `settings/AboutPane.tsx` |
 | `whats-new-digest` · `whats-new-digest-fixes` · `whats-new-digest-walk` · `whats-new-digest-changelog` | What's new dialog, only on the digest page of an upgrade with more than 12 tips: the list of feature and improvement titles · "and 21 fixes" (only with a fix) · "Walk through them" · "Read the changelog" (the dialog steps aside while a tour runs and no surface opens it, so no step points at these yet) | `WhatsNewModal.tsx` |
 | `palette-input` | Command palette input | `CommandPalette.tsx` |
-| `palette-models` | Command palette: the Models group | `CommandPalette.tsx` |
-| `palette-models-more` | Command palette, Models group: "Show all models" (only with no query and more than three models) | `CommandPalette.tsx` |
+| `palette-models` | Command palette: the Talk model group (headed "Models" before #1575) | `CommandPalette.tsx` |
+| `palette-models-more` | Command palette, Talk model group: "Show all models" (only with no query and more than three models) | `CommandPalette.tsx` |
 | `palette-workspaces` | Command palette: the Workspaces group (every open project's workspaces, needs-you first) | `CommandPalette.tsx` |
 | `palette-groups` | Command palette: the Groups section (every rail group of the open projects, in rail order; only when there is one) | `CommandPalette.tsx` |
 | `file-finder-input` · `file-finder-results` | ⌘P / ⌘⇧F palette: the query input · the virtualized file list (files mode, with matches) | `WorkspaceSearchPalette.tsx` |

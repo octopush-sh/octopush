@@ -15,17 +15,22 @@ export const WORKSPACE_VALUE_PREFIX = "ws:";
  *  (#897); the row is scored on its keywords (name, provider). */
 export const MODEL_VALUE_PREFIX = "model:";
 
+/** Prefix on a Run session row's cmdk `value` (`session:<terminal id>`), so
+ *  two sessions with the same label stay apart; scored on its keywords. */
+export const SESSION_VALUE_PREFIX = "session:";
+
 /** The palette's cmdk filter. A workspace row is scored on its keywords
  *  only (name, branch, project, group): its value is a UUID, and fuzzy-matching
  *  that would let any query of hex letters and digits ("772", "dec") hit
- *  most workspaces. A model row and a group row are scored on their keywords
- *  too, so the `model:` and `group:` prefixes never match. Every other row keeps cmdk's default
- *  scoring. */
+ *  most workspaces. A model row, a group row and a session row are scored on
+ *  their keywords too, so the `model:`, `group:` and `session:` prefixes (and a
+ *  session's id) never match. Every other row keeps cmdk's default scoring. */
 export function paletteFilter(value: string, search: string, keywords?: string[]): number {
   if (
     value.startsWith(WORKSPACE_VALUE_PREFIX) ||
     value.startsWith(MODEL_VALUE_PREFIX) ||
-    value.startsWith(GROUP_VALUE_PREFIX)
+    value.startsWith(GROUP_VALUE_PREFIX) ||
+    value.startsWith(SESSION_VALUE_PREFIX)
   ) {
     const text = (keywords ?? []).join(" ");
     return text ? defaultFilter(text, search) : 0;
