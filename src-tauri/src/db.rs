@@ -87,6 +87,9 @@ pub const PREREQUISITE_CONDITIONS: [&str; 2] = ["run_finished", "pr_merged"];
 /// How many grants one Talk conversation keeps (#1229).
 pub const MAX_THREAD_GRANTS: usize = 64;
 
+/// `app_meta` key of Settings › General's "Resume after a plan limit" (#831).
+const PLAN_AUTO_RESUME_KEY: &str = "plan_auto_resume_default";
+
 /// A refusal from the prerequisite ("Starts after") layer, worded for the user.
 fn prerequisite_error(message: impl Into<String>) -> crate::error::AppError {
     crate::error::AppError::Other(message.into())
@@ -883,6 +886,11 @@ impl Db {
         // old as its creation).
         add_column_if_missing(&self.conn, "ALTER TABLE pipelines ADD COLUMN updated_at TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE roles ADD COLUMN updated_at TEXT")?;
+        // #831: the crew's "Resume after a plan limit" (launcher). NULL ⇒
+        // follow Settings › General's default (`plan_auto_resume_default`).
+        // A preference of this Mac, not part of the crew: never synced or
+        // exported, and kept when the crew is saved in place.
+        add_column_if_missing(&self.conn, "ALTER TABLE pipelines ADD COLUMN plan_auto_resume INTEGER")?;
 
         // ── Per-stage reasoning effort (DIRECT operating-model, slice 1) ────
         // The "how hard the model thinks" knob, stored as the Effort enum's
@@ -5984,7 +5992,7 @@ impl Db {
 
     pub fn list_pipelines(&self) -> AppResult<Vec<PipelineRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, is_builtin, created_at FROM pipelines ORDER BY is_builtin DESC, name",
+            "SELECT id, name, description, is_builtin, created_at, plan_auto_resume FROM pipelines ORDER BY is_builtin DESC, name",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(PipelineRow {
@@ -5993,6 +6001,7 @@ impl Db {
                 description: r.get(2)?,
                 is_builtin: r.get::<_, i64>(3)? != 0,
                 created_at: r.get(4)?,
+                plan_auto_resume: r.get::<_, Option<i64>>(5)?.map(|v| v != 0),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -7368,6 +7377,48 @@ impl Db {
     }
 
     // ── Claude plan limit park (#731) ────────────────────────────────────────
+
+    /// Settings › General's "Resume after a plan limit" (#831): the default of
+    /// every crew that hasn't chosen. On unless saved `0`.
+    pub fn plan_auto_resume_default(&self) -> AppResult<bool> {
+        Ok(self.meta_get(PLAN_AUTO_RESUME_KEY)?.as_deref() != Some("0"))
+    }
+
+    pub fn set_plan_auto_resume_default(&self, on: bool) -> AppResult<()> {
+        self.meta_set(PLAN_AUTO_RESUME_KEY, if on { "1" } else { "0" })
+    }
+
+    /// The launcher's "Resume after a plan limit" for one crew (#831);
+    /// `None` follows the default again. Errors on an unknown crew.
+    pub fn set_pipeline_plan_auto_resume(&self, pipeline_id: &str, on: Option<bool>) -> AppResult<()> {
+        let n = self.conn.execute(
+            "UPDATE pipelines SET plan_auto_resume = ?2 WHERE id = ?1",
+            params![pipeline_id, on.map(i64::from)],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other("pipeline not found".into()));
+        }
+        Ok(())
+    }
+
+    /// Whether a plan limit that parks `run_id` may resume it automatically:
+    /// its crew's choice, else the default. A Routine runs its crew, so it
+    /// inherits the crew's. A run whose crew is gone follows the default.
+    pub fn run_plan_auto_resume(&self, run_id: &str) -> AppResult<bool> {
+        let chosen: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT p.plan_auto_resume FROM runs r JOIN pipelines p ON p.id = r.pipeline_id WHERE r.id = ?1",
+                params![run_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        match chosen {
+            Some(v) => Ok(v != 0),
+            None => self.plan_auto_resume_default(),
+        }
+    }
 
     /// Park the run at a Claude plan limit: the window, its reset, and the
     /// automatic resume (`None` = the director resumes), and how many reports
@@ -10383,6 +10434,9 @@ pub struct PipelineRow {
     pub description: String,
     pub is_builtin: bool,
     pub created_at: String,
+    /// "Resume after a plan limit" for this crew (#831); `None` follows
+    /// Settings › General's default.
+    pub plan_auto_resume: Option<bool>,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]

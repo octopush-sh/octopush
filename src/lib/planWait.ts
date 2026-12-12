@@ -31,6 +31,13 @@ export function planLimitedStage<S extends { status: string; error?: string | nu
   return stages.find((s) => s.status === "failed" && isPlanLimitHalt(s.error)) ?? null;
 }
 
+/** "Resume after a plan limit" (#831): the launcher's switch for one crew and
+ *  Settings › General's default for crews that haven't chosen. */
+export const PLAN_RESUME_LABEL = "Resume after a plan limit";
+export const PLAN_RESUME_ON_NOTE =
+  "When your Claude plan's limit stops a stage, the run waits for the window to reset, then continues the same session.";
+export const PLAN_RESUME_OFF_NOTE = "When your Claude plan's limit stops a stage, the run waits for you to resume it.";
+
 /** Automatic resumes before a plan-parked run waits for the director. Mirrors
  *  `plan_wait::AUTO_RESUME_CAP` in Rust; `planWait.test.ts` pins the two. */
 export const AUTO_RESUME_CAP = 3;

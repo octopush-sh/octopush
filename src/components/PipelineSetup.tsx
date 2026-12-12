@@ -14,6 +14,7 @@ import { usePerfStore } from "../stores/perfStore";
 import { lowDiskLine } from "../lib/diskSpace";
 import { beaconAnchor } from "../lib/beacon";
 import { launchablePipelines } from "../lib/firstBuild";
+import { PLAN_RESUME_LABEL, PLAN_RESUME_OFF_NOTE, PLAN_RESUME_ON_NOTE } from "../lib/planWait";
 import { useEntitlement } from "../hooks/useEntitlement";
 import { PipelineTicket } from "./direct/PipelineTicket";
 import { StageFlow } from "./direct/StageFlow";
@@ -336,6 +337,23 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     ipc.setSkillShellOff(workspaceId, off).catch(() => setSkillShellOff(!off));
   };
   const skillShellOpt = usesClaudeCode && (skillShellOff || (repoHooks?.skillShells.length ?? 0) > 0);
+  // "Resume after a plan limit" (#831): only a Claude Code stage meets a
+  // plan limit. The crew's own choice, else Settings › General's default.
+  const setPlanAutoResume = usePipelineStore((s) => s.setPlanAutoResume);
+  const [planResumeDefault, setPlanResumeDefault] = useState(true);
+  useEffect(() => {
+    if (!usesClaudeCode) return;
+    let alive = true;
+    ipc.planAutoResumeDefault()
+      .then((v) => { if (alive) setPlanResumeDefault(v); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode]);
+  const planResume = selected?.pipeline.planAutoResume ?? planResumeDefault;
+  const changePlanResume = (on: boolean) => {
+    if (!selected) return;
+    setPlanAutoResume(selected.pipeline.id, on).catch(() => {});
+  };
   const sandboxed = execIsolation === "sandbox" || gitIsolation === "readonly";
   // An Action stage on Codex outside a sandboxed mission can't commit.
   const codexCommitLine = selected ? codexCommitNote(effectiveStages, overrides, roles, execIsolation) : null;
@@ -926,6 +944,22 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   >
                     {runsLeft}
                   </p>
+                )}
+                {usesClaudeCode && (
+                  <div data-tour="direct-launcher-plan-resume" className="octo-fade-in mt-2.5 flex items-start gap-2.5 px-0.5">
+                    <Switch
+                      checked={planResume}
+                      onChange={changePlanResume}
+                      testId="launcher-plan-resume"
+                      ariaLabel={PLAN_RESUME_LABEL}
+                    />
+                    <div className="min-w-0">
+                      <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{PLAN_RESUME_LABEL}</p>
+                      <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">
+                        {planResume ? PLAN_RESUME_ON_NOTE : PLAN_RESUME_OFF_NOTE}
+                      </p>
+                    </div>
+                  </div>
                 )}
                 <div className="mt-2.5">
                   <CrewSuggestionLine
