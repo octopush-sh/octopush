@@ -14,7 +14,9 @@
 //! The resume goes through the ordinary Resume path (same stage, same
 //! dossier, `--resume` of the same session), so every checkpoint still holds.
 //! Automatic resumes are capped ([`AUTO_RESUME_CAP`]); a run whose budget is
-//! spent, or whose window resets too far off, waits for the director.
+//! spent, or whose window resets too far off, waits for the director. So does
+//! every park of a crew whose "Resume after a plan limit" is off (#831: the
+//! launcher's choice per crew, else Settings › General's default).
 //!
 //! A report whose reset is already past is stale (#1109): Claude Code before
 //! 2.1.332 can say a limit is reached after it reset. Such a park resumes
@@ -63,6 +65,9 @@ pub enum DirectorReason {
     /// More than [`STALE_RESUMES`] reports in a row named a reset already
     /// past: Claude Code keeps reporting a limit that is gone.
     StaleReport,
+    /// "Resume after a plan limit" is off for the run's crew, or by default
+    /// (#831): every plan park waits for a manual Resume.
+    TurnedOff,
 }
 
 /// Pure: the stale-report count of a report resetting at `resets_at`, given
@@ -228,7 +233,13 @@ impl Orchestrator {
             None => self.db.lock().plan_stale_count(run_id)?,
         };
         let stale = stale_count(resets_at, now, before);
-        let decision = park_decision(resets_at, now, count, stale, budget_spent(&run), jitter());
+        // The crew's "Resume after a plan limit" (or the default) is read at
+        // the park, so a change before the wall still counts (#831).
+        let decision = if self.db.lock().run_plan_auto_resume(run_id)? {
+            park_decision(resets_at, now, count, stale, budget_spent(&run), jitter())
+        } else {
+            ParkDecision::Director(DirectorReason::TurnedOff)
+        };
         let window = plan_window_name(&window_key);
         let resets = clock_label(resets_at, now);
         let (resume_at, notice) = match decision {
@@ -244,6 +255,13 @@ impl Orchestrator {
                 format!("Paused by your Claude plan · resumes at {}", clock_label(at, now)),
             ),
             ParkDecision::Director(DirectorReason::StaleReport) => (None, STALE_REPORT_NOTICE.to_string()),
+            ParkDecision::Director(DirectorReason::TurnedOff) => (
+                None,
+                format!(
+                    "Paused by your Claude plan · resuming after a plan limit is off for this crew, \
+                     so it waits for you (the {window} resets at {resets})"
+                ),
+            ),
             ParkDecision::Director(DirectorReason::CapReached) => (
                 None,
                 format!(

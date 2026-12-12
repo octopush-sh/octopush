@@ -12,6 +12,7 @@ import { PANE_SECTIONS, PaneHeader, SectionTitle, SegmentedRow, SettingRow, Sett
 import { ReadinessCard } from "./ReadinessCard";
 import { useNotifyPrefs } from "../../stores/notifyPrefsStore";
 import { NotifyElsewhereRow } from "./NotifyElsewhereRow";
+import { PLAN_RESUME_LABEL } from "../../lib/planWait";
 
 const MODE_OPTIONS = MODES.map((m) => ({ value: m, label: MODE_LABELS[m] }));
 
@@ -71,6 +72,13 @@ export function GeneralPane({ onShowCaches }: { onShowCaches?: () => void } = {}
               stepperLabel="Sub-agent tool turns"
               testId="subagent-turns-row"
             />
+          </SettingsCard>
+        </section>
+
+        <section>
+          <SectionTitle>Crews</SectionTitle>
+          <SettingsCard>
+            <PlanResumeRow />
           </SettingsCard>
         </section>
 
@@ -206,6 +214,37 @@ function SecretGuardRow() {
         checked={enabled}
         onChange={(on) => void persist(on)}
         testId="secret-guard-switch"
+      />
+    </div>
+  );
+}
+
+/** "Resume after a plan limit" — **on unless turned off** (#831). The default
+ *  of every crew that hasn't chosen in the launcher; kept in the app's
+ *  database, so a detached run reads it too. */
+function PlanResumeRow() {
+  const [enabled, setEnabled] = useState(true);
+
+  useEffect(() => {
+    ipc
+      .planAutoResumeDefault()
+      .then(setEnabled)
+      .catch(() => {});
+  }, []);
+
+  function persist(on: boolean) {
+    setEnabled(on);
+    ipc.setPlanAutoResumeDefault(on).catch(() => setEnabled(!on));
+  }
+
+  return (
+    <div data-tour="settings-plan-resume">
+      <ToggleRow
+        label={PLAN_RESUME_LABEL}
+        description="When your Claude plan's limit stops a crew's stage, the run waits for the window to reset, then continues the same session. Off, it waits for you to resume it. A crew you set in the Direct launcher keeps its own choice; a Routine follows its crew."
+        checked={enabled}
+        onChange={persist}
+        testId="plan-resume-switch"
       />
     </div>
   );

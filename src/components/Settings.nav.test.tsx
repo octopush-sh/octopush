@@ -10,6 +10,7 @@ vi.mock("../lib/ipc", () => ({
   ipc: {
     getSettings: vi.fn().mockResolvedValue({ providerKeys: {}, providerBaseUrls: {}, gitCredentials: {} }),
     saveSettings: vi.fn().mockResolvedValue(undefined),
+    planAutoResumeDefault: vi.fn().mockResolvedValue(true),
     detectEditors: vi.fn().mockResolvedValue([]),
     listProviders: vi.fn().mockResolvedValue([]),
     saveProviders: vi.fn().mockResolvedValue(undefined),

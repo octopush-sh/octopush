@@ -4240,6 +4240,26 @@ pub async fn cancel_plan_resume(orch: State<'_, Arc<Orchestrator>>, run_id: Stri
     orch.cancel_plan_resume(&run_id)
 }
 
+/// Settings › General: "Resume after a plan limit", the default of every
+/// crew that hasn't chosen (#831). On unless turned off.
+#[tauri::command]
+pub async fn plan_auto_resume_default(state: State<'_, AppState>) -> AppResult<bool> {
+    state.db.lock().plan_auto_resume_default()
+}
+
+#[tauri::command]
+pub async fn set_plan_auto_resume_default(state: State<'_, AppState>, on: bool) -> AppResult<()> {
+    state.db.lock().set_plan_auto_resume_default(on)
+}
+
+/// Direct launcher: "Resume after a plan limit" for one crew (#831); `None`
+/// follows the default again. Read when a plan limit parks one of its runs,
+/// by the app and a detached worker alike.
+#[tauri::command]
+pub async fn set_pipeline_plan_auto_resume(state: State<'_, AppState>, pipeline_id: String, on: Option<bool>) -> AppResult<()> {
+    state.db.lock().set_pipeline_plan_auto_resume(&pipeline_id, on)
+}
+
 #[tauri::command]
 pub async fn abort_run(
     orch: State<'_, Arc<Orchestrator>>,

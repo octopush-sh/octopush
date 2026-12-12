@@ -5,6 +5,7 @@ vi.mock("../lib/ipc", () => ({
     listPipelines: vi.fn(),
     savePipeline: vi.fn(),
     deletePipeline: vi.fn(),
+    setPipelinePlanAutoResume: vi.fn(),
   },
 }));
 
@@ -89,5 +90,21 @@ describe("pipelineStore", () => {
     await usePipelineStore.getState().remove("p1");
     expect(ipc.deletePipeline).toHaveBeenCalledWith("p1");
     expect(ipc.listPipelines).toHaveBeenCalled();
+  });
+
+  it("setPlanAutoResume shows the crew's choice at once and saves it, without a reload", async () => {
+    usePipelineStore.setState({ pipelines: SAMPLE as any, loaded: true });
+    (ipc.setPipelinePlanAutoResume as any).mockResolvedValue(undefined);
+    await usePipelineStore.getState().setPlanAutoResume("p1", false);
+    expect(ipc.setPipelinePlanAutoResume).toHaveBeenCalledWith("p1", false);
+    expect(usePipelineStore.getState().pipelines[0].pipeline.planAutoResume).toBe(false);
+    expect(ipc.listPipelines).not.toHaveBeenCalled();
+  });
+
+  it("setPlanAutoResume puts the previous choice back when saving fails", async () => {
+    usePipelineStore.setState({ pipelines: SAMPLE as any, loaded: true });
+    (ipc.setPipelinePlanAutoResume as any).mockRejectedValue(new Error("db"));
+    await expect(usePipelineStore.getState().setPlanAutoResume("p1", false)).rejects.toThrow("db");
+    expect(usePipelineStore.getState().pipelines[0].pipeline.planAutoResume).toBeUndefined();
   });
 });

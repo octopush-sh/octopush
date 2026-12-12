@@ -8,10 +8,14 @@ import { render, screen, fireEvent, act, waitFor } from "@testing-library/react"
 
 const getSettings = vi.fn();
 const saveSettings = vi.fn();
+const planAutoResumeDefault = vi.fn();
+const setPlanAutoResumeDefault = vi.fn();
 vi.mock("../../lib/ipc", () => ({
   ipc: {
     getSettings: (...args: unknown[]) => getSettings(...args),
     saveSettings: (...args: unknown[]) => saveSettings(...args),
+    planAutoResumeDefault: (...args: unknown[]) => planAutoResumeDefault(...args),
+    setPlanAutoResumeDefault: (...args: unknown[]) => setPlanAutoResumeDefault(...args),
     readinessCheck: () => Promise.resolve([]),
     getNotifyElsewhere: () => Promise.resolve({ enabled: false, url: "" }),
     notifyElsewherePreview: () => Promise.reject(new Error("not needed here")),
@@ -29,6 +33,50 @@ beforeEach(() => {
   useAttentionStore.setState({ soundEnabled: true });
   getSettings.mockReset().mockResolvedValue({ ...BASE_SETTINGS });
   saveSettings.mockReset().mockResolvedValue(undefined);
+  planAutoResumeDefault.mockReset().mockResolvedValue(true);
+  setPlanAutoResumeDefault.mockReset().mockResolvedValue(undefined);
+});
+
+describe("GeneralPane — Resume after a plan limit (on by default, #831)", () => {
+  const toggle = () => screen.getByTestId("plan-resume-switch");
+
+  it("is on by default, in the Crews section, with its tour anchor", async () => {
+    await act(async () => {
+      render(<GeneralPane />);
+    });
+    expect(screen.getByRole("switch", { name: "Resume after a plan limit" })).toBe(toggle());
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    const row = document.querySelector('[data-tour="settings-plan-resume"]');
+    expect(row?.contains(toggle())).toBe(true);
+    expect(screen.getByText("Crews")).toBeInTheDocument();
+    expect(screen.getByText(/a Routine follows its crew/)).toBeInTheDocument();
+  });
+
+  it("reads a default turned off, and switching it saves the new default", async () => {
+    planAutoResumeDefault.mockResolvedValue(false);
+    await act(async () => {
+      render(<GeneralPane />);
+    });
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    await act(async () => {
+      fireEvent.click(toggle());
+    });
+    expect(setPlanAutoResumeDefault).toHaveBeenCalledWith(true);
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("puts the switch back when saving fails", async () => {
+    setPlanAutoResumeDefault.mockRejectedValue(new Error("db"));
+    await act(async () => {
+      render(<GeneralPane />);
+    });
+    await act(async () => {
+      fireEvent.click(toggle());
+    });
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "true"));
+    expect(setPlanAutoResumeDefault).toHaveBeenCalledWith(false);
+  });
 });
 
 describe("GeneralPane — default workspace mode", () => {

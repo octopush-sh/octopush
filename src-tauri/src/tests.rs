@@ -27652,6 +27652,83 @@ mod plan_wait_tests {
         assert!(db.lock().list_due_plan_resumes(now()).unwrap().is_empty());
     }
 
+    /// Park `run_id` once and return its plan wait and its first stage's journal.
+    async fn park_once(db: &Arc<Mutex<Db>>, run_id: &str) -> (crate::db::PlanWait, Vec<String>, Arc<ReasonSink>) {
+        let (orch, reasons, _) = orch(db, 1, now() + 3_600);
+        assert_eq!(orch.run_to_pause(run_id).await.unwrap(), RunStatus::Paused);
+        let wait = db.lock().get_run(run_id).unwrap().unwrap().plan_wait.expect("parked by the plan");
+        let stage = db.lock().list_run_stages(run_id).unwrap()[0].clone();
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        (wait, log, reasons)
+    }
+
+    #[tokio::test]
+    async fn a_crew_with_resume_after_a_plan_limit_off_parks_for_the_director() {
+        // #831: the launcher's toggle, off for this crew.
+        let dir = tempfile::tempdir().unwrap();
+        let (db, run_id) = seed(&dir.path().join("o.db"));
+        let pid = db.lock().get_run(&run_id).unwrap().unwrap().pipeline_id;
+        db.lock().set_pipeline_plan_auto_resume(&pid, Some(false)).unwrap();
+
+        let (wait, log, reasons) = park_once(&db, &run_id).await;
+        assert_eq!(wait.resume_at, None, "no automatic resume: the manual Resume path");
+        assert_eq!(wait.window, "five_hour", "still parked by the plan");
+        assert_eq!(reasons.reasons.lock().last().map(String::as_str), Some("decision"), "it needs you");
+        assert!(log.iter().any(|e| e.contains("resuming after a plan limit is off for this crew")), "{log:?}");
+        make_due(&db, &run_id);
+        assert!(db.lock().list_due_plan_resumes(now()).unwrap().is_empty(), "nothing to claim");
+    }
+
+    #[tokio::test]
+    async fn the_settings_default_applies_to_a_crew_that_has_not_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, run_id) = seed(&dir.path().join("o.db"));
+        assert!(db.lock().plan_auto_resume_default().unwrap(), "on by default");
+        db.lock().set_plan_auto_resume_default(false).unwrap();
+        assert!(!db.lock().plan_auto_resume_default().unwrap());
+
+        let (wait, _, _) = park_once(&db, &run_id).await;
+        assert_eq!(wait.resume_at, None, "the default is off and the crew follows it");
+    }
+
+    #[tokio::test]
+    async fn a_crew_turned_on_resumes_even_with_the_default_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, run_id) = seed(&dir.path().join("o.db"));
+        db.lock().set_plan_auto_resume_default(false).unwrap();
+        let pid = db.lock().get_run(&run_id).unwrap().unwrap().pipeline_id;
+        db.lock().set_pipeline_plan_auto_resume(&pid, Some(true)).unwrap();
+
+        let (wait, _, reasons) = park_once(&db, &run_id).await;
+        assert!(wait.resume_at.is_some(), "the crew's own choice wins");
+        assert_eq!(reasons.reasons.lock().last().map(String::as_str), Some("plan_limit"));
+    }
+
+    #[test]
+    fn a_crews_plan_resume_choice_is_listed_kept_on_save_and_can_follow_the_default_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, run_id) = seed(&dir.path().join("o.db"));
+        let db = shared.lock();
+        let pid = db.get_run(&run_id).unwrap().unwrap().pipeline_id;
+        let listed = || db.list_pipelines().unwrap().into_iter().find(|p| p.id == pid).unwrap().plan_auto_resume;
+        assert_eq!(listed(), None, "follows the default until chosen");
+
+        db.set_pipeline_plan_auto_resume(&pid, Some(false)).unwrap();
+        assert_eq!(listed(), Some(false));
+        assert!(!db.run_plan_auto_resume(&run_id).unwrap());
+
+        // Saving the crew in place (the builder) keeps this Mac's choice.
+        db.save_pipeline(Some(pid.clone()), "Plan", "edited", &[draft("plan", vec![], false)]).unwrap();
+        assert_eq!(listed(), Some(false), "kept across a save");
+
+        db.set_pipeline_plan_auto_resume(&pid, None).unwrap();
+        assert_eq!(listed(), None);
+        assert!(db.run_plan_auto_resume(&run_id).unwrap(), "back on the default (on)");
+
+        assert!(db.set_pipeline_plan_auto_resume("no-such-crew", Some(true)).is_err());
+        assert!(db.run_plan_auto_resume("no-such-run").unwrap(), "an unknown run follows the default");
+    }
+
     #[tokio::test]
     async fn the_schedule_survives_a_restart_and_resumes_the_same_session_exactly_once() {
         let dir = tempfile::tempdir().unwrap();

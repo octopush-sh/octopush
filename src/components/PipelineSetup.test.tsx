@@ -14,6 +14,7 @@ const storeState = vi.hoisted(() => ({
   loaded: true,
   load: vi.fn(),
   error: null as string | null,
+  setPlanAutoResume: vi.fn(),
 }));
 vi.mock("../stores/pipelineStore", () => ({
   usePipelineStore: (sel: any) => sel(storeState),
@@ -37,6 +38,7 @@ const skillShellOffMock = vi.hoisted(() => vi.fn());
 const setSkillShellOffMock = vi.hoisted(() => vi.fn());
 const repoCrewsMock = vi.hoisted(() => vi.fn());
 const readRepoCrewMock = vi.hoisted(() => vi.fn());
+const planResumeDefaultMock = vi.hoisted(() => vi.fn());
 vi.mock("../lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
@@ -45,6 +47,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
       ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
+      planAutoResumeDefault: planResumeDefaultMock,
     },
   };
 });
@@ -89,6 +92,61 @@ beforeEach(() => {
   skillShellOffMock.mockResolvedValue(false);
   setSkillShellOffMock.mockReset();
   setSkillShellOffMock.mockResolvedValue(undefined);
+  planResumeDefaultMock.mockReset();
+  planResumeDefaultMock.mockResolvedValue(true);
+  storeState.setPlanAutoResume.mockReset();
+  storeState.setPlanAutoResume.mockResolvedValue(undefined);
+});
+
+describe("PipelineSetup — Resume after a plan limit (#831)", () => {
+  const claudePipe = (planAutoResume?: boolean | null) => ({
+    pipeline: { id: "pc", name: "CLI crew", description: "d", isBuiltin: false, createdAt: "t", planAutoResume },
+    stages: [
+      { id: "c0", pipelineId: "pc", position: 0, role: "implement", agentModel: "claude-sonnet-5-5", substrate: "cli", checkpoint: false,
+        loopTargetPosition: null, loopMaxIterations: 0, loopMode: null, maxIterations: 25 },
+    ],
+  });
+  const renderLauncher = () =>
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+
+  it("is on by default for a crew with a Claude Code stage, with its tour anchor", async () => {
+    storeState.pipelines = [claudePipe()];
+    renderLauncher();
+    const toggle = await screen.findByTestId("launcher-plan-resume");
+    expect(toggle).toHaveAccessibleName("Resume after a plan limit");
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(toggle.closest('[data-tour="direct-launcher-plan-resume"]')).not.toBeNull();
+    expect(screen.getByText(/then continues the same session/)).toBeInTheDocument();
+  });
+
+  it("follows the Settings default until the crew chooses, then the crew's choice wins", async () => {
+    planResumeDefaultMock.mockResolvedValue(false);
+    storeState.pipelines = [claudePipe()];
+    const { unmount } = renderLauncher();
+    const toggle = await screen.findByTestId("launcher-plan-resume");
+    await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
+    expect(screen.getByText(/waits for you to resume it/)).toBeInTheDocument();
+    unmount();
+    storeState.pipelines = [claudePipe(true)];
+    renderLauncher();
+    const chosen = await screen.findByTestId("launcher-plan-resume");
+    await act(async () => {});
+    expect(chosen).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("switching it saves the choice for this crew", async () => {
+    storeState.pipelines = [claudePipe()];
+    renderLauncher();
+    fireEvent.click(await screen.findByTestId("launcher-plan-resume"));
+    expect(storeState.setPlanAutoResume).toHaveBeenCalledWith("pc", false);
+  });
+
+  it("is not offered for a crew with no Claude Code stage", async () => {
+    renderLauncher();
+    await act(async () => {});
+    expect(screen.queryByTestId("launcher-plan-resume")).not.toBeInTheDocument();
+    expect(planResumeDefaultMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("PipelineSetup crews from the repo", () => {
