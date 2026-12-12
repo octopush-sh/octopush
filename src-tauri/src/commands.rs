@@ -9684,7 +9684,18 @@ pub(crate) fn record_title_spend(
     event: TokenEvent,
     geo: Option<&str>,
 ) -> AppResult<()> {
-    tokens.record_request_in_thread(event, "talk", Some(thread_id), Some(TITLE_ORIGIN), geo)
+    record_one_shot_spend(tokens, thread_id, event, geo, TITLE_ORIGIN)
+}
+
+/// Record a one-shot Talk call's spend on its thread, as `origin`.
+pub(crate) fn record_one_shot_spend(
+    tokens: &crate::token_engine::TokenEngine,
+    thread_id: &str,
+    event: TokenEvent,
+    geo: Option<&str>,
+    origin: &str,
+) -> AppResult<()> {
+    tokens.record_request_in_thread(event, "talk", Some(thread_id), Some(origin), geo)
 }
 
 /// What a one-shot call's reply cost: one request, with its per-request
@@ -9724,29 +9735,49 @@ pub async fn generate_chat_title(
     system: String,
     prompt: String,
 ) -> AppResult<Option<GeneratedTitle>> {
+    fast_one_shot(&state, &thread_id, &workspace_id, &model, system, prompt, 64, TITLE_ORIGIN, "The title took too long.")
+        .await
+}
+
+/// One short call on the fast tier of the conversation's own provider (the
+/// title, a remembered rule's draft), billed to its thread as `origin`.
+/// `None` when that provider has no fast tier; an error when a budget blocks
+/// it, or the call fails or takes over 10 s (`late` says so).
+#[allow(clippy::too_many_arguments)]
+async fn fast_one_shot(
+    state: &AppState,
+    thread_id: &str,
+    workspace_id: &str,
+    model: &str,
+    system: String,
+    prompt: String,
+    max_tokens: u32,
+    origin: &str,
+    late: &str,
+) -> AppResult<Option<GeneratedTitle>> {
     if let crate::db::BudgetVerdict::Block { scope, spent, limit } =
-        state.db.lock().check_budget(Some(workspace_id.as_str()))?
+        state.db.lock().check_budget(Some(workspace_id))?
     {
         return Err(AppError::BudgetExceeded { scope, spent, limit });
     }
     let tiers = crate::settings::load_settings().map(|s| s.model_tiers).unwrap_or_default();
     let fast = {
         let router = crate::provider_router::ProviderRouter::load()?;
-        fast_model_on_provider(&router, &model, &tiers)
+        fast_model_on_provider(&router, model, &tiers)
     };
     let Some(fast) = fast else {
         return Ok(None);
     };
     let (provider, api_base, api_key) = crate::chat_engine::resolve_provider(&fast)?;
-    let req = build_ai_request(&fast, system, prompt, 64, None);
+    let req = build_ai_request(&fast, system, prompt, max_tokens, None);
     let client = crate::chat_engine::shared_http_client();
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         provider.complete(&api_base, api_key.as_deref(), &req, client),
     )
     .await
-    .map_err(|_| AppError::Other("The title took too long.".into()))??;
-    Ok(Some(bill_title_reply(&state.tokens, &thread_id, &workspace_id, fast, resp)))
+    .map_err(|_| AppError::Other(late.into()))??;
+    Ok(Some(bill_one_shot_reply(&state.tokens, thread_id, workspace_id, fast, resp, origin)))
 }
 
 /// Bill a title reply to its thread and keep its text. Every reply that came
@@ -9760,15 +9791,88 @@ pub(crate) fn bill_title_reply(
     model: String,
     resp: crate::providers::LlmResponse,
 ) -> GeneratedTitle {
+    bill_one_shot_reply(tokens, thread_id, workspace_id, model, resp, TITLE_ORIGIN)
+}
+
+/// Bill a one-shot reply to its thread as `origin` and keep its text,
+/// whatever its stop reason: every reply that came back is paid for.
+pub(crate) fn bill_one_shot_reply(
+    tokens: &crate::token_engine::TokenEngine,
+    thread_id: &str,
+    workspace_id: &str,
+    model: String,
+    resp: crate::providers::LlmResponse,
+    origin: &str,
+) -> GeneratedTitle {
     let cost = one_shot_cost(&model, &resp);
     if resp.input_tokens > 0 || resp.output_tokens > 0 {
-        // Best-effort: a recording failure must not lose the title.
+        // Best-effort: a recording failure must not lose the reply.
         let event = ai_token_event(Some(workspace_id), &model, &resp, cost);
-        if let Err(e) = record_title_spend(tokens, thread_id, event, resp.inference_geo.as_deref()) {
-            tracing::warn!(error = %e, "failed to record the title call's spend");
+        if let Err(e) = record_one_shot_spend(tokens, thread_id, event, resp.inference_geo.as_deref(), origin) {
+            tracing::warn!(error = %e, origin, "failed to record a one-shot call's spend");
         }
     }
     GeneratedTitle { text: ai_response_text(resp), model, cost_usd: cost }
+}
+
+/// Talk's "Remember this" (#1164): a one-line rule drafted from an exchange,
+/// on the fast tier of the conversation's own provider (nothing goes
+/// anywhere new), billed to the thread as origin `memory`. `None` when that
+/// provider has no fast tier. The frontend writes the prompt.
+#[tauri::command]
+pub async fn draft_instruction_rule(
+    state: State<'_, AppState>,
+    thread_id: String,
+    workspace_id: String,
+    model: String,
+    system: String,
+    prompt: String,
+) -> AppResult<Option<GeneratedTitle>> {
+    fast_one_shot(
+        &state,
+        &thread_id,
+        &workspace_id,
+        &model,
+        system,
+        prompt,
+        160,
+        crate::instruction_memory::MEMORY_ORIGIN,
+        "The draft took too long.",
+    )
+    .await
+}
+
+/// Append a rule under `## Remembered in Talk` in the worktree's
+/// `CLAUDE.local.md` or `CLAUDE.md`, creating the file when needed; answers
+/// the previous content for Undo. Refuses a git-ignored `CLAUDE.md`.
+#[tauri::command]
+pub async fn append_instruction(
+    worktree: String,
+    target: crate::instruction_memory::InstructionTarget,
+    text: String,
+) -> AppResult<crate::instruction_memory::AppendedInstruction> {
+    let worktree = expand_tilde(&worktree);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::instruction_memory::append(std::path::Path::new(&worktree), target, &text)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("remember: {e}")))?
+}
+
+/// Undo an `append_instruction`, while the file still holds what it wrote.
+#[tauri::command]
+pub async fn undo_append_instruction(
+    worktree: String,
+    target: crate::instruction_memory::InstructionTarget,
+    previous: Option<String>,
+    written: String,
+) -> AppResult<()> {
+    let worktree = expand_tilde(&worktree);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::instruction_memory::undo(std::path::Path::new(&worktree), target, previous.as_deref(), &written)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("remember: {e}")))?
 }
 
 // ─── G4 staging commands ──────────────────────────────────────────

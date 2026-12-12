@@ -764,6 +764,8 @@ import type {
   McpTrust,
   ApprovalAnswer,
   InstructionList,
+  InstructionTarget,
+  AppendedInstruction,
   CreateSessionArgs,
   DirectoryEntry,
   FileEdit,
@@ -2281,6 +2283,23 @@ export const ipc = {
     prompt: string;
   }) =>
     invoke<{ text: string; model: string; costUsd: number } | null>("generate_chat_title", args),
+  /** Talk's "Remember this" (#1164): a one-line rule drafted from an
+   *  exchange on the fast tier of `model`'s own provider, billed to the
+   *  thread as origin `memory`. Null when that provider has no fast tier. */
+  draftInstructionRule: (args: {
+    threadId: string;
+    workspaceId: string;
+    model: string;
+    system: string;
+    prompt: string;
+  }) => invoke<{ text: string; model: string; costUsd: number } | null>("draft_instruction_rule", args),
+  /** Append a rule under "## Remembered in Talk" in the worktree's
+   *  CLAUDE.local.md or CLAUDE.md; answers the previous content for Undo. */
+  appendInstruction: (worktree: string, target: InstructionTarget, text: string) =>
+    invoke<AppendedInstruction>("append_instruction", { worktree, target, text }),
+  /** Undo an append, while the file still holds what it wrote. */
+  undoAppendInstruction: (worktree: string, target: InstructionTarget, previous: string | null, written: string) =>
+    invoke<void>("undo_append_instruction", { worktree, target, previous, written }),
 
   // ─── MCP server (Connect to Claude Code) ──────────────────────────
   mcpConnectionStatus: () =>
