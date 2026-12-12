@@ -917,6 +917,19 @@ export interface LibraryRejection {
   name?: string | null;
 }
 
+/** A run, or a run's detail, the sync service didn't store (or this Mac
+ *  didn't send because the service would refuse it), #1603. The core keeps
+ *  these in memory only. */
+export interface HistoryRefusal {
+  /** `run` (its metadata) or `detail` (its journals, artifacts and diffs). */
+  kind: "run" | "detail" | string;
+  /** The run id. */
+  id: string;
+  /** The service's reason code, an open set: `too_large`, `invalid_value`,
+   *  `run_cap`, … */
+  reason: string;
+}
+
 /** The last attempt per kind (`get_sync_status`); `null` = nothing recorded,
  *  or that sync doesn't apply to the signed-in account. */
 export interface SyncStatus {
@@ -924,6 +937,11 @@ export interface SyncStatus {
   library: SyncAttempt | null;
   /** Library items the service refused; empty or absent when none. */
   libraryRejected?: LibraryRejection[];
+  /** Runs and run details the service refused; empty or absent when none. */
+  historyRefused?: HistoryRefusal[];
+  /** The account's run cap, from the last run push answer that gave one
+   *  (octopush-api#49); absent before that. */
+  historyRunCap?: number | null;
 }
 
 export interface AppSettings {

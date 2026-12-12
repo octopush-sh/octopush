@@ -331,6 +331,80 @@ describe("AccountPane — last sync attempt under each toggle (#518)", () => {
   });
 });
 
+describe("AccountPane — runs the sync service refused (#1603)", () => {
+  it("counts them and why, in one amber line under the run-history toggle", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: null,
+      library: null,
+      historyRefused: [
+        { kind: "run", id: "run-1", reason: "invalid_value" },
+        { kind: "detail", id: "run-2", reason: "too_large" },
+      ],
+    });
+    render(<AccountPane />);
+    const line = await screen.findByTestId("sync-history-refused");
+    expect(line).toHaveTextContent(
+      "Not synced · 1 run (invalid cost or token count) · 1 run's journals, artifacts and diffs (over the size limit)",
+    );
+    expect(line).toHaveClass("font-mono", "text-octo-warning", "octo-fade-in");
+    expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-refused");
+    expect(line.getAttribute("title")).toContain("Run run-2, its journals, artifacts and diffs: over the size limit");
+  });
+
+  it("at the run cap, says how many of this Mac's runs aren't synced", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: null,
+      library: null,
+      historyRefused: [
+        { kind: "run", id: "run-1", reason: "run_cap" },
+        { kind: "run", id: "run-2", reason: "run_cap" },
+      ],
+      historyRunCap: 10000,
+    });
+    render(<AccountPane />);
+    const line = await screen.findByTestId("sync-history-run-cap");
+    expect(line).toHaveTextContent("Your account is at its 10,000-run limit; 2 runs from this Mac aren't synced.");
+    expect(line).toHaveClass("font-mono", "text-octo-warning", "octo-fade-in");
+    expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-run-cap");
+    expect(screen.queryByTestId("sync-history-refused")).toBeNull();
+  });
+
+  it("an older status with no refusals or cap shows neither line", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: { at: "2026-11-09T14:02:00Z", outcome: "sent", count: 3 },
+      library: null,
+    });
+    render(<AccountPane />);
+    await screen.findByTestId("sync-history-status");
+    expect(screen.queryByTestId("sync-history-run-cap")).toBeNull();
+    expect(screen.queryByTestId("sync-history-refused")).toBeNull();
+  });
+
+  it("shows nothing when run-history sync is off", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: false, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: null,
+      library: null,
+      historyRefused: [
+        { kind: "run", id: "run-1", reason: "too_large" },
+        { kind: "run", id: "run-2", reason: "run_cap" },
+      ],
+      historyRunCap: 10000,
+    });
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncStatus).toHaveBeenCalled());
+    expect(screen.queryByTestId("sync-history-refused")).toBeNull();
+    expect(screen.queryByTestId("sync-history-run-cap")).toBeNull();
+  });
+});
+
 describe("AccountPane — library items the sync service refused (#799)", () => {
   it("names the unsent items and why, in one amber line under the library toggle", async () => {
     setup("pro");

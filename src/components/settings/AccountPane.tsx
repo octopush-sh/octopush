@@ -9,9 +9,16 @@ import { ipc } from "../../lib/ipc";
 import { awaitProAfterCheckout } from "../../lib/awaitPro";
 import { pushToast } from "../Toasts";
 import { useSyncPrefsStore } from "../../stores/syncPrefsStore";
-import { syncStatusLine, syncUnsentLine, rejectionReason } from "../../lib/syncStatusLine";
+import {
+  syncStatusLine,
+  syncUnsentLine,
+  rejectionReason,
+  syncRefusedLine,
+  syncRefusedTitle,
+  syncRunCapLine,
+} from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
-import type { LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
+import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
 import { ExternalLink } from "lucide-react";
 import { Button, buttonClass } from "../controls/Button";
 import { Chip } from "../controls/Chip";
@@ -114,6 +121,52 @@ export function SyncUnsentNote({
     >
       {line.text}
     </p>
+  );
+}
+
+const REFUSED_NOTE_CLASS =
+  "octo-fade-in -mt-1 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] text-octo-warning";
+
+/** The amber lines under the run-history toggle about the runs the sync
+ *  service refused (#1603): one when the account is at its run cap, saying
+ *  how many of this Mac's runs aren't synced; one counting the rest (runs,
+ *  and runs' journals, artifacts and diffs) and why, its tooltip listing each
+ *  by run id. Nothing when off or when everything was stored. */
+export function SyncRefusedNote({
+  enabled,
+  refused,
+  cap,
+}: {
+  enabled: boolean;
+  refused: HistoryRefusal[] | null | undefined;
+  cap: number | null | undefined;
+}) {
+  const capLine = syncRunCapLine(enabled, refused, cap);
+  const line = syncRefusedLine(enabled, refused);
+  return (
+    <>
+      {capLine && (
+        <p
+          key={capLine.text}
+          className={REFUSED_NOTE_CLASS}
+          data-testid="sync-history-run-cap"
+          data-tour="settings-account-sync-history-run-cap"
+        >
+          {capLine.text}
+        </p>
+      )}
+      {line && refused && (
+        <p
+          key={line.text}
+          className={REFUSED_NOTE_CLASS}
+          title={syncRefusedTitle(refused)}
+          data-testid="sync-history-refused"
+          data-tour="settings-account-sync-history-refused"
+        >
+          {line.text}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -271,6 +324,11 @@ export function AccountPane() {
               testId="sync-history-toggle"
             />
             <SyncStatusNote kind="history" enabled={historySync} attempt={syncStatus.history} />
+            <SyncRefusedNote
+              enabled={historySync}
+              refused={syncStatus.historyRefused}
+              cap={syncStatus.historyRunCap}
+            />
           </div>
           <div>
             <ToggleRow

@@ -85,10 +85,22 @@ describe("syncPrefsStore", () => {
     const attempt = { at: "2026-11-09T14:02:00Z", outcome: "sent", count: 3 };
     getSyncStatus.mockResolvedValueOnce({ history: attempt, library: null });
     await useSyncPrefsStore.getState().loadStatus();
-    expect(useSyncPrefsStore.getState().status).toEqual({ history: attempt, library: null, libraryRejected: [] });
+    expect(useSyncPrefsStore.getState().status).toEqual({
+      history: attempt,
+      library: null,
+      libraryRejected: [],
+      historyRefused: [],
+      historyRunCap: null,
+    });
     getSyncStatus.mockRejectedValueOnce(new Error("boom"));
     await useSyncPrefsStore.getState().loadStatus();
-    expect(useSyncPrefsStore.getState().status).toEqual({ history: null, library: null, libraryRejected: [] });
+    expect(useSyncPrefsStore.getState().status).toEqual({
+      history: null,
+      library: null,
+      libraryRejected: [],
+      historyRefused: [],
+      historyRunCap: null,
+    });
   });
 
   it("a slower, older status load never overwrites a newer one", async () => {

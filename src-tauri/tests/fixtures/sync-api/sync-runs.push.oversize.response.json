@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "count": 2,
+  "skipped": 0,
+  "refused": [
+    { "id": "00000000-0000-4000-8000-000000000003", "reason": "too_large", "bytes": 262145 }
+  ],
+  "total": 2,
+  "cap": 10000
+}

@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { formatAttemptTime, rejectionReason, syncStatusLine, syncUnsentLine } from "./syncStatusLine";
+import {
+  formatAttemptTime,
+  refusalReason,
+  rejectionReason,
+  syncRefusedLine,
+  syncRefusedTitle,
+  syncRunCapLine,
+  syncStatusLine,
+  syncUnsentLine,
+} from "./syncStatusLine";
 import type { SyncAttempt } from "./types";
 
 // Local times, so the assertions hold in any time zone.
@@ -112,5 +121,74 @@ describe("syncUnsentLine (#799)", () => {
     expect(rejectionReason("oversize")).toBe("over the 64,000-byte limit");
     expect(rejectionReason("bad_stamp")).toBe("unreadable edit time");
     expect(rejectionReason("future_stamp")).toBe("edit time over a day ahead of the sync service");
+  });
+});
+
+describe("syncRefusedLine (#1603)", () => {
+  const r = (kind: string, id: string, reason: string) => ({ kind, id, reason });
+
+  it("counts refused runs and runs' journals, grouped by what and why", () => {
+    expect(syncRefusedLine(true, [r("detail", "run-1", "too_large")])).toEqual({
+      text: "Not synced · 1 run's journals, artifacts and diffs (over the size limit)",
+      tone: "warning",
+    });
+    const refused = [
+      r("run", "run-1", "invalid_value"),
+      r("detail", "run-2", "too_large"),
+      r("run", "run-3", "invalid_value"),
+      r("detail", "run-4", "too_large"),
+      r("run", "run-5", "too_large"),
+    ];
+    expect(syncRefusedLine(true, refused)?.text).toBe(
+      "Not synced · 2 runs (invalid cost or token count) · 2 runs' journals, artifacts and diffs (over the size limit) · 1 run (over the size limit)",
+    );
+    expect(syncRefusedTitle(refused.slice(0, 2))).toBe(
+      "Run run-1: invalid cost or token count\nRun run-2, its journals, artifacts and diffs: over the size limit",
+    );
+  });
+
+  it("reads a reason it doesn't know plainly, and groups by what it shows", () => {
+    expect(syncRefusedLine(true, [r("run", "a", "new_code"), r("run", "b", "other_code")])?.text).toBe(
+      "Not synced · 2 runs (refused by the sync service)",
+    );
+    expect(refusalReason("too_large")).toBe("over the size limit");
+    expect(refusalReason("invalid_value")).toBe("invalid cost or token count");
+  });
+
+  it("shows nothing when off or empty", () => {
+    expect(syncRefusedLine(false, [r("run", "a", "too_large")])).toBeNull();
+    expect(syncRefusedLine(true, [])).toBeNull();
+    expect(syncRefusedLine(true, undefined)).toBeNull();
+  });
+});
+
+describe("syncRunCapLine (octopush-api#49)", () => {
+  const r = (kind: string, id: string, reason: string) => ({ kind, id, reason });
+
+  it("says the account is at its run cap and how many of this Mac's runs aren't synced", () => {
+    const refused = [r("run", "a", "run_cap"), r("run", "b", "too_large"), r("run", "c", "run_cap")];
+    expect(syncRunCapLine(true, refused, 10000)).toEqual({
+      text: "Your account is at its 10,000-run limit; 2 runs from this Mac aren't synced.",
+      tone: "warning",
+    });
+    expect(syncRunCapLine(true, [r("run", "a", "run_cap")], 10000)?.text).toBe(
+      "Your account is at its 10,000-run limit; 1 run from this Mac isn't synced.",
+    );
+    // The other refusals keep their own line, without the runs at the cap.
+    expect(syncRefusedLine(true, refused)?.text).toBe("Not synced · 1 run (over the size limit)");
+    expect(syncRefusedTitle(refused)).toBe("Run b: over the size limit");
+    expect(syncRefusedLine(true, [r("run", "a", "run_cap")])).toBeNull();
+  });
+
+  it("an answer without a cap still says so, without the number", () => {
+    expect(syncRunCapLine(true, [r("run", "a", "run_cap")], null)?.text).toBe(
+      "Your account is at its run limit; 1 run from this Mac isn't synced.",
+    );
+  });
+
+  it("shows nothing when off, or with no run refused at the cap", () => {
+    expect(syncRunCapLine(false, [r("run", "a", "run_cap")], 10000)).toBeNull();
+    expect(syncRunCapLine(true, [r("run", "a", "too_large")], 10000)).toBeNull();
+    expect(syncRunCapLine(true, undefined, 10000)).toBeNull();
   });
 });
