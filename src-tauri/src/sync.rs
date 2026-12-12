@@ -31,7 +31,8 @@
 //!
 //! Run details are healed after the launch pull ([`heal_run_details`],
 //! #1624): the pull says which runs' details the account holds
-//! (`has_detail`), and this Mac re-pushes only its own missing ones.
+//! (`has_detail`), and this Mac re-pushes only the missing ones among its
+//! 10 newest terminal runs.
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -182,8 +183,8 @@ const MAX_LIBRARY_REJECTIONS_KEPT: usize = 50;
 /// Kept **in memory only** until a later push of the same run (or detail) is
 /// stored, so Settings › Sync can say so; never written to `settings.json`.
 /// The launch backfill re-pushes the newest runs, and the detail heal the
-/// details the account lacks ([`heal_run_details`]), so a refusal among them
-/// is found again after a restart.
+/// newest runs' details the account lacks ([`heal_run_details`]), so a
+/// refusal among them is found again after a restart.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRefusal {
@@ -208,7 +209,8 @@ pub const RUN_CAP_REASON: &str = "run_cap";
 /// The reason of a detail refused because the account doesn't hold its run
 /// (octopush-api#52): the run's push failed, was refused, or hasn't landed
 /// yet. **Transient**, unlike every other detail refusal: once the run is
-/// stored, the pull shows its detail missing and the heal sends it again.
+/// stored, the pull shows its detail missing and the heal sends it again
+/// (while the run is among this Mac's newest it looks at).
 pub const UNKNOWN_RUN_REASON: &str = "unknown_run";
 
 /// Is a detail refused for this reason refused for good, so that sending
@@ -1622,63 +1624,53 @@ pub async fn pull_runs(client: &reqwest::Client) -> AppResult<Vec<SyncRun>> {
     Err(AppError::Other("history sync pull failed: too many pages".into()))
 }
 
-// ─── Detail heal: re-push the details the account lacks (#1624) ─────────────
+// ─── Detail heal: re-push the newest details the account lacks (#1624) ──────
 //
 // A run's detail is pushed once, fire-and-forget, when the run ends; a push
-// lost offline or to a 5xx is healed here, after the launch pull, from what
-// the pull says the account holds (`has_detail`), instead of re-pushing the
-// newest few details blindly every launch.
+// lost offline or to a 5xx is healed here, after the launch pull. The heal
+// keeps to the window it has always had, this Mac's newest
+// [`DETAIL_HEAL_RECENT`] terminal runs (the published privacy policy says
+// "full detail for the 10 most recent"), and with a service that says which
+// details it holds (`has_detail`) it sends only the ones the account lacks,
+// instead of re-pushing all ten every launch.
 
-/// The most run details one heal sends.
-pub(crate) const DETAIL_HEAL_MAX: usize = 25;
+/// The heal's window: this Mac's newest this-many terminal runs. Never
+/// widened without the owner's word (privacy policy).
+pub(crate) const DETAIL_HEAL_RECENT: usize = 10;
 
-/// The service keeps at most this many details per account, evicting the one
-/// pushed longest ago to store a new one (octopush-api's rolling window). The
-/// heal looks only at the account's newest this-many runs: re-pushing an older
-/// run's detail would evict a newer one, which the next launch would re-push,
-/// and so on every launch.
-pub(crate) const DETAIL_WINDOW: usize = 2_000;
-
-/// With a service that doesn't say which details it holds, the details of this
-/// Mac's newest this-many terminal runs are re-pushed blindly, as before #1624.
-pub(crate) const DETAIL_HEAL_BLIND: usize = 10;
-
-/// Which run details a heal sends, as [`details_to_heal`] reads a pull.
+/// Which run details a heal sends, as [`details_to_heal`] reads a pull. Both
+/// lists are among this Mac's newest [`DETAIL_HEAL_RECENT`] terminal runs,
+/// newest first, without the details refused for good this session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetailHeal {
-    /// The pull said which details the account holds: this Mac's runs, among
-    /// the account's newest [`DETAIL_WINDOW`], whose detail it lacks, newest
-    /// first. The heal sends at most [`DETAIL_HEAL_MAX`] of them.
+    /// The pull said which details the account holds: the runs whose detail
+    /// it lacks (`has_detail` false).
     Missing(Vec<String>),
-    /// No pulled run carries `has_detail` (an older service): send the details
-    /// of this Mac's newest [`DETAIL_HEAL_BLIND`] terminal runs.
-    Blind,
+    /// No pulled run carries `has_detail` (an older service): every one of
+    /// them, blindly, as before #1624.
+    Blind(Vec<String>),
 }
 
-/// Read a full run pull for the heal. Pure. `pulled` is in the service's
-/// order, newest run first by its own `created_at` (octopush-api#27), so the
-/// first [`DETAIL_WINDOW`] are the account's newest. A run is a candidate only
-/// when the pull says its detail is missing (`has_detail` false), it is this
-/// Mac's (`machine_id`), and its detail wasn't refused for good this session
-/// (`refused_for_good`, [`SyncStatus::details_refused_for_good`]). Once any
-/// pulled run carries the field, a run without it is never a candidate.
+/// Read a full run pull for the heal. Pure. `newest` is this Mac's newest
+/// terminal runs, newest first (at most [`DETAIL_HEAL_RECENT`]);
+/// `refused_for_good` the runs whose detail the service refused for good this
+/// session ([`SyncStatus::details_refused_for_good`]), never sent again. Once
+/// any pulled run carries the field, a run of `newest` is sent only when the
+/// pull has it with `has_detail` false: one the pull lacks, or has without the
+/// field, is not (the account doesn't hold the run, so the service would
+/// refuse its detail `unknown_run`).
 pub fn details_to_heal(
     pulled: &[SyncRun],
-    machine_id: &str,
+    newest: &[String],
     refused_for_good: &std::collections::HashSet<String>,
 ) -> DetailHeal {
+    let newest = newest.iter().take(DETAIL_HEAL_RECENT).filter(|id| !refused_for_good.contains(*id));
     if !pulled.iter().any(|r| r.has_detail.is_some()) {
-        return DetailHeal::Blind;
+        return DetailHeal::Blind(newest.cloned().collect());
     }
-    DetailHeal::Missing(
-        pulled
-            .iter()
-            .take(DETAIL_WINDOW)
-            .filter(|r| r.has_detail == Some(false) && r.machine_id == machine_id)
-            .filter(|r| !refused_for_good.contains(&r.run_id))
-            .map(|r| r.run_id.clone())
-            .collect(),
-    )
+    let missing: std::collections::HashSet<&str> =
+        pulled.iter().filter(|r| r.has_detail == Some(false)).map(|r| r.run_id.as_str()).collect();
+    DetailHeal::Missing(newest.filter(|id| missing.contains(id.as_str())).cloned().collect())
 }
 
 /// This Mac's runs, as the heal reads them: the local database in the app
@@ -1704,38 +1696,33 @@ pub struct DetailHealReport {
 
 /// After a **full** run pull ([`pull_runs`], which never sends `since`: a
 /// detail push doesn't move a run's push time, so a `since` pull's
-/// `has_detail` could be stale), send the details the account lacks
-/// ([`details_to_heal`]): at most [`DETAIL_HEAL_MAX`], newest first, or the
-/// blind [`DETAIL_HEAL_BLIND`] when the service doesn't say. A detail refused
-/// for good this session is skipped either way; one refused `unknown_run` is
-/// not, so it goes again once its run is stored. A candidate this Mac holds
-/// no terminal run for takes no slot. **Best-effort**: each detail goes
-/// through [`push_run_detail`] (so it is listed if refused); the heal stops
-/// when sync is turned off, the session ends, or a request fails (the next
-/// launch tries again).
+/// `has_detail` could be stale), send the details of this Mac's newest
+/// [`DETAIL_HEAL_RECENT`] terminal runs that the account lacks
+/// ([`details_to_heal`]), newest first, or all of them when the service doesn't
+/// say. A detail refused for good this session is skipped either way; one
+/// refused `unknown_run` is not, so it goes again once its run is stored.
+/// **Best-effort**: each detail goes through [`push_run_detail`] (so it is
+/// listed if refused); the heal stops when sync is turned off, the session
+/// ends, or a request fails (the next launch tries again).
 pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
     client: &reqwest::Client,
     pulled: &[SyncRun],
-    machine_id: &str,
     local: &L,
 ) -> DetailHealReport {
     let mut report = DetailHealReport::default();
-    if !opted_in(SyncKind::History) || machine_id.is_empty() {
+    if !opted_in(SyncKind::History) {
         return report;
     }
     let skip = status::with(|s| s.details_refused_for_good());
-    let (candidates, max): (Vec<String>, usize) = match details_to_heal(pulled, machine_id, &skip) {
-        DetailHeal::Missing(ids) => (ids, DETAIL_HEAL_MAX),
-        DetailHeal::Blind => {
+    let newest = local.newest_terminal(DETAIL_HEAL_RECENT);
+    let candidates = match details_to_heal(pulled, &newest, &skip) {
+        DetailHeal::Missing(ids) => ids,
+        DetailHeal::Blind(ids) => {
             report.blind = true;
-            let ids = local.newest_terminal(DETAIL_HEAL_BLIND);
-            (ids.into_iter().filter(|id| !skip.contains(id)).collect(), DETAIL_HEAL_BLIND)
+            ids
         }
     };
     for id in candidates {
-        if report.attempted.len() >= max {
-            break;
-        }
         let Some(detail) = local.detail(&id) else { continue };
         let outcome = push_run_detail(client, detail).await;
         if matches!(outcome, PushOutcome::Disabled | PushOutcome::SignedOut) {
@@ -1753,7 +1740,7 @@ pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
             if report.blind {
                 "the newest (the service doesn't say which it holds)"
             } else {
-                "the ones the account lacked"
+                "the newest the account lacked"
             }
         );
     }

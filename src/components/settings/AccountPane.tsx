@@ -29,7 +29,7 @@ import { PANE_SECTIONS, PaneHeader, ROW_PAD, SectionTitle, SettingRow, SettingsC
 export const SYNC_COPY = {
   historyLabel: "Sync run history across your Macs",
   historyDescription:
-    "Finished Direct runs upload to Octopush's sync service: task, status, cost, tokens, timestamps, workspace and machine name, and each stage's role and model, plus each stage's journal, artifacts and size-capped diff snapshots of your code. Turning this on also uploads up to 500 past runs from this Mac, with full detail for the 25 most recent, and up to 25 more each launch.",
+    "Finished Direct runs upload to Octopush's sync service: task, status, cost, tokens, timestamps, workspace and machine name, and each stage's role and model, plus each stage's journal, artifacts and size-capped diff snapshots of your code. Turning this on also uploads up to 500 past runs from this Mac, with full detail for the 10 most recent.",
   libraryLabel: "Sync custom pipelines & roles",
   libraryDescription:
     "Your custom pipelines and roles upload to Octopush's sync service and follow you to your other Macs. Built-ins never travel.",

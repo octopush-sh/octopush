@@ -40,9 +40,10 @@ interface HistoryState {
   syncOnLaunch: () => Promise<void>;
   /** The backfill push + pull itself, THROWING on failure (so the first
    *  backfill after turning sync on can report it). Returns the count pushed;
-   *  0 without a call when sync is off. Its pull also heals run details: it
-   *  re-sends the ones the account lacks, which only a pull after the push can
-   *  tell (#1624). The sheet's refresh never does. */
+   *  0 without a call when sync is off. Its pull also heals run details: among
+   *  this Mac's 10 newest runs, it re-sends the ones the account lacks, which
+   *  only a pull after the push can tell (#1624). The sheet's refresh never
+   *  does. */
   backfill: () => Promise<number>;
   /** Drill into one run — serves the cached detail instantly, else fetches. */
   openRun: (runId: string) => Promise<void>;

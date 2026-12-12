@@ -3770,9 +3770,9 @@ pub async fn history_list(state: State<'_, AppState>) -> AppResult<Vec<crate::sy
 ///
 /// With `heal_details` (the launch backfill, after `history_sync_push_all`;
 /// never the History sheet's refresh), a successful pull then heals run
-/// details (#1624, [`crate::sync::heal_run_details`]): it re-sends the details
-/// of this Mac's runs that the pull says the account lacks, at most 25 per
-/// launch, reusing this pull rather than making another. A failed pull heals
+/// details (#1624, [`crate::sync::heal_run_details`]): among this Mac's 10
+/// newest terminal runs, it re-sends the details the pull says the account
+/// lacks, reusing this pull rather than making another. A failed pull heals
 /// nothing; the next launch does.
 #[tauri::command]
 pub async fn history_sync_pull(
@@ -3785,9 +3785,7 @@ pub async fn history_sync_pull(
         Ok(runs) => {
             state.db.lock().replace_synced_runs(&runs)?;
             if heal_details == Some(true) {
-                let machine_id = state.db.lock().get_or_create_machine_id().unwrap_or_default();
-                // An empty id heals nothing: it would match no run of this Mac.
-                crate::sync::heal_run_details(client, &runs, &machine_id, &DbRunDetails(&state.db)).await;
+                crate::sync::heal_run_details(client, &runs, &DbRunDetails(&state.db)).await;
             }
             Ok(runs)
         }

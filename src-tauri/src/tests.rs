@@ -32064,65 +32064,57 @@ mod sync_contract_tests {
         }
 
         // The fixture's run missing its detail is the one the heal picks.
-        let machine = runs[0].machine_id.clone();
         assert_eq!(
-            crate::sync::details_to_heal(&runs, &machine, &Default::default()),
+            crate::sync::details_to_heal(&runs, &[fixture_id(2), fixture_id(1)], &Default::default()),
             crate::sync::DetailHeal::Missing(vec![fixture_id(2)])
         );
     }
 
     #[tokio::test]
-    async fn the_heal_sends_only_this_macs_missing_details_newest_first_at_most_25() {
+    async fn only_the_missing_details_of_this_macs_newest_10_are_sent() {
         reset(true, false);
-        // 60 runs, newest first: every fifth another Mac's, every third with
-        // its detail held, and every seventh of this Mac's gone from it.
-        let pull: Vec<SyncRun> = (0..60)
-            .map(|i| {
-                let machine = if i % 5 == 4 { OTHER_MAC } else { THIS_MAC };
-                pulled(&run_id(i), machine, Some(i % 3 == 0))
-            })
-            .collect();
-        let local = LocalRuns(
-            pull.iter().filter(|r| r.machine_id == THIS_MAC).map(|r| r.run_id.clone()).enumerate()
-                .filter(|(n, _)| n % 7 != 6)
-                .map(|(_, id)| id)
-                .collect(),
-        );
-        let expected: Vec<String> = pull
-            .iter()
-            .filter(|r| r.machine_id == THIS_MAC && r.has_detail == Some(false))
-            .filter(|r| local.0.contains(&r.run_id))
-            .map(|r| r.run_id.clone())
-            .take(25)
-            .collect();
-        assert_eq!(expected.len(), 25, "the cap is what stops it");
-        let (base, seen) = scripted(stored_answers(40)).await;
+        // This Mac's 15 terminal runs, newest first. The pull says four of
+        // its newest ten lack their detail, and three older ones do too;
+        // another Mac's runs lack theirs.
+        let local = LocalRuns((0..15).map(run_id).collect());
+        let missing = [1, 4, 6, 9, 10, 12, 14];
+        let mut pull: Vec<SyncRun> =
+            (0..15).map(|i| pulled(&run_id(i), THIS_MAC, Some(!missing.contains(&i)))).collect();
+        pull.extend((100..105).map(|i| pulled(&run_id(i), OTHER_MAC, Some(false))));
+        let (base, seen) = scripted(stored_answers(15)).await;
         test_net::set(Some(base), token());
 
-        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
-        assert!(!report.blind);
-        assert_eq!(report.attempted, expected);
-        let pushed = detail_pushes(&seen);
-        assert_eq!(pushed, expected, "only this Mac's missing details, newest first");
-        for id in &pushed {
-            let run = pull.iter().find(|r| &r.run_id == id).unwrap();
-            assert_eq!((run.machine_id.as_str(), run.has_detail), (THIS_MAC, Some(false)));
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, &local).await;
+        let expected: Vec<String> = [1, 4, 6, 9].map(run_id).to_vec();
+        assert_eq!(report, crate::sync::DetailHealReport { blind: false, attempted: expected.clone() });
+        assert_eq!(detail_pushes(&seen), expected, "newest first, within the newest 10 only");
+        // A missing detail outside the newest 10 is not sent, nor another Mac's.
+        for i in [10, 12, 14, 100, 101, 102, 103, 104] {
+            assert!(!detail_pushes(&seen).contains(&run_id(i)), "{i}");
         }
+        // The window is 10 however long the list it is given.
+        let all: Vec<String> = (0..15).map(run_id).collect();
+        assert_eq!(
+            crate::sync::details_to_heal(&pull, &all, &Default::default()),
+            crate::sync::DetailHeal::Missing(expected)
+        );
     }
 
     #[tokio::test]
-    async fn nothing_is_sent_for_held_details_other_macs_or_runs_without_the_field() {
+    async fn nothing_is_sent_for_held_details_or_runs_the_pull_doesnt_mark_missing() {
         reset(true, false);
-        // Once one pulled run carries the field, a run without it isn't sent.
+        // Once one pulled run carries the field, only a `false` is sent: not a
+        // held detail, a run without the field, a run the pull doesn't have,
+        // or another Mac's run.
         let pull = vec![
             pulled(&run_id(1), THIS_MAC, Some(true)),
             pulled(&run_id(2), OTHER_MAC, Some(false)),
             pulled(&run_id(3), THIS_MAC, None),
         ];
-        let local = LocalRuns((1..=3).map(run_id).collect());
+        let local = LocalRuns([1, 3, 4].map(run_id).to_vec());
         let (base, seen) = scripted(stored_answers(3)).await;
         test_net::set(Some(base), token());
-        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, &local).await;
         assert_eq!(report, crate::sync::DetailHealReport { blind: false, attempted: vec![] });
         assert!(requests(&seen).is_empty());
     }
@@ -32134,7 +32126,7 @@ mod sync_contract_tests {
         let local = LocalRuns((100..112).map(run_id).collect());
         let (base, seen) = scripted(stored_answers(12)).await;
         test_net::set(Some(base), token());
-        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, &local).await;
         let newest: Vec<String> = (100..110).map(run_id).collect();
         assert_eq!(report, crate::sync::DetailHealReport { blind: true, attempted: newest.clone() });
         assert_eq!(detail_pushes(&seen), newest);
@@ -32163,18 +32155,18 @@ mod sync_contract_tests {
         test_net::set(Some(base), token());
         let client = reqwest::Client::new();
 
-        let first = crate::sync::heal_run_details(&client, &pull(false), THIS_MAC, &local).await;
+        let first = crate::sync::heal_run_details(&client, &pull(false), &local).await;
         assert_eq!(first.attempted, [too_large.clone(), invalid.clone(), fine.clone()]);
         let refused: Vec<(String, String)> =
             status::snapshot().history_detail_refused.into_iter().map(|r| (r.id, r.reason)).collect();
         assert_eq!(refused, [(too_large.clone(), "too_large".into()), (invalid.clone(), "invalid_value".into())]);
 
         // The next launch in this session: both still read false, neither goes.
-        let second = crate::sync::heal_run_details(&client, &pull(true), THIS_MAC, &local).await;
+        let second = crate::sync::heal_run_details(&client, &pull(true), &local).await;
         assert!(second.attempted.is_empty(), "{second:?}");
         assert_eq!(requests(&seen).len(), 3);
         // The blind fallback skips them too.
-        let blind = crate::sync::heal_run_details(&client, &[], THIS_MAC, &LocalRuns(vec![too_large, invalid])).await;
+        let blind = crate::sync::heal_run_details(&client, &[], &LocalRuns(vec![too_large, invalid])).await;
         assert_eq!(blind, crate::sync::DetailHealReport { blind: true, attempted: vec![] });
         assert_eq!(requests(&seen).len(), 3);
     }
@@ -32194,7 +32186,7 @@ mod sync_contract_tests {
         test_net::set(Some(base), token());
         let client = reqwest::Client::new();
 
-        let first = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        let first = crate::sync::heal_run_details(&client, &pull, &local).await;
         assert_eq!(first.attempted, std::slice::from_ref(&id));
         let snap = status::snapshot();
         assert_eq!(
@@ -32208,25 +32200,10 @@ mod sync_contract_tests {
         assert!(!text.lines().any(|l| l.contains("WARN") && l.contains(&id)), "not a warning: {text}");
 
         // Its run is stored now; the next heal sends the detail and it leaves the list.
-        let second = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        let second = crate::sync::heal_run_details(&client, &pull, &local).await;
         assert_eq!(second.attempted, std::slice::from_ref(&id));
         assert_eq!(detail_pushes(&seen), [id.clone(), id]);
         assert!(status::snapshot().history_detail_refused.is_empty());
-    }
-
-    #[tokio::test]
-    async fn only_the_accounts_newest_2000_runs_are_considered() {
-        reset(true, false);
-        // 2,010 runs, newest first, every detail held but this Mac's run at
-        // 1,999 (inside the window) and its ten runs after it (outside).
-        let pull: Vec<SyncRun> =
-            (0..2_010).map(|i| pulled(&run_id(i), THIS_MAC, Some(i < 1_999))).collect();
-        let local = LocalRuns((0..2_010).map(run_id).collect());
-        let (base, seen) = scripted(stored_answers(11)).await;
-        test_net::set(Some(base), token());
-        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
-        assert_eq!(report.attempted, [run_id(1_999)]);
-        assert_eq!(detail_pushes(&seen), [run_id(1_999)]);
     }
 
     #[tokio::test]
@@ -32237,7 +32214,7 @@ mod sync_contract_tests {
         let (base, seen) = scripted(vec![(503, "{}".into())]).await;
         test_net::set(Some(base.clone()), token());
         let client = reqwest::Client::new();
-        let report = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        let report = crate::sync::heal_run_details(&client, &pull, &local).await;
         assert_eq!(report.attempted, [run_id(0)], "the next launch tries again");
         assert_eq!(requests(&seen).len(), 1);
         let rec = status::snapshot().history.unwrap();
@@ -32245,7 +32222,7 @@ mod sync_contract_tests {
 
         reset(false, false);
         test_net::set(Some(base), token());
-        let off = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        let off = crate::sync::heal_run_details(&client, &pull, &local).await;
         assert!(off.attempted.is_empty());
         assert_eq!(requests(&seen).len(), 1, "nothing sent while off");
     }
