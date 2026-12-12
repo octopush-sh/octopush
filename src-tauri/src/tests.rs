@@ -26430,6 +26430,15 @@ mod secret_guard_tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// The message of an `AppError::Other` refusal (its `Display` adds
+    /// `other: `, which the frontend strips).
+    fn refusal(r: crate::error::AppResult<()>) -> String {
+        match r {
+            Err(crate::error::AppError::Other(m)) => m,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     /// In a `test` mission on `ephemeral` Review's push and the PR composer
     /// refuse with the one line (#1592), whatever the secret guard says and
     /// before any git or gh process: the remote receives nothing. A `build`
@@ -26439,24 +26448,18 @@ mod secret_guard_tests {
         let _s = SettingsGuard::new(serde_json::json!({}));
         let (_tmp, ws, remote) = repo_with_bare_remote();
         let db = workspace_with_mission(&ws, "test", "ephemeral");
-        let err = crate::commands::push_branch_in(&db, ws.clone(), None).await.unwrap_err().to_string();
-        assert_eq!(err, crate::ship_barrier::PUBLISH_REFUSAL);
-        let err = crate::commands::create_pull_request_in(&db, ws.clone(), "main".into(), "t".into(), "b".into(), false, None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, crate::ship_barrier::PUBLISH_REFUSAL);
+        let push = crate::commands::push_branch_in(&db, ws.clone(), None).await.map(|_| ());
+        assert_eq!(refusal(push), crate::ship_barrier::PUBLISH_REFUSAL);
+        let pr = crate::commands::create_pull_request_in(&db, ws.clone(), "main".into(), "t".into(), "b".into(), false, None).await;
+        assert_eq!(refusal(pr.map(|_| ())), crate::ship_barrier::PUBLISH_REFUSAL);
         assert_eq!(remote_refs(&remote), "", "the remote received nothing");
         // The PR composer refuses before it reads the branch: a folder that
         // isn't even a repository gets the same line.
         let bare = tempfile::tempdir().unwrap();
         let path = bare.path().to_string_lossy().into_owned();
         let db = workspace_with_mission(&path, "test", "ephemeral");
-        let err = crate::commands::create_pull_request_in(&db, path, "main".into(), "t".into(), "b".into(), false, None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, crate::ship_barrier::PUBLISH_REFUSAL);
+        let pr = crate::commands::create_pull_request_in(&db, path, "main".into(), "t".into(), "b".into(), false, None).await;
+        assert_eq!(refusal(pr.map(|_| ())), crate::ship_barrier::PUBLISH_REFUSAL);
 
         // Regression: a build mission pushes.
         let db = workspace_with_mission(&ws, "build", "worktree");
