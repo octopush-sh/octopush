@@ -30681,32 +30681,31 @@ mod sync_contract_tests {
     }
 
     #[tokio::test]
-    async fn a_pull_at_the_services_item_cap_keeps_no_next_since() {
+    async fn a_full_last_page_keeps_next_since_now_that_the_pull_pages() {
+        // #1510: a page of 2,000 items no longer means a cut answer. A pull
+        // ends only on a page whose `next_cursor` is null, so its size says
+        // nothing about what was left out.
         reset(false, true);
         let dir = tempfile::tempdir().unwrap();
         library_settings(&dir);
         let tomb = fixture_json("sync-library.pull.response.json")["items"][2].clone();
-        let items: Vec<serde_json::Value> = (0..crate::sync::LIBRARY_PULL_MAX_ITEMS)
+        let items: Vec<serde_json::Value> = (0..2_000)
             .map(|i| {
                 let mut t = tomb.clone();
                 t["item_id"] = serde_json::Value::String(format!("p{i}"));
                 t
             })
             .collect();
-        let body = serde_json::json!({ "items": items, "next_since": fresh_since() });
-        let (base, _) = scripted(vec![(200, body.to_string())]).await;
+        let since = fresh_since();
+        let body = serde_json::json!({ "items": items, "next_cursor": null, "next_since": since });
+        let (base, seen) = scripted(vec![(200, body.to_string())]).await;
         test_net::set(Some(base), token());
         let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
-        assert_eq!(pull.received, 2_000);
-        assert!(pull.next_since.is_some());
-        assert_eq!(crate::sync::library_since_to_keep(&pull, 0), None);
+        assert_eq!(requests(&seen).len(), 1);
+        assert_eq!((pull.received, pull.items.len()), (2_000, 2_000));
+        assert_eq!(crate::sync::library_since_to_keep(&pull, 0), Some(since.as_str()));
         crate::sync::commit_library_pull(&pull, 0);
-        assert_eq!(library_since::load(), None, "the next pull is full");
-
-        // One under the cap keeps it.
-        let mut under = pull.clone();
-        under.received = crate::sync::LIBRARY_PULL_MAX_ITEMS - 1;
-        assert!(crate::sync::library_since_to_keep(&under, 0).is_some());
+        assert_eq!(library_since::load(), Some(since));
         test_settings_path::set(None);
     }
 
@@ -30988,6 +30987,385 @@ mod sync_contract_tests {
         assert!(run.task.len() > 200_000, "{}", run.task.len());
         assert_eq!(run.stages.len(), stages);
         assert!(run.stages.iter().all(|s| s.status != crate::sync::TRUNCATED_STAGES_STATUS));
+    }
+
+    // ── Pull follow-ups: library paging (#1510) ──────────────────────────
+
+    /// A library page: `items`, then `next_cursor` and `next_since` (each
+    /// `null` when `None`), the shape `GET /api/sync-library` answers.
+    fn library_page(items: Vec<serde_json::Value>, cursor: Option<&str>, since: Option<&str>) -> String {
+        serde_json::json!({ "items": items, "next_cursor": cursor, "next_since": since }).to_string()
+    }
+
+    fn library_items(name: &str) -> Vec<serde_json::Value> {
+        fixture_json(name)["items"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn library_pull_follows_every_page_and_keeps_the_last_pages_next_since() {
+        // Since octopush-api#46 a page with a cursor answers `next_since: null`
+        // and the last page carries the pull's value.
+        reset(false, true);
+        let dir = tempfile::tempdir().unwrap();
+        library_settings(&dir);
+        let stored = fresh_since();
+        crate::settings::update_settings(|s| s.set_library_since(Some(stored.clone()))).unwrap();
+        let last = fresh_since();
+        let page1 = library_items("sync-library.pull.response.json");
+        let page2 = library_items("sync-library.pull.since.response.json");
+        let (base, seen) = scripted(vec![
+            (200, library_page(page1.clone(), Some("cursor-1"), None)),
+            (200, library_page(page2.clone(), None, Some(last.as_str()))),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
+
+        // Both pages, in the service's order, for one merge.
+        assert!(pull.incremental);
+        assert_eq!((pull.received, pull.items.len()), (page1.len() + page2.len(), page1.len() + page2.len()));
+        let ids: Vec<&str> = pull.items.iter().map(|i| i.item_id.as_str()).collect();
+        let want: Vec<&str> = page1.iter().chain(&page2).map(|i| i["item_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, want);
+        assert_eq!(pull.next_since.as_deref(), Some(last.as_str()), "the last page's value");
+
+        // Every page sends the same `since`; only the later ones a cursor.
+        let reqs = requests(&seen);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].query("since").as_deref(), Some(stored.as_str()));
+        assert_eq!(reqs[0].query("cursor"), None);
+        assert_eq!(reqs[1].query("since").as_deref(), Some(stored.as_str()));
+        assert_eq!(reqs[1].query("cursor").as_deref(), Some("cursor-1"));
+
+        // Nothing is stored mid-pull: the first page's `null` changed nothing,
+        // and the new value is stored only once the caller applied the items.
+        assert_eq!(library_since::load().as_deref(), Some(stored.as_str()));
+        crate::sync::commit_library_pull(&pull, 0);
+        assert_eq!(library_since::load(), Some(last));
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_service_that_sends_next_since_on_every_page_still_keeps_the_last() {
+        // Before octopush-api#46 every page carried its own `next_since`.
+        reset(false, true);
+        let dir = tempfile::tempdir().unwrap();
+        library_settings(&dir);
+        let (first, last) = (fresh_since(), (chrono::Utc::now() - chrono::Duration::minutes(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let (base, _) = scripted(vec![
+            (200, library_page(library_items("sync-library.pull.response.json"), Some("cursor-1"), Some(first.as_str()))),
+            (200, library_page(library_items("sync-library.pull.since.response.json"), None, Some(last.as_str()))),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
+        assert!(!pull.incremental);
+        assert_eq!(pull.next_since.as_deref(), Some(last.as_str()));
+        // The last page with `next_since: null` keeps none: the next pull is full.
+        let (base, _) = scripted(vec![
+            (200, library_page(library_items("sync-library.pull.response.json"), Some("cursor-1"), Some(first.as_str()))),
+            (200, library_page(library_items("sync-library.pull.since.response.json"), None, None)),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
+        assert_eq!(pull.next_since, None);
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_library_page_fails_the_pull_and_keeps_the_stored_since() {
+        reset(false, true);
+        let dir = tempfile::tempdir().unwrap();
+        library_settings(&dir);
+        let stored = fresh_since();
+        crate::settings::update_settings(|s| s.set_library_since(Some(stored.clone()))).unwrap();
+        let client = reqwest::Client::new();
+        let page1 = library_page(library_items("sync-library.pull.response.json"), Some("cursor-1"), None);
+        for second in [
+            (500, "{}".to_string()),
+            (503, "{}".to_string()),
+            (200, "not json".to_string()),
+            (400, r#"{"error":"bad_cursor"}"#.to_string()),
+            // A later page refused for its `since` is not retried: the first
+            // page accepted the same value.
+            (400, r#"{"error":"bad_since"}"#.to_string()),
+        ] {
+            let (base, seen) = scripted(vec![(200, page1.clone()), second.clone()]).await;
+            test_net::set(Some(base), token());
+            assert!(crate::sync::pull_library(&client).await.is_err(), "{second:?}: nothing to apply");
+            assert_eq!(requests(&seen).len(), 2, "{second:?}");
+            assert_eq!(library_since::load().as_deref(), Some(stored.as_str()), "{second:?}");
+        }
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn library_pull_stops_on_a_repeated_cursor() {
+        reset(false, true);
+        let page = library_page(library_items("sync-library.pull.response.json"), Some("cursor-1"), None);
+        let (base, seen) = scripted(vec![(200, page.clone()), (200, page.clone()), (200, page)]).await;
+        test_net::set(Some(base), token());
+        let err = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap_err().to_string();
+        assert!(err.contains("repeated a page"), "{err}");
+        assert_eq!(requests(&seen).len(), 2, "the loop ends at the first repeat");
+    }
+
+    #[tokio::test]
+    async fn library_pull_follows_at_most_its_page_limit() {
+        reset(false, true);
+        let max = crate::sync::MAX_LIBRARY_PULL_PAGES;
+        assert_eq!(max, 100);
+        let tomb = library_items("sync-library.pull.response.json")[2].clone();
+        let pages = |n: usize| -> Vec<(u16, String)> {
+            (0..n)
+                .map(|i| {
+                    let mut t = tomb.clone();
+                    t["item_id"] = serde_json::Value::String(format!("p{i}"));
+                    let cursor = format!("cursor-{i}");
+                    (200, library_page(vec![t], (i + 1 < n).then_some(cursor.as_str()), None))
+                })
+                .collect()
+        };
+        let client = reqwest::Client::new();
+        let (base, seen) = scripted(pages(max)).await;
+        test_net::set(Some(base), token());
+        let pull = crate::sync::pull_library(&client).await.unwrap();
+        assert_eq!((pull.items.len(), requests(&seen).len()), (max, max));
+
+        let (base, seen) = scripted(pages(max + 1)).await;
+        test_net::set(Some(base), token());
+        let err = crate::sync::pull_library(&client).await.unwrap_err().to_string();
+        assert!(err.contains("too many pages"), "{err}");
+        assert_eq!(requests(&seen).len(), max);
+    }
+
+    #[tokio::test]
+    async fn a_role_a_later_page_still_uses_survives_its_tombstone() {
+        // The pages are applied as one merge: role tombstones go last, so a
+        // pipeline on page 2 that uses the role keeps it.
+        reset(false, true);
+        let custom_role = |db: &crate::db::Db| {
+            let mut role = db.get_role("code_review").unwrap().unwrap();
+            role.key = "perf_audit".into();
+            role.label = "Perf audit".into();
+            role.is_builtin = false;
+            db.upsert_role(&role).unwrap();
+        };
+        let later = (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
+        let mut tomb = SyncLibraryItem::tombstone("role", "perf_audit");
+        tomb.updated_at = later.clone();
+        let mut stage = library_draft();
+        stage.role = "perf_audit".into();
+        let pipeline = crate::sync::SyncPipeline {
+            id: "00000000-0000-4000-8000-0000000b0009".into(),
+            name: "Uses the role".into(),
+            description: "d".into(),
+            updated_at: later,
+            stages: vec![stage],
+        };
+        let item = |i: SyncLibraryItem| serde_json::to_value(i).unwrap();
+        let (base, _) = scripted(vec![
+            (200, library_page(vec![item(tomb.clone())], Some("cursor-1"), None)),
+            (200, library_page(vec![item(SyncLibraryItem::pipeline(&pipeline))], None, Some(fresh_since().as_str()))),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::db::Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        custom_role(&db);
+        let store = parking_lot::Mutex::new(db);
+        let done = crate::commands::apply_pulled_library(&store, &pull.items);
+        assert_eq!(done.skipped, 0);
+        let db = store.lock();
+        assert!(db.get_role("perf_audit").unwrap().is_some(), "in use by the pipeline from page 2");
+        assert!(db.pipeline_sync_state(&pipeline.id).unwrap().is_some());
+
+        // Page 1 applied on its own would have deleted it.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let alone = crate::db::Db::open(tmp.path()).unwrap();
+        custom_role(&alone);
+        let alone = parking_lot::Mutex::new(alone);
+        crate::commands::apply_pulled_library(&alone, &[tomb]);
+        assert!(alone.lock().get_role("perf_audit").unwrap().is_none());
+    }
+
+    // ── Pull follow-ups: a `null` figure keeps the run (#1601) ──────────
+
+    /// The fixture run with `figures` merged over its run-level fields.
+    fn run_json_with(figures: serde_json::Value) -> serde_json::Value {
+        let mut run = fixture_json("sync-runs.push.one.json")["runs"][0].clone();
+        for (k, v) in figures.as_object().unwrap() {
+            run[k] = v.clone();
+        }
+        run
+    }
+
+    #[test]
+    fn a_null_cost_or_token_count_reads_as_no_figure_at_run_level() {
+        let json = run_json_with(serde_json::json!({ "cost_usd": null, "input_tokens": null, "output_tokens": null }));
+        let run: SyncRun = serde_json::from_value(json).expect("the run is kept");
+        assert_eq!((run.cost_usd, run.input_tokens, run.output_tokens), (0.0, 0, 0));
+        assert!(!run.stages.is_empty(), "the rest of the run reads as before");
+        // Missing figures read as before; a real figure is kept.
+        let mut json = run_json_with(serde_json::json!({ "cost_usd": 1.25, "input_tokens": 7 }));
+        json.as_object_mut().unwrap().remove("output_tokens");
+        let run: SyncRun = serde_json::from_value(json).unwrap();
+        assert_eq!((run.cost_usd, run.input_tokens, run.output_tokens), (1.25, 7, 0));
+        // Any other wrong type still fails the run (and the pull skips it).
+        assert!(serde_json::from_value::<SyncRun>(run_json_with(serde_json::json!({ "cost_usd": "1.0" }))).is_err());
+    }
+
+    #[test]
+    fn a_null_stage_cost_reads_as_unpriced_never_free() {
+        let stage = |cost: serde_json::Value| -> crate::sync::SyncStage {
+            let mut v = serde_json::json!({ "role": "plan", "model": "claude-sonnet-4-5", "status": "completed" });
+            v["cost_usd"] = cost;
+            serde_json::from_value(v).unwrap()
+        };
+        let unpriced = stage(serde_json::json!(null));
+        assert_eq!((unpriced.cost_usd, unpriced.includes_unpriced), (0.0, true));
+        let priced = stage(serde_json::json!(0.25));
+        assert_eq!((priced.cost_usd, priced.includes_unpriced), (0.25, false));
+        // A missing cost reads 0.0 as before, unmarked.
+        let missing: crate::sync::SyncStage =
+            serde_json::from_str(r#"{"role":"plan","model":"m","status":"completed"}"#).unwrap();
+        assert_eq!((missing.cost_usd, missing.includes_unpriced), (0.0, false));
+        // The marker the service stored still reads.
+        let marked: crate::sync::SyncStage =
+            serde_json::from_str(r#"{"role":"r","model":null,"status":"truncated","cost_usd":0.5,"includes_unpriced":true}"#).unwrap();
+        assert_eq!((marked.cost_usd, marked.includes_unpriced), (0.5, true));
+        // Written back (the local mirror, the History sheet): a number and the
+        // marker, never `null`.
+        let back = serde_json::to_value(&unpriced).unwrap();
+        assert_eq!(back["cost_usd"], serde_json::json!(0.0));
+        assert_eq!(back["includes_unpriced"], true);
+    }
+
+    #[test]
+    fn a_null_detail_cost_keeps_the_detail() {
+        let mut detail = fixture_json("sync-run-detail.pull.response.json")["detail"].clone();
+        detail["stages"][0]["cost_usd"] = serde_json::Value::Null;
+        let parsed: crate::sync::SyncRunDetail = serde_json::from_value(detail).expect("the detail is kept");
+        assert_eq!(parsed.stages[0].cost_usd, 0.0);
+        assert_eq!(parsed.stages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pulls_keep_a_run_and_a_detail_with_null_figures() {
+        reset(true, false);
+        let client = reqwest::Client::new();
+        let mut nulls = run_json_with(serde_json::json!({
+            "run_id": "00000000-0000-4000-8000-0000000f0011",
+            "cost_usd": null, "input_tokens": null, "output_tokens": null,
+        }));
+        nulls["stages"][0]["cost_usd"] = serde_json::Value::Null;
+        let plain = run_json_with(serde_json::json!({}));
+        let runs_page = serde_json::json!({ "runs": [nulls, plain], "next_cursor": null }).to_string();
+        let mut detail = fixture_json("sync-run-detail.pull.response.json");
+        detail["detail"]["stages"][0]["cost_usd"] = serde_json::Value::Null;
+        let (base, _) = scripted(vec![(200, runs_page), (200, detail.to_string())]).await;
+        test_net::set(Some(base), token());
+
+        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        assert_eq!(runs.len(), 2, "the run with null figures is no longer dropped");
+        let run = &runs[0];
+        assert_eq!((run.cost_usd, run.input_tokens, run.output_tokens), (0.0, 0, 0));
+        assert!(run.stages[0].includes_unpriced, "History reads the total as unpriced");
+        assert!(crate::sync::pull_run_detail(&client, "r1").await.unwrap().is_some(), "not \"no detail\"");
+
+        // The local mirror keeps it, with figures, not `null`.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::db::Db::open(tmp.path()).unwrap();
+        db.replace_synced_runs(&runs).unwrap();
+        let kept = db.list_synced_runs().unwrap();
+        assert_eq!(kept.len(), 2);
+        let back = kept.iter().find(|r| r.run_id == run.run_id).unwrap();
+        assert!(back.stages[0].includes_unpriced);
+        let json = serde_json::to_value(back).unwrap();
+        assert!(json["cost_usd"].is_number() && json["input_tokens"].is_number());
+    }
+
+    fn stage_row(cost_usd: f64) -> crate::db::RunStageRow {
+        crate::db::RunStageRow {
+            id: "s1".into(), run_id: "r1".into(), position: 0, role: "plan".into(),
+            agent_model: "claude-sonnet-4-5".into(), effort: None, substrate: "api".into(), checkpoint: false,
+            status: "completed".into(), input_tokens: 10, output_tokens: 5, cost_usd,
+            artifact: None, feedback: None, error: None, started_at: None, finished_at: None,
+            loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
+            loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
+            tools: None, custom_name: None, instructions: None, session_id: None,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            escalate_model: None, escalate_effort: None, escalated: false,
+        }
+    }
+
+    #[test]
+    fn a_non_finite_local_cost_is_sent_as_unpriced_never_null() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let stage = crate::sync::sync_stage_of(&stage_row(bad));
+            assert_eq!((stage.cost_usd, stage.includes_unpriced), (0.0, true), "{bad}");
+            let detail = crate::sync::build_stage_detail(&stage_row(bad), vec![]);
+            assert_eq!(detail.cost_usd, 0.0, "{bad}");
+            assert_eq!(serde_json::to_value(&detail).unwrap()["cost_usd"], serde_json::json!(0.0), "{bad}");
+        }
+        // A finite cost goes out exactly as before, unmarked.
+        let stage = crate::sync::sync_stage_of(&stage_row(0.25));
+        assert_eq!((stage.cost_usd, stage.includes_unpriced), (0.25, false));
+        assert!(!serde_json::to_string(&stage).unwrap().contains("includes_unpriced"));
+
+        // The run: a NaN total builds a payload whose figures are numbers.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::db::Db::open(tmp.path()).unwrap();
+        let run = crate::db::RunRow {
+            id: "r1".into(), workspace_id: "w1".into(), pipeline_id: "p1".into(), task: "t".into(),
+            status: "completed".into(), cost_usd: f64::NAN, baseline_usd: 0.0, reference_model: None,
+            linked_issue_key: None, created_at: "2026-11-01T12:00:00Z".into(),
+            finished_at: Some("2026-11-01T12:05:00Z".into()), budget_usd: None, detached: false, plan_wait: None,
+        };
+        let mut payload = crate::sync::build_run_payload(&db, &run, "machine-1");
+        assert_eq!(payload.cost_usd, 0.0);
+        // With a NaN stage beside it, as such a run has, nothing in it is null.
+        payload.workspace_name = Some("ws".into());
+        payload.stages = vec![crate::sync::sync_stage_of(&stage_row(f64::NAN))];
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(!json.contains("null"), "{json}");
+        let back: SyncRun = serde_json::from_str(&json).unwrap();
+        assert!(back.stages[0].includes_unpriced);
+    }
+
+    // ── Pull follow-ups: a large history pulls in full (#1607) ──────────
+
+    #[tokio::test]
+    async fn run_pull_follows_up_to_700_pages() {
+        reset(true, false);
+        let max = crate::sync::MAX_RUN_PULL_PAGES;
+        assert_eq!(max, 700);
+        let pages = |n: usize| -> Vec<(u16, String)> {
+            (0..n)
+                .map(|i| {
+                    let run = run_json_with(serde_json::json!({ "run_id": format!("00000000-0000-4000-8000-{i:012}") }));
+                    let cursor = (i + 1 < n).then(|| format!("cursor-{i}"));
+                    (200, serde_json::json!({ "runs": [run], "next_cursor": cursor }).to_string())
+                })
+                .collect()
+        };
+        let client = reqwest::Client::new();
+        // The largest history the service allows needs about 667 pages.
+        let (base, seen) = scripted(pages(max)).await;
+        test_net::set(Some(base), token());
+        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        assert_eq!((runs.len(), requests(&seen).len()), (max, max));
+
+        let (base, seen) = scripted(pages(max + 1)).await;
+        test_net::set(Some(base), token());
+        let err = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
+        assert!(err.contains("too many pages"), "{err}");
+        assert_eq!(requests(&seen).len(), max);
     }
 }
 

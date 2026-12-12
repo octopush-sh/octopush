@@ -447,6 +447,38 @@ pub mod test_net {
     }
 }
 
+// ─── Figures with no value (#1601) ───────────────────────────────────────────
+//
+// `#[serde(default)]` covers a missing field, not an explicit `null`. The
+// service accepts `null` for a cost or a token count ("no figure"), and
+// serde_json writes a non-finite `f64` as `null`, so a stored run can carry
+// one. Read strictly, that `null` drops the whole run on pull.
+
+/// Read a figure where `null` means "no figure": the type's zero.
+fn null_as_zero<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// With `#[serde(default)]`: a missing field reads `None`, a `null` reads
+/// `Some(None)`, a value reads `Some(Some(v))`.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// A cost as it is sent: `None` when it has no finite value, which goes out
+/// as 0.0 marked unpriced, never as the `null` serde_json would write.
+fn finite_cost(cost: f64) -> Option<f64> {
+    cost.is_finite().then_some(cost)
+}
+
 /// One synced run's metadata. This IS the wire + storage format — the server
 /// stores the JSON blob verbatim, keyed by `run_id`, and the desktop's History
 /// view renders it back. `snake_case` matches the server's `run_id`/`machine_id`
@@ -455,8 +487,11 @@ pub mod test_net {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SyncRun {
     // `run_id` is the primary key — a blob without it is dropped on parse. Every
-    // other field is `#[serde(default)]` so a blob written by a newer build (or a
-    // slightly malformed one) still parses instead of dropping the whole run.
+    // other field is `#[serde(default)]`, so a field a newer build dropped reads
+    // its default. A `null` cost or token count is "no figure" (#1601): the
+    // run's cost reads 0.0 (a stage with a `null` cost reads unpriced, see
+    // [`SyncStage`]) and a token count reads 0, so the run is kept. Any other
+    // wrong type still fails the run, and `pull_runs` skips it.
     pub run_id: String,
     #[serde(default)]
     pub machine_id: String,
@@ -468,11 +503,11 @@ pub struct SyncRun {
     pub task: String,
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub cost_usd: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub input_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub output_tokens: i64,
     #[serde(default)]
     pub created_at: String,
@@ -486,6 +521,7 @@ pub struct SyncRun {
 /// The list-row summary only — the heavy per-stage detail (journals, artifacts,
 /// diffs) travels separately as [`SyncRunDetail`], and only when opted in.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(from = "SyncStageIn")]
 pub struct SyncStage {
     #[serde(default)]
     pub role: String,
@@ -495,13 +531,45 @@ pub struct SyncStage {
     pub status: String,
     #[serde(default)]
     pub cost_usd: f64,
-    /// Only on the summary stage [`cap_run_payload`] folds trailing stages
-    /// into: at least one of them had no cost and a model this Mac can't
-    /// price, so History keeps the run's "+ unpriced" (#978). Sent only when
-    /// true, so every other stage, and every run that isn't cut, goes out
+    /// On the summary stage [`cap_run_payload`] folds trailing stages into:
+    /// at least one of them had no cost and a model this Mac can't price, so
+    /// History keeps the run's "+ unpriced" (#978). Also on a stage whose cost
+    /// had no figure (#1601): [`build_run_payload`] sends a non-finite cost as
+    /// 0.0 with this marker, and a `null` cost reads the same way. Sent only
+    /// when true, so every other stage, and every run that isn't cut, goes out
     /// exactly as before; an older payload reads as false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub includes_unpriced: bool,
+}
+
+/// How a [`SyncStage`] is read: the same fields, with the cost's `null`
+/// told apart from a missing cost. A missing cost reads 0.0, as before; a
+/// `null` one reads 0.0 marked unpriced, never as a free stage.
+#[derive(Deserialize)]
+struct SyncStageIn {
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default, deserialize_with = "present")]
+    cost_usd: Option<Option<f64>>,
+    #[serde(default)]
+    includes_unpriced: bool,
+}
+
+impl From<SyncStageIn> for SyncStage {
+    fn from(s: SyncStageIn) -> Self {
+        let no_figure = matches!(s.cost_usd, Some(None));
+        SyncStage {
+            role: s.role,
+            model: s.model,
+            status: s.status,
+            cost_usd: s.cost_usd.flatten().unwrap_or(0.0),
+            includes_unpriced: s.includes_unpriced || no_figure,
+        }
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -545,7 +613,8 @@ pub struct SyncStageDetail {
     pub model: Option<String>,
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    /// A `null` (no figure, #1601) reads 0.0 rather than failing the detail.
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub cost_usd: f64,
     #[serde(default)]
     pub error: Option<String>,
@@ -645,7 +714,9 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
         role: s.role.clone(),
         model: Some(s.agent_model.clone()),
         status: s.status.clone(),
-        cost_usd: s.cost_usd,
+        // Never `null` on the wire (#1601). The detail has no marker of its
+        // own; the run's stage summary carries it ([`sync_stage_of`]).
+        cost_usd: finite_cost(s.cost_usd).unwrap_or(0.0),
         error: s.error.as_deref().map(|e| cap_str(e, 2_000)),
         artifact,
         journal,
@@ -785,21 +856,28 @@ pub fn build_run_payload(db: &Db, run: &crate::db::RunRow, machine_id: &str) -> 
         workspace_name,
         task: run.task.clone(),
         status: run.status.clone(),
-        cost_usd: run.cost_usd,
+        // A run's cost is the sum of its stages' (`orchestrator`), so a
+        // non-finite total comes from a non-finite stage, which is sent marked
+        // unpriced: History then reads the total as unpriced, never $0.
+        cost_usd: finite_cost(run.cost_usd).unwrap_or(0.0),
         input_tokens,
         output_tokens,
         created_at: run.created_at.clone(),
         finished_at: run.finished_at.clone(),
-        stages: stages
-            .iter()
-            .map(|s| SyncStage {
-                role: s.role.clone(),
-                model: Some(s.agent_model.clone()),
-                status: s.status.clone(),
-                cost_usd: s.cost_usd,
-                includes_unpriced: false,
-            })
-            .collect(),
+        stages: stages.iter().map(sync_stage_of).collect(),
+    }
+}
+
+/// One stage's summary as it is sent. A cost with no finite value goes out as
+/// 0.0 marked `includes_unpriced` (#1601), never as `null`.
+pub(crate) fn sync_stage_of(s: &crate::db::RunStageRow) -> SyncStage {
+    let cost = finite_cost(s.cost_usd);
+    SyncStage {
+        role: s.role.clone(),
+        model: Some(s.agent_model.clone()),
+        status: s.status.clone(),
+        cost_usd: cost.unwrap_or(0.0),
+        includes_unpriced: cost.is_none(),
     }
 }
 
@@ -1001,10 +1079,14 @@ pub async fn push_runs(client: &reqwest::Client, runs: Vec<SyncRun>) -> PushOutc
     outcome
 }
 
-/// Most pages one run pull follows (the service keeps at most 10,000 runs per
-/// account, in pages of 1,000). A pull that would need more is an error, so
-/// the local mirror is kept rather than replaced with a partial set.
-pub(crate) const MAX_RUN_PULL_PAGES: usize = 50;
+/// Most pages one run pull follows. The service keeps at most 10,000 runs per
+/// account, and a page holds at most 1,000 runs and ends before 4,000,000
+/// bytes (octopush-api#44). One run is at most 262,144 bytes, so a page holds
+/// at least 15, and the largest history the service allows needs about 667
+/// pages. A pull that would need more is an error, so the local mirror is
+/// kept rather than replaced with a partial set; a repeated cursor stops the
+/// pull long before this.
+pub(crate) const MAX_RUN_PULL_PAGES: usize = 700;
 
 /// GET the signed-in user's **whole** run history from the sync API, following
 /// `next_cursor` through every page (octopush-api#27). The first request has no
@@ -1289,24 +1371,27 @@ pub async fn push_library_items(
     outcome
 }
 
-/// What one library pull returned.
+/// What one library pull returned: every page of it, applied as one merge.
 #[derive(Clone, Debug, Default)]
 pub struct LibraryPull {
-    /// The items (and tombstones) to apply by per-item LWW. After an
-    /// incremental pull these are only what changed: an item missing here is
-    /// **unchanged**, never deleted.
+    /// The items (and tombstones) of every page, in the service's order, to
+    /// apply by per-item LWW in **one** merge (`apply_pulled_library` applies
+    /// role tombstones last, so a role that a pipeline on a later page still
+    /// uses survives). After an incremental pull these are only what changed:
+    /// an item missing here is **unchanged**, never deleted.
     pub items: Vec<SyncLibraryItem>,
-    /// The service's `next_since` (the `since` for the next pull), when it sent
-    /// a usable one. An older service sends none.
+    /// The last page's `next_since` (the `since` for the next pull), when it
+    /// sent a usable one. With octopush-api#46 a page with a `next_cursor`
+    /// answers `next_since: null` and the last page carries the pull's value;
+    /// an older service sends one on every page, or none at all.
     pub next_since: Option<String>,
-    /// Whether the request that answered carried `?since=`.
+    /// Whether the requests carried `?since=`.
     pub incremental: bool,
     /// The account (`syncOwner`) the opt-in belonged to when the pull began.
     /// `next_since` is stored only while it still does, so a pull racing an
     /// account switch never stores one account's value under another.
     pub owner: Option<String>,
-    /// How many items the service sent, readable or not. At
-    /// [`LIBRARY_PULL_MAX_ITEMS`] the answer may have been cut short.
+    /// How many items the service sent over all pages, readable or not.
     pub received: usize,
     /// Items the service sent that this build couldn't read: not an envelope,
     /// or an envelope of a kind it doesn't know ([`LIBRARY_KINDS`]).
@@ -1332,10 +1417,13 @@ pub fn read_library_items(raw: Vec<serde_json::Value>) -> (Vec<SyncLibraryItem>,
     (items, unreadable)
 }
 
-/// The service answers at most this many library items per GET (`LIMIT 2000`,
-/// no paging yet). A pull that reaches it may be missing changes, so its
-/// `next_since` is not kept: the next pull is a full one.
-pub const LIBRARY_PULL_MAX_ITEMS: usize = 2_000;
+/// Most pages one library pull follows. A page holds at most 2,000 items and,
+/// with octopush-api#46, ends before 4,000,000 bytes; one item is at most 64,000
+/// bytes, so a page holds at least 62, and the service's quota of 1,000 items
+/// per account needs at most 17 pages. This leaves room for a larger quota. A
+/// pull that would need more is an error, like any failed page: nothing is
+/// applied and the stored `next_since` is kept.
+pub(crate) const MAX_LIBRARY_PULL_PAGES: usize = 100;
 
 /// Tombstones older than this are pruned server-side, so a stored `since`
 /// older than this could miss a deletion: such a pull is a full one.
@@ -1408,11 +1496,13 @@ pub mod library_since {
 
 /// Should this pull's `next_since` be kept? Only when nothing could have been
 /// missed: every item was read (`unreadable`) and applied (`skipped`: items
-/// the caller couldn't apply for a parse or DB error), the answer wasn't at the
-/// service's item cap, and the service sent one. Otherwise the next pull must
-/// be a full one, so a skipped item comes back once this build can apply it.
+/// the caller couldn't apply for a parse or DB error), and the last page sent
+/// one. Otherwise the next pull must be a full one, so a skipped item comes
+/// back once this build can apply it. A cut answer can't reach here: a pull
+/// ends only on a page whose `next_cursor` is null ([`pull_library`]), however
+/// many items that page holds, and fails otherwise.
 pub fn library_since_to_keep(pull: &LibraryPull, skipped: usize) -> Option<&str> {
-    if skipped > 0 || pull.unreadable > 0 || pull.received >= LIBRARY_PULL_MAX_ITEMS {
+    if skipped > 0 || pull.unreadable > 0 {
         return None;
     }
     pull.next_since.as_deref()
@@ -1433,16 +1523,28 @@ pub fn commit_library_pull(pull: &LibraryPull, skipped: usize) {
     }
 }
 
-/// GET the user's library (items + tombstones). With a usable stored
-/// `next_since` it sends `?since=` and gets only what changed since; with none
-/// (first pull, sign-in, account switch), one older than 90 days, or after the
-/// service answers `400 {"error":"bad_since"}` (the stored value is dropped
-/// and the pull retried once without it) it is a full pull. An older service
-/// that ignores `since` answers the whole library, which applies the same way.
+/// GET the user's library (items + tombstones), **every page of it**. With a
+/// usable stored `next_since` it sends `?since=` and gets only what changed
+/// since; with none (first pull, sign-in, account switch), one older than 90
+/// days, or after the service answers the first page with
+/// `400 {"error":"bad_since"}` (the stored value is dropped and the pull
+/// retried once without it) it is a full pull. An older service that ignores
+/// `since` answers the whole library, which applies the same way.
+///
+/// **Paging (octopush-api#39, #46):** the first request sends no `cursor`;
+/// each further one sends the same `since` and the previous page's
+/// `next_cursor`, until a page's `next_cursor` is null. The items of every page
+/// are returned together, for one merge. Any failed or unreadable page, a
+/// repeated cursor, more than [`MAX_LIBRARY_PULL_PAGES`] pages or the toggle
+/// going off mid-pull fails the whole pull (`Err`): nothing is applied and the
+/// stored `next_since` is kept. Only the last page's `next_since` is returned
+/// ([`LibraryPull::next_since`]). An older service that sends no cursor is one
+/// page.
+///
 /// Lenient: an item this build can't parse, or of a kind it doesn't know, is
-/// skipped and counted as unreadable ([`read_library_items`]), never fatal. Storing
-/// the answer's `next_since` is the caller's step ([`commit_library_pull`]),
-/// after the items are applied.
+/// skipped and counted as unreadable ([`read_library_items`]), never fatal.
+/// Storing the answer's `next_since` is the caller's step
+/// ([`commit_library_pull`]), after the items are applied.
 pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
     if !opted_in(SyncKind::Library) {
         return Err(sync_off_error(SyncKind::Library));
@@ -1459,17 +1561,42 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
         library_since::store(None); // too old or unreadable: start over
     }
 
+    #[derive(Deserialize)]
+    struct PullResp {
+        #[serde(default)]
+        items: Vec<serde_json::Value>,
+        #[serde(default)]
+        next_since: Option<serde_json::Value>,
+        #[serde(default)]
+        next_cursor: Option<String>,
+    }
+    let mut raw: Vec<serde_json::Value> = Vec::new();
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
     loop {
+        // Turning sync off mid-pull stops it, and nothing is applied.
+        if !opted_in(SyncKind::Library) {
+            return Err(sync_off_error(SyncKind::Library));
+        }
+        if pages >= MAX_LIBRARY_PULL_PAGES {
+            return Err(AppError::Other("library sync pull failed: too many pages".into()));
+        }
         let mut req = client.get(&url).bearer_auth(&token);
         if let Some(s) = since.as_deref() {
-            req = req.query(&[("since", s)]);
+            req = req.query(&[("since", s)]); // the same `since` on every page
+        }
+        if let Some(c) = cursor.as_deref() {
+            req = req.query(&[("cursor", c)]);
         }
         let resp = req
             .send()
             .await
             .map_err(|e| AppError::Other(format!("library sync pull failed: {}", crate::tls::describe_request_error(&e))))?;
         let status = resp.status();
-        if status == reqwest::StatusCode::BAD_REQUEST && since.is_some() {
+        // Only the first page is retried for its `since`: a later page sends
+        // the `since` the first one accepted.
+        if status == reqwest::StatusCode::BAD_REQUEST && since.is_some() && cursor.is_none() {
             let body = resp.text().await.unwrap_or_default();
             let bad_since = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
@@ -1485,30 +1612,39 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
         if !status.is_success() {
             return Err(AppError::Other(format!("library sync pull failed: HTTP {status}")));
         }
-        #[derive(Deserialize)]
-        struct PullResp {
-            #[serde(default)]
-            items: Vec<serde_json::Value>,
-            #[serde(default)]
-            next_since: Option<serde_json::Value>,
-        }
         let parsed: PullResp = resp
             .json()
             .await
             .map_err(|e| AppError::Other(format!("library sync decode failed: {e}")))?;
-        let next_since = parsed
-            .next_since
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|s| library_since_usable(s, chrono::Utc::now()));
-        let received = parsed.items.len();
-        let (items, unreadable) = read_library_items(parsed.items);
-        return Ok(LibraryPull {
-            unreadable,
-            received,
-            items,
-            next_since,
-            incremental: since.is_some(),
-            owner,
-        });
+        pages += 1;
+        raw.extend(parsed.items);
+        match parsed.next_cursor.filter(|c| !c.is_empty()) {
+            Some(next) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(AppError::Other(
+                        "library sync pull failed: the service repeated a page".into(),
+                    ));
+                }
+                cursor = Some(next);
+            }
+            None => {
+                // The last page: its `next_since` is the pull's (with
+                // octopush-api#46 a page with a cursor sends `null`).
+                let next_since = parsed
+                    .next_since
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .filter(|s| library_since_usable(s, chrono::Utc::now()));
+                let received = raw.len();
+                let (items, unreadable) = read_library_items(raw);
+                return Ok(LibraryPull {
+                    unreadable,
+                    received,
+                    items,
+                    next_since,
+                    incremental: since.is_some(),
+                    owner,
+                });
+            }
+        }
     }
 }
