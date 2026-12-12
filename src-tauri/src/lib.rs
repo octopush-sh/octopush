@@ -290,6 +290,7 @@ pub fn run() {
             commands::project_collisions,
             commands::workspace_diff_size,
             commands::workspace_ports,
+            commands::workspace_listeners,
             commands::get_git_diff,
             commands::get_committed_diff,
             // Chat
