@@ -724,8 +724,11 @@ export function SessionTabs({ workspaceId, onOpenSwitcher, onOpenBeside }: Props
     // picker's own row as that place would leave focus on <body> once it closes.
     if (placingIdRef.current === pickRequest) return;
     openPickerAtTab(pickRequest);
+    // Nor a row of a menu open meanwhile (another session's picker, a
+    // session menu): it closes with this one. Then the tab is the way back.
     const active = document.activeElement;
-    pickerReturnRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+    pickerReturnRef.current =
+      active instanceof HTMLElement && active !== document.body && !active.closest('[role="menu"]') ? active : null;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- answers the request alone
   }, [pickRequest, workspaceId]);
 

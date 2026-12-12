@@ -51,6 +51,7 @@ import { TerminalHost } from "./components/TerminalHost";
 import { RunCard } from "./components/run/RunCard";
 import { RunEmptyState } from "./components/run/RunEmptyState";
 import { SessionSwitcher } from "./components/run/SessionSwitcher";
+import { openBesideShortcut } from "./components/run/openBeside";
 import { ConversationSwitcher } from "./components/chat/ConversationSwitcher";
 import { focusOldestCard } from "./components/chat/ApprovalCard";
 import { ReviewTail } from "./components/ReviewTail";
@@ -1348,19 +1349,8 @@ function App() {
       },
       // A card never takes the focus by itself; this is the user asking.
       focusApproval: () => !!activeWorkspaceId && !isModalOpen() && focusOldestCard(),
-      // Open beside: the pairing switcher while a session is off screen,
-      // else an empty seat. Never under another dialog. While a session is
-      // shown on its own, it is that session that goes beside: in the grid,
-      // or (four panes full) through the Show in pane picker.
-      openBeside: () => {
-        if (!activeWorkspaceId || isModalOpen()) return false;
-        const store = useTerminalsStore.getState();
-        if (store.openSoloBeside(activeWorkspaceId)) return true;
-        const action = store.besideAction(activeWorkspaceId);
-        if (action === "pair") setSessionSwitcher("pair");
-        else if (action === "seat") store.openBeside(activeWorkspaceId, null);
-        return action !== null;
-      },
+      // Open beside (components/run/openBeside.ts).
+      openBeside: () => openBesideShortcut(activeWorkspaceId, () => setSessionSwitcher("pair")),
       // Talk's seat: open or close it (terminalsStore.toggleTalkSeat);
       // an empty seat opens with the pairing switcher.
       toggleTalkSeat: () => {

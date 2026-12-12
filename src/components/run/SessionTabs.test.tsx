@@ -780,6 +780,47 @@ describe("SessionTabs — where each session lives (the slot glyph)", () => {
     terminal.remove();
   });
 
+  it("gives the keyboard to the tab when ⌘D comes while nothing has focus", () => {
+    for (const how of ["escape", "pick"] as const) {
+      seed(many(5), ["s1", "s2", "s3", "s4"], 0);
+      act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+      const { unmount } = renderTabs();
+      (document.activeElement as HTMLElement | null)?.blur();
+      expect(document.activeElement).toBe(document.body);
+      act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+      if (how === "escape") fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+      else fireEvent.click(screen.getByTestId("pane-picker-slot-1"));
+      expect(screen.queryByRole("menu")).toBeNull();
+      // Never <body>: the session's tab has the keyboard.
+      expect(document.activeElement).toBe(tab("s5"));
+      unmount();
+    }
+  });
+
+  it("gives the keyboard to the tab when ⌘D comes while another menu of the strip has it", () => {
+    for (const other of ["picker", "session menu"] as const) {
+      seed(many(6), ["s1", "s2", "s3", "s4"], 0);
+      act(() => useTerminalsStore.getState().setActive(WS, "s5"));
+      const { unmount } = renderTabs();
+      if (other === "picker") {
+        // ⌥-click on another session off the grid: its own Show in pane.
+        fireEvent.click(tab("s6"), { altKey: true });
+        expect(screen.getByRole("menu", { name: "Show in pane" })).toBeInTheDocument();
+      } else {
+        fireEvent.click(chevron("s1"));
+      }
+      expect(screen.getByRole("menu").contains(document.activeElement)).toBe(true);
+      act(() => void useTerminalsStore.getState().openSoloBeside(WS));
+      expect(screen.getAllByRole("menu")).toHaveLength(1);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(run().solo).toBe("s5");
+      // Not the other menu's row, which closed with it.
+      expect(document.activeElement).toBe(tab("s5"));
+      unmount();
+    }
+  });
+
   it("falls back to the tab when the keyboard's old place went while the picker was open", () => {
     seed(many(5), ["s1", "s2", "s3", "s4"], 0);
     act(() => useTerminalsStore.getState().setActive(WS, "s5"));
