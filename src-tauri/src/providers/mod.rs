@@ -72,6 +72,9 @@ pub struct LlmRequest {
     pub tools: Vec<LlmTool>,
     /// Force the model to call this named tool (guaranteed-shape structured
     /// output — the schema-call primitive). `None` leaves tool use optional.
+    /// Name only a result-extraction tool, never one that acts: on models
+    /// that reject forced tool use the Anthropic provider sends that tool's
+    /// schema as structured outputs instead, and the JSON comes back as text.
     pub tool_choice: Option<String>,
     /// How hard the model should think for this request. `None` ⇒ no thinking
     /// params (the provider omits them). The provider maps it per the
