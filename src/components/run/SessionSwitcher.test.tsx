@@ -137,6 +137,23 @@ describe("SessionSwitcher — pairing", () => {
     expect(screen.queryByTestId("session-switcher-replaces")).toBeNull();
   });
 
+  it("lists loose sessions first, and a pick from another grid moves it out of that grid (#1576)", () => {
+    const onClose = vi.fn();
+    seed(FIVE);
+    show(["a", "b"]);
+    useTerminalsStore.getState().startGrid(WS, "d");
+    render(<SessionSwitcher workspaceId={WS} onClose={onClose} pairing />);
+
+    const rows = screen.getAllByRole("option").filter((r) => r.dataset.testid?.startsWith("session-switcher-row-"));
+    expect(rows.map((r) => r.dataset.testid?.replace("session-switcher-row-", ""))).toEqual(["c", "e", "a", "b"]);
+    // Rows keep their tab number: grid 1's tabs come first.
+    expect(screen.getByTestId("session-switcher-row-a").textContent).toContain("1");
+
+    fireEvent.click(screen.getByTestId("session-switcher-row-b"));
+    expect(slots()).toEqual(["d", "b"]);
+    expect(useTerminalLayoutStore.getState().getRun(WS).parked?.map((g) => g.slots)).toEqual([["a"]]);
+  });
+
   it("puts the pick in a new pane beside, then closes", () => {
     const onClose = vi.fn();
     seed([{ id: "a", label: "main" }, { id: "b", label: "dev" }]);

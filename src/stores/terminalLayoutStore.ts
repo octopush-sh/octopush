@@ -14,7 +14,8 @@ const RATIO_MAX = 0.8;
 
 export type Orientation = "auto" | "side" | "stacked";
 
-export interface RunLayout {
+/** One grid: up to four panes, as the user composed them. */
+export interface Grid {
   /** Reading order. `null` is an empty seat (or, alone, no session yet). */
   slots: (string | null)[];
   orientation: Orientation;
@@ -23,11 +24,28 @@ export interface RunLayout {
   ratios: number[];
   /** Index of the focused slot. */
   focused: number;
+}
+
+/**
+ * Run's view of a workspace (#1576): the grid shown last, which every
+ * reducer below changes, and the workspace's other grids, which only showing
+ * one of them (`show`), starting one (`startGrid`) or taking a session out of
+ * one (a move, a close) ever changes. A session sits in at most one grid.
+ */
+export interface RunLayout extends Grid {
   /** A session shown on its own, outside the grid (`show`): the slots stay
    *  exactly as the user composed them, to come back to. Transient view
    *  state, never persisted, so a relaunch restores the grid. Absent while
-   *  the grid is on screen. Never a session of `slots`. */
+   *  the grid is on screen. Never a session of any grid. */
   solo?: string;
+  /** The grid on screen stays a grid at one pane: it was started on purpose
+   *  (*Start a new grid*) or shown again from `parked`. Without it, one pane
+   *  is just the view, as it always was: a click on a loose session's tab
+   *  shows that session in it. Gone once the grid holds no session. */
+  kept?: true;
+  /** The workspace's other grids, the one shown most recently first. Each
+   *  holds a session; one that loses its last is gone. */
+  parked?: Grid[];
 }
 
 export const EMPTY_RUN_LAYOUT: RunLayout = {
@@ -78,10 +96,111 @@ export function settleSolo(layout: RunLayout): RunLayout {
   return layout;
 }
 
-/** A layout with `slots`, keeping the dividers when the count didn't change. */
+/** A layout with `slots`, keeping the dividers when the count didn't change.
+ *  A grid left with no session stops being one (`kept` goes). */
 function withSlots(layout: RunLayout, slots: (string | null)[], focused: number): RunLayout {
   const ratios = slots.length === layout.slots.length ? layout.ratios : evenRatios(slots.length);
-  return settleSolo({ ...layout, slots, ratios, focused: clampIndex(focused, slots.length) });
+  const next: RunLayout = { ...layout, slots, ratios, focused: clampIndex(focused, slots.length) };
+  if (!holdsSession(slots)) delete next.kept;
+  return settleGrids(settleSolo(next));
+}
+
+// ─── Several grids ────────────────────────────────────────────────
+
+const holdsSession = (slots: readonly (string | null)[]) => slots.some((s) => s !== null);
+
+/** The grid alone, without the view state around it. */
+function gridOf(layout: Grid): Grid {
+  return { slots: layout.slots, orientation: layout.orientation, ratios: layout.ratios, focused: layout.focused };
+}
+
+/** Whether the layout on screen is a grid: two or more panes, or one kept on
+ *  purpose (`kept`), holding a session. One pane otherwise is just the view. */
+export function isGrid(layout: RunLayout): boolean {
+  return holdsSession(layout.slots) && (layout.slots.length > 1 || layout.kept === true);
+}
+
+/** The other grid holding `id`, or -1. */
+export function parkedIndex(layout: RunLayout, id: string): number {
+  return layout.parked?.findIndex((g) => g.slots.includes(id)) ?? -1;
+}
+
+/** Whether `id` sits in a grid, shown or not. A session that is in none is
+ *  loose: a click on its tab shows it on its own. */
+export function inGrid(layout: RunLayout, id: string): boolean {
+  return (isGrid(layout) && layout.slots.includes(id)) || parkedIndex(layout, id) !== -1;
+}
+
+/** Every grid of the workspace, the one on screen first, as `{ grid, shown }`. */
+export function gridsOf(layout: RunLayout): { grid: Grid; shown: boolean }[] {
+  const others = (layout.parked ?? []).map((grid) => ({ grid, shown: false }));
+  return isGrid(layout) ? [{ grid: gridOf(layout), shown: true }, ...others] : others;
+}
+
+/** The grids to keep once the grid on screen gives way to another: it goes
+ *  first among them when it is a grid; one pane that was only the view goes. */
+function parkShown(layout: RunLayout): Grid[] {
+  const parked = layout.parked ?? [];
+  return isGrid(layout) ? [gridOf(layout), ...parked] : parked;
+}
+
+/** A layout with `parked` as its other grids (absent when there are none). */
+function withParked(layout: RunLayout, parked: Grid[]): RunLayout {
+  const { parked: _old, ...rest } = layout;
+  return parked.length > 0 ? { ...rest, parked } : rest;
+}
+
+/**
+ * Keeps the grids apart after the grid on screen changed: a session placed in
+ * it leaves the other grid it sat in, which closes the gap as `leave` does,
+ * and a grid left with no session is gone. When the grid on screen holds no
+ * session any more and nothing is shown on its own, the grid shown before it
+ * comes back. Pure.
+ */
+export function settleGrids(layout: RunLayout): RunLayout {
+  const parked = layout.parked;
+  if (parked === undefined) return layout;
+  const taken = new Set(layout.slots.filter((s): s is string => s !== null));
+  let changed = false;
+  const kept: Grid[] = [];
+  for (const g of parked) {
+    let next: Grid = g;
+    for (let i = next.slots.length - 1; i >= 0; i--) {
+      const id = next.slots[i];
+      if (id !== null && taken.has(id)) next = gridOf(leave(next, i));
+    }
+    if (next !== g) changed = true;
+    if (holdsSession(next.slots)) kept.push(next);
+    else changed = true;
+  }
+  const out = changed ? withParked(layout, kept) : layout;
+  if (!holdsSession(out.slots) && out.solo === undefined && kept.length > 0) {
+    return { ...withParked(out, kept.slice(1)), ...kept[0], kept: true };
+  }
+  return out;
+}
+
+/** Show the other grid `index` exactly as it was composed, focused on `slot`
+ *  (else where it was). The grid on screen joins the others, unchanged. */
+function showParked(layout: RunLayout, index: number, slot?: number): RunLayout {
+  const parked = layout.parked ?? [];
+  const target = parked[index];
+  if (!target) return layout;
+  // `parkShown` reads the grid alone: a solo view over it ends here.
+  const rest = parkShown({ ...layout, parked: parked.filter((_, i) => i !== index) });
+  const focused = slot === undefined ? target.focused : clampIndex(slot, target.slots.length);
+  return withParked({ ...target, focused, kept: true }, rest);
+}
+
+/**
+ * *Start a new grid* with `id`: a one-pane grid of that session, shown and
+ * kept. The grid on screen joins the others, unchanged; a session that sat
+ * in another grid leaves it (`settleGrids`).
+ */
+export function startGrid(layout: RunLayout, id: string): RunLayout {
+  if (isGrid(layout) && layout.slots.length === 1 && layout.slots[0] === id) return backToGrid(layout);
+  const parked = parkShown(backToGrid(layout));
+  return settleGrids(withParked({ slots: [id], orientation: "auto", ratios: [], focused: 0, kept: true }, parked));
 }
 
 function clampIndex(i: number, length: number): number {
@@ -123,9 +242,11 @@ export function assign(layout: RunLayout, slot: number, id: string | null): RunL
  *
  *  - a session in the grid: its pane takes the focus (and the grid comes
  *    back if another session was shown on its own);
- *  - while a session is shown on its own, another one off the grid takes
- *    its place there;
- *  - with one pane, it shows in that pane, as it always did;
+ *  - a session in another grid: that grid is shown as it was composed,
+ *    focused on its pane, and the grid on screen joins the others unchanged;
+ *  - while a session is shown on its own, another loose one takes its place;
+ *  - with one pane that is only the view (not `kept`), it shows in that
+ *    pane, as it always did;
  *  - with the focus on an empty seat, it takes the seat: nothing is replaced;
  *  - otherwise it is shown on its own, over the grid, which keeps its slots,
  *    dividers and focus to come back to (`backToGrid`).
@@ -134,8 +255,12 @@ export function show(layout: RunLayout, id: string | null): RunLayout {
   if (id === null) return assign(layout, layout.focused, null);
   const at = layout.slots.indexOf(id);
   if (at !== -1) return focus(layout, at);
+  const other = parkedIndex(layout, id);
+  if (other !== -1) return showParked(layout, other, layout.parked![other].slots.indexOf(id));
   if (layout.solo !== undefined) return layout.solo === id ? layout : { ...layout, solo: id };
-  if (layout.slots.length === 1 || layout.slots[layout.focused] === null) return assign(layout, layout.focused, id);
+  if ((layout.slots.length === 1 && !layout.kept) || layout.slots[layout.focused] === null) {
+    return assign(layout, layout.focused, id);
+  }
   return { ...layout, solo: id };
 }
 
@@ -147,7 +272,7 @@ export function show(layout: RunLayout, id: string | null): RunLayout {
  */
 export function step(layout: RunLayout, id: string): RunLayout {
   const seat = layout.slots.length > 1 && layout.slots[layout.focused] === null;
-  if (!seat || layout.slots.includes(id)) return show(layout, id);
+  if (!seat || layout.slots.includes(id) || parkedIndex(layout, id) !== -1) return show(layout, id);
   return layout.solo === id ? layout : { ...layout, solo: id };
 }
 
@@ -279,7 +404,8 @@ export function maxPaneCount(sessionCount: number, max = MAX_SLOTS): number {
 /**
  * Lay Run out in `count` panes. More panes: an empty seat and then each new
  * pane take the next session of `order` (session order) that is not on
- * screen; when none is left, one empty seat is added and the layout stops
+ * screen and in no other grid (those grids stay as composed); when none is
+ * left, one empty seat is added and the layout stops
  * there (a layout holds at most one). Fewer panes: an empty seat goes first,
  * then the trailing panes, sparing the focused session so the pane the user
  * is typing in is never the one that leaves. Leaving never closes a session,
@@ -309,7 +435,7 @@ export function setPaneCount(
   }
 
   const slots = layout.slots.slice();
-  const hidden = order.filter((id) => !slots.includes(id));
+  const hidden = order.filter((id) => !slots.includes(id) && parkedIndex(layout, id) === -1);
   const seat = slots.indexOf(null);
   // A lone empty pane (no session yet) is not a seat to keep empty.
   if (seat !== -1 && hidden.length > 0) slots[seat] = hidden.shift()!;
@@ -458,15 +584,58 @@ export function paneGrid(
   };
 }
 
-/** Drop every slot whose session no longer exists, exactly as leaving it,
- *  and a solo view whose session went. */
+/** Drop every slot whose session no longer exists, exactly as leaving it, in
+ *  every grid (one left with no session is gone), and a solo view whose
+ *  session went. */
 export function prune(layout: RunLayout, exists: (id: string) => boolean): RunLayout {
   let next = layout.solo !== undefined && !exists(layout.solo) ? backToGrid(layout) : layout;
+  if (next.parked?.some((g) => g.slots.some((id) => id !== null && !exists(id)))) {
+    const parked = next.parked
+      .map((g) => gridOf(prune(g, exists)))
+      .filter((g) => holdsSession(g.slots));
+    next = withParked(next, parked);
+  }
   for (let i = next.slots.length - 1; i >= 0; i--) {
     const id = next.slots[i];
     if (id !== null && !exists(id)) next = leave(next, i);
   }
-  return next;
+  return settleGrids(next);
+}
+
+/**
+ * The session tabs in groups: each grid's sessions together, in the grid's
+ * reading order, where its first session stands in `ids` (session order);
+ * the loose sessions between them, each run of them one group. Every id of
+ * `ids` appears once. Pure.
+ */
+export function tabGroups(
+  ids: readonly string[],
+  layout: RunLayout | undefined,
+): { grid: boolean; ids: string[] }[] {
+  const grids = layout ? gridsOf(layout).map((g) => g.grid.slots) : [];
+  const known = new Set(ids);
+  const placed = new Set<string>();
+  const groups: { grid: boolean; ids: string[] }[] = [];
+  for (const id of ids) {
+    if (placed.has(id)) continue;
+    const slots = grids.find((s) => s.includes(id));
+    if (slots) {
+      const members = slots.filter((s): s is string => s !== null && known.has(s));
+      members.forEach((s) => placed.add(s));
+      groups.push({ grid: true, ids: members });
+      continue;
+    }
+    placed.add(id);
+    const last = groups[groups.length - 1];
+    if (last && !last.grid) last.ids.push(id);
+    else groups.push({ grid: false, ids: [id] });
+  }
+  return groups;
+}
+
+/** The session tabs' order (`tabGroups`, flat): what ⌘⌥N and ⌘⌥←/→ follow. */
+export function tabOrder(ids: readonly string[], layout: RunLayout | undefined): string[] {
+  return tabGroups(ids, layout).flatMap((g) => g.ids);
 }
 
 /** `id` first, then the rest of `mru` without it. */
@@ -524,9 +693,32 @@ interface Persisted {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** A stored Run layout, or null when it isn't one (a session twice, a bad
- *  count): a layout that breaks the one-pane-per-session rule is dropped. */
+/**
+ * A stored Run layout, or null when it isn't one (a session twice, a bad
+ * count): a layout that breaks the one-pane-per-session rule is dropped. The
+ * other grids (`parked`, #1576) were added beside the fields of the one grid
+ * a workspace had before, so a value stored before them reads as that one
+ * grid, unchanged. Another grid that is malformed, holds no session or
+ * repeats a session of a grid before it is dropped alone.
+ */
 function readRun(v: unknown): RunLayout | null {
+  const grid = readGrid(v);
+  if (!grid || !isRecord(v)) return null;
+  const out: RunLayout = v.kept === true && holdsSession(grid.slots) ? { ...grid, kept: true } : grid;
+  if (!Array.isArray(v.parked)) return out;
+  const seen = new Set(grid.slots.filter((s) => s !== null));
+  const parked: Grid[] = [];
+  for (const raw of v.parked as unknown[]) {
+    const g = readGrid(raw);
+    const ids = g?.slots.filter((s): s is string => s !== null) ?? [];
+    if (!g || ids.length === 0 || ids.some((id) => seen.has(id))) continue;
+    ids.forEach((id) => seen.add(id));
+    parked.push(g);
+  }
+  return withParked(out, parked);
+}
+
+function readGrid(v: unknown): Grid | null {
   if (!isRecord(v) || !Array.isArray(v.slots)) return null;
   const slots = v.slots as unknown[];
   if (slots.length < 1 || slots.length > MAX_SLOTS) return null;
@@ -536,13 +728,13 @@ function readRun(v: unknown): RunLayout | null {
   if (new Set(ids).size !== ids.length || slots.length - ids.length > 1) return null;
   const orientation: Orientation =
     v.orientation === "side" || v.orientation === "stacked" ? v.orientation : "auto";
-  const base: RunLayout = {
+  const base: Grid = {
     slots: slots as (string | null)[],
     orientation,
     ratios: evenRatios(slots.length),
     focused: clampIndex(Number.isInteger(v.focused) ? (v.focused as number) : 0, slots.length),
   };
-  return Array.isArray(v.ratios) ? setRatios(base, v.ratios as number[]) : base;
+  return Array.isArray(v.ratios) ? gridOf(setRatios(base, v.ratios as number[])) : base;
 }
 
 function readTalk(v: unknown): TalkSeat | null {
