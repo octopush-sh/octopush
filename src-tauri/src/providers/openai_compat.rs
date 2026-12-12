@@ -13,8 +13,9 @@
 //! `uses_responses_api`.
 
 use super::{
-    Effort, LlmContent, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmRole,
-    LlmStopReason, LlmToolUse, StreamEvent,
+    structured_output_schema, structured_result_tool, Effort, LlmContent, LlmMessage,
+    LlmProvider, LlmRequest, LlmResponse, LlmRole, LlmStopReason, LlmTool, LlmToolUse,
+    StreamEvent,
 };
 use crate::error::{AppError, AppResult};
 use async_trait::async_trait;
@@ -302,6 +303,11 @@ fn openai_supports_reasoning(model_id: &str) -> bool {
         || id.contains("gpt-6")
 }
 
+/// The request's tools, less the one sent as the response format.
+fn without<'a>(tools: &'a [LlmTool], structured: Option<&'a LlmTool>) -> impl Iterator<Item = &'a LlmTool> {
+    tools.iter().filter(move |t| structured.is_none_or(|s| s.name != t.name))
+}
+
 pub fn build_request(req: &LlmRequest) -> Value {
     // OpenAI puts system prompt as the first message with role="system" rather
     // than a top-level field.
@@ -316,8 +322,14 @@ pub fn build_request(req: &LlmRequest) -> Value {
         messages.extend(message_to_openai(m));
     }
 
+    // A forced tool on a Claude model that rejects forced tool use, reached
+    // through a gateway: the gateway would turn the forced function into the
+    // Anthropic `tool_choice` the model answers with a 400, so the schema goes
+    // as `response_format` instead (`structured_result_tool`).
+    let structured = structured_result_tool(req);
+
     // OpenAI tools use a different wrapper shape.
-    let tools: Vec<Value> = req.tools.iter().map(|t| json!({
+    let tools: Vec<Value> = without(&req.tools, structured).map(|t| json!({
         "type": "function",
         "function": {
             "name": t.name,
@@ -345,7 +357,16 @@ pub fn build_request(req: &LlmRequest) -> Value {
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    if let Some(name) = &req.tool_choice {
+    if let Some(tool) = structured {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": tool.name,
+                "schema": structured_output_schema(&tool.input_schema),
+                "strict": true,
+            },
+        });
+    } else if let Some(name) = &req.tool_choice {
         body["tool_choice"] = json!({ "type": "function", "function": { "name": name } });
     }
     // Reasoning effort → OpenAI's `reasoning_effort`, but ONLY on models that
@@ -392,7 +413,10 @@ pub fn build_responses_request(req: &LlmRequest, provider: &str, api_base: &str)
     // normalize the schema into strict mode, while Chat Completions (and every
     // other provider here) is non-strict by default (function-calling guide,
     // "Strict mode"). Our tool schemas aren't written for strict mode.
-    let tools: Vec<Value> = req.tools.iter().map(|t| json!({
+    // A forced result tool on a model that rejects forcing goes as
+    // `text.format` instead, as on Chat Completions (`build_request`).
+    let structured = structured_result_tool(req);
+    let tools: Vec<Value> = without(&req.tools, structured).map(|t| json!({
         "type": "function",
         "name": t.name,
         "description": t.description,
@@ -411,7 +435,16 @@ pub fn build_responses_request(req: &LlmRequest, provider: &str, api_base: &str)
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    if let Some(name) = &req.tool_choice {
+    if let Some(tool) = structured {
+        body["text"] = json!({
+            "format": {
+                "type": "json_schema",
+                "name": tool.name,
+                "schema": structured_output_schema(&tool.input_schema),
+                "strict": true,
+            },
+        });
+    } else if let Some(name) = &req.tool_choice {
         body["tool_choice"] = json!({ "type": "function", "name": name });
     }
     let effort = match req.effort {

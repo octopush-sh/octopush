@@ -73,12 +73,17 @@ pub struct LlmRequest {
     /// Force the model to call this named tool (guaranteed-shape structured
     /// output — the schema-call primitive). `None` leaves tool use optional.
     /// Name only a result-extraction tool, never one that acts: on models
-    /// that reject forced tool use the Anthropic provider sends that tool's
-    /// schema as structured outputs instead, and the JSON comes back as text.
+    /// that reject forced tool use (`rejects_forced_tool`) both providers send
+    /// that tool's schema as the response format instead (Anthropic's
+    /// structured outputs, an OpenAI-compatible endpoint's `json_schema`), and
+    /// the JSON comes back as text.
     pub tool_choice: Option<String>,
     /// How hard the model should think for this request. `None` ⇒ no thinking
-    /// params (the provider omits them). The provider maps it per the
-    /// model-capability matrix (see `anthropic::thinking_json`).
+    /// params (the provider omits them), with one exception: when the
+    /// Anthropic provider moves a forced tool to structured outputs, `None`
+    /// sends `output_config.effort: "low"`, since those models think by
+    /// default and the forced call it replaces didn't. The provider maps it
+    /// per the model-capability matrix (see `anthropic::thinking_json`).
     pub effort: Option<Effort>,
     /// Whether to mark stable prefixes (tools, system, conversation head) with
     /// Anthropic prompt-cache breakpoints. Set `true` only for **repeated-prefix**
@@ -201,6 +206,81 @@ pub struct LlmTool {
     pub description: String,
     /// JSON schema for the tool input.
     pub input_schema: serde_json::Value,
+}
+
+/// Whether a model rejects forced tool use: a `tool_choice` of `any` or a
+/// named tool is a 400 ("tool_choice: type \"tool\" and \"any\" are not
+/// supported for this model.") on Opus 5.5, Sonnet 5.5, Fable 5.1/5.2 and
+/// Mythos 5.1/5.2 (Claude's "Define tools" page, forcing tool use). Opus 5,
+/// Sonnet 5, Haiku 5.5, Fable 5 and Mythos 5 still accept it. On these models
+/// a forced call that only exists to get JSON back moves to structured
+/// outputs, on the Anthropic API and behind an OpenAI-compatible gateway,
+/// which turns a forced function into the same rejected `tool_choice`
+/// (`structured_result_tool`).
+///
+/// Matched on the normalized id, so gateway and cloud spellings
+/// (`claude-opus-5.5`, `anthropic/claude-…`, `anthropic.claude-…-v1:0`,
+/// `…[1m]`) count, and a dated Fable 5 or Mythos 5 id
+/// (`claude-fable-5-20260301`) is not read as 5.2.
+pub fn rejects_forced_tool(model: &str) -> bool {
+    let id = crate::token_engine::normalize_model_id(&model.to_ascii_lowercase());
+    ["opus-5-5", "sonnet-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"]
+        .iter()
+        .any(|m| id.contains(m))
+}
+
+/// The forced tool whose schema a request sends as its response format
+/// instead: the request forces a tool it carries, on a model that rejects
+/// forced tool use. The tool only exists to get its input back as JSON
+/// (`build_ai_request`), so the providers drop it and the choice, and the
+/// JSON comes back as the text, which `ai_response_text` already reads.
+pub fn structured_result_tool(req: &LlmRequest) -> Option<&LlmTool> {
+    req.tool_choice
+        .as_deref()
+        .filter(|_| rejects_forced_tool(&req.model))
+        .and_then(|name| req.tools.iter().find(|t| t.name == name))
+}
+
+/// A JSON schema as structured outputs takes it: every object schema that
+/// doesn't say otherwise gets `additionalProperties: false`, which the API
+/// requires of objects (Claude's structured-outputs page, JSON Schema
+/// limitations; OpenAI's strict mode asks the same). Everything else passes
+/// through, so a schema the API can't take still fails loudly with its 400
+/// rather than being quietly rewritten.
+pub fn structured_output_schema(schema: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let Value::Object(map) = schema else {
+        return schema.clone();
+    };
+    // Walk only the keywords that hold subschemas, so a property that happens
+    // to be named `type` or `properties`, or an `enum`/`default` value, is
+    // never mistaken for a schema.
+    let mut out = map.clone();
+    for key in ["properties", "$defs", "definitions"] {
+        if let Some(Value::Object(subs)) = map.get(key) {
+            let walked = subs.iter().map(|(k, v)| (k.clone(), structured_output_schema(v))).collect();
+            out.insert(key.into(), Value::Object(walked));
+        }
+    }
+    for key in ["items", "additionalProperties", "not"] {
+        if let Some(sub @ Value::Object(_)) = map.get(key) {
+            out.insert(key.into(), structured_output_schema(sub));
+        }
+    }
+    for key in ["anyOf", "allOf", "oneOf", "prefixItems"] {
+        if let Some(Value::Array(subs)) = map.get(key) {
+            out.insert(key.into(), Value::Array(subs.iter().map(structured_output_schema).collect()));
+        }
+    }
+    let is_object = match map.get("type") {
+        Some(Value::String(t)) => t == "object",
+        Some(Value::Array(ts)) => ts.iter().any(|t| t == "object"),
+        _ => map.contains_key("properties"),
+    };
+    if is_object && !out.contains_key("additionalProperties") {
+        out.insert("additionalProperties".into(), Value::Bool(false));
+    }
+    Value::Object(out)
 }
 
 // ─── Response types ───────────────────────────────────────────────────────────

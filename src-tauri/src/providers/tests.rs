@@ -761,6 +761,137 @@ fn openai_build_request_forces_named_function() {
     assert_eq!(body["tool_choice"]["function"]["name"], "emit_result");
 }
 
+/// The forced result schema as structured outputs take it.
+fn strict_result_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "summary": { "type": "string" },
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": { "type": ["string", "null"] },
+                        "type": { "type": "string", "enum": ["object", "properties"] }
+                    },
+                    "required": ["file", "type"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["summary", "findings"],
+        "additionalProperties": false
+    })
+}
+
+/// Claude ids a gateway passes on to a model that rejects forced tool use.
+const GATEWAY_REJECTING: [&str; 5] = [
+    "anthropic/claude-opus-5.5",
+    "claude-sonnet-5-5",
+    "openrouter/anthropic/claude-fable-5.2",
+    "anthropic/claude-mythos-5.1",
+    "bedrock/us.anthropic.claude-sonnet-5-5-v1:0",
+];
+
+/// Ids that still take a forced function on this path.
+const GATEWAY_FORCING: [&str; 6] = [
+    "gpt-4o",
+    "gpt-6-sol",
+    "anthropic/claude-opus-5",
+    "anthropic/claude-haiku-5.5",
+    "claude-fable-5-20260301",
+    "deepseek-chat",
+];
+
+#[test]
+fn openai_chat_sends_a_forced_result_as_response_format_for_a_rejecting_claude_id() {
+    for model in GATEWAY_REJECTING {
+        let mut req = forced_result_request(model);
+        req.tools.insert(0, sample_request().tools.remove(0));
+        let body = openai_compat::build_request(&req);
+        assert!(body.get("tool_choice").is_none(), "{model}: no forced function");
+        assert_eq!(body["tools"].as_array().map(Vec::len), Some(1), "{model}");
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file", "{model}: other tools stay");
+        assert_eq!(
+            body["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": { "name": "emit_result", "schema": strict_result_schema(), "strict": true },
+            }),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn openai_chat_keeps_forcing_the_function_where_the_model_accepts_it() {
+    for model in GATEWAY_FORCING {
+        let body = openai_compat::build_request(&forced_result_request(model));
+        assert_eq!(
+            body["tool_choice"],
+            json!({ "type": "function", "function": { "name": "emit_result" } }),
+            "{model}"
+        );
+        assert_eq!(body["tools"][0]["function"]["name"], "emit_result", "{model}");
+        assert!(body.get("response_format").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn openai_chat_with_only_the_result_tool_sends_no_tools() {
+    let body = openai_compat::build_request(&forced_result_request("anthropic/claude-opus-5.5"));
+    assert!(body.get("tools").is_none());
+    assert_eq!(body["response_format"]["type"], "json_schema");
+}
+
+#[test]
+fn openai_forced_tool_missing_from_tools_is_left_as_asked() {
+    let mut req = forced_result_request("anthropic/claude-opus-5.5");
+    req.tool_choice = Some("not_a_tool".into());
+    let body = openai_compat::build_request(&req);
+    assert_eq!(body["tool_choice"]["function"]["name"], "not_a_tool");
+    assert!(body.get("response_format").is_none());
+}
+
+#[test]
+fn openai_responses_sends_a_forced_result_as_text_format_for_a_rejecting_claude_id() {
+    for model in GATEWAY_REJECTING {
+        let mut req = forced_result_request(model);
+        req.tools.insert(0, sample_request().tools.remove(0));
+        let body = openai_compat::build_responses_request(&req, "gateway", "https://gateway.example/v1");
+        assert!(body.get("tool_choice").is_none(), "{model}: no forced function");
+        assert_eq!(body["tools"].as_array().map(Vec::len), Some(1), "{model}");
+        assert_eq!(body["tools"][0]["name"], "read_file", "{model}: other tools stay");
+        assert_eq!(
+            body["text"],
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "name": "emit_result",
+                    "schema": strict_result_schema(),
+                    "strict": true,
+                },
+            }),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn openai_responses_keeps_forcing_the_function_where_the_model_accepts_it() {
+    for model in GATEWAY_FORCING {
+        let body = openai_compat::build_responses_request(
+            &forced_result_request(model),
+            "openai",
+            "https://api.openai.com/v1",
+        );
+        assert_eq!(body["tool_choice"], json!({ "type": "function", "name": "emit_result" }), "{model}");
+        assert_eq!(body["tools"][0]["name"], "emit_result", "{model}");
+        assert!(body.get("text").is_none(), "{model}");
+    }
+}
+
 // ─── reasoning effort (per-stage thinking) ──────────────────────────────
 
 mod effort {
