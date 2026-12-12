@@ -26464,11 +26464,10 @@ mod secret_guard_tests {
         assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "{}", remote_refs(&remote));
     }
 
-    /// The frontend refuses with the backend's words.
-    #[test]
-    fn the_publish_refusal_is_shared_with_the_frontend() {
-        let ts = include_str!("../../src/lib/missionIntent.ts");
-        assert!(ts.contains(&format!("\"{}\"", crate::ship_barrier::PUBLISH_REFUSAL)), "missionIntent.ts lost the refusal line");
+    /// The port a test drawer run printed as `port=<n>`, whatever else the
+    /// login shell's startup files print around it.
+    fn printed_port(r: &crate::commands::TestRunResult) -> Option<String> {
+        r.stdout.lines().find_map(|l| l.trim().strip_prefix("port=")).map(|p| p.trim().to_string())
     }
 
     /// Review's test drawer runs as a Run terminal of its workspace does
@@ -26481,8 +26480,8 @@ mod secret_guard_tests {
         let (_tmp, ws, remote) = repo_with_bare_remote();
         let db = workspace_with_mission(&ws, "test", "ephemeral");
         let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
-        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo $OCTOPUSH_PORT".into()).await.unwrap();
-        assert_eq!(r.stdout.trim(), block.base.to_string(), "{r:?}");
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
+        assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
         let r = crate::commands::run_test_command_in(&db, ws.clone(), "git push origin feat/x".into()).await.unwrap();
         assert_ne!(r.exit_code, 0, "the push ran: {r:?}");
         assert_eq!(remote_refs(&remote), "", "the remote received nothing");
@@ -26494,8 +26493,8 @@ mod secret_guard_tests {
         let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
         assert_eq!(crate::ship_barrier::terminal_bin(&env), None, "no barrier: {env:?}");
         assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()));
-        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo $OCTOPUSH_PORT".into()).await.unwrap();
-        assert_eq!(r.stdout.trim(), block.base.to_string(), "{r:?}");
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
+        assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
     }
 
     const HEX: &str = "0123456789abcdef";

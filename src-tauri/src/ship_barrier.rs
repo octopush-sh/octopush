@@ -186,7 +186,8 @@ pub fn terminal_refusal(why: &str) -> String {
 
 /// What Review's push and the PR composer get in a workspace whose mission
 /// ships nothing (#1592). The frontend says the same
-/// (`src/lib/missionIntent.ts`, `PUBLISH_REFUSAL`).
+/// (`src/lib/missionIntent.ts`, `PUBLISH_REFUSAL`); a Vitest beside it reads
+/// this line, so a Rust change that drifts fails there.
 pub const PUBLISH_REFUSAL: &str = "This mission ships nothing, so Octopush doesn't push or open pull requests from it.";
 
 /// Refuse a push or a pull request the app itself would start from `root`

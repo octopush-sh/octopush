@@ -24,7 +24,7 @@ export function shipsNothing(intent: string | null, gitIsolation: string | null)
 
 /** What `push_branch` and `create_pull_request` refuse with in a workspace
  *  whose mission ships nothing (#1592). The backend's words exactly
- *  (`ship_barrier::PUBLISH_REFUSAL`; a Rust test reads this line). */
+ *  (`ship_barrier::PUBLISH_REFUSAL`; missionIntent.test.ts checks the two match). */
 export const PUBLISH_REFUSAL = "This mission ships nothing, so Octopush doesn't push or open pull requests from it.";
 
 /** The title Review's push and the PR composer's create carry while they are
