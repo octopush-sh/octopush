@@ -30140,6 +30140,16 @@ mod sync_contract_tests {
 
     /// An HTTP server answering requests in order from `script` (then 500).
     async fn scripted(script: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        scripted_with(script, None).await
+    }
+
+    /// [`scripted`], calling `on_request` with each request's index (from 0)
+    /// before it is answered. The server runs on the test's own thread, so the
+    /// hook can change thread-local test overrides mid-push.
+    async fn scripted_with(
+        script: Vec<(u16, String)>,
+        on_request: Option<fn(usize)>,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -30174,7 +30184,14 @@ mod sync_contract_tests {
                     };
                     let line = head.lines().next().unwrap_or_default().to_string();
                     let (code, answer) = {
-                        log.lock().unwrap().push(Seen { line, body });
+                        let index = {
+                            let mut log = log.lock().unwrap();
+                            log.push(Seen { line, body });
+                            log.len() - 1
+                        };
+                        if let Some(hook) = on_request {
+                            hook(index);
+                        }
                         queue.lock().unwrap().pop_front().unwrap_or((500, "{}".into()))
                     };
                     let resp = format!(
@@ -31662,6 +31679,45 @@ mod sync_contract_tests {
         assert_eq!(requests(&seen).len(), 3);
         assert_eq!(sent, (0..500).map(run_id).collect::<Vec<_>>(), "every run once, in order");
         assert_eq!(status::snapshot().history.unwrap().count, 500);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_mid_push_fails_the_push_and_the_rest_still_go() {
+        reset(true, false);
+        let runs: Vec<SyncRun> = (0..500).map(|i| run_of_size(&run_id(i), 20_000)).collect();
+        // Three requests of 199, 199 and 102 runs; the second one fails.
+        let (base, seen) = scripted(vec![
+            (200, r#"{"ok":true,"count":199,"skipped":0,"refused":[]}"#.into()),
+            (503, "{}".into()),
+            (200, r#"{"ok":true,"count":102,"skipped":0,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Failed, stored: 301 });
+        assert_eq!(requests(&seen).len(), 3, "the requests after the failed one are still sent");
+        // A failed push records the runs attempted, with the failed status.
+        let rec = status::snapshot().history.unwrap();
+        assert_eq!((rec.outcome, rec.count, rec.http_status), (PushOutcome::Failed, 500, Some(503)));
+    }
+
+    #[tokio::test]
+    async fn turning_history_sync_off_between_requests_stops_the_rest() {
+        reset(true, false);
+        let runs: Vec<SyncRun> = (0..500).map(|i| run_of_size(&run_id(i), 20_000)).collect();
+        let script = vec![(200, r#"{"ok":true,"count":199,"skipped":0,"refused":[]}"#.to_string()); 3];
+        // The user turns history sync off while the first request is in flight.
+        let off: fn(usize) = |i| {
+            if i == 0 {
+                test_sync_override::set(SyncKind::History, Some(false));
+            }
+        };
+        let (base, seen) = scripted_with(script, Some(off)).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Disabled, stored: 199 });
+        assert_eq!(requests(&seen).len(), 1, "no request after sync was turned off");
+        assert!(status::snapshot().history.is_none(), "nothing recorded once sync is off");
     }
 
     #[tokio::test]
