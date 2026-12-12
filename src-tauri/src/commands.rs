@@ -7989,6 +7989,22 @@ pub async fn pr_draft_context(
 /// the branch first.
 #[tauri::command]
 pub async fn create_pull_request(
+    state: State<'_, AppState>,
+    workspace_path: String,
+    base: String,
+    title: String,
+    body: String,
+    draft: bool,
+    allow_findings: Option<String>,
+) -> AppResult<crate::github::Pr> {
+    create_pull_request_in(&state.db, workspace_path, base, title, body, draft, allow_findings).await
+}
+
+/// [`create_pull_request`] against `db`. In a workspace whose mission ships
+/// nothing it refuses (#1592) before the secret scan and before any git or
+/// gh process starts (`ship_barrier::refuse_publish`).
+pub async fn create_pull_request_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
     workspace_path: String,
     base: String,
     title: String,
@@ -7997,6 +8013,7 @@ pub async fn create_pull_request(
     allow_findings: Option<String>,
 ) -> AppResult<crate::github::Pr> {
     let path = expand_tilde(&workspace_path);
+    crate::ship_barrier::refuse_publish(db, &path).map_err(AppError::Other)?;
     if title.trim().is_empty() {
         return Err(AppError::Other("A pull request needs a title.".into()));
     }
@@ -8728,8 +8745,20 @@ pub fn push_command(branch: &str) -> AppResult<String> {
 /// refuses with `AppError::SecretsFound` unless `allow_findings` matches the
 /// fresh scan's fingerprint.
 #[tauri::command]
-pub async fn push_branch(workspace_path: String, allow_findings: Option<String>) -> AppResult<String> {
+pub async fn push_branch(state: State<'_, AppState>, workspace_path: String, allow_findings: Option<String>) -> AppResult<String> {
+    push_branch_in(&state.db, workspace_path, allow_findings).await
+}
+
+/// [`push_branch`] against `db`. In a workspace whose mission ships nothing
+/// it refuses (#1592) before the secret scan and before any git process
+/// starts (`ship_barrier::refuse_publish`).
+pub async fn push_branch_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    allow_findings: Option<String>,
+) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
+    crate::ship_barrier::refuse_publish(db, &workspace_path).map_err(AppError::Other)?;
     {
         let p = workspace_path.clone();
         crate::secret_scan::guard(allow_findings, move || {
@@ -8943,17 +8972,32 @@ pub struct TestRunResult {
 /// Run a test command via the user's login shell (inherits SSH_AUTH_SOCK,
 /// PATH, etc.) in the given workspace directory. Times out after 60 seconds.
 #[tauri::command]
-pub async fn run_test_command(workspace_path: String, command: String) -> AppResult<TestRunResult> {
+pub async fn run_test_command(state: State<'_, AppState>, workspace_path: String, command: String) -> AppResult<TestRunResult> {
+    run_test_command_in(&state.db, workspace_path, command).await
+}
+
+/// [`run_test_command`] against `db`. The command starts as a Run terminal
+/// of the workspace does (#1592): with its port block and, when its mission
+/// ships nothing, behind the process barrier, or not at all
+/// (`ship_barrier::test_command_env`).
+pub async fn run_test_command_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    command: String,
+) -> AppResult<TestRunResult> {
     use tokio::process::Command as TokioCommand;
     use tokio::time::{timeout, Duration};
 
     let workspace_path = expand_tilde(&workspace_path);
+    let env = crate::ship_barrier::test_command_env(db, &workspace_path)
+        .map_err(|why| AppError::Other(crate::ship_barrier::terminal_refusal(&why)))?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
 
     let run = async {
         TokioCommand::new(&shell)
             .arg("-lc")
             .arg(&command)
+            .envs(&env)
             .current_dir(&workspace_path)
             .output()
             .await

@@ -1,7 +1,7 @@
 /** PrComposer — readiness dead ends, draft states, create (push first), errors, Escape. */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import type { Workspace } from "../lib/types";
+import type { Mission, Workspace } from "../lib/types";
 
 const ipcMock = {
   githubShipReadiness: vi.fn(),
@@ -23,6 +23,8 @@ vi.mock("./Toasts", () => ({ pushToast }));
 const { PrComposer } = await import("./PrComposer");
 const { usePrStore } = await import("../stores/prStore");
 const { _resetHelperModelsForTests } = await import("../lib/helperModels");
+const { useMissionsStore } = await import("../stores/missionsStore");
+const { PUBLISH_OFF } = await import("../lib/missionIntent");
 
 const WS: Workspace = {
   id: "ws-1",
@@ -150,6 +152,29 @@ describe("PrComposer", () => {
     expect(await screen.findByText(/Couldn't draft: budget exceeded/)).toBeTruthy();
     expect((screen.getByLabelText("Pull request title") as HTMLInputElement).value).toBe("Export CSV");
     expect(screen.getByRole("button", { name: "Open the pull request" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("in a mission that ships nothing, create (and the push before it) is off with its title (#1592)", async () => {
+    ready();
+    ipcMock.getGitStatus.mockResolvedValue(status({ ahead: 2 }));
+    useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent: "test", gitIsolation: "ephemeral" } as Mission } });
+    const { unmount } = renderComposer();
+    await screen.findByDisplayValue("Add CSV export");
+    const create = screen.getByRole("button", { name: "Open the pull request" });
+    expect(create).toHaveAttribute("aria-disabled", "true");
+    expect(create).toHaveAttribute("title", PUBLISH_OFF);
+    fireEvent.click(create);
+    expect(ipcMock.pushBranch).not.toHaveBeenCalled();
+    expect(ipcMock.createPullRequest).not.toHaveBeenCalled();
+    unmount();
+
+    useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent: "build", gitIsolation: "worktree" } as Mission } });
+    renderComposer();
+    await screen.findByDisplayValue("Add CSV export");
+    const live = screen.getByRole("button", { name: "Open the pull request" });
+    expect(live).not.toHaveAttribute("aria-disabled");
+    expect(live).not.toHaveAttribute("title");
+    useMissionsStore.setState({ missionByWorkspaceId: {} });
   });
 
   it("pushes unpublished commits first, creates a draft PR and updates the chip store", async () => {

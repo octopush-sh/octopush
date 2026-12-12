@@ -26097,6 +26097,13 @@ mod secret_guard_tests {
         (dir, repo)
     }
 
+    /// A database with no workspace, so a push or a PR from any folder is
+    /// held by the secret guard alone.
+    fn no_mission() -> parking_lot::Mutex<crate::db::Db> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        parking_lot::Mutex::new(crate::db::Db::open(tmp.path()).unwrap())
+    }
+
     /// Point `settings.json` at a temp file for this thread.
     struct SettingsGuard(tempfile::TempDir);
     impl SettingsGuard {
@@ -26277,7 +26284,7 @@ mod secret_guard_tests {
         assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().summary().unwrap(), Some("init"));
 
         commit_all(&repo, "leak");
-        let push = crate::commands::push_branch(path.clone(), None).await;
+        let push = crate::commands::push_branch_in(&no_mission(), path.clone(), None).await;
         let e = push.expect_err("push refused");
         assert!(matches!(e, crate::error::AppError::SecretsFound { .. }));
         assert!(!e.to_string().contains(&secret));
@@ -26288,7 +26295,7 @@ mod secret_guard_tests {
         // `main` must not contain the leak for a PR from feature: rewind it.
         let init = head.parent(0).unwrap();
         repo.branch("main", &init, true).unwrap();
-        let pr = crate::commands::create_pull_request(path, "main".into(), "t".into(), "b".into(), false, None).await;
+        let pr = crate::commands::create_pull_request_in(&no_mission(), path, "main".into(), "t".into(), "b".into(), false, None).await;
         assert!(matches!(pr, Err(crate::error::AppError::SecretsFound { .. })));
     }
 
@@ -26332,21 +26339,21 @@ mod secret_guard_tests {
         // there is no remote).
         {
             let _s = SettingsGuard::new(serde_json::json!({}));
-            let shown = match crate::commands::push_branch(path.clone(), None).await {
+            let shown = match crate::commands::push_branch_in(&no_mission(), path.clone(), None).await {
                 Err(crate::error::AppError::SecretsFound { fingerprint, .. }) => fingerprint,
                 other => panic!("expected SecretsFound, got {:?}", other.map(|_| ())),
             };
-            let r = crate::commands::push_branch(path.clone(), Some(shown.clone())).await;
+            let r = crate::commands::push_branch_in(&no_mission(), path.clone(), Some(shown.clone())).await;
             assert!(!matches!(r, Err(crate::error::AppError::SecretsFound { .. })));
             // A fingerprint that doesn't match the fresh scan is refused.
-            let r = crate::commands::push_branch(path.clone(), Some("0".repeat(64))).await;
+            let r = crate::commands::push_branch_in(&no_mission(), path.clone(), Some("0".repeat(64))).await;
             assert!(matches!(r, Err(crate::error::AppError::SecretsFound { .. })));
             // A new secret after the dialog: the old fingerprint no longer
             // covers it, and the refusal carries the new findings.
             let more = true_positives().remove(4).2;
             std::fs::write(dir.path().join("more.ts"), format!("{more}\n")).unwrap();
             commit_all(&repo, "more");
-            match crate::commands::push_branch(path.clone(), Some(shown)).await {
+            match crate::commands::push_branch_in(&no_mission(), path.clone(), Some(shown)).await {
                 Err(crate::error::AppError::SecretsFound { findings, total, .. }) => {
                     assert_eq!(total, 2);
                     assert!(findings.iter().any(|f| f.file == "more.ts"));
@@ -26356,7 +26363,7 @@ mod secret_guard_tests {
         }
         // Setting off: no scan at all.
         let _s = SettingsGuard::new(serde_json::json!({ "secretGuardEnabled": false }));
-        let r = crate::commands::push_branch(path, None).await;
+        let r = crate::commands::push_branch_in(&no_mission(), path, None).await;
         assert!(!matches!(r, Err(crate::error::AppError::SecretsFound { .. })));
     }
 
@@ -26385,8 +26392,110 @@ mod secret_guard_tests {
         repo.reference("refs/heads/-x", head, false, "test").unwrap();
         repo.set_head("refs/heads/-x").unwrap();
         let path = dir.path().to_string_lossy().to_string();
-        let err = crate::commands::push_branch(path, None).await.unwrap_err().to_string();
+        let err = crate::commands::push_branch_in(&no_mission(), path, None).await.unwrap_err().to_string();
         assert!(err.contains("isn't a valid branch name"), "{err}");
+    }
+
+    /// A workspace at `root` in a fresh database, with an active mission of
+    /// `intent` on `git` (#1592).
+    fn workspace_with_mission(root: &str, intent: &str, git: &str) -> parking_lot::Mutex<crate::db::Db> {
+        let db = no_mission();
+        db.lock().insert_project("p1", "P", "/tmp/octo-ship-nothing-p").unwrap();
+        db.lock().insert_workspace("w1", "p1", "w", "", "feat/x", Some(root), "", None).unwrap();
+        db.lock().insert_mission("m1", Some("w1"), "p1", intent, "Sample", "active", None, git, "none", "{}").unwrap();
+        db
+    }
+
+    /// A workspace repo on `feat/x` whose `origin` is a local bare repo, and
+    /// that remote: (tmp, workspace path, remote path).
+    fn repo_with_bare_remote() -> (tempfile::TempDir, String, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let remote = tmp.path().join("remote.git");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::create_dir_all(&ws).unwrap();
+        git(tmp.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(&ws, &["init", "-q", "-b", "feat/x"]);
+        git(&ws, &["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&ws, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        (tmp, ws.to_string_lossy().into_owned(), remote)
+    }
+
+    /// The branches `remote` holds.
+    fn remote_refs(remote: &Path) -> String {
+        let out = std::process::Command::new("git").args(["--git-dir", remote.to_str().unwrap(), "for-each-ref"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// In a `test` mission on `ephemeral` Review's push and the PR composer
+    /// refuse with the one line (#1592), whatever the secret guard says and
+    /// before any git or gh process: the remote receives nothing. A `build`
+    /// mission still pushes.
+    #[tokio::test]
+    async fn push_and_pr_refuse_in_a_mission_that_ships_nothing() {
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let db = workspace_with_mission(&ws, "test", "ephemeral");
+        let err = crate::commands::push_branch_in(&db, ws.clone(), None).await.unwrap_err().to_string();
+        assert_eq!(err, crate::ship_barrier::PUBLISH_REFUSAL);
+        let err = crate::commands::create_pull_request_in(&db, ws.clone(), "main".into(), "t".into(), "b".into(), false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, crate::ship_barrier::PUBLISH_REFUSAL);
+        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+        // The PR composer refuses before it reads the branch: a folder that
+        // isn't even a repository gets the same line.
+        let bare = tempfile::tempdir().unwrap();
+        let path = bare.path().to_string_lossy().into_owned();
+        let db = workspace_with_mission(&path, "test", "ephemeral");
+        let err = crate::commands::create_pull_request_in(&db, path, "main".into(), "t".into(), "b".into(), false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, crate::ship_barrier::PUBLISH_REFUSAL);
+
+        // Regression: a build mission pushes.
+        let db = workspace_with_mission(&ws, "build", "worktree");
+        crate::commands::push_branch_in(&db, ws.clone(), None).await.expect("a build mission pushes");
+        assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "{}", remote_refs(&remote));
+    }
+
+    /// The frontend refuses with the backend's words.
+    #[test]
+    fn the_publish_refusal_is_shared_with_the_frontend() {
+        let ts = include_str!("../../src/lib/missionIntent.ts");
+        assert!(ts.contains(&format!("\"{}\"", crate::ship_barrier::PUBLISH_REFUSAL)), "missionIntent.ts lost the refusal line");
+    }
+
+    /// Review's test drawer runs as a Run terminal of its workspace does
+    /// (#1592): in a ship-nothing workspace behind the barrier, so a `git
+    /// push` in the test command is refused and the remote receives nothing,
+    /// with the workspace's ports; in a delivering one with the ports and no
+    /// barrier.
+    #[tokio::test]
+    async fn the_test_drawer_runs_behind_the_barrier_with_the_workspace_ports() {
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let db = workspace_with_mission(&ws, "test", "ephemeral");
+        let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo $OCTOPUSH_PORT".into()).await.unwrap();
+        assert_eq!(r.stdout.trim(), block.base.to_string(), "{r:?}");
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "git push origin feat/x".into()).await.unwrap();
+        assert_ne!(r.exit_code, 0, "the push ran: {r:?}");
+        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+        let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
+        assert!(crate::ship_barrier::terminal_bin(&env).is_some(), "behind the barrier: {env:?}");
+
+        let db = workspace_with_mission(&ws, "build", "worktree");
+        let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
+        let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
+        assert_eq!(crate::ship_barrier::terminal_bin(&env), None, "no barrier: {env:?}");
+        assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()));
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo $OCTOPUSH_PORT".into()).await.unwrap();
+        assert_eq!(r.stdout.trim(), block.base.to_string(), "{r:?}");
     }
 
     const HEX: &str = "0123456789abcdef";
