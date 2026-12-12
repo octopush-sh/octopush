@@ -16,8 +16,9 @@
 //!
 //! [`listeners`] says what a workspace serves (#1594): the TCP ports its own
 //! processes listen on — its terminals in the PTY daemon (Run sessions, Talk's
-//! shell and background processes), its runs' CLI stages ([`track_stage`]),
-//! and every descendant of those — read with one bounded `lsof` call.
+//! shell and background processes), its runs' CLI stages ([`track_stage`] for
+//! runs driven in this process, the run worker's pid for detached runs), and
+//! every descendant of those — read with one bounded `lsof` call.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
@@ -192,8 +193,8 @@ pub fn owns_terminal(id: &str, terminals: &HashSet<String>, threads: &[String]) 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub block: Option<PortBlock>,
-    /// Its running terminals' shells and its CLI stages; their descendants
-    /// are added by [`pid_set`].
+    /// Its running terminals' shells, its CLI stages and its detached runs'
+    /// live workers; their descendants are added by [`pid_set`].
     pub roots: Vec<u32>,
 }
 
@@ -215,6 +216,8 @@ pub fn scope(db: &Db, workspace_id: &str, live: &[TerminalInfo]) -> AppResult<Op
     if !root.is_empty() {
         roots.extend(stage_pids(Path::new(&root)));
     }
+    // A detached run's stages run under its worker, not in this process.
+    roots.extend(db.live_worker_pids(workspace_id)?);
     Ok(Some(Scope { block: ensure(db, workspace_id), roots }))
 }
 
@@ -544,6 +547,30 @@ mod tests {
         assert_eq!(roots, BTreeSet::from([101, 103, 104, 4_000_001]));
         assert!(got.block.is_some());
         assert_eq!(scope(&db, "ghost", &live).unwrap(), None);
+    }
+
+    #[test]
+    fn the_scope_takes_a_detached_runs_worker_only_while_its_lease_is_fresh() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p1", "P", "/tmp/p1").unwrap();
+        db.insert_workspace("w1", "p1", "ws", "", "b1", Some("/tmp/octopush-listeners-worker-wt"), "", None).unwrap();
+        db.insert_workspace("w2", "p1", "ws2", "", "b2", Some("/tmp/octopush-listeners-worker-wt2"), "", None).unwrap();
+        let pipeline = db.insert_pipeline("PL", "d", false).unwrap();
+        db.insert_pipeline_stage(&pipeline, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let run = |ws: &str, nonce: &str, worker: i64| {
+            let id = db.create_run(ws, &pipeline, "t", None, None, &[]).unwrap();
+            assert!(db.reserve_worker_lease(&id, nonce).unwrap());
+            assert!(db.confirm_worker_lease(&id, nonce, worker).unwrap());
+            id
+        };
+        run("w1", "fresh", 4_000_021);
+        let stale = run("w1", "stale", 4_000_022);
+        run("w2", "elsewhere", 4_000_023);
+        let old = (chrono::Utc::now() - chrono::Duration::seconds(300)).to_rfc3339();
+        db.conn_ref().execute("UPDATE runs SET heartbeat_at = ?1 WHERE id = ?2", rusqlite::params![old, stale]).unwrap();
+        let got = scope(&db, "w1", &[]).unwrap().expect("the workspace exists");
+        assert_eq!(got.roots, vec![4_000_021], "only the fresh lease's worker");
     }
 
     #[test]

@@ -7840,6 +7840,20 @@ impl Db {
         })
     }
 
+    /// The worker pids of workspace `workspace_id`'s runs whose lease
+    /// heartbeat is fresh (#1594): a detached run's CLI stages are that
+    /// worker's descendants. Heartbeat-only, like `worker_heartbeat_fresh`, so
+    /// a pid persisted by a previous boot is never taken for the worker.
+    pub fn live_worker_pids(&self, workspace_id: &str) -> AppResult<Vec<u32>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT worker_pid FROM runs WHERE workspace_id = ?1 AND worker_nonce IS NOT NULL
+             AND worker_pid IS NOT NULL AND heartbeat_at >= ?2",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, Self::lease_stale_before()], |r| r.get::<_, i64>(0))?;
+        let pids = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(pids.into_iter().filter_map(|p| u32::try_from(p).ok()).filter(|p| *p > 0).collect())
+    }
+
     /// Every run currently carrying a worker lease (fresh or stale) — the
     /// bridge's watch list.
     pub fn list_leased_run_ids(&self) -> AppResult<Vec<String>> {
