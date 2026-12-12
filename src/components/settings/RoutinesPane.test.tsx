@@ -1,9 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ModelRetirement, PipelineWithStages, Routine } from "../../lib/ipc";
 
 const retirementsMock = vi.hoisted(() => ({ value: [] as ModelRetirement[] }));
 vi.mock("../../hooks/useModelRetirements", () => ({ useModelRetirements: () => retirementsMock.value }));
+const hooksMock = vi.hoisted(() => ({ list: [] as unknown[], approve: vi.fn(async () => {}), ids: [] as (string[] | null)[] }));
+vi.mock("../../hooks/useUnapprovedRepoHooks", () => ({
+  useUnapprovedRepoHooks: (ids: string[] | null) => {
+    hooksMock.ids.push(ids);
+    return { list: hooksMock.list, approve: hooksMock.approve };
+  },
+}));
 
 import { RoutinesPane } from "./RoutinesPane";
 import { useEntitlementStore } from "../../stores/entitlementStore";
@@ -28,6 +35,50 @@ beforeEach(() => {
   useProjectStore.setState({ recent: [], loadRecent: vi.fn(async () => {}) });
   usePipelineStore.setState({ pipelines: [], load: vi.fn(async () => {}) });
   retirementsMock.value = [];
+  hooksMock.list = [];
+  hooksMock.ids = [];
+  hooksMock.approve.mockClear();
+});
+
+describe("RoutinesPane repo hooks (#1596)", () => {
+  const routine = (id: string, projectId: string): Routine => ({
+    id, name: id, projectId, pipelineId: "p", task: "t", referenceModel: null, stageOverrides: null, budgetUsd: null,
+    scheduleKind: "daily", scheduleSpec: "06:00", workspaceMode: "fresh", fixedWorkspaceId: null, baseBranch: null,
+    branchPrefix: null, enabled: true, lastFiredAt: null, nextDueAt: null, lastRunId: null, createdAt: "t",
+  });
+
+  it("puts the one-line note and Run with these on each row whose project's hooks aren't approved", async () => {
+    setPlan(["routines.scheduled"]);
+    const unapproved = {
+      projectId: "pa", projectName: "alpha", hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    };
+    hooksMock.list = [unapproved];
+    useRoutinesStore.setState({ routines: [routine("Nightly", "pa"), routine("Other", "pb"), routine("Weekly", "pa")] });
+    render(<RoutinesPane />);
+    expect(hooksMock.ids.at(-1)).toEqual(["pa", "pb", "pa"]);
+    const notes = screen.getAllByTestId("repo-hooks-note");
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toHaveTextContent("This repo's own Claude Code config runs 1 hook and 1 MCP server.");
+    expect(notes[0]).toHaveAttribute("data-tour", "routines-repo-hooks");
+    expect(notes[1]).not.toHaveAttribute("data-tour");
+    const buttons = screen.getAllByRole("button", { name: "Run with these" });
+    expect(buttons).toHaveLength(2);
+    await act(async () => fireEvent.click(buttons[0]));
+    expect(hooksMock.approve).toHaveBeenCalledWith(unapproved);
+  });
+
+  it("says the hooks changed since approved, in the warning tone", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    }];
+    useRoutinesStore.setState({ routines: [routine("Nightly", "pa")] });
+    render(<RoutinesPane />);
+    const line = screen.getByText("This repo's hooks changed since you approved them.");
+    expect(line).toHaveClass("text-octo-warning");
+  });
 });
 
 describe("RoutinesPane retiring models", () => {

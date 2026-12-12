@@ -1480,6 +1480,20 @@ impl Db {
             "#,
         )?;
 
+        // ── "Run with these" (#1596): each version of a repo's committed
+        // hooks and MCP servers (`repo_hooks::RepoHooks::hash`) the user
+        // approved, per project. Deleted with the project.
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS repo_hook_acks (
+                project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                hash        TEXT NOT NULL,
+                acked_at    TEXT NOT NULL,
+                PRIMARY KEY (project_id, hash)
+            );
+            "#,
+        )?;
+
         // ── Starts after (#960): a mission that waits on another mission of
         // the same project. `after_workspace_id` names the prerequisite (no
         // foreign key: deleting or archiving it clears the link in
@@ -4326,6 +4340,27 @@ impl Db {
             params![project_id, server],
         )?;
         Ok(n > 0)
+    }
+
+    /// Approve the version `hash` of a project's repo hooks (#1596). Other
+    /// versions the user approved stay approved.
+    pub fn ack_repo_hooks(&self, project_id: &str, hash: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO repo_hook_acks (project_id, hash, acked_at) VALUES (?1, ?2, ?3)",
+            params![project_id, hash, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the user approved the version `hash` of a project's repo
+    /// hooks, and, when not, whether they approved another one.
+    pub fn repo_hooks_ack(&self, project_id: &str, hash: &str) -> AppResult<RepoHooksAck> {
+        let (this, any): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(hash = ?2), 0), COUNT(*) FROM repo_hook_acks WHERE project_id = ?1",
+            params![project_id, hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(RepoHooksAck { acknowledged: this > 0, changed_since_ack: this == 0 && any > 0 })
     }
 
     /// Every approval, for Settings: project id and name, server, when.
@@ -10483,6 +10518,16 @@ pub struct ProjectMcpApproval {
     pub project_name: String,
     pub server: String,
     pub approved_at: String,
+}
+
+/// Where a version of a project's repo hooks stands (#1596).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoHooksAck {
+    /// The user approved this version.
+    pub acknowledged: bool,
+    /// Not this version, but another one.
+    pub changed_since_ack: bool,
 }
 
 /// A row for the canonical `spend_events` ledger.

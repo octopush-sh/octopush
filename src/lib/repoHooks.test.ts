@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { repoHooksItems, repoHooksLine } from "./repoHooks";
+import { repoHooksApprovedLine, repoHooksApproval, repoHooksItems, repoHooksLine } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
 
 const notice = (
@@ -43,6 +43,23 @@ describe("repoHooksLine", () => {
       "This repo's own Claude Code config runs 1 MCP server.",
     );
     expect(repoHooksItems(notice([], [], [], huge))).toEqual([]);
+  });
+});
+
+describe("repoHooksApproval (#1596)", () => {
+  const runs = notice([{ event: "Stop", matcher: null, kind: "command", runs: "a" }], [{ name: "db", runs: "x" }]);
+
+  it("reads the approval state, and has nothing to approve when nothing runs", () => {
+    expect(repoHooksApproval(runs)).toBe("pending");
+    expect(repoHooksApproval({ ...runs, acknowledged: false, changedSinceAck: false })).toBe("pending");
+    expect(repoHooksApproval({ ...runs, acknowledged: true })).toBe("approved");
+    expect(repoHooksApproval({ ...runs, acknowledged: false, changedSinceAck: true })).toBe("changed");
+    expect(repoHooksApproval({ ...notice([], [], [], ["x"]), acknowledged: false, changedSinceAck: true })).toBe("none");
+  });
+
+  it("says what an approved version runs in one line", () => {
+    expect(repoHooksApprovedLine(runs)).toBe("Runs 1 hook and 1 MCP server you approved");
+    expect(repoHooksApprovedLine(notice([], [], [{ skill: "s", command: "ls" }]))).toBe("Runs 1 skill shell command you approved");
   });
 });
 

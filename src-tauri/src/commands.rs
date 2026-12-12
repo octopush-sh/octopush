@@ -10230,14 +10230,113 @@ pub struct CodexTrustNote {
     pub how: String,
 }
 
+/// What a repo's own Claude Code config runs, the project it belongs to and
+/// whether the user approved this version of it ("Run with these", #1596).
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoHooksNotice {
+    #[serde(flatten)]
+    pub hooks: crate::repo_hooks::RepoHooks,
+    /// `None` for a worktree no project owns: nothing to approve it for.
+    pub project_id: Option<String>,
+    #[serde(flatten)]
+    pub ack: crate::db::RepoHooksAck,
+}
+
+/// [`RepoHooksNotice`] of `hooks` for `project_id`, read from the database.
+pub fn repo_hooks_notice_for(
+    db: &crate::db::Db,
+    hooks: crate::repo_hooks::RepoHooks,
+    project_id: Option<String>,
+) -> AppResult<RepoHooksNotice> {
+    let ack = match &project_id {
+        Some(id) => db.repo_hooks_ack(id, &hooks.hash)?,
+        None => crate::db::RepoHooksAck::default(),
+    };
+    Ok(RepoHooksNotice { hooks, project_id, ack })
+}
+
 /// Direct launcher: the hooks, status line and MCP servers this worktree's
 /// committed `.claude/settings.json` and `.mcp.json` run in a Claude Code
-/// stage. Read-only; `None` when they run nothing or are missing or malformed.
+/// stage, and whether the user approved them for its project. Read-only;
+/// `None` when they run nothing or are missing or malformed.
 #[tauri::command]
-pub async fn repo_hooks_notice(workspace_path: String) -> AppResult<Option<crate::repo_hooks::RepoHooks>> {
-    tokio::task::spawn_blocking(move || crate::repo_hooks::read(std::path::Path::new(&workspace_path)))
+pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
+    let path = workspace_path.clone();
+    let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(std::path::Path::new(&path)))
         .await
-        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))
+        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    let Some(hooks) = hooks else { return Ok(None) };
+    let db = state.db.lock();
+    let project_id = db.project_id_for_worktree(&workspace_path)?;
+    repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+}
+
+/// "Run with these" (#1596): approve the version `hash` of the repo hooks of
+/// `project_id`, which must be a project Octopush knows.
+#[tauri::command]
+pub async fn acknowledge_repo_hooks(state: State<'_, AppState>, project_id: String, hash: String) -> AppResult<()> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Other("not a repo hooks hash".into()));
+    }
+    let db = state.db.lock();
+    let project = db.get_project(&project_id)?.ok_or_else(|| AppError::Other(format!("no project {project_id}")))?;
+    db.ack_repo_hooks(&project.id, &hash)
+}
+
+/// One project whose repo hooks run something the user hasn't approved.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnapprovedRepoHooks {
+    pub project_name: String,
+    #[serde(flatten)]
+    pub notice: RepoHooksNotice,
+}
+
+/// Routines and Readiness (#1596): the projects whose checkout's repo hooks
+/// run something not approved: those of `project_ids`, or every open
+/// project when `None`. Read from each project's own path.
+#[tauri::command]
+pub async fn unapproved_repo_hooks(
+    state: State<'_, AppState>,
+    project_ids: Option<Vec<String>>,
+) -> AppResult<Vec<UnapprovedRepoHooks>> {
+    let projects: Vec<(String, String, String)> = {
+        let db = state.db.lock();
+        match project_ids {
+            None => db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect(),
+            Some(ids) => {
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(p) = db.get_project(&id)? {
+                        out.push((p.id, p.name, p.path));
+                    }
+                }
+                out
+            }
+        }
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        projects
+            .into_iter()
+            .filter_map(|(id, name, path)| {
+                crate::repo_hooks::read(std::path::Path::new(&path))
+                    .filter(crate::repo_hooks::RepoHooks::runs_something)
+                    .map(|hooks| (id, name, hooks))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    let db = state.db.lock();
+    let mut out = Vec::new();
+    for (id, project_name, hooks) in read {
+        let notice = repo_hooks_notice_for(&db, hooks, Some(id))?;
+        if !notice.ack.acknowledged {
+            out.push(UnapprovedRepoHooks { project_name, notice });
+        }
+    }
+    Ok(out)
 }
 
 /// Direct launcher: whether the project of `workspace_id` turned on "Don't
