@@ -2245,8 +2245,11 @@ export const ipc = {
   /** The local read-only history mirror (instant, no network). */
   historyList: () => invoke<SyncedRun[]>("history_list"),
   /** Pull the user's run history from the cloud, replace the mirror, return it.
-   *  Pro-gated (throws `UpgradeRequired` for Free). */
-  historySyncPull: () => invoke<SyncedRun[]>("history_sync_pull"),
+   *  Pro-gated (throws `UpgradeRequired` for Free). With `healDetails` (the
+   *  launch backfill only), a successful pull then re-sends the details of
+   *  this Mac's runs that the pull says the account lacks, at most 25 (#1624). */
+  historySyncPull: (opts: { healDetails?: boolean } = {}) =>
+    invoke<SyncedRun[]>("history_sync_pull", { healDetails: opts.healDetails ?? false }),
   /** One synced run's full story (journals · artifacts · diffs), fetched on
    *  demand (B2). Null when the server has no detail for that run. Pro-gated. */
   historyRunDetail: (runId: string) =>
@@ -2261,7 +2264,8 @@ export const ipc = {
   /** Pull + merge the library per-item LWW (roles first). Pro-gated. */
   librarySyncPull: () => invoke<number>("library_sync_pull"),
   /** One-shot backfill of this machine's terminal runs to the cloud (Pro-only,
-   *  no-op otherwise). Returns the count attempted. */
+   *  no-op otherwise). Returns the count the service stored. Run details are
+   *  healed by the pull that follows (`historySyncPull({ healDetails: true })`). */
   historySyncPushAll: () => invoke<number>("history_sync_push_all"),
 
   // ─── Accounts (P1) ────────────────────────────────────────────

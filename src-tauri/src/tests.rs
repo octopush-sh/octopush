@@ -743,6 +743,7 @@ mod workspace_tests {
             created_at: created.into(),
             finished_at: None,
             stages: vec![],
+            has_detail: None,
         };
         db.replace_synced_runs(&[
             mk("r1", "2026-01-01T00:00:00Z"),
@@ -22267,6 +22268,7 @@ mod sync_opt_in_tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,
             stages: vec![],
+            has_detail: None,
         }
     }
 
@@ -22376,6 +22378,7 @@ mod sync_opt_in_tests {
         assert!(!PushOutcome::Sent.is_failure());
         assert!(!PushOutcome::Empty.is_failure());
         assert!(!PushOutcome::Disabled.is_failure());
+        assert!(!PushOutcome::Refused.is_failure());
     }
 
     #[test]
@@ -22635,6 +22638,7 @@ mod sync_status_tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,
             stages: vec![],
+            has_detail: None,
         }
     }
 
@@ -22776,6 +22780,7 @@ mod sync_status_tests {
             (PushOutcome::Sent, Some(AttemptOutcome::Sent)),
             (PushOutcome::Failed, Some(AttemptOutcome::Failed)),
             (PushOutcome::SignedOut, None),
+            (PushOutcome::Refused, None),
         ] {
             reset(true, true);
             crate::sync::record_push(SyncKind::History, outcome, 4, Some(500));
@@ -31877,10 +31882,10 @@ mod sync_contract_tests {
         let mut big = detail_of_errors(&id, 40, 40_000);
         crate::sync::enforce_detail_budget(&mut big);
         assert!(detail_json_len(&big) > 1_500_000, "{}", detail_json_len(&big));
-        assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Empty);
+        assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Refused);
         assert!(requests(&seen).is_empty(), "never sent");
         let snap = status::snapshot();
-        assert_eq!(snap.history_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into() }]);
+        assert_eq!(snap.history_detail_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into() }]);
         assert!(snap.history.is_none(), "no attempt to count");
 
         // Over the 1,200,000-byte budget but under the service's limit: sent,
@@ -31891,7 +31896,7 @@ mod sync_contract_tests {
         assert!(len > 1_200_000 && len <= 1_500_000, "{len}");
         assert_eq!(crate::sync::push_run_detail(&client, fits).await, PushOutcome::Sent);
         assert_eq!(requests(&seen).len(), 1);
-        assert!(status::snapshot().history_refused.is_empty());
+        assert!(status::snapshot().history_detail_refused.is_empty());
     }
 
     #[tokio::test]
@@ -31910,10 +31915,10 @@ mod sync_contract_tests {
         test_net::set(Some(base), token());
         crate::sync::record_push(SyncKind::History, PushOutcome::Sent, 3, None);
 
-        assert_eq!(crate::sync::push_run_detail(&client, detail.clone()).await, PushOutcome::Sent);
+        assert_eq!(crate::sync::push_run_detail(&client, detail.clone()).await, PushOutcome::Refused);
         let snap = status::snapshot();
         assert_eq!(
-            snap.history_refused,
+            snap.history_detail_refused,
             [HistoryRefusal { kind: "detail".into(), id: detail.run_id.clone(), reason: "too_large".into() }]
         );
         assert_eq!(snap.history.unwrap().count, 3, "the metadata's record stands");
@@ -31928,21 +31933,27 @@ mod sync_contract_tests {
 
         // Stored on a later push: off the list.
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Sent);
-        assert!(status::snapshot().history_refused.is_empty());
+        assert!(status::snapshot().history_detail_refused.is_empty());
     }
 
     #[test]
     fn refused_runs_stay_in_memory_and_never_reach_settings_json() {
         reset(true, false);
         let refusal = |kind: &str, id: &str| HistoryRefusal { kind: kind.into(), id: id.into(), reason: "invalid_value".into() };
-        crate::sync::record_history_refusals(&[], vec![refusal("run", "refused-run-id")], Some(10_000));
+        crate::sync::record_history_refusals(
+            &[],
+            vec![refusal("run", "refused-run-id"), refusal("detail", "refused-detail-id")],
+            Some(10_000),
+        );
         let mut s = AppSettings::default();
         s.set_sync_opted_in_by(SyncKind::History, true, "user_1");
         crate::sync::merge_status_into(&mut s);
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("historyRefused") && !json.contains("refused-run-id"), "{json}");
+        assert!(!json.contains("historyDetailRefused") && !json.contains("refused-detail-id"), "{json}");
         assert!(!json.contains("historyRunCap"), "{json}");
         assert_eq!(status::snapshot().history_refused.len(), 1, "still listed in memory");
+        assert_eq!(status::snapshot().history_detail_refused.len(), 1, "in its own list");
         assert_eq!(status::snapshot().history_run_cap, Some(10_000));
         // One that somehow reached disk is never read back.
         let back: AppSettings = serde_json::from_str(
@@ -31969,6 +31980,373 @@ mod sync_contract_tests {
         apply_history_refusals(&mut list, &[], many);
         assert_eq!(list.len(), crate::sync::MAX_PUSH);
         assert_eq!(list.last().unwrap().id, "x519");
+    }
+
+    // ── Detail heal from the pull's `has_detail` (#1624) ────────────────
+
+    const THIS_MAC: &str = "sample-machine-this";
+    const OTHER_MAC: &str = "sample-machine-other";
+
+    /// A pulled run, read the way `pull_runs` reads one.
+    fn pulled(id: &str, machine: &str, has_detail: Option<bool>) -> SyncRun {
+        let mut v = serde_json::json!({
+            "run_id": id,
+            "machine_id": machine,
+            "task": "sample task",
+            "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00",
+        });
+        if let Some(flag) = has_detail {
+            v["has_detail"] = serde_json::Value::Bool(flag);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// This Mac's terminal runs, newest first, as the heal reads them.
+    struct LocalRuns(Vec<String>);
+
+    impl crate::sync::LocalRunDetails for LocalRuns {
+        fn detail(&self, run_id: &str) -> Option<SyncRunDetail> {
+            self.0.iter().any(|id| id == run_id).then(|| SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+        }
+        fn newest_terminal(&self, n: usize) -> Vec<String> {
+            self.0.iter().take(n).cloned().collect()
+        }
+    }
+
+    fn stored_answers(n: usize) -> Vec<(u16, String)> {
+        (0..n).map(|_| (200, r#"{"ok":true,"refused":[]}"#.to_string())).collect()
+    }
+
+    /// The run ids of the detail pushes the server saw, in order.
+    fn detail_pushes(seen: &Arc<Mutex<Vec<Seen>>>) -> Vec<String> {
+        requests(seen)
+            .iter()
+            .map(|r| {
+                assert!(r.line.starts_with("POST /api/sync-run-detail"), "{}", r.line);
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                assert_eq!(body["run_id"], body["data"]["run_id"]);
+                body["run_id"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn contract_has_detail_is_read_from_the_pull_and_never_written() {
+        reset(true, false);
+        let (base, _) = scripted(vec![
+            (200, fixture("sync-runs.pull.has-detail.response.json")),
+            (200, fixture("sync-runs.pull.response.json")),
+            (200, fixture("sync-runs.pull.page2.response.json")),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        let flags: Vec<(String, Option<bool>)> = runs.iter().map(|r| (r.run_id.clone(), r.has_detail)).collect();
+        assert_eq!(flags, [(fixture_id(2), Some(false)), (fixture_id(1), Some(true))]);
+        assert_eq!(crate::sync::pull_runs(&client).await.unwrap()[0].has_detail, Some(false), "re-synced fixture");
+        // A service older than the field: every run reads None.
+        assert!(crate::sync::pull_runs(&client).await.unwrap().iter().all(|r| r.has_detail.is_none()));
+
+        // Never written: not in a push body, not in the local mirror's blob,
+        // not to the frontend (all three are this serialization).
+        let fixture_run = &fixture_json("sync-runs.pull.has-detail.response.json")["runs"][1];
+        let mut expected = fixture_run.clone();
+        expected.as_object_mut().unwrap().remove("has_detail");
+        assert_eq!(serde_json::to_value(&runs[1]).unwrap(), expected);
+        assert!(!serde_json::to_string(&runs).unwrap().contains("has_detail"));
+
+        // A value that isn't a boolean reads None and keeps the run.
+        for odd in [r#"null"#, r#""yes""#, "1"] {
+            let run: SyncRun = serde_json::from_str(&format!(r#"{{"run_id":"r1","has_detail":{odd}}}"#)).unwrap();
+            assert_eq!(run.has_detail, None, "{odd}");
+        }
+
+        // The fixture's run missing its detail is the one the heal picks.
+        let machine = runs[0].machine_id.clone();
+        assert_eq!(
+            crate::sync::details_to_heal(&runs, &machine, &Default::default()),
+            crate::sync::DetailHeal::Missing(vec![fixture_id(2)])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_heal_sends_only_this_macs_missing_details_newest_first_at_most_25() {
+        reset(true, false);
+        // 60 runs, newest first: every fifth another Mac's, every third with
+        // its detail held, and every seventh of this Mac's gone from it.
+        let pull: Vec<SyncRun> = (0..60)
+            .map(|i| {
+                let machine = if i % 5 == 4 { OTHER_MAC } else { THIS_MAC };
+                pulled(&run_id(i), machine, Some(i % 3 == 0))
+            })
+            .collect();
+        let local = LocalRuns(
+            pull.iter().filter(|r| r.machine_id == THIS_MAC).map(|r| r.run_id.clone()).enumerate()
+                .filter(|(n, _)| n % 7 != 6)
+                .map(|(_, id)| id)
+                .collect(),
+        );
+        let expected: Vec<String> = pull
+            .iter()
+            .filter(|r| r.machine_id == THIS_MAC && r.has_detail == Some(false))
+            .filter(|r| local.0.contains(&r.run_id))
+            .map(|r| r.run_id.clone())
+            .take(25)
+            .collect();
+        assert_eq!(expected.len(), 25, "the cap is what stops it");
+        let (base, seen) = scripted(stored_answers(40)).await;
+        test_net::set(Some(base), token());
+
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
+        assert!(!report.blind);
+        assert_eq!(report.attempted, expected);
+        let pushed = detail_pushes(&seen);
+        assert_eq!(pushed, expected, "only this Mac's missing details, newest first");
+        for id in &pushed {
+            let run = pull.iter().find(|r| &r.run_id == id).unwrap();
+            assert_eq!((run.machine_id.as_str(), run.has_detail), (THIS_MAC, Some(false)));
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_for_held_details_other_macs_or_runs_without_the_field() {
+        reset(true, false);
+        // Once one pulled run carries the field, a run without it isn't sent.
+        let pull = vec![
+            pulled(&run_id(1), THIS_MAC, Some(true)),
+            pulled(&run_id(2), OTHER_MAC, Some(false)),
+            pulled(&run_id(3), THIS_MAC, None),
+        ];
+        let local = LocalRuns((1..=3).map(run_id).collect());
+        let (base, seen) = scripted(stored_answers(3)).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
+        assert_eq!(report, crate::sync::DetailHealReport { blind: false, attempted: vec![] });
+        assert!(requests(&seen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_the_field_the_newest_10_are_sent_as_before() {
+        reset(true, false);
+        let pull: Vec<SyncRun> = (0..4).map(|i| pulled(&run_id(i), THIS_MAC, None)).collect();
+        let local = LocalRuns((100..112).map(run_id).collect());
+        let (base, seen) = scripted(stored_answers(12)).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
+        let newest: Vec<String> = (100..110).map(run_id).collect();
+        assert_eq!(report, crate::sync::DetailHealReport { blind: true, attempted: newest.clone() });
+        assert_eq!(detail_pushes(&seen), newest);
+    }
+
+    #[tokio::test]
+    async fn a_detail_refused_for_good_is_not_sent_again_this_session() {
+        reset(true, false);
+        let (too_large, invalid, fine) = (fixture_id(1), fixture_id(2), fixture_id(3));
+        let pull = |held: bool| {
+            vec![
+                pulled(&too_large, THIS_MAC, Some(false)),
+                pulled(&invalid, THIS_MAC, Some(false)),
+                pulled(&fine, THIS_MAC, Some(held)),
+            ]
+        };
+        let local = LocalRuns(vec![too_large.clone(), invalid.clone(), fine.clone()]);
+        let invalid_answer =
+            format!(r#"{{"ok":true,"refused":[{{"id":"{invalid}","reason":"invalid_value","field":"stages[0].cost_usd"}}]}}"#);
+        let (base, seen) = scripted(vec![
+            (200, fixture("sync-run-detail.push.too-large.response.json")),
+            (200, invalid_answer),
+            (200, r#"{"ok":true,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        let first = crate::sync::heal_run_details(&client, &pull(false), THIS_MAC, &local).await;
+        assert_eq!(first.attempted, [too_large.clone(), invalid.clone(), fine.clone()]);
+        let refused: Vec<(String, String)> =
+            status::snapshot().history_detail_refused.into_iter().map(|r| (r.id, r.reason)).collect();
+        assert_eq!(refused, [(too_large.clone(), "too_large".into()), (invalid.clone(), "invalid_value".into())]);
+
+        // The next launch in this session: both still read false, neither goes.
+        let second = crate::sync::heal_run_details(&client, &pull(true), THIS_MAC, &local).await;
+        assert!(second.attempted.is_empty(), "{second:?}");
+        assert_eq!(requests(&seen).len(), 3);
+        // The blind fallback skips them too.
+        let blind = crate::sync::heal_run_details(&client, &[], THIS_MAC, &LocalRuns(vec![too_large, invalid])).await;
+        assert_eq!(blind, crate::sync::DetailHealReport { blind: true, attempted: vec![] });
+        assert_eq!(requests(&seen).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_detail_waiting_for_its_run_is_sent_again_next_time() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let id = fixture_id(1); // the id the unknown_run fixture names
+        let pull = vec![pulled(&id, THIS_MAC, Some(false))];
+        let local = LocalRuns(vec![id.clone()]);
+        let (base, seen) = scripted(vec![
+            (200, fixture("sync-run-detail.push.unknown-run.response.json")),
+            (200, r#"{"ok":true,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        let first = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        assert_eq!(first.attempted, std::slice::from_ref(&id));
+        let snap = status::snapshot();
+        assert_eq!(
+            snap.history_detail_refused,
+            [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "unknown_run".into() }],
+            "listed, to read as waiting for its run"
+        );
+        assert!(snap.details_refused_for_good().is_empty(), "transient: never in the don't-retry set");
+        assert!(snap.history.is_none());
+        let text = log.text();
+        assert!(!text.lines().any(|l| l.contains("WARN") && l.contains(&id)), "not a warning: {text}");
+
+        // Its run is stored now; the next heal sends the detail and it leaves the list.
+        let second = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        assert_eq!(second.attempted, std::slice::from_ref(&id));
+        assert_eq!(detail_pushes(&seen), [id.clone(), id]);
+        assert!(status::snapshot().history_detail_refused.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_accounts_newest_2000_runs_are_considered() {
+        reset(true, false);
+        // 2,010 runs, newest first, every detail held but this Mac's run at
+        // 1,999 (inside the window) and its ten runs after it (outside).
+        let pull: Vec<SyncRun> =
+            (0..2_010).map(|i| pulled(&run_id(i), THIS_MAC, Some(i < 1_999))).collect();
+        let local = LocalRuns((0..2_010).map(run_id).collect());
+        let (base, seen) = scripted(stored_answers(11)).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::heal_run_details(&reqwest::Client::new(), &pull, THIS_MAC, &local).await;
+        assert_eq!(report.attempted, [run_id(1_999)]);
+        assert_eq!(detail_pushes(&seen), [run_id(1_999)]);
+    }
+
+    #[tokio::test]
+    async fn the_heal_stops_at_a_failed_request_and_when_sync_is_off() {
+        reset(true, false);
+        let pull: Vec<SyncRun> = (0..3).map(|i| pulled(&run_id(i), THIS_MAC, Some(false))).collect();
+        let local = LocalRuns((0..3).map(run_id).collect());
+        let (base, seen) = scripted(vec![(503, "{}".into())]).await;
+        test_net::set(Some(base.clone()), token());
+        let client = reqwest::Client::new();
+        let report = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        assert_eq!(report.attempted, [run_id(0)], "the next launch tries again");
+        assert_eq!(requests(&seen).len(), 1);
+        let rec = status::snapshot().history.unwrap();
+        assert_eq!((rec.outcome, rec.count, rec.http_status), (crate::sync::AttemptOutcome::Failed, 1, Some(503)));
+
+        reset(false, false);
+        test_net::set(Some(base), token());
+        let off = crate::sync::heal_run_details(&client, &pull, THIS_MAC, &local).await;
+        assert!(off.attempted.is_empty());
+        assert_eq!(requests(&seen).len(), 1, "nothing sent while off");
+    }
+
+    // ── Review follow-ups of #1625 ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_push_answer_with_refused_but_no_count_counts_the_rest() {
+        reset(true, false);
+        let runs: Vec<SyncRun> = (1..=3).map(|n| run_of_size(&run_id(n), 2_000)).collect();
+        let answer = format!(r#"{{"ok":true,"refused":[{{"id":"{}","reason":"invalid_value"}}]}}"#, run_id(2));
+        let (base, _) = scripted(vec![(200, answer)]).await;
+        test_net::set(Some(base), token());
+        let report = crate::sync::push_runs_report(&reqwest::Client::new(), runs).await;
+        assert_eq!(report, RunPushReport { outcome: PushOutcome::Sent, stored: 2 }, "sent minus refused");
+        assert_eq!(status::snapshot().history.unwrap().count, 2);
+        let refused: Vec<String> = status::snapshot().history_refused.into_iter().map(|r| r.id).collect();
+        assert_eq!(refused, [run_id(2)]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_detail_with_no_prior_record_records_no_attempt() {
+        reset(true, false);
+        let mut detail: SyncRunDetail =
+            serde_json::from_value(fixture_json("sync-run-detail.push.json")["data"].clone()).unwrap();
+        detail.run_id = fixture_id(1);
+        let (base, _) = scripted(vec![
+            (200, fixture("sync-run-detail.push.too-large.response.json")),
+            (200, fixture("sync-run-detail.push.unknown-run.response.json")),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        assert_eq!(crate::sync::push_run_detail(&client, detail.clone()).await, PushOutcome::Refused);
+        assert!(status::snapshot().history.is_none());
+        assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Refused);
+        assert!(status::snapshot().history.is_none());
+        // The newest reason replaces the entry's.
+        let reasons: Vec<String> = status::snapshot().history_detail_refused.into_iter().map(|r| r.reason).collect();
+        assert_eq!(reasons, ["unknown_run"]);
+    }
+
+    #[test]
+    fn runs_refused_at_the_cap_keep_their_count_whatever_their_details_do() {
+        reset(true, false);
+        let refusal = |kind: &str, n: usize, reason: &str| HistoryRefusal {
+            kind: kind.into(),
+            id: run_id(n),
+            reason: reason.into(),
+        };
+        for n in 0..crate::sync::MAX_PUSH {
+            // At the cap each new run is refused, then its detail: one entry in each list.
+            crate::sync::record_history_refusals(&[], vec![refusal("run", n, "run_cap")], Some(10_000));
+            crate::sync::record_history_refusals(&[], vec![refusal("detail", n, "unknown_run")], None);
+        }
+        let snap = status::snapshot();
+        assert_eq!(snap.history_refused.len(), crate::sync::MAX_PUSH);
+        assert!(snap.history_refused.iter().all(|r| r.kind == "run" && r.reason == "run_cap"));
+        assert_eq!(snap.history_detail_refused.len(), crate::sync::MAX_PUSH);
+        assert!(snap.history_detail_refused.iter().all(|r| r.kind == "detail"));
+        // A stored detail leaves its own list only.
+        crate::sync::record_history_refusals(&[("detail", run_id(0).as_str())], vec![], None);
+        let snap = status::snapshot();
+        assert_eq!((snap.history_refused.len(), snap.history_detail_refused.len()), (500, 499));
+    }
+
+    #[test]
+    fn a_kind_that_is_off_answers_none_of_its_fields() {
+        reset(true, true);
+        crate::sync::record_push(SyncKind::History, PushOutcome::Sent, 2, None);
+        crate::sync::record_history_refusals(
+            &[],
+            vec![
+                HistoryRefusal { kind: "run".into(), id: run_id(1), reason: "run_cap".into() },
+                HistoryRefusal { kind: "detail".into(), id: run_id(2), reason: "too_large".into() },
+            ],
+            Some(10_000),
+        );
+        crate::sync::record_push(SyncKind::Library, PushOutcome::Sent, 1, None);
+        let prefs = |history_sync, library_sync| crate::settings::SyncPrefs { history_sync, library_sync };
+
+        let on = crate::commands::sync_status_for(status::snapshot(), &prefs(true, true));
+        assert!(on.history.is_some() && on.history_run_cap.is_some());
+        assert_eq!((on.history_refused.len(), on.history_detail_refused.len()), (1, 1));
+
+        let off = crate::commands::sync_status_for(status::snapshot(), &prefs(false, true));
+        assert!(off.history.is_none());
+        assert!(off.history_refused.is_empty() && off.history_detail_refused.is_empty());
+        assert_eq!(off.history_run_cap, None, "the cap goes with the rest");
+        assert!(off.library.is_some(), "the other kind is untouched");
+    }
+
+    #[test]
+    fn detail_size_is_close_to_the_services_and_says_where_it_differs() {
+        // What the MAX_DETAIL_BYTES comment says of serde_json against the
+        // service's JSON.stringify (which writes 0, 0.0000032, 10000000000000000).
+        assert_eq!(serde_json::to_string(&0.0_f64).unwrap(), "0.0");
+        assert_eq!(serde_json::to_string(&3.2e-6_f64).unwrap(), "3.2e-6");
+        assert_eq!(serde_json::to_string(&1e-6_f64).unwrap(), "1e-6");
+        assert_eq!(serde_json::to_string(&1e-5_f64).unwrap(), "0.00001");
+        assert_eq!(serde_json::to_string(&1e16_f64).unwrap(), "1e+16");
     }
 }
 

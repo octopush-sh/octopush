@@ -28,6 +28,10 @@
 //! for the status line under each Sync toggle. What the service refused is
 //! listed under it too: library items ([`LibraryRejection`], also kept in
 //! `settings.json`) and runs or run details ([`HistoryRefusal`], in memory only).
+//!
+//! Run details are healed after the launch pull ([`heal_run_details`],
+//! #1624): the pull says which runs' details the account holds
+//! (`has_detail`), and this Mac re-pushes only its own missing ones.
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -100,6 +104,13 @@ pub enum PushOutcome {
     Sent,
     /// A request failed (network or non-2xx); logged.
     Failed,
+    /// A run detail push only ([`push_run_detail`]): not stored because the
+    /// service refuses it, whether it named it in its answer's `refused` or
+    /// this Mac didn't send it because the service would (over
+    /// [`MAX_DETAIL_BYTES`]). Listed in [`SyncStatus`], never recorded as an
+    /// attempt, and not a failure. A run push with some runs refused is
+    /// still `Sent`: it stored the rest.
+    Refused,
 }
 
 impl PushOutcome {
@@ -170,8 +181,9 @@ const MAX_LIBRARY_REJECTIONS_KEPT: usize = 50;
 /// that this Mac did not send because the service would refuse it), #1603.
 /// Kept **in memory only** until a later push of the same run (or detail) is
 /// stored, so Settings › Sync can say so; never written to `settings.json`.
-/// The launch backfill re-pushes the newest runs and details, so a refusal
-/// among them is found again after a restart.
+/// The launch backfill re-pushes the newest runs, and the detail heal the
+/// details the account lacks ([`heal_run_details`]), so a refusal among them
+/// is found again after a restart.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRefusal {
@@ -193,9 +205,25 @@ pub const REFUSED_DETAIL: &str = "detail";
 /// (octopush-api#49): the account keeps the runs it already holds.
 pub const RUN_CAP_REASON: &str = "run_cap";
 
-/// At most this many refused runs and details are remembered (oldest first
-/// out): one backfill's worth, so a backfill refused at the run cap is
-/// counted in full.
+/// The reason of a detail refused because the account doesn't hold its run
+/// (octopush-api#52): the run's push failed, was refused, or hasn't landed
+/// yet. **Transient**, unlike every other detail refusal: once the run is
+/// stored, the pull shows its detail missing and the heal sends it again.
+pub const UNKNOWN_RUN_REASON: &str = "unknown_run";
+
+/// Is a detail refused for this reason refused for good, so that sending
+/// the same detail again can't help (`too_large`, `invalid_value`)? Every
+/// reason but [`UNKNOWN_RUN_REASON`] is: a reason this build doesn't know
+/// is read as permanent, and a restart (the list is in memory only) tries
+/// it once more.
+pub fn detail_refused_for_good(reason: &str) -> bool {
+    reason != UNKNOWN_RUN_REASON
+}
+
+/// At most this many refused runs, and separately this many refused
+/// details, are remembered (oldest first out): one backfill's worth, so a
+/// backfill refused at the run cap is counted in full, and the details of
+/// those runs (refused `unknown_run`) never push them out.
 const MAX_HISTORY_REFUSALS_KEPT: usize = MAX_PUSH;
 
 /// The last attempt per kind — the wire shape of `get_sync_status` and the
@@ -210,12 +238,20 @@ pub struct SyncStatus {
     /// Library items still unsent because the service refused them (#799).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_rejected: Vec<LibraryRejection>,
-    /// Runs and run details the service refused (#1603). Part of
+    /// Runs the service refused (#1603), kind `run`. Part of
     /// `get_sync_status`'s answer, but in memory only: [`Self::for_disk`]
     /// leaves it out of `settings.json` and [`Self::deserialize_lenient`]
     /// never reads it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_refused: Vec<HistoryRefusal>,
+    /// Run details the service refused (#1603), kind `detail`. A list of its
+    /// own (#1624), so a run refused at the run cap, whose detail is then
+    /// refused `unknown_run`, takes one slot in each list rather than two in
+    /// one, and the run cap line's count stays whole. Also what the detail
+    /// heal skips ([`detail_refused_for_good`]). In memory only, like
+    /// `history_refused`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_detail_refused: Vec<HistoryRefusal>,
     /// The account's run cap, as the last run push answer gave it (`cap`,
     /// octopush-api#49), for the line a `run_cap` refusal shows. In memory
     /// only, like `history_refused`.
@@ -248,8 +284,8 @@ impl SyncStatus {
                     .collect()
             })
             .unwrap_or_default();
-        // `history_refused` and `history_run_cap` are in memory only: never
-        // read from disk.
+        // `history_refused`, `history_detail_refused` and `history_run_cap`
+        // are in memory only: never read from disk.
         Ok(SyncStatus {
             history: entry("history"),
             library: entry("library"),
@@ -263,6 +299,7 @@ impl SyncStatus {
             && self.library.is_none()
             && self.library_rejected.is_empty()
             && self.history_refused.is_empty()
+            && self.history_detail_refused.is_empty()
             && self.history_run_cap.is_none()
     }
 
@@ -273,6 +310,7 @@ impl SyncStatus {
         match kind {
             SyncKind::History => {
                 self.history_refused.clear();
+                self.history_detail_refused.clear();
                 self.history_run_cap = None;
             }
             SyncKind::Library => self.library_rejected.clear(),
@@ -281,7 +319,23 @@ impl SyncStatus {
 
     /// The same record without what stays in memory only, for `settings.json`.
     pub fn for_disk(self) -> Self {
-        SyncStatus { history_refused: Vec::new(), history_run_cap: None, ..self }
+        SyncStatus {
+            history_refused: Vec::new(),
+            history_detail_refused: Vec::new(),
+            history_run_cap: None,
+            ..self
+        }
+    }
+
+    /// The runs whose detail the service refused for good
+    /// ([`detail_refused_for_good`]): the detail heal doesn't send them
+    /// again this session.
+    pub fn details_refused_for_good(&self) -> std::collections::HashSet<String> {
+        self.history_detail_refused
+            .iter()
+            .filter(|r| detail_refused_for_good(&r.reason))
+            .map(|r| r.id.clone())
+            .collect()
     }
 
     pub fn get(&self, kind: SyncKind) -> Option<&SyncAttempt> {
@@ -392,9 +446,11 @@ pub(crate) fn record_library_rejections(accepted: &[(String, String)], rejected:
     }
 }
 
-/// Fold one run or detail push's results into the refused list: every
+/// Fold one run or detail push's results into a refused list: every
 /// `(kind, run id)` the service stored leaves it, every refused one joins it
-/// (or updates its reason). Returns whether the list changed. Pure.
+/// (or updates its reason). Returns whether the list changed. Pure; the
+/// caller keeps runs and details in separate lists
+/// ([`record_history_refusals`]).
 pub fn apply_history_refusals(
     list: &mut Vec<HistoryRefusal>,
     stored: &[(&str, &str)],
@@ -416,8 +472,9 @@ pub fn apply_history_refusals(
 }
 
 /// Record which runs (or details) a push got stored and which were refused,
-/// and the account's run cap when the answer gave it. In memory only, and
-/// nothing once the toggle is off.
+/// and the account's run cap when the answer gave it. A refused run goes to
+/// `history_refused`, a refused detail to `history_detail_refused`, each
+/// bounded on its own. In memory only, and nothing once the toggle is off.
 pub(crate) fn record_history_refusals(
     stored: &[(&str, &str)],
     refused: Vec<HistoryRefusal>,
@@ -426,20 +483,26 @@ pub(crate) fn record_history_refusals(
     if !crate::settings::sync_flag_on(SyncKind::History) {
         return;
     }
+    let (details, runs): (Vec<HistoryRefusal>, Vec<HistoryRefusal>) =
+        refused.into_iter().partition(|r| r.kind == REFUSED_DETAIL);
     status::with(|s| {
-        apply_history_refusals(&mut s.history_refused, stored, refused);
+        // `stored` is keyed by kind, so each list only drops its own entries.
+        apply_history_refusals(&mut s.history_refused, stored, runs);
+        apply_history_refusals(&mut s.history_detail_refused, stored, details);
         if run_cap.is_some() {
             s.history_run_cap = run_cap;
         }
     });
 }
 
-/// Record what a push did. `Disabled`, `Empty` and `SignedOut` record nothing,
-/// and neither does an attempt that finishes after the user turned the toggle
-/// off (checked here, and again under the settings write lock when persisting).
+/// Record what a push did. `Disabled`, `Empty`, `SignedOut` and `Refused`
+/// record nothing (a refused detail is listed instead, and nothing was
+/// stored to count), and neither does an attempt that finishes after the user
+/// turned the toggle off (checked here, and again under the settings write
+/// lock when persisting).
 pub(crate) fn record_push(kind: SyncKind, outcome: PushOutcome, count: usize, http_status: Option<u16>) {
     let outcome = match outcome {
-        PushOutcome::Disabled | PushOutcome::Empty | PushOutcome::SignedOut => return,
+        PushOutcome::Disabled | PushOutcome::Empty | PushOutcome::SignedOut | PushOutcome::Refused => return,
         PushOutcome::Sent => AttemptOutcome::Sent,
         PushOutcome::Failed => AttemptOutcome::Failed,
     };
@@ -624,6 +687,23 @@ pub struct SyncRun {
     pub finished_at: Option<String>,
     #[serde(default)]
     pub stages: Vec<SyncStage>,
+    /// Whether the account holds this run's detail, as a pull states it
+    /// (`has_detail`, octopush-api#50): what the detail heal reads
+    /// ([`details_to_heal`]). `None` from an older service that doesn't send
+    /// it, and for a value that isn't a boolean (never a reason to drop the
+    /// run). The service's to state, so it is **never written**: not in a
+    /// push (a run's payload and size are unchanged), not in the local mirror
+    /// and not to the frontend. A `since` pull would carry a stale value (a
+    /// detail push doesn't move the run's push time); the run pull is always
+    /// full ([`pull_runs`]).
+    #[serde(default, skip_serializing, deserialize_with = "bool_or_none")]
+    pub has_detail: Option<bool>,
+}
+
+/// Read a flag where anything but a boolean (a `null`, a number, a string)
+/// reads `None`, so an odd value never fails the record it is on.
+fn bool_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool())
 }
 
 /// A compact per-stage summary — which role ran on which model, and its outcome.
@@ -778,8 +858,13 @@ const DETAIL_TOTAL_BUDGET: usize = 1_200_000;
 /// bytes of its `data` JSON. A bigger one is answered 200 with the run named
 /// in `refused` (`too_large`) and not stored, so this Mac never sends one
 /// ([`push_run_detail`]). Measured as serde_json writes it ([`detail_json_len`]),
-/// which writes a float as `0.0` where the service writes `0`, so in practice
-/// it doesn't undercount.
+/// which is close to, not exactly, what the service measures (its
+/// `JSON.stringify`): a whole float is written `0.0` where the service writes
+/// `0` (2 bytes more), but a float in [1e-6, 1e-5) is written `3.2e-6` where
+/// the service writes `0.0000032` (up to 4 bytes fewer), and one in
+/// [1e16, 1e21) in exponent form too. So a detail within a few bytes of the
+/// limit can pass here and still be refused `too_large` by the service,
+/// which names it in its answer: it is then listed like any refused detail.
 pub(crate) const MAX_DETAIL_BYTES: usize = 1_500_000;
 
 /// A detail's size as the service measures it, see [`MAX_DETAIL_BYTES`].
@@ -974,9 +1059,12 @@ pub fn read_history_push_answer(body: &str) -> HistoryPushAnswer {
 /// the run (and its already-pushed metadata) are never affected. A detail
 /// still over [`MAX_DETAIL_BYTES`] (after [`enforce_detail_budget`], which
 /// every caller runs first) is not sent, since the service would refuse it:
-/// it is recorded as refused (`too_large`) and the push answers `Empty`. A
-/// detail the service names in its answer's `refused` (octopush-api#47) is
-/// recorded the same way, and records no attempt: it was not stored.
+/// it is recorded as refused (`too_large`). A detail the service names in its
+/// answer's `refused` (octopush-api#47, #52) is recorded the same way. Both
+/// answer [`PushOutcome::Refused`] and record no attempt: nothing was
+/// stored. A detail refused `unknown_run` (its run isn't in the account yet)
+/// is listed too, but is transient: the heal sends it again once its run is
+/// stored ([`detail_refused_for_good`]).
 pub async fn push_run_detail(client: &reqwest::Client, detail: SyncRunDetail) -> PushOutcome {
     if !opted_in(SyncKind::History) {
         return PushOutcome::Disabled;
@@ -993,7 +1081,7 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: SyncRunDetail) ->
             reason: "too_large".into(),
         };
         record_history_refusals(&[], vec![refusal], None);
-        return PushOutcome::Empty;
+        return PushOutcome::Refused;
     }
     let Some(token) = access_token().await else {
         return PushOutcome::SignedOut; // signed out → skip silently
@@ -1005,13 +1093,23 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: SyncRunDetail) ->
             let answer = read_history_push_answer(&resp.text().await.unwrap_or_default());
             match answer.refused.iter().find(|r| r.id == detail.run_id) {
                 Some(r) => {
-                    tracing::warn!(
-                        "history sync: the sync service refused the detail of run {}: {}",
-                        r.id,
-                        r.describe()
-                    );
+                    if detail_refused_for_good(&r.reason) {
+                        tracing::warn!(
+                            "history sync: the sync service refused the detail of run {}: {}",
+                            r.id,
+                            r.describe()
+                        );
+                    } else {
+                        // Expected while the run's own push hasn't landed
+                        // (or was refused at the run cap): not a warning.
+                        tracing::debug!(
+                            "history sync: the detail of run {} waits for its run ({})",
+                            r.id,
+                            r.describe()
+                        );
+                    }
                     record_history_refusals(&[], vec![r.refusal(REFUSED_DETAIL)], None);
-                    return PushOutcome::Sent; // answered, not stored: no attempt to count
+                    return PushOutcome::Refused; // answered, not stored: no attempt to count
                 }
                 None => {
                     tracing::debug!("history sync: pushed run detail");
@@ -1116,6 +1214,7 @@ pub fn build_run_payload(db: &Db, run: &crate::db::RunRow, machine_id: &str) -> 
         created_at: run.created_at.clone(),
         finished_at: run.finished_at.clone(),
         stages: stages.iter().map(sync_stage_of).collect(),
+        has_detail: None, // the service's to state; never sent
     }
 }
 
@@ -1521,6 +1620,144 @@ pub async fn pull_runs(client: &reqwest::Client) -> AppResult<Vec<SyncRun>> {
         }
     }
     Err(AppError::Other("history sync pull failed: too many pages".into()))
+}
+
+// ─── Detail heal: re-push the details the account lacks (#1624) ─────────────
+//
+// A run's detail is pushed once, fire-and-forget, when the run ends; a push
+// lost offline or to a 5xx is healed here, after the launch pull, from what
+// the pull says the account holds (`has_detail`), instead of re-pushing the
+// newest few details blindly every launch.
+
+/// The most run details one heal sends.
+pub(crate) const DETAIL_HEAL_MAX: usize = 25;
+
+/// The service keeps at most this many details per account, evicting the one
+/// pushed longest ago to store a new one (octopush-api's rolling window). The
+/// heal looks only at the account's newest this-many runs: re-pushing an older
+/// run's detail would evict a newer one, which the next launch would re-push,
+/// and so on every launch.
+pub(crate) const DETAIL_WINDOW: usize = 2_000;
+
+/// With a service that doesn't say which details it holds, the details of this
+/// Mac's newest this-many terminal runs are re-pushed blindly, as before #1624.
+pub(crate) const DETAIL_HEAL_BLIND: usize = 10;
+
+/// Which run details a heal sends, as [`details_to_heal`] reads a pull.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailHeal {
+    /// The pull said which details the account holds: this Mac's runs, among
+    /// the account's newest [`DETAIL_WINDOW`], whose detail it lacks, newest
+    /// first. The heal sends at most [`DETAIL_HEAL_MAX`] of them.
+    Missing(Vec<String>),
+    /// No pulled run carries `has_detail` (an older service): send the details
+    /// of this Mac's newest [`DETAIL_HEAL_BLIND`] terminal runs.
+    Blind,
+}
+
+/// Read a full run pull for the heal. Pure. `pulled` is in the service's
+/// order, newest run first by its own `created_at` (octopush-api#27), so the
+/// first [`DETAIL_WINDOW`] are the account's newest. A run is a candidate only
+/// when the pull says its detail is missing (`has_detail` false), it is this
+/// Mac's (`machine_id`), and its detail wasn't refused for good this session
+/// (`refused_for_good`, [`SyncStatus::details_refused_for_good`]). Once any
+/// pulled run carries the field, a run without it is never a candidate.
+pub fn details_to_heal(
+    pulled: &[SyncRun],
+    machine_id: &str,
+    refused_for_good: &std::collections::HashSet<String>,
+) -> DetailHeal {
+    if !pulled.iter().any(|r| r.has_detail.is_some()) {
+        return DetailHeal::Blind;
+    }
+    DetailHeal::Missing(
+        pulled
+            .iter()
+            .take(DETAIL_WINDOW)
+            .filter(|r| r.has_detail == Some(false) && r.machine_id == machine_id)
+            .filter(|r| !refused_for_good.contains(&r.run_id))
+            .map(|r| r.run_id.clone())
+            .collect(),
+    )
+}
+
+/// This Mac's runs, as the heal reads them: the local database in the app
+/// (`commands::history_sync_pull`), a fixed set in tests.
+pub trait LocalRunDetails {
+    /// The detail of this Mac's terminal run `run_id`, built and trimmed as
+    /// at terminal time ([`build_stage_detail`], [`enforce_detail_budget`]),
+    /// or `None` when this Mac holds no terminal run with that id.
+    fn detail(&self, run_id: &str) -> Option<SyncRunDetail>;
+    /// The ids of this Mac's newest `n` terminal runs, newest first.
+    fn newest_terminal(&self, n: usize) -> Vec<String>;
+}
+
+/// What a heal did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetailHealReport {
+    /// Whether it was the blind fallback ([`DetailHeal::Blind`]).
+    pub blind: bool,
+    /// The runs whose detail it tried to send, in order: stored, refused or
+    /// failed.
+    pub attempted: Vec<String>,
+}
+
+/// After a **full** run pull ([`pull_runs`], which never sends `since`: a
+/// detail push doesn't move a run's push time, so a `since` pull's
+/// `has_detail` could be stale), send the details the account lacks
+/// ([`details_to_heal`]): at most [`DETAIL_HEAL_MAX`], newest first, or the
+/// blind [`DETAIL_HEAL_BLIND`] when the service doesn't say. A detail refused
+/// for good this session is skipped either way; one refused `unknown_run` is
+/// not, so it goes again once its run is stored. A candidate this Mac holds
+/// no terminal run for takes no slot. **Best-effort**: each detail goes
+/// through [`push_run_detail`] (so it is listed if refused); the heal stops
+/// when sync is turned off, the session ends, or a request fails (the next
+/// launch tries again).
+pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
+    client: &reqwest::Client,
+    pulled: &[SyncRun],
+    machine_id: &str,
+    local: &L,
+) -> DetailHealReport {
+    let mut report = DetailHealReport::default();
+    if !opted_in(SyncKind::History) || machine_id.is_empty() {
+        return report;
+    }
+    let skip = status::with(|s| s.details_refused_for_good());
+    let (candidates, max): (Vec<String>, usize) = match details_to_heal(pulled, machine_id, &skip) {
+        DetailHeal::Missing(ids) => (ids, DETAIL_HEAL_MAX),
+        DetailHeal::Blind => {
+            report.blind = true;
+            let ids = local.newest_terminal(DETAIL_HEAL_BLIND);
+            (ids.into_iter().filter(|id| !skip.contains(id)).collect(), DETAIL_HEAL_BLIND)
+        }
+    };
+    for id in candidates {
+        if report.attempted.len() >= max {
+            break;
+        }
+        let Some(detail) = local.detail(&id) else { continue };
+        let outcome = push_run_detail(client, detail).await;
+        if matches!(outcome, PushOutcome::Disabled | PushOutcome::SignedOut) {
+            break; // nothing was sent
+        }
+        report.attempted.push(id);
+        if outcome == PushOutcome::Failed {
+            break;
+        }
+    }
+    if !report.attempted.is_empty() {
+        tracing::debug!(
+            "history sync: healed {} run detail(s), {}",
+            report.attempted.len(),
+            if report.blind {
+                "the newest (the service doesn't say which it holds)"
+            } else {
+                "the ones the account lacked"
+            }
+        );
+    }
+    report
 }
 
 // ─── Library sync: custom pipelines + roles follow the user (Pro) ───────────

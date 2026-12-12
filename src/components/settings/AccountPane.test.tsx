@@ -338,17 +338,16 @@ describe("AccountPane — runs the sync service refused (#1603)", () => {
     getSyncStatus.mockResolvedValue({
       history: null,
       library: null,
-      historyRefused: [
-        { kind: "run", id: "run-1", reason: "invalid_value" },
-        { kind: "detail", id: "run-2", reason: "too_large" },
-      ],
+      historyRefused: [{ kind: "run", id: "run-1", reason: "invalid_value" }],
+      historyDetailRefused: [{ kind: "detail", id: "run-2", reason: "too_large" }],
     });
     render(<AccountPane />);
     const line = await screen.findByTestId("sync-history-refused");
     expect(line).toHaveTextContent(
       "Not synced · 1 run (invalid cost or token count) · 1 run's journals, artifacts and diffs (over the size limit)",
     );
-    expect(line).toHaveClass("font-mono", "text-octo-warning", "octo-fade-in");
+    expect(line).toHaveClass("font-sans", "text-octo-warning", "octo-fade-in");
+    expect(line).not.toHaveClass("font-mono");
     expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-refused");
     expect(line.getAttribute("title")).toContain("Run run-2, its journals, artifacts and diffs: over the size limit");
   });
@@ -368,9 +367,31 @@ describe("AccountPane — runs the sync service refused (#1603)", () => {
     render(<AccountPane />);
     const line = await screen.findByTestId("sync-history-run-cap");
     expect(line).toHaveTextContent("Your account is at its 10,000-run limit; 2 runs from this Mac aren't synced.");
-    expect(line).toHaveClass("font-mono", "text-octo-warning", "octo-fade-in");
+    expect(line).toHaveClass("font-sans", "text-octo-warning", "octo-fade-in");
+    expect(line).not.toHaveClass("font-mono");
     expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-run-cap");
     expect(screen.queryByTestId("sync-history-refused")).toBeNull();
+  });
+
+  it("a detail waiting for its run says so, and one whose run is listed isn't counted again (#1624)", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: null,
+      library: null,
+      historyRefused: [{ kind: "run", id: "run-1", reason: "run_cap" }],
+      historyDetailRefused: [
+        { kind: "detail", id: "run-1", reason: "unknown_run" },
+        { kind: "detail", id: "run-2", reason: "unknown_run" },
+      ],
+      historyRunCap: 10000,
+    });
+    render(<AccountPane />);
+    const cap = await screen.findByTestId("sync-history-run-cap");
+    expect(cap).toHaveTextContent("Your account is at its 10,000-run limit; 1 run from this Mac isn't synced.");
+    const line = screen.getByTestId("sync-history-refused");
+    expect(line).toHaveTextContent("Not synced · 1 run's journals, artifacts and diffs (waiting for its run)");
+    expect(line.getAttribute("title")).toBe("Run run-2, its journals, artifacts and diffs: waiting for its run");
   });
 
   it("an older status with no refusals or cap shows neither line", async () => {
@@ -423,7 +444,8 @@ describe("AccountPane — library items the sync service refused (#799)", () => 
     expect(line).toHaveTextContent(
       'Not synced · pipeline "Big crew" (over the 64,000-byte limit) · role "Strict reviewer" (edit time over a day ahead of the sync service) · +1 more',
     );
-    expect(line).toHaveClass("font-mono", "text-octo-warning", "octo-fade-in");
+    expect(line).toHaveClass("font-sans", "text-octo-warning", "octo-fade-in");
+    expect(line).not.toHaveClass("font-mono");
     expect(line).toHaveAttribute("data-tour", "settings-account-sync-library-unsent");
     expect(line.getAttribute("title")).toContain('Pipeline "Third": unreadable edit time');
   });

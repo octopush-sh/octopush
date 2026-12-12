@@ -28,8 +28,8 @@ interface SyncPrefsState extends SyncPrefs {
   consumeJustEnabled: (kind: SyncKind) => boolean;
   /** The last push attempt per kind (`get_sync_status`), for the line under
    *  each toggle, and what the service refused: library items (#799), runs
-   *  and run details (#1603). Unreadable ⇒ nothing recorded (the lines stay
-   *  hidden). */
+   *  and, in their own list, run details (#1603, #1624). Unreadable ⇒ nothing
+   *  recorded (the lines stay hidden). */
   status: SyncStatus;
   loadStatus: () => Promise<void>;
 }
@@ -39,6 +39,7 @@ const NO_STATUS: SyncStatus = {
   library: null,
   libraryRejected: [],
   historyRefused: [],
+  historyDetailRefused: [],
   historyRunCap: null,
 };
 
@@ -70,6 +71,7 @@ export const useSyncPrefsStore = create<SyncPrefsState>((set, get) => ({
         library: s?.library ?? null,
         libraryRejected: Array.isArray(s?.libraryRejected) ? s.libraryRejected : [],
         historyRefused: Array.isArray(s?.historyRefused) ? s.historyRefused : [],
+        historyDetailRefused: Array.isArray(s?.historyDetailRefused) ? s.historyDetailRefused : [],
         historyRunCap: typeof s?.historyRunCap === "number" ? s.historyRunCap : null,
       };
     } catch {
