@@ -227,6 +227,33 @@ mod tests {
         assert!(create(&db, "p1", "review", "New review", "worktree", "none", None, None).is_err(), "a new one is refused");
     }
 
+    /// A spike that runs locally (`probe` on `ephemeral`, the wizard's "Runs
+    /// locally, ships nothing") ships nothing, and its Talk keeps the mode it
+    /// chose: only a read-only mission forces Plan only.
+    #[test]
+    fn a_local_spike_ships_nothing_and_talk_is_not_forced_to_plan_only() {
+        use crate::permissions::{thread_mode_state, Mode, ThreadModeState};
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = parking_lot::Mutex::new(Db::open(tmp.path()).unwrap());
+        let thread = {
+            let d = db.lock();
+            d.insert_project("p1", "P", "/tmp/octo-mission-spike").unwrap();
+            d.insert_workspace("w1", "p1", "spike", "Try it", "spike/try-it", None, "", None).unwrap();
+            let ws = d.get_workspace("w1").unwrap().unwrap();
+            let m = ensure_for_workspace(&d, &ws, "probe", "ephemeral").expect("a local spike is allowed");
+            assert_eq!((m.intent.as_str(), m.git_isolation.as_str()), ("probe", "ephemeral"));
+            assert!(ships_nothing(&m.intent, &m.git_isolation), "it ships nothing");
+            d.create_chat_thread("w1", "Spike").unwrap().id
+        };
+        assert_eq!(
+            thread_mode_state(&db, &thread),
+            ThreadModeState { stored: Mode::Edit, effective: Mode::Edit, forced: false },
+            "Talk isn't forced to Plan only"
+        );
+        let m = db.lock().active_mission_for_workspace("w1").unwrap().unwrap();
+        assert!(crate::permissions::mission_ships_nothing(&Ok(Some(m))), "its commands meet the ship-nothing check");
+    }
+
     /// Re-pairing a workspace's mission only ever makes it stricter, on the
     /// one path the app's wizard and `octopush-mcp`'s `create_workspace` share.
     #[test]

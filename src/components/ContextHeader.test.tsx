@@ -1230,6 +1230,15 @@ describe("ContextHeader — the window bar's identity cluster (#1352)", () => {
     expect(card.querySelector("dd")).toHaveTextContent("fix");
   });
 
+  it("names a probe mission a spike, on its glyph and in the mission card", () => {
+    render(<ContextHeader workspaceName="X" branch="spike/x" gitStatus={null} missionIntent="probe" missionId="m1" missionGitIsolation="ephemeral" />);
+    expect(screen.getByRole("img", { name: "Mission intent: spike" })).toHaveAttribute("title", "Mission intent: spike");
+    const card = document.getElementById("octo-branch-provenance")!;
+    expect(card.querySelector("dd")).toHaveTextContent("spike");
+    // A spike that runs locally ships nothing.
+    expect(screen.getByTitle(/ships nothing/i)).toHaveAttribute("data-tour", "context-ships-nothing");
+  });
+
   it("puts the worktree in the mission card, selectable", () => {
     renderHeader({ workspace: makeWorkspace({ worktreePath: "~/Octopush/sample-shop-wt" }) });
     const path = screen.getByTitle("~/Octopush/sample-shop-wt");
