@@ -9527,6 +9527,51 @@ mod orchestrator_tests {
         assert_eq!(run_setup_with_env(script, dir.path(), Duration::from_secs(5), "/usr/bin:/bin", &env).await, Ok(()));
     }
 
+    /// #1619: a Routine's setup script gets its workspace's port block beside
+    /// Conductor's variables; a value the environment already sets is left to
+    /// it; two Routines' workspaces get two different blocks.
+    #[tokio::test]
+    async fn routine_setup_script_sees_its_workspace_port_block() {
+        use crate::routines::{run_setup_with_env, setup_env};
+        use crate::workspace_ports::{CONDUCTOR_PORT, PORT_COUNT_ENV, PORT_ENV};
+        use std::collections::HashMap;
+        use std::time::Duration;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p1", "P", "/repo").unwrap();
+        db.insert_workspace("w1", "p1", "a", "", "routine/a", Some("/wt/a"), "", None).unwrap();
+        db.insert_workspace("w2", "p1", "b", "", "routine/b", Some("/wt/b"), "", None).unwrap();
+
+        let env = setup_env(&db, "w1", "/repo", "/wt/a", "a", |_| false);
+        let block = crate::workspace_ports::ensure(&db, "w1").expect("w1 has a block");
+        let got: HashMap<_, _> = env.iter().cloned().collect();
+        assert_eq!(got[PORT_ENV], block.base.to_string());
+        assert_eq!(got[PORT_COUNT_ENV], block.count.to_string());
+        assert_eq!(got[CONDUCTOR_PORT], block.base.to_string());
+        assert_eq!(got["CONDUCTOR_WORKSPACE_NAME"], "a");
+
+        // The script itself sees them.
+        let dir = tempfile::tempdir().unwrap();
+        let borrowed: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let script = format!(
+            r#"test "$OCTOPUSH_PORT:$OCTOPUSH_PORT_COUNT:$CONDUCTOR_PORT:$CONDUCTOR_WORKSPACE_NAME" = "{b}:{c}:{b}:a""#,
+            b = block.base,
+            c = block.count,
+        );
+        assert_eq!(run_setup_with_env(&script, dir.path(), Duration::from_secs(5), "/usr/bin:/bin", &borrowed).await, Ok(()));
+
+        // A variable already set is left out, so its value wins.
+        let kept = setup_env(&db, "w1", "/repo", "/wt/a", "a", |k| k == PORT_ENV);
+        assert!(kept.iter().all(|(k, _)| k != PORT_ENV), "{kept:?}");
+        assert!(kept.iter().any(|(k, _)| k == PORT_COUNT_ENV), "{kept:?}");
+
+        // Another Routine's workspace gets its own block.
+        let other: HashMap<_, _> = setup_env(&db, "w2", "/repo", "/wt/b", "b", |_| false).into_iter().collect();
+        assert_ne!(other[PORT_ENV], got[PORT_ENV]);
+        let (a, b): (u16, u16) = (got[PORT_ENV].parse().unwrap(), other[PORT_ENV].parse().unwrap());
+        assert!(a.abs_diff(b) >= crate::workspace_ports::BLOCK_SIZE, "blocks overlap: {a} and {b}");
+    }
+
     /// #703: with "Quiet Claude Code in crews and Routines" on, a Routine's own
     /// commands — its fire condition and the fresh worktree's setup script —
     /// run with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, so a `claude`
