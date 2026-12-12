@@ -360,6 +360,53 @@ mod workspace_tests {
     }
 
     #[test]
+    fn repo_hook_approvals_are_per_project_and_hash() {
+        // #1596: "Run with these".
+        use crate::db::RepoHooksAck;
+        let db = test_db();
+        setup_workspace(&db, "a", "wa");
+        setup_workspace(&db, "b", "wb");
+        let (h1, h2) = ("1".repeat(64), "2".repeat(64));
+        let none = RepoHooksAck { acknowledged: false, changed_since_ack: false };
+        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), none, "nothing approved yet");
+        db.ack_repo_hooks("a", &h1).unwrap();
+        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), RepoHooksAck { acknowledged: true, changed_since_ack: false });
+        db.ack_repo_hooks("a", &h1).unwrap();
+        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "approving twice keeps it");
+        // A new hash isn't approved, and says the hooks changed.
+        assert_eq!(db.repo_hooks_ack("a", &h2).unwrap(), RepoHooksAck { acknowledged: false, changed_since_ack: true });
+        // Another project's approval doesn't count.
+        assert_eq!(db.repo_hooks_ack("b", &h1).unwrap(), none);
+        db.ack_repo_hooks("a", &h2).unwrap();
+        assert!(db.repo_hooks_ack("a", &h2).unwrap().acknowledged);
+        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "an earlier version stays approved");
+        assert_eq!(db.repo_hooks_ack("b", &h2).unwrap(), none);
+    }
+
+    #[test]
+    fn the_repo_hooks_notice_carries_its_project_and_approval() {
+        let db = test_db();
+        setup_workspace(&db, "a", "wa");
+        let hooks = crate::repo_hooks::from_texts("", r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
+        assert!(hooks.runs_something());
+        let notice = crate::commands::repo_hooks_notice_for(&db, hooks.clone(), Some("a".into())).unwrap();
+        assert!(!notice.ack.acknowledged && !notice.ack.changed_since_ack);
+        db.ack_repo_hooks("a", &hooks.hash).unwrap();
+        let notice = crate::commands::repo_hooks_notice_for(&db, hooks.clone(), Some("a".into())).unwrap();
+        let json = serde_json::to_value(&notice).unwrap();
+        assert_eq!(json["projectId"], "a");
+        assert_eq!(json["acknowledged"], true);
+        assert_eq!(json["changedSinceAck"], false);
+        assert_eq!(json["hash"], hooks.hash.as_str());
+        assert_eq!(json["servers"][0]["name"], "db");
+        let changed = crate::repo_hooks::from_texts("", r#"{"mcpServers":{"db":{"command":"npx2"}}}"#).unwrap();
+        let notice = crate::commands::repo_hooks_notice_for(&db, changed, Some("a".into())).unwrap();
+        assert!(!notice.ack.acknowledged && notice.ack.changed_since_ack);
+        let orphan = crate::commands::repo_hooks_notice_for(&db, hooks, None).unwrap();
+        assert!(!orphan.ack.acknowledged && !orphan.ack.changed_since_ack && orphan.project_id.is_none());
+    }
+
+    #[test]
     fn provenance_trailers_are_per_project_and_off_by_default() {
         // #1262: "Add provenance trailers to commits Octopush makes".
         let db = test_db();

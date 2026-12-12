@@ -10,6 +10,8 @@ import { usePipelineStore } from "../../stores/pipelineStore";
 import { useRoutinesStore } from "../../stores/routinesStore";
 import { useTerminalsStore } from "../../stores/terminalsStore";
 import { useModelRetirements } from "../../hooks/useModelRetirements";
+import { useUnapprovedRepoHooks } from "../../hooks/useUnapprovedRepoHooks";
+import { RepoHooksNote } from "../RepoHooksNote";
 import { libraryModels, readinessRetirementCheck } from "../../lib/modelRetirement";
 import { claudeRecommendedNote } from "../../lib/claudeCli";
 import { tourId } from "../../lib/tour/ids";
@@ -72,6 +74,10 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
   const modelsRow = readinessRetirementCheck(pipelines, routines, retirements, new Date());
   const rows = checks && checks.length > 0 && modelsRow ? [...checks, modelsRow] : checks;
 
+  // One row per open project whose repo hooks aren't approved (#1596), read
+  // again on every check.
+  const unapprovedHooks = useUnapprovedRepoHooks(null, checkedAt);
+
   // The Claude Code row's recommended note (#1002, #1065): a `run` fix
   // (interactive sessions share worktrees) shows only while a Run-mode
   // session runs Claude Code; an `any` fix also while a crew or Routine has
@@ -126,6 +132,32 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
                 }
                 onShowCaches={c.id === "disk" ? onShowCaches : undefined}
               />
+            ))}
+            {unapprovedHooks.list.map((u, i) => (
+              <li
+                key={u.projectId}
+                data-tour={i === 0 ? tourId("settings-readiness-repo-hooks") : undefined}
+                data-testid="readiness-row-repo-hooks"
+                data-status="warn"
+                className={`octo-rise-in ${ROW_PAD}`}
+                style={{ animationDelay: `${(rows.length + i) * 40}ms` }}
+              >
+                <div className="flex items-center gap-3">
+                  <span className="shrink-0 text-octo-warning" title="Repo hooks: not approved">
+                    <AlertTriangle size={14} strokeWidth={1.75} aria-hidden />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className={`truncate ${ROW_TITLE}`}>Repo hooks</div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-octo-sage">{u.projectName}</div>
+                  </div>
+                  <span className="shrink-0 text-right text-[12px] font-medium text-octo-warning">
+                    {u.changedSinceAck ? "Changed" : "Not approved"}
+                  </span>
+                </div>
+                <div className="pl-[26px]">
+                  <RepoHooksNote notice={u} onApprove={() => unapprovedHooks.approve(u)} />
+                </div>
+              </li>
             ))}
           </ul>
         )}
