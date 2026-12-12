@@ -80,6 +80,7 @@ pub mod github;
 pub mod orchestrator;
 pub mod routines;
 pub mod git_lock;
+pub mod start_from;
 pub mod mcp_setup;
 pub mod readiness;
 pub mod reduce_transparency;
@@ -263,6 +264,8 @@ pub fn run() {
             commands::set_workspace_prerequisite,
             commands::clear_workspace_prerequisite,
             commands::list_workspace_prerequisites,
+            commands::start_from_prerequisite_branch,
+            commands::get_started_from,
             // Workspaces
             commands::create_workspace,
             commands::set_project_setup_script,
@@ -291,6 +294,7 @@ pub fn run() {
             commands::project_collisions,
             commands::workspace_diff_size,
             commands::workspace_ports,
+            commands::workspace_listeners,
             commands::get_git_diff,
             commands::get_committed_diff,
             // Chat
@@ -558,6 +562,8 @@ pub fn run() {
             commands::claude_known_bad_note,
             commands::codex_trust_note,
             commands::repo_hooks_notice,
+            commands::acknowledge_repo_hooks,
+            commands::unapproved_repo_hooks,
             commands::skill_shell_off,
             commands::set_skill_shell_off,
             commands::review_rubric,

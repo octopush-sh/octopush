@@ -10,12 +10,16 @@ const readinessCheck = vi.fn();
 const listPipelines = vi.fn();
 const listRoutines = vi.fn();
 const modelRetirements = vi.fn();
+const unapprovedRepoHooks = vi.fn();
+const acknowledgeRepoHooks = vi.fn();
 vi.mock("../../lib/ipc", () => ({
   ipc: {
     readinessCheck: (...args: unknown[]) => readinessCheck(...args),
     listPipelines: (...args: unknown[]) => listPipelines(...args),
     listRoutines: (...args: unknown[]) => listRoutines(...args),
     modelRetirements: (...args: unknown[]) => modelRetirements(...args),
+    unapprovedRepoHooks: (...args: unknown[]) => unapprovedRepoHooks(...args),
+    acknowledgeRepoHooks: (...args: unknown[]) => acknowledgeRepoHooks(...args),
   },
 }));
 const copyToClipboard = vi.fn();
@@ -54,6 +58,8 @@ beforeEach(() => {
   useTerminalsStore.setState({ terminalsByWs: {} });
   listPipelines.mockReset().mockResolvedValue([]);
   listRoutines.mockReset().mockResolvedValue([]);
+  unapprovedRepoHooks.mockReset().mockResolvedValue([]);
+  acknowledgeRepoHooks.mockReset().mockResolvedValue(undefined);
   modelRetirements.mockReset().mockImplementation(async (models: string[]) =>
     models.filter((m) => m.startsWith("claude-sonnet-4-5")).map((model) => ({
       model, label: "Sonnet 4.5", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
@@ -71,6 +77,42 @@ function relay(agentModel: string) {
     }],
   };
 }
+
+describe("ReadinessCard · repo hooks (#1596)", () => {
+  const unapproved = (projectId: string, projectName: string, changedSinceAck = false) => ({
+    projectId, projectName, hash: projectId.padEnd(64, "0"), acknowledged: false, changedSinceAck, wontLoad: [],
+    hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [], skillShells: [],
+  });
+
+  it("adds one row per open project whose hooks aren't approved, and Run with these clears it", async () => {
+    unapprovedRepoHooks.mockResolvedValue([unapproved("a", "alpha"), unapproved("b", "beta", true)]);
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(2));
+    expect(unapprovedRepoHooks).toHaveBeenCalledWith(null);
+    const [first, second] = screen.getAllByTestId("readiness-row-repo-hooks");
+    expect(first).toHaveAttribute("data-tour", "settings-readiness-repo-hooks");
+    expect(first).toHaveAttribute("data-status", "warn");
+    expect(first).toHaveTextContent("alpha");
+    expect(first).toHaveTextContent("Not approved");
+    expect(first).toHaveTextContent("This repo's own Claude Code config runs 1 hook.");
+    expect(second).not.toHaveAttribute("data-tour");
+    expect(second).toHaveTextContent("Changed");
+    expect(second).toHaveTextContent("This repo's hooks changed since you approved them.");
+    fireEvent.click(within(first).getByRole("button", { name: "Run with these" }));
+    expect(acknowledgeRepoHooks).toHaveBeenCalledWith("a", "a".padEnd(64, "0"));
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(1));
+    expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("beta");
+  });
+
+  it("adds no row when every project's hooks are approved", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await screen.findByTestId("readiness-row-git");
+    await waitFor(() => expect(unapprovedRepoHooks).toHaveBeenCalled());
+    expect(screen.queryByTestId("readiness-row-repo-hooks")).not.toBeInTheDocument();
+  });
+});
 
 describe("ReadinessCard · crew models", () => {
   beforeEach(() => {

@@ -44,7 +44,30 @@ describe("StartsAfterDialog", () => {
     fireEvent.click(screen.getByText("Wait for it"));
 
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(save).toHaveBeenCalledWith("p1", "billing", "docs", "pr_merged", false);
+    expect(save).toHaveBeenCalledWith("p1", "billing", "docs", "pr_merged", false, false);
+  });
+
+  it("offers Start from its branch only with Run passes last gate, off by default", async () => {
+    save.mockResolvedValue(true);
+    const onClose = vi.fn();
+    open(onClose);
+    const branchSwitch = () => screen.queryByRole("switch", { name: "Start from its branch" });
+
+    expect(branchSwitch()).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText(/Fast-forwards to auth's branch/)).toBeInTheDocument();
+    fireEvent.click(branchSwitch()!);
+    expect(branchSwitch()).toHaveAttribute("aria-checked", "true");
+
+    // Pull request merges hides it and turns it off.
+    fireEvent.click(screen.getByRole("radio", { name: "Pull request merges" }));
+    expect(branchSwitch()).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "Run passes last gate" }));
+    expect(branchSwitch()).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(branchSwitch()!);
+    fireEvent.click(screen.getByText("Wait for it"));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(save).toHaveBeenCalledWith("p1", "billing", "auth", "run_finished", true, false);
   });
 
   it("opens on the existing link and can stop the wait", async () => {

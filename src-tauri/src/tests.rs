@@ -360,6 +360,53 @@ mod workspace_tests {
     }
 
     #[test]
+    fn repo_hook_approvals_are_per_project_and_hash() {
+        // #1596: "Run with these".
+        use crate::db::RepoHooksAck;
+        let db = test_db();
+        setup_workspace(&db, "a", "wa");
+        setup_workspace(&db, "b", "wb");
+        let (h1, h2) = ("1".repeat(64), "2".repeat(64));
+        let none = RepoHooksAck { acknowledged: false, changed_since_ack: false };
+        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), none, "nothing approved yet");
+        db.ack_repo_hooks("a", &h1).unwrap();
+        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), RepoHooksAck { acknowledged: true, changed_since_ack: false });
+        db.ack_repo_hooks("a", &h1).unwrap();
+        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "approving twice keeps it");
+        // A new hash isn't approved, and says the hooks changed.
+        assert_eq!(db.repo_hooks_ack("a", &h2).unwrap(), RepoHooksAck { acknowledged: false, changed_since_ack: true });
+        // Another project's approval doesn't count.
+        assert_eq!(db.repo_hooks_ack("b", &h1).unwrap(), none);
+        db.ack_repo_hooks("a", &h2).unwrap();
+        assert!(db.repo_hooks_ack("a", &h2).unwrap().acknowledged);
+        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "an earlier version stays approved");
+        assert_eq!(db.repo_hooks_ack("b", &h2).unwrap(), none);
+    }
+
+    #[test]
+    fn the_repo_hooks_notice_carries_its_project_and_approval() {
+        let db = test_db();
+        setup_workspace(&db, "a", "wa");
+        let hooks = crate::repo_hooks::from_texts("", r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
+        assert!(hooks.runs_something());
+        let notice = crate::commands::repo_hooks_notice_for(&db, hooks.clone(), Some("a".into())).unwrap();
+        assert!(!notice.ack.acknowledged && !notice.ack.changed_since_ack);
+        db.ack_repo_hooks("a", &hooks.hash).unwrap();
+        let notice = crate::commands::repo_hooks_notice_for(&db, hooks.clone(), Some("a".into())).unwrap();
+        let json = serde_json::to_value(&notice).unwrap();
+        assert_eq!(json["projectId"], "a");
+        assert_eq!(json["acknowledged"], true);
+        assert_eq!(json["changedSinceAck"], false);
+        assert_eq!(json["hash"], hooks.hash.as_str());
+        assert_eq!(json["servers"][0]["name"], "db");
+        let changed = crate::repo_hooks::from_texts("", r#"{"mcpServers":{"db":{"command":"npx2"}}}"#).unwrap();
+        let notice = crate::commands::repo_hooks_notice_for(&db, changed, Some("a".into())).unwrap();
+        assert!(!notice.ack.acknowledged && notice.ack.changed_since_ack);
+        let orphan = crate::commands::repo_hooks_notice_for(&db, hooks, None).unwrap();
+        assert!(!orphan.ack.acknowledged && !orphan.ack.changed_since_ack && orphan.project_id.is_none());
+    }
+
+    #[test]
     fn provenance_trailers_are_per_project_and_off_by_default() {
         // #1262: "Add provenance trailers to commits Octopush makes".
         let db = test_db();
@@ -26097,6 +26144,13 @@ mod secret_guard_tests {
         (dir, repo)
     }
 
+    /// A database with no workspace, so a push or a PR from any folder is
+    /// held by the secret guard alone.
+    fn no_mission() -> parking_lot::Mutex<crate::db::Db> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        parking_lot::Mutex::new(crate::db::Db::open(tmp.path()).unwrap())
+    }
+
     /// Point `settings.json` at a temp file for this thread.
     struct SettingsGuard(tempfile::TempDir);
     impl SettingsGuard {
@@ -26277,7 +26331,7 @@ mod secret_guard_tests {
         assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().summary().unwrap(), Some("init"));
 
         commit_all(&repo, "leak");
-        let push = crate::commands::push_branch(path.clone(), None).await;
+        let push = crate::commands::push_branch_in(&no_mission(), path.clone(), None).await;
         let e = push.expect_err("push refused");
         assert!(matches!(e, crate::error::AppError::SecretsFound { .. }));
         assert!(!e.to_string().contains(&secret));
@@ -26288,7 +26342,7 @@ mod secret_guard_tests {
         // `main` must not contain the leak for a PR from feature: rewind it.
         let init = head.parent(0).unwrap();
         repo.branch("main", &init, true).unwrap();
-        let pr = crate::commands::create_pull_request(path, "main".into(), "t".into(), "b".into(), false, None).await;
+        let pr = crate::commands::create_pull_request_in(&no_mission(), path, "main".into(), "t".into(), "b".into(), false, None).await;
         assert!(matches!(pr, Err(crate::error::AppError::SecretsFound { .. })));
     }
 
@@ -26332,21 +26386,21 @@ mod secret_guard_tests {
         // there is no remote).
         {
             let _s = SettingsGuard::new(serde_json::json!({}));
-            let shown = match crate::commands::push_branch(path.clone(), None).await {
+            let shown = match crate::commands::push_branch_in(&no_mission(), path.clone(), None).await {
                 Err(crate::error::AppError::SecretsFound { fingerprint, .. }) => fingerprint,
                 other => panic!("expected SecretsFound, got {:?}", other.map(|_| ())),
             };
-            let r = crate::commands::push_branch(path.clone(), Some(shown.clone())).await;
+            let r = crate::commands::push_branch_in(&no_mission(), path.clone(), Some(shown.clone())).await;
             assert!(!matches!(r, Err(crate::error::AppError::SecretsFound { .. })));
             // A fingerprint that doesn't match the fresh scan is refused.
-            let r = crate::commands::push_branch(path.clone(), Some("0".repeat(64))).await;
+            let r = crate::commands::push_branch_in(&no_mission(), path.clone(), Some("0".repeat(64))).await;
             assert!(matches!(r, Err(crate::error::AppError::SecretsFound { .. })));
             // A new secret after the dialog: the old fingerprint no longer
             // covers it, and the refusal carries the new findings.
             let more = true_positives().remove(4).2;
             std::fs::write(dir.path().join("more.ts"), format!("{more}\n")).unwrap();
             commit_all(&repo, "more");
-            match crate::commands::push_branch(path.clone(), Some(shown)).await {
+            match crate::commands::push_branch_in(&no_mission(), path.clone(), Some(shown)).await {
                 Err(crate::error::AppError::SecretsFound { findings, total, .. }) => {
                     assert_eq!(total, 2);
                     assert!(findings.iter().any(|f| f.file == "more.ts"));
@@ -26356,7 +26410,7 @@ mod secret_guard_tests {
         }
         // Setting off: no scan at all.
         let _s = SettingsGuard::new(serde_json::json!({ "secretGuardEnabled": false }));
-        let r = crate::commands::push_branch(path, None).await;
+        let r = crate::commands::push_branch_in(&no_mission(), path, None).await;
         assert!(!matches!(r, Err(crate::error::AppError::SecretsFound { .. })));
     }
 
@@ -26385,8 +26439,112 @@ mod secret_guard_tests {
         repo.reference("refs/heads/-x", head, false, "test").unwrap();
         repo.set_head("refs/heads/-x").unwrap();
         let path = dir.path().to_string_lossy().to_string();
-        let err = crate::commands::push_branch(path, None).await.unwrap_err().to_string();
+        let err = crate::commands::push_branch_in(&no_mission(), path, None).await.unwrap_err().to_string();
         assert!(err.contains("isn't a valid branch name"), "{err}");
+    }
+
+    /// A workspace at `root` in a fresh database, with an active mission of
+    /// `intent` on `git` (#1592).
+    fn workspace_with_mission(root: &str, intent: &str, git: &str) -> parking_lot::Mutex<crate::db::Db> {
+        let db = no_mission();
+        db.lock().insert_project("p1", "P", "/tmp/octo-ship-nothing-p").unwrap();
+        db.lock().insert_workspace("w1", "p1", "w", "", "feat/x", Some(root), "", None).unwrap();
+        db.lock().insert_mission("m1", Some("w1"), "p1", intent, "Sample", "active", None, git, "none", "{}").unwrap();
+        db
+    }
+
+    /// A workspace repo on `feat/x` whose `origin` is a local bare repo, and
+    /// that remote: (tmp, workspace path, remote path).
+    fn repo_with_bare_remote() -> (tempfile::TempDir, String, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let remote = tmp.path().join("remote.git");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::create_dir_all(&ws).unwrap();
+        git(tmp.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(&ws, &["init", "-q", "-b", "feat/x"]);
+        git(&ws, &["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&ws, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        (tmp, ws.to_string_lossy().into_owned(), remote)
+    }
+
+    /// The branches `remote` holds.
+    fn remote_refs(remote: &Path) -> String {
+        let out = std::process::Command::new("git").args(["--git-dir", remote.to_str().unwrap(), "for-each-ref"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The message of an `AppError::Other` refusal (its `Display` adds
+    /// `other: `, which the frontend strips).
+    fn refusal(r: crate::error::AppResult<()>) -> String {
+        match r {
+            Err(crate::error::AppError::Other(m)) => m,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// In a `test` mission on `ephemeral` Review's push and the PR composer
+    /// refuse with the one line (#1592), whatever the secret guard says and
+    /// before any git or gh process: the remote receives nothing. A `build`
+    /// mission still pushes.
+    #[tokio::test]
+    async fn push_and_pr_refuse_in_a_mission_that_ships_nothing() {
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let db = workspace_with_mission(&ws, "test", "ephemeral");
+        let push = crate::commands::push_branch_in(&db, ws.clone(), None).await.map(|_| ());
+        assert_eq!(refusal(push), crate::ship_barrier::PUBLISH_REFUSAL);
+        let pr = crate::commands::create_pull_request_in(&db, ws.clone(), "main".into(), "t".into(), "b".into(), false, None).await;
+        assert_eq!(refusal(pr.map(|_| ())), crate::ship_barrier::PUBLISH_REFUSAL);
+        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+        // The PR composer refuses before it reads the branch: a folder that
+        // isn't even a repository gets the same line.
+        let bare = tempfile::tempdir().unwrap();
+        let path = bare.path().to_string_lossy().into_owned();
+        let db = workspace_with_mission(&path, "test", "ephemeral");
+        let pr = crate::commands::create_pull_request_in(&db, path, "main".into(), "t".into(), "b".into(), false, None).await;
+        assert_eq!(refusal(pr.map(|_| ())), crate::ship_barrier::PUBLISH_REFUSAL);
+
+        // Regression: a build mission pushes.
+        let db = workspace_with_mission(&ws, "build", "worktree");
+        crate::commands::push_branch_in(&db, ws.clone(), None).await.expect("a build mission pushes");
+        assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "{}", remote_refs(&remote));
+    }
+
+    /// The port a test drawer run printed as `port=<n>`, whatever else the
+    /// login shell's startup files print around it.
+    fn printed_port(r: &crate::commands::TestRunResult) -> Option<String> {
+        r.stdout.lines().find_map(|l| l.trim().strip_prefix("port=")).map(|p| p.trim().to_string())
+    }
+
+    /// Review's test drawer runs as a Run terminal of its workspace does
+    /// (#1592): in a ship-nothing workspace behind the barrier, so a `git
+    /// push` in the test command is refused and the remote receives nothing,
+    /// with the workspace's ports; in a delivering one with the ports and no
+    /// barrier.
+    #[tokio::test]
+    async fn the_test_drawer_runs_behind_the_barrier_with_the_workspace_ports() {
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let db = workspace_with_mission(&ws, "test", "ephemeral");
+        let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
+        assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "git push origin feat/x".into()).await.unwrap();
+        assert_ne!(r.exit_code, 0, "the push ran: {r:?}");
+        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+        let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
+        assert!(crate::ship_barrier::terminal_bin(&env).is_some(), "behind the barrier: {env:?}");
+
+        let db = workspace_with_mission(&ws, "build", "worktree");
+        let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
+        let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
+        assert_eq!(crate::ship_barrier::terminal_bin(&env), None, "no barrier: {env:?}");
+        assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()));
+        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
+        assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
     }
 
     const HEX: &str = "0123456789abcdef";
@@ -29760,6 +29918,150 @@ mod prerequisite_tests {
         }
         let db = Db::open(tmp.path()).unwrap();
         assert_eq!(after_of(&db, "w2").as_deref(), Some("w1"));
+    }
+}
+
+// ── "Starts after", slice 3 (#1595): start from the prerequisite's branch ──
+#[cfg(test)]
+mod start_from_tests {
+    use crate::db::Db;
+    use crate::start_from::{read, run, StartedFrom};
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tempfile::{tempdir, NamedTempFile, TempDir};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str, text: &str) -> String {
+        std::fs::write(dir.join(file), text).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A repo on `main` with two worktrees made from it: `auth-flow` (one
+    /// commit ahead) and `billing`, which waits on it and branches from it.
+    struct Fixture {
+        _dir: TempDir,
+        _db_file: NamedTempFile,
+        db: Mutex<Db>,
+        auth: PathBuf,
+        billing: PathBuf,
+        auth_tip: String,
+        main_tip: String,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@t.dev"]);
+        git(&root, &["config", "user.name", "T"]);
+        let main_tip = commit(&root, "README.md", "readme\n");
+        let auth = dir.path().join("wt-auth");
+        let billing = dir.path().join("wt-billing");
+        git(&root, &["worktree", "add", "-q", "-b", "auth-flow", auth.to_str().unwrap(), "main"]);
+        git(&root, &["worktree", "add", "-q", "-b", "billing", billing.to_str().unwrap(), "main"]);
+        let auth_tip = commit(&auth, "auth.ts", "export const auth = 1;\n");
+
+        let db_file = NamedTempFile::new().unwrap();
+        let db = Db::open(db_file.path()).unwrap();
+        db.insert_project("p1", "p1", root.to_str().unwrap()).unwrap();
+        db.insert_workspace("auth", "p1", "auth-flow", "", "auth-flow", auth.to_str(), "", Some("main")).unwrap();
+        db.insert_workspace("billing", "p1", "billing", "", "billing", billing.to_str(), "", Some("main")).unwrap();
+        db.set_workspace_prerequisite("billing", "auth", "run_finished", true, false).unwrap();
+        Fixture { _dir: dir, _db_file: db_file, db: Mutex::new(db), auth, billing, auth_tip, main_tip }
+    }
+
+    fn head(dir: &Path) -> String {
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn refusal(f: &Fixture) -> String {
+        run(&f.db, "billing").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_clean_branch_behind_the_prerequisite_fast_forwards_and_is_recorded() {
+        let f = fixture();
+        let outcome = run(&f.db, "billing").unwrap();
+        let expected = StartedFrom { workspace: "auth-flow".into(), branch: "auth-flow".into(), sha: f.auth_tip.clone() };
+        assert_eq!(outcome.reason, None);
+        assert_eq!(outcome.started_from.as_ref(), Some(&expected));
+        assert_eq!(head(&f.billing), f.auth_tip);
+        assert_eq!(git(&f.billing, &["rev-parse", "refs/heads/billing"]), f.auth_tip);
+        assert!(f.billing.join("auth.ts").exists());
+        // The prerequisite's worktree is untouched.
+        assert_eq!(head(&f.auth), f.auth_tip);
+
+        // The app_meta row.
+        let db = f.db.lock();
+        let raw = db.meta_get("started_from:billing").unwrap().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json, serde_json::json!({ "workspace": "auth-flow", "branch": "auth-flow", "sha": f.auth_tip }));
+        assert_eq!(read(&db, "billing").unwrap(), Some(expected));
+        assert_eq!(read(&db, "auth").unwrap(), None);
+    }
+
+    #[test]
+    fn a_branch_with_commits_of_its_own_is_left_unchanged() {
+        let f = fixture();
+        let own = commit(&f.billing, "billing.ts", "export const billing = 1;\n");
+        let outcome = run(&f.db, "billing").unwrap();
+        assert_eq!(outcome.started_from, None);
+        assert_eq!(outcome.reason.as_deref(), Some("billing has commits of its own, so it stays on main."));
+        assert_eq!(head(&f.billing), own);
+        assert!(!f.billing.join("auth.ts").exists());
+        assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_dirty_tree_is_left_unchanged() {
+        let f = fixture();
+        std::fs::write(f.billing.join("README.md"), "edited, not committed\n").unwrap();
+        let outcome = run(&f.db, "billing").unwrap();
+        assert_eq!(outcome.started_from, None);
+        assert_eq!(outcome.reason.as_deref(), Some("billing has uncommitted changes, so it stays on main."));
+        assert_eq!(head(&f.billing), f.main_tip);
+        assert_eq!(std::fs::read_to_string(f.billing.join("README.md")).unwrap(), "edited, not committed\n");
+        assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+
+    #[test]
+    fn another_projects_mission_a_missing_prerequisite_or_no_flag_is_refused() {
+        let f = fixture();
+        {
+            let db = f.db.lock();
+            db.insert_project("p2", "p2", "/tmp/octo-start-from-p2").unwrap();
+            db.insert_workspace("x1", "p2", "x1", "", "auth-flow", None, "", None).unwrap();
+            db.conn_ref()
+                .execute("UPDATE workspaces SET after_workspace_id = 'x1' WHERE id = 'billing'", [])
+                .unwrap();
+        }
+        assert_eq!(refusal(&f), "other: A mission can only start from a mission of its own project.");
+
+        f.db.lock()
+            .conn_ref()
+            .execute("UPDATE workspaces SET after_workspace_id = 'gone' WHERE id = 'billing'", [])
+            .unwrap();
+        assert_eq!(refusal(&f), "other: The mission it waits on was not found.");
+
+        f.db.lock().set_workspace_prerequisite("billing", "auth", "run_finished", false, false).unwrap();
+        assert_eq!(refusal(&f), "other: billing doesn't start from its prerequisite's branch.");
+
+        f.db.lock().clear_workspace_prerequisite("billing").unwrap();
+        assert_eq!(refusal(&f), "other: billing doesn't wait on another mission.");
+        assert_eq!(run(&f.db, "nope").unwrap_err().to_string(), "other: Mission not found.");
+
+        // Nothing moved and nothing was recorded.
+        assert_eq!(head(&f.billing), f.main_tip);
+        assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
     }
 }
 

@@ -184,6 +184,39 @@ pub fn terminal_refusal(why: &str) -> String {
     format!("This workspace's mission ships nothing, and its terminal couldn't be put behind the process barrier ({why}).")
 }
 
+/// What Review's push and the PR composer get in a workspace whose mission
+/// ships nothing (#1592). The frontend says the same
+/// (`src/lib/missionIntent.ts`, `PUBLISH_REFUSAL`); a Vitest beside it reads
+/// this line, so a Rust change that drifts fails there.
+pub const PUBLISH_REFUSAL: &str = "This mission ships nothing, so Octopush doesn't push or open pull requests from it.";
+
+/// Refuse a push or a pull request the app itself would start from `root`
+/// (#1592) when it is a workspace's worktree whose active mission ships
+/// nothing ([`PUBLISH_REFUSAL`]). A mission that can't be read counts as
+/// one that ships nothing (`permissions::mission_ships_nothing`); a folder
+/// that is no workspace's worktree is let through, as its terminals are.
+pub fn refuse_publish(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<(), String> {
+    let db = db.lock();
+    let Some((id, _)) = db.workspace_by_path(root).ok().flatten() else { return Ok(()) };
+    if crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&id)) {
+        return Err(PUBLISH_REFUSAL.to_string());
+    }
+    Ok(())
+}
+
+/// What Review's test drawer runs its command with on top of the app's own
+/// environment (#1592): what a Run terminal opened on `root` gets, the
+/// workspace's port block (`workspace_ports::ensure_for_root`) and, when its
+/// mission ships nothing, the barrier ([`terminal_env_for_root`]). `Err`
+/// when the barrier can't be set up: the command doesn't run.
+pub fn test_command_env(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<HashMap<String, String>, String> {
+    let mut env = terminal_env_for_root(db, root)?;
+    if let Some(block) = crate::workspace_ports::ensure_for_root(&db.lock(), root) {
+        block.apply_env(&mut env);
+    }
+    Ok(env)
+}
+
 /// The environment `pid` started with, from the kernel (`KERN_PROCARGS2`
 /// on macOS, `/proc/<pid>/environ` on Linux): read without touching the
 /// process. `None` when the OS can't say.

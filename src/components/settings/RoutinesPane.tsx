@@ -28,6 +28,8 @@ import {
   type RoutineRetirementNotice,
 } from "../../lib/modelRetirement";
 import { useModelRetirements } from "../../hooks/useModelRetirements";
+import { useUnapprovedRepoHooks } from "../../hooks/useUnapprovedRepoHooks";
+import { RepoHooksNote } from "../RepoHooksNote";
 import { launchablePipelines } from "../../lib/firstBuild";
 import {
   draftFromRoutine,
@@ -89,6 +91,11 @@ export function RoutinesPane() {
     }),
   );
   const firstRetiring = routines.find((r) => retiringById.has(r.id))?.id;
+
+  // A Routine whose project's repo hooks aren't approved: "Run with these".
+  const unapprovedHooks = useUnapprovedRepoHooks(routines.map((r) => r.projectId));
+  const hooksByProject = new Map(unapprovedHooks.list.map((u) => [u.projectId, u]));
+  const firstUnapproved = routines.find((r) => hooksByProject.has(r.projectId))?.id;
 
   const projectName = useMemo(() => {
     const m = new Map(recent.map((p) => [p.id, p.name]));
@@ -190,6 +197,13 @@ export function RoutinesPane() {
                       )}
                       {retiringById.has(r.id) && (
                         <RetirementLine notice={retiringById.get(r.id)!} now={now} tour={r.id === firstRetiring} />
+                      )}
+                      {hooksByProject.has(r.projectId) && (
+                        <RepoHooksNote
+                          notice={hooksByProject.get(r.projectId)!}
+                          onApprove={() => unapprovedHooks.approve(hooksByProject.get(r.projectId)!)}
+                          tour={r.id === firstUnapproved ? tourId("routines-repo-hooks") : undefined}
+                        />
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">

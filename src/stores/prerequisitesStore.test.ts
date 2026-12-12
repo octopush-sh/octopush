@@ -15,6 +15,8 @@ const mockIpc = {
   listRuns: vi.fn<(id: string) => Promise<Run[]>>(),
   getRun: vi.fn<(id: string) => Promise<{ run: Run | null; stages: RunStage[] }>>(),
   findPrForBranch: vi.fn(),
+  startFromPrerequisiteBranch: vi.fn(),
+  getStartedFrom: vi.fn(),
 };
 vi.mock("../lib/ipc", () => ({ ipc: mockIpc }));
 const pushToast = vi.fn();
@@ -32,6 +34,7 @@ vi.mock("./runsStore", async () => {
 const { usePrerequisitesStore, __resetPrerequisites } = await import("./prerequisitesStore");
 const { useWorkspaceStore } = await import("./workspaceStore");
 const { useRunsStore } = await import("./runsStore");
+const { useStartedFromStore } = await import("./startedFromStore");
 
 const workspace = (id: string, task = ""): Workspace => ({
   id, projectId: "p1", name: id, task, branch: id, worktreePath: `/wt/${id}`, setupScript: "",
@@ -53,6 +56,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   __resetPrerequisites();
   usePrerequisitesStore.setState({ byWs: {}, holdByWs: {}, queuedByWs: {} });
+  useStartedFromStore.setState({ byWs: {} });
   useRunsStore.setState({ activeRunIdByWs: {}, launcherPrefill: null });
   setLauncherPrefill.mockImplementation((p: LauncherPrefill | null) => useRunsStore.setState({ launcherPrefill: p }));
   useWorkspaceStore.setState({
@@ -80,6 +84,59 @@ describe("prerequisitesStore", () => {
     await usePrerequisitesStore.getState().check();
     expect(mockIpc.clearWorkspacePrerequisite).toHaveBeenCalledTimes(1);
     expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the branch alone when the link doesn't start from it", async () => {
+    mockIpc.listRuns.mockResolvedValue([run("completed")]);
+    await load([link()]);
+
+    expect(setLauncherPrefill).toHaveBeenCalled();
+    expect(mockIpc.startFromPrerequisiteBranch).not.toHaveBeenCalled();
+  });
+
+  it("starts from the prerequisite's branch before the link is cleared and the launcher seeded", async () => {
+    const order: string[] = [];
+    mockIpc.startFromPrerequisiteBranch.mockImplementation(async () => {
+      order.push("branch");
+      return { startedFrom: { workspace: "w1", branch: "w1", sha: "a1b2c3d4e5" }, reason: null };
+    });
+    mockIpc.clearWorkspacePrerequisite.mockImplementation(async () => void order.push("clear"));
+    setLauncherPrefill.mockImplementation((p: LauncherPrefill | null) => {
+      order.push("seed");
+      useRunsStore.setState({ launcherPrefill: p });
+    });
+    mockIpc.listRuns.mockResolvedValue([run("completed")]);
+    await load([link({ branchFromPrerequisite: true })]);
+
+    expect(mockIpc.startFromPrerequisiteBranch).toHaveBeenCalledWith("w2");
+    expect(order).toEqual(["branch", "clear", "seed"]);
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      body: "w1's run passed its last gate. It starts from w1's branch. Its brief and crew wait in Direct for Begin the run.",
+    }));
+    expect(useStartedFromStore.getState().byWs.w2).toEqual({ workspace: "w1", branch: "w1", sha: "a1b2c3d4e5" });
+  });
+
+  it("says why the mission didn't start from the prerequisite's branch", async () => {
+    mockIpc.startFromPrerequisiteBranch.mockResolvedValue({
+      startedFrom: null, reason: "w2 has commits of its own, so it stays on main.",
+    });
+    mockIpc.listRuns.mockResolvedValue([run("completed")]);
+    await load([link({ branchFromPrerequisite: true })]);
+
+    expect(setLauncherPrefill).toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      body: "w1's run passed its last gate. w2 has commits of its own, so it stays on main. Its brief and crew wait in Direct for Begin the run.",
+    }));
+    expect(useStartedFromStore.getState().byWs.w2).toBeUndefined();
+  });
+
+  it("never starts from the branch for a pull request link", async () => {
+    mockIpc.findPrForBranch.mockResolvedValue(pr("merged"));
+    mockIpc.listRuns.mockResolvedValue([run("completed")]);
+    await load([link({ afterCondition: "pr_merged", branchFromPrerequisite: true })]);
+
+    expect(setLauncherPrefill).toHaveBeenCalled();
+    expect(mockIpc.startFromPrerequisiteBranch).not.toHaveBeenCalled();
   });
 
   it("keeps waiting on a halted run, and says so", async () => {
@@ -124,12 +181,17 @@ describe("prerequisitesStore", () => {
   it("save passes auto-start through; a refusal is toasted in plain words", async () => {
     mockIpc.setWorkspacePrerequisite.mockResolvedValueOnce(link({ autoStart: true }));
     mockIpc.listRuns.mockResolvedValue([]);
-    expect(await usePrerequisitesStore.getState().save("p1", "w2", "w1", "run_finished", true)).toBe(true);
-    expect(mockIpc.setWorkspacePrerequisite).toHaveBeenCalledWith("w2", "w1", "run_finished", true);
+    expect(await usePrerequisitesStore.getState().save("p1", "w2", "w1", "run_finished", false, true)).toBe(true);
+    expect(mockIpc.setWorkspacePrerequisite).toHaveBeenCalledWith("w2", "w1", "run_finished", false, true);
     expect(usePrerequisitesStore.getState().byWs.w2).toEqual(link({ autoStart: true }));
 
+    // Starting from its branch is never sent for a pull request link.
+    mockIpc.setWorkspacePrerequisite.mockResolvedValueOnce(link({ afterCondition: "pr_merged" }));
+    await usePrerequisitesStore.getState().save("p1", "w2", "w1", "pr_merged", true, false);
+    expect(mockIpc.setWorkspacePrerequisite).toHaveBeenLastCalledWith("w2", "w1", "pr_merged", false, false);
+
     mockIpc.setWorkspacePrerequisite.mockRejectedValueOnce("other: These missions would wait on each other.");
-    expect(await usePrerequisitesStore.getState().save("p1", "w1", "w2", "run_finished", false)).toBe(false);
+    expect(await usePrerequisitesStore.getState().save("p1", "w1", "w2", "run_finished", false, false)).toBe(false);
     expect(usePrerequisitesStore.getState().byWs.w1).toBeUndefined();
     expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ level: "error", body: "These missions would wait on each other." }));
   });

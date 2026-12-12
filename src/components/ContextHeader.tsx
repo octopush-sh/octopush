@@ -15,6 +15,7 @@ import { MidTruncate, seatEllipsis } from "./primitives/MidTruncate";
 import { HeaderSandbox } from "./HeaderSandbox";
 import { portRange, useWorkspacePorts } from "../hooks/useWorkspacePorts";
 import { FOCUS_RING } from "./controls/Button";
+import { useStartedFromStore } from "../stores/startedFromStore";
 
 const STATUS_TOKEN: Record<StatusCategory, string> = {
   inProgress: "text-state-blue",
@@ -251,8 +252,18 @@ export function ContextHeader({
       ? parents[parentIssue.parentKey]
       : undefined;
 
-  const base =
-    workspace?.fromBranch && workspace.fromBranch !== branch ? workspace.fromBranch : null;
+  // A mission started from another's branch (#1595) says so in its Base row.
+  const workspaceId = workspace?.id ?? null;
+  const startedFrom = useStartedFromStore((s) => (workspaceId ? s.byWs[workspaceId] : null));
+  useEffect(() => {
+    if (workspaceId) void useStartedFromStore.getState().read(workspaceId);
+  }, [workspaceId]);
+  const base = startedFrom
+    ? `${startedFrom.workspace}'s branch (${startedFrom.sha.slice(0, 7)})`
+    : workspace?.fromBranch && workspace.fromBranch !== branch ? workspace.fromBranch : null;
+  const baseTitle = startedFrom
+    ? `Started from ${startedFrom.workspace}'s branch ${startedFrom.branch} at ${startedFrom.sha.slice(0, 7)}`
+    : "Base branch this workspace was created from";
   const IntentIcon = missionIntent ? INTENT_ICON[missionIntent] ?? Hammer : null;
   // The name: the ticket's summary when one resolves, else the workspace's
   // own name. Keyed so a workspace switch re-runs the entrance.
@@ -407,7 +418,7 @@ export function ContextHeader({
               <Row label="Base">
                 <span
                   className="octo-selectable min-w-0 break-words font-mono text-[11.5px]"
-                  title="Base branch this workspace was created from"
+                  title={baseTitle}
                 >
                   {base}
                 </span>

@@ -55,37 +55,63 @@ function unpricedIn(stages: { model: string | null; cost_usd: number }[], unpric
   ];
 }
 
+type MarkedStage = { model: string | null; status: string; includes_unpriced?: boolean };
+
+/** The summary stage that stands in for stages cut to fit the sync size
+ *  limit: status "truncated", no model (`drop_trailing_stages`). */
+function isFoldSummary(s: MarkedStage): boolean {
+  return s.status === "truncated" && !s.model;
+}
+
 /** Whether a run's summary stage says stages folded into it (cut to fit the
  *  sync size limit) were unpriced on the Mac that ran them (#978). Their
  *  models didn't travel, so this Mac can't check them itself. */
-function foldedUnpriced(stages: { includes_unpriced?: boolean }[]): boolean {
-  return stages.some((s) => s.includes_unpriced === true);
+function foldedUnpriced(stages: MarkedStage[]): boolean {
+  return stages.some((s) => s.includes_unpriced === true && isFoldSummary(s));
+}
+
+/** Whether a stage's cost had no figure when it was synced (#1601): it is
+ *  sent as 0 marked unpriced, and is an unknown, never a free stage. */
+function noFigure(s: MarkedStage | undefined): boolean {
+  return !!s && s.includes_unpriced === true && !isFoldSummary(s);
 }
 
 const FOLDED_UNPRICED_TITLE =
   "Some stages were folded into one summary to fit the sync limit, and at least one had no price on the Mac that ran it — those calls are not counted as spend or as savings.";
 
-function runUnpricedTitle(models: string[], folded: boolean): string {
-  if (models.length === 0) return FOLDED_UNPRICED_TITLE;
-  return folded ? `${unpricedTitle(models)} ${FOLDED_UNPRICED_TITLE}` : unpricedTitle(models);
+const NO_FIGURE_STAGE_TITLE = "This stage's cost didn't reach the account, so it isn't counted.";
+
+const NO_FIGURE_RUN_TITLE = "A stage's cost didn't reach the account, so it isn't counted.";
+
+function runUnpricedTitle(models: string[], folded: boolean, missing: boolean): string {
+  return [
+    models.length > 0 ? unpricedTitle(models) : "",
+    missing ? NO_FIGURE_RUN_TITLE : "",
+    folded ? FOLDED_UNPRICED_TITLE : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** A run's total; " + unpriced" in mute when some of its stages can't be
- *  priced (by model, or folded into its summary stage), or just "unpriced"
- *  when none of them could (never "$0.00"). */
+ *  priced (by model, folded into its summary stage, or with no figure), or
+ *  just "unpriced" when none of them could (never "$0.00"). */
 function RunTotal({
   costUsd,
   unpricedModels,
-  folded = false,
+  stages,
 }: {
   costUsd: number;
   unpricedModels: string[];
-  folded?: boolean;
+  stages: MarkedStage[];
 }) {
-  const flagged = unpricedModels.length > 0 || folded;
+  const folded = foldedUnpriced(stages);
+  const missing = stages.some(noFigure);
+  const flagged = unpricedModels.length > 0 || folded || missing;
+  const title = runUnpricedTitle(unpricedModels, folded, missing);
   if (costUsd === 0 && flagged) {
     return (
-      <span className="text-octo-mute" title={runUnpricedTitle(unpricedModels, folded)}>
+      <span className="text-octo-mute" title={title}>
         unpriced
       </span>
     );
@@ -94,7 +120,7 @@ function RunTotal({
     <>
       {formatUsd(costUsd)}
       {flagged && (
-        <span className="text-octo-mute" title={runUnpricedTitle(unpricedModels, folded)}>
+        <span className="text-octo-mute" title={title}>
           {" "}+ unpriced
         </span>
       )}
@@ -252,11 +278,7 @@ function RunList({
                 <span className={`shrink-0 ${meta.className}`}>{meta.glyph}</span>
                 <span className="min-w-0 flex-1 truncate text-[13px] text-octo-ivory">{run.task}</span>
                 <span className="shrink-0 font-mono text-[12px] text-octo-ivory octo-tabular">
-                  <RunTotal
-                    costUsd={run.cost_usd}
-                    unpricedModels={unpricedIn(run.stages, unpriced)}
-                    folded={foldedUnpriced(run.stages)}
-                  />
+                  <RunTotal costUsd={run.cost_usd} unpricedModels={unpricedIn(run.stages, unpriced)} stages={run.stages} />
                 </span>
               </div>
               <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px] text-octo-mute">
@@ -320,7 +342,7 @@ function RunDetailView({ run, unpriced }: { run: SyncedRun; unpriced: ReadonlySe
           <RunTotal
             costUsd={run.cost_usd}
             unpricedModels={unpricedIn([...run.stages, ...(detail?.stages ?? [])], unpriced)}
-            folded={foldedUnpriced(run.stages)}
+            stages={run.stages}
           />
         </span>
         {detail && detail.stages.length > 0 && (
@@ -363,6 +385,9 @@ function RunDetailView({ run, unpriced }: { run: SyncedRun; unpriced: ReadonlySe
               key={`${detail.run_id}-${stage.position}`}
               stage={stage}
               unpriced={!!stage.model && unpriced.has(stage.model)}
+              // The summary at the same position had no figure: an unknown,
+              // even when this Mac could price the model.
+              missing={noFigure(run.stages[stage.position])}
             />
           ))}
         </div>
@@ -371,7 +396,15 @@ function RunDetailView({ run, unpriced }: { run: SyncedRun; unpriced: ReadonlySe
   );
 }
 
-function StageSection({ stage, unpriced }: { stage: SyncedRunStageDetail; unpriced: boolean }) {
+function StageSection({
+  stage,
+  unpriced,
+  missing,
+}: {
+  stage: SyncedRunStageDetail;
+  unpriced: boolean;
+  missing: boolean;
+}) {
   const RoleIcon = iconForRole(stage.role);
   const word = stageStatusWord(stage.status);
   return (
@@ -386,7 +419,11 @@ function StageSection({ stage, unpriced }: { stage: SyncedRunStageDetail; unpric
           {stage.position + 1}
           {stage.model ? ` · ${stage.model}` : ""} · {word}
         </span>
-        {unpriced && stage.cost_usd === 0 ? (
+        {missing ? (
+          <span className="shrink-0 font-mono text-[11px] text-octo-mute" title={NO_FIGURE_STAGE_TITLE}>
+            unpriced
+          </span>
+        ) : unpriced && stage.cost_usd === 0 ? (
           <span className="shrink-0 font-mono text-[11px] text-octo-mute" title={unpricedTitle(stage.model ? [stage.model] : [])}>
             unpriced
           </span>

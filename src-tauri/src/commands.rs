@@ -1672,6 +1672,23 @@ pub async fn workspace_ports(
     Ok(crate::workspace_ports::ensure(&state.db.lock(), &workspace_id))
 }
 
+/// What the workspace is serving (#1594): the TCP ports its terminals, its
+/// runs' stages and their descendants listen on, sorted by port.
+#[tauri::command]
+pub async fn workspace_listeners(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Vec<crate::workspace_ports::Listener>> {
+    let live = state.pty.lock().list_live_sessions().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "workspace listeners: the terminal daemon can't be listed");
+        Vec::new()
+    });
+    let db = std::sync::Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::workspace_ports::listeners(&db, &workspace_id, &live))
+        .await
+        .map_err(|e| AppError::Other(format!("workspace listeners: {e}")))
+}
+
 /// The size of a workspace's diff against its base ([`crate::git_ops::DiffSize`]),
 /// for Mission Control's settled and needs-you cards. `None` when the
 /// workspace or its worktree is gone, it isn't a git repo, or the diff timed
@@ -5751,6 +5768,29 @@ pub async fn clear_workspace_prerequisite(
     state.db.lock().clear_workspace_prerequisite(&workspace_id)
 }
 
+/// Start `workspace_id` from its prerequisite's branch (#1595): fast-forward
+/// only, under the waiting worktree's git lock. Both missions come from the
+/// database. Returns the record, or why the mission stays where it is.
+#[tauri::command]
+pub async fn start_from_prerequisite_branch(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<crate::start_from::StartOutcome> {
+    let worktree = crate::start_from::resolve(&state.db.lock(), &workspace_id)?.worktree;
+    let _guard = crate::git_lock::git_lock(&worktree).await;
+    crate::start_from::run(&state.db, &workspace_id)
+}
+
+/// What `workspace_id` started from, when it started from another mission's
+/// branch.
+#[tauri::command]
+pub async fn get_started_from(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Option<crate::start_from::StartedFrom>> {
+    crate::start_from::read(&state.db.lock(), &workspace_id)
+}
+
 #[tauri::command]
 pub async fn close_project(
     state: State<'_, AppState>,
@@ -7989,6 +8029,22 @@ pub async fn pr_draft_context(
 /// the branch first.
 #[tauri::command]
 pub async fn create_pull_request(
+    state: State<'_, AppState>,
+    workspace_path: String,
+    base: String,
+    title: String,
+    body: String,
+    draft: bool,
+    allow_findings: Option<String>,
+) -> AppResult<crate::github::Pr> {
+    create_pull_request_in(&state.db, workspace_path, base, title, body, draft, allow_findings).await
+}
+
+/// [`create_pull_request`] against `db`. In a workspace whose mission ships
+/// nothing it refuses (#1592) before the secret scan and before any git or
+/// gh process starts (`ship_barrier::refuse_publish`).
+pub async fn create_pull_request_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
     workspace_path: String,
     base: String,
     title: String,
@@ -7997,6 +8053,7 @@ pub async fn create_pull_request(
     allow_findings: Option<String>,
 ) -> AppResult<crate::github::Pr> {
     let path = expand_tilde(&workspace_path);
+    crate::ship_barrier::refuse_publish(db, &path).map_err(AppError::Other)?;
     if title.trim().is_empty() {
         return Err(AppError::Other("A pull request needs a title.".into()));
     }
@@ -8728,8 +8785,20 @@ pub fn push_command(branch: &str) -> AppResult<String> {
 /// refuses with `AppError::SecretsFound` unless `allow_findings` matches the
 /// fresh scan's fingerprint.
 #[tauri::command]
-pub async fn push_branch(workspace_path: String, allow_findings: Option<String>) -> AppResult<String> {
+pub async fn push_branch(state: State<'_, AppState>, workspace_path: String, allow_findings: Option<String>) -> AppResult<String> {
+    push_branch_in(&state.db, workspace_path, allow_findings).await
+}
+
+/// [`push_branch`] against `db`. In a workspace whose mission ships nothing
+/// it refuses (#1592) before the secret scan and before any git process
+/// starts (`ship_barrier::refuse_publish`).
+pub async fn push_branch_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    allow_findings: Option<String>,
+) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
+    crate::ship_barrier::refuse_publish(db, &workspace_path).map_err(AppError::Other)?;
     {
         let p = workspace_path.clone();
         crate::secret_scan::guard(allow_findings, move || {
@@ -8943,17 +9012,32 @@ pub struct TestRunResult {
 /// Run a test command via the user's login shell (inherits SSH_AUTH_SOCK,
 /// PATH, etc.) in the given workspace directory. Times out after 60 seconds.
 #[tauri::command]
-pub async fn run_test_command(workspace_path: String, command: String) -> AppResult<TestRunResult> {
+pub async fn run_test_command(state: State<'_, AppState>, workspace_path: String, command: String) -> AppResult<TestRunResult> {
+    run_test_command_in(&state.db, workspace_path, command).await
+}
+
+/// [`run_test_command`] against `db`. The command starts as a Run terminal
+/// of the workspace does (#1592): with its port block and, when its mission
+/// ships nothing, behind the process barrier, or not at all
+/// (`ship_barrier::test_command_env`).
+pub async fn run_test_command_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    command: String,
+) -> AppResult<TestRunResult> {
     use tokio::process::Command as TokioCommand;
     use tokio::time::{timeout, Duration};
 
     let workspace_path = expand_tilde(&workspace_path);
+    let env = crate::ship_barrier::test_command_env(db, &workspace_path)
+        .map_err(|why| AppError::Other(crate::ship_barrier::terminal_refusal(&why)))?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
 
     let run = async {
         TokioCommand::new(&shell)
             .arg("-lc")
             .arg(&command)
+            .envs(&env)
             .current_dir(&workspace_path)
             .output()
             .await
@@ -10267,14 +10351,113 @@ pub struct CodexTrustNote {
     pub how: String,
 }
 
+/// What a repo's own Claude Code config runs, the project it belongs to and
+/// whether the user approved this version of it ("Run with these", #1596).
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoHooksNotice {
+    #[serde(flatten)]
+    pub hooks: crate::repo_hooks::RepoHooks,
+    /// `None` for a worktree no project owns: nothing to approve it for.
+    pub project_id: Option<String>,
+    #[serde(flatten)]
+    pub ack: crate::db::RepoHooksAck,
+}
+
+/// [`RepoHooksNotice`] of `hooks` for `project_id`, read from the database.
+pub fn repo_hooks_notice_for(
+    db: &crate::db::Db,
+    hooks: crate::repo_hooks::RepoHooks,
+    project_id: Option<String>,
+) -> AppResult<RepoHooksNotice> {
+    let ack = match &project_id {
+        Some(id) => db.repo_hooks_ack(id, &hooks.hash)?,
+        None => crate::db::RepoHooksAck::default(),
+    };
+    Ok(RepoHooksNotice { hooks, project_id, ack })
+}
+
 /// Direct launcher: the hooks, status line and MCP servers this worktree's
 /// committed `.claude/settings.json` and `.mcp.json` run in a Claude Code
-/// stage. Read-only; `None` when they run nothing or are missing or malformed.
+/// stage, and whether the user approved them for its project. Read-only;
+/// `None` when they run nothing or are missing or malformed.
 #[tauri::command]
-pub async fn repo_hooks_notice(workspace_path: String) -> AppResult<Option<crate::repo_hooks::RepoHooks>> {
-    tokio::task::spawn_blocking(move || crate::repo_hooks::read(std::path::Path::new(&workspace_path)))
+pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
+    let path = workspace_path.clone();
+    let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(std::path::Path::new(&path)))
         .await
-        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))
+        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    let Some(hooks) = hooks else { return Ok(None) };
+    let db = state.db.lock();
+    let project_id = db.project_id_for_worktree(&workspace_path)?;
+    repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+}
+
+/// "Run with these" (#1596): approve the version `hash` of the repo hooks of
+/// `project_id`, which must be a project Octopush knows.
+#[tauri::command]
+pub async fn acknowledge_repo_hooks(state: State<'_, AppState>, project_id: String, hash: String) -> AppResult<()> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Other("not a repo hooks hash".into()));
+    }
+    let db = state.db.lock();
+    let project = db.get_project(&project_id)?.ok_or_else(|| AppError::Other(format!("no project {project_id}")))?;
+    db.ack_repo_hooks(&project.id, &hash)
+}
+
+/// One project whose repo hooks run something the user hasn't approved.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnapprovedRepoHooks {
+    pub project_name: String,
+    #[serde(flatten)]
+    pub notice: RepoHooksNotice,
+}
+
+/// Routines and Readiness (#1596): the projects whose checkout's repo hooks
+/// run something not approved: those of `project_ids`, or every open
+/// project when `None`. Read from each project's own path.
+#[tauri::command]
+pub async fn unapproved_repo_hooks(
+    state: State<'_, AppState>,
+    project_ids: Option<Vec<String>>,
+) -> AppResult<Vec<UnapprovedRepoHooks>> {
+    let projects: Vec<(String, String, String)> = {
+        let db = state.db.lock();
+        match project_ids {
+            None => db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect(),
+            Some(ids) => {
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(p) = db.get_project(&id)? {
+                        out.push((p.id, p.name, p.path));
+                    }
+                }
+                out
+            }
+        }
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        projects
+            .into_iter()
+            .filter_map(|(id, name, path)| {
+                crate::repo_hooks::read(std::path::Path::new(&path))
+                    .filter(crate::repo_hooks::RepoHooks::runs_something)
+                    .map(|hooks| (id, name, hooks))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    let db = state.db.lock();
+    let mut out = Vec::new();
+    for (id, project_name, hooks) in read {
+        let notice = repo_hooks_notice_for(&db, hooks, Some(id))?;
+        if !notice.ack.acknowledged {
+            out.push(UnapprovedRepoHooks { project_name, notice });
+        }
+    }
+    Ok(out)
 }
 
 /// Direct launcher: whether the project of `workspace_id` turned on "Don't

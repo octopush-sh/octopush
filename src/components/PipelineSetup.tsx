@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
-import { repoHooksItems, repoHooksLine, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE } from "../lib/repoHooks";
+import {
+  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, RUN_WITH_THESE_TITLE, repoHooksApproval, repoHooksApprovedLine, repoHooksItems, repoHooksLine,
+  SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
+} from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
@@ -24,7 +27,7 @@ import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
-import { AlertTriangle, CircleDollarSign, CircleDot, FileUp, Info, Plus, WifiOff } from "lucide-react";
+import { AlertTriangle, ChevronRight, CircleDollarSign, CircleDot, FileUp, Info, Plus, WifiOff } from "lucide-react";
 import { Button, FOCUS_RING } from "./controls/Button";
 import { Chip } from "./controls/Chip";
 import { Fact } from "./genesis/Fact";
@@ -320,6 +323,20 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, workspacePath]);
+  // "Run with these" (#1596): approving this version quiets the note to one
+  // line until the hooks change. Begin the run never waits on it.
+  const hooksApproval = repoHooks ? repoHooksApproval(repoHooks) : "none";
+  const [hooksOpen, setHooksOpen] = useState(false);
+  const [approvingHooks, setApprovingHooks] = useState(false);
+  const approveRepoHooks = () => {
+    if (!repoHooks?.projectId) return;
+    const { projectId, hash } = repoHooks;
+    setApprovingHooks(true);
+    ipc.acknowledgeRepoHooks(projectId, hash)
+      .then(() => setRepoHooks((n) => (n && n.hash === hash ? { ...n, acknowledged: true, changedSinceAck: false } : n)))
+      .catch(() => pushToast({ level: "error", title: "Couldn't approve this repo's hooks" }))
+      .finally(() => setApprovingHooks(false));
+  };
   // The project's "Don't run skill shell commands in crews": offered when the
   // repo's skills run some, and kept in view while it is on.
   const [skillShellOff, setSkillShellOff] = useState(false);
@@ -740,15 +757,70 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               </p>
             )}
             {repoHooks && (
-              <div data-tour="direct-launcher-repo-hooks" data-testid="launcher-repo-hooks" className="octo-rise-in flex items-start gap-2 px-1">
-                <Info size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-mute" />
-                <div className="min-w-0">
-                  <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{repoHooksLine(repoHooks, sandboxed)}</p>
-                  <ul className="m-0 mt-0.5 list-none p-0">
-                    {repoHooksItems(repoHooks).map((item, i) => (
-                      <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
-                    ))}
-                  </ul>
+              <div
+                data-tour="direct-launcher-repo-hooks"
+                data-testid="launcher-repo-hooks"
+                data-approval={hooksApproval}
+                className="octo-rise-in flex items-start gap-2 px-1"
+              >
+                {hooksApproval === "changed" ? (
+                  <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-warning" />
+                ) : (
+                  <Info size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-mute" />
+                )}
+                <div className="min-w-0 flex-1">
+                  {hooksApproval === "approved" ? (
+                    <>
+                      <button
+                        type="button"
+                        aria-expanded={hooksOpen}
+                        aria-controls="launcher-repo-hooks-list"
+                        onClick={() => setHooksOpen((o) => !o)}
+                        className={`flex items-center gap-1 rounded-control text-left text-[12.5px] leading-[1.5] text-octo-mute hover:text-octo-sage ${FOCUS_RING}`}
+                      >
+                        {repoHooksApprovedLine(repoHooks)}
+                        <ChevronRight
+                          size={12}
+                          aria-hidden
+                          className={`shrink-0 transition-transform duration-[var(--dur-quick)] ease-[var(--ease-octo)] ${hooksOpen ? "rotate-90" : ""}`}
+                        />
+                      </button>
+                      <Reveal open={hooksOpen} id="launcher-repo-hooks-list">
+                        <ul className="m-0 mt-0.5 list-none p-0">
+                          {repoHooksItems(repoHooks).map((item, i) => (
+                            <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
+                          ))}
+                        </ul>
+                      </Reveal>
+                    </>
+                  ) : (
+                    <>
+                      {hooksApproval === "changed" && (
+                        <p data-testid="launcher-repo-hooks-changed" className="m-0 text-[12.5px] leading-[1.5] text-octo-warning">
+                          {REPO_HOOKS_CHANGED_LINE}
+                        </p>
+                      )}
+                      <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{repoHooksLine(repoHooks, sandboxed)}</p>
+                      <ul className="m-0 mt-0.5 list-none p-0">
+                        {repoHooksItems(repoHooks).map((item, i) => (
+                          <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
+                        ))}
+                      </ul>
+                      {hooksApproval !== "none" && repoHooks.projectId && (
+                        <Button
+                          variant="quiet"
+                          size="sm"
+                          tour={tourId("direct-launcher-repo-hooks-ack")}
+                          title={RUN_WITH_THESE_TITLE}
+                          disabledReason={approvingHooks ? "Approving…" : null}
+                          onClick={approveRepoHooks}
+                          className="-ml-2 mt-1"
+                        >
+                          {RUN_WITH_THESE}
+                        </Button>
+                      )}
+                    </>
+                  )}
                   {repoHooks.wontLoad.length > 0 && (
                     <div data-tour="direct-launcher-wont-load" data-testid="launcher-wont-load" className="mt-1">
                       <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{WONT_LOAD_LINE}</p>

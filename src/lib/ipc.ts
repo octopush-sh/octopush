@@ -82,6 +82,20 @@ export interface Prerequisite {
   autoStart: boolean;
 }
 
+/** The record of a mission started from another's branch (`app_meta`
+ *  `started_from:<id>`): the prerequisite's name, its branch, the commit. */
+export interface StartedFrom {
+  workspace: string;
+  branch: string;
+  sha: string;
+}
+
+/** `start_from_prerequisite_branch`: the record, or why it didn't move. */
+export interface StartFromOutcome {
+  startedFrom: StartedFrom | null;
+  reason: string | null;
+}
+
 // ─── Direct mode (orchestration) — types ──────────────────────────────────
 
 export type AgentSubstrate = "api" | "cli";
@@ -853,9 +867,10 @@ export interface SyncedRunStage {
   model: string | null;
   status: string;
   cost_usd: number;
-  /** Only on the summary stage that stands in for stages cut to fit the sync
-   *  size limit: one of them was unpriced on the Mac that ran it (#978).
-   *  Absent (false) on every other stage and on older payloads. */
+  /** On the summary stage that stands in for stages cut to fit the sync size
+   *  limit: one of them was unpriced on the Mac that ran it (#978). On any
+   *  other stage: its cost had no figure (#1601). Absent (false) otherwise
+   *  and on older payloads. */
   includes_unpriced?: boolean;
 }
 export interface SyncedRunStageDetail {
@@ -1095,9 +1110,17 @@ export const ipc = {
   listWorkspacePrerequisites: (projectId: string) =>
     invoke<Prerequisite[]>("list_workspace_prerequisites", { projectId }),
   /** Replaces any earlier link; refused (in English) for a cycle or an archived prerequisite. */
-  setWorkspacePrerequisite: (workspaceId: string, afterWorkspaceId: string, condition: PrerequisiteCondition, autoStart: boolean) =>
-    invoke<Prerequisite>("set_workspace_prerequisite", { workspaceId, afterWorkspaceId, condition, branchFromPrerequisite: false, autoStart }),
+  setWorkspacePrerequisite: (workspaceId: string, afterWorkspaceId: string, condition: PrerequisiteCondition,
+                             branchFromPrerequisite: boolean, autoStart: boolean) =>
+    invoke<Prerequisite>("set_workspace_prerequisite", { workspaceId, afterWorkspaceId, condition, branchFromPrerequisite, autoStart }),
   clearWorkspacePrerequisite: (workspaceId: string) => invoke<void>("clear_workspace_prerequisite", { workspaceId }),
+  /** Fast-forward the waiting mission to its prerequisite's branch (#1595),
+   *  read from its link: the record, or why it stays where it is. Call it
+   *  before the link is cleared. */
+  startFromPrerequisiteBranch: (workspaceId: string) =>
+    invoke<StartFromOutcome>("start_from_prerequisite_branch", { workspaceId }),
+  /** What a mission started from, when it started from another's branch. */
+  getStartedFrom: (workspaceId: string) => invoke<StartedFrom | null>("get_started_from", { workspaceId }),
 
   // ─── Workspaces ─────────────────────────────────────────────────
   createWorkspace: (projectId: string, projectPath: string, name: string, task: string,
@@ -2346,6 +2369,13 @@ export const ipc = {
   /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs, or null. Read-only. */
   repoHooksNotice: (workspacePath: string) =>
     invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath }),
+  /** "Run with these" (#1596): approve this version (`hash`) of the project's repo hooks. */
+  acknowledgeRepoHooks: (projectId: string, hash: string) =>
+    invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
+  /** The projects whose repo hooks run something not approved: those of
+   *  `projectIds`, or every open project when null. Read from each project's path. */
+  unapprovedRepoHooks: (projectIds: string[] | null = null) =>
+    invoke<UnapprovedRepoHooks[]>("unapproved_repo_hooks", { projectIds }),
   /** Whether the workspace's project turned on "Don't run skill shell commands in crews". */
   skillShellOff: (workspaceId: string) =>
     invoke<boolean>("skill_shell_off", { workspaceId }),
@@ -2721,6 +2751,19 @@ export interface RepoHooksNotice {
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
    *  Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB. */
   wontLoad: string[];
+  /** The project the worktree belongs to; null when none owns it (#1596). */
+  projectId?: string | null;
+  /** The user chose "Run with these" for this `hash` in this project. */
+  acknowledged?: boolean;
+  /** Not approved, but another version of this project's hooks was. */
+  changedSinceAck?: boolean;
+}
+
+/** A project whose checkout's repo hooks run something the user hasn't
+ *  approved (`commands::unapproved_repo_hooks`, #1596). */
+export interface UnapprovedRepoHooks extends RepoHooksNotice {
+  projectId: string;
+  projectName: string;
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

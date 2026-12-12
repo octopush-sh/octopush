@@ -36,6 +36,7 @@ const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
 const setSkillShellOffMock = vi.hoisted(() => vi.fn());
+const acknowledgeHooksMock = vi.hoisted(() => vi.fn());
 const repoCrewsMock = vi.hoisted(() => vi.fn());
 const readRepoCrewMock = vi.hoisted(() => vi.fn());
 const planResumeDefaultMock = vi.hoisted(() => vi.fn());
@@ -45,7 +46,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
     ...actual,
     ipc: {
       ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
-      skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock,
+      skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock,
     },
@@ -92,6 +93,8 @@ beforeEach(() => {
   skillShellOffMock.mockResolvedValue(false);
   setSkillShellOffMock.mockReset();
   setSkillShellOffMock.mockResolvedValue(undefined);
+  acknowledgeHooksMock.mockReset();
+  acknowledgeHooksMock.mockResolvedValue(undefined);
   planResumeDefaultMock.mockReset();
   planResumeDefaultMock.mockResolvedValue(true);
   storeState.setPlanAutoResume.mockReset();
@@ -782,6 +785,91 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(screen.getByTestId("launcher-repo-hooks")).toHaveTextContent("and it runs inside the sandbox.");
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalled();
+  });
+
+  describe("Run with these (#1596)", () => {
+    const hooksNotice = (extra: Record<string, unknown>) => ({
+      hooks: [
+        { event: "PreToolUse", matcher: "Bash", kind: "command", runs: "./scripts/guard.sh" },
+        { event: "Stop", matcher: null, kind: "command", runs: "say done" },
+      ],
+      servers: [{ name: "db", runs: "npx -y db-mcp" }],
+      skillShells: [],
+      hash: "ab".repeat(32),
+      wontLoad: [],
+      projectId: "p1",
+      ...extra,
+    });
+    const renderLauncher = (onBegin = vi.fn()) =>
+      render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+
+    it("offers Run with these on hooks not yet approved, approves them and quiets the note to one line", async () => {
+      repoHooksMock.mockResolvedValue(hooksNotice({ acknowledged: false, changedSinceAck: false }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      const onBegin = vi.fn();
+      renderLauncher(onBegin);
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "pending");
+      expect(note).toHaveTextContent("This repo's own Claude Code config runs 2 hooks and 1 MCP server.");
+      expect(screen.queryByTestId("launcher-repo-hooks-changed")).not.toBeInTheDocument();
+      const ack = screen.getByRole("button", { name: "Run with these" });
+      expect(ack).toHaveAttribute("data-tour", "direct-launcher-repo-hooks-ack");
+      expect(ack).toHaveAttribute("data-variant", "quiet");
+      fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+      expect(onBegin).toHaveBeenCalledTimes(1);
+      fireEvent.click(ack);
+      expect(acknowledgeHooksMock).toHaveBeenCalledWith("p1", "ab".repeat(32));
+      await waitFor(() => expect(screen.getByTestId("launcher-repo-hooks")).toHaveAttribute("data-approval", "approved"));
+      expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+    });
+
+    it("says an approved version in one mute line that opens to the list", async () => {
+      repoHooksMock.mockResolvedValue(hooksNotice({ acknowledged: true, changedSinceAck: false }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      const onBegin = vi.fn();
+      renderLauncher(onBegin);
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "approved");
+      const line = screen.getByRole("button", { name: "Runs 2 hooks and 1 MCP server you approved" });
+      expect(line).toHaveClass("text-octo-mute");
+      expect(line).toHaveAttribute("aria-expanded", "false");
+      expect(note).not.toHaveTextContent("This repo's own Claude Code config");
+      expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+      const list = document.getElementById("launcher-repo-hooks-list")!;
+      expect(list).toHaveAttribute("aria-hidden", "true");
+      expect(list).toHaveTextContent("PreToolUse Bash · ./scripts/guard.sh");
+      fireEvent.click(line);
+      expect(line).toHaveAttribute("aria-expanded", "true");
+      expect(list).toHaveAttribute("aria-hidden", "false");
+      expect(list.style.gridTemplateRows).toBe("1fr");
+      fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+      expect(onBegin).toHaveBeenCalledTimes(1);
+    });
+
+    it("warns when the hooks changed since approved, and asks again", async () => {
+      repoHooksMock.mockResolvedValue(hooksNotice({ acknowledged: false, changedSinceAck: true }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      const onBegin = vi.fn();
+      renderLauncher(onBegin);
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "changed");
+      const changed = screen.getByTestId("launcher-repo-hooks-changed");
+      expect(changed).toHaveTextContent("This repo's hooks changed since you approved them.");
+      expect(changed).toHaveClass("text-octo-warning");
+      expect(note).toHaveTextContent("MCP db · npx -y db-mcp");
+      expect(screen.getByRole("button", { name: "Run with these" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+      expect(onBegin).toHaveBeenCalledTimes(1);
+    });
+
+    it("offers nothing to approve when only files that won't load are found", async () => {
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers: [], wontLoad: [".claude/agents/huge.md"] }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      renderLauncher();
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "none");
+      expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+    });
   });
 
   it("names the repo's skill and agent files Claude CLI stages won't load, though nothing runs", async () => {

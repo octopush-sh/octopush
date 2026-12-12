@@ -6,6 +6,7 @@ import { Switch } from "./settings/shared";
 import { Listbox } from "./controls/Listbox";
 import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedControl";
 import { Button } from "./controls/Button";
+import { Reveal } from "./primitives/Reveal";
 import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE, FIELD_LABEL } from "../lib/sheetStyles";
 
 interface Props {
@@ -30,15 +31,26 @@ export function StartsAfterDialog({ workspace, candidates, onClose }: Props) {
   const kept = existing && candidates.some((c) => c.id === existing.afterWorkspaceId);
   const [after, setAfter] = useState(kept ? existing.afterWorkspaceId : candidates[0]?.id ?? "");
   const [condition, setCondition] = useState<PrerequisiteCondition>(existing?.afterCondition ?? "run_finished");
+  const [branchFrom, setBranchFrom] = useState(existing?.branchFromPrerequisite ?? false);
   const [autoStart, setAutoStart] = useState(existing?.autoStart ?? false);
   const [saving, setSaving] = useState(false);
   const store = usePrerequisitesStore.getState;
+  const afterName = candidates.find((c) => c.id === after)?.name ?? "the mission";
+
+  // Starting from its branch is only offered for "Run passes last gate";
+  // switching away turns it off.
+  const chooseCondition = (next: PrerequisiteCondition) => {
+    setCondition(next);
+    if (next !== "run_finished") setBranchFrom(false);
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!after || saving) return;
     setSaving(true);
-    const ok = await store().save(workspace.projectId, workspace.id, after, condition, autoStart);
+    const ok = await store().save(
+      workspace.projectId, workspace.id, after, condition, branchFrom && condition === "run_finished", autoStart,
+    );
     setSaving(false);
     if (ok) onClose();
   };
@@ -76,8 +88,19 @@ export function StartsAfterDialog({ workspace, candidates, onClose }: Props) {
           </div>
           <span className={`mt-3.5 ${EYEBROW}`}>When</span>
           <div>
-            <SegmentedControl options={CONDITIONS} value={condition} onChange={setCondition} ariaLabel="When" fill />
+            <SegmentedControl options={CONDITIONS} value={condition} onChange={chooseCondition} ariaLabel="When" fill />
           </div>
+          <Reveal open={condition === "run_finished"}>
+            <div className="mt-4 flex items-start gap-3" data-tour="starts-after-branch-from">
+              <span className="flex flex-1 flex-col text-[13px] font-medium text-octo-ivory">
+                Start from its branch
+                <span className="mt-0.5 text-[12px] font-normal text-octo-sage">
+                  Fast-forwards to {afterName}'s branch when this mission is clean and has no commits of its own.
+                </span>
+              </span>
+              <Switch checked={branchFrom} onChange={setBranchFrom} ariaLabel="Start from its branch" testId="starts-after-branch-from" />
+            </div>
+          </Reveal>
           <div className="mt-4 flex items-start gap-3" data-tour="starts-after-auto-start">
             <span className="flex flex-1 flex-col text-[13px] font-medium text-octo-ivory">
               Start the run on its own

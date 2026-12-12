@@ -113,6 +113,7 @@ Current anchors:
 | `direct-launcher-codex-commit` | Direct launcher: the amber "Ship runs on Codex, whose sandbox keeps .git read-only, so it can't commit or push." line (only when an Action-role CLI stage runs on Codex outside a sandboxed mission) | `PipelineSetup.tsx` |
 | `direct-launcher-codex-trust` | Direct launcher: the amber "Codex will ignore this repo's .codex/ settings and MCP servers" line and how to trust the project (only when a Codex CLI stage would skip a `.codex/` dir in an untrusted project) | `PipelineSetup.tsx` |
 | `direct-launcher-repo-hooks` | Direct launcher, under the launch line: "This repo's own Claude Code config runs 2 hooks and 1 MCP server." and one row per entry (only when a Claude Code CLI stage is in the crew and the worktree's `.claude/settings.json`, `.mcp.json`, skills or commands run something) | `PipelineSetup.tsx` |
+| `direct-launcher-repo-hooks-ack` | Direct launcher, in the repo-config notice: the quiet **Run with these** (only while the hooks, servers or skill shell commands it lists aren't approved for this version, or changed since approved) | `PipelineSetup.tsx` |
 | `direct-launcher-wont-load` | Direct launcher, in the repo-config notice: "Won't load in Claude CLI stages: frontmatter over 64 KB…" and one row per file path (only when a Claude Code CLI stage is in the crew and a skill, command or agent file's frontmatter is over 64 KB) | `PipelineSetup.tsx` |
 | `talk-slash-cli-note` | The `/` skill menu (Talk's composer, a Direct brief): the mute "frontmatter over 64 KB: Claude Code 2.1.340+ won't load it" line under the first such skill (only while one is listed) | `chat/SlashMenu.tsx` |
 | `direct-launcher-skill-shell-off` | Direct launcher, under the repo-config notice: the "Don't run skill shell commands in crews" switch and its line (only when a Claude Code CLI stage is in the crew and the repo's skills or commands run shell commands, or the project has it on) | `PipelineSetup.tsx` |
@@ -208,6 +209,7 @@ Current anchors:
 | `routines-run-now-phase` | Settings › Routines, only while Run now is in flight: the row's phase line ("running the setup script…") | `settings/RoutinesPane.tsx` |
 | `routines-login-expiry` · `mission-control-login-expiry` | Settings › Routines (above the list) · Mission Control header: the claude.ai sign-in note (only within 10 days of its end, or after it) | `ClaudeLoginNote.tsx` via `settings/RoutinesPane.tsx` · `MissionControl.tsx` |
 | `routines-model-retirement` | Settings › Routines: the first row's "Sonnet 4.5 retires Nov 30, so this routine will fail from then on." (only while a Routine's crew uses a model within 30 days of its retirement, or past it) | `settings/RoutinesPane.tsx` |
+| `routines-repo-hooks` | Settings › Routines: the first row's repo hooks line and its **Run with these** (only while a Routine's project has hooks that aren't approved) | `RepoHooksNote.tsx` via `settings/RoutinesPane.tsx` |
 | `routines-upsell-cta` | Settings › Routines, Free only: the upgrade banner's "Put your crews on a schedule with Pro" | `settings/RoutinesPane.tsx` |
 | `logbook-upsell-cta` | Logbook room, Free only: "Open the full logbook with Pro" | `LogbookRoom.tsx` |
 | `review-mode-tail` | Review: the window bar's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
@@ -238,6 +240,7 @@ Current anchors:
 | `review-provenance` · `review-provenance-format` · `review-provenance-trailers` | Review commit box (with a workspace): the "Add provenance trailers" switch and what it opens · its trailer-format field (only while on) · the list of trailers the commit will carry (only while on and an agent changed a committed file) | `review/ProvenanceTrailers.tsx` via `ChangesPanel.tsx` |
 | `review-open-pr` | Review: "Open a pull request" (published branch, no PR yet, `gh` signed in) | `ChangesPanel.tsx` |
 | `review-commit` | Review navigator, under the commit card: the split Commit button (Commit · the chevron for Commit and push) | `ChangesPanel.tsx` |
+| `review-push-ships-nothing` | Review navigator, under Commit: the **Push** / **Publish branch** button while it is off because the mission ships nothing (only then) | `ChangesPanel.tsx` |
 | `pr-composer-create` | PR composer: "Open the pull request" | `PrComposer.tsx` |
 | `pr-composer-draft-note` | PR composer, once a draft answered: the note under the form ("Drafted by claude-sonnet-5-5 · $0.02") | `PrComposer.tsx` |
 | `settings-nav-<tab>` | Settings nav item, for `general` `projects` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |
@@ -262,6 +265,7 @@ Current anchors:
 | `settings-readiness-codex` | Settings › General, Readiness card: the Codex CLI row (only when a saved crew or Routine has a Codex CLI stage) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.340…" note listing each missing fix (only below 2.1.340, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-models` | Settings › General, Readiness card: the Crew models row (only while a saved crew or Routine uses a model within 30 days of its retirement, or past it) | `settings/ReadinessCard.tsx` |
+| `settings-readiness-repo-hooks` | Settings › General, Readiness card: the first Repo hooks row (one per open project whose hooks aren't approved; only while one is) | `settings/ReadinessCard.tsx` |
 | `settings-account-sync-history-status` · `settings-account-sync-library-status` | Settings › Account › Sync: the last-attempt line under the run-history · library toggle (only while that toggle is on and an attempt was recorded) | `settings/AccountPane.tsx` |
 | `settings-account-sync-library-unsent` | Settings › Account › Sync: the amber line under the library toggle naming the items the sync service refused (only while library sync is on and an item is unsent) | `settings/AccountPane.tsx` |
 | `settings-claude-hooks` | Settings › General › Attention: "Let Claude Code say what it's waiting on" | `settings/GeneralPane.tsx` |
@@ -309,7 +313,7 @@ Current anchors:
 | `mission-control-away` | Mission Control header: "While you were away" line | `MissionControl.tsx` |
 | `mission-control-sign-in` | Mission Control, a needs-you card whose stage an expired Claude sign-in stopped: its live line "Claude sign-in expired: run `claude /login`, then resume." (only then) | `MissionControl.tsx` |
 | `rail-menu-start-after` | Mission menu (rail, not on the project's main workspace): "Start after…" (while the menu is open) | `WorkspaceContextMenu.tsx` |
-| `starts-after-dialog` · `starts-after-auto-start` | The Start after dialog, while open · its "Start the run on its own" switch (only when the project has another mission) | `StartsAfterDialog.tsx` |
+| `starts-after-dialog` · `starts-after-auto-start` · `starts-after-branch-from` | The Start after dialog, while open · its "Start the run on its own" switch (only when the project has another mission) · its "Start from its branch" switch (only then, and while When is "Run passes last gate") | `StartsAfterDialog.tsx` |
 | `rail-prerequisite` · `mission-control-card-prerequisite` | Rail row meta: the mute hourglass of a mission waiting on another · that mission's Mission Control card: the "Starts after …" line (only while it waits and has a card) | `PrerequisiteMark.tsx` via `WorkspaceRail.tsx` · `MissionControl.tsx` |
 | `rail-collision` | Rail row meta: the `GitCompareArrows` collision mark, amber for a file overlap, rouge for a confirmed conflict (only while another live workspace of the project changes the same files) | `CollisionMark.tsx` via `WorkspaceRail.tsx` |
 | `mission-control-card-collision` | Mission Control, a non-settled crew card: the "overlaps auth-flow · 2 files" meta segment (only while its workspace overlaps another) | `MissionControl.tsx` |

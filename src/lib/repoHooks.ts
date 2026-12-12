@@ -3,6 +3,15 @@ import type { RepoHooksNotice } from "./ipc";
 /** The launcher's line naming what the repo's own Claude Code config runs,
  *  e.g. "This repo's own Claude Code config runs 2 hooks and 1 MCP server." */
 export function repoHooksLine(notice: RepoHooksNotice, sandboxed: boolean): string {
+  const list = runsList(notice);
+  if (!list) {
+    return `Some of this repo's own Claude Code files won't load in Claude CLI stages.`;
+  }
+  return `This repo's own Claude Code config runs ${list}${sandboxed ? ", and it runs inside the sandbox" : ""}.`;
+}
+
+/** "2 hooks and 1 MCP server", or "" when it runs nothing. */
+function runsList(notice: RepoHooksNotice): string {
   const hooks = notice.hooks.filter((h) => h.kind !== "status_line").length;
   const status = notice.hooks.length - hooks;
   const shells = notice.skillShells.length;
@@ -12,12 +21,29 @@ export function repoHooksLine(notice: RepoHooksNotice, sandboxed: boolean): stri
     notice.servers.length > 0 ? `${notice.servers.length} MCP ${notice.servers.length === 1 ? "server" : "servers"}` : "",
     shells > 0 ? `${shells} skill shell ${shells === 1 ? "command" : "commands"}` : "",
   ].filter(Boolean);
-  if (parts.length === 0) {
-    return `Some of this repo's own Claude Code files won't load in Claude CLI stages.`;
-  }
-  const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
-  return `This repo's own Claude Code config runs ${list}${sandboxed ? ", and it runs inside the sandbox" : ""}.`;
+  if (parts.length === 0) return "";
+  return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
 }
+
+/** Where the notice stands with "Run with these" (#1596): `none` when it runs
+ *  nothing to approve (only files that won't load). */
+export type RepoHooksApproval = "none" | "pending" | "approved" | "changed";
+
+export function repoHooksApproval(notice: RepoHooksNotice): RepoHooksApproval {
+  if (!runsList(notice)) return "none";
+  if (notice.acknowledged) return "approved";
+  return notice.changedSinceAck ? "changed" : "pending";
+}
+
+/** The one mute line of an approved notice: "Runs 2 hooks and 1 MCP server you approved". */
+export function repoHooksApprovedLine(notice: RepoHooksNotice): string {
+  return `Runs ${runsList(notice)} you approved`;
+}
+
+export const REPO_HOOKS_CHANGED_LINE = "This repo's hooks changed since you approved them.";
+export const RUN_WITH_THESE = "Run with these";
+export const RUN_WITH_THESE_TITLE =
+  "Approve this version of the repo's hooks and MCP servers for this project. If they change, Octopush asks again.";
 
 /** One row per entry, mono: "PreToolUse Bash · ./scripts/guard.sh",
  *  "Runs as the skill loads · /deploy · git status --short" (a fenced

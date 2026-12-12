@@ -81,6 +81,13 @@ pub struct RepoHooks {
     pub wont_load: Vec<String>,
 }
 
+impl RepoHooks {
+    /// Whether it runs anything: what "Run with these" approves (#1596).
+    pub fn runs_something(&self) -> bool {
+        !self.hooks.is_empty() || !self.servers.is_empty() || !self.skill_shells.is_empty()
+    }
+}
+
 fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -595,6 +602,7 @@ mod tests {
         let got = read(wt).expect("a file that won't load is reported, though nothing runs");
         assert_eq!(got.wont_load, [".claude/skills/big/SKILL.md", ".claude/commands/db/reset.md", ".claude/agents/huge.md"]);
         assert!(got.hooks.is_empty() && got.servers.is_empty() && got.skill_shells.is_empty());
+        assert!(!got.runs_something(), "nothing to approve");
         // They run nothing: the hash is the one an empty config has.
         assert_eq!(got.hash, with_wont_load("", "", &[], vec!["x".into()]).unwrap().hash);
         assert_eq!(with_wont_load("", "", &[], Vec::new()), None);
