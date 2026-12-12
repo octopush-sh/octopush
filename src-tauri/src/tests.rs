@@ -31698,7 +31698,7 @@ mod sync_contract_tests {
         assert_eq!(requests(&seen).len(), 3, "the requests after the failed one are still sent");
         // A failed push records the runs attempted, with the failed status.
         let rec = status::snapshot().history.unwrap();
-        assert_eq!((rec.outcome, rec.count, rec.http_status), (PushOutcome::Failed, 500, Some(503)));
+        assert_eq!((rec.outcome, rec.count, rec.http_status), (crate::sync::AttemptOutcome::Failed, 500, Some(503)));
     }
 
     #[tokio::test]
