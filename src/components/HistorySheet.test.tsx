@@ -199,6 +199,83 @@ describe("HistorySheet unpriced stages", () => {
     expect(title).toContain("folded into one summary");
   });
 
+  it("reads a stage whose cost never reached the account as 'unpriced', with its own tooltip (#1612)", async () => {
+    // The plan stage's cost had no figure; its model has a known price here.
+    const lost = mkRun(
+      "r10",
+      "Lost-figure run",
+      [
+        { role: "plan", model: "claude-opus-5-5", status: "done", cost_usd: 0, includes_unpriced: true },
+        { role: "implement", model: "claude-opus-5-5", status: "done", cost_usd: 0.25 },
+      ],
+      0.25,
+    );
+    useHistoryStore.setState({
+      runs: [lost],
+      viewedRunId: "r10",
+      detailByRun: {
+        r10: {
+          run_id: "r10",
+          stages: lost.stages.map(({ includes_unpriced: _, ...s }, position) => ({
+            ...s,
+            position,
+            error: null,
+            artifact: null,
+            journal: [],
+            diff: null,
+          })),
+        },
+      },
+    });
+    render(<HistorySheet />);
+    await waitFor(() => expect(unpricedModelsMock).toHaveBeenCalled());
+    await unpricedModelsMock.mock.results[0].value;
+    const stage = await screen.findByText("unpriced");
+    expect(stage).toHaveAttribute("title", "This stage's cost didn't reach the account, so it isn't counted.");
+    expect(screen.queryByText("$0.00")).toBeNull();
+    // The priced stage keeps its figure; the total says part of it is unknown,
+    // without claiming anything was folded.
+    expect(screen.getAllByText("$0.25").length).toBe(2);
+    const total = screen.getByText(/\+ unpriced/).getAttribute("title") ?? "";
+    expect(total).toContain("didn't reach the account");
+    expect(total).not.toContain("folded");
+  });
+
+  it("does not mark the detail stage at a folded summary's position (#1612)", async () => {
+    const folded = mkRun(
+      "r11",
+      "Folded detail run",
+      [
+        { role: "plan", model: "claude-opus-5-5", status: "done", cost_usd: 0.2 },
+        { role: "… (1 stage truncated)", model: null, status: "truncated", cost_usd: 0.1, includes_unpriced: true },
+      ],
+      0.3,
+    );
+    const detailStage = (role: string, cost_usd: number, position: number) => ({
+      role,
+      model: "claude-opus-5-5",
+      status: "done",
+      cost_usd,
+      position,
+      error: null,
+      artifact: null,
+      journal: [],
+      diff: null,
+    });
+    useHistoryStore.setState({
+      runs: [folded],
+      viewedRunId: "r11",
+      detailByRun: { r11: { run_id: "r11", stages: [detailStage("plan", 0.2, 0), detailStage("implement", 0.1, 1)] } },
+    });
+    render(<HistorySheet />);
+    await waitFor(() => expect(unpricedModelsMock).toHaveBeenCalled());
+    await unpricedModelsMock.mock.results[0].value;
+    expect(await screen.findByText("$0.10")).toBeInTheDocument();
+    const total = screen.getByText(/\+ unpriced/).getAttribute("title") ?? "";
+    expect(total).toContain("folded into one summary");
+    expect(total).not.toContain("didn't reach the account");
+  });
+
   it("does not add ' + unpriced' for a stage priced on its origin Mac", async () => {
     const origin = mkRun(
       "r5",
