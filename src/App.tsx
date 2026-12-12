@@ -3181,6 +3181,20 @@ function App() {
           activeWorkspaceId ? () => usePrStore.getState().openComposer(activeWorkspaceId) : undefined
         }
         onOpenIt={activeWorkspaceId ? () => useRunRecipeStore.getState().open(activeWorkspaceId) : undefined}
+        onOpenBudgets={openBudgetsSettings}
+        runSessions={
+          activeWorkspaceId
+            ? {
+                // The session already in focus in Run has nothing to switch to.
+                sessions: terminals.filter((t) => !(activeMode === "run" && t.id === activeTerminalId)),
+                onSwitch: (id) => {
+                  setMode("run");
+                  setActiveTerminal(activeWorkspaceId, id);
+                },
+              }
+            : undefined
+        }
+        talkModel={{ current: activeModel, onSet: (id) => useChatStore.getState().setModel(id) }}
         talk={
           activeWorkspaceId
             ? {

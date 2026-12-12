@@ -5,9 +5,9 @@ import { MODEL_VALUE_PREFIX } from "./paletteWorkspaces";
 export const MODEL_PREVIEW = 3;
 
 /**
- * The ⌘K Models group's rows. With a query every model is offered, so cmdk's
+ * The ⌘K Talk model group's rows. With a query every model is offered, so cmdk's
  * filter finds any of them exactly as before. With no query the group is a
- * short preview — the active session's model first, then the catalogue's
+ * short preview — Talk's model first, then the catalogue's
  * order — so a long model list never pushes Workspaces and Actions down;
  * `hidden` is how many the "Show all models" row would reveal.
  */

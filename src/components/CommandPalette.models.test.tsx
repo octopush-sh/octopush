@@ -50,11 +50,49 @@ afterAll(() => {
   Element.prototype.scrollIntoView = originalScrollIntoView;
 });
 
-async function renderPalette() {
+const talkModel = { current: "", onSet: vi.fn() };
+
+async function renderPalette(props: Partial<React.ComponentProps<typeof CommandPalette>> = {}) {
+  const onClose = vi.fn();
   await act(async () => {
-    render(<CommandPalette open onClose={vi.fn()} onNewSession={vi.fn()} onToggleTokens={vi.fn()} />);
+    render(
+      <CommandPalette open onClose={onClose} onNewSession={vi.fn()} onToggleTokens={vi.fn()} talkModel={talkModel} {...props} />,
+    );
   });
+  return { onClose };
 }
+
+describe("CommandPalette · Talk model group (#1575)", () => {
+  it("sets Talk's model to the chosen row, after closing", async () => {
+    const onSet = vi.fn();
+    const { onClose } = await renderPalette({ talkModel: { current: "opus-46", onSet } });
+    expect(document.querySelector('[data-tour="palette-models"]')).toHaveTextContent("Talk model");
+    await act(async () => {
+      fireEvent.click(screen.getByText("Claude Opus 4.7"));
+    });
+    expect(onClose).toHaveBeenCalled();
+    expect(onSet).toHaveBeenCalledWith("opus-47");
+  });
+
+  it("leads the preview with Talk's model", async () => {
+    const { ipc } = await import("../lib/ipc");
+    const many = ["Llama 3", "Qwen 2.5", "GPT-4o mini", "DeepSeek V3", "Mistral Large"].map((n, i) =>
+      model(`m${i}`, n, "openrouter"),
+    );
+    vi.mocked(ipc.listModels).mockResolvedValueOnce(many);
+    await renderPalette({ talkModel: { current: "m4", onSet: vi.fn() } });
+    const rows = Array.from(document.querySelectorAll('[data-tour="palette-models"] [cmdk-item]')).map(
+      (r) => r.textContent,
+    );
+    expect(rows[0]).toContain("Mistral Large");
+  });
+
+  it("shows no model rows when nothing would take the model", async () => {
+    await renderPalette({ talkModel: undefined });
+    expect(document.querySelector('[data-tour="palette-models"]')).toBeNull();
+    expect(screen.queryByText("Claude Opus 4.6")).toBeNull();
+  });
+});
 
 describe("CommandPalette · Models group", () => {
   it("labels rows with the bare model name, no redundant prefix", async () => {
@@ -163,7 +201,7 @@ describe("CommandPalette · Models group", () => {
     vi.mocked(ipc.listModels).mockResolvedValueOnce(many);
     const onClose = vi.fn();
     await act(async () => {
-      render(<CommandPalette open onClose={onClose} onNewSession={vi.fn()} onToggleTokens={vi.fn()} />);
+      render(<CommandPalette open onClose={onClose} onNewSession={vi.fn()} onToggleTokens={vi.fn()} talkModel={talkModel} />);
     });
     const input = screen.getByPlaceholderText("Type a command, or search…");
     for (let n = 0; n < 20; n++) {
@@ -198,7 +236,7 @@ describe("CommandPalette · Models group", () => {
       model(`m${i}`, n, "openrouter"),
     );
     vi.mocked(ipc.listModels).mockResolvedValue(many);
-    const props = { onClose: vi.fn(), onNewSession: vi.fn(), onToggleTokens: vi.fn() };
+    const props = { onClose: vi.fn(), onNewSession: vi.fn(), onToggleTokens: vi.fn(), talkModel };
     let rerender!: (ui: React.ReactElement) => void;
     await act(async () => {
       ({ rerender } = render(<CommandPalette open {...props} />));

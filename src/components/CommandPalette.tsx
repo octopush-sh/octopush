@@ -1,10 +1,9 @@
 import { Command } from "cmdk";
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { flushSync } from "react-dom";
-import { useSessionStore } from "../stores/sessionStore";
 import { ipc } from "../lib/ipc";
 import { pushToast } from "./Toasts";
-import type { ModelWithProvider, SessionTemplate } from "../lib/types";
+import type { ModelWithProvider } from "../lib/types";
 import { useThemeStore } from "../stores/themeStore";
 import { useUpdaterStore } from "../stores/updaterStore";
 import { useEditorPrefs } from "../stores/editorPrefsStore";
@@ -20,6 +19,7 @@ import {
   paletteShowsProject,
   paletteWorkspaceMeta,
   paletteWorkspaces,
+  SESSION_VALUE_PREFIX,
   WORKSPACE_VALUE_PREFIX,
   type PaletteWorkspace,
 } from "../lib/paletteWorkspaces";
@@ -40,7 +40,6 @@ import {
   Ellipsis,
   GitPullRequest,
   Info,
-  LayoutTemplate,
   ListOrdered,
   MessageSquarePlus,
   Minus,
@@ -85,6 +84,14 @@ interface Props {
   onOpenPullRequest?: () => void;
   /** Opens "Open it" (#1310) for the active workspace; absent without one. */
   onOpenIt?: () => void;
+  /** Opens Settings › Usage at Budgets, where spending caps are set. */
+  onOpenBudgets?: () => void;
+  /** The active workspace's Run sessions to switch to (the one in focus in
+   *  Run left out); absent without a workspace. Choosing one shows it in Run. */
+  runSessions?: { sessions: { id: string; label: string }[]; onSwitch: (id: string) => void };
+  /** Talk's model (`chatStore.model`, the one the next turn runs on). The
+   *  Talk model group shows only when this is wired. */
+  talkModel?: { current: string; onSet: (modelId: string) => void };
   /** The rail's projects and their workspaces — the Workspaces group. */
   projects?: ProjectGroup[];
   /** Workspaces something is working in (the rail's marching edge). */
@@ -115,16 +122,16 @@ export function CommandPalette({
   onToggleTokens,
   onOpenPullRequest,
   onOpenIt,
+  onOpenBudgets,
+  runSessions,
+  talkModel,
   projects,
   runningByWs,
   onSelectWorkspace,
   onRevealGroup,
   talk,
 }: Props) {
-  const { sessions, activeId, select, kill } = useSessionStore();
-  const refresh = useSessionStore((s) => s.refresh);
   const [models, setModels] = useState<ModelWithProvider[]>([]);
-  const [templates, setTemplates] = useState<SessionTemplate[]>([]);
   const { themes, apply: applyTheme } = useThemeStore();
   const editorWrap = useEditorPrefs((s) => s.wrap);
   const editorFontSize = useEditorPrefs((s) => s.fontSize);
@@ -156,7 +163,6 @@ export function CommandPalette({
   useEffect(() => {
     if (open) {
       ipc.listModels().then(setModels).catch(() => {});
-      ipc.listTemplates().then(setTemplates).catch(() => {});
     } else {
       setSearch("");
       setAllModels(false);
@@ -174,8 +180,7 @@ export function CommandPalette({
 
   if (!open) return null;
 
-  const activeSession = sessions.find((s) => s.id === activeId);
-  const modelRows = paletteModels(models, search, allModels, activeSession?.agent.model);
+  const modelRows = paletteModels(models, search, allModels, talkModel?.current);
 
   // Groups — every rail group, in the rail's order. Choosing one reveals it
   // in the rail and focuses its header, where the group's own keys (F2,
@@ -241,26 +246,19 @@ export function CommandPalette({
             {/* Sessions */}
             <Group heading="Sessions">
               <Item icon={Plus} label="New session" onSelect={() => run(onNewSession)} />
-              {sessions.map((s) => (
+              {/* The active workspace's Run sessions. Closing one stays in
+                  Run, where it asks first while an agent works in it. */}
+              {runSessions?.sessions.map((s) => (
                 <Item
                   key={s.id}
+                  value={`${SESSION_VALUE_PREFIX}${s.id}`}
+                  keywords={[`Switch to ${s.label}`, s.label]}
                   icon={SquareTerminal}
-                  label={`Switch to ${s.name}`}
-                  detail={s.agent.model}
-                  onSelect={() => run(() => select(s.id))}
+                  label={`Switch to ${s.label}`}
+                  detail="Run"
+                  onSelect={() => run(() => runSessions.onSwitch(s.id))}
                 />
               ))}
-              {activeSession && (
-                <Item
-                  icon={X}
-                  label={`Kill ${activeSession.name}`}
-                  onSelect={() =>
-                    run(async () => {
-                      await kill(activeSession.id);
-                    })
-                  }
-                />
-              )}
             </Group>
 
             {/* At rest the Workspaces, by recency, lead. With a query, Groups
@@ -302,76 +300,61 @@ export function CommandPalette({
               </Group>
             )}
 
-            {/* Models */}
-            {/* The heading already says "Models", so rows carry the bare name.
-                With no query it is a short preview (#850); typing searches
-                every model. */}
-            <Group heading="Models" tour={tourId("palette-models")}>
-              {modelRows.shown.map((m) => (
-                <Item
-                  key={m.model.id}
-                  value={paletteModelValue(m)}
-                  keywords={[m.model.displayName, m.provider]}
-                  icon={Cpu}
-                  label={m.model.displayName}
-                  detail={`${m.provider} · ${m.model.unpriced ? "unpriced" : `$${m.model.inputCostPerM}/M in`}`}
-                  onSelect={() =>
-                    run(async () => {
-                      if (activeId) {
-                        const result = await ipc.switchAgent(activeId, m.model.id);
-                        await refresh();
-                        pushToast({
-                          level: result.appliedToPty ? "success" : "info",
-                          title: `Model → ${m.model.displayName}`,
-                          body: result.message,
-                        });
-                      }
-                    })
-                  }
-                />
-              ))}
-              {modelRows.hidden > 0 && (
-                <Item
-                  icon={Ellipsis}
-                  label="Show all models"
-                  detail={`${modelRows.hidden} more`}
-                  tour={tourId("palette-models-more")}
-                  onSelect={() => {
-                    // If this row were still selected when it unmounts, cmdk
-                    // would re-select the palette's first item ("New
-                    // session") (#897). So park the selection on the last
-                    // shown model, reveal, then select the first revealed
-                    // row through cmdk itself. A controlled `value` change
-                    // moves aria-selected but not cmdk's aria-activedescendant
-                    // (cmdk 1.1 recomputes it only when it selects a row), so
-                    // setting the value alone would leave assistive tech on
-                    // this removed row.
-                    const next = firstRevealedModel(models, modelRows.shown);
-                    const park = modelRows.shown[modelRows.shown.length - 1];
-                    if (!next || !park) {
-                      setAllModels(true);
-                      return;
-                    }
-                    flushSync(() => setSelected(paletteModelValue(park)));
-                    flushSync(() => setAllModels(true));
-                    selectRow(listRef.current, paletteModelValue(next));
-                  }}
-                />
-              )}
-            </Group>
-
-            {/* Templates */}
-            {templates.length > 0 && (
-              <Group heading="Templates">
-                {templates.map((t) => (
+            {/* Talk model — the model Talk's next turn runs on, the
+                composer's model selector's choice. The heading says what the
+                rows set, so they carry the bare name. With no query it is a
+                short preview (#850), Talk's model first; typing searches every
+                model. */}
+            {talkModel && (
+              <Group heading="Talk model" tour={tourId("palette-models")}>
+                {modelRows.shown.map((m) => (
                   <Item
-                    key={t.name}
-                    icon={LayoutTemplate}
-                    label={`Template: ${t.name}`}
-                    detail={t.projectRoot}
-                    onSelect={() => run(onNewSession)}
+                    key={m.model.id}
+                    value={paletteModelValue(m)}
+                    keywords={[m.model.displayName, m.provider]}
+                    icon={Cpu}
+                    label={m.model.displayName}
+                    detail={`${m.provider} · ${m.model.unpriced ? "unpriced" : `$${m.model.inputCostPerM}/M in`}`}
+                    onSelect={() =>
+                      run(() => {
+                        talkModel.onSet(m.model.id);
+                        pushToast({
+                          level: "success",
+                          title: `Talk model: ${m.model.displayName}`,
+                          body: "Talk's next turn runs on it.",
+                        });
+                      })
+                    }
                   />
                 ))}
+                {modelRows.hidden > 0 && (
+                  <Item
+                    icon={Ellipsis}
+                    label="Show all models"
+                    detail={`${modelRows.hidden} more`}
+                    tour={tourId("palette-models-more")}
+                    onSelect={() => {
+                      // If this row were still selected when it unmounts, cmdk
+                      // would re-select the palette's first item ("New
+                      // session") (#897). So park the selection on the last
+                      // shown model, reveal, then select the first revealed
+                      // row through cmdk itself. A controlled `value` change
+                      // moves aria-selected but not cmdk's aria-activedescendant
+                      // (cmdk 1.1 recomputes it only when it selects a row), so
+                      // setting the value alone would leave assistive tech on
+                      // this removed row.
+                      const next = firstRevealedModel(models, modelRows.shown);
+                      const park = modelRows.shown[modelRows.shown.length - 1];
+                      if (!next || !park) {
+                        setAllModels(true);
+                        return;
+                      }
+                      flushSync(() => setSelected(paletteModelValue(park)));
+                      flushSync(() => setAllModels(true));
+                      selectRow(listRef.current, paletteModelValue(next));
+                    }}
+                  />
+                )}
               </Group>
             )}
 
@@ -454,47 +437,14 @@ export function CommandPalette({
                 shortcut="⌘⇧T"
                 onSelect={() => run(onToggleTokens)}
               />
-              {activeSession && (
+              {onOpenBudgets && (
                 <Item
                   icon={Coins}
-                  label="Set token budget"
-                  onSelect={() =>
-                    run(async () => {
-                      const input = prompt("Token budget (e.g. 100000):");
-                      if (input) {
-                        const budget = parseInt(input.replace(/[^0-9]/g, ""), 10);
-                        if (!isNaN(budget) && activeId) {
-                          await ipc.setTokenBudget(activeId, budget);
-                          await refresh();
-                        }
-                      }
-                    })
-                  }
+                  label="Set a budget…"
+                  detail="Settings · Usage"
+                  keywords={["token budget", "spending cap", "limit"]}
+                  onSelect={() => run(onOpenBudgets)}
                 />
-              )}
-              {activeSession && (
-                <>
-                  <Item
-                    icon={Download}
-                    label="Export session (JSON)"
-                    onSelect={() =>
-                      run(async () => {
-                        const json = await ipc.exportSessionJson(activeSession.id);
-                        downloadFile(`${activeSession.name}.json`, json, "application/json");
-                      })
-                    }
-                  />
-                  <Item
-                    icon={Download}
-                    label="Export session (CSV)"
-                    onSelect={() =>
-                      run(async () => {
-                        const csv = await ipc.exportSessionCsv(activeSession.id);
-                        downloadFile(`${activeSession.name}.csv`, csv, "text/csv");
-                      })
-                    }
-                  />
-                </>
               )}
             </Group>
 
@@ -720,14 +670,4 @@ function WorkspaceItem({
       </span>
     </Command.Item>
   );
-}
-
-function downloadFile(name: string, content: string, mime: string) {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(url);
 }
