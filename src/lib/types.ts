@@ -534,6 +534,18 @@ export interface InstructionList {
   moreSkipped: number;
 }
 
+/** Where Talk's "Remember this" writes a rule (#1164): the worktree's
+ *  `CLAUDE.local.md` (`local`) or `CLAUDE.md` (`project`). */
+export type InstructionTarget = "local" | "project";
+
+/** What `append_instruction` answers: the file written, its content before
+ *  (null when the write created it) and after, for Undo. */
+export interface AppendedInstruction {
+  path: string;
+  previous: string | null;
+  written: string;
+}
+
 /** A configured MCP server (stdio): the command to spawn + its args/env. */
 export interface McpServerConfig {
   command: string;

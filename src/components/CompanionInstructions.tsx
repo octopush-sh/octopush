@@ -3,6 +3,7 @@ import { ipc } from "../lib/ipc";
 import { formatTokens } from "../lib/cost";
 import type { InstructionFile, InstructionList } from "../lib/types";
 import { useChatStore } from "../stores/chatStore";
+import { useInstructionsStore } from "../stores/instructionsStore";
 
 /** One file's line in the row's tooltip: its tokens, or why it wasn't sent
  *  whole. */
@@ -24,11 +25,13 @@ export function instructionsTitle(files: InstructionFile[], moreSkipped = 0): st
 
 const EMPTY: InstructionList = { files: [], moreSkipped: 0 };
 
-/** The worktree's instruction files, re-read on a worktree change and when a
- *  turn starts or settles (the edges where an edit to them takes effect). A
- *  late answer for another worktree is dropped. */
+/** The worktree's instruction files, re-read on a worktree change, when a
+ *  turn starts or settles (the edges where an edit to them takes effect) and
+ *  when Talk's "Remember this" writes one. A late answer for another worktree
+ *  is dropped. */
 function useProjectInstructions(worktreePath: string | undefined, workspaceId: string): InstructionList {
   const streaming = useChatStore((s) => s.streamingByWs[workspaceId] ?? false);
+  const rev = useInstructionsStore((s) => s.revByWs[workspaceId] ?? 0);
   const [list, setList] = useState<InstructionList>(EMPTY);
   const seq = useRef(0);
 
@@ -46,7 +49,7 @@ function useProjectInstructions(worktreePath: string | undefined, workspaceId: s
       .catch(() => {
         /* the row stays as it was; the rest of the section stands */
       });
-  }, [worktreePath, streaming]);
+  }, [worktreePath, streaming, rev]);
 
   return list;
 }
