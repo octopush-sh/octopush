@@ -5,11 +5,17 @@
 //! ([`crate::project_instructions`]), so the rule applies from the next one.
 //!
 //! - **Only those two files, at the worktree's root.** A path that is a
-//!   symlink, or a directory, is refused, so a write never lands outside the
-//!   worktree.
+//!   symlink, or a directory, is refused, and the file is opened with
+//!   `O_NOFOLLOW`, so a link swapped in after the check fails the open and
+//!   a write never lands outside the worktree.
 //! - **Never a git-ignored file, but `CLAUDE.local.md`.** That file is
-//!   meant to stay out of the repository; `CLAUDE.md` that git ignores would
-//!   be a rule nobody else gets, so it is refused with the reason.
+//!   meant to stay out of the repository: when git doesn't ignore it yet,
+//!   `/CLAUDE.local.md` is added to the repository's `info/exclude` (the
+//!   common one, so a linked worktree's too) before the write, and a file
+//!   git would still track is refused. `CLAUDE.md` that git ignores would be
+//!   a rule nobody else gets, so it is refused with the reason.
+//! - **Line endings kept.** A file that uses CRLF gets the rule with CRLF,
+//!   and every other line stays byte for byte as it was.
 //! - **Undo.** [`append`] answers the file's previous content (none when it
 //!   created the file) and what it wrote; [`undo`] puts the previous content
 //!   back, or removes the file it created, only while the file still holds
@@ -38,7 +44,7 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub enum InstructionTarget {
     /// `CLAUDE.local.md`: this workspace's worktree only.
     Local,
-    /// `CLAUDE.md`: the project, committed with it.
+    /// `CLAUDE.md`: the project's, in this worktree until it is committed.
     Project,
 }
 
@@ -79,30 +85,35 @@ fn ends_section(line: &str) -> bool {
 }
 
 /// `existing` with `- rule` added at the end of the `## Remembered in Talk`
-/// section, which is created at the end of the file when it has none.
+/// section, which is created at the end of the file when it has none. The
+/// file's line ending (CRLF when it has any) is kept, and the lines around
+/// the rule are left byte for byte.
 pub fn with_rule(existing: Option<&str>, rule: &str) -> String {
-    let item = format!("- {rule}");
     let existing = existing.unwrap_or("");
+    let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let item = format!("- {rule}{eol}");
     if existing.trim().is_empty() {
-        return format!("{HEADING}\n\n{item}\n");
+        return format!("{HEADING}{eol}{eol}{item}");
     }
-    let lines: Vec<&str> = existing.lines().collect();
+    // Each line with its own ending, so the rest is copied as it is.
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
     let Some(head) = lines.iter().position(|l| l.trim_end() == HEADING) else {
-        return format!("{}\n\n{HEADING}\n\n{item}\n", existing.trim_end());
+        return format!("{}{eol}{eol}{HEADING}{eol}{eol}{item}", existing.trim_end());
     };
     // The section runs to the next heading of its level or above; the rule
     // goes after its last non-blank line.
     let end = lines[head + 1..].iter().position(|l| ends_section(l)).map(|i| head + 1 + i).unwrap_or(lines.len());
     let last = (head..end).rev().find(|&i| !lines[i].trim().is_empty()).unwrap_or(head);
-    let mut out: Vec<String> = lines[..=last].iter().map(|l| l.to_string()).collect();
-    if last == head {
-        out.push(String::new());
+    let mut out: String = lines[..=last].concat();
+    if !out.ends_with('\n') {
+        out.push_str(eol);
     }
-    out.push(item);
-    out.extend(lines[last + 1..].iter().map(|l| l.to_string()));
-    let mut text = out.join("\n");
-    text.push('\n');
-    text
+    if last == head {
+        out.push_str(eol);
+    }
+    out.push_str(&item);
+    out.push_str(&lines[last + 1..].concat());
+    out
 }
 
 /// Whether git ignores `name` in `dir`. Anything but a clear "yes" (git
@@ -146,28 +157,120 @@ fn target_path(worktree: &Path, target: InstructionTarget) -> AppResult<PathBuf>
     Ok(path)
 }
 
-fn read_existing(path: &Path) -> AppResult<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+/// `opts` set never to follow a link at the last component (`O_NOFOLLOW`),
+/// nor to block on a FIFO (`O_NONBLOCK`).
+fn no_follow(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    opts
+}
+
+/// The file's text, or `None` when there is no file. Opened without
+/// following a link; the open handle must be a regular file within
+/// [`MAX_FILE_BYTES`].
+fn read_existing(path: &Path) -> AppResult<Option<String>> {
+    use std::io::Read;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut file = match no_follow(std::fs::OpenOptions::new().read(true)).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(AppError::Other(format!("{name} can't be opened here (or is a link), so it was left alone."))),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return Err(AppError::Other(format!("{name} is not a plain file under 4 MiB here, so it was left alone.")));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+/// Write `text` to `path`, created when missing, without following a link:
+/// a link swapped in after [`target_path`]'s check fails the open instead of
+/// redirecting the write. Only a regular file is emptied and written.
+pub(crate) fn write_no_follow(path: &Path, text: &str) -> AppResult<()> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut file = no_follow(std::fs::OpenOptions::new().write(true).create(true))
+        .open(path)
+        .map_err(|_| AppError::Other(format!("{name} can't be opened here (or is a link), so nothing was written.")))?;
+    if !file.metadata()?.is_file() {
+        return Err(AppError::Other(format!("{name} is not a file here, so nothing was written.")));
+    }
+    file.set_len(0)?;
+    file.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// The path git gives for `rel` inside the repository's git dir
+/// (`git rev-parse --git-path`), joined to `dir` when relative. `None`
+/// outside a repository or without git.
+fn git_path(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let out = Command::new("git").args(["rev-parse", "--git-path", rel]).current_dir(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let p = text.trim_end_matches(['\n', '\r']);
+    (!p.is_empty()).then(|| dir.join(p))
+}
+
+/// Make git ignore `CLAUDE.local.md` in `root` before it is written: when it
+/// doesn't yet, `/CLAUDE.local.md` is added to the repository's
+/// `info/exclude`, which every worktree of the repository shares. Outside a
+/// repository there is nothing to do. Refused when git still wouldn't
+/// ignore it (it is tracked, or a `.gitignore` un-ignores it), so the rule
+/// never lands in a file the repository keeps.
+fn keep_local_out_of_git(root: &Path) -> AppResult<()> {
+    let name = InstructionTarget::Local.file_name();
+    if git_ignores(root, name) {
+        return Ok(());
+    }
+    let Some(exclude) = git_path(root, "info/exclude") else {
+        return Ok(());
+    };
+    let refused = || AppError::Other(format!("{name} couldn't be kept out of git here, so nothing was written."));
+    if let Some(dir) = exclude.parent() {
+        std::fs::create_dir_all(dir).map_err(|_| refused())?;
+    }
+    let before = read_existing(&exclude).map_err(|_| refused())?.unwrap_or_default();
+    let sep = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    let mut text = before;
+    text.push_str(&format!("{sep}/{name}\n"));
+    write_no_follow(&exclude, &text).map_err(|_| refused())?;
+    if !git_ignores(root, name) {
+        return Err(AppError::Other(format!(
+            "Git would still track {name} in this workspace, so nothing was written. Choose The project instead."
+        )));
+    }
+    Ok(())
 }
 
 /// Append `text` as a rule to the target file in `worktree`, creating the
-/// file when needed.
+/// file when needed; `CLAUDE.local.md` is kept out of git first.
 pub fn append(worktree: &Path, target: InstructionTarget, text: &str) -> AppResult<AppendedInstruction> {
     let rule = rule_line(text).ok_or_else(|| AppError::Other("The rule is empty.".into()))?;
     let path = target_path(worktree, target)?;
     let previous = read_existing(&path)?;
+    if target == InstructionTarget::Local {
+        if let Some(root) = path.parent() {
+            keep_local_out_of_git(root)?;
+        }
+    }
     let written = with_rule(previous.as_deref(), &rule);
-    std::fs::write(&path, &written)?;
+    write_no_follow(&path, &written)?;
     Ok(AppendedInstruction { path: path.display().to_string(), previous, written })
 }
 
 /// Undo an [`append`]: put `previous` back, or remove the file when the
 /// append created it. Refused when the file no longer holds `written`, so an
-/// edit made since is never lost.
+/// edit made since is never lost. The read and the write both use
+/// `O_NOFOLLOW`, so a link swapped in fails instead of being followed;
+/// removing the file removes only its name in the worktree. A line the
+/// append added to `info/exclude` stays: it ignores a file that is gone.
 pub fn undo(worktree: &Path, target: InstructionTarget, previous: Option<&str>, written: &str) -> AppResult<()> {
     let root = std::fs::canonicalize(worktree)
         .map_err(|_| AppError::Other("The workspace's folder can't be found.".into()))?;
@@ -180,7 +283,7 @@ pub fn undo(worktree: &Path, target: InstructionTarget, previous: Option<&str>, 
         return Err(AppError::Other(format!("{name} changed since the rule was added, so it was left as it is.")));
     }
     match previous {
-        Some(text) => std::fs::write(&path, text)?,
+        Some(text) => write_no_follow(&path, text)?,
         None => std::fs::remove_file(&path)?,
     }
     Ok(())

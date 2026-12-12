@@ -32,13 +32,13 @@ export const TARGETS: readonly { value: InstructionTarget; label: string; help: 
   {
     value: "local",
     label: "This workspace only (CLAUDE.local.md)",
-    help: "Stays with this workspace's worktree and out of the repository.",
+    help: "Stays in this worktree. Octopush tells git to ignore it, so it never gets committed.",
     file: "CLAUDE.local.md",
   },
   {
     value: "project",
     label: "The project (CLAUDE.md)",
-    help: "Committed with the project, so every workspace and teammate gets it.",
+    help: "Added to the project's CLAUDE.md in this worktree. Commit it to share it.",
     file: "CLAUDE.md",
   },
 ];

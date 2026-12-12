@@ -147,6 +147,50 @@ describe("Talk: Remember this (#1164)", () => {
     expect(useInstructionsStore.getState().revByWs["ws-1"]).toBeUndefined();
   });
 
+  it("shows the draft is on its way, with Remember it off, until the draft lands", async () => {
+    let land!: (v: { text: string; model: string; costUsd: number }) => void;
+    vi.mocked(ipc.draftInstructionRule).mockReturnValue(new Promise((resolve) => (land = resolve)));
+    await openOnFirstTurn();
+    const field = screen.getByLabelText("The rule") as HTMLInputElement;
+    expect(field).toHaveAttribute("placeholder", "Drafting a rule from this exchange…");
+    expect(field.value).toBe("");
+    expect(screen.getByRole("button", { name: "Remember it" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByText(/Drafted by/)).not.toBeInTheDocument();
+
+    await act(async () => land({ text: "Use pnpm, never npm.", model: "claude-haiku-5-5", costUsd: 0.0004 }));
+    await flush();
+    expect(field.value).toBe("Use pnpm, never npm.");
+    expect(field).toHaveAttribute("placeholder", "Write one rule, in a sentence");
+    expect(screen.getByRole("button", { name: "Remember it" })).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("closes on Escape without writing anything", async () => {
+    await openOnFirstTurn();
+    const field = screen.getByLabelText("The rule");
+    fireEvent.change(field, { target: { value: "Use pnpm, never npm or yarn." } });
+    fireEvent.keyDown(field, { key: "Escape" });
+    await flush();
+    expect(screen.queryByLabelText("The rule")).not.toBeInTheDocument();
+    expect(ipc.appendInstruction).not.toHaveBeenCalled();
+    expect(toasts).toHaveLength(0);
+  });
+
+  it("says so when Undo is refused, and leaves the Companion as it is", async () => {
+    vi.mocked(ipc.undoAppendInstruction).mockRejectedValue("other: CLAUDE.local.md changed since the rule was added, so it was left as it is.");
+    await openOnFirstTurn();
+    fireEvent.click(screen.getByRole("button", { name: "Remember it" }));
+    await flush();
+    expect(useInstructionsStore.getState().revByWs["ws-1"]).toBe(1);
+
+    toasts.at(-1)!.action!.onClick();
+    await flush();
+    expect(ipc.undoAppendInstruction).toHaveBeenCalledWith("/repo", "local", null, "## Remembered in Talk\n\n- Use pnpm, never npm.\n");
+    const toast = toasts.at(-1)!;
+    expect(toast.title).toBe("Couldn't undo the rule.");
+    expect(toast.body).toBe("CLAUDE.local.md changed since the rule was added, so it was left as it is.");
+    expect(useInstructionsStore.getState().revByWs["ws-1"]).toBe(1);
+  });
+
   it("lets you write the rule yourself when no draft comes, and never sends an empty one", async () => {
     vi.mocked(ipc.draftInstructionRule).mockResolvedValue(null);
     await openOnFirstTurn();

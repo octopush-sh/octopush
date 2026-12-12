@@ -91,4 +91,11 @@ describe("copy", () => {
     expect(TARGETS.map((t) => t.label)).toEqual(["This workspace only (CLAUDE.local.md)", "The project (CLAUDE.md)"]);
     expect([targetFile("local"), targetFile("project")]).toEqual(["CLAUDE.local.md", "CLAUDE.md"]);
   });
+
+  it("says what each target does, and no more: the local file is ignored by git, the project file is only shared once committed", () => {
+    const [local, project] = TARGETS;
+    expect(local.help).toBe("Stays in this worktree. Octopush tells git to ignore it, so it never gets committed.");
+    expect(project.help).toBe("Added to the project's CLAUDE.md in this worktree. Commit it to share it.");
+    expect(project.help).not.toMatch(/teammate|every workspace/);
+  });
 });
