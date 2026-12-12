@@ -34214,6 +34214,262 @@ mod chat_title_tests {
     }
 }
 
+/// Talk's "Remember this" (#1164): a rule appended under its heading in
+/// `CLAUDE.local.md` or `CLAUDE.md` (only ever in temp dirs here), undone
+/// back to the previous content, and its draft billed as origin `memory`.
+#[cfg(test)]
+mod instruction_memory_tests {
+    use crate::commands::bill_one_shot_reply;
+    use crate::db::Db;
+    use crate::instruction_memory::{append, exclude_line, rule_line, undo, with_rule, InstructionTarget, HEADING, MEMORY_ORIGIN};
+    use crate::providers::LlmResponse;
+    use crate::token_engine::TokenEngine;
+    use parking_lot::Mutex;
+    use std::path::Path;
+    use std::sync::Arc;
+    use tempfile::{NamedTempFile, TempDir};
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git").args(args).current_dir(dir).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    #[test]
+    fn a_rule_is_one_line_without_a_list_marker() {
+        assert_eq!(rule_line("  - Run  npm test\nbefore every commit. ").as_deref(), Some("Run npm test before every commit."));
+        assert_eq!(rule_line("**Never** push to main").as_deref(), Some("**Never** push to main"));
+        assert_eq!(rule_line(" \n - "), None);
+        assert_eq!(rule_line(&"x".repeat(900)).unwrap().chars().count(), 500);
+    }
+
+    #[test]
+    fn the_rule_goes_at_the_end_of_its_section_which_is_created_when_missing() {
+        assert_eq!(with_rule(None, "Use pnpm."), format!("{HEADING}\n\n- Use pnpm.\n"));
+        assert_eq!(with_rule(Some("# Rules\n\nBe brief.\n\n\n"), "Use pnpm."), format!("# Rules\n\nBe brief.\n\n{HEADING}\n\n- Use pnpm.\n"));
+        // An existing section takes the rule after its last item, before the next heading.
+        let had = format!("# Rules\n\n{HEADING}\n\n- Use pnpm.\n\n## Style\n\nTabs.\n");
+        assert_eq!(with_rule(Some(&had), "Run tests."), format!("# Rules\n\n{HEADING}\n\n- Use pnpm.\n- Run tests.\n\n## Style\n\nTabs.\n"));
+        // A sub-heading stays inside the section.
+        let had = format!("{HEADING}\n\n- One.\n### Note\n- Two.");
+        assert_eq!(with_rule(Some(&had), "Three."), format!("{HEADING}\n\n- One.\n### Note\n- Two.\n- Three.\n"));
+        // An empty section gets a blank line under its heading.
+        assert_eq!(with_rule(Some(&format!("{HEADING}\n")), "One."), format!("{HEADING}\n\n- One.\n"));
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings_and_every_other_line() {
+        // An existing section: only the rule's line is new, in CRLF.
+        let had = format!("# Rules\r\n\r\n{HEADING}\r\n\r\n- Use pnpm.\r\n\r\n## Style\r\nTabs.\r\n");
+        assert_eq!(
+            with_rule(Some(&had), "Run tests."),
+            format!("# Rules\r\n\r\n{HEADING}\r\n\r\n- Use pnpm.\r\n- Run tests.\r\n\r\n## Style\r\nTabs.\r\n")
+        );
+        // A last line with no ending, in a CRLF file.
+        let had = format!("{HEADING}\r\n\r\n- One.");
+        assert_eq!(with_rule(Some(&had), "Two."), format!("{HEADING}\r\n\r\n- One.\r\n- Two.\r\n"));
+        // A CRLF file with no section gets one in CRLF.
+        assert_eq!(with_rule(Some("# Rules\r\nBe brief.\r\n"), "One."), format!("# Rules\r\nBe brief.\r\n\r\n{HEADING}\r\n\r\n- One.\r\n"));
+        // Through a write: the project file stays CRLF everywhere.
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("CLAUDE.md"), format!("# P\r\n\r\n{HEADING}\r\n\r\n- A.\r\n")).unwrap();
+        append(ws.path(), InstructionTarget::Project, "B.").unwrap();
+        let now = std::fs::read_to_string(ws.path().join("CLAUDE.md")).unwrap();
+        assert_eq!(now, format!("# P\r\n\r\n{HEADING}\r\n\r\n- A.\r\n- B.\r\n"));
+    }
+
+    fn ignored(dir: &Path, name: &str) -> bool {
+        git(dir, &["check-ignore", "-q", "--", name])
+    }
+
+    fn status(dir: &Path) -> String {
+        let out = std::process::Command::new("git").args(["status", "--porcelain", "--untracked-files=all"]).current_dir(dir).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn the_local_file_is_kept_out_of_the_repository() {
+        let ws = TempDir::new().unwrap();
+        if !git(ws.path(), &["init", "-q", "-b", "main"]) {
+            return; // git not available in this env
+        }
+        assert!(!ignored(ws.path(), "CLAUDE.local.md"));
+        append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap();
+        assert!(ws.path().join("CLAUDE.local.md").is_file());
+        assert!(ignored(ws.path(), "CLAUDE.local.md"), "git ignores it after the write");
+        assert!(!status(ws.path()).contains("CLAUDE.local.md"), "{}", status(ws.path()));
+        let exclude = std::fs::read_to_string(ws.path().join(".git/info/exclude")).unwrap();
+        assert!(exclude.ends_with("/CLAUDE.local.md\n"), "{exclude}");
+        // A second rule doesn't add the line again.
+        append(ws.path(), InstructionTarget::Local, "Run tests.").unwrap();
+        assert_eq!(std::fs::read_to_string(ws.path().join(".git/info/exclude")).unwrap(), exclude);
+        // The project file is never excluded.
+        append(ws.path(), InstructionTarget::Project, "Be brief.").unwrap();
+        assert!(!ignored(ws.path(), "CLAUDE.md"));
+    }
+
+    #[test]
+    fn the_local_file_is_kept_out_in_a_linked_worktree_too() {
+        let repo = TempDir::new().unwrap();
+        if !git(repo.path(), &["init", "-q", "-b", "main"]) {
+            return; // git not available in this env
+        }
+        assert!(git(repo.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]));
+        let outside = TempDir::new().unwrap();
+        let wt = outside.path().join("wt");
+        assert!(git(repo.path(), &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()]));
+        append(&wt, InstructionTarget::Local, "Use pnpm.").unwrap();
+        assert!(ignored(&wt, "CLAUDE.local.md"));
+        assert!(!status(&wt).contains("CLAUDE.local.md"), "{}", status(&wt));
+        // The exclude lives in the repository's common git dir.
+        assert!(std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap().contains("/CLAUDE.local.md\n"));
+    }
+
+    #[test]
+    fn a_local_file_git_would_still_track_is_refused() {
+        let ws = TempDir::new().unwrap();
+        if !git(ws.path(), &["init", "-q", "-b", "main"]) {
+            return; // git not available in this env
+        }
+        let path = ws.path().join("CLAUDE.local.md");
+        std::fs::write(&path, "shared\n").unwrap();
+        assert!(git(ws.path(), &["add", "CLAUDE.local.md"]));
+        let exclude_path = ws.path().join(".git/info/exclude");
+        let exclude_before = std::fs::read_to_string(&exclude_path).ok();
+        // Two refused attempts leave info/exclude exactly as it was.
+        for _ in 0..2 {
+            let err = append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap_err().to_string();
+            assert!(err.contains("Git would still track CLAUDE.local.md"), "{err}");
+            assert_eq!(std::fs::read_to_string(&exclude_path).ok(), exclude_before);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "shared\n");
+    }
+
+    #[test]
+    fn the_local_file_is_kept_out_in_a_subfolder_of_a_repository() {
+        let repo = TempDir::new().unwrap();
+        if !git(repo.path(), &["init", "-q", "-b", "main"]) {
+            return; // git not available in this env
+        }
+        // A workspace folder inside the repository, with glob characters in its path.
+        let ws = repo.path().join("apps").join("web [v2]*");
+        std::fs::create_dir_all(&ws).unwrap();
+        append(&ws, InstructionTarget::Local, "Use pnpm.").unwrap();
+        assert!(ws.join("CLAUDE.local.md").is_file());
+        assert!(ignored(&ws, "CLAUDE.local.md"), "git ignores it in the subfolder");
+        assert!(!status(repo.path()).contains("CLAUDE.local.md"), "{}", status(repo.path()));
+        let exclude = std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
+        assert!(exclude.ends_with("/apps/web \\[v2\\]\\*/CLAUDE.local.md\n"), "{exclude}");
+        // Only that folder's file is ignored, not one at the root.
+        assert!(!ignored(repo.path(), "CLAUDE.local.md"));
+        // A second rule doesn't add the line again.
+        append(&ws, InstructionTarget::Local, "Run tests.").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap(), exclude);
+    }
+
+    #[test]
+    fn the_exclude_line_is_anchored_and_escaped() {
+        assert_eq!(exclude_line("", "CLAUDE.local.md"), "/CLAUDE.local.md");
+        assert_eq!(exclude_line("a/b/", "CLAUDE.local.md"), "/a/b/CLAUDE.local.md");
+        assert_eq!(exclude_line("x*?[y]\\/", "CLAUDE.local.md"), "/x\\*\\?\\[y\\]\\\\/CLAUDE.local.md");
+    }
+
+    #[test]
+    fn writes_and_undo_never_follow_a_link() {
+        use crate::instruction_memory::write_no_follow;
+        let ws = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let elsewhere = outside.path().join("notes.md");
+        std::fs::write(&elsewhere, "mine\n").unwrap();
+        let link = ws.path().join("CLAUDE.md");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        // The open itself refuses the link, past any earlier check.
+        assert!(write_no_follow(&link, "taken\n").is_err());
+        assert!(undo(ws.path(), InstructionTarget::Project, Some("taken\n"), "mine\n").is_err());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine\n");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn appending_creates_the_local_file_and_undo_removes_it() {
+        let ws = TempDir::new().unwrap();
+        let got = append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap();
+        let path = ws.path().join("CLAUDE.local.md");
+        assert!(got.path.ends_with("CLAUDE.local.md"), "{}", got.path);
+        assert_eq!(got.previous, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), got.written);
+        assert!(!ws.path().join("CLAUDE.md").exists(), "the target choice writes only its own file");
+        undo(ws.path(), InstructionTarget::Local, None, &got.written).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn appending_to_the_project_file_keeps_it_and_undo_restores_it() {
+        let ws = TempDir::new().unwrap();
+        let path = ws.path().join("CLAUDE.md");
+        std::fs::write(&path, "# Project\n\nBe brief.\n").unwrap();
+        let got = append(ws.path(), InstructionTarget::Project, "Run tests first.").unwrap();
+        assert_eq!(got.previous.as_deref(), Some("# Project\n\nBe brief.\n"));
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(now, format!("# Project\n\nBe brief.\n\n{HEADING}\n\n- Run tests first.\n"));
+        assert!(!ws.path().join("CLAUDE.local.md").exists(), "the target choice writes only its own file");
+        // A second rule joins the same section.
+        let again = append(ws.path(), InstructionTarget::Project, "Use pnpm.").unwrap();
+        assert!(again.written.ends_with("- Run tests first.\n- Use pnpm.\n"), "{}", again.written);
+        undo(ws.path(), InstructionTarget::Project, again.previous.as_deref(), &again.written).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), now);
+    }
+
+    #[test]
+    fn undo_leaves_a_file_edited_since_alone() {
+        let ws = TempDir::new().unwrap();
+        let got = append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap();
+        let path = ws.path().join("CLAUDE.local.md");
+        std::fs::write(&path, "edited by hand\n").unwrap();
+        assert!(undo(ws.path(), InstructionTarget::Local, None, &got.written).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited by hand\n");
+    }
+
+    #[test]
+    fn a_git_ignored_project_file_is_refused_but_the_local_file_is_not() {
+        let ws = TempDir::new().unwrap();
+        if !git(ws.path(), &["init", "-q", "-b", "main"]) {
+            return; // git not available in this env
+        }
+        std::fs::write(ws.path().join(".gitignore"), "CLAUDE.md\nCLAUDE.local.md\n").unwrap();
+        let err = append(ws.path(), InstructionTarget::Project, "Use pnpm.").unwrap_err().to_string();
+        assert!(err.contains("Git ignores CLAUDE.md"), "{err}");
+        assert!(!ws.path().join("CLAUDE.md").exists());
+        append(ws.path(), InstructionTarget::Local, "Use pnpm.").unwrap();
+        assert!(ws.path().join("CLAUDE.local.md").is_file());
+    }
+
+    #[test]
+    fn a_symlinked_target_is_never_written() {
+        let ws = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let elsewhere = outside.path().join("notes.md");
+        std::fs::write(&elsewhere, "mine\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, ws.path().join("CLAUDE.local.md")).unwrap();
+        assert!(append(ws.path(), InstructionTarget::Local, "Use pnpm.").is_err());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine\n");
+        assert!(append(ws.path(), InstructionTarget::Local, "  ").is_err(), "an empty rule");
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_draft_is_billed_to_its_thread_as_origin_memory() {
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = TokenEngine::new(Arc::clone(&db));
+        let resp = LlmResponse { text: "Use pnpm, never npm.".into(), input_tokens: 600, output_tokens: 10, ..Default::default() };
+        let draft = bill_one_shot_reply(&engine, "t-9", "ws-1", "mystery-memory-model".into(), resp, MEMORY_ORIGIN);
+        assert_eq!(draft.text, "Use pnpm, never npm.");
+        let rows = db.lock().reprice_candidates(false).unwrap();
+        let row = rows.iter().find(|r| r.model == "mystery-memory-model").unwrap();
+        assert_eq!((row.surface.as_str(), row.origin.as_deref()), ("talk", Some("memory")));
+    }
+}
+
 #[cfg(test)]
 mod inference_geo_tests {
     //! #1259: US-only inference (`usage.inference_geo: "us"`) at 1.1× on

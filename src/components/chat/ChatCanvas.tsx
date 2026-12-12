@@ -1,10 +1,11 @@
 import { useEffect, useRef, useMemo, useState, useCallback } from "react";
-import { AlertTriangle, Settings, Copy, CopyPlus, Check, ArrowDown, RefreshCw, Pencil, History, GitFork, CircleSlash } from "lucide-react";
+import { AlertTriangle, Settings, Copy, CopyPlus, Check, ArrowDown, RefreshCw, Pencil, History, GitFork, CircleSlash, BookmarkPlus } from "lucide-react";
 import { useChatStore, buildTimeline, isAgentToolName, type ConversationItem } from "../../stores/chatStore";
 import { ipc } from "../../lib/ipc";
 import { rewindError, skippedLabel } from "../../lib/talkRewind";
 import { pushToast } from "../Toasts";
 import { RewindDialog } from "./RewindDialog";
+import { RememberSheet } from "./RememberSheet";
 import { TurnChanges } from "./TurnChanges";
 import { turnEnds } from "../../lib/turnChanges";
 import { tourId } from "../../lib/tour/ids";
@@ -167,6 +168,8 @@ export function ChatCanvas({
   const [checkpoints, setCheckpoints] = useState<ReadonlySet<number>>(() => new Set());
   const [skipped, setSkipped] = useState<ReadonlyMap<number, string>>(() => new Map());
   const [rewindAt, setRewindAt] = useState<number | null>(null);
+  // The user turn whose "Remember this" sheet is open (#1164).
+  const [rememberAt, setRememberAt] = useState<number | null>(null);
   useEffect(() => {
     if (!activeThreadId || streaming || typeof ipc.listTalkCheckpoints !== "function") return;
     let live = true;
@@ -375,6 +378,7 @@ export function ChatCanvas({
         }
         noCheckpoint={item.message.role === "user" ? skipped.get(item.message.id) : undefined}
         onFork={item.message.role === "user" && activeThreadId ? handleFork : undefined}
+        onRemember={item.message.role === "user" && activeThreadId ? setRememberAt : undefined}
         disabled={streaming || resolving}
       />
     );
@@ -541,6 +545,17 @@ export function ChatCanvas({
           onClose={() => setRewindAt(null)}
         />
       )}
+      {rememberAt !== null && activeThreadId && (
+        <RememberSheet
+          workspaceId={workspaceId}
+          workspacePath={workspacePath}
+          threadId={activeThreadId}
+          messageId={rememberAt}
+          messages={messages}
+          fallbackModel={model}
+          onClose={() => setRememberAt(null)}
+        />
+      )}
     </div>
   );
 }
@@ -549,8 +564,8 @@ export function ChatCanvas({
  * Wraps a message with hover/focus actions: Copy always, Regenerate on assistant
  * turns, Edit on user turns. Editing swaps the bubble for an inline composer that
  * truncates from this message and resends. A user turn also offers Rewind files
- * to here (when it took a checkpoint; a turn whose checkpoint was skipped says so) and Fork from here. Actions are disabled
- * while a turn streams.
+ * to here (when it took a checkpoint; a turn whose checkpoint was skipped says so), Fork from here and
+ * Remember this (#1164). Actions are disabled while a turn streams.
  */
 function MessageRow({
   message,
@@ -561,6 +576,7 @@ function MessageRow({
   onRewind,
   noCheckpoint,
   onFork,
+  onRemember,
   disabled,
 }: {
   message: StoredMessage;
@@ -572,6 +588,7 @@ function MessageRow({
   /** Set (to the reason, possibly empty) when the turn ran without a checkpoint. */
   noCheckpoint?: string;
   onFork?: (id: number) => void;
+  onRemember?: (id: number) => void;
   disabled?: boolean;
 }) {
   const { copied, copy } = useCopyFeedback();
@@ -669,6 +686,15 @@ function MessageRow({
           onClick={() => onFork(message.id)}
           disabled={disabled}
           icon={<GitFork size={13} aria-hidden />}
+        />
+      )}
+      {onRemember && (
+        <RowAction
+          label="Remember this"
+          tour={tourId("talk-turn-remember")}
+          onClick={() => onRemember(message.id)}
+          disabled={disabled}
+          icon={<BookmarkPlus size={13} aria-hidden />}
         />
       )}
       {onEdit && (

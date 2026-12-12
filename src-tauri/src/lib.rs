@@ -41,6 +41,7 @@ pub mod otel_run_cost;
 pub mod provider_router;
 pub mod providers;
 pub mod project_instructions;
+pub mod instruction_memory;
 pub mod pty_client;
 pub mod pty_daemon;
 mod pty_manager;
@@ -535,6 +536,9 @@ pub fn run() {
             // AI primitive (G5)
             commands::ai_complete,
             commands::generate_chat_title,
+            commands::draft_instruction_rule,
+            commands::append_instruction,
+            commands::undo_append_instruction,
             // MCP server integration (Connect to Claude Code)
             commands::mcp_connection_status,
             commands::connect_claude_code,

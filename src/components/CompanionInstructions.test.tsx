@@ -15,6 +15,7 @@ vi.mock("../lib/ipc", () => ({
 }));
 
 import { useChatStore } from "../stores/chatStore";
+import { useInstructionsStore } from "../stores/instructionsStore";
 import { CompanionInstructions, instructionsTitle } from "./CompanionInstructions";
 
 const list = (files: InstructionFile[], moreSkipped = 0): InstructionList => ({ files, moreSkipped });
@@ -108,6 +109,21 @@ describe("CompanionInstructions", () => {
     });
     expect(listProjectInstructions).toHaveBeenCalledTimes(3);
     expect(screen.getByTestId("companion-follows")).not.toHaveTextContent("~/.claude");
+  });
+
+  it("re-reads when Remember this writes a rule in its workspace, not another's", async () => {
+    await mount();
+    expect(listProjectInstructions).toHaveBeenCalledTimes(1);
+    listProjectInstructions.mockResolvedValue(list([claude, { label: "CLAUDE.local.md", path: "/wt/CLAUDE.local.md", tokens: 20, trimmed: false }]));
+    await act(async () => {
+      useInstructionsStore.getState().bump("ws-other");
+    });
+    expect(listProjectInstructions).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      useInstructionsStore.getState().bump("ws");
+    });
+    expect(listProjectInstructions).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("companion-follows")).toHaveTextContent("CLAUDE.local.md");
   });
 
   it("drops a late answer for the worktree it left", async () => {
