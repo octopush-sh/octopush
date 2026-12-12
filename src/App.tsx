@@ -143,6 +143,8 @@ import {
 import { refetchForWorkspace } from "./lib/workspaceRefetch";
 import { useReviewSource } from "./stores/reviewSourceStore";
 import { useTurnDiff } from "./hooks/useTurnDiff";
+import { useWorkspaceListeners } from "./hooks/useWorkspaceListeners";
+import { openServed } from "./lib/served";
 import { useReviewDefaultPin, type ReviewAnswers } from "./hooks/useReviewDefaultPin";
 import { shouldClearAttention } from "./lib/attentionFocus";
 import { resolveWorkspaceTarget } from "./lib/workspaceTarget";
@@ -1393,7 +1395,10 @@ function App() {
 
   // ── Computed values ──
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
-  const activeProject = recentProjects.find((p) => p.id === activeWorkspace?.projectId) ?? (project?.id === activeWorkspace?.projectId ? project : null) ?? null;
+  // What the workspace on screen serves (#1599): polled here once; the
+  // mission popover and a Run session's caption read the same store.
+  const servedListeners = useWorkspaceListeners(activeWorkspace ? activeWorkspaceId : null);
+  const activeProject =recentProjects.find((p) => p.id === activeWorkspace?.projectId) ?? (project?.id === activeWorkspace?.projectId ? project : null) ?? null;
 
   // Gates the empty-project screen so it can never lie: `activeWorkspace`
   // resolving to null does NOT by itself mean the project has no workspaces
@@ -3185,6 +3190,11 @@ function App() {
           activeWorkspaceId ? () => usePrStore.getState().openComposer(activeWorkspaceId) : undefined
         }
         onOpenIt={activeWorkspaceId ? () => useRunRecipeStore.getState().open(activeWorkspaceId) : undefined}
+        served={
+          activeWorkspace && servedListeners.length
+            ? { workspace: activeWorkspace.name, ports: servedListeners.map((l) => l.port), onOpen: (port) => openServed(port) }
+            : undefined
+        }
         onOpenBudgets={openBudgetsSettings}
         runSessions={
           activeWorkspaceId
