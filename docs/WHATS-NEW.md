@@ -236,6 +236,7 @@ Current anchors:
 | `review-provenance` · `review-provenance-format` · `review-provenance-trailers` | Review commit box (with a workspace): the "Add provenance trailers" switch and what it opens · its trailer-format field (only while on) · the list of trailers the commit will carry (only while on and an agent changed a committed file) | `review/ProvenanceTrailers.tsx` via `ChangesPanel.tsx` |
 | `review-open-pr` | Review: "Open a pull request" (published branch, no PR yet, `gh` signed in) | `ChangesPanel.tsx` |
 | `review-commit` | Review navigator, under the commit card: the split Commit button (Commit · the chevron for Commit and push) | `ChangesPanel.tsx` |
+| `review-push-ships-nothing` | Review navigator, under Commit: the **Push** / **Publish branch** button while it is off because the mission ships nothing (only then) | `ChangesPanel.tsx` |
 | `pr-composer-create` | PR composer: "Open the pull request" | `PrComposer.tsx` |
 | `pr-composer-draft-note` | PR composer, once a draft answered: the note under the form ("Drafted by claude-sonnet-5-5 · $0.02") | `PrComposer.tsx` |
 | `settings-nav-<tab>` | Settings nav item, for `general` `projects` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |

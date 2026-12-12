@@ -32,6 +32,7 @@ import {
 import { ipc } from "../lib/ipc";
 import { tourId } from "../lib/tour/ids";
 import { canOpenPrFrom } from "../lib/prDraft";
+import { PUBLISH_OFF, useShipsNothing } from "../lib/missionIntent";
 import type { LastCommit } from "../lib/ipc";
 import type { FileChange, GitStatus } from "../lib/types";
 import { STATUS_LETTER, STATUS_WORD } from "../lib/runChanges";
@@ -127,6 +128,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   // Per-workspace review model; modelFor falls back to its default for
   // unknown keys, so the projectPath fallback is always safe.
   const aiModel = modelFor(workspaceId ?? projectPath);
+  const shipsNothingHere = useShipsNothing(workspaceId);
 
   useEffect(() => {
     registerFocusCommit?.(() => commitRef.current?.focus());
@@ -462,6 +464,9 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   //    a branch without an upstream effectively needs a first publish, so we
   //    enable Publish unconditionally in that case; the backend will surface
   //    a clear error if the branch is genuinely empty.
+  // A mission that ships nothing (#1592): the backend refuses the push and
+  // the PR, so their controls are off here.
+  const publishOff = shipsNothingHere ? PUBLISH_OFF : null;
   const canPush = !pushing && (ahead > 0 || !hasUpstream);
 
   const commitReason = committing
@@ -480,7 +485,9 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
   // Commit and push can't push now: a push is running, or the amend rewrites
   // a commit origin already has, which git refuses without a force (and
   // Octopush never forces).
-  const commitThenPushReason = pushing
+  const commitThenPushReason = publishOff
+    ? publishOff
+    : pushing
     ? "Pushing…"
     : amend && hasUpstream && ahead === 0
       ? "The last commit is pushed: git would refuse to push the amend."
@@ -738,8 +745,9 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
             variant="ghost"
             icon={ArrowUp}
             onClick={() => void handlePush()}
-            disabledReason={pushing ? "Pushing…" : !canPush ? pushTitle : null}
+            disabledReason={publishOff ?? (pushing ? "Pushing…" : !canPush ? pushTitle : null)}
             title={pushTitle}
+            tour={publishOff ? tourId("review-push-ships-nothing") : undefined}
             aria-label={!hasUpstream ? "Publish branch" : ahead > 0 ? `Push ${ahead} commit${ahead !== 1 ? "s" : ""}` : "Push"}
           >
             {!hasUpstream ? "Publish branch" : "Push"}
@@ -773,6 +781,7 @@ export function ChangesPanel({ projectPath, workspaceId, diff = "", onFileClick,
             icon={GitPullRequest}
             tour={tourId("review-open-pr")}
             onClick={() => usePrStore.getState().openComposer(workspaceId)}
+            disabledReason={publishOff}
             title="Draft a title and description from the diff, then open the PR on GitHub (⌘⇧P)"
             className="octo-rise-in -ml-0.5"
           >
