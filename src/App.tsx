@@ -2960,7 +2960,7 @@ function App() {
                         // Mark as running (it already was, but be explicit).
                         markRunning(t.workspaceId, t.id, true);
                       }}
-                      onOpenFile={(p) => navigateToFile(p, "editor")}
+                      onOpenFile={(p, line, col) => navigateToFile(p, "editor", line, col)}
                     />
                   );
                 }}
