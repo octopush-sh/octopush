@@ -32325,6 +32325,295 @@ mod sync_contract_tests {
         assert_eq!(serde_json::to_string(&1e-5_f64).unwrap(), "0.00001");
         assert_eq!(serde_json::to_string(&1e16_f64).unwrap(), "1e+16");
     }
+
+    // ── A linear detail trim (#1626) ────────────────────────────────────
+
+    /// The trim as it was before #1626, kept as the reference the linear one
+    /// must match: it measured the whole detail again after each drop.
+    fn reference_trim(detail: &mut SyncRunDetail, budget: usize) {
+        let size = |d: &SyncRunDetail| serde_json::to_string(d).map(|s| s.len()).unwrap_or(usize::MAX);
+        if size(detail) <= budget {
+            return;
+        }
+        for i in 0..detail.stages.len() {
+            if detail.stages[i].diff.take().is_some() && size(detail) <= budget {
+                return;
+            }
+        }
+        for i in 0..detail.stages.len() {
+            detail.stages[i].journal.clear();
+            if size(detail) <= budget {
+                return;
+            }
+        }
+        for i in 0..detail.stages.len() {
+            if detail.stages[i].artifact.take().is_some() && size(detail) <= budget {
+                return;
+            }
+        }
+    }
+
+    /// A small fixed-seed generator (xorshift64*): every run checks the same
+    /// cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Text of one of a few sizes, up to about `large` bytes, with what JSON
+    /// escapes (quotes, backslashes, newlines, control characters) and
+    /// multi-byte characters.
+    fn sample_text(rng: &mut Rng, large: usize) -> String {
+        const PIECES: [&str; 6] = ["plain words ", "\"quoted\" ", "back\\slash ", "line\n", "\u{1}ctl ", "naïve ✓ "];
+        let len = [0, 1, 40, 300, large][rng.below(5)];
+        let mut text = String::new();
+        while text.len() < len {
+            text.push_str(PIECES[rng.below(PIECES.len())]);
+        }
+        text
+    }
+
+    /// Absent, or text (an empty one included).
+    fn sample_option(rng: &mut Rng, large: usize) -> Option<String> {
+        (rng.below(4) != 0).then(|| sample_text(rng, large))
+    }
+
+    fn sample_journal(rng: &mut Rng, large: usize) -> Vec<serde_json::Value> {
+        (0..rng.below(6))
+            .map(|_| match rng.below(3) {
+                0 => serde_json::json!({ "kind": "text", "text": sample_text(rng, large) }),
+                1 => serde_json::json!({ "kind": "tool", "tool": "EDIT", "hint": "src/sample.rs" }),
+                _ => serde_json::json!({ "kind": "reset" }),
+            })
+            .collect()
+    }
+
+    /// A detail of a few or many stages, each droppable field absent, empty,
+    /// small or large.
+    fn sample_detail(rng: &mut Rng, large: usize) -> SyncRunDetail {
+        let stages = [0, 1, 2, 3, 5, 8, 16][rng.below(7)];
+        // A non-finite cost is written `null`.
+        let costs = [0.0, 0.25, 3.2e-6, 1e16, f64::NAN];
+        SyncRunDetail {
+            run_id: run_id(rng.below(1_000)),
+            stages: (0..stages)
+                .map(|i| SyncStageDetail {
+                    position: i as i64,
+                    role: "builder".into(),
+                    model: (rng.below(2) == 0).then(|| "sample-model".to_string()),
+                    status: "done".into(),
+                    cost_usd: costs[rng.below(costs.len())],
+                    error: sample_option(rng, large),
+                    artifact: sample_option(rng, large),
+                    journal: sample_journal(rng, large),
+                    diff: sample_option(rng, large),
+                })
+                .collect(),
+        }
+    }
+
+    /// Which droppable fields each stage still holds.
+    fn kept(detail: &SyncRunDetail) -> Vec<(bool, usize, bool)> {
+        detail.stages.iter().map(|s| (s.diff.is_some(), s.journal.len(), s.artifact.is_some())).collect()
+    }
+
+    /// Trims `detail` against `budget` both ways, checks they agree, and
+    /// answers the size the reference stopped at.
+    fn assert_trims_as_before(detail: &SyncRunDetail, budget: usize, case: &str) -> usize {
+        let mut before = detail.clone();
+        reference_trim(&mut before, budget);
+        let mut now = detail.clone();
+        let size = crate::sync::trim_detail(&mut now, budget);
+        assert_eq!(kept(&now), kept(&before), "{case}, budget {budget}: the same fields dropped");
+        let (now_json, before_json) = (serde_json::to_string(&now).unwrap(), serde_json::to_string(&before).unwrap());
+        assert!(now_json == before_json, "{case}, budget {budget}: the same detail");
+        assert_eq!(size, now_json.len(), "{case}, budget {budget}: the size it answers is the detail's");
+        assert_eq!(detail_json_len(&now), now_json.len());
+        if before_json.len() <= budget {
+            assert!(size <= budget, "{case}, budget {budget}: {size}");
+        }
+        before_json.len()
+    }
+
+    #[test]
+    fn the_linear_trim_drops_exactly_what_the_old_trim_did() {
+        let mut rng = Rng(0x0C70_9054_1626_0001);
+        for case in 0..150 {
+            let detail = sample_detail(&mut rng, [400, 3_000][case % 2]);
+            let full = serde_json::to_string(&detail).unwrap().len();
+            let case = format!("case {case} ({} stages, {full} bytes)", detail.stages.len());
+            let mut budgets = vec![0, full - 1, full, full + 1];
+            for _ in 0..2 {
+                // The size the old trim stopped at, and a byte under it, are
+                // where `<=` decides.
+                let stopped = assert_trims_as_before(&detail, rng.below(full + 1), &case);
+                budgets.extend([stopped, stopped.saturating_sub(1)]);
+            }
+            for budget in budgets {
+                assert_trims_as_before(&detail, budget, &case);
+            }
+        }
+    }
+
+    /// `n` stages of the given field sizes, in bytes.
+    fn stages_of(n: usize, diff: usize, journal: usize, artifact: usize, error: usize) -> Vec<SyncStageDetail> {
+        (0..n)
+            .map(|i| SyncStageDetail {
+                position: i as i64,
+                role: "builder".into(),
+                model: Some("sample-model".into()),
+                status: "failed".into(),
+                cost_usd: 0.01,
+                error: (error > 0).then(|| "e".repeat(error)),
+                artifact: Some("a".repeat(artifact)),
+                journal: (0..4).map(|_| serde_json::json!({ "kind": "text", "text": "j".repeat(journal / 4) })).collect(),
+                diff: Some("d".repeat(diff)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn at_the_real_budget_the_trim_stops_where_it_did() {
+        let budget = crate::sync::DETAIL_TOTAL_BUDGET;
+        // Over the budget, and back under it among the diffs, among the
+        // journals, among the artifacts, or never (the errors alone are over).
+        let cases = [
+            ("diffs", stages_of(12, 96_000, 8_000, 4_000, 0)),
+            ("journals", stages_of(12, 4_000, 100_000, 4_000, 0)),
+            ("artifacts", stages_of(12, 4_000, 4_000, 110_000, 0)),
+            ("never", stages_of(12, 4_000, 4_000, 4_000, 104_000)),
+        ];
+        for (case, stages) in cases {
+            let detail = SyncRunDetail { run_id: run_id(1), stages };
+            assert!(detail_json_len(&detail) > budget, "{case}");
+            let size = assert_trims_as_before(&detail, budget, case);
+            let mut trimmed = detail.clone();
+            crate::sync::enforce_detail_budget(&mut trimmed);
+            let k = kept(&trimmed);
+            let (diffs, journals, artifacts) = (
+                k.iter().filter(|s| s.0).count(),
+                k.iter().filter(|s| s.1 > 0).count(),
+                k.iter().filter(|s| s.2).count(),
+            );
+            match case {
+                "diffs" => assert!(diffs > 0 && journals == 12 && artifacts == 12, "{k:?}"),
+                "journals" => assert!(diffs == 0 && (1..12).contains(&journals) && artifacts == 12, "{k:?}"),
+                "artifacts" => assert!(diffs == 0 && journals == 0 && (1..12).contains(&artifacts), "{k:?}"),
+                _ => assert!(diffs + journals + artifacts == 0 && size > budget, "{k:?}"),
+            }
+            if case != "never" {
+                assert!(size <= budget, "{case}: {size}");
+                // Oldest first: the newest stage keeps what the trim stopped at.
+                assert_ne!(k[11], (false, 0, false), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_800_stage_detail_trims_in_well_under_a_second() {
+        // The worst case: every diff, journal and artifact goes, and the
+        // stages' errors alone are still over the budget.
+        let mut detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
+        assert!(detail_json_len(&detail) > 3_500_000);
+        let start = std::time::Instant::now();
+        crate::sync::enforce_detail_budget(&mut detail);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        assert!(kept(&detail).iter().all(|s| *s == (false, 0, false)));
+        assert!(detail_json_len(&detail) > crate::sync::DETAIL_TOTAL_BUDGET);
+    }
+
+    // ── The pull's heal gate, against this Mac's database (#1638) ───────
+
+    /// A database holding `n` terminal runs, made one after another, then a
+    /// run that hasn't ended, made last. Answers the terminal runs' ids,
+    /// newest first, and the unfinished run's.
+    fn db_with_runs(dir: &tempfile::TempDir, n: usize) -> (parking_lot::Mutex<crate::db::Db>, Vec<String>, String) {
+        let db = crate::db::Db::open(&dir.path().join("octopush.db")).unwrap();
+        db.insert_project("sample-project", "Sample project", "/tmp/sample-project").unwrap();
+        db.insert_workspace("sample-ws", "sample-project", "ws", "", "main", None, "", None).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let pipeline = db.list_pipelines().unwrap()[0].id.clone();
+        let mut terminal: Vec<String> = (0..n)
+            .map(|i| {
+                let id = db.create_run("sample-ws", &pipeline, "sample task", None, None, &[]).unwrap();
+                db.set_run_status(&id, if i % 3 == 0 { "aborted" } else { "completed" }, true).unwrap();
+                id
+            })
+            .collect();
+        terminal.reverse();
+        let unfinished = db.create_run("sample-ws", &pipeline, "sample task", None, None, &[]).unwrap();
+        (parking_lot::Mutex::new(db), terminal, unfinished)
+    }
+
+    #[tokio::test]
+    async fn only_a_pull_asked_to_heal_sends_details_from_this_macs_newest_ten() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, newest, unfinished) = db_with_runs(&dir, 12);
+        // The account lacks the detail of every run, the unfinished one too.
+        let pulled: Vec<serde_json::Value> = std::iter::once(&unfinished)
+            .chain(&newest)
+            .map(|id| {
+                serde_json::json!({
+                    "run_id": id, "machine_id": THIS_MAC, "task": "sample task", "status": "completed",
+                    "created_at": "2026-11-01T12:00:00+00:00", "has_detail": false,
+                })
+            })
+            .collect();
+        let pull = serde_json::json!({ "runs": pulled }).to_string();
+        let mut script = vec![(200, pull.clone()), (200, pull.clone()), (200, pull)];
+        script.extend(stored_answers(10));
+        script.push((503, "{}".into()));
+        let (base, seen) = scripted(script).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        // The History sheet's Refresh sends no `healDetails`; nor does a
+        // `false`. Each replaces the mirror and sends no detail.
+        for heal in [None, Some(false)] {
+            let runs = crate::commands::pull_history(&client, &db, heal).await.unwrap();
+            assert_eq!(runs.len(), 13, "{heal:?}");
+        }
+        let lines: Vec<String> = requests(&seen).into_iter().map(|r| r.line).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| l.starts_with("GET /api/sync-runs")), "{lines:?}");
+        assert_eq!(db.lock().list_synced_runs().unwrap().len(), 13);
+
+        // The launch pull heals: this Mac's newest ten terminal runs, newest
+        // first, each built from the database; not the unfinished run, not
+        // the two oldest.
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        let pushes = &requests(&seen)[3..];
+        let sent: Vec<String> = pushes
+            .iter()
+            .map(|r| {
+                assert!(r.line.starts_with("POST /api/sync-run-detail"), "{}", r.line);
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                let id = body["run_id"].as_str().unwrap().to_string();
+                let stages = db.lock().list_run_stages(&id).unwrap().len();
+                assert!(stages > 0);
+                assert_eq!(body["data"]["stages"].as_array().unwrap().len(), stages, "{id}");
+                id
+            })
+            .collect();
+        assert_eq!(sent, newest[..10]);
+        assert!(!sent.contains(&unfinished));
+
+        // A failed pull keeps the mirror and heals nothing.
+        let mirror = crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        assert_eq!(mirror.len(), 13);
+        assert_eq!(requests(&seen).len(), 3 + 10 + 1);
+    }
 }
 
 #[cfg(test)]

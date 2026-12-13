@@ -40,14 +40,29 @@ describe("syncStatusLine (#518, PM-approved strings)", () => {
     expect(syncStatusLine("history", true, failed, NOW)).toEqual({
       text: "Last attempt failed 14:02 · HTTP 503 · Octopush retries with the next run",
       tone: "warning",
+      segments: [
+        { text: "Last attempt failed " },
+        { text: "14:02", data: true },
+        { text: " · " },
+        { text: "HTTP 503", data: true },
+        { text: " · Octopush retries with the next run" },
+      ],
     });
   });
 
   it("failed without a status (network error) drops only that segment", () => {
     const failed: SyncAttempt = { ...sent(3), outcome: "failed", httpStatus: null };
-    expect(syncStatusLine("library", true, failed, NOW)?.text).toBe(
-      "Last attempt failed 14:02 · Octopush retries with the next run",
-    );
+    const line = syncStatusLine("library", true, failed, NOW);
+    expect(line?.text).toBe("Last attempt failed 14:02 · Octopush retries with the next run");
+    expect(line?.segments?.filter((s) => s.data).map((s) => s.text)).toEqual(["14:02"]);
+  });
+
+  it("the failed line is a sentence with its data marked; the sent line is data whole (#1638)", () => {
+    const failed: SyncAttempt = { ...sent(3, at(2026, 10, 8, 9, 5)), outcome: "failed", httpStatus: 502 };
+    const line = syncStatusLine("history", true, failed, NOW)!;
+    expect(line.segments!.map((s) => s.text).join("")).toBe(line.text);
+    expect(line.segments!.filter((s) => s.data).map((s) => s.text)).toEqual(["Nov 8 09:05", "HTTP 502"]);
+    expect(syncStatusLine("history", true, sent(3), NOW)!.segments).toBeUndefined();
   });
 
   it("adds the date when the attempt wasn't today", () => {

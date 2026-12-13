@@ -854,7 +854,7 @@ const JOURNAL_ENTRY_TEXT_CAP: usize = 6_000;
 /// Serialized whole-payload budget, under the service's [`MAX_DETAIL_BYTES`]
 /// with headroom. Enforced by degradation (oldest diffs drop first, then
 /// oldest journals) — a many-stage run must arrive trimmed, not be refused.
-const DETAIL_TOTAL_BUDGET: usize = 1_200_000;
+pub(crate) const DETAIL_TOTAL_BUDGET: usize = 1_200_000;
 
 /// The most a run detail may be on the service (octopush-api#47): the UTF-8
 /// bytes of its `data` JSON. A bigger one is answered 200 with the run named
@@ -871,7 +871,28 @@ pub(crate) const MAX_DETAIL_BYTES: usize = 1_500_000;
 
 /// A detail's size as the service measures it, see [`MAX_DETAIL_BYTES`].
 pub(crate) fn detail_json_len(detail: &SyncRunDetail) -> usize {
-    serde_json::to_string(detail).map(|s| s.len()).unwrap_or(usize::MAX)
+    json_len(detail)
+}
+
+/// The bytes serde_json writes for `value`, counted without building the
+/// string: `serde_json::to_string(value)`'s length, or `usize::MAX` if it
+/// can't be written.
+fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    struct ByteCount(usize);
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = ByteCount(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
 }
 
 /// Build ONE stage's detail from its row + raw journal lines. Pure — no DB
@@ -939,26 +960,61 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
 /// alone); [`push_run_detail`] then keeps it on this Mac when it is over
 /// [`MAX_DETAIL_BYTES`].
 pub fn enforce_detail_budget(detail: &mut SyncRunDetail) {
-    let size = detail_json_len;
-    if size(detail) <= DETAIL_TOTAL_BUDGET {
-        return;
+    trim_detail(detail, DETAIL_TOTAL_BUDGET);
+}
+
+/// [`enforce_detail_budget`] against `budget`; answers the trimmed detail's
+/// size ([`detail_json_len`]). The detail is measured once; each field
+/// dropped then takes its own bytes off that size and adds what it is
+/// written as once dropped (`null`, `[]`). That is exact because every field
+/// of a [`SyncStageDetail`] is always written, under its key, whatever its
+/// value: a drop changes only that value's bytes. So the trim costs about
+/// the detail's size once, not once per stage: measuring the whole detail
+/// again after each stage made an 800-stage detail take about a minute in a
+/// debug build (#1626). It drops the same fields, in the same order, and
+/// stops at the same one as that trim did.
+pub(crate) fn trim_detail(detail: &mut SyncRunDetail, budget: usize) -> usize {
+    let mut size = detail_json_len(detail);
+    if size <= budget {
+        return size;
     }
-    for i in 0..detail.stages.len() {
-        if detail.stages[i].diff.take().is_some() && size(detail) <= DETAIL_TOTAL_BUDGET {
-            return;
+    if size == usize::MAX {
+        // Can't happen (every value is a string, a number or JSON), but a
+        // detail that can't be measured was over budget after every drop.
+        for stage in &mut detail.stages {
+            stage.diff = None;
+            stage.journal.clear();
+            stage.artifact = None;
+        }
+        return size;
+    }
+    // A dropped value is part of `size`, so `size - dropped` never
+    // underflows; a drop can add bytes (`""` is written in 2, `null` in 4).
+    for stage in &mut detail.stages {
+        if let Some(diff) = stage.diff.take() {
+            size = size - json_len(&diff) + json_len(&stage.diff);
+            if size <= budget {
+                return size;
+            }
         }
     }
-    for i in 0..detail.stages.len() {
-        detail.stages[i].journal.clear();
-        if size(detail) <= DETAIL_TOTAL_BUDGET {
-            return;
+    for stage in &mut detail.stages {
+        let journal = json_len(&stage.journal);
+        stage.journal.clear();
+        size = size - journal + json_len(&stage.journal);
+        if size <= budget {
+            return size;
         }
     }
-    for i in 0..detail.stages.len() {
-        if detail.stages[i].artifact.take().is_some() && size(detail) <= DETAIL_TOTAL_BUDGET {
-            return;
+    for stage in &mut detail.stages {
+        if let Some(artifact) = stage.artifact.take() {
+            size = size - json_len(&artifact) + json_len(&stage.artifact);
+            if size <= budget {
+                return size;
+            }
         }
     }
+    size
 }
 
 /// One entry of a 2xx push answer's `refused` list (`POST /api/sync-runs`,

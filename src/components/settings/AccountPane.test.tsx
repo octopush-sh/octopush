@@ -181,6 +181,11 @@ describe("AccountPane — Sync (opt-in)", () => {
     fireEvent.click(screen.getByTestId("sync-history-toggle"));
     await waitFor(() => expect(screen.getByText(/Couldn't change sync/)).toBeInTheDocument());
     expect(screen.getByTestId("sync-history-toggle")).toHaveAttribute("aria-checked", "false");
+    // A sentence, so sans, not mono (#1638).
+    const error = screen.getByTestId("sync-error");
+    expect(error).toHaveTextContent("Couldn't change sync: offline");
+    expect(error).toHaveClass("font-sans", "text-octo-rouge");
+    expect(error).not.toHaveClass("font-mono");
   });
 });
 
@@ -300,6 +305,16 @@ describe("AccountPane — last sync attempt under each toggle (#518)", () => {
       "Last attempt failed 14:02 · Octopush retries with the next run",
     );
     expect(library).toHaveClass("text-octo-warning");
+    // A sentence, so sans; only its data, the time and the HTTP status, is
+    // mono (#1638).
+    for (const line of [history, library]) {
+      expect(line).toHaveClass("font-sans");
+      expect(line).not.toHaveClass("font-mono");
+    }
+    const mono = (el: HTMLElement) =>
+      Array.from(el.querySelectorAll(".font-mono")).map((s) => s.textContent);
+    expect(mono(history)).toEqual(["14:02", "HTTP 503"]);
+    expect(mono(library)).toEqual(["14:02"]);
   });
 
   it("shows nothing under a toggle that is off, even with a record", async () => {
