@@ -1,0 +1,130 @@
+{
+  "posts": [
+    {
+      "id": "P1",
+      "pillar": "parallel",
+      "x": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush each build or fix mission gets its own workspace, a real git worktree, so parallel agents work on separate checkouts. You review each diff before it lands.",
+      "bluesky": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush each build or fix mission gets its own workspace, a real git worktree, so parallel agents work on separate checkouts. You review each diff before it lands.",
+      "linkedin": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush each build or fix mission gets its own workspace, a real git worktree, so parallel agents work on separate checkouts, and Review mode shows you each diff before it lands.\n\nThat is the whole idea: more agents in flight, and a human who still decides what ships.",
+      "claims": [
+        {
+          "claim": "A code mission (build/fix) owns exactly one workspace, and workspaces are git worktrees",
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
+        },
+        {
+          "claim": "Review mode shows the diff before commit and push",
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
+        }
+      ],
+      "flags": []
+    },
+    {
+      "id": "P2",
+      "pillar": "gate",
+      "x": "Agents run the pipeline. You hold the gate.\n\nA Direct run in Octopush stops at every checkpoint you set. Nothing lands because a model felt confident.",
+      "bluesky": "Agents run the pipeline. You hold the gate.\n\nA Direct run in Octopush stops at every checkpoint you set. Nothing lands because a model felt confident.",
+      "claims": [
+        {
+          "claim": "A Direct run stops at every checkpoint you set",
+          "source": "https://octopush.sh/"
+        }
+      ],
+      "flags": []
+    },
+    {
+      "id": "P3",
+      "pillar": "cost",
+      "x": "Which part of your agent run is burning the money?\n\nOctopush shows live input, output and cache tokens and the cost per model, with budgets that warn at 50, 80 and 100%. On your own keys.",
+      "bluesky": "Which part of your agent run is burning the money?\n\nOctopush shows live input, output and cache tokens and the cost per model, with budgets that warn at 50, 80 and 100%. On your own keys.",
+      "claims": [
+        {
+          "claim": "Live input/output/cache token counts, per-model cost, and budgets with warnings at 50/80/100%",
+          "source": "https://octopush.sh/docs/free-vs-pro/"
+        }
+      ],
+      "flags": []
+    },
+    {
+      "id": "P4",
+      "pillar": "routing",
+      "x": "Not every stage needs your most expensive model.\n\nPlan on one, implement on another, review on a third. Octopush lets you pick the model per stage, across Claude, OpenAI, DeepSeek and local Ollama.",
+      "bluesky": "Not every stage needs your most expensive model.\n\nPlan on one, implement on another, review on a third. Octopush lets you pick the model per stage, across Claude, OpenAI, DeepSeek and local Ollama.",
+      "linkedin": "Not every stage of an agent run needs your most expensive model.\n\nIn Octopush you can plan on one model, implement on another and review on a third, across Claude, OpenAI, DeepSeek and local Ollama, with your own keys. The ledger then shows what each stage actually cost.",
+      "claims": [
+        {
+          "claim": "Each stage runs on the model you choose",
+          "source": "https://octopush.sh/"
+        },
+        {
+          "claim": "Bring your own keys: Anthropic, OpenAI, DeepSeek and local Ollama",
+          "source": "https://octopush.sh/docs/free-vs-pro/"
+        }
+      ],
+      "flags": []
+    },
+    {
+      "id": "P5",
+      "pillar": "blog",
+      "x": "Security is never paywalled.\n\nWith sandboxing on, a mission's agents can only write inside their workspace (macOS seatbelt). Review missions are read-only by construction.\n\nHow it works, and the holes we closed: https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/",
+      "bluesky": "With sandboxing on, a mission's agents can only write inside their workspace (macOS seatbelt). Review missions are read-only by construction.\n\nHow it works, and the holes we closed: https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/",
+      "claims": [
+        {
+          "claim": "With sandboxing on, agents run write-confined to the workspace by the macOS seatbelt; review missions are read-only",
+          "source": "https://octopush.sh/docs/free-vs-pro/"
+        },
+        {
+          "claim": "The blog post exists at this address",
+          "source": "https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/"
+        }
+      ],
+      "flags": [
+        "plan-boundary"
+      ]
+    },
+    {
+      "id": "P6",
+      "pillar": "local",
+      "x": "Your keys stay on your Mac.\n\nOctopush has zero telemetry. Bring your own keys, or point it at Ollama and keep the models local too.",
+      "bluesky": "Your keys stay on your Mac.\n\nOctopush has zero telemetry. Bring your own keys, or point it at Ollama and keep the models local too.",
+      "claims": [
+        {
+          "claim": "Your keys never leave your device",
+          "source": "https://octopush.sh/docs/free-vs-pro/"
+        },
+        {
+          "claim": "Local-first, zero telemetry",
+          "source": "https://octopush.sh/"
+        }
+      ],
+      "flags": [
+        "plan-boundary"
+      ]
+    },
+    {
+      "id": "P7",
+      "pillar": "craft",
+      "x": "Small thing we care about: your terminals survive an app restart or an update.\n\nA separate PTY daemon owns the shells, so a long agent run doesn't die because you installed a new version.",
+      "bluesky": "Small thing we care about: your terminals survive an app restart or an update.\n\nA separate PTY daemon owns the shells, so a long agent run doesn't die because you installed a new version.",
+      "claims": [
+        {
+          "claim": "octopush-pty-server is an out-of-process PTY daemon so shells survive app restarts and updates",
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
+        }
+      ],
+      "flags": []
+    },
+    {
+      "id": "P8",
+      "pillar": "craft",
+      "x": "Run mode shows up to four terminal sessions side by side.\n\nKeep Claude Code in one, Codex in another and your tests in a third, and watch all of it at once.",
+      "bluesky": "Run mode shows up to four terminal sessions side by side.\n\nKeep Claude Code in one, Codex in another and your tests in a third, and watch all of it at once.",
+      "claims": [
+        {
+          "claim": "Run mode shows up to four sessions side by side",
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
+        }
+      ],
+      "flags": []
+    }
+  ]
+}

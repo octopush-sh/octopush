@@ -1,0 +1,195 @@
+# Weekly posts for Octopush's own accounts: X, Bluesky and the LinkedIn page
+# (docs/ROUTINES.md). Mondays 06:30 Bogotá, and once after each promotion to
+# stable.
+#
+#   weekly   a Claude agent reads the marketing rulebook, the latest stable
+#            releases and the earlier owned posts, and writes
+#            social-owned.json (3–5 posts) → issue "Owned posts YYYY-MM-DD"
+#            in octopush-web, and each post as a DRAFT in Buffer
+#   release  the same for the release just promoted (1–2 posts)
+#   seed     no agent: files the hand-written first batch
+#            (scripts/routines/owned-seed.json) the same way
+#
+# The agent has no GitHub and no Buffer access (agent.mjs role `social`). As in
+# social.yml, owned.mjs validates the file and files the issue with an
+# installation token of the "Octopush Cycle" GitHub App (VISION.md §8); the
+# Buffer key reaches only that last step, after the agent has exited. Buffer is
+# asked for drafts only (saveToDraft): nothing is published until the owner
+# opens Buffer → Drafts and taps Add to Queue. Without the BUFFER_API_KEY
+# secret the posts are filed in the issue only. The routine is inert until
+# octopush-web's marketing/README.md on main has an "Owned accounts" section.
+name: social-owned
+
+on:
+  schedule:
+    - cron: "30 11 * * 1"
+    # Backup: `check` skips a scheduled run when this week's issue exists.
+    - cron: "10 16 * * 1"
+  # promote.yml edits the release with GITHUB_TOKEN, which fires no `release`
+  # event; its completion does reach workflow_run.
+  workflow_run:
+    workflows: [promote]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: agent writes the posts; seed files owned-seed.json (no agent)
+        type: choice
+        options: [agent, seed]
+        default: agent
+      kind:
+        description: weekly, or release (about the latest stable release)
+        type: choice
+        options: [weekly, release]
+        default: weekly
+
+permissions:
+  contents: read   # the checkout and the app's public releases
+
+concurrency:
+  group: social-owned
+  cancel-in-progress: false
+
+env:
+  OCTOPUSH_OWNER_LOGIN: ${{ vars.OCTOPUSH_OWNER_LOGIN }}
+  OCTOPUSH_ROUTINE_REPO: ${{ github.repository }}
+  CLAUDE_CODE_VERSION: "2.1.314"
+  TZ: America/Bogota   # issues are titled with the owner's date
+
+jobs:
+  owned:
+    # Only main's code ever gets the Buffer key: a run dispatched on another
+    # branch (whose owned.mjs could be anything) is refused.
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'agent' }}
+      KIND: ${{ github.event_name == 'workflow_run' && 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && inputs.kind) || 'weekly' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Which release?
+        id: tag
+        if: env.KIND == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Web token (check and context — revoked before the agent)
+        id: read-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: octopush-web
+          skip-token-revoke: true
+          permission-issues: read
+          permission-contents: read
+
+      - name: Web lane offline?
+        if: steps.read-token.outcome == 'failure'
+        run: echo "::warning title=web lane::no octopush-web token (is the Octopush Cycle App installed on octopush-web?) — nowhere to file, skipping"
+
+      - name: Already filed?
+        id: check
+        if: steps.read-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_WEB_TOKEN: ${{ steps.read-token.outputs.token }}
+          OCTOPUSH_APP_BOT_LOGIN: ${{ steps.read-token.outputs.app-slug && format('{0}[bot]', steps.read-token.outputs.app-slug) || '' }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        # 0 = go · 1 = already filed (a manual run still goes: it comments on
+        # that issue) · 3 = no rulebook on octopush-web main · else = fail.
+        run: |
+          rc=0; node scripts/routines/owned.mjs check "$KIND" $TAG || rc=$?
+          case "$rc" in
+            0) echo "go=1" >> "$GITHUB_OUTPUT" ;;
+            1) if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "manual run: adding to the existing issue"; echo "go=1" >> "$GITHUB_OUTPUT"; fi ;;
+            3) echo "::warning title=rulebook::the marketing rulebook is not on octopush-web main — nothing filed" ;;
+            *) echo "::error title=check::owned.mjs check failed (exit $rc)"; exit 1 ;;
+          esac
+
+      - name: Context and brief
+        if: steps.check.outputs.go == '1' && env.MODE == 'agent'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_WEB_TOKEN: ${{ steps.read-token.outputs.token }}
+          OCTOPUSH_APP_BOT_LOGIN: ${{ steps.read-token.outputs.app-slug && format('{0}[bot]', steps.read-token.outputs.app-slug) || '' }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          { cat scripts/routines/briefs/social-owned.md; echo; node scripts/routines/owned.mjs context "$KIND" $TAG; } > "$RUNNER_TEMP/prompt.md"
+
+      - name: Copy the routine scripts (before the agent can touch the checkout)
+        if: steps.check.outputs.go == '1'
+        run: cp -R scripts/routines "$RUNNER_TEMP/routines"
+
+      - name: Revoke the context token
+        if: always() && steps.read-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+        run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning title=token::could not revoke the installation token (it still expires within the hour)"
+
+      - name: Install Claude Code (no token in this step)
+        if: steps.check.outputs.go == '1' && env.MODE == 'agent'
+        run: npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+
+      - name: Write the posts (Claude agent, no GitHub or Buffer access)
+        if: steps.check.outputs.go == '1' && env.MODE == 'agent'
+        timeout-minutes: 25
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: node "$RUNNER_TEMP/routines/agent.mjs" social "$RUNNER_TEMP/prompt.md"
+
+      - name: Web token (file the issue)
+        id: post-token
+        continue-on-error: true
+        if: steps.check.outputs.go == '1'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.OCTOPUSH_APP_ID }}
+          private-key: ${{ secrets.OCTOPUSH_APP_PRIVATE_KEY }}
+          owner: octopush-sh
+          repositories: octopush-web
+          permission-issues: write
+          permission-contents: read
+
+      - name: Web lane offline?
+        if: steps.post-token.outcome == 'failure'
+        run: echo "::warning title=web lane::no octopush-web token to file with (does the Octopush Cycle App have Issues write on octopush-web?) — nothing filed"
+
+      - name: File the issue and save the Buffer drafts
+        if: steps.check.outputs.go == '1' && steps.post-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_WEB_TOKEN: ${{ steps.post-token.outputs.token }}
+          OCTOPUSH_APP_BOT_LOGIN: ${{ steps.post-token.outputs.app-slug && format('{0}[bot]', steps.post-token.outputs.app-slug) || '' }}
+          OCTOPUSH_SECRETS: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_ORGANIZATION_ID: ${{ vars.BUFFER_ORGANIZATION_ID }}
+          BUFFER_CHANNEL_X: ${{ vars.BUFFER_CHANNEL_X }}
+          BUFFER_CHANNEL_BLUESKY: ${{ vars.BUFFER_CHANNEL_BLUESKY }}
+          BUFFER_CHANNEL_LINKEDIN: ${{ vars.BUFFER_CHANNEL_LINKEDIN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = seed ]; then
+            node "$RUNNER_TEMP/routines/owned.mjs" seed
+            exit 0
+          fi
+          f=".agent-out/social-owned.json"
+          [ -f "$f" ] || { echo "::error::the agent wrote no $f"; exit 1; }
+          node "$RUNNER_TEMP/routines/owned.mjs" post "$f" $TAG

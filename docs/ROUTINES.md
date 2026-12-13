@@ -34,6 +34,7 @@ You approve ideas; everything else runs continuously (VISION.md §8–§9): the 
 | 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
 | 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
+| Mon 06:30 · after each promotion | [`social-owned.yml`](../.github/workflows/social-owned.yml) | posts for Octopush's own X, Bluesky and LinkedIn page accounts (see [Owned posts](#owned-posts)): a Claude agent writes 3–5 posts (1–2 after a promotion) → issue "Owned posts YYYY-MM-DD" in octopush-web and one **draft** per post and channel in Buffer; nothing is published until you tap Add to Queue in Buffer |
 | any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment you comment on the digest, your answers are applied and confirmed in a reply |
 | any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
 | odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). After a job its `chain` job waits for that PR's CI, then starts the Epiku review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-lanes)). See [The Epiku lane](#the-epiku-lane) |
@@ -669,6 +670,55 @@ anything else fails the job.
   write their output file, and every draft passes the deterministic rules above and your approval
   before anything is posted, so the worst case is a bad draft or a misleading report in a private
   issue.
+
+### Owned posts
+
+[`social-owned.yml`](../.github/workflows/social-owned.yml) writes the posts for Octopush's own
+accounts (X, Bluesky, the LinkedIn company page) around
+[`scripts/routines/owned.mjs`](../scripts/routines/owned.mjs). It runs Mondays at 06:30 Bogotá (a
+backup schedule at 11:10 skips a week already filed), and once after each successful
+`promote.yml` (kind `release`, about the latest stable release; `promote.yml` edits the release
+with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its completion).
+**Run workflow** takes `mode` (`agent`, or `seed` to file the hand-written first batch
+[`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent) and `kind`.
+
+- **The agent** (role `social`, brief `briefs/social-owned.md`) has web search, the checkout
+  read-only and one output file, `.agent-out/social-owned.json`. No GitHub, no Buffer, no shell.
+  Its context (`owned.mjs context`) is the `marketing/` rulebook, `free-vs-pro.md`, the last four
+  stable releases, the blog's slugs, the last six owned issues and VISION §2, §3 and §5, fenced as
+  untrusted data and read with an App token revoked before the agent starts.
+- **Inert until allowed:** while octopush-web's `marketing/README.md` on `main` has no
+  `## Owned accounts` section, `check` exits 3 and `post` files and drafts nothing.
+- **`owned.mjs post`** validates the file (NFKC; invisible and look-alike characters refused) and
+  leaves out, with the reason in the issue, any post that: is over X's 280 (a link counts 23),
+  Bluesky's 300 graphemes (a link counted whole) or LinkedIn's 3,000; isn't English; has hype
+  words, emoji, an `@mention`, more than two hashtags, HTML, a competitor's name or a bare domain;
+  links anything but `https://octopush.sh/`, `/blog|docs|guides|vs|alternatives/…` with no query,
+  or `/download?src=<that text's channel>`; talks about plans, prices, accounts or privacy (the
+  `social.mjs` rule, plus any currency) without the `plan-boundary` flag; has a claim whose source
+  isn't a release, a file at a release tag, or an octopush.sh page; repeats the X text of an owned
+  post (issue or bot comment) from the last 12 weeks; or goes past the link budget (one kept post
+  in three, a link on any channel counting). A secret value anywhere in the file stops the run.
+- It files the issue "Owned posts YYYY-MM-DD" (or "… · vX.Y.Z") with a fresh issues-write App
+  token **first**, then, when the `BUFFER_API_KEY` secret is set, saves each unflagged post as a
+  **Buffer draft** on each channel (`saveToDraft: true`, fixed in `DRAFT_INPUT`; the script
+  defines no other Buffer mutation), and comments the result on the issue. A post with a flag
+  (`plan-boundary`, `verify`) stays in the issue only, since flags don't show in Buffer; the seed's
+  `plan-boundary` posts are the exception, reviewed in their PR. X and Bluesky use the one channel
+  of that service, or the id pinned in the repo variable `BUFFER_CHANNEL_X` /
+  `BUFFER_CHANNEL_BLUESKY`; **LinkedIn is used only when `BUFFER_CHANNEL_LINKEDIN` is pinned**,
+  because Buffer can't tell the company page from a personal profile. With several Buffer
+  organizations, set `BUFFER_ORGANIZATION_ID`. The key reaches only that last step, after the
+  agent has exited, and is checked against the file and the issue like the other secrets. A
+  refused draft fails the run. The public log gets post ids, fingerprints and counts, never texts.
+- **Approval is in Buffer:** open Drafts, edit if you like, tap **Add to Queue**, or delete the
+  draft. Comments on the issue are not approvals (octopush-web `marketing/README.md`, "Owned
+  accounts"). Without the secret the posts are in the issue only.
+
+Setup: create the X, Bluesky and LinkedIn page accounts, connect them in Buffer (the free plan
+takes three channels), create a key at publish.buffer.com → Settings → API and save it as the
+repo secret `BUFFER_API_KEY`; set `BUFFER_CHANNEL_LINKEDIN` to the company page's channel id
+(it is in the channel's URL in Buffer). Then **Run workflow** with `mode: seed` once.
 
 ### What keeps it safe
 
