@@ -2,7 +2,7 @@
 
 # Octopush
 
-### The IDE for Agentic Developers — eight arms, zero wasted tokens.
+### The IDE for Agentic Developers — many agents, one direction.
 
 Octopush turns a single brief into a reviewed pull request by orchestrating a **crew of AI agents** across git‑worktree workspaces — and shows you the cost saved against the all‑premium baseline on every run.
 
