@@ -24,8 +24,10 @@ import { terminalCellWidth } from "../../lib/xtermTheme";
 import { tourId } from "../../lib/tour/ids";
 import { TerminalSlot } from "../TerminalSlot";
 import { FadeSwap } from "../primitives/FadeSwap";
-import { Button, ICON_BUTTON_CLASS } from "../controls/Button";
+import { Button, FOCUS_RING, ICON_BUTTON_CLASS } from "../controls/Button";
 import { PaneWaiting } from "./PaneWaiting";
+import { selectListeners, sessionPort, useWorkspaceListenersStore } from "../../stores/workspaceListenersStore";
+import { openServed, portUrl } from "../../lib/served";
 
 interface Props {
   workspaceId: string;
@@ -406,6 +408,8 @@ function PaneLabel({ workspaceId, slot, terminalId, focused, onFocus, onLeave }:
   const session = terminals.find((t) => t.id === terminalId) ?? null;
   const Icon = iconForSessionRole(session?.role ?? "shell");
   const doing = session ? sessionDoing(session, { setup, stopped }).text : null;
+  const listeners = useWorkspaceListenersStore(selectListeners(workspaceId));
+  const served = session?.role === "dev" ? sessionPort(listeners, session.id) : null;
 
   return (
     <div
@@ -444,6 +448,21 @@ function PaneLabel({ workspaceId, slot, terminalId, focused, onFocus, onLeave }:
               {session.label}
             </span>
           </FadeSwap>
+          {served !== null && (
+            <button
+              type="button"
+              data-testid={`run-pane-port-${slot}`}
+              title={`Open ${portUrl(served)} in your browser`}
+              aria-label={`Open ${portUrl(served)} in your browser`}
+              onClick={(e) => {
+                e.stopPropagation();
+                void openServed(served);
+              }}
+              className={`octo-fade-in octo-tabular shrink-0 rounded px-0.5 font-mono text-[11px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
+            >
+              :{served}
+            </button>
+          )}
           <PaneWaiting
             compact
             terminalId={terminalId}

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import { ipc, type BackgroundProcess } from "../lib/ipc";
 import type { BufferedOutput } from "../components/chat/XtermSurface";
+import { portUrl } from "../lib/served";
 
 /** The event that carries a conversation's background processes, whole, on
  *  every change (`chat_engine::BACKGROUND_PROCESSES_EVENT`). */
@@ -214,10 +215,7 @@ export const useBackgroundProcessStore = create<BackgroundProcessState>((set, ge
   dismissNotice: (workspaceId) => set((s) => ({ noticeByWs: without(s.noticeByWs, workspaceId) })),
 }));
 
-/** The local address a process's port is opened at. */
-export function portUrl(port: number): string {
-  return `http://localhost:${port}`;
-}
+export { portUrl };
 
 /** A conversation's processes; a stable empty list when it has none. */
 export function selectBackgroundProcesses(threadId: string | undefined) {

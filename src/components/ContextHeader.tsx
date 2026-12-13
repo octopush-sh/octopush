@@ -14,6 +14,9 @@ import { copyToClipboard } from "../lib/clipboard";
 import { MidTruncate, seatEllipsis } from "./primitives/MidTruncate";
 import { HeaderSandbox } from "./HeaderSandbox";
 import { portRange, useWorkspacePorts } from "../hooks/useWorkspacePorts";
+import { openServed, portUrl } from "../lib/served";
+import { selectListeners, useWorkspaceListenersStore } from "../stores/workspaceListenersStore";
+import { tourId } from "../lib/tour/ids";
 import { FOCUS_RING } from "./controls/Button";
 import { useStartedFromStore } from "../stores/startedFromStore";
 
@@ -158,6 +161,15 @@ function recutBranch(e: React.TransitionEvent<HTMLSpanElement>) {
   if (box && head) seatEllipsis(box, head);
 }
 
+/** The Ports row's warning for listeners outside the block: "Serving on
+ *  :3000 and :8080, outside this workspace's ports 40020–40029. Another
+ *  workspace may collide." */
+export function outsideLine(ports: number[], range: string): string {
+  const named = ports.map((p) => `:${p}`);
+  const list = named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named[named.length - 1]}` : named[0];
+  return `Serving on ${list}, outside this workspace's ports ${range}. Another workspace may collide.`;
+}
+
 /** A row of the mission popover: its key in the label voice, its value. */
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -270,6 +282,10 @@ export function ContextHeader({
   const name = activeIssue ? activeIssue.summary : workspaceName;
   // The workspace's own ports (#1219), the range its terminals are handed.
   const ports = useWorkspacePorts(workspace?.id ?? null);
+  // What it serves (#1599), as the app's one poll last read it.
+  const listeners = useWorkspaceListenersStore(selectListeners(workspaceId));
+  const inBlock = listeners.filter((l) => l.inBlock);
+  const outside = listeners.filter((l) => !l.inBlock);
   const portsTitle = ports
     ? `Ports ${portRange(ports)} for this workspace · terminals, the Talk shell and crew stages get OCTOPUSH_PORT=${ports.base} and OCTOPUSH_PORT_COUNT=${ports.count}`
     : "";
@@ -426,9 +442,37 @@ export function ContextHeader({
             )}
             {ports && (
               <Row label="Ports">
-                <span data-tour="header-ports" title={portsTitle} className="octo-selectable octo-tabular inline-flex items-center gap-1.5 font-mono text-[11.5px]">
-                  <EthernetPort size={12} aria-hidden className="text-octo-mute" />
-                  {portRange(ports)}
+                <span className="flex min-w-0 flex-col gap-1">
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+                    <span data-tour="header-ports" title={portsTitle} className="octo-selectable octo-tabular inline-flex items-center gap-1.5 font-mono text-[11.5px]">
+                      <EthernetPort size={12} aria-hidden className="text-octo-mute" />
+                      {portRange(ports)}
+                    </span>
+                    {inBlock.length > 0 && (
+                      <span data-tour={tourId("header-ports-serving")} className="octo-fade-in inline-flex flex-wrap items-center gap-1">
+                        {inBlock.map((l) => (
+                          <button
+                            key={l.port}
+                            type="button"
+                            title={`Open ${portUrl(l.port)} in your browser`}
+                            aria-label={`Open ${portUrl(l.port)} in your browser`}
+                            onClick={() => void openServed(l.port)}
+                            className={`octo-tabular -mx-0.5 rounded px-0.5 font-mono text-[11.5px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:bg-octo-panel-2 hover:text-octo-ivory ${FOCUS_RING}`}
+                          >
+                            :{l.port}
+                          </button>
+                        ))}
+                      </span>
+                    )}
+                  </span>
+                  {outside.length > 0 && (
+                    <span
+                      data-tour={inBlock.length > 0 ? undefined : tourId("header-ports-serving")}
+                      className="octo-fade-in text-[11.5px] text-octo-warning"
+                    >
+                      {outsideLine(outside.map((l) => l.port), portRange(ports))}
+                    </span>
+                  )}
                 </span>
               </Row>
             )}

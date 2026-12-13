@@ -60,6 +60,30 @@ describe("CommandPalette Open it (#1310)", () => {
   });
 });
 
+describe("CommandPalette, what the workspace serves (#1599)", () => {
+  it("has one entry per listener, each opening its port after the palette closes", () => {
+    const onOpen = vi.fn();
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <CommandPalette
+        open
+        onClose={onClose}
+        onNewSession={vi.fn()}
+        onToggleTokens={vi.fn()}
+        served={{ workspace: "checkout", ports: [3000, 40021], onOpen }}
+      />,
+    );
+    expect(screen.getByText("Open what checkout serves (:3000)")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Open what checkout serves (:40021)"));
+    expect(onClose).toHaveBeenCalled();
+    expect(onOpen).toHaveBeenCalledWith(40021);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    unmount();
+    render(<CommandPalette open onClose={vi.fn()} onNewSession={vi.fn()} onToggleTokens={vi.fn()} />);
+    expect(screen.queryByText(/^Open what .* serves/)).toBeNull();
+  });
+});
+
 describe("CommandPalette Talk group", () => {
   it("lists the three Talk commands with their shortcuts", () => {
     open({ onNew: vi.fn(), onSwitch: vi.fn(), onCopy: vi.fn() });
