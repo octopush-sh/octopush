@@ -85,10 +85,45 @@ describe("syncPrefsStore", () => {
     const attempt = { at: "2026-11-09T14:02:00Z", outcome: "sent", count: 3 };
     getSyncStatus.mockResolvedValueOnce({ history: attempt, library: null });
     await useSyncPrefsStore.getState().loadStatus();
-    expect(useSyncPrefsStore.getState().status).toEqual({ history: attempt, library: null, libraryRejected: [] });
+    expect(useSyncPrefsStore.getState().status).toEqual({
+      history: attempt,
+      library: null,
+      libraryRejected: [],
+      historyRefused: [],
+      historyDetailRefused: [],
+      historyRunCap: null,
+    });
     getSyncStatus.mockRejectedValueOnce(new Error("boom"));
     await useSyncPrefsStore.getState().loadStatus();
-    expect(useSyncPrefsStore.getState().status).toEqual({ history: null, library: null, libraryRejected: [] });
+    expect(useSyncPrefsStore.getState().status).toEqual({
+      history: null,
+      library: null,
+      libraryRejected: [],
+      historyRefused: [],
+      historyDetailRefused: [],
+      historyRunCap: null,
+    });
+  });
+
+  it("keeps refused runs and refused details in their own lists (#1624)", async () => {
+    const run = { kind: "run", id: "run-1", reason: "run_cap" };
+    const detail = { kind: "detail", id: "run-2", reason: "unknown_run" };
+    getSyncStatus.mockResolvedValueOnce({
+      history: null,
+      library: null,
+      historyRefused: [run],
+      historyDetailRefused: [detail],
+      historyRunCap: 10000,
+    });
+    await useSyncPrefsStore.getState().loadStatus();
+    const { status } = useSyncPrefsStore.getState();
+    expect(status.historyRefused).toEqual([run]);
+    expect(status.historyDetailRefused).toEqual([detail]);
+    expect(status.historyRunCap).toBe(10000);
+    // An unreadable list reads as none.
+    getSyncStatus.mockResolvedValueOnce({ history: null, library: null, historyDetailRefused: "x" });
+    await useSyncPrefsStore.getState().loadStatus();
+    expect(useSyncPrefsStore.getState().status.historyDetailRefused).toEqual([]);
   });
 
   it("a slower, older status load never overwrites a newer one", async () => {

@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { formatAttemptTime, rejectionReason, syncStatusLine, syncUnsentLine } from "./syncStatusLine";
+import {
+  formatAttemptTime,
+  refusalReason,
+  rejectionReason,
+  syncRefusedLine,
+  syncRefusedTitle,
+  syncRunCapLine,
+  syncStatusLine,
+  syncUnsentLine,
+} from "./syncStatusLine";
 import type { SyncAttempt } from "./types";
 
 // Local times, so the assertions hold in any time zone.
@@ -31,14 +40,29 @@ describe("syncStatusLine (#518, PM-approved strings)", () => {
     expect(syncStatusLine("history", true, failed, NOW)).toEqual({
       text: "Last attempt failed 14:02 · HTTP 503 · Octopush retries with the next run",
       tone: "warning",
+      segments: [
+        { text: "Last attempt failed " },
+        { text: "14:02", data: true },
+        { text: " · " },
+        { text: "HTTP 503", data: true },
+        { text: " · Octopush retries with the next run" },
+      ],
     });
   });
 
   it("failed without a status (network error) drops only that segment", () => {
     const failed: SyncAttempt = { ...sent(3), outcome: "failed", httpStatus: null };
-    expect(syncStatusLine("library", true, failed, NOW)?.text).toBe(
-      "Last attempt failed 14:02 · Octopush retries with the next run",
-    );
+    const line = syncStatusLine("library", true, failed, NOW);
+    expect(line?.text).toBe("Last attempt failed 14:02 · Octopush retries with the next run");
+    expect(line?.segments?.filter((s) => s.data).map((s) => s.text)).toEqual(["14:02"]);
+  });
+
+  it("the failed line is a sentence with its data marked; the sent line is data whole (#1638)", () => {
+    const failed: SyncAttempt = { ...sent(3, at(2026, 10, 8, 9, 5)), outcome: "failed", httpStatus: 502 };
+    const line = syncStatusLine("history", true, failed, NOW)!;
+    expect(line.segments!.map((s) => s.text).join("")).toBe(line.text);
+    expect(line.segments!.filter((s) => s.data).map((s) => s.text)).toEqual(["Nov 8 09:05", "HTTP 502"]);
+    expect(syncStatusLine("history", true, sent(3), NOW)!.segments).toBeUndefined();
   });
 
   it("adds the date when the attempt wasn't today", () => {
@@ -112,5 +136,107 @@ describe("syncUnsentLine (#799)", () => {
     expect(rejectionReason("oversize")).toBe("over the 64,000-byte limit");
     expect(rejectionReason("bad_stamp")).toBe("unreadable edit time");
     expect(rejectionReason("future_stamp")).toBe("edit time over a day ahead of the sync service");
+  });
+});
+
+describe("syncRefusedLine (#1603)", () => {
+  const r = (kind: string, id: string, reason: string) => ({ kind, id, reason });
+
+  it("counts refused runs and runs' journals, grouped by what and why", () => {
+    expect(syncRefusedLine(true, [r("detail", "run-1", "too_large")])).toEqual({
+      text: "Not synced · 1 run's journals, artifacts and diffs (over the size limit)",
+      tone: "warning",
+    });
+    const refused = [
+      r("run", "run-1", "invalid_value"),
+      r("detail", "run-2", "too_large"),
+      r("run", "run-3", "invalid_value"),
+      r("detail", "run-4", "too_large"),
+      r("run", "run-5", "too_large"),
+    ];
+    expect(syncRefusedLine(true, refused)?.text).toBe(
+      "Not synced · 2 runs (invalid cost or token count) · 2 runs' journals, artifacts and diffs (over the size limit) · 1 run (over the size limit)",
+    );
+    expect(syncRefusedTitle(refused.slice(0, 2))).toBe(
+      "Run run-1: invalid cost or token count\nRun run-2, its journals, artifacts and diffs: over the size limit",
+    );
+  });
+
+  it("reads a reason it doesn't know plainly, and groups by what it shows", () => {
+    expect(syncRefusedLine(true, [r("run", "a", "new_code"), r("run", "b", "other_code")])?.text).toBe(
+      "Not synced · 2 runs (refused by the sync service)",
+    );
+    expect(refusalReason("too_large")).toBe("over the size limit");
+    expect(refusalReason("invalid_value")).toBe("invalid cost or token count");
+  });
+
+  it("a detail waiting for its run says so, singular or plural (#1624)", () => {
+    expect(refusalReason("unknown_run")).toBe("waiting for its run");
+    expect(refusalReason("unknown_run", 2)).toBe("waiting for their runs");
+    const waiting = [r("detail", "run-1", "unknown_run"), r("detail", "run-2", "unknown_run")];
+    expect(syncRefusedLine(true, waiting.slice(0, 1))?.text).toBe(
+      "Not synced · 1 run's journals, artifacts and diffs (waiting for its run)",
+    );
+    expect(syncRefusedLine(true, [...waiting, r("detail", "run-3", "too_large")])?.text).toBe(
+      "Not synced · 2 runs' journals, artifacts and diffs (waiting for their runs) · 1 run's journals, artifacts and diffs (over the size limit)",
+    );
+    expect(syncRefusedTitle(waiting)).toBe(
+      "Run run-1, its journals, artifacts and diffs: waiting for its run\nRun run-2, its journals, artifacts and diffs: waiting for its run",
+    );
+  });
+
+  it("leaves out a detail whose run is listed, whatever the run's reason (#1624)", () => {
+    const refused = [
+      r("run", "run-1", "run_cap"),
+      r("run", "run-2", "invalid_value"),
+      r("detail", "run-1", "unknown_run"),
+      r("detail", "run-2", "invalid_value"),
+      r("detail", "run-3", "unknown_run"),
+    ];
+    expect(syncRefusedLine(true, refused)?.text).toBe(
+      "Not synced · 1 run (invalid cost or token count) · 1 run's journals, artifacts and diffs (waiting for its run)",
+    );
+    expect(syncRefusedTitle(refused)).toBe(
+      "Run run-2: invalid cost or token count\nRun run-3, its journals, artifacts and diffs: waiting for its run",
+    );
+    // Only details of runs at the cap: the cap line says it all.
+    expect(syncRefusedLine(true, refused.filter((x) => x.id === "run-1"))).toBeNull();
+  });
+
+  it("shows nothing when off or empty", () => {
+    expect(syncRefusedLine(false, [r("run", "a", "too_large")])).toBeNull();
+    expect(syncRefusedLine(true, [])).toBeNull();
+    expect(syncRefusedLine(true, undefined)).toBeNull();
+  });
+});
+
+describe("syncRunCapLine (octopush-api#49)", () => {
+  const r = (kind: string, id: string, reason: string) => ({ kind, id, reason });
+
+  it("says the account is at its run cap and how many of this Mac's runs aren't synced", () => {
+    const refused = [r("run", "a", "run_cap"), r("run", "b", "too_large"), r("run", "c", "run_cap")];
+    expect(syncRunCapLine(true, refused, 10000)).toEqual({
+      text: "Your account is at its 10,000-run limit; 2 runs from this Mac aren't synced.",
+      tone: "warning",
+    });
+    expect(syncRunCapLine(true, [r("run", "a", "run_cap")], 10000)?.text).toBe(
+      "Your account is at its 10,000-run limit; 1 run from this Mac isn't synced.",
+    );
+    // The other refusals keep their own line, without the runs at the cap.
+    expect(syncRefusedLine(true, refused)?.text).toBe("Not synced · 1 run (over the size limit)");
+    expect(syncRefusedTitle(refused)).toBe("Run b: over the size limit");
+    expect(syncRefusedLine(true, [r("run", "a", "run_cap")])).toBeNull();
+  });
+
+  it("an answer without a cap still says so, without the number", () => {
+    expect(syncRunCapLine(true, [r("run", "a", "run_cap")], null)?.text).toBe(
+      "Your account is at its run limit; 1 run from this Mac isn't synced.",
+    );
+  });
+
+  it("shows nothing when off, or with no run refused at the cap", () => {
+    expect(syncRunCapLine(false, [r("run", "a", "run_cap")], 10000)).toBeNull();
+    expect(syncRunCapLine(true, [r("run", "a", "too_large")], 10000)).toBeNull();
+    expect(syncRunCapLine(true, undefined, 10000)).toBeNull();
   });
 });
