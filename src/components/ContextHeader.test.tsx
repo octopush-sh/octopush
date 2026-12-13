@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader } from "./ContextHeader";
+import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader, outsideLine } from "./ContextHeader";
+import { useWorkspaceListenersStore } from "../stores/workspaceListenersStore";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { useIssuesStore } from "../stores/issuesStore";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
@@ -147,6 +148,70 @@ describe("ContextHeader", () => {
     renderHeader({ workspace: makeWorkspace({ id: "w-none" }) });
     await waitFor(() => expect(vi.mocked(ipc.workspacePorts)).toHaveBeenCalledWith("w-none"));
     expect(document.querySelector('[data-tour="header-ports"]')).toBeNull();
+  });
+
+  describe("what the workspace serves (#1599)", () => {
+    afterEach(() => useWorkspaceListenersStore.setState({ byWs: {} }));
+
+    const serve = (id: string, ports: [number, boolean][]) =>
+      useWorkspaceListenersStore.setState({
+        byWs: { [id]: ports.map(([port, inBlock]) => ({ port, pid: port, process: "node", inBlock, terminal: null })) },
+      });
+
+    it("lists each in-block listener as a link after the range, which opens it in the browser", async () => {
+      vi.mocked(ipc.workspacePorts).mockResolvedValueOnce({ base: 40020, count: 10 });
+      vi.mocked(ipc.openFileInSystem).mockClear();
+      serve("w-serving", [[40021, true], [40023, true]]);
+      renderHeader({ workspace: makeWorkspace({ id: "w-serving" }) });
+      const serving = await waitFor(() => {
+        const el = document.querySelector('[data-tour="header-ports-serving"]');
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      });
+      expect(serving).toHaveClass("octo-fade-in");
+      expect(serving).toHaveTextContent(":40021:40023");
+      const link = screen.getByRole("button", { name: "Open http://localhost:40021 in your browser" });
+      expect(link).toHaveAttribute("title", "Open http://localhost:40021 in your browser");
+      expect(document.getElementById("octo-branch-provenance")).toHaveTextContent("40020–40029:40021:40023");
+      expect(screen.queryByText(/outside this workspace's ports/)).toBeNull();
+      fireEvent.click(link);
+      expect(vi.mocked(ipc.openFileInSystem)).toHaveBeenCalledWith("http://localhost:40021");
+    });
+
+    it("warns, in one line, about listeners outside the block", async () => {
+      vi.mocked(ipc.workspacePorts).mockResolvedValueOnce({ base: 40020, count: 10 });
+      serve("w-outside", [[3000, false], [40021, true]]);
+      renderHeader({ workspace: makeWorkspace({ id: "w-outside" }) });
+      const line = await screen.findByText(
+        "Serving on :3000, outside this workspace's ports 40020–40029. Another workspace may collide.",
+      );
+      expect(line).toHaveClass("text-octo-warning", "octo-fade-in");
+      expect(screen.queryByRole("button", { name: /localhost:3000/ })).toBeNull();
+      expect(screen.getByRole("button", { name: /localhost:40021/ })).toBeInTheDocument();
+    });
+
+    it("points the tour at the warning when nothing serves in the block", async () => {
+      vi.mocked(ipc.workspacePorts).mockResolvedValueOnce({ base: 40020, count: 10 });
+      serve("w-only-outside", [[3000, false], [8080, false]]);
+      renderHeader({ workspace: makeWorkspace({ id: "w-only-outside" }) });
+      const line = await screen.findByText(/^Serving on :3000 and :8080, outside/);
+      expect(line).toHaveAttribute("data-tour", "header-ports-serving");
+    });
+
+    it("shows nothing more while it serves nothing", async () => {
+      vi.mocked(ipc.workspacePorts).mockResolvedValueOnce({ base: 40020, count: 10 });
+      renderHeader({ workspace: makeWorkspace({ id: "w-quiet" }) });
+      await waitFor(() => expect(document.querySelector('[data-tour="header-ports"]')).not.toBeNull());
+      expect(document.querySelector('[data-tour="header-ports-serving"]')).toBeNull();
+    });
+  });
+
+  it("words the outside line for one, two and three ports", () => {
+    expect(outsideLine([3000], "40020–40029")).toBe(
+      "Serving on :3000, outside this workspace's ports 40020–40029. Another workspace may collide.",
+    );
+    expect(outsideLine([3000, 8080], "40020–40029")).toMatch(/^Serving on :3000 and :8080, outside/);
+    expect(outsideLine([3000, 5173, 8080], "40020–40029")).toMatch(/^Serving on :3000, :5173 and :8080, outside/);
   });
 
   it("shows no sandbox toggle without a mission", () => {

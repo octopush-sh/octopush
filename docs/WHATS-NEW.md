@@ -79,6 +79,7 @@ Current anchors:
 | `mode-talk` · `mode-run` · `mode-review` · `mode-direct` | One mode segment | `ModeSwitcher.tsx` |
 | `header-branch` | Window bar, identity cluster: the branch fact (hover, click or focus opens its mission popover) | `ContextHeader.tsx` |
 | `header-ports` | Window bar, the branch fact's mission popover: the **Ports** row (`40020–40029`; only once the workspace has a block) | `ContextHeader.tsx` |
+| `header-ports-serving` | Window bar, the branch fact's mission popover, in the **Ports** row: the `:40021` links after the range, one per port the workspace serves in its block, or the warning-tone "Serving on :3000, outside this workspace's ports …" line when nothing serves in the block (only while it serves something) | `ContextHeader.tsx` |
 | `header-sandbox` · `header-sandbox-confirm` | Window bar, identity cluster, with a mission: the sandbox toggle (`Shield` while the sandbox is in effect, `ShieldOff` otherwise; disabled for a read-only mission) · the dialog that confirms turning it off | `HeaderSandbox.tsx` via `ContextHeader.tsx` |
 | `context-ships-nothing` | Window bar, identity cluster: the mute `PackageX` glyph beside the Shield (only while the active mission ships nothing, such as Test a ticket) | `ContextHeader.tsx` |
 | `pr-chip-checks` | Window bar, identity cluster, PR chip: the CI checks glyph (only on an open/draft PR whose checks could be read; failing adds "Fix failing checks…" beside it) | `ContextHeader.tsx` |
