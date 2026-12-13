@@ -61,8 +61,11 @@ export function runSyncBackfill(kind: SyncKind, opts: { announce?: boolean } = {
       // Launch: silent — offline just means it syncs on a later launch.
     } finally {
       delete inflight[kind];
-      // The backfill's pushes just updated the line under the toggle.
+      // The backfill's pushes just updated the line under the toggle, and
+      // what the account holds, which is read again only while Account ›
+      // Sync is open (#1633).
       void useSyncPrefsStore.getState().loadStatus();
+      void useSyncPrefsStore.getState().loadSummary();
     }
   })();
   inflight[kind] = run;
