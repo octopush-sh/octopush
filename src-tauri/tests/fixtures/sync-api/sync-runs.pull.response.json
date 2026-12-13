@@ -16,7 +16,8 @@
         { "role": "planner", "model": "claude-sonnet-4-5", "status": "completed", "cost_usd": 0.0812 },
         { "role": "builder", "model": "claude-sonnet-4-5", "status": "completed", "cost_usd": 0.3001 },
         { "role": "reviewer", "model": null, "status": "skipped", "cost_usd": 0.04 }
-      ]
+      ],
+      "has_detail": false
     }
   ],
   "next_cursor": null

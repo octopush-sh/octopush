@@ -2,16 +2,23 @@
 // portal, and upgrade to Pro. The OAuth/PKCE flow + the plan (from Clerk
 // public_metadata) live in the Rust core; "Upgrade" opens a Dodo checkout link
 // in the browser. This pane only reflects + triggers — no secrets here.
-import { useEffect } from "react";
+import { Fragment, useEffect } from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { useEntitlement } from "../../hooks/useEntitlement";
 import { ipc } from "../../lib/ipc";
 import { awaitProAfterCheckout } from "../../lib/awaitPro";
 import { pushToast } from "../Toasts";
 import { useSyncPrefsStore } from "../../stores/syncPrefsStore";
-import { syncStatusLine, syncUnsentLine, rejectionReason } from "../../lib/syncStatusLine";
+import {
+  syncStatusLine,
+  syncUnsentLine,
+  rejectionReason,
+  syncRefusedLine,
+  syncRefusedTitle,
+  syncRunCapLine,
+} from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
-import type { LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
+import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
 import { ExternalLink } from "lucide-react";
 import { Button, buttonClass } from "../controls/Button";
 import { Chip } from "../controls/Chip";
@@ -58,8 +65,9 @@ export function syncRowState({
   };
 }
 
-/** The last-attempt line under one enabled Sync toggle (muted mono; amber
- *  when the last attempt failed). Nothing when off. */
+/** The last-attempt line under one enabled Sync toggle. Nothing when off.
+ *  The sent line is data, muted mono; the failed one is an amber sentence,
+ *  sans, with its time and HTTP status in mono (#1638). */
 export function SyncStatusNote({
   kind,
   enabled,
@@ -71,10 +79,11 @@ export function SyncStatusNote({
 }) {
   const line = syncStatusLine(kind, enabled, attempt);
   if (!line) return null;
+  const voice = line.segments ? "font-sans text-[12px]" : "font-mono text-[11px]";
   return (
     <p
       key={line.text}
-      className={`octo-fade-in -mt-1.5 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] ${
+      className={`octo-fade-in -mt-1.5 px-3.5 pb-[11px] ${voice} leading-[1.5] ${
         line.tone === "warning" ? "text-octo-warning" : "text-octo-mute"
       }`}
       data-testid={`sync-${kind}-status`}
@@ -84,10 +93,25 @@ export function SyncStatusNote({
           : tourId("settings-account-sync-library-status")
       }
     >
-      {line.text}
+      {line.segments
+        ? line.segments.map((s, i) =>
+            s.data ? (
+              <span key={i} className="font-mono text-[11px]">
+                {s.text}
+              </span>
+            ) : (
+              <Fragment key={i}>{s.text}</Fragment>
+            ),
+          )
+        : line.text}
     </p>
   );
 }
+
+/** A sentence under a Sync toggle about what wasn't synced: sans (a
+ *  sentence, not data), amber. */
+const REFUSED_NOTE_CLASS =
+  "octo-fade-in -mt-1 px-3.5 pb-[11px] font-sans text-[12px] leading-[1.5] text-octo-warning";
 
 /** The amber line under the library toggle naming the items the sync service
  *  refused, and why (#799). Nothing when off or when everything was stored.
@@ -107,13 +131,61 @@ export function SyncUnsentNote({
   return (
     <p
       key={line.text}
-      className="octo-fade-in -mt-1 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] text-octo-warning"
+      className={REFUSED_NOTE_CLASS}
       title={title}
       data-testid="sync-library-unsent"
       data-tour="settings-account-sync-library-unsent"
     >
       {line.text}
     </p>
+  );
+}
+
+/** The amber lines under the run-history toggle about the runs the sync
+ *  service refused (#1603): one when the account is at its run cap, saying
+ *  how many of this Mac's runs aren't synced; one counting the rest (runs,
+ *  and runs' journals, artifacts and diffs) and why, its tooltip listing each
+ *  by run id. A detail waiting for its run says so; one whose run is listed
+ *  isn't counted again (#1624). Nothing when off or when everything was
+ *  stored. */
+export function SyncRefusedNote({
+  enabled,
+  refused,
+  detailRefused,
+  cap,
+}: {
+  enabled: boolean;
+  refused: HistoryRefusal[] | null | undefined;
+  detailRefused?: HistoryRefusal[] | null;
+  cap: number | null | undefined;
+}) {
+  const all = [...(refused ?? []), ...(detailRefused ?? [])];
+  const capLine = syncRunCapLine(enabled, all, cap);
+  const line = syncRefusedLine(enabled, all);
+  return (
+    <>
+      {capLine && (
+        <p
+          key={capLine.text}
+          className={REFUSED_NOTE_CLASS}
+          data-testid="sync-history-run-cap"
+          data-tour="settings-account-sync-history-run-cap"
+        >
+          {capLine.text}
+        </p>
+      )}
+      {line && (
+        <p
+          key={line.text}
+          className={REFUSED_NOTE_CLASS}
+          title={syncRefusedTitle(all)}
+          data-testid="sync-history-refused"
+          data-tour="settings-account-sync-history-refused"
+        >
+          {line.text}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -271,6 +343,12 @@ export function AccountPane() {
               testId="sync-history-toggle"
             />
             <SyncStatusNote kind="history" enabled={historySync} attempt={syncStatus.history} />
+            <SyncRefusedNote
+              enabled={historySync}
+              refused={syncStatus.historyRefused}
+              detailRefused={syncStatus.historyDetailRefused}
+              cap={syncStatus.historyRunCap}
+            />
           </div>
           <div>
             <ToggleRow
@@ -291,7 +369,10 @@ export function AccountPane() {
             {SYNC_COPY.note}
           </p>
           {syncError && (
-            <p className="octo-fade-in mt-1.5 font-mono text-[11.5px] text-octo-rouge">
+            <p
+              className="octo-fade-in mt-1.5 font-sans text-[12px] leading-[1.5] text-octo-rouge"
+              data-testid="sync-error"
+            >
               Couldn't change sync: {syncError}
             </p>
           )}

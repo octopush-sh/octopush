@@ -1,12 +1,24 @@
-import type { LibraryRejection, SyncAttempt, SyncKind } from "./types";
+import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind } from "./types";
 
-/** The muted mono line under an enabled Settings › Account › Sync toggle
- *  (#518). Wording approved by the PM on the issue; keep it exact. */
+/** One run of a line's text. A `data` run (a time, an HTTP status) is set
+ *  in mono inside a sans sentence. */
+export interface LineSegment {
+  text: string;
+  data?: boolean;
+}
+
+/** The line under an enabled Settings › Account › Sync toggle (#518).
+ *  Wording approved by the PM on the issue; keep it exact. */
 export interface SyncStatusLine {
   text: string;
   /** `warning` (a failed attempt) renders amber (`text-octo-warning`);
    *  `mute` is the default. */
   tone: "mute" | "warning";
+  /** A sentence with data in it, cut into runs whose texts join to `text`:
+   *  the failed-attempt line is sans, with its time and HTTP status in mono
+   *  (#1638). Absent on a line set whole in one voice: the sent line is mono
+   *  data. */
+  segments?: LineSegment[];
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -41,11 +53,15 @@ export function syncStatusLine(
   if (Number.isNaN(at.getTime())) return null;
   const when = formatAttemptTime(at, now);
   if (attempt.outcome === "failed") {
-    const status = attempt.httpStatus ? ` · HTTP ${attempt.httpStatus}` : "";
-    return {
-      text: `Last attempt failed ${when}${status} · Octopush retries with the next run`,
-      tone: "warning",
-    };
+    const segments: LineSegment[] = [
+      { text: "Last attempt failed " },
+      { text: when, data: true },
+      ...(attempt.httpStatus
+        ? [{ text: " · " }, { text: `HTTP ${attempt.httpStatus}`, data: true }]
+        : []),
+      { text: " · Octopush retries with the next run" },
+    ];
+    return { text: segments.map((s) => s.text).join(""), tone: "warning", segments };
   }
   if (attempt.outcome === "sent") {
     const noun = kind === "history" ? "run" : "item";
@@ -89,4 +105,97 @@ export function syncUnsentLine(
   const more = rejected.length - named.length;
   const tail = more > 0 ? ` · +${more} more` : "";
   return { text: `Not synced · ${named.join(" · ")}${tail}`, tone: "warning" };
+}
+
+/** Why the sync service refused a run or a run's detail, in a few words
+ *  (#1603), for `count` entries. This Mac trims both under the service's size
+ *  limits, so `too_large` is rare. `unknown_run` is no refusal for good: the
+ *  account doesn't hold the detail's run yet, and the detail goes once it
+ *  does (#1624). */
+export function refusalReason(reason: string, count = 1): string {
+  switch (reason) {
+    case "too_large":
+      return "over the size limit";
+    case "invalid_value":
+      return "invalid cost or token count";
+    case "run_cap":
+      return "the account is at its run limit";
+    case "unknown_run":
+      return count === 1 ? "waiting for its run" : "waiting for their runs";
+    default:
+      return "refused by the sync service";
+  }
+}
+
+const runs = (n: number) => `${n} run${n === 1 ? "" : "s"}`;
+
+/** What one refused entry is, for the line and its tooltip. */
+const refusedWhat = (detail: boolean, count: number) =>
+  detail ? `${runs(count)}${count === 1 ? "'s" : "'"} journals, artifacts and diffs` : runs(count);
+
+/** A new run the service refused because the account holds its run cap
+ *  (octopush-api#49). */
+const atRunCap = (r: HistoryRefusal) => r.kind !== "detail" && r.reason === "run_cap";
+
+/** The entries worth a word: a detail whose run is itself listed as refused
+ *  is left out, since the run's entry (or the run cap line) already says the
+ *  run isn't synced, and the service refuses its detail for that (#1624). */
+function worthSaying(refused: HistoryRefusal[]): HistoryRefusal[] {
+  const runs = new Set(refused.filter((r) => r.kind !== "detail").map((r) => r.id));
+  return refused.filter((r) => r.kind !== "detail" || !runs.has(r.id));
+}
+
+/** The amber line under the run-history toggle when the account is at its run
+ *  cap: how many of this Mac's runs the service refused for it. The service
+ *  keeps the runs it received first, so the line doesn't say which runs.
+ *  `null` when the toggle is off or no run was refused for the cap. */
+export function syncRunCapLine(
+  enabled: boolean,
+  refused: HistoryRefusal[] | null | undefined,
+  cap: number | null | undefined,
+): SyncStatusLine | null {
+  if (!enabled || !refused) return null;
+  const n = refused.filter(atRunCap).length;
+  if (n === 0) return null;
+  const limit = typeof cap === "number" ? `${cap.toLocaleString("en-US")}-run limit` : "run limit";
+  const which = n === 1 ? "1 run from this Mac isn't synced" : `${n} runs from this Mac aren't synced`;
+  return { text: `Your account is at its ${limit}; ${which}.`, tone: "warning" };
+}
+
+/** The amber line under the run-history toggle saying how many runs, or runs'
+ *  journals, artifacts and diffs, are not synced and why (#1603), grouped by
+ *  what and why. `refused` holds runs and details alike. Runs refused at the
+ *  run cap have their own line (`syncRunCapLine`), and a detail whose run is
+ *  listed is left out. `null` when the toggle is off or nothing else was
+ *  refused. */
+export function syncRefusedLine(
+  enabled: boolean,
+  refused: HistoryRefusal[] | null | undefined,
+): SyncStatusLine | null {
+  const rest = refused && worthSaying(refused).filter((r) => !atRunCap(r));
+  if (!enabled || !rest || rest.length === 0) return null;
+  // Grouped by the one-entry wording, so every reason this build doesn't know
+  // shares one group; the group's own count words it.
+  const groups: { detail: boolean; why: string; reason: string; count: number }[] = [];
+  for (const r of rest) {
+    const detail = r.kind === "detail";
+    const why = refusalReason(r.reason);
+    const group = groups.find((g) => g.detail === detail && g.why === why);
+    if (group) group.count += 1;
+    else groups.push({ detail, why, reason: r.reason, count: 1 });
+  }
+  const parts = groups.map((g) => `${refusedWhat(g.detail, g.count)} (${refusalReason(g.reason, g.count)})`);
+  return { text: `Not synced · ${parts.join(" · ")}`, tone: "warning" };
+}
+
+/** The tooltip of that line: every entry it counts, by run id. */
+export function syncRefusedTitle(refused: HistoryRefusal[]): string {
+  return worthSaying(refused)
+    .filter((r) => !atRunCap(r))
+    .map((r) =>
+      r.kind === "detail"
+        ? `Run ${r.id}, its journals, artifacts and diffs: ${refusalReason(r.reason)}`
+        : `Run ${r.id}: ${refusalReason(r.reason)}`,
+    )
+    .join("\n");
 }
