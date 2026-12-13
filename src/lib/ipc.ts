@@ -764,6 +764,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { emit, listen } from "@tauri-apps/api/event";
+import { homeDir as tauriHomeDir } from "@tauri-apps/api/path";
 import type {
   AdapterInfo,
   AppSettings,
@@ -925,6 +926,9 @@ export interface SyncedRun {
 export type FileDropEvent =
   | { type: "enter" | "over" | "leave" }
   | { type: "drop"; paths: string[] };
+
+/** The home folder, once read (`ipc.homeDir`). */
+let homeDirRead: Promise<string> | null = null;
 
 export const ipc = {
   // ─── Sessions ─────────────────────────────────────────────────
@@ -1536,6 +1540,13 @@ export const ipc = {
   // ─── File operations ───────────────────────────────────────────
   openFileInSystem: (path: string) => invoke<void>("open_file_in_system", { path }),
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
+  /** The user's home folder (`/Users/<name>`), from Tauri's path API: read
+   *  once, and again only after a read that failed. */
+  homeDir: (): Promise<string> =>
+    (homeDirRead ??= tauriHomeDir().catch((e: unknown) => {
+      homeDirRead = null;
+      throw e;
+    })),
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
   openInEditor: (path: string) => invoke<void>("open_in_editor", { path }),
   detectEditors: () => invoke<EditorChoice[]>("detect_editors"),
