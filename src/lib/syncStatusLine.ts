@@ -73,7 +73,9 @@ export function syncStatusLine(
 
 /** Why the sync service refused a library item, in a few words (#799).
  *  `oversize` is the service's 64,000-byte limit, which this Mac also
- *  enforces before sending. */
+ *  enforces before sending. `missing_data` and `id_mismatch` (octopush-api#48)
+ *  are an item this app never sends: a live item without content, or one whose
+ *  `item_id` isn't its pipeline's id or role's key (#1622). */
 export function rejectionReason(reason: string): string {
   switch (reason) {
     case "oversize":
@@ -82,6 +84,10 @@ export function rejectionReason(reason: string): string {
       return "unreadable edit time";
     case "future_stamp":
       return "edit time over a day ahead of the sync service";
+    case "missing_data":
+      return "it had no content to save";
+    case "id_mismatch":
+      return "its saved name didn't match its contents";
     default:
       return "refused by the sync service";
   }

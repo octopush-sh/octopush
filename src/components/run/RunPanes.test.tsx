@@ -5,6 +5,7 @@ const mockIpc = {
   createTerminal: vi.fn(),
   renameTerminal: vi.fn<(id: string, label: string) => Promise<void>>(),
   deleteTerminal: vi.fn<(id: string) => Promise<void>>(),
+  openFileInSystem: vi.fn<(path: string) => Promise<void>>(),
 };
 vi.mock("../../lib/ipc", () => ({ ipc: mockIpc }));
 const noop = () => {};
@@ -15,6 +16,7 @@ const { useTerminalSlotsStore } = await import("../../stores/terminalSlotsStore"
 const { RunPanes, paneCorners } = await import("./RunPanes");
 const { paneGrid } = await import("../../stores/terminalLayoutStore");
 const { useAttentionStore } = await import("../../stores/attentionStore");
+const { useWorkspaceListenersStore } = await import("../../stores/workspaceListenersStore");
 
 const WS = "ws-panes";
 const run = () => useTerminalLayoutStore.getState().getRun(WS);
@@ -109,6 +111,35 @@ describe("RunPanes", () => {
     fireEvent.click(label(0));
     expect(run().slots).toEqual(["a", "b"]);
     expect(useTerminalsStore.getState().getActiveId(WS)).toBe("a");
+  });
+
+  it("shows the port a server-role session serves, which opens it without moving the focus (#1599)", () => {
+    seed(["a", "b"], ["a", "b"], 1);
+    mockIpc.openFileInSystem.mockResolvedValue(undefined);
+    act(() =>
+      useWorkspaceListenersStore.setState({
+        byWs: {
+          [WS]: [
+            { port: 3000, pid: 7, process: "node", inBlock: false, terminal: "a" },
+            { port: 40021, pid: 8, process: "node", inBlock: true, terminal: "a" },
+            { port: 40022, pid: 9, process: "node", inBlock: true, terminal: "b" },
+          ],
+        },
+      }),
+    );
+    render(<RunPanes workspaceId={WS} onOpenBeside={noop} />);
+    // A shell at the prompt shows none, even under a listener.
+    expect(screen.queryByTestId("run-pane-port-0")).toBeNull();
+    patch("a", { role: "dev" });
+    // The block's port first.
+    const port = screen.getByTestId("run-pane-port-0");
+    expect(port).toHaveTextContent(":40021");
+    expect(port).toHaveAttribute("title", "Open http://localhost:40021 in your browser");
+    expect(screen.queryByTestId("run-pane-port-1")).toBeNull();
+    fireEvent.click(port);
+    expect(mockIpc.openFileInSystem).toHaveBeenCalledWith("http://localhost:40021");
+    expect(useTerminalsStore.getState().getActiveId(WS)).not.toBe("a");
+    act(() => useWorkspaceListenersStore.setState({ byWs: {} }));
   });
 
   it("holds no menu, rename, state line or jump key: the tab holds those, once", () => {

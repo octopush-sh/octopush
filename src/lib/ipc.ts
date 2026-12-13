@@ -702,6 +702,20 @@ export interface PortBlock {
   count: number;
 }
 
+/** `workspace_ports::Listener`: a TCP port the workspace's own processes
+ *  listen on (#1594). */
+export interface WorkspaceListener {
+  port: number;
+  pid: number;
+  /** The command name `lsof` gives the process. */
+  process: string;
+  /** Whether the port is in the workspace's block. */
+  inBlock: boolean;
+  /** The daemon terminal it runs under (a Run session's id); null for a
+   *  crew stage's. Absent from a backend older than #1599. */
+  terminal?: string | null;
+}
+
 /** `git_ops::DiffSize`: files and lines from the merge base with `base` to
  *  the working tree (commits, edits and untracked files). `base` is null when
  *  the workspace has none that resolves: the size is then the uncommitted
@@ -1485,6 +1499,10 @@ export const ipc = {
    *  `OCTOPUSH_PORT_COUNT`. null when the workspace is gone or none is free. */
   workspacePorts: (workspaceId: string) =>
     invoke<PortBlock | null>("workspace_ports", { workspaceId }),
+  /** What the workspace serves (#1594): the TCP ports its terminals, its
+   *  runs' stages and their descendants listen on, sorted by port. */
+  workspaceListeners: (workspaceId: string) =>
+    invoke<WorkspaceListener[]>("workspace_listeners", { workspaceId }),
   /** Run recipes (#1310): the workspace's saved `.octopush/run.json`, the
    *  recipes inferred from its tree, its ports, a preview it serves now and,
    *  with a conversation of the workspace, the posture a recipe runs under.

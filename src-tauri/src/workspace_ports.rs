@@ -146,6 +146,10 @@ pub struct Listener {
     pub process: String,
     /// Whether the port is in the workspace's block.
     pub in_block: bool,
+    /// The daemon terminal it runs under (a Run session, a Talk shell or
+    /// background process), so a Run session can name its port (#1599).
+    /// `None` for a stage's or a run worker's.
+    pub terminal: Option<String>,
 }
 
 /// The CLI stages running now: pid → the workspace path they run in.
@@ -196,6 +200,8 @@ pub struct Scope {
     /// Its running terminals' shells, its CLI stages and its detached runs'
     /// live workers; their descendants are added by [`pid_set`].
     pub roots: Vec<u32>,
+    /// Each running terminal's shell pid and its id, for [`attribute`].
+    pub terminals: Vec<(u32, String)>,
 }
 
 /// The [`Scope`] of workspace `workspace_id`, `live` being the daemon's
@@ -208,17 +214,33 @@ pub fn scope(db: &Db, workspace_id: &str, live: &[TerminalInfo]) -> AppResult<Op
         terminals.extend(db.list_sessions()?.into_iter().filter(|s| s.project_root == root).map(|s| s.id));
     }
     let threads = db.chat_thread_ids(workspace_id)?;
-    let mut roots: Vec<u32> = live
+    let owned: Vec<(u32, String)> = live
         .iter()
         .filter(|t| t.running && owns_terminal(&t.id, &terminals, &threads))
-        .filter_map(|t| t.pid)
+        .filter_map(|t| Some((t.pid?, t.id.clone())))
         .collect();
+    let mut roots: Vec<u32> = owned.iter().map(|(pid, _)| *pid).collect();
     if !root.is_empty() {
         roots.extend(stage_pids(Path::new(&root)));
     }
     // A detached run's stages run under its worker, not in this process.
     roots.extend(db.live_worker_pids(workspace_id)?);
-    Ok(Some(Scope { block: ensure(db, workspace_id), roots }))
+    Ok(Some(Scope { block: ensure(db, workspace_id), roots, terminals: owned }))
+}
+
+/// Set each listener's `terminal`: the one of `terminals` (shell pid, id)
+/// whose shell it is, or descends from, in `samples`.
+pub fn attribute(listeners: &mut [Listener], terminals: &[(u32, String)], samples: &[ProcSample]) {
+    if listeners.is_empty() || terminals.is_empty() {
+        return;
+    }
+    let children = children_map(samples);
+    for (shell, id) in terminals {
+        let tree = collect_descendants(*shell, &children);
+        for l in listeners.iter_mut().filter(|l| l.terminal.is_none() && tree.contains(&l.pid)) {
+            l.terminal = Some(id.clone());
+        }
+    }
 }
 
 /// `roots` and every descendant of them in `samples`, sorted.
@@ -343,7 +365,7 @@ pub fn parse_lsof(out: &str) -> Vec<(u16, u32, String)> {
 /// [`Listener`]s from parsed rows, `inBlock` set from `block`.
 pub fn classify(found: Vec<(u16, u32, String)>, block: Option<PortBlock>) -> Vec<Listener> {
     let in_block = |port: u16| block.is_some_and(|b| port >= b.base && u32::from(port) < u32::from(b.base) + u32::from(b.count));
-    found.into_iter().map(|(port, pid, process)| Listener { port, pid, process, in_block: in_block(port) }).collect()
+    found.into_iter().map(|(port, pid, process)| Listener { port, pid, process, in_block: in_block(port), terminal: None }).collect()
 }
 
 /// The listeners of `pids`, read through `run` (given `lsof`'s arguments). No
@@ -385,8 +407,11 @@ pub fn listeners(db: &Mutex<Db>, workspace_id: &str, live: &[TerminalInfo]) -> V
     if scope.roots.is_empty() {
         return Vec::new();
     }
-    let pids = pid_set(&scope.roots, &process_table());
-    read_listeners(&pids, scope.block, |args| run_bounded(LSOF, args, LSOF_TIMEOUT))
+    let table = process_table();
+    let pids = pid_set(&scope.roots, &table);
+    let mut found = read_listeners(&pids, scope.block, |args| run_bounded(LSOF, args, LSOF_TIMEOUT));
+    attribute(&mut found, &scope.terminals, &table);
+    found
 }
 
 #[cfg(test)]
@@ -543,6 +568,9 @@ mod tests {
         let _stage = track_stage(Some(4_000_001), Path::new(root));
         let _other = track_stage(Some(4_000_002), Path::new("/tmp/octopush-listeners-other-wt"));
         let got = scope(&db, "w1", &live).unwrap().expect("the workspace exists");
+        let named: BTreeSet<u32> = got.terminals.iter().map(|(pid, _)| *pid).collect();
+        assert_eq!(named, BTreeSet::from([101, 103, 104]), "terminals only, no stage");
+        assert!(got.terminals.contains(&(101, "t1".to_string())));
         let roots: BTreeSet<u32> = got.roots.into_iter().collect();
         assert_eq!(roots, BTreeSet::from([101, 103, 104, 4_000_001]));
         assert!(got.block.is_some());
@@ -603,10 +631,21 @@ mod tests {
         });
         assert_eq!(seen, ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", "7,42", "-F", "pcn"]);
         let want = vec![
-            Listener { port: 3000, pid: 7, process: "ruby".into(), in_block: false },
-            Listener { port: 40021, pid: 42, process: "node".into(), in_block: true },
+            Listener { port: 3000, pid: 7, process: "ruby".into(), in_block: false, terminal: None },
+            Listener { port: 40021, pid: 42, process: "node".into(), in_block: true, terminal: None },
         ];
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_listener_names_the_terminal_it_runs_under() {
+        let sample = |pid: u32, ppid: Option<u32>| ProcSample { pid, ppid, rss_bytes: 0, cpu_pct: 0.0 };
+        // Shell 10 → npm 11 → node 12; shell 20 serves itself; 30 is a stage.
+        let table = [sample(10, Some(1)), sample(11, Some(10)), sample(12, Some(11)), sample(20, Some(1)), sample(30, Some(1))];
+        let mut found = classify(vec![(3000, 20, "zsh".into()), (40021, 12, "node".into()), (40022, 30, "claude".into())], Some(PortBlock::new(40020)));
+        attribute(&mut found, &[(10, "t1".into()), (20, "t2".into())], &table);
+        let got: Vec<(u16, Option<&str>)> = found.iter().map(|l| (l.port, l.terminal.as_deref())).collect();
+        assert_eq!(got, [(3000, Some("t2")), (40021, Some("t1")), (40022, None)]);
     }
 
     #[derive(Clone, Default)]

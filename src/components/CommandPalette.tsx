@@ -39,6 +39,7 @@ import {
   Download,
   Ellipsis,
   GitPullRequest,
+  Globe,
   Info,
   ListOrdered,
   MessageSquarePlus,
@@ -84,6 +85,10 @@ interface Props {
   onOpenPullRequest?: () => void;
   /** Opens "Open it" (#1310) for the active workspace; absent without one. */
   onOpenIt?: () => void;
+  /** What the active workspace serves (#1599): one "Open what … serves"
+   *  entry per port, which opens it in the browser; absent while it serves
+   *  nothing. */
+  served?: { workspace: string; ports: number[]; onOpen: (port: number) => Promise<void> | void };
   /** Opens Settings › Usage at Budgets, where spending caps are set. */
   onOpenBudgets?: () => void;
   /** The active workspace's Run sessions to switch to (the one in focus in
@@ -122,6 +127,7 @@ export function CommandPalette({
   onToggleTokens,
   onOpenPullRequest,
   onOpenIt,
+  served,
   onOpenBudgets,
   runSessions,
   talkModel,
@@ -370,6 +376,16 @@ export function CommandPalette({
                   onSelect={() => run(onOpenIt)}
                 />
               )}
+              {served?.ports.map((port) => (
+                <Item
+                  key={port}
+                  icon={Globe}
+                  label={`Open what ${served.workspace} serves (:${port})`}
+                  detail={`localhost:${port}`}
+                  keywords={["open", "serve", "server", "browser", "localhost", "port"]}
+                  onSelect={() => run(() => served.onOpen(port))}
+                />
+              ))}
               {onOpenPullRequest && (
                 <Item
                   icon={GitPullRequest}
