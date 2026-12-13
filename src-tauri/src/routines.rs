@@ -365,9 +365,8 @@ pub async fn evaluate_condition_with_env(
 /// Run a project's setup script headless in a Routine's fresh worktree, before
 /// its crew launches: the same `bash -c` + login-shell PATH as a fire
 /// condition. `env` adds variables for the script only ([`setup_env`]), plus
-/// [`routine_quiet_env`] when "Quiet
-/// Claude Code in crews and Routines" is on. `Err` carries why it failed, for
-/// `last_outcome`.
+/// [`routine_quiet_env`] when "Quiet Claude Code in crews and Routines" is on.
+/// `Err` carries why it failed, for `last_outcome`.
 pub async fn run_setup(script: &str, cwd: &Path, timeout: Duration, env: &[(&str, String)]) -> Result<(), String> {
     let path = condition_path().await;
     let mut env = env.to_vec();
