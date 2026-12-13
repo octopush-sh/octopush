@@ -2,7 +2,7 @@
 // portal, and upgrade to Pro. The OAuth/PKCE flow + the plan (from Clerk
 // public_metadata) live in the Rust core; "Upgrade" opens a Dodo checkout link
 // in the browser. This pane only reflects + triggers — no secrets here.
-import { useEffect } from "react";
+import { Fragment, useEffect } from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { useEntitlement } from "../../hooks/useEntitlement";
 import { ipc } from "../../lib/ipc";
@@ -65,8 +65,9 @@ export function syncRowState({
   };
 }
 
-/** The last-attempt line under one enabled Sync toggle (muted mono; amber
- *  when the last attempt failed). Nothing when off. */
+/** The last-attempt line under one enabled Sync toggle. Nothing when off.
+ *  The sent line is data, muted mono; the failed one is an amber sentence,
+ *  sans, with its time and HTTP status in mono (#1638). */
 export function SyncStatusNote({
   kind,
   enabled,
@@ -78,10 +79,11 @@ export function SyncStatusNote({
 }) {
   const line = syncStatusLine(kind, enabled, attempt);
   if (!line) return null;
+  const voice = line.segments ? "font-sans text-[12px]" : "font-mono text-[11px]";
   return (
     <p
       key={line.text}
-      className={`octo-fade-in -mt-1.5 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] ${
+      className={`octo-fade-in -mt-1.5 px-3.5 pb-[11px] ${voice} leading-[1.5] ${
         line.tone === "warning" ? "text-octo-warning" : "text-octo-mute"
       }`}
       data-testid={`sync-${kind}-status`}
@@ -91,7 +93,17 @@ export function SyncStatusNote({
           : tourId("settings-account-sync-library-status")
       }
     >
-      {line.text}
+      {line.segments
+        ? line.segments.map((s, i) =>
+            s.data ? (
+              <span key={i} className="font-mono text-[11px]">
+                {s.text}
+              </span>
+            ) : (
+              <Fragment key={i}>{s.text}</Fragment>
+            ),
+          )
+        : line.text}
     </p>
   );
 }
@@ -357,7 +369,10 @@ export function AccountPane() {
             {SYNC_COPY.note}
           </p>
           {syncError && (
-            <p className="octo-fade-in mt-1.5 font-mono text-[11.5px] text-octo-rouge">
+            <p
+              className="octo-fade-in mt-1.5 font-sans text-[12px] leading-[1.5] text-octo-rouge"
+              data-testid="sync-error"
+            >
               Couldn't change sync: {syncError}
             </p>
           )}

@@ -3780,16 +3780,26 @@ pub async fn history_sync_pull(
     heal_details: Option<bool>,
 ) -> AppResult<Vec<crate::sync::SyncRun>> {
     require_history_sync()?;
-    let client = crate::chat_engine::shared_http_client();
+    pull_history(crate::chat_engine::shared_http_client(), &state.db, heal_details).await
+}
+
+/// [`history_sync_pull`] past its entitlement check, on the database it is
+/// given, so a test can hold the command to its gate (#1638): only
+/// `heal_details: Some(true)` heals, never a plain pull.
+pub(crate) async fn pull_history(
+    client: &reqwest::Client,
+    db: &parking_lot::Mutex<crate::db::Db>,
+    heal_details: Option<bool>,
+) -> AppResult<Vec<crate::sync::SyncRun>> {
     match crate::sync::pull_runs(client).await {
         Ok(runs) => {
-            state.db.lock().replace_synced_runs(&runs)?;
+            db.lock().replace_synced_runs(&runs)?;
             if heal_details == Some(true) {
-                crate::sync::heal_run_details(client, &runs, &DbRunDetails(&state.db)).await;
+                crate::sync::heal_run_details(client, &runs, &DbRunDetails(db)).await;
             }
             Ok(runs)
         }
-        Err(_) => state.db.lock().list_synced_runs(),
+        Err(_) => db.lock().list_synced_runs(),
     }
 }
 

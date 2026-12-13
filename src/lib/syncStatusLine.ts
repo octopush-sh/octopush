@@ -1,12 +1,24 @@
 import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind } from "./types";
 
-/** The muted mono line under an enabled Settings › Account › Sync toggle
- *  (#518). Wording approved by the PM on the issue; keep it exact. */
+/** One run of a line's text. A `data` run (a time, an HTTP status) is set
+ *  in mono inside a sans sentence. */
+export interface LineSegment {
+  text: string;
+  data?: boolean;
+}
+
+/** The line under an enabled Settings › Account › Sync toggle (#518).
+ *  Wording approved by the PM on the issue; keep it exact. */
 export interface SyncStatusLine {
   text: string;
   /** `warning` (a failed attempt) renders amber (`text-octo-warning`);
    *  `mute` is the default. */
   tone: "mute" | "warning";
+  /** A sentence with data in it, cut into runs whose texts join to `text`:
+   *  the failed-attempt line is sans, with its time and HTTP status in mono
+   *  (#1638). Absent on a line set whole in one voice: the sent line is mono
+   *  data. */
+  segments?: LineSegment[];
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -41,11 +53,15 @@ export function syncStatusLine(
   if (Number.isNaN(at.getTime())) return null;
   const when = formatAttemptTime(at, now);
   if (attempt.outcome === "failed") {
-    const status = attempt.httpStatus ? ` · HTTP ${attempt.httpStatus}` : "";
-    return {
-      text: `Last attempt failed ${when}${status} · Octopush retries with the next run`,
-      tone: "warning",
-    };
+    const segments: LineSegment[] = [
+      { text: "Last attempt failed " },
+      { text: when, data: true },
+      ...(attempt.httpStatus
+        ? [{ text: " · " }, { text: `HTTP ${attempt.httpStatus}`, data: true }]
+        : []),
+      { text: " · Octopush retries with the next run" },
+    ];
+    return { text: segments.map((s) => s.text).join(""), tone: "warning", segments };
   }
   if (attempt.outcome === "sent") {
     const noun = kind === "history" ? "run" : "item";
