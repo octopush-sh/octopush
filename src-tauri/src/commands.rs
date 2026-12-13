@@ -10479,54 +10479,172 @@ pub async fn acknowledge_repo_hooks(state: State<'_, AppState>, project_id: Stri
 #[serde(rename_all = "camelCase")]
 pub struct UnapprovedRepoHooks {
     pub project_name: String,
+    /// The Routines whose fire reads this version and skips on it (#1620).
+    pub routine_ids: Vec<String>,
     #[serde(flatten)]
     pub notice: RepoHooksNotice,
 }
 
-/// Routines and Readiness (#1596): the projects whose checkout's repo hooks
-/// run something not approved: those of `project_ids`, or every open
-/// project when `None`. Read from each project's own path.
+/// One place [`unapproved_repo_hooks`] reads: a project's own checkout
+/// (`routine_id` `None`), or where a Routine's crew loads them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepoHooksTarget {
+    pub project_id: String,
+    pub project_name: String,
+    pub source: crate::routines::HooksSource,
+    pub routine_id: Option<String>,
+    /// The version the Routine's last fire read in its checkout and skipped
+    /// on, while it still isn't approved: shown instead of the preview, so
+    /// "Run with these" approves exactly what the fire saw (#1620).
+    pub skipped_on: Option<crate::repo_hooks::RepoHooks>,
+}
+
+/// What [`unapproved_repo_hooks`] reads: the checkouts of the projects of
+/// `project_ids` (each once), or of every open project when `None`, then
+/// each of their Routines' own [`crate::routines::routine_hooks_source`]
+/// (every Routine's, closed projects included, when `None`), as its row
+/// previews it, with the version its last fire skipped on (#1620).
+pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) -> AppResult<Vec<RepoHooksTarget>> {
+    let mut projects: Vec<(String, String, String)> = Vec::new();
+    match &project_ids {
+        None => projects.extend(db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2))),
+        Some(ids) => {
+            for id in ids {
+                if projects.iter().any(|(known, _, _)| known == id) {
+                    continue;
+                }
+                if let Some(p) = db.get_project(id)? {
+                    projects.push((p.id, p.name, p.path));
+                }
+            }
+        }
+    }
+    let mut out: Vec<RepoHooksTarget> = projects
+        .into_iter()
+        .map(|(project_id, project_name, path)| RepoHooksTarget {
+            project_id,
+            project_name,
+            source: crate::routines::HooksSource::Checkout(path),
+            routine_id: None,
+            skipped_on: None,
+        })
+        .collect();
+    for r in db.list_routines()? {
+        if project_ids.as_ref().is_some_and(|ids| !ids.contains(&r.project_id)) {
+            continue;
+        }
+        let (Some(source), Some(p)) = (crate::routines::routine_hooks_source(db, &r)?, db.get_project(&r.project_id)?) else {
+            continue;
+        };
+        let skipped_on = match db.routine_skipped_hooks(&r.id)? {
+            Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks.hash)?.acknowledged => Some(hooks),
+            _ => None,
+        };
+        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), skipped_on });
+    }
+    Ok(out)
+}
+
+/// What each target's hooks run, each source read once: a project's own
+/// checkout as the launcher reads it (`repo_hooks::read`), a Routine's as
+/// its fire does (`HooksSource::read`, failing closed), or the Routine's
+/// recorded skip instead. Blocking.
+pub fn read_repo_hooks_targets(
+    targets: Vec<RepoHooksTarget>,
+) -> Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)> {
+    type Read = Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>;
+    let mut seen: Vec<((crate::routines::HooksSource, bool), Read)> = Vec::new();
+    targets
+        .into_iter()
+        .map(|t| {
+            if let Some(hooks) = &t.skipped_on {
+                let hooks = Ok(Some(hooks.clone()));
+                return (t, hooks);
+            }
+            let key = (t.source.clone(), t.routine_id.is_some());
+            let hooks = match seen.iter().find(|(k, _)| *k == key) {
+                Some((_, hooks)) => hooks.clone(),
+                None => {
+                    let hooks = match (&t.source, t.routine_id.is_some()) {
+                        (crate::routines::HooksSource::Checkout(path), false) => {
+                            Ok(crate::repo_hooks::read(std::path::Path::new(path)))
+                        }
+                        (source, _) => source.read(),
+                    };
+                    seen.push((key, hooks.clone()));
+                    hooks
+                }
+            };
+            (t, hooks)
+        })
+        .collect()
+}
+
+/// What Routines and Readiness show for the repo hooks (#1596, #1620).
+#[derive(serde::Serialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoHooksReview {
+    /// The versions that run something not approved, one per project and
+    /// version.
+    pub unapproved: Vec<UnapprovedRepoHooks>,
+    /// The Routines whose repo hooks can't be previewed before a fire
+    /// (`HooksSource::read` failed closed): each fire checks them in its own
+    /// checkout.
+    pub unreadable_routine_ids: Vec<String>,
+}
+
+/// The unapproved versions among `read`, one row per project and version,
+/// each naming the Routines that read it, and the Routines whose preview
+/// can't be read.
+pub fn unapproved_repo_hooks_rows(
+    db: &crate::db::Db,
+    read: Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)>,
+) -> AppResult<RepoHooksReview> {
+    let mut out = RepoHooksReview::default();
+    for (t, hooks) in read {
+        let hooks = match hooks {
+            Ok(hooks) => hooks,
+            Err(_) => {
+                out.unreadable_routine_ids.extend(t.routine_id);
+                continue;
+            }
+        };
+        let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) else { continue };
+        let same = out
+            .unapproved
+            .iter_mut()
+            .find(|u| u.notice.project_id.as_deref() == Some(t.project_id.as_str()) && u.notice.hooks.hash == hooks.hash);
+        if let Some(row) = same {
+            row.routine_ids.extend(t.routine_id);
+            continue;
+        }
+        let notice = repo_hooks_notice_for(db, hooks, Some(t.project_id))?;
+        if !notice.ack.acknowledged {
+            out.unapproved.push(UnapprovedRepoHooks {
+                project_name: t.project_name,
+                routine_ids: t.routine_id.into_iter().collect(),
+                notice,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Routines and Readiness (#1596): the repo hooks that run something not
+/// approved, read from the checkouts of the projects of `project_ids` (every
+/// open project when `None`) and, for each of their Routines, the version
+/// its last fire skipped on or else a preview of where its crew loads them
+/// (#1620), plus the Routines whose preview can't be read.
 #[tauri::command]
 pub async fn unapproved_repo_hooks(
     state: State<'_, AppState>,
     project_ids: Option<Vec<String>>,
-) -> AppResult<Vec<UnapprovedRepoHooks>> {
-    let projects: Vec<(String, String, String)> = {
-        let db = state.db.lock();
-        match project_ids {
-            None => db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect(),
-            Some(ids) => {
-                let mut out = Vec::new();
-                for id in ids {
-                    if let Some(p) = db.get_project(&id)? {
-                        out.push((p.id, p.name, p.path));
-                    }
-                }
-                out
-            }
-        }
-    };
-    let read = tokio::task::spawn_blocking(move || {
-        projects
-            .into_iter()
-            .filter_map(|(id, name, path)| {
-                crate::repo_hooks::read(std::path::Path::new(&path))
-                    .filter(crate::repo_hooks::RepoHooks::runs_something)
-                    .map(|hooks| (id, name, hooks))
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
-    let db = state.db.lock();
-    let mut out = Vec::new();
-    for (id, project_name, hooks) in read {
-        let notice = repo_hooks_notice_for(&db, hooks, Some(id))?;
-        if !notice.ack.acknowledged {
-            out.push(UnapprovedRepoHooks { project_name, notice });
-        }
-    }
-    Ok(out)
+) -> AppResult<RepoHooksReview> {
+    let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
+    let read = tokio::task::spawn_blocking(move || read_repo_hooks_targets(targets))
+        .await
+        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    unapproved_repo_hooks_rows(&state.db.lock(), read)
 }
 
 /// Direct launcher: whether the project of `workspace_id` turned on "Don't

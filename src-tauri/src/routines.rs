@@ -74,7 +74,25 @@ pub enum SkipReason {
     /// sign-in, and Readiness's sign-in check hasn't passed since (#1501): the
     /// fire would stop at once, so no worktree, setup, run or tokens.
     SignInExpired,
+    /// The crew runs Claude Code and the checkout's repo hooks, MCP servers
+    /// or skill shell commands run something not approved for this version
+    /// (#1620): nobody saw them, so nothing starts. `approved_before` when
+    /// the project approved another version (they changed since).
+    HooksChanged { approved_before: bool },
+    /// The crew runs Claude Code and its checkout holds Claude Code config
+    /// that `repo_hooks::read_strict` can't read in full (why, #1620): it
+    /// may run something nobody saw, and there is nothing to approve until
+    /// the file is fixed.
+    HooksUnreadable(String),
 }
+
+/// `last_outcome` of a fire skipped on repo hooks (`SkipReason::HooksChanged`);
+/// the Routines row matches them (`src/lib/repoHooks.ts`).
+pub const HOOKS_CHANGED_LABEL: &str = "repo hooks changed since approved";
+pub const HOOKS_NOT_APPROVED_LABEL: &str = "repo hooks not approved";
+/// The start of `last_outcome` of a fire skipped on repo hooks it couldn't
+/// read (`SkipReason::HooksUnreadable`); the reason follows.
+pub const HOOKS_UNREADABLE_PREFIX: &str = "repo hooks unreadable: ";
 
 impl SkipReason {
     /// A short human string for `last_outcome` and the run-now toast.
@@ -91,6 +109,9 @@ impl SkipReason {
                 crate::orchestrator::plan_wait::clock_label(*resets_at, Utc::now().timestamp())
             ),
             SkipReason::SignInExpired => "Claude sign-in expired · run claude /login".to_string(),
+            SkipReason::HooksChanged { approved_before: true } => HOOKS_CHANGED_LABEL.to_string(),
+            SkipReason::HooksChanged { approved_before: false } => HOOKS_NOT_APPROVED_LABEL.to_string(),
+            SkipReason::HooksUnreadable(why) => format!("{HOOKS_UNREADABLE_PREFIX}{why}"),
         }
     }
 
@@ -106,6 +127,8 @@ impl SkipReason {
             SkipReason::SetupFailed(_) => "setup_failed",
             SkipReason::PlanLimit { .. } => "plan_limit",
             SkipReason::SignInExpired => "sign_in_expired",
+            SkipReason::HooksChanged { .. } => "hooks_changed",
+            SkipReason::HooksUnreadable(_) => "hooks_unreadable",
         }
     }
 }
@@ -1021,19 +1044,7 @@ impl Orchestrator {
     /// Code CLI stage and the stored Claude plan snapshot has a window
     /// `rejected` (not covered by extra usage) with a future reset: that reset.
     fn routine_plan_wall(&self, r: &RoutineRow) -> crate::error::AppResult<Option<i64>> {
-        let overrides = parse_stage_overrides(r.stage_overrides.as_deref());
-        let stages = self.db().lock().get_pipeline_stages(&r.pipeline_id)?;
-        let crew: Vec<(String, String)> = stages
-            .iter()
-            .map(|s| {
-                let model = overrides
-                    .iter()
-                    .find(|(p, _)| *p == s.position)
-                    .map(|(_, m)| m.clone())
-                    .unwrap_or_else(|| s.agent_model.clone());
-                (s.substrate.clone(), model)
-            })
-            .collect();
+        let crew = self.routine_crew(r)?;
         let snapshots = crate::claude_plan::load(&self.db().lock())?;
         let now = Utc::now().timestamp();
         Ok(plan_wall(&crew, &fresh_plan_windows(&snapshots, now), now))
@@ -1048,9 +1059,20 @@ impl Orchestrator {
         if crate::claude_login::stopped(&self.db().lock())?.is_none() {
             return Ok(false);
         }
+        if !runs_claude_code(&self.routine_crew(r)?) {
+            return Ok(false);
+        }
+        let db = std::sync::Arc::clone(self.db());
+        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db)).await.unwrap_or(None);
+        Ok(ok != Some(true))
+    }
+
+    /// The routine's crew as `(substrate, model)` per stage, its own model
+    /// overrides applied.
+    fn routine_crew(&self, r: &RoutineRow) -> crate::error::AppResult<Vec<(String, String)>> {
         let overrides = parse_stage_overrides(r.stage_overrides.as_deref());
         let stages = self.db().lock().get_pipeline_stages(&r.pipeline_id)?;
-        let crew: Vec<(String, String)> = stages
+        Ok(stages
             .iter()
             .map(|s| {
                 let model = overrides
@@ -1060,19 +1082,55 @@ impl Orchestrator {
                     .unwrap_or_else(|| s.agent_model.clone());
                 (s.substrate.clone(), model)
             })
-            .collect();
-        if !runs_claude_code(&crew) {
-            return Ok(false);
+            .collect())
+    }
+
+    /// #1620: the skip for a routine whose crew runs Claude Code where the
+    /// checkout it is about to run in (`checkout`) has repo hooks, MCP
+    /// servers, skill shell commands or command settings that run something
+    /// not approved for the routine's project at this version. A Routine
+    /// runs unattended, so nobody would see the launcher's warning. Read on
+    /// the real checkout ([`crate::repo_hooks::read_strict`]: symlinks,
+    /// letter case and the initial commit as Claude Code meets them), and
+    /// checked once, last, right before the dispatch, so a condition or a
+    /// setup script that changes them is seen. Config it can't read in full
+    /// skips too (`SkipReason::HooksUnreadable`), with nothing to approve. An
+    /// unapproved version is recorded (`Db::record_routine_hooks_skip`) for
+    /// the row's "Run with these"; any other outcome forgets it. `None` when
+    /// they run nothing, or this version is approved, or no stage runs
+    /// Claude Code (only it loads them).
+    pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow, checkout: &str) -> crate::error::AppResult<Option<SkipReason>> {
+        if !runs_claude_code(&self.routine_crew(r)?) {
+            self.db().lock().clear_routine_hooks_skip(&r.id)?;
+            return Ok(None);
         }
-        let db = std::sync::Arc::clone(self.db());
-        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db)).await.unwrap_or(None);
-        Ok(ok != Some(true))
+        let path = std::path::PathBuf::from(checkout);
+        let read = tokio::task::spawn_blocking(move || crate::repo_hooks::read_strict(&path))
+            .await
+            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?;
+        let db = self.db().lock();
+        let hooks = match read {
+            Ok(hooks) => hooks,
+            Err(why) => {
+                db.clear_routine_hooks_skip(&r.id)?;
+                return Ok(Some(SkipReason::HooksUnreadable(why)));
+            }
+        };
+        if let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) {
+            let ack = db.repo_hooks_ack(&r.project_id, &hooks.hash)?;
+            if !ack.acknowledged {
+                db.record_routine_hooks_skip(&r.id, &hooks)?;
+                return Ok(Some(SkipReason::HooksChanged { approved_before: ack.changed_since_ack }));
+            }
+        }
+        db.clear_routine_hooks_skip(&r.id)?;
+        Ok(None)
     }
 
     /// Fixed mode: resolve + guard the chosen workspace FIRST (so a deleted
     /// workspace still auto-disables and a busy one is labelled `Busy`, not run
     /// into), THEN evaluate the condition inside that healthy, idle worktree,
-    /// THEN dispatch.
+    /// THEN check its repo hooks, THEN dispatch.
     async fn fire_fixed(self: &Arc<Self>, r: &RoutineRow) -> crate::error::AppResult<FireOutcome> {
         let (workspace_id, worktree) = match self.resolve_fixed_workspace(r)? {
             FixedResolve::Ready { id, worktree } => (id, worktree),
@@ -1094,14 +1152,30 @@ impl Orchestrator {
             }
         }
 
+        // Repo hooks nobody approved (#1620), last, after the condition (which
+        // may change them): in the checkout the crew runs in, its worktree or
+        // the project's own when it has none.
+        let checkout = match worktree {
+            Some(path) => path,
+            None => self
+                .db()
+                .lock()
+                .get_project_by_id(&r.project_id)?
+                .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
+                .2,
+        };
+        if let Some(skip) = self.routine_hooks_skip(r, &checkout).await? {
+            return Ok(FireOutcome::Skipped(skip));
+        }
+
         self.dispatch_run(r, &workspace_id).await
     }
 
     /// Fresh mode: guard against stacking a worktree on the previous crew, THEN
     /// evaluate the condition at the project root (the fresh worktree doesn't
     /// exist yet), THEN create the worktree (only now — a skip creates none),
-    /// run the project's setup script in it (a failure discards it and skips)
-    /// and dispatch.
+    /// run the project's setup script in it (a failure discards it and skips),
+    /// check its repo hooks (unapproved ones discard it and skip) and dispatch.
     async fn fire_fresh(self: &Arc<Self>, r: &RoutineRow) -> crate::error::AppResult<FireOutcome> {
         // Runaway guard: don't stack a new worktree while this routine's previous
         // crew is still active.
@@ -1163,6 +1237,18 @@ impl Orchestrator {
                 }
                 return Ok(FireOutcome::Skipped(SkipReason::SetupFailed(msg)));
             }
+        }
+        // Repo hooks nobody approved (#1620), last: in the new worktree itself,
+        // as Claude Code will load them, after the condition and the setup
+        // script. A skip (or a failed read) discards the worktree, as a failed
+        // setup does: only when this fire made it.
+        let checkout = ws.worktree_path.clone().unwrap_or_else(|| project_path.clone());
+        let skip = self.routine_hooks_skip(r, &checkout).await;
+        if !matches!(skip, Ok(None)) && discards_on_setup_failure(outcome) {
+            self.discard_fresh_workspace(&project_path, &ws);
+        }
+        if let Some(skip) = skip? {
+            return Ok(FireOutcome::Skipped(skip));
         }
         self.dispatch_run(r, &ws.id).await
     }
@@ -1355,6 +1441,47 @@ pub(crate) fn fresh_plan_windows(
         })
         .map(|s| s.window.clone())
         .collect()
+}
+
+/// Where a Routine's crew loads the repo's Claude Code config (#1620), as
+/// its row and Readiness preview it before a fire. The fire itself reads the
+/// checkout it is about to run in (`Orchestrator::routine_hooks_skip`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HooksSource {
+    /// A fixed Routine's workspace worktree, or its project's checkout.
+    Checkout(String),
+    /// A fresh Routine's: the commit its new worktree starts at, in the
+    /// project's repository (`base` blank: the repo's HEAD).
+    Commit { repo: String, base: String },
+}
+
+impl HooksSource {
+    /// What it runs, read as the fire reads it: failing closed
+    /// ([`crate::repo_hooks::read_strict`], or for a commit
+    /// [`crate::repo_hooks::read_at_commit`]). Blocking.
+    pub fn read(&self) -> Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable> {
+        match self {
+            HooksSource::Checkout(path) => crate::repo_hooks::read_strict(Path::new(path)),
+            HooksSource::Commit { repo, base } => crate::repo_hooks::read_at_commit(Path::new(repo), base),
+        }
+    }
+}
+
+/// The [`HooksSource`] of `r`, or `None` when its project or fixed
+/// workspace is gone (the fire stops on that by itself).
+pub fn routine_hooks_source(db: &crate::db::Db, r: &RoutineRow) -> crate::error::AppResult<Option<HooksSource>> {
+    let Some((_, _, project_path)) = db.get_project_by_id(&r.project_id)? else {
+        return Ok(None);
+    };
+    if r.workspace_mode == "fresh" {
+        let base = r.base_branch.clone().unwrap_or_default();
+        return Ok(Some(HooksSource::Commit { repo: project_path, base }));
+    }
+    let Some(ws) = r.fixed_workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let checkout = ws.worktree_path.unwrap_or(project_path);
+    Ok((!checkout.is_empty()).then_some(HooksSource::Checkout(checkout)))
 }
 
 /// Pure: whether the crew — `(substrate, model)` per stage — has a Claude

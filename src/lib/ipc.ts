@@ -225,7 +225,9 @@ export interface FireOutcomeView {
     | "launch_refused"
     | "setup_failed"
     | "plan_limit"
-    | "sign_in_expired";
+    | "sign_in_expired"
+    | "hooks_changed"
+    | "hooks_unreadable";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */
@@ -2411,10 +2413,13 @@ export const ipc = {
   /** "Run with these" (#1596): approve this version (`hash`) of the project's repo hooks. */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
-  /** The projects whose repo hooks run something not approved: those of
-   *  `projectIds`, or every open project when null. Read from each project's path. */
+  /** The repo hooks that run something not approved, one per project and
+   *  version: read from the checkouts of `projectIds` (every open project
+   *  when null) and, for each of their Routines, the version its last fire
+   *  skipped on or a preview of where its crew loads them; plus the Routines
+   *  whose preview can't be read. */
   unapprovedRepoHooks: (projectIds: string[] | null = null) =>
-    invoke<UnapprovedRepoHooks[]>("unapproved_repo_hooks", { projectIds }),
+    invoke<RepoHooksReview>("unapproved_repo_hooks", { projectIds }),
   /** Whether the workspace's project turned on "Don't run skill shell commands in crews". */
   skillShellOff: (workspaceId: string) =>
     invoke<boolean>("skill_shell_off", { workspaceId }),
@@ -2785,6 +2790,12 @@ export interface RepoHooksNotice {
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
    *  `.claude/commands/<skill>.md`, run as the skill loads. */
   skillShells: { skill: string; command: string }[];
+  /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
+   *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
+   *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in
+   *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
+   *  project settings file (#1620). */
+  commandSettings?: { key: string; runs: string }[];
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
@@ -2798,11 +2809,21 @@ export interface RepoHooksNotice {
   changedSinceAck?: boolean;
 }
 
-/** A project whose checkout's repo hooks run something the user hasn't
+/** A version of a project's repo hooks that runs something the user hasn't
  *  approved (`commands::unapproved_repo_hooks`, #1596). */
 export interface UnapprovedRepoHooks extends RepoHooksNotice {
   projectId: string;
   projectName: string;
+  /** The Routines whose fire reads this version and skips on it (#1620). */
+  routineIds: string[];
+}
+
+/** What `unapprovedRepoHooks` reads (`commands::RepoHooksReview`, #1620). */
+export interface RepoHooksReview {
+  unapproved: UnapprovedRepoHooks[];
+  /** The Routines whose repo hooks can't be previewed before a fire: each
+   *  fire checks them in its own checkout. */
+  unreadableRoutineIds: string[];
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

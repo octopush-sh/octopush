@@ -58,7 +58,7 @@ beforeEach(() => {
   useTerminalsStore.setState({ terminalsByWs: {} });
   listPipelines.mockReset().mockResolvedValue([]);
   listRoutines.mockReset().mockResolvedValue([]);
-  unapprovedRepoHooks.mockReset().mockResolvedValue([]);
+  unapprovedRepoHooks.mockReset().mockResolvedValue({ unapproved: [], unreadableRoutineIds: [] });
   acknowledgeRepoHooks.mockReset().mockResolvedValue(undefined);
   modelRetirements.mockReset().mockImplementation(async (models: string[]) =>
     models.filter((m) => m.startsWith("claude-sonnet-4-5")).map((model) => ({
@@ -80,12 +80,12 @@ function relay(agentModel: string) {
 
 describe("ReadinessCard · repo hooks (#1596)", () => {
   const unapproved = (projectId: string, projectName: string, changedSinceAck = false) => ({
-    projectId, projectName, hash: projectId.padEnd(64, "0"), acknowledged: false, changedSinceAck, wontLoad: [],
+    projectId, projectName, routineIds: [], hash: projectId.padEnd(64, "0"), acknowledged: false, changedSinceAck, wontLoad: [],
     hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [], skillShells: [],
   });
 
   it("adds one row per open project whose hooks aren't approved, and Run with these clears it", async () => {
-    unapprovedRepoHooks.mockResolvedValue([unapproved("a", "alpha"), unapproved("b", "beta", true)]);
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [unapproved("a", "alpha"), unapproved("b", "beta", true)], unreadableRoutineIds: ["r1"] });
     readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
     render(<ReadinessCard />);
     await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(2));

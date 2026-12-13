@@ -74,8 +74,8 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
   const modelsRow = readinessRetirementCheck(pipelines, routines, retirements, new Date());
   const rows = checks && checks.length > 0 && modelsRow ? [...checks, modelsRow] : checks;
 
-  // One row per open project whose repo hooks aren't approved (#1596), read
-  // again on every check.
+  // One row per open project, or Routine's project (#1620), whose repo hooks
+  // aren't approved (#1596), read again on every check.
   const unapprovedHooks = useUnapprovedRepoHooks(null, checkedAt);
 
   // The Claude Code row's recommended note (#1002, #1065): a `run` fix
@@ -135,7 +135,7 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
             ))}
             {unapprovedHooks.list.map((u, i) => (
               <li
-                key={u.projectId}
+                key={`${u.projectId}:${u.hash}`}
                 data-tour={i === 0 ? tourId("settings-readiness-repo-hooks") : undefined}
                 data-testid="readiness-row-repo-hooks"
                 data-status="warn"

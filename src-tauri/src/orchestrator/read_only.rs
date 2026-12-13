@@ -234,7 +234,6 @@ pub struct ShipNothingGate {
 #[async_trait::async_trait]
 impl crate::orchestrator::agentic::ToolGate for ShipNothingGate {
     async fn check(&self, name: &str, input: &serde_json::Value) -> Option<String> {
-        use crate::orchestrator::agentic::ToolGate as _;
         let ctx = crate::permissions::PolicyCtx {
             exec_roots: None,
             mcp_read_only: &self.mcp_read_only,
