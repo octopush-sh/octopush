@@ -377,15 +377,38 @@ pub async fn evaluate_condition_with_env(
 
 /// Run a project's setup script headless in a Routine's fresh worktree, before
 /// its crew launches: the same `bash -c` + login-shell PATH as a fire
-/// condition. `env` adds variables for the script only (Conductor's, from
-/// `workspace_setup::conductor_env`), plus [`routine_quiet_env`] when "Quiet
-/// Claude Code in crews and Routines" is on. `Err` carries why it failed, for
-/// `last_outcome`.
+/// condition. `env` adds variables for the script only ([`setup_env`]), plus
+/// [`routine_quiet_env`] when "Quiet Claude Code in crews and Routines" is on.
+/// `Err` carries why it failed, for `last_outcome`.
 pub async fn run_setup(script: &str, cwd: &Path, timeout: Duration, env: &[(&str, String)]) -> Result<(), String> {
     let path = condition_path().await;
     let mut env = env.to_vec();
     env.extend(routine_quiet_env(crate::settings::quiet_claude_code()));
     run_setup_with_env(script, cwd, timeout, &path, &env).await
+}
+
+/// The variables a Routine's setup script gets in its fresh workspace
+/// `workspace_id` (named `name`, at `worktree`, of the project at `root`):
+/// Conductor's (`workspace_setup::conductor_env`), then the workspace's port
+/// block (#1619), allocated now if it has none, as its terminals and crew
+/// stages get it. A variable the current environment already sets, per
+/// `is_set`, is left out, so that value wins.
+pub fn setup_env(
+    db: &crate::db::Db,
+    workspace_id: &str,
+    root: &str,
+    worktree: &str,
+    name: &str,
+    is_set: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = crate::workspace_setup::conductor_env(root, worktree, name, &is_set)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    if let Some(block) = crate::workspace_ports::ensure(db, workspace_id) {
+        env.extend(block.env().into_iter().filter(|(k, _)| !is_set(k)));
+    }
+    env
 }
 
 /// See `run_setup`; `path` is the PATH the script runs with.
@@ -1171,11 +1194,13 @@ impl Orchestrator {
             self.emit_phase(r, PHASE_SETUP);
             let result = match ws.worktree_path.as_deref() {
                 Some(wt) => {
-                    // Conductor's variables for every setup script, so scripts written
-                    // for Conductor work unchanged, unless the app's env sets them.
-                    let env = crate::workspace_setup::conductor_env(&project_path, wt, &ws.name, |k| {
+                    // Conductor's variables and the workspace's port block for every
+                    // setup script, unless the app's env sets them. The guard drops
+                    // before the await.
+                    let env = setup_env(&self.db().lock(), &ws.id, &project_path, wt, &ws.name, |k| {
                         std::env::var_os(k).is_some()
                     });
+                    let env: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
                     run_setup(&setup_script, Path::new(wt), SETUP_TIMEOUT, &env).await
                 }
                 None => Err("the fresh workspace has no worktree".into()),
