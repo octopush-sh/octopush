@@ -462,7 +462,7 @@ fn folder_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, 
     let mut out: Vec<(String, bool)> = dir
         .iter()
         .filter_map(|e| {
-            let name = e.name()?.to_string();
+            let name = e.name().ok()?.to_string();
             let is_dir = match e.kind() {
                 Some(git2::ObjectType::Tree) => true,
                 _ if follow && e.filemode() == 0o120000 => {
