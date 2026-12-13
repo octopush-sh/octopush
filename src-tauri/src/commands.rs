@@ -3690,9 +3690,10 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> AppResult<crate::syn
 /// What Octopush's sync service holds for the signed-in account (#1633): its
 /// runs, how many of them with details, the newest run's own time, and its
 /// custom pipelines and roles. Settings › Account › Sync reads it when it
-/// opens and after a sync. `None` (the pane shows nothing) when signed out,
-/// with no request made, on an older service (404), or on any error. Free
-/// accounts too: not gated on a sync opt-in or on Pro.
+/// opens and after a sync, while run-history or library sync is on. `None`
+/// (the pane shows nothing) with both off or when signed out, with no request
+/// made, on an older service (404), or on any error. Not gated on Pro: an
+/// account whose Pro lapsed with a sync still on reads it too.
 #[tauri::command]
 pub async fn get_sync_summary() -> AppResult<Option<crate::sync::SyncSummary>> {
     Ok(crate::sync::fetch_sync_summary(crate::chat_engine::shared_http_client()).await)

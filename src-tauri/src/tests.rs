@@ -32634,8 +32634,7 @@ mod sync_contract_tests {
 
     #[tokio::test]
     async fn the_sync_summary_reads_the_api_fixture() {
-        // Not behind a toggle: with both syncs off it is still read.
-        reset(false, false);
+        reset(true, false);
         let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
         test_net::set(Some(base), token());
         let summary = crate::sync::fetch_sync_summary(&reqwest::Client::new()).await.unwrap();
@@ -32670,7 +32669,7 @@ mod sync_contract_tests {
 
     #[tokio::test]
     async fn an_account_holding_nothing_reads_zero_and_no_time() {
-        reset(false, false);
+        reset(false, true);
         let client = reqwest::Client::new();
         // A library of only deletions: no item, but a time.
         let empty = r#"{"runs":{"count":0,"details":0,"last_updated_at":null},
@@ -32711,6 +32710,27 @@ mod sync_contract_tests {
         };
         test_net::set(Some(closed), token());
         assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_sync_summary_is_read_only_with_a_sync_on() {
+        let client = reqwest::Client::new();
+        // Both off: no request (the published privacy policy: traffic to the
+        // sync service only once a sync is turned on).
+        reset(false, false);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+        assert!(requests(&seen).is_empty(), "both off: no request");
+        // Either one on is enough.
+        for (history, library) in [(true, false), (false, true)] {
+            reset(history, library);
+            let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+            test_net::set(Some(base), token());
+            let summary = crate::sync::fetch_sync_summary(&client).await;
+            assert_eq!(summary.map(|s| s.runs.count), Some(1), "history {history}, library {library}");
+            assert_eq!(requests(&seen).len(), 1, "history {history}, library {library}");
+        }
     }
 
     #[tokio::test]

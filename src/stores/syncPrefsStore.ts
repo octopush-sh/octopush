@@ -33,17 +33,19 @@ interface SyncPrefsState extends SyncPrefs {
   status: SyncStatus;
   loadStatus: () => Promise<void>;
   /** What Octopush's sync service holds for the account (#1633), read only
-   *  while Settings › Account › Sync is open and signed in. Null until it
-   *  answers, and when signed out, on an older service or on any error: the
-   *  pane then shows nothing. */
+   *  while Settings › Account › Sync is open, signed in, with run-history or
+   *  library sync on. Null until it answers, with both syncs off, when signed
+   *  out, on an older service or on any error: the pane then shows nothing. */
   summary: SyncSummary | null;
-  /** The pane opened, signed in: read the summary. */
+  /** The pane opened (or a sync was turned on), signed in: read the
+   *  summary. */
   openSummary: () => Promise<void>;
-  /** The pane closed or the account signed out: forget the summary, and
-   *  drop any read still in flight. */
+  /** The pane closed, the account signed out, or the last sync was turned
+   *  off: forget the summary, and drop any read still in flight. */
   closeSummary: () => void;
   /** Read it again while the pane is open (after a sync); a no-op while it
-   *  is closed, so nothing polls. */
+   *  is closed, so nothing polls, and with both syncs off, so nothing is
+   *  sent (the published privacy policy). */
   loadSummary: () => Promise<void>;
 }
 
@@ -60,8 +62,8 @@ const NO_STATUS: SyncStatus = {
  *  a newer one. */
 let statusSeq = 0;
 
-/** Whether Account › Sync is open, signed in: the only time the summary is
- *  read. */
+/** Whether Account › Sync is open, signed in with a sync on: the only time
+ *  the summary is read. */
 let summaryOpen = false;
 
 /** Bumped by every summary read and by closing, so an answer never lands
@@ -84,6 +86,11 @@ export const useSyncPrefsStore = create<SyncPrefsState>((set, get) => ({
   summary: null,
 
   loadSummary: async () => {
+    if (!get().historySync && !get().librarySync) {
+      // Both off: nothing is sent, and nothing stays on screen.
+      get().closeSummary();
+      return;
+    }
     if (!summaryOpen) return;
     const seq = ++summarySeq;
     let summary: SyncSummary | null;

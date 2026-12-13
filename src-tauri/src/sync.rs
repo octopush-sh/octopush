@@ -34,11 +34,13 @@
 //! (`has_detail`), and this Mac re-pushes only the missing ones among its
 //! 10 newest terminal runs.
 //!
-//! One read is not behind a toggle: [`fetch_sync_summary`] (#1633) asks the
-//! service what it already holds for the signed-in account, counts and times
-//! only, when Settings › Account › Sync opens and after a sync there. It
-//! sends nothing but the session token, as the entitlement read does, and
-//! answers Free accounts too, so a lapsed one can still see what is stored.
+//! What the account holds is read by [`fetch_sync_summary`] (#1633), counts
+//! and times only, when Settings › Account › Sync opens and after a sync
+//! there. It is behind the toggles like every call here: with run-history and
+//! library sync both off it sends nothing, and either one on is enough. It
+//! keeps the opt-in gate but not the Pro one, since the service answers Free
+//! accounts too, so an account whose Pro lapsed with a sync still on can see
+//! what is stored. It sends nothing but the session token.
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -2375,12 +2377,18 @@ pub struct SyncSummaryLibrary {
 const SYNC_SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// GET what the account holds ([`SyncSummary`]). **Best-effort**: `None`,
-/// which Settings shows as nothing, when signed out (no request is made), on
-/// an older service without the route (404), on any other non-2xx (401, 503,
-/// …), a network error, a timeout, or an answer it can't read. Not gated on a
-/// sync opt-in or on Pro: the service answers Free accounts too, and the
-/// request sends nothing but the session token.
+/// which Settings shows as nothing, with run-history and library sync both
+/// off or when signed out (no request is made either way), on an older
+/// service without the route (404), on any other non-2xx (401, 503, …), a
+/// network error, a timeout, or an answer it can't read. Either opt-in is
+/// enough ([`opted_in`]); Pro is not required, since the service answers Free
+/// accounts too. The request sends nothing but the session token.
 pub async fn fetch_sync_summary(client: &reqwest::Client) -> Option<SyncSummary> {
+    // The published privacy policy: traffic to the sync service only once
+    // the user turned a sync on. Checked first, so the keychain isn't read.
+    if !opted_in(SyncKind::History) && !opted_in(SyncKind::Library) {
+        return None;
+    }
     let token = access_token().await?; // signed out → no request
     let url = format!("{}/api/sync-summary", api_base());
     let resp = match client.get(&url).bearer_auth(token).timeout(SYNC_SUMMARY_TIMEOUT).send().await {

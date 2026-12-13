@@ -497,8 +497,9 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
   });
   const today = () => new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
 
-  it("reads it once on opening, signed in, Free too, with sync off, and says it in one muted sentence", async () => {
-    setup("free");
+  it("reads it once on opening, with run-history sync on, and says it in one muted sentence", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
     getSyncSummary.mockResolvedValue(held(312, 290, 14));
     render(<AccountPane />);
     const line = await screen.findByTestId("sync-summary");
@@ -513,8 +514,53 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
     expect(getSyncSummary).toHaveBeenCalledOnce();
   });
 
+  it("with both syncs off, it is never read or shown (the privacy policy: only once you turn sync on)", async () => {
+    setup("pro");
+    getSyncSummary.mockResolvedValue(held(3, 3, 1));
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
+    await waitFor(() => expect(getSyncStatus).toHaveBeenCalled());
+    expect(getSyncSummary).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("sync-summary")).toBeNull();
+  });
+
+  it("library sync on alone is enough", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: false, librarySync: true });
+    getSyncSummary.mockResolvedValue(held(0, 0, 14));
+    render(<AccountPane />);
+    expect(await screen.findByTestId("sync-summary")).toHaveTextContent(
+      "On Octopush's servers: no runs, 14 pipelines & roles",
+    );
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+  });
+
+  it("an account whose Pro lapsed with a sync still on reads it too", async () => {
+    setup("free");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(2, 2, 0));
+    render(<AccountPane />);
+    expect(await screen.findByTestId("sync-summary")).toHaveTextContent(
+      `On Octopush's servers: 2 runs (all with details), no pipelines or roles · newest run ${today()}`,
+    );
+  });
+
+  it("turning the last sync off clears the line and reads nothing more", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    setSyncPref.mockResolvedValue({ historySync: false, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(3, 3, 1));
+    render(<AccountPane />);
+    await screen.findByTestId("sync-summary");
+    fireEvent.click(screen.getByTestId("sync-history-toggle"));
+    await waitFor(() => expect(screen.queryByTestId("sync-summary")).toBeNull());
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+  });
+
   it("an account holding nothing reads naturally", async () => {
     setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: true });
     getSyncSummary.mockResolvedValue(held(0, 0, 0));
     render(<AccountPane />);
     expect(await screen.findByTestId("sync-summary")).toHaveTextContent("On Octopush's servers: nothing stored yet");
@@ -522,6 +568,7 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
 
   it("an older service or an error shows nothing, and the pane still renders", async () => {
     setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
     getSyncSummary.mockRejectedValue(new Error("offline"));
     render(<AccountPane />);
     await waitFor(() => expect(getSyncSummary).toHaveBeenCalled());
@@ -531,6 +578,7 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
 
   it("signed out, it is never read or shown", async () => {
     useAuthStore.setState({ status: { signedIn: false, email: null, name: null }, loaded: true });
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: true });
     getSyncSummary.mockResolvedValue(held(3, 3, 1));
     render(<AccountPane />);
     await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
@@ -540,6 +588,7 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
 
   it("closing the pane forgets it", async () => {
     setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
     getSyncSummary.mockResolvedValue(held(3, 3, 1));
     const { unmount } = render(<AccountPane />);
     await screen.findByTestId("sync-summary");

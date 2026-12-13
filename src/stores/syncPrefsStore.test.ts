@@ -151,7 +151,47 @@ describe("syncPrefsStore — what the account holds (#1633)", () => {
 
   beforeEach(() => {
     useSyncPrefsStore.getState().closeSummary();
+    useSyncPrefsStore.setState({ historySync: true, librarySync: false });
     getSyncSummary.mockReset();
+  });
+
+  it("with both syncs off, never reads it, even with the pane open", async () => {
+    useSyncPrefsStore.setState({ historySync: false, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(3));
+    await useSyncPrefsStore.getState().openSummary();
+    await useSyncPrefsStore.getState().loadSummary();
+    expect(getSyncSummary).not.toHaveBeenCalled();
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+  });
+
+  it("either sync on is enough", async () => {
+    getSyncSummary.mockResolvedValue(held(3));
+    for (const [historySync, librarySync] of [
+      [true, false],
+      [false, true],
+    ]) {
+      useSyncPrefsStore.getState().closeSummary();
+      useSyncPrefsStore.setState({ historySync, librarySync });
+      await useSyncPrefsStore.getState().openSummary();
+      expect(useSyncPrefsStore.getState().summary).toEqual(held(3));
+    }
+    expect(getSyncSummary).toHaveBeenCalledTimes(2);
+  });
+
+  it("turning the last sync off clears it and drops a read in flight", async () => {
+    getSyncSummary.mockResolvedValueOnce(held(3));
+    await useSyncPrefsStore.getState().openSummary();
+    expect(useSyncPrefsStore.getState().summary).toEqual(held(3));
+    let release: (v: unknown) => void = () => {};
+    getSyncSummary.mockReturnValueOnce(new Promise((r) => (release = r)));
+    const late = useSyncPrefsStore.getState().loadSummary();
+    setSyncPref.mockResolvedValue({ historySync: false, librarySync: false });
+    await useSyncPrefsStore.getState().setPref("history", false);
+    await useSyncPrefsStore.getState().loadSummary(); // what a backfill's end calls
+    release(held(4));
+    await late;
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+    expect(getSyncSummary).toHaveBeenCalledTimes(2);
   });
 
   it("reads it when the pane opens, and forgets it when it closes", async () => {

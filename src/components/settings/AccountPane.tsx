@@ -248,14 +248,18 @@ export function AccountPane() {
     void loadSyncStatus();
   }, [loadSyncStatus, status.signedIn, historySync, librarySync]);
 
-  // What the account holds (#1633): read once when the pane opens signed in,
-  // again after a sync (`runSyncBackfill`), never polled. Closing the pane or
-  // signing out forgets it.
+  // What the account holds (#1633): read only while signed in with run-history
+  // or library sync on, since the published privacy policy says the app talks
+  // to the sync service only once a sync is turned on. Read once when the pane
+  // opens (or a sync is turned on), again after a sync (`runSyncBackfill`),
+  // never polled. Closing the pane, signing out or turning the last sync off
+  // forgets it.
+  const summaryShown = status.signedIn && (historySync || librarySync);
   useEffect(() => {
-    if (!status.signedIn) return;
+    if (!summaryShown) return;
     void openSyncSummary();
     return () => closeSyncSummary();
-  }, [status.signedIn, openSyncSummary, closeSyncSummary]);
+  }, [summaryShown, openSyncSummary, closeSyncSummary]);
 
   // On opening the pane while signed in, re-fetch identity (to pick up a plan
   // change after a just-completed checkout) and reload the entitlement.
@@ -412,7 +416,7 @@ export function AccountPane() {
           <p className="mt-2 text-[12px] leading-[1.5] text-octo-mute" data-testid="sync-note">
             {SYNC_COPY.note}
           </p>
-          {status.signedIn && <SyncSummaryNote summary={syncSummary} />}
+          {summaryShown && <SyncSummaryNote summary={syncSummary} />}
           {syncError && (
             <p
               className="octo-fade-in mt-1.5 font-sans text-[12px] leading-[1.5] text-octo-rouge"
