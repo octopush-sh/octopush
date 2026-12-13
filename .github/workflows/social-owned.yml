@@ -58,7 +58,9 @@ env:
 
 jobs:
   owned:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # Only main's code ever gets the Buffer key: a run dispatched on another
+    # branch (whose owned.mjs could be anything) is refused.
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:

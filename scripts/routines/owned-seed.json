@@ -9,11 +9,11 @@
       "claims": [
         {
           "claim": "A code mission (build/fix) owns exactly one workspace, and workspaces are git worktrees",
-          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.174/docs/FEATURES.md"
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         },
         {
           "claim": "Review mode shows the diff before commit and push",
-          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.174/docs/FEATURES.md"
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         }
       ],
       "flags": []
@@ -108,7 +108,7 @@
       "claims": [
         {
           "claim": "octopush-pty-server is an out-of-process PTY daemon so shells survive app restarts and updates",
-          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.174/docs/FEATURES.md"
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         }
       ],
       "flags": []
@@ -121,7 +121,7 @@
       "claims": [
         {
           "claim": "Run mode shows up to four sessions side by side",
-          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.174/docs/FEATURES.md"
+          "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         }
       ],
       "flags": []
