@@ -158,11 +158,34 @@ describe("useWorkspaceListeners", () => {
     expect(asked).toHaveBeenCalledTimes(1);
     expect(result.current).toEqual([]);
   });
+
+  it("keeps the last answer when an ask fails, and asks again on the next tick", async () => {
+    setTerminals([{ id: "t1", running: true, role: "dev" }]);
+    const { result } = renderHook(() => useWorkspaceListeners("w1"));
+    await tick(0);
+    expect(result.current).toEqual(SERVING);
+    asked.mockRejectedValueOnce(new Error("lsof failed"));
+    await tick(LISTENERS_POLL_MS);
+    expect(asked).toHaveBeenCalledTimes(2);
+    expect(result.current).toEqual(SERVING);
+    // The failed ask released the in-flight guard: the next tick asks again.
+    await tick(LISTENERS_POLL_MS);
+    expect(asked).toHaveBeenCalledTimes(3);
+    expect(result.current).toEqual(SERVING);
+  });
 });
 
 describe("openServed", () => {
   it("opens http://localhost:<port> through the opener", async () => {
     await openServed(40021);
     expect(vi.mocked(ipc.openFileInSystem)).toHaveBeenCalledWith("http://localhost:40021");
+  });
+
+  it("says so in a toast, without throwing, when the opener fails", async () => {
+    const { pushToast } = await import("../components/Toasts");
+    vi.mocked(pushToast).mockClear();
+    vi.mocked(ipc.openFileInSystem).mockRejectedValueOnce(new Error("no browser"));
+    await expect(openServed(40021)).resolves.toBeUndefined();
+    expect(vi.mocked(pushToast)).toHaveBeenCalledWith({ level: "error", title: "Couldn't open http://localhost:40021" });
   });
 });

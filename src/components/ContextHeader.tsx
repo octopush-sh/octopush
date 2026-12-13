@@ -161,7 +161,6 @@ function recutBranch(e: React.TransitionEvent<HTMLSpanElement>) {
   if (box && head) seatEllipsis(box, head);
 }
 
-/** A row of the mission popover: its key in the label voice, its value. */
 /** The Ports row's warning for listeners outside the block: "Serving on
  *  :3000 and :8080, outside this workspace's ports 40020–40029. Another
  *  workspace may collide." */
@@ -171,6 +170,7 @@ export function outsideLine(ports: number[], range: string): string {
   return `Serving on ${list}, outside this workspace's ports ${range}. Another workspace may collide.`;
 }
 
+/** A row of the mission popover: its key in the label voice, its value. */
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <>

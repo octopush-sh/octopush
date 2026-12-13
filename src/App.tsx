@@ -1398,7 +1398,7 @@ function App() {
   // What the workspace on screen serves (#1599): polled here once; the
   // mission popover and a Run session's caption read the same store.
   const servedListeners = useWorkspaceListeners(activeWorkspace ? activeWorkspaceId : null);
-  const activeProject =recentProjects.find((p) => p.id === activeWorkspace?.projectId) ?? (project?.id === activeWorkspace?.projectId ? project : null) ?? null;
+  const activeProject = recentProjects.find((p) => p.id === activeWorkspace?.projectId) ?? (project?.id === activeWorkspace?.projectId ? project : null) ?? null;
 
   // Gates the empty-project screen so it can never lie: `activeWorkspace`
   // resolving to null does NOT by itself mean the project has no workspaces
