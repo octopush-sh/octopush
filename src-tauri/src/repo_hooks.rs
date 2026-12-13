@@ -496,7 +496,7 @@ fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
     };
     let index = repo.index().map_err(|e| format!("can't tell whether git tracks {rel} ({})", e.message()))?;
     let (want, folder) = (crate::name_fold::fold(rel), crate::name_fold::fold(".claude"));
-    let mut tracked = false;
+    let mut tracked = index.get_path(Path::new(rel), 0).is_some();
     for entry in index.iter() {
         // A path that folds to this one has at most as many characters, of
         // at most 3 bytes each: skip folding the longer ones.
@@ -1398,11 +1398,30 @@ mod tests {
     fn a_tracked_settings_local_json_matches_in_any_letter_case() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path();
-        git(wt, &["init", "-q"]);
+        let repo = git2::Repository::init(wt).unwrap();
         put(wt, ".claude/settings.local.json", STOP.as_bytes());
-        // On a case-sensitive volume, a second file; on the Mac's, the same one.
-        put(wt, ".Claude/Settings.Local.json", STOP.as_bytes());
-        git(wt, &["add", "-f", ".Claude/Settings.Local.json"]);
+        assert_eq!(read_strict(wt), Ok(None), "untracked");
+        // The index names it in another letter case (written directly, so the
+        // volume's and git's own case handling don't decide the test).
+        let mut index = repo.index().unwrap();
+        let time = git2::IndexTime::new(0, 0);
+        index
+            .add(&git2::IndexEntry {
+                ctime: time,
+                mtime: time,
+                dev: 0,
+                ino: 0,
+                mode: FILE as u32,
+                uid: 0,
+                gid: 0,
+                file_size: STOP.len() as u32,
+                id: repo.blob(STOP.as_bytes()).unwrap(),
+                flags: 0,
+                flags_extended: 0,
+                path: b".Claude/Settings.Local.json".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
         assert_eq!(read_strict(wt).unwrap().unwrap().hooks[0].runs, "say done");
     }
 
