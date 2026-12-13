@@ -7101,8 +7101,21 @@ impl Db {
     /// Replace the entire local history mirror with a freshly pulled set (the
     /// cloud is the source of truth for cross-machine history). Atomic.
     pub fn replace_synced_runs(&self, runs: &[crate::sync::SyncRun]) -> AppResult<()> {
+        self.write_synced_runs(runs, true)
+    }
+
+    /// Merge an incremental pull into the local history mirror (#1613):
+    /// insert or replace each run by `run_id`, leaving every other run as it
+    /// is (the service never deletes a run). Atomic.
+    pub fn merge_synced_runs(&self, runs: &[crate::sync::SyncRun]) -> AppResult<()> {
+        self.write_synced_runs(runs, false)
+    }
+
+    fn write_synced_runs(&self, runs: &[crate::sync::SyncRun], replace_all: bool) -> AppResult<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM synced_runs", [])?;
+        if replace_all {
+            tx.execute("DELETE FROM synced_runs", [])?;
+        }
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO synced_runs (run_id, data, created_at) VALUES (?1, ?2, ?3)",
@@ -7114,6 +7127,13 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Does the local history mirror hold any run? An incremental pull
+    /// merges into it, so an empty one (lost or reset) is filled by a full
+    /// pull instead.
+    pub fn has_synced_runs(&self) -> AppResult<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM synced_runs)", [], |r| r.get::<_, bool>(0))?)
     }
 
     /// Drop the entire local history mirror. Called on sign-out so a shared
