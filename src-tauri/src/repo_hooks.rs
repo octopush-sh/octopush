@@ -19,7 +19,7 @@
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Files bigger than this are not read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -416,14 +416,18 @@ fn object_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, 
             if target.starts_with('/') {
                 return None;
             }
+            let followed: Vec<&str> =
+                parts[..i].iter().copied().chain(std::iter::once(target)).chain(parts[i + 1..].iter().copied()).collect();
+            let followed = followed.join("/");
             let mut joined: Vec<&str> = Vec::new();
-            for p in parts[..i].iter().copied().chain(target.split('/')).chain(parts[i + 1..].iter().copied()) {
-                match p {
-                    "" | "." => {}
-                    ".." => {
+            for c in Path::new(&followed).components() {
+                match c {
+                    Component::Normal(p) => joined.push(p.to_str()?),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
                         joined.pop()?;
                     }
-                    p => joined.push(p),
+                    Component::RootDir | Component::Prefix(_) => return None,
                 }
             }
             return object_at(repo, tree, &joined.join("/"), links + 1);
@@ -763,6 +767,23 @@ mod tests {
         assert_eq!(read(repo), None);
         assert_eq!(read_at_commit(repo, "feat").unwrap().unwrap().hash, checkout.hash, "read without a checkout");
         assert_eq!(read_at_commit(repo, "missing").unwrap(), None);
+
+        // A link up a folder resolves inside the commit; one out of it reads as missing.
+        let up = Path::new(Component::ParentDir.as_os_str());
+        git(repo, &["checkout", "-q", "-b", "linked"]);
+        std::fs::create_dir_all(repo.join("shared")).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(repo.join("shared/settings.json"), SETTINGS).unwrap();
+        std::os::unix::fs::symlink(up.join("shared/settings.json"), claude.join("settings.json")).unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "linked"]);
+        assert!(read(repo).is_some());
+        assert_eq!(read_at_commit(repo, "linked").unwrap(), read(repo), "followed up a folder");
+        std::fs::remove_file(claude.join("settings.json")).unwrap();
+        std::os::unix::fs::symlink(up.join(up).join("settings.json"), claude.join("settings.json")).unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "escapes"]);
+        assert_eq!(read_at_commit(repo, "").unwrap(), None, "a link out of the repo is not followed");
     }
 
     #[test]
