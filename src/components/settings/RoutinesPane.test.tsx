@@ -47,10 +47,11 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     branchPrefix: null, enabled: true, lastFiredAt: null, nextDueAt: null, lastRunId: null, createdAt: "t",
   });
 
-  it("puts the one-line note and Run with these on each row whose project's hooks aren't approved", async () => {
+  it("puts the one-line note and Run with these on each row whose repo hooks aren't approved", async () => {
     setPlan(["routines.scheduled"]);
     const unapproved = {
-      projectId: "pa", projectName: "alpha", hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly", "Weekly"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
       hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
     };
     hooksMock.list = [unapproved];
@@ -71,7 +72,8 @@ describe("RoutinesPane repo hooks (#1596)", () => {
   it("says the hooks changed since approved, in the warning tone", () => {
     setPlan(["routines.scheduled"]);
     hooksMock.list = [{
-      projectId: "pa", projectName: "alpha", hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly"],
+      hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
       hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
     }];
     useRoutinesStore.setState({ routines: [routine("Nightly", "pa")] });
@@ -80,10 +82,30 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     expect(line).toHaveClass("text-octo-warning");
   });
 
+  it("shows each Routine the version its own fire reads, and approves that one (#1620)", async () => {
+    setPlan(["routines.scheduled"]);
+    const branch = {
+      projectId: "pa", projectName: "alpha", routineIds: ["Fixed"],
+      hash: "ef".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db-branch" }], skillShells: [],
+    };
+    hooksMock.list = [branch];
+    useRoutinesStore.setState({
+      routines: [routine("Fresh", "pa"), { ...routine("Fixed", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks changed since approved" }],
+    });
+    render(<RoutinesPane />);
+    const notes = screen.getAllByTestId("repo-hooks-note");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toHaveTextContent("Skipped: this repo's hooks changed since you approved them.");
+    await act(async () => fireEvent.click(within(notes[0]).getByRole("button", { name: "Run with these" })));
+    expect(hooksMock.approve).toHaveBeenCalledWith(branch);
+  });
+
   it("says a fire skipped on changed hooks, with Run with these (#1620)", async () => {
     setPlan(["routines.scheduled"]);
     const changed = {
-      projectId: "pa", projectName: "alpha", hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      projectId: "pa", projectName: "alpha", routineIds: ["Weekly", "Nightly"],
+      hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
       hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
     };
     hooksMock.list = [changed];
@@ -103,7 +125,8 @@ describe("RoutinesPane repo hooks (#1596)", () => {
   it("says a fire skipped on hooks nobody approved yet", () => {
     setPlan(["routines.scheduled"]);
     hooksMock.list = [{
-      projectId: "pa", projectName: "alpha", hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
       hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [], skillShells: [],
     }];
     useRoutinesStore.setState({

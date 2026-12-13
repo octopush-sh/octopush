@@ -135,7 +135,7 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
             ))}
             {unapprovedHooks.list.map((u, i) => (
               <li
-                key={u.projectId}
+                key={`${u.projectId}:${u.hash}`}
                 data-tour={i === 0 ? tourId("settings-readiness-repo-hooks") : undefined}
                 data-testid="readiness-row-repo-hooks"
                 data-status="warn"

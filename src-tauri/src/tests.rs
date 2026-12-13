@@ -10134,7 +10134,7 @@ mod orchestrator_tests {
         // The current version approved: it runs.
         let current = crate::repo_hooks::read(checkout.path()).unwrap();
         db.lock().ack_repo_hooks("p1", &current.hash).unwrap();
-        assert_eq!(orch.routine_hooks_skip(&r, &path).await.unwrap(), None);
+        assert_eq!(orch.routine_hooks_skip(&r).await.unwrap(), None);
         let outcome = Arc::clone(&orch).run_routine_now("r-hooks").await.unwrap();
         assert_eq!(outcome, FireOutcome::Dispatched, "an approved version runs");
     }
@@ -10145,6 +10145,7 @@ mod orchestrator_tests {
         let (db, _ws) = db_with_workspace();
         let checkout = tempfile::tempdir().unwrap();
         let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
         let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
         let api = db.lock().insert_pipeline("RApi", "d", false).unwrap();
@@ -10160,14 +10161,134 @@ mod orchestrator_tests {
         ));
 
         // No hooks: it runs.
-        assert_eq!(orch.routine_hooks_skip(&on_cli, &path).await.unwrap(), None, "no hooks");
+        assert_eq!(orch.routine_hooks_skip(&on_cli).await.unwrap(), None, "no hooks");
         // Hooks never approved: nobody saw them either.
         std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
-        let skip = orch.routine_hooks_skip(&on_cli, &path).await.unwrap();
+        let skip = orch.routine_hooks_skip(&on_cli).await.unwrap();
         assert_eq!(skip, Some(SkipReason::HooksChanged { approved_before: false }));
         assert_eq!(skip.unwrap().label(), HOOKS_NOT_APPROVED_LABEL);
         // Only Claude Code loads them: an API crew runs.
-        assert_eq!(orch.routine_hooks_skip(&on_api, &path).await.unwrap(), None, "no Claude Code stage");
+        assert_eq!(orch.routine_hooks_skip(&on_api).await.unwrap(), None, "no Claude Code stage");
+    }
+
+    /// `git` in `dir` with a fixed identity and no signing.
+    fn hooks_git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    /// The rows Routines and Readiness show for `ids` (`None`: all), as
+    /// `unapproved_repo_hooks` builds them.
+    fn unapproved_rows(db: &Arc<Mutex<Db>>, ids: Option<Vec<String>>) -> Vec<crate::commands::UnapprovedRepoHooks> {
+        let targets = crate::commands::repo_hooks_targets(&db.lock(), ids).unwrap();
+        let read = crate::commands::read_repo_hooks_targets(targets);
+        crate::commands::unapproved_repo_hooks_rows(&db.lock(), read).unwrap()
+    }
+
+    /// #1620: a fixed Routine's row offers the version in its workspace's
+    /// worktree, the one its fire reads, not the project checkout's; approving
+    /// it there lets the next fire run.
+    #[tokio::test]
+    async fn a_fixed_routine_row_approves_the_hooks_its_worktree_runs() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        let project = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let mcp = |dir: &std::path::Path, cmd: &str| {
+            std::fs::write(dir.join(".mcp.json"), format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap()
+        };
+        mcp(project.path(), "npx db-main");
+        mcp(worktree.path(), "npx db-branch");
+        {
+            let db = db.lock();
+            let p = project.path().to_string_lossy().to_string();
+            let w = worktree.path().to_string_lossy().to_string();
+            db.conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&p]).unwrap();
+            db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&w]).unwrap();
+            let main = crate::repo_hooks::read(project.path()).unwrap();
+            db.ack_repo_hooks("p1", &main.hash).unwrap();
+        }
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-fixed", &routine_input(&cli, "interval", "3600"), Some(past), true).unwrap();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+
+        // The project checkout is approved, the worktree's version isn't.
+        let outcome = Arc::clone(&orch).run_routine_now("r-fixed").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: true }));
+        let rows = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert_eq!(rows.len(), 1, "the approved checkout adds no row: {rows:?}");
+        assert_eq!(rows[0].routine_ids, ["r-fixed"]);
+        assert_eq!(rows[0].notice.hooks.hash, crate::repo_hooks::read(worktree.path()).unwrap().hash);
+        assert_eq!(rows[0].notice.hooks.servers[0].runs, "npx db-branch");
+        assert_eq!(unapproved_rows(&db, None).len(), 1, "Readiness lists the same version");
+
+        // "Run with these" on that row: the next fire runs.
+        db.lock().ack_repo_hooks("p1", &rows[0].notice.hooks.hash).unwrap();
+        assert!(unapproved_rows(&db, None).is_empty());
+        let outcome = Arc::clone(&orch).run_routine_now("r-fixed").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Dispatched);
+    }
+
+    /// #1620: a fresh Routine reads the hooks committed on its base branch,
+    /// which its new worktree will hold, not the project checkout's; it skips
+    /// on them before any worktree exists, and its row approves them.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_the_hooks_its_base_branch_commits() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        let repo = tempfile::tempdir().unwrap();
+        hooks_git(repo.path(), &["init", "-q"]);
+        hooks_git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
+        hooks_git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(repo.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-feat"}}}"#).unwrap();
+        hooks_git(repo.path(), &["add", ".mcp.json"]);
+        hooks_git(repo.path(), &["commit", "-q", "-m", "hooks"]);
+        hooks_git(repo.path(), &["checkout", "-q", "-"]);
+        assert!(crate::repo_hooks::read(repo.path()).is_none(), "the checkout runs nothing");
+        let path = repo.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&path]).unwrap();
+
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let mut input = routine_input(&cli, "daily", "06:00");
+        input.workspace_mode = "fresh".into();
+        input.fixed_workspace_id = None;
+        input.base_branch = Some("feat".into());
+        db.lock().insert_routine("r-fresh", &input, None, true).unwrap();
+        let workspaces = || db.lock().conn_ref().query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = workspaces();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+
+        let outcome = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        assert_eq!(workspaces(), before, "no worktree");
+
+        // Its row shows the base branch's version; approving it clears the
+        // skip, and uncommitted hooks in the project checkout don't count.
+        let rows = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].routine_ids, ["r-fresh"]);
+        assert_eq!(rows[0].notice.hooks.servers[0].runs, "npx db-feat");
+        db.lock().ack_repo_hooks("p1", &rows[0].notice.hooks.hash).unwrap();
+        std::fs::write(repo.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-local"}}}"#).unwrap();
+        let r = db.lock().get_routine("r-fresh").unwrap().unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r).await.unwrap(), None);
     }
 
     #[test]
@@ -10186,10 +10307,21 @@ mod orchestrator_tests {
         input.project_id = "p2".into();
         db.insert_routine("r-closed", &input, None, true).unwrap();
         db.insert_routine("r-open", &routine_input(&pipe, "daily", "06:00"), None, true).unwrap();
-        let ids = |list: Vec<(String, String, String)>| list.into_iter().map(|p| p.0).collect::<Vec<_>>();
-        assert_eq!(ids(crate::commands::repo_hooks_projects(&db, None).unwrap()), ["p1", "p2"], "open, then each Routine's, once");
+        use crate::routines::HooksSource;
+        let ids = |list: Vec<crate::commands::RepoHooksTarget>| {
+            let mut out: Vec<String> = list
+                .into_iter()
+                .map(|t| format!("{}:{}", t.project_id, t.routine_id.unwrap_or_default()))
+                .collect();
+            out[1..].sort();
+            out
+        };
+        let all = crate::commands::repo_hooks_targets(&db, None).unwrap();
+        assert_eq!(all[0].source, HooksSource::Checkout("/tmp/p".into()), "the open project's checkout");
+        assert_eq!(all[1].source, HooksSource::Checkout("/tmp".into()), "a fixed Routine's worktree");
+        assert_eq!(ids(all), ["p1:", "p1:r-open", "p2:r-closed"], "open projects, then each Routine, closed ones included");
         let asked = Some(vec!["p2".to_string(), "p2".to_string(), "gone".to_string()]);
-        assert_eq!(ids(crate::commands::repo_hooks_projects(&db, asked).unwrap()), ["p2"]);
+        assert_eq!(ids(crate::commands::repo_hooks_targets(&db, asked).unwrap()), ["p2:", "p2:r-closed"]);
     }
 
     #[test]

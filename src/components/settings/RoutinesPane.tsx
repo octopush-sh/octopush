@@ -93,12 +93,13 @@ export function RoutinesPane() {
   );
   const firstRetiring = routines.find((r) => retiringById.has(r.id))?.id;
 
-  // A Routine whose project's repo hooks aren't approved: "Run with these".
+  // A Routine whose repo hooks aren't approved, read where its crew loads
+  // them (its fire reads the same, #1620): "Run with these".
   const unapprovedHooks = useUnapprovedRepoHooks(routines.map((r) => r.projectId));
-  const hooksByProject = new Map(unapprovedHooks.list.map((u) => [u.projectId, u]));
-  const firstUnapproved = routines.find((r) => hooksByProject.has(r.projectId))?.id;
+  const hooksByRoutine = new Map(unapprovedHooks.list.flatMap((u) => u.routineIds.map((id) => [id, u] as const)));
+  const firstUnapproved = routines.find((r) => hooksByRoutine.has(r.id))?.id;
   // Its fires skip while they stay unapproved (#1620): the row says so.
-  const firstSkipped = routines.find((r) => hooksByProject.has(r.projectId) && skippedOnRepoHooks(r.lastOutcome))?.id;
+  const firstSkipped = routines.find((r) => hooksByRoutine.has(r.id) && skippedOnRepoHooks(r.lastOutcome))?.id;
 
   const projectName = useMemo(() => {
     const m = new Map(recent.map((p) => [p.id, p.name]));
@@ -201,10 +202,10 @@ export function RoutinesPane() {
                       {retiringById.has(r.id) && (
                         <RetirementLine notice={retiringById.get(r.id)!} now={now} tour={r.id === firstRetiring} />
                       )}
-                      {hooksByProject.has(r.projectId) && (
+                      {hooksByRoutine.has(r.id) && (
                         <RepoHooksNote
-                          notice={hooksByProject.get(r.projectId)!}
-                          onApprove={() => unapprovedHooks.approve(hooksByProject.get(r.projectId)!)}
+                          notice={hooksByRoutine.get(r.id)!}
+                          onApprove={() => unapprovedHooks.approve(hooksByRoutine.get(r.id)!)}
                           tour={r.id === firstUnapproved ? tourId("routines-repo-hooks") : undefined}
                           skipped={skippedOnRepoHooks(r.lastOutcome)}
                           skipTour={r.id === firstSkipped ? tourId("routines-skip-hooks-changed") : undefined}

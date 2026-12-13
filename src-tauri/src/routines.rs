@@ -1075,24 +1075,26 @@ impl Orchestrator {
             .collect())
     }
 
-    /// #1620: the skip for a routine whose crew runs Claude Code in
-    /// `checkout`, where the repo's committed hooks, MCP servers or skill
-    /// shell commands run something not approved for the routine's project
-    /// at this version. A Routine runs unattended, so nobody would see the
-    /// launcher's warning. `None` when they run nothing, or this version is
-    /// approved, or no stage runs Claude Code (only it loads them).
-    pub(crate) async fn routine_hooks_skip(
-        &self,
-        r: &RoutineRow,
-        checkout: &str,
-    ) -> crate::error::AppResult<Option<SkipReason>> {
+    /// #1620: the skip for a routine whose crew runs Claude Code where the
+    /// repo's committed hooks, MCP servers or skill shell commands
+    /// ([`routine_hooks_source`]) run something not approved for the
+    /// routine's project at this version. A Routine runs unattended, so
+    /// nobody would see the launcher's warning. `None` when they run
+    /// nothing, or this version is approved, or no stage runs Claude Code
+    /// (only it loads them).
+    pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow) -> crate::error::AppResult<Option<SkipReason>> {
         if !runs_claude_code(&self.routine_crew(r)?) {
             return Ok(None);
         }
-        let path = checkout.to_string();
-        let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(Path::new(&path)))
+        // The guard drops before the await.
+        let source = routine_hooks_source(&self.db().lock(), r)?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let hooks = tokio::task::spawn_blocking(move || source.read())
             .await
-            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?;
+            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?
+            .map_err(|e| crate::error::AppError::Other(format!("couldn't read the repo hooks: {e}")))?;
         let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) else {
             return Ok(None);
         };
@@ -1112,17 +1114,8 @@ impl Orchestrator {
 
         // Repo hooks nobody approved (#1620): checked in the worktree the crew
         // runs in (the project's own checkout when it has none).
-        let checkout = match &worktree {
-            Some(path) => path.clone(),
-            None => {
-                let project = self.db().lock().get_project_by_id(&r.project_id)?;
-                project.map(|p| p.2).unwrap_or_default()
-            }
-        };
-        if !checkout.is_empty() {
-            if let Some(skip) = self.routine_hooks_skip(r, &checkout).await? {
-                return Ok(FireOutcome::Skipped(skip));
-            }
+        if let Some(skip) = self.routine_hooks_skip(r).await? {
+            return Ok(FireOutcome::Skipped(skip));
         }
 
         // Condition gate — cwd = the resolved worktree (a healthy dir; the
@@ -1169,9 +1162,10 @@ impl Orchestrator {
             .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
             .2;
 
-        // Repo hooks nobody approved (#1620), read in the project's checkout
-        // before any condition, worktree or setup (a skip creates none).
-        if let Some(skip) = self.routine_hooks_skip(r, &project_path).await? {
+        // Repo hooks nobody approved (#1620), read at the base commit the new
+        // worktree will hold, before any condition, worktree or setup (a skip
+        // creates none).
+        if let Some(skip) = self.routine_hooks_skip(r).await? {
             return Ok(FireOutcome::Skipped(skip));
         }
 
@@ -1407,6 +1401,45 @@ pub(crate) fn fresh_plan_windows(
         })
         .map(|s| s.window.clone())
         .collect()
+}
+
+/// Where a Routine's crew loads the repo's Claude Code config (#1620). The
+/// fire, the Routine's row and Readiness all read it here, so "Run with
+/// these" approves the version the fire checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HooksSource {
+    /// A fixed Routine's workspace worktree, or its project's checkout.
+    Checkout(String),
+    /// A fresh Routine's: the commit its new worktree starts at, in the
+    /// project's repository (`base` blank: the repo's HEAD).
+    Commit { repo: String, base: String },
+}
+
+impl HooksSource {
+    /// What it runs. Blocking.
+    pub fn read(&self) -> std::io::Result<Option<crate::repo_hooks::RepoHooks>> {
+        match self {
+            HooksSource::Checkout(path) => Ok(crate::repo_hooks::read(Path::new(path))),
+            HooksSource::Commit { repo, base } => crate::repo_hooks::read_at_commit(Path::new(repo), base),
+        }
+    }
+}
+
+/// The [`HooksSource`] of `r`, or `None` when its project or fixed
+/// workspace is gone (the fire stops on that by itself).
+pub fn routine_hooks_source(db: &crate::db::Db, r: &RoutineRow) -> crate::error::AppResult<Option<HooksSource>> {
+    let Some((_, _, project_path)) = db.get_project_by_id(&r.project_id)? else {
+        return Ok(None);
+    };
+    if r.workspace_mode == "fresh" {
+        let base = r.base_branch.clone().unwrap_or_default();
+        return Ok(Some(HooksSource::Commit { repo: project_path, base }));
+    }
+    let Some(ws) = r.fixed_workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let checkout = ws.worktree_path.unwrap_or(project_path);
+    Ok((!checkout.is_empty()).then_some(HooksSource::Checkout(checkout)))
 }
 
 /// Pure: whether the crew — `(substrate, model)` per stage — has a Claude

@@ -2376,8 +2376,9 @@ export const ipc = {
   /** "Run with these" (#1596): approve this version (`hash`) of the project's repo hooks. */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
-  /** The projects whose repo hooks run something not approved: those of
-   *  `projectIds`, or every open project when null. Read from each project's path. */
+  /** The repo hooks that run something not approved, one per project and
+   *  version: read from the checkouts of `projectIds` (every open project
+   *  when null) and where each of their Routines' crews loads them. */
   unapprovedRepoHooks: (projectIds: string[] | null = null) =>
     invoke<UnapprovedRepoHooks[]>("unapproved_repo_hooks", { projectIds }),
   /** Whether the workspace's project turned on "Don't run skill shell commands in crews". */
@@ -2763,11 +2764,13 @@ export interface RepoHooksNotice {
   changedSinceAck?: boolean;
 }
 
-/** A project whose checkout's repo hooks run something the user hasn't
+/** A version of a project's repo hooks that runs something the user hasn't
  *  approved (`commands::unapproved_repo_hooks`, #1596). */
 export interface UnapprovedRepoHooks extends RepoHooksNotice {
   projectId: string;
   projectName: string;
+  /** The Routines whose fire reads this version and skips on it (#1620). */
+  routineIds: string[];
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

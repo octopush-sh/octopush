@@ -383,6 +383,142 @@ pub fn read(worktree: &Path) -> Option<RepoHooks> {
     )
 }
 
+/// The commit a new branch off `base` starts at, as `git_ops::create_branch`
+/// resolves it: a local branch, else a remote-tracking one (`origin/dev`);
+/// blank is the repo's HEAD.
+fn base_commit<'r>(repo: &'r git2::Repository, base: &str) -> Option<git2::Commit<'r>> {
+    let base = base.trim();
+    if base.is_empty() {
+        return repo.head().ok()?.peel_to_commit().ok();
+    }
+    [format!("refs/heads/{base}"), format!("refs/remotes/{base}")]
+        .iter()
+        .find_map(|r| repo.find_reference(r).ok()?.peel_to_commit().ok())
+}
+
+/// The object at `path` in `tree`, its symlinks followed inside the tree as a
+/// checkout would follow them (at most 8 links; one pointing outside the
+/// repository or by an absolute path reads as missing).
+fn object_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, links: usize) -> Option<git2::Object<'r>> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let mut current = tree.clone();
+    for (i, part) in parts.iter().enumerate() {
+        let (mode, id) = {
+            let entry = current.get_name(part)?;
+            (entry.filemode(), entry.id())
+        };
+        if mode == 0o120000 {
+            if links >= 8 {
+                return None;
+            }
+            let target = repo.find_blob(id).ok()?;
+            let target = std::str::from_utf8(target.content()).ok()?;
+            if target.starts_with('/') {
+                return None;
+            }
+            let mut joined: Vec<&str> = Vec::new();
+            for p in parts[..i].iter().copied().chain(target.split('/')).chain(parts[i + 1..].iter().copied()) {
+                match p {
+                    "" | "." => {}
+                    ".." => {
+                        joined.pop()?;
+                    }
+                    p => joined.push(p),
+                }
+            }
+            return object_at(repo, tree, &joined.join("/"), links + 1);
+        }
+        let object = repo.find_object(id, None).ok()?;
+        if i + 1 == parts.len() {
+            return Some(object);
+        }
+        current = object.into_tree().ok()?;
+    }
+    Some(current.into_object())
+}
+
+/// Write the file at `path` in `tree` to `path` under `out`, when it is one
+/// of at most [`MAX_FILE_BYTES`].
+fn write_file_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, out: &Path) {
+    let Some(blob) = object_at(repo, tree, path, 0).and_then(|o| o.into_blob().ok()) else { return };
+    if blob.size() as u64 > MAX_FILE_BYTES {
+        return;
+    }
+    let dest = out.join(path);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(dest, blob.content());
+}
+
+/// The names of the entries of the folder at `path` in `tree`, each with
+/// whether it is a folder itself (`follow`: through symlinks), in name order.
+fn folder_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, follow: bool) -> Vec<(String, bool)> {
+    let Some(dir) = object_at(repo, tree, path, 0).and_then(|o| o.into_tree().ok()) else { return Vec::new() };
+    let mut out: Vec<(String, bool)> = dir
+        .iter()
+        .filter_map(|e| {
+            let name = e.name()?.to_string();
+            let is_dir = match e.kind() {
+                Some(git2::ObjectType::Tree) => true,
+                _ if follow && e.filemode() == 0o120000 => {
+                    object_at(repo, tree, &format!("{path}/{name}"), 0).is_some_and(|o| o.as_tree().is_some())
+                }
+                _ => false,
+            };
+            Some((name, is_dir))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// What a new worktree off `base` (see [`base_commit`]) of the repository at
+/// `repo_path` would run (#1620): [`read`] of the committed files Claude Code
+/// loads, written to a scratch folder first, without a checkout. A fresh
+/// Routine's crew runs in such a worktree. `Ok(None)` when they run nothing
+/// or the commit can't be found (creating the worktree then fails too).
+/// Blocking.
+pub fn read_at_commit(repo_path: &Path, base: &str) -> std::io::Result<Option<RepoHooks>> {
+    let Ok(repo) = git2::Repository::open(repo_path) else { return Ok(None) };
+    let Some(tree) = base_commit(&repo, base).and_then(|c| c.tree().ok()) else { return Ok(None) };
+    let scratch = tempfile::tempdir()?;
+    let out = scratch.path();
+    write_file_at(&repo, &tree, ".mcp.json", out);
+    write_file_at(&repo, &tree, ".claude/settings.json", out);
+    let mut files = 0;
+    for (name, is_dir) in folder_at(&repo, &tree, ".claude/skills", true).into_iter().take(MAX_SKILL_FILES) {
+        if is_dir {
+            files += 1;
+            let _ = std::fs::create_dir_all(out.join(".claude/skills").join(&name));
+            write_file_at(&repo, &tree, &format!(".claude/skills/{name}/SKILL.md"), out);
+        }
+    }
+    // As `skill_texts` walks them: symlinked folders are not followed.
+    fn commands<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, dir: &str, depth: usize, out: &Path, files: &mut usize) {
+        for (name, is_dir) in folder_at(repo, tree, dir, false) {
+            if *files >= MAX_SKILL_FILES {
+                return;
+            }
+            if is_dir {
+                if depth < MAX_COMMAND_DEPTH {
+                    commands(repo, tree, &format!("{dir}/{name}"), depth + 1, out, files);
+                }
+            } else if name.strip_suffix(".md").is_some_and(|s| !s.is_empty()) {
+                *files += 1;
+                write_file_at(repo, tree, &format!("{dir}/{name}"), out);
+            }
+        }
+    }
+    commands(&repo, &tree, ".claude/commands", 0, out, &mut files);
+    for (name, is_dir) in folder_at(&repo, &tree, ".claude/agents", true).into_iter().take(MAX_SKILL_FILES) {
+        if !is_dir && name.ends_with(".md") {
+            write_file_at(&repo, &tree, &format!(".claude/agents/{name}"), out);
+        }
+    }
+    Ok(read(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +719,50 @@ mod tests {
         std::fs::write(claude.join("skills/deploy/SKILL.md"), big).unwrap();
         assert_eq!(read(wt).unwrap().skill_shells.len(), 2);
         assert!(read(wt).unwrap().wont_load.is_empty());
+    }
+
+    #[test]
+    fn reads_a_commit_as_a_new_worktree_off_it_would() {
+        fn git(dir: &Path, args: &[&str]) {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        assert_eq!(read_at_commit(repo, "").unwrap(), None, "HEAD runs nothing");
+        git(repo, &["checkout", "-q", "-b", "feat"]);
+        let claude = repo.join(".claude");
+        for dir in ["skills/deploy", "commands/db", "shared"] {
+            std::fs::create_dir_all(claude.join(dir)).unwrap();
+        }
+        std::fs::write(claude.join("shared/settings.json"), SETTINGS).unwrap();
+        std::os::unix::fs::symlink("shared/settings.json", claude.join("settings.json")).unwrap();
+        std::fs::write(repo.join(".mcp.json"), MCP).unwrap();
+        std::fs::write(claude.join("skills/deploy/SKILL.md"), "!`git log -1`").unwrap();
+        std::fs::write(claude.join("commands/db/reset.md"), "```!\ndropdb app\n```").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "hooks"]);
+        let checkout = read(repo).unwrap();
+        assert_eq!(checkout.hooks.len(), 4, "the symlinked settings are read");
+        assert_eq!(read_at_commit(repo, "feat").unwrap(), Some(checkout.clone()), "the commit reads as its checkout");
+
+        // Uncommitted edits aren't in the commit; the other branch has none.
+        std::fs::write(repo.join(".mcp.json"), MCP.replace("db-mcp", "db-local")).unwrap();
+        assert_ne!(read(repo).unwrap().hash, checkout.hash);
+        assert_eq!(read_at_commit(repo, "feat").unwrap().unwrap().hash, checkout.hash);
+        git(repo, &["stash", "-q"]);
+        git(repo, &["checkout", "-q", "-"]);
+        assert_eq!(read(repo), None);
+        assert_eq!(read_at_commit(repo, "feat").unwrap().unwrap().hash, checkout.hash, "read without a checkout");
+        assert_eq!(read_at_commit(repo, "missing").unwrap(), None);
     }
 
     #[test]

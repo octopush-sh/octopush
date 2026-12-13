@@ -80,7 +80,7 @@ function relay(agentModel: string) {
 
 describe("ReadinessCard · repo hooks (#1596)", () => {
   const unapproved = (projectId: string, projectName: string, changedSinceAck = false) => ({
-    projectId, projectName, hash: projectId.padEnd(64, "0"), acknowledged: false, changedSinceAck, wontLoad: [],
+    projectId, projectName, routineIds: [], hash: projectId.padEnd(64, "0"), acknowledged: false, changedSinceAck, wontLoad: [],
     hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [], skillShells: [],
   });
 

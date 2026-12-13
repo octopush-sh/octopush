@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { ipc, type UnapprovedRepoHooks } from "../lib/ipc";
 
-/** The projects whose repo hooks run something the user hasn't approved
- *  (#1596): those of `projectIds`, or every open project when null. Read
- *  again whenever `refresh` changes. `approve` is "Run with these". */
+/** The repo hooks that run something the user hasn't approved (#1596), one
+ *  per project and version: those of `projectIds` and their Routines, or of
+ *  every open project and Routine when null. Read again whenever `refresh`
+ *  changes. `approve` is "Run with these". */
 export function useUnapprovedRepoHooks(projectIds: string[] | null, refresh?: unknown) {
   const key = projectIds ? [...new Set(projectIds)].sort().join("\n") : null;
   const [list, setList] = useState<UnapprovedRepoHooks[]>([]);
@@ -19,7 +20,7 @@ export function useUnapprovedRepoHooks(projectIds: string[] | null, refresh?: un
   }, [key, refresh]);
   const approve = useCallback(async (u: UnapprovedRepoHooks) => {
     await ipc.acknowledgeRepoHooks(u.projectId, u.hash);
-    setList((l) => l.filter((x) => x.projectId !== u.projectId));
+    setList((l) => l.filter((x) => x.projectId !== u.projectId || x.hash !== u.hash));
   }, []);
   return { list, approve };
 }
