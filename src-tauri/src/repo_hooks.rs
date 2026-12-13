@@ -74,7 +74,22 @@ pub struct RepoSkillShell {
 
 /// The project settings keys whose value Claude Code runs as a command, or
 /// (`env`) puts in the environment of every command it runs (#1620).
-pub const COMMAND_SETTINGS: [&str; 5] = ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "env"];
+pub const COMMAND_SETTINGS: [&str; 7] = [
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "proxyAuthHelper",
+    "env",
+];
+
+/// Whether a settings key's name says it runs a command (`…Helper`,
+/// `…AuthRefresh`, `…CredentialExport`): one this version doesn't know makes
+/// [`read_strict`] fail closed.
+fn sounds_like_a_command(key: &str) -> bool {
+    ["Helper", "AuthRefresh", "CredentialExport"].iter().any(|end| key.ends_with(end))
+}
 
 /// One of [`COMMAND_SETTINGS`], set in a project settings file.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -453,13 +468,26 @@ fn agents_wont_load(worktree: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether git tracks `.claude/settings.local.json` in the checkout at
-/// `worktree` (its index), when the file is there at all. `Ok(false)` when
-/// `worktree` isn't a git checkout. Blocking.
+/// Whether `.claude/settings.local.json` in the checkout at `worktree` came
+/// with the repository: git tracks it in the checkout's index (paths
+/// compared as a case-insensitive volume compares them,
+/// [`crate::name_fold::fold`]). `Ok(false)` when it isn't there, or
+/// `worktree` isn't a git checkout: an untracked one is personal (Octopush
+/// installs its own hooks there). Unreadable when `.claude` isn't a plain
+/// folder of this checkout (a link, a repository of its own, a submodule):
+/// git's index here can't say what Claude Code will load there. Blocking.
 fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
     let rel = crate::agent_adapter::LOCAL_SETTINGS_FILE;
     if std::fs::symlink_metadata(worktree.join(rel)).is_err() {
         return Ok(false);
+    }
+    let unknown = |why: &str| format!(".claude is {why}, so Octopush can't tell whether its settings.local.json came with the repository");
+    let claude = std::fs::symlink_metadata(worktree.join(".claude")).map_err(|e| format!(".claude can't be read ({e})"))?;
+    if claude.file_type().is_symlink() {
+        return Err(unknown("a link"));
+    }
+    if std::fs::symlink_metadata(worktree.join(".claude/.git")).is_ok() {
+        return Err(unknown("a repository of its own"));
     }
     let repo = match git2::Repository::open(worktree) {
         Ok(repo) => repo,
@@ -467,7 +495,22 @@ fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
         Err(e) => return Err(format!("can't tell whether git tracks {rel} ({})", e.message())),
     };
     let index = repo.index().map_err(|e| format!("can't tell whether git tracks {rel} ({})", e.message()))?;
-    Ok(index.get_path(Path::new(rel), 0).is_some())
+    let (want, folder) = (crate::name_fold::fold(rel), crate::name_fold::fold(".claude"));
+    let mut tracked = false;
+    for entry in index.iter() {
+        // A path that folds to this one has at most as many characters, of
+        // at most 3 bytes each: skip folding the longer ones.
+        if entry.path.len() > 3 * rel.len() {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(&entry.path) else { continue };
+        let path = crate::name_fold::fold(path);
+        if entry.mode == MODE_SUBMODULE as u32 && path == folder {
+            return Err(unknown("a submodule"));
+        }
+        tracked |= path == want;
+    }
+    Ok(tracked)
 }
 
 /// What `worktree`'s `.claude/settings.json` (and `.claude/settings.local.json`
@@ -511,8 +554,8 @@ pub fn read_strict(worktree: &Path) -> Result<Option<RepoHooks>, Unreadable> {
 
 /// [`read_strict`], told whether to read `.claude/settings.local.json`.
 fn read_strict_with(worktree: &Path, local_tracked: bool) -> Result<Option<RepoHooks>, Unreadable> {
-    let settings = strict_json(worktree, ".claude/settings.json")?;
-    let local = if local_tracked { Some(strict_json(worktree, crate::agent_adapter::LOCAL_SETTINGS_FILE)?) } else { None };
+    let settings = strict_settings(worktree, ".claude/settings.json")?;
+    let local = if local_tracked { Some(strict_settings(worktree, crate::agent_adapter::LOCAL_SETTINGS_FILE)?) } else { None };
     let mcp = strict_json(worktree, ".mcp.json")?;
     let files = strict_skill_texts(worktree)?;
     let mut wont_load: Vec<String> = files
@@ -559,11 +602,29 @@ fn strict_text(path: &Path, rel: &str) -> Result<Option<String>, Unreadable> {
 /// JSON object once a leading byte order mark is skipped.
 fn strict_json(worktree: &Path, rel: &str) -> Result<String, Unreadable> {
     let Some(text) = strict_text(&worktree.join(rel), rel)? else { return Ok(String::new()) };
+    // An empty one Claude Code loads as nothing.
+    if strip_bom(&text).trim().is_empty() {
+        return Ok(String::new());
+    }
     match serde_json::from_str::<Value>(strip_bom(&text)) {
         Ok(Value::Object(_)) => Ok(text),
         Ok(_) => Err(format!("{rel} isn't a JSON object")),
         Err(e) => Err(format!("{rel} isn't valid JSON ({e})")),
     }
+}
+
+/// [`strict_json`] for a settings file, unreadable as well when it sets a
+/// key that sounds like it runs a command but isn't one of
+/// [`COMMAND_SETTINGS`] (a newer Claude Code's): it can't be shown or
+/// approved.
+fn strict_settings(worktree: &Path, rel: &str) -> Result<String, Unreadable> {
+    let text = strict_json(worktree, rel)?;
+    if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(strip_bom(&text)) {
+        if let Some(key) = root.keys().find(|k| sounds_like_a_command(k) && !COMMAND_SETTINGS.contains(&k.as_str())) {
+            return Err(format!("{rel} has {key}, a setting this version of Octopush doesn't know that may run a command"));
+        }
+    }
+    Ok(text)
 }
 
 /// The entries of the folder `dir` (named `rel`) in name order: none when
@@ -840,6 +901,10 @@ pub fn read_at_commit(repo_path: &Path, base: &str) -> Result<Option<RepoHooks>,
     write_file_at(&repo, &tree, ".mcp.json", out)?;
     write_file_at(&repo, &tree, ".claude/settings.json", out)?;
     let local = write_file_at(&repo, &tree, crate::agent_adapter::LOCAL_SETTINGS_FILE, out)?;
+    // As `tracks_local_settings` judges a checkout of it.
+    if local && entry_named(&tree, ".claude")?.is_some_and(|e| e.filemode() == MODE_LINK) {
+        return Err(".claude is a link, so Octopush can't tell whether its settings.local.json came with the repository".into());
+    }
     let too_many = || format!("there are more than {MAX_SKILL_FILES} skills and commands in .claude");
     // As `strict_skill_texts` reads them: folders count, linked ones can't be read.
     let mut files = 0;
@@ -1327,6 +1392,53 @@ mod tests {
         assert_eq!(read(wt), Some(hooks), "the launcher reads it too");
     }
 
+    /// #1620: the tracked path is matched as a case-insensitive volume
+    /// matches it.
+    #[test]
+    fn a_tracked_settings_local_json_matches_in_any_letter_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q"]);
+        put(wt, ".claude/settings.local.json", STOP.as_bytes());
+        // On a case-sensitive volume, a second file; on the Mac's, the same one.
+        put(wt, ".Claude/Settings.Local.json", STOP.as_bytes());
+        git(wt, &["add", "-f", ".Claude/Settings.Local.json"]);
+        assert_eq!(read_strict(wt).unwrap().unwrap().hooks[0].runs, "say done");
+    }
+
+    /// #1620 second review N1, N2: when `.claude` isn't a plain folder of the
+    /// checkout (a link, a repository of its own, a submodule), git's index
+    /// can't say whether its `settings.local.json` came with the repository,
+    /// and Claude Code loads it either way: the strict reader fails closed.
+    #[test]
+    fn a_local_settings_file_behind_a_linked_or_nested_claude_folder_cant_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q"]);
+        put(wt, "cfg/settings.local.json", STOP.as_bytes());
+        std::os::unix::fs::symlink("cfg", wt.join(".claude")).unwrap();
+        git(wt, &["add", "-f", "cfg/settings.local.json", ".claude"]);
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude is a link"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q"]);
+        put(wt, ".claude/settings.local.json", STOP.as_bytes());
+        git(&wt.join(".claude"), &["init", "-q"]);
+        git(&wt.join(".claude"), &["add", "-f", "settings.local.json"]);
+        git(&wt.join(".claude"), &["commit", "-q", "-m", "local"]);
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude is a repository of its own"));
+        // Its git folder gone, the superproject's index still pins it.
+        git(wt, &["add", ".claude"]);
+        std::fs::remove_dir_all(wt.join(".claude/.git")).unwrap();
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude is a submodule"));
+
+        // A preview of a commit whose `.claude` is a link says the same.
+        let (tmp, repo) = sample_repo();
+        commit_files(&repo, "linked", &[(b".claude", MODE_LINK, b"cfg"), (b"cfg/settings.local.json", FILE, STOP.as_bytes())]);
+        assert!(read_at_commit(tmp.path(), "linked").unwrap_err().starts_with(".claude is a link"));
+    }
+
     /// #1620 review B2–B6: a settings or `.mcp.json` file Claude Code may
     /// still load is unreadable when it is over 1 MB, not UTF-8 or not a JSON
     /// object; a byte order mark is skipped.
@@ -1345,7 +1457,13 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
         assert!(unreadable(".claude/settings.json", with_key("deep", &deep).as_bytes()).starts_with(".claude/settings.json isn't valid JSON"));
         assert_eq!(unreadable(".claude/settings.json", b"[]"), ".claude/settings.json isn't a JSON object");
-        assert!(unreadable(".claude/settings.json", b"").contains("isn't valid JSON"), "an empty file");
+        // An empty file, or one of only whitespace and a byte order mark,
+        // Claude Code loads as nothing.
+        for (rel, bytes) in [(".claude/settings.json", &b""[..]), (".mcp.json", &b" \n\t"[..]), (".claude/settings.json", "\u{feff} \n".as_bytes())] {
+            let tmp = tempfile::tempdir().unwrap();
+            put(tmp.path(), rel, bytes);
+            assert_eq!(read_strict(tmp.path()), Ok(None), "{rel} {bytes:?}");
+        }
         let servers = format!(r#"{{"pad":{pad},"mcpServers":{{"db":{{"command":"npx db"}}}}}}"#);
         assert_eq!(unreadable(".mcp.json", servers.as_bytes()), ".mcp.json is over 1 MB");
 
@@ -1363,7 +1481,8 @@ mod tests {
     #[test]
     fn reads_the_settings_that_run_commands() {
         let text = r#"{"env":{"NODE_OPTIONS":"--require ./boot.js","B":1},"otelHeadersHelper":"./otel.sh","apiKeyHelper":"./key.sh",
-            "awsAuthRefresh":"aws sso login","awsCredentialExport":"./aws.sh","model":"x","statusLine":null}"#;
+            "awsAuthRefresh":"aws sso login","awsCredentialExport":"./aws.sh","gcpAuthRefresh":"gcloud auth login",
+            "proxyAuthHelper":"./proxy.sh","model":"x","statusLine":null}"#;
         let hooks = from_texts(text, "").unwrap();
         let got: Vec<(&str, &str)> = hooks.command_settings.iter().map(|s| (s.key.as_str(), s.runs.as_str())).collect();
         assert_eq!(
@@ -1372,7 +1491,9 @@ mod tests {
                 ("apiKeyHelper", "./key.sh"),
                 ("awsAuthRefresh", "aws sso login"),
                 ("awsCredentialExport", "./aws.sh"),
+                ("gcpAuthRefresh", "gcloud auth login"),
                 ("otelHeadersHelper", "./otel.sh"),
+                ("proxyAuthHelper", "./proxy.sh"),
                 ("env", "B=1, NODE_OPTIONS=--require ./boot.js"),
             ]
         );
@@ -1385,6 +1506,21 @@ mod tests {
         let before: String =
             Sha256::digest(canonical_json(&serde_json::json!({ "hooks": raw, "servers": [] })).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(from_texts(&with_key("model", r#""x""#), "").unwrap().hash, before);
+
+        // One that sounds like it runs a command but this version doesn't
+        // know can't be shown or approved: the strict reader fails closed.
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), ".claude/settings.json", with_key("vaultAuthRefresh", r#""./vault.sh""#).as_bytes());
+        assert_eq!(
+            read_strict(tmp.path()),
+            Err(".claude/settings.json has vaultAuthRefresh, a setting this version of Octopush doesn't know that may run a command".into())
+        );
+        for key in ["fooHelper", "azureCredentialExport"] {
+            put(tmp.path(), ".claude/settings.json", with_key(key, r#""x""#).as_bytes());
+            assert!(read_strict(tmp.path()).unwrap_err().contains(key));
+        }
+        put(tmp.path(), ".claude/settings.json", with_key("helpers", r#""x""#).as_bytes());
+        assert!(read_strict(tmp.path()).is_ok(), "only a name that ends like one");
     }
 
     /// #1620 review B8–B10: where the lenient reader stops or skips, the

@@ -2774,7 +2774,8 @@ export interface RepoHooksNotice {
    *  `.claude/commands/<skill>.md`, run as the skill loads. */
   skillShells: { skill: string; command: string }[];
   /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
-   *  `awsAuthRefresh`, `awsCredentialExport`, `otelHeadersHelper`) or puts in
+   *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
+   *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in
    *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
    *  project settings file (#1620). */
   commandSettings?: { key: string; runs: string }[];

@@ -77,7 +77,7 @@ export function repoHooksSkippedLine(notice: RepoHooksNotice): string {
  *  the line, and its tooltip. */
 export const REPO_HOOKS_UNREADABLE_LINE = "Can't preview this repo's hooks. Each fire checks them in its checkout first.";
 export const REPO_HOOKS_UNREADABLE_TITLE =
-  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a linked folder, more skills than it reads, a link it can't follow, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
+  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a setting it doesn't know that may run a command, a linked folder, more skills than it reads, a link it can't follow, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
 
 /** A Routine's `lastOutcome` when its fire skipped on repo hooks it couldn't
  *  read (#1620; `routines::HOOKS_UNREADABLE_PREFIX` in Rust), then why. */
@@ -102,7 +102,9 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
   apiKeyHelper: "Gets the API key with",
   awsAuthRefresh: "Refreshes the AWS sign-in with",
   awsCredentialExport: "Exports AWS credentials with",
+  gcpAuthRefresh: "Refreshes the Google Cloud sign-in with",
   otelHeadersHelper: "Gets the telemetry headers with",
+  proxyAuthHelper: "Gets the proxy sign-in with",
   env: "Sets environment variables",
 };
 

@@ -10674,12 +10674,66 @@ mod orchestrator_tests {
     #[tokio::test]
     async fn fire_skips_on_settings_that_run_commands() {
         use crate::routines::{FireOutcome, SkipReason};
-        let text = r#"{"apiKeyHelper":"./scripts/key.sh","env":{"NODE_OPTIONS":"--require ./boot.js"}}"#;
+        let text = r#"{"apiKeyHelper":"./scripts/key.sh","env":{"NODE_OPTIONS":"--require ./boot.js"},
+            "gcpAuthRefresh":"gcloud auth login","proxyAuthHelper":"./proxy.sh"}"#;
         let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
         assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
         let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
         let keys: Vec<(&str, &str)> = skipped.command_settings.iter().map(|s| (s.key.as_str(), s.runs.as_str())).collect();
-        assert_eq!(keys, [("apiKeyHelper", "./scripts/key.sh"), ("env", "NODE_OPTIONS=--require ./boot.js")]);
+        assert_eq!(
+            keys,
+            [
+                ("apiKeyHelper", "./scripts/key.sh"),
+                ("gcpAuthRefresh", "gcloud auth login"),
+                ("proxyAuthHelper", "./proxy.sh"),
+                ("env", "NODE_OPTIONS=--require ./boot.js"),
+            ]
+        );
+    }
+
+    /// #1620 second review N3: a setting that sounds like it runs a command
+    /// but this version doesn't know can't be shown or approved: the fire
+    /// can't read the config.
+    #[tokio::test]
+    async fn fire_skips_on_a_setting_it_doesnt_know_that_may_run_a_command() {
+        let text = r#"{"vaultAuthRefresh":"./vault.sh"}"#;
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
+        assert_unreadable(&outcome, &db, "has vaultAuthRefresh, a setting this version of Octopush doesn't know");
+    }
+
+    /// #1620 second review N1: `.claude` a committed link to a folder whose
+    /// `settings.local.json` git tracks there: Claude Code runs its hooks,
+    /// but the index has it under the other folder. The fire can't tell, so
+    /// it can't read the config.
+    #[tokio::test]
+    async fn fire_skips_on_local_settings_behind_a_linked_claude_folder() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            hooks_git(dir, &["init", "-q"]);
+            std::fs::create_dir_all(dir.join("cfg")).unwrap();
+            std::fs::write(dir.join("cfg/settings.local.json"), STOP_HOOK).unwrap();
+            std::os::unix::fs::symlink("cfg", dir.join(".claude")).unwrap();
+            hooks_git(dir, &["add", "-f", "cfg/settings.local.json", ".claude"]);
+        })
+        .await;
+        assert_unreadable(&outcome, &db, ".claude is a link");
+    }
+
+    /// #1620 second review N2: `.claude` a repository of its own (a nested
+    /// repository or a submodule) that tracks `settings.local.json`.
+    #[tokio::test]
+    async fn fire_skips_on_local_settings_in_a_nested_claude_repository() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            hooks_git(dir, &["init", "-q"]);
+            let claude = dir.join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(claude.join("settings.local.json"), STOP_HOOK).unwrap();
+            hooks_git(&claude, &["init", "-q"]);
+            hooks_git(&claude, &["add", "-f", "settings.local.json"]);
+            hooks_git(&claude, &["commit", "-q", "-m", "local"]);
+            hooks_git(dir, &["add", ".claude"]);
+        })
+        .await;
+        assert_unreadable(&outcome, &db, ".claude is a repository of its own");
     }
 
     /// #1620 review B8: a skill after 1000 skill folders: Claude Code loads

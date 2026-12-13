@@ -50,10 +50,18 @@ describe("command settings (#1620)", () => {
       repoHooksLine({ ...base, hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "a" }], commandSettings: [helper, env] }, false),
     ).toBe("This repo's own Claude Code config runs 1 hook and 1 helper command, and sets environment variables.");
     expect(repoHooksApprovedLine({ ...base, commandSettings: [env] })).toBe("Sets environment variables you approved");
-    expect(repoHooksItems({ ...base, commandSettings: [helper, env, { key: "awsAuthRefresh", runs: "aws sso login" }] })).toEqual([
+    expect(repoHooksItems({
+      ...base,
+      commandSettings: [
+        helper, env, { key: "awsAuthRefresh", runs: "aws sso login" }, { key: "gcpAuthRefresh", runs: "gcloud auth login" },
+        { key: "proxyAuthHelper", runs: "./proxy.sh" },
+      ],
+    })).toEqual([
       "Gets the API key with · ./scripts/key.sh",
       "Sets environment variables · NODE_OPTIONS=--require ./boot.js",
       "Refreshes the AWS sign-in with · aws sso login",
+      "Refreshes the Google Cloud sign-in with · gcloud auth login",
+      "Gets the proxy sign-in with · ./proxy.sh",
     ]);
   });
 
