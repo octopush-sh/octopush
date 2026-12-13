@@ -10453,29 +10453,41 @@ pub struct UnapprovedRepoHooks {
     pub notice: RepoHooksNotice,
 }
 
+/// The projects [`unapproved_repo_hooks`] reads, as `(id, name, path)`:
+/// those of `project_ids`, or, when `None`, every open project and then the
+/// project of every Routine (a Routine skips on them, #1620), each once.
+pub fn repo_hooks_projects(
+    db: &crate::db::Db,
+    project_ids: Option<Vec<String>>,
+) -> AppResult<Vec<(String, String, String)>> {
+    let (mut out, ids): (Vec<(String, String, String)>, Vec<String>) = match project_ids {
+        None => (
+            db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect(),
+            db.list_routines()?.into_iter().map(|r| r.project_id).collect(),
+        ),
+        Some(ids) => (Vec::new(), ids),
+    };
+    for id in ids {
+        if out.iter().any(|(known, _, _)| *known == id) {
+            continue;
+        }
+        if let Some(p) = db.get_project(&id)? {
+            out.push((p.id, p.name, p.path));
+        }
+    }
+    Ok(out)
+}
+
 /// Routines and Readiness (#1596): the projects whose checkout's repo hooks
 /// run something not approved: those of `project_ids`, or every open
-/// project when `None`. Read from each project's own path.
+/// project and every Routine's project when `None` (#1620). Read from each
+/// project's own path.
 #[tauri::command]
 pub async fn unapproved_repo_hooks(
     state: State<'_, AppState>,
     project_ids: Option<Vec<String>>,
 ) -> AppResult<Vec<UnapprovedRepoHooks>> {
-    let projects: Vec<(String, String, String)> = {
-        let db = state.db.lock();
-        match project_ids {
-            None => db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect(),
-            Some(ids) => {
-                let mut out = Vec::new();
-                for id in ids {
-                    if let Some(p) = db.get_project(&id)? {
-                        out.push((p.id, p.name, p.path));
-                    }
-                }
-                out
-            }
-        }
-    };
+    let projects = repo_hooks_projects(&state.db.lock(), project_ids)?;
     let read = tokio::task::spawn_blocking(move || {
         projects
             .into_iter()

@@ -30,6 +30,7 @@ import {
 import { useModelRetirements } from "../../hooks/useModelRetirements";
 import { useUnapprovedRepoHooks } from "../../hooks/useUnapprovedRepoHooks";
 import { RepoHooksNote } from "../RepoHooksNote";
+import { skippedOnRepoHooks } from "../../lib/repoHooks";
 import { launchablePipelines } from "../../lib/firstBuild";
 import {
   draftFromRoutine,
@@ -96,6 +97,8 @@ export function RoutinesPane() {
   const unapprovedHooks = useUnapprovedRepoHooks(routines.map((r) => r.projectId));
   const hooksByProject = new Map(unapprovedHooks.list.map((u) => [u.projectId, u]));
   const firstUnapproved = routines.find((r) => hooksByProject.has(r.projectId))?.id;
+  // Its fires skip while they stay unapproved (#1620): the row says so.
+  const firstSkipped = routines.find((r) => hooksByProject.has(r.projectId) && skippedOnRepoHooks(r.lastOutcome))?.id;
 
   const projectName = useMemo(() => {
     const m = new Map(recent.map((p) => [p.id, p.name]));
@@ -203,6 +206,8 @@ export function RoutinesPane() {
                           notice={hooksByProject.get(r.projectId)!}
                           onApprove={() => unapprovedHooks.approve(hooksByProject.get(r.projectId)!)}
                           tour={r.id === firstUnapproved ? tourId("routines-repo-hooks") : undefined}
+                          skipped={skippedOnRepoHooks(r.lastOutcome)}
+                          skipTour={r.id === firstSkipped ? tourId("routines-skip-hooks-changed") : undefined}
                         />
                       )}
                     </div>

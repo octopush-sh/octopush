@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ModelRetirement, PipelineWithStages, Routine } from "../../lib/ipc";
 
 const retirementsMock = vi.hoisted(() => ({ value: [] as ModelRetirement[] }));
@@ -78,6 +78,39 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     render(<RoutinesPane />);
     const line = screen.getByText("This repo's hooks changed since you approved them.");
     expect(line).toHaveClass("text-octo-warning");
+  });
+
+  it("says a fire skipped on changed hooks, with Run with these (#1620)", async () => {
+    setPlan(["routines.scheduled"]);
+    const changed = {
+      projectId: "pa", projectName: "alpha", hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    };
+    hooksMock.list = [changed];
+    const skipped = { ...routine("Nightly", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks changed since approved" };
+    useRoutinesStore.setState({ routines: [routine("Weekly", "pa"), skipped] });
+    render(<RoutinesPane />);
+    const line = screen.getByText("Skipped: this repo's hooks changed since you approved them.");
+    expect(line).toHaveClass("text-octo-warning");
+    expect(line).toHaveAttribute("data-tour", "routines-skip-hooks-changed");
+    // The row that hasn't fired since only warns.
+    expect(screen.getByText("This repo's hooks changed since you approved them.")).not.toHaveAttribute("data-tour");
+    const note = line.closest("[data-testid='repo-hooks-note']") as HTMLElement;
+    await act(async () => fireEvent.click(within(note).getByRole("button", { name: "Run with these" })));
+    expect(hooksMock.approve).toHaveBeenCalledWith(changed);
+  });
+
+  it("says a fire skipped on hooks nobody approved yet", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [], skillShells: [],
+    }];
+    useRoutinesStore.setState({
+      routines: [{ ...routine("Nightly", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks not approved" }],
+    });
+    render(<RoutinesPane />);
+    expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toHaveClass("text-octo-warning");
   });
 });
 

@@ -41,6 +41,22 @@ export function repoHooksApprovedLine(notice: RepoHooksNotice): string {
 }
 
 export const REPO_HOOKS_CHANGED_LINE = "This repo's hooks changed since you approved them.";
+
+/** A Routine's `lastOutcome` when its fire skipped on repo hooks nobody
+ *  approved (#1620; `routines::HOOKS_CHANGED_LABEL` and
+ *  `HOOKS_NOT_APPROVED_LABEL` in Rust). */
+const HOOKS_SKIP_OUTCOMES = ["repo hooks changed since approved", "repo hooks not approved"];
+
+export function skippedOnRepoHooks(lastOutcome: string | null | undefined): boolean {
+  return !!lastOutcome && HOOKS_SKIP_OUTCOMES.includes(lastOutcome);
+}
+
+/** The line of a Routine whose last fire skipped on them: why, by approval. */
+export function repoHooksSkippedLine(notice: RepoHooksNotice): string {
+  return repoHooksApproval(notice) === "changed"
+    ? "Skipped: this repo's hooks changed since you approved them."
+    : "Skipped: this repo's hooks aren't approved yet.";
+}
 export const RUN_WITH_THESE = "Run with these";
 export const RUN_WITH_THESE_TITLE =
   "Approve this version of the repo's hooks and MCP servers for this project. If they change, Octopush asks again.";

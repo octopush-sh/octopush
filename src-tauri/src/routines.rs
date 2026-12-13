@@ -74,7 +74,17 @@ pub enum SkipReason {
     /// sign-in, and Readiness's sign-in check hasn't passed since (#1501): the
     /// fire would stop at once, so no worktree, setup, run or tokens.
     SignInExpired,
+    /// The crew runs Claude Code and the checkout's repo hooks, MCP servers
+    /// or skill shell commands run something not approved for this version
+    /// (#1620): nobody saw them, so nothing starts. `approved_before` when
+    /// the project approved another version (they changed since).
+    HooksChanged { approved_before: bool },
 }
+
+/// `last_outcome` of a fire skipped on repo hooks (`SkipReason::HooksChanged`);
+/// the Routines row matches them (`src/lib/repoHooks.ts`).
+pub const HOOKS_CHANGED_LABEL: &str = "repo hooks changed since approved";
+pub const HOOKS_NOT_APPROVED_LABEL: &str = "repo hooks not approved";
 
 impl SkipReason {
     /// A short human string for `last_outcome` and the run-now toast.
@@ -91,6 +101,8 @@ impl SkipReason {
                 crate::orchestrator::plan_wait::clock_label(*resets_at, Utc::now().timestamp())
             ),
             SkipReason::SignInExpired => "Claude sign-in expired · run claude /login".to_string(),
+            SkipReason::HooksChanged { approved_before: true } => HOOKS_CHANGED_LABEL.to_string(),
+            SkipReason::HooksChanged { approved_before: false } => HOOKS_NOT_APPROVED_LABEL.to_string(),
         }
     }
 
@@ -106,6 +118,7 @@ impl SkipReason {
             SkipReason::SetupFailed(_) => "setup_failed",
             SkipReason::PlanLimit { .. } => "plan_limit",
             SkipReason::SignInExpired => "sign_in_expired",
+            SkipReason::HooksChanged { .. } => "hooks_changed",
         }
     }
 }
@@ -998,19 +1011,7 @@ impl Orchestrator {
     /// Code CLI stage and the stored Claude plan snapshot has a window
     /// `rejected` (not covered by extra usage) with a future reset: that reset.
     fn routine_plan_wall(&self, r: &RoutineRow) -> crate::error::AppResult<Option<i64>> {
-        let overrides = parse_stage_overrides(r.stage_overrides.as_deref());
-        let stages = self.db().lock().get_pipeline_stages(&r.pipeline_id)?;
-        let crew: Vec<(String, String)> = stages
-            .iter()
-            .map(|s| {
-                let model = overrides
-                    .iter()
-                    .find(|(p, _)| *p == s.position)
-                    .map(|(_, m)| m.clone())
-                    .unwrap_or_else(|| s.agent_model.clone());
-                (s.substrate.clone(), model)
-            })
-            .collect();
+        let crew = self.routine_crew(r)?;
         let snapshots = crate::claude_plan::load(&self.db().lock())?;
         let now = Utc::now().timestamp();
         Ok(plan_wall(&crew, &fresh_plan_windows(&snapshots, now), now))
@@ -1025,9 +1026,20 @@ impl Orchestrator {
         if crate::claude_login::stopped(&self.db().lock())?.is_none() {
             return Ok(false);
         }
+        if !runs_claude_code(&self.routine_crew(r)?) {
+            return Ok(false);
+        }
+        let db = std::sync::Arc::clone(self.db());
+        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db)).await.unwrap_or(None);
+        Ok(ok != Some(true))
+    }
+
+    /// The routine's crew as `(substrate, model)` per stage, its own model
+    /// overrides applied.
+    fn routine_crew(&self, r: &RoutineRow) -> crate::error::AppResult<Vec<(String, String)>> {
         let overrides = parse_stage_overrides(r.stage_overrides.as_deref());
         let stages = self.db().lock().get_pipeline_stages(&r.pipeline_id)?;
-        let crew: Vec<(String, String)> = stages
+        Ok(stages
             .iter()
             .map(|s| {
                 let model = overrides
@@ -1037,13 +1049,32 @@ impl Orchestrator {
                     .unwrap_or_else(|| s.agent_model.clone());
                 (s.substrate.clone(), model)
             })
-            .collect();
-        if !runs_claude_code(&crew) {
-            return Ok(false);
+            .collect())
+    }
+
+    /// #1620: the skip for a routine whose crew runs Claude Code in
+    /// `checkout`, where the repo's committed hooks, MCP servers or skill
+    /// shell commands run something not approved for the routine's project
+    /// at this version. A Routine runs unattended, so nobody would see the
+    /// launcher's warning. `None` when they run nothing, or this version is
+    /// approved, or no stage runs Claude Code (only it loads them).
+    pub(crate) async fn routine_hooks_skip(
+        &self,
+        r: &RoutineRow,
+        checkout: &str,
+    ) -> crate::error::AppResult<Option<SkipReason>> {
+        if !runs_claude_code(&self.routine_crew(r)?) {
+            return Ok(None);
         }
-        let db = std::sync::Arc::clone(self.db());
-        let ok = tokio::task::spawn_blocking(move || crate::claude_login::recheck(&db)).await.unwrap_or(None);
-        Ok(ok != Some(true))
+        let path = checkout.to_string();
+        let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(Path::new(&path)))
+            .await
+            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?;
+        let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) else {
+            return Ok(None);
+        };
+        let ack = self.db().lock().repo_hooks_ack(&r.project_id, &hooks.hash)?;
+        Ok((!ack.acknowledged).then_some(SkipReason::HooksChanged { approved_before: ack.changed_since_ack }))
     }
 
     /// Fixed mode: resolve + guard the chosen workspace FIRST (so a deleted
@@ -1055,6 +1086,21 @@ impl Orchestrator {
             FixedResolve::Ready { id, worktree } => (id, worktree),
             FixedResolve::Skip(reason) => return Ok(FireOutcome::Skipped(reason)),
         };
+
+        // Repo hooks nobody approved (#1620): checked in the worktree the crew
+        // runs in (the project's own checkout when it has none).
+        let checkout = match &worktree {
+            Some(path) => path.clone(),
+            None => {
+                let project = self.db().lock().get_project_by_id(&r.project_id)?;
+                project.map(|p| p.2).unwrap_or_default()
+            }
+        };
+        if !checkout.is_empty() {
+            if let Some(skip) = self.routine_hooks_skip(r, &checkout).await? {
+                return Ok(FireOutcome::Skipped(skip));
+            }
+        }
 
         // Condition gate — cwd = the resolved worktree (a healthy dir; the
         // resolver already skipped a deleted/off-disk one). A workspace with no
@@ -1099,6 +1145,12 @@ impl Orchestrator {
             .get_project_by_id(&r.project_id)?
             .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
             .2;
+
+        // Repo hooks nobody approved (#1620), read in the project's checkout
+        // before any condition, worktree or setup (a skip creates none).
+        if let Some(skip) = self.routine_hooks_skip(r, &project_path).await? {
+            return Ok(FireOutcome::Skipped(skip));
+        }
 
         // Condition gate — cwd = the project root (the fresh worktree doesn't
         // exist yet). `fire_condition` is already trimmed/None (DB-normalized).

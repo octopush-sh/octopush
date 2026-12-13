@@ -1,6 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { repoHooksApprovedLine, repoHooksApproval, repoHooksItems, repoHooksLine } from "./repoHooks";
+import {
+  repoHooksApprovedLine, repoHooksApproval, repoHooksItems, repoHooksLine, repoHooksSkippedLine, skippedOnRepoHooks,
+} from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
+
+describe("a Routine skipped on repo hooks (#1620)", () => {
+  it("matches only the two skip outcomes the scheduler records", () => {
+    expect(skippedOnRepoHooks("repo hooks changed since approved")).toBe(true);
+    expect(skippedOnRepoHooks("repo hooks not approved")).toBe(true);
+    expect(skippedOnRepoHooks("dispatched")).toBe(false);
+    expect(skippedOnRepoHooks(null)).toBe(false);
+  });
+
+  it("says why by approval", () => {
+    const base = { hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "x" }], servers: [], skillShells: [], hash: "h", wontLoad: [] };
+    expect(repoHooksSkippedLine({ ...base, acknowledged: false, changedSinceAck: true } as RepoHooksNotice))
+      .toBe("Skipped: this repo's hooks changed since you approved them.");
+    expect(repoHooksSkippedLine({ ...base, acknowledged: false, changedSinceAck: false } as RepoHooksNotice))
+      .toBe("Skipped: this repo's hooks aren't approved yet.");
+  });
+});
 
 const notice = (
   hooks: RepoHooksNotice["hooks"],
