@@ -9,12 +9,14 @@ const historySyncPushAll = vi.fn();
 const historySyncPull = vi.fn();
 const librarySyncPushAll = vi.fn();
 const librarySyncPull = vi.fn();
+const getSyncSummary = vi.fn();
 vi.mock("./ipc", () => ({
   ipc: {
     historySyncPushAll: () => historySyncPushAll(),
     historySyncPull: () => historySyncPull(),
     librarySyncPushAll: () => librarySyncPushAll(),
     librarySyncPull: () => librarySyncPull(),
+    getSyncSummary: () => getSyncSummary(),
   },
 }));
 vi.mock("../stores/pipelineStore", () => ({
@@ -29,7 +31,9 @@ const { useSyncPrefsStore } = await import("../stores/syncPrefsStore");
 
 beforeEach(() => {
   pushToast.mockReset();
-  for (const m of [historySyncPushAll, historySyncPull, librarySyncPushAll, librarySyncPull]) m.mockReset();
+  for (const m of [historySyncPushAll, historySyncPull, librarySyncPushAll, librarySyncPull, getSyncSummary])
+    m.mockReset();
+  useSyncPrefsStore.getState().closeSummary();
   historySyncPull.mockResolvedValue([]);
   librarySyncPull.mockResolvedValue(0);
   useSyncPrefsStore.setState({ historySync: true, librarySync: true });
@@ -94,5 +98,20 @@ describe("runSyncBackfill", () => {
     historySyncPushAll.mockResolvedValue(0);
     await runSyncBackfill("history");
     expect(historySyncPushAll).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads what the account holds again after a sync, only while Account › Sync is open (#1633)", async () => {
+    historySyncPushAll.mockResolvedValue(1);
+    await runSyncBackfill("history");
+    await vi.waitFor(() => expect(historySyncPull).toHaveBeenCalled());
+    expect(getSyncSummary).not.toHaveBeenCalled(); // closed: nothing is read
+
+    const held = { runs: { count: 1, details: 1, lastUpdatedAt: null }, library: { count: 0, lastUpdatedAt: null } };
+    getSyncSummary.mockResolvedValue(held);
+    await useSyncPrefsStore.getState().openSummary();
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+    await runSyncBackfill("history", { announce: true });
+    await vi.waitFor(() => expect(getSyncSummary).toHaveBeenCalledTimes(2));
+    expect(useSyncPrefsStore.getState().summary).toEqual(held);
   });
 });

@@ -759,6 +759,7 @@ import type {
   SyncPrefs,
   SyncKind,
   SyncStatus,
+  SyncSummary,
   Budget,
   BudgetPeriod,
   BudgetScope,
@@ -2238,6 +2239,10 @@ export const ipc = {
   /** The last push attempt per sync kind, for the line under each toggle.
    *  Local read. */
   getSyncStatus: () => invoke<SyncStatus>("get_sync_status"),
+  /** What Octopush's sync service holds for the signed-in account (#1633),
+   *  Free accounts too. One read, no upload; null when signed out (no
+   *  request), on an older service or on any error. */
+  getSyncSummary: () => invoke<SyncSummary | null>("get_sync_summary"),
   /** Turn one cloud sync on/off; returns the new pair. Turning on is Pro-gated
    *  (throws `UpgradeRequired` for Free). Off never deletes server data. */
   setSyncPref: (kind: SyncKind, enabled: boolean) =>

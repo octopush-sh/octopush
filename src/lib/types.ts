@@ -948,6 +948,26 @@ export interface SyncStatus {
   historyRunCap?: number | null;
 }
 
+/** What Octopush's sync service holds for the signed-in account
+ *  (`get_sync_summary`, #1633): counts and times only. */
+export interface SyncSummary {
+  runs: {
+    /** Runs held. */
+    count: number;
+    /** Of those, runs whose journals, artifacts and diffs are held. */
+    details: number;
+    /** The newest held run's own creation time, never a push time; null
+     *  when no run is held. */
+    lastUpdatedAt: string | null;
+  };
+  library: {
+    /** Custom pipelines and roles held (deletions not counted). */
+    count: number;
+    /** When the service last received an item, a deletion included. */
+    lastUpdatedAt: string | null;
+  };
+}
+
 export interface AppSettings {
   providerKeys: Record<string, string>;
   providerBaseUrls: Record<string, string>;

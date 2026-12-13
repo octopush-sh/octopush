@@ -16,9 +16,11 @@ import {
   syncRefusedLine,
   syncRefusedTitle,
   syncRunCapLine,
+  syncSummaryLine,
+  type LineSegment,
 } from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
-import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind } from "../../lib/types";
+import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "../../lib/types";
 import { ExternalLink } from "lucide-react";
 import { Button, buttonClass } from "../controls/Button";
 import { Chip } from "../controls/Chip";
@@ -65,6 +67,19 @@ export function syncRowState({
   };
 }
 
+/** A sentence's runs, its data in mono (`LineSegment.data`). */
+function sentenceWithData(segments: LineSegment[]) {
+  return segments.map((s, i) =>
+    s.data ? (
+      <span key={i} className="font-mono text-[11px]">
+        {s.text}
+      </span>
+    ) : (
+      <Fragment key={i}>{s.text}</Fragment>
+    ),
+  );
+}
+
 /** The last-attempt line under one enabled Sync toggle. Nothing when off.
  *  The sent line is data, muted mono; the failed one is an amber sentence,
  *  sans, with its time and HTTP status in mono (#1638). */
@@ -93,17 +108,25 @@ export function SyncStatusNote({
           : tourId("settings-account-sync-library-status")
       }
     >
-      {line.segments
-        ? line.segments.map((s, i) =>
-            s.data ? (
-              <span key={i} className="font-mono text-[11px]">
-                {s.text}
-              </span>
-            ) : (
-              <Fragment key={i}>{s.text}</Fragment>
-            ),
-          )
-        : line.text}
+      {line.segments ? sentenceWithData(line.segments) : line.text}
+    </p>
+  );
+}
+
+/** What Octopush's servers hold for the account (#1633), under the Sync
+ *  note: a muted sentence, sans 12px, with its numbers and date in mono.
+ *  Nothing until the read answers, and nothing when it fails. */
+export function SyncSummaryNote({ summary }: { summary: SyncSummary | null }) {
+  const line = syncSummaryLine(summary);
+  if (!line?.segments) return null;
+  return (
+    <p
+      key={line.text}
+      className="octo-fade-in mt-1 font-sans text-[12px] leading-[1.5] text-octo-mute"
+      data-testid="sync-summary"
+      data-tour="settings-account-sync-summary"
+    >
+      {sentenceWithData(line.segments)}
     </p>
   );
 }
@@ -201,6 +224,9 @@ export function AccountPane() {
   const setSyncPref = useSyncPrefsStore((s) => s.setPref);
   const syncStatus = useSyncPrefsStore((s) => s.status);
   const loadSyncStatus = useSyncPrefsStore((s) => s.loadStatus);
+  const syncSummary = useSyncPrefsStore((s) => s.summary);
+  const openSyncSummary = useSyncPrefsStore((s) => s.openSummary);
+  const closeSyncSummary = useSyncPrefsStore((s) => s.closeSummary);
   const historyRow = syncRowState({
     signedIn: status.signedIn,
     entitled: hasFeature("history.sync"),
@@ -221,6 +247,15 @@ export function AccountPane() {
   useEffect(() => {
     void loadSyncStatus();
   }, [loadSyncStatus, status.signedIn, historySync, librarySync]);
+
+  // What the account holds (#1633): read once when the pane opens signed in,
+  // again after a sync (`runSyncBackfill`), never polled. Closing the pane or
+  // signing out forgets it.
+  useEffect(() => {
+    if (!status.signedIn) return;
+    void openSyncSummary();
+    return () => closeSyncSummary();
+  }, [status.signedIn, openSyncSummary, closeSyncSummary]);
 
   // On opening the pane while signed in, re-fetch identity (to pick up a plan
   // change after a just-completed checkout) and reload the entitlement.
@@ -324,7 +359,16 @@ export function AccountPane() {
                 </button>
               </div>
             </SettingsCard>
-            {error && <p className="mt-2 font-mono text-[11.5px] text-octo-rouge">{error}</p>}
+            {error && (
+              // A sentence, so sans, like the sync error below (#1642).
+              <p
+                key={error}
+                className="octo-fade-in mt-2 font-sans text-[12px] leading-[1.5] text-octo-rouge"
+                data-testid="account-error"
+              >
+                {error}
+              </p>
+            )}
           </section>
         )}
 
@@ -368,6 +412,7 @@ export function AccountPane() {
           <p className="mt-2 text-[12px] leading-[1.5] text-octo-mute" data-testid="sync-note">
             {SYNC_COPY.note}
           </p>
+          {status.signedIn && <SyncSummaryNote summary={syncSummary} />}
           {syncError && (
             <p
               className="octo-fade-in mt-1.5 font-sans text-[12px] leading-[1.5] text-octo-rouge"

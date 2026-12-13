@@ -4,11 +4,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const getSyncPrefs = vi.fn();
 const setSyncPref = vi.fn();
 const getSyncStatus = vi.fn();
+const getSyncSummary = vi.fn();
 vi.mock("../lib/ipc", () => ({
   ipc: {
     getSyncPrefs: (...a: unknown[]) => getSyncPrefs(...a),
     setSyncPref: (...a: unknown[]) => setSyncPref(...a),
     getSyncStatus: (...a: unknown[]) => getSyncStatus(...a),
+    getSyncSummary: (...a: unknown[]) => getSyncSummary(...a),
   },
 }));
 
@@ -138,5 +140,69 @@ describe("syncPrefsStore", () => {
     release({ history: older, library: null });
     await first;
     expect(useSyncPrefsStore.getState().status.history).toEqual(newer);
+  });
+});
+
+describe("syncPrefsStore — what the account holds (#1633)", () => {
+  const held = (runs: number) => ({
+    runs: { count: runs, details: runs, lastUpdatedAt: "2026-12-12T09:15:00.000Z" },
+    library: { count: 2, lastUpdatedAt: null },
+  });
+
+  beforeEach(() => {
+    useSyncPrefsStore.getState().closeSummary();
+    getSyncSummary.mockReset();
+  });
+
+  it("reads it when the pane opens, and forgets it when it closes", async () => {
+    getSyncSummary.mockResolvedValue(held(3));
+    await useSyncPrefsStore.getState().openSummary();
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+    expect(useSyncPrefsStore.getState().summary).toEqual(held(3));
+    useSyncPrefsStore.getState().closeSummary();
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+  });
+
+  it("never reads while the pane is closed, so nothing polls", async () => {
+    await useSyncPrefsStore.getState().loadSummary();
+    expect(getSyncSummary).not.toHaveBeenCalled();
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+  });
+
+  it("reads again after a sync while open", async () => {
+    getSyncSummary.mockResolvedValueOnce(held(3)).mockResolvedValueOnce(held(4));
+    await useSyncPrefsStore.getState().openSummary();
+    await useSyncPrefsStore.getState().loadSummary();
+    expect(getSyncSummary).toHaveBeenCalledTimes(2);
+    expect(useSyncPrefsStore.getState().summary).toEqual(held(4));
+  });
+
+  it("an error or no answer (signed out, an older service) shows nothing", async () => {
+    getSyncSummary.mockResolvedValueOnce(held(3)).mockRejectedValueOnce(new Error("boom"));
+    await useSyncPrefsStore.getState().openSummary();
+    await useSyncPrefsStore.getState().loadSummary();
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+    getSyncSummary.mockResolvedValueOnce(null);
+    await useSyncPrefsStore.getState().loadSummary();
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+  });
+
+  it("an answer that lands after the pane closed, or behind a newer one, is dropped", async () => {
+    let release: (v: unknown) => void = () => {};
+    getSyncSummary.mockReturnValueOnce(new Promise((r) => (release = r)));
+    const first = useSyncPrefsStore.getState().openSummary();
+    useSyncPrefsStore.getState().closeSummary();
+    release(held(3));
+    await first;
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+
+    getSyncSummary
+      .mockReturnValueOnce(new Promise((r) => (release = r)))
+      .mockResolvedValueOnce(held(5));
+    const older = useSyncPrefsStore.getState().openSummary();
+    await useSyncPrefsStore.getState().loadSummary();
+    release(held(3));
+    await older;
+    expect(useSyncPrefsStore.getState().summary).toEqual(held(5));
   });
 });
