@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { ipc } from "../lib/ipc";
-import type { SyncKind, SyncPrefs, SyncStatus } from "../lib/types";
+import type { SyncKind, SyncPrefs, SyncStatus, SyncSummary } from "../lib/types";
 
 /** The signed-in user's cloud-sync opt-ins (Settings › Account › Sync). Both
  *  are **off by default** — including for existing users who never chose — and
@@ -32,6 +32,21 @@ interface SyncPrefsState extends SyncPrefs {
    *  recorded (the lines stay hidden). */
   status: SyncStatus;
   loadStatus: () => Promise<void>;
+  /** What Octopush's sync service holds for the account (#1633), read only
+   *  while Settings › Account › Sync is open, signed in, with run-history or
+   *  library sync on. Null until it answers, with both syncs off, when signed
+   *  out, on an older service or on any error: the pane then shows nothing. */
+  summary: SyncSummary | null;
+  /** The pane opened (or a sync was turned on), signed in: read the
+   *  summary. */
+  openSummary: () => Promise<void>;
+  /** The pane closed, the account signed out, or the last sync was turned
+   *  off: forget the summary, and drop any read still in flight. */
+  closeSummary: () => void;
+  /** Read it again while the pane is open (after a sync); a no-op while it
+   *  is closed, so nothing polls, and with both syncs off, so nothing is
+   *  sent (the published privacy policy). */
+  loadSummary: () => Promise<void>;
 }
 
 const NO_STATUS: SyncStatus = {
@@ -47,6 +62,14 @@ const NO_STATUS: SyncStatus = {
  *  a newer one. */
 let statusSeq = 0;
 
+/** Whether Account › Sync is open, signed in with a sync on: the only time
+ *  the summary is read. */
+let summaryOpen = false;
+
+/** Bumped by every summary read and by closing, so an answer never lands
+ *  over a newer one, after the pane closed, or after signing out. */
+let summarySeq = 0;
+
 const OFF: SyncPrefs = { historySync: false, librarySync: false };
 
 /** Bumped by every write, so a load that started before a write can never
@@ -60,6 +83,36 @@ export const useSyncPrefsStore = create<SyncPrefsState>((set, get) => ({
   error: null,
   justEnabled: {},
   status: NO_STATUS,
+  summary: null,
+
+  loadSummary: async () => {
+    if (!get().historySync && !get().librarySync) {
+      // Both off: nothing is sent, and nothing stays on screen.
+      get().closeSummary();
+      return;
+    }
+    if (!summaryOpen) return;
+    const seq = ++summarySeq;
+    let summary: SyncSummary | null;
+    try {
+      summary = (await ipc.getSyncSummary()) ?? null;
+    } catch {
+      summary = null; // shows nothing; the pane never waits on it
+    }
+    if (seq !== summarySeq) return;
+    set({ summary });
+  },
+
+  openSummary: async () => {
+    summaryOpen = true;
+    await get().loadSummary();
+  },
+
+  closeSummary: () => {
+    summaryOpen = false;
+    summarySeq++;
+    set({ summary: null });
+  },
 
   loadStatus: async () => {
     const seq = ++statusSeq;

@@ -33,6 +33,14 @@
 //! #1624): the pull says which runs' details the account holds
 //! (`has_detail`), and this Mac re-pushes only the missing ones among its
 //! 10 newest terminal runs.
+//!
+//! What the account holds is read by [`fetch_sync_summary`] (#1633), counts
+//! and times only, when Settings › Account › Sync opens and after a sync
+//! there. It is behind the toggles like every call here: with run-history and
+//! library sync both off it sends nothing, and either one on is enough. It
+//! keeps the opt-in gate but not the Pro one, since the service answers Free
+//! accounts too, so an account whose Pro lapsed with a sync still on can see
+//! what is stored. It sends nothing but the session token.
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -958,9 +966,35 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
 /// artifacts oldest-first. The story survives trimmed. A run with hundreds of
 /// stages can still be over budget after all three (its stage rows and errors
 /// alone); [`push_run_detail`] then keeps it on this Mac when it is over
-/// [`MAX_DETAIL_BYTES`].
-pub fn enforce_detail_budget(detail: &mut SyncRunDetail) {
-    trim_detail(detail, DETAIL_TOTAL_BUDGET);
+/// [`MAX_DETAIL_BYTES`]. Answers the detail with the size the trim measured,
+/// so the push doesn't measure it again (#1642).
+pub fn enforce_detail_budget(mut detail: SyncRunDetail) -> TrimmedDetail {
+    let bytes = trim_detail(&mut detail, DETAIL_TOTAL_BUDGET);
+    TrimmedDetail { detail, bytes }
+}
+
+/// A run detail past [`enforce_detail_budget`], the only way to make one,
+/// with its size as the trim measured it ([`detail_json_len`]). Read-only:
+/// nothing can change the detail without its size, so [`push_run_detail`]
+/// takes the size as given rather than measuring the detail a second time.
+#[derive(Clone, Debug)]
+pub struct TrimmedDetail {
+    detail: SyncRunDetail,
+    bytes: usize,
+}
+
+impl TrimmedDetail {
+    /// The detail's [`detail_json_len`], `usize::MAX` if it can't be written.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl std::ops::Deref for TrimmedDetail {
+    type Target = SyncRunDetail;
+    fn deref(&self) -> &SyncRunDetail {
+        &self.detail
+    }
 }
 
 /// [`enforce_detail_budget`] against `budget`; answers the trimmed detail's
@@ -1115,19 +1149,19 @@ pub fn read_history_push_answer(body: &str) -> HistoryPushAnswer {
 
 /// POST a run's detail blob. **Best-effort** — logs and returns on any error;
 /// the run (and its already-pushed metadata) are never affected. A detail
-/// still over [`MAX_DETAIL_BYTES`] (after [`enforce_detail_budget`], which
-/// every caller runs first) is not sent, since the service would refuse it:
-/// it is recorded as refused (`too_large`). A detail the service names in its
-/// answer's `refused` (octopush-api#47, #52) is recorded the same way. Both
-/// answer [`PushOutcome::Refused`] and record no attempt: nothing was
-/// stored. A detail refused `unknown_run` (its run isn't in the account yet)
-/// is listed too, but is transient: the heal sends it again once its run is
-/// stored ([`detail_refused_for_good`]).
-pub async fn push_run_detail(client: &reqwest::Client, detail: SyncRunDetail) -> PushOutcome {
+/// still over [`MAX_DETAIL_BYTES`] after [`enforce_detail_budget`] (the size
+/// is the one that trim measured, #1642) is not sent, since the service would
+/// refuse it: it is recorded as refused (`too_large`). A detail the service
+/// names in its answer's `refused` (octopush-api#47, #52) is recorded the same
+/// way. Both answer [`PushOutcome::Refused`] and record no attempt: nothing
+/// was stored. A detail refused `unknown_run` (its run isn't in the account
+/// yet) is listed too, but is transient: the heal sends it again once its run
+/// is stored ([`detail_refused_for_good`]).
+pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) -> PushOutcome {
     if !opted_in(SyncKind::History) {
         return PushOutcome::Disabled;
     }
-    let bytes = detail_json_len(&detail);
+    let TrimmedDetail { detail, bytes } = detail;
     if bytes > MAX_DETAIL_BYTES {
         tracing::warn!(
             "history sync: the detail of run {} is {bytes} bytes after trimming, over the sync service's {MAX_DETAIL_BYTES}; not sent",
@@ -1735,7 +1769,7 @@ pub trait LocalRunDetails {
     /// The detail of this Mac's terminal run `run_id`, built and trimmed as
     /// at terminal time ([`build_stage_detail`], [`enforce_detail_budget`]),
     /// or `None` when this Mac holds no terminal run with that id.
-    fn detail(&self, run_id: &str) -> Option<SyncRunDetail>;
+    fn detail(&self, run_id: &str) -> Option<TrimmedDetail>;
     /// The ids of this Mac's newest `n` terminal runs, newest first.
     fn newest_terminal(&self, n: usize) -> Vec<String>;
 }
@@ -2290,6 +2324,90 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
                     owner,
                 });
             }
+        }
+    }
+}
+
+// ─── What the account holds (Settings › Account › Sync, #1633) ───────────────
+
+/// What the sync service holds for the signed-in account (`GET
+/// /api/sync-summary`, octopush-api#55): counts and times, never a payload.
+/// Read from the service's snake_case, sent to the frontend in camelCase.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct SyncSummary {
+    #[serde(default)]
+    pub runs: SyncSummaryRuns,
+    #[serde(default)]
+    pub library: SyncSummaryLibrary,
+}
+
+/// The account's run history on the service.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct SyncSummaryRuns {
+    /// Runs held.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub count: u64,
+    /// Runs whose detail (journals, artifacts, diffs) is held.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub details: u64,
+    /// The newest held run's own `created_at`, as stored: when that run was
+    /// made, not when anything was pushed, so it is never "last synced".
+    /// `None` when no run is held (or none has a time).
+    #[serde(default)]
+    pub last_updated_at: Option<String>,
+}
+
+/// The account's custom pipelines and roles on the service.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct SyncSummaryLibrary {
+    /// Live items held; a deletion (tombstone) is not counted.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub count: u64,
+    /// When the service last received an item, a deletion included, so a
+    /// library of only deletions has a count of 0 and a time.
+    #[serde(default)]
+    pub last_updated_at: Option<String>,
+}
+
+/// How long the summary read may take: the pane shows nothing until it
+/// answers, so a stalled request must not hold the line open for good.
+const SYNC_SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// GET what the account holds ([`SyncSummary`]). **Best-effort**: `None`,
+/// which Settings shows as nothing, with run-history and library sync both
+/// off or when signed out (no request is made either way), on an older
+/// service without the route (404), on any other non-2xx (401, 503, …), a
+/// network error, a timeout, or an answer it can't read. Either opt-in is
+/// enough ([`opted_in`]); Pro is not required, since the service answers Free
+/// accounts too. The request sends nothing but the session token.
+pub async fn fetch_sync_summary(client: &reqwest::Client) -> Option<SyncSummary> {
+    // The published privacy policy: traffic to the sync service only once
+    // the user turned a sync on. Checked first, so the keychain isn't read.
+    if !opted_in(SyncKind::History) && !opted_in(SyncKind::Library) {
+        return None;
+    }
+    let token = access_token().await?; // signed out → no request
+    let url = format!("{}/api/sync-summary", api_base());
+    let resp = match client.get(&url).bearer_auth(token).timeout(SYNC_SUMMARY_TIMEOUT).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::debug!("sync summary: {}", crate::tls::describe_request_error(&e));
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        // 404: a service from before the route. Either way, nothing to show.
+        tracing::debug!("sync summary: HTTP {}", resp.status());
+        return None;
+    }
+    match resp.json::<SyncSummary>().await {
+        Ok(summary) => Some(summary),
+        Err(e) => {
+            tracing::debug!("sync summary: unreadable answer: {e}");
+            None
         }
     }
 }

@@ -3687,6 +3687,18 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> AppResult<crate::syn
     Ok(status)
 }
 
+/// What Octopush's sync service holds for the signed-in account (#1633): its
+/// runs, how many of them with details, the newest run's own time, and its
+/// custom pipelines and roles. Settings › Account › Sync reads it when it
+/// opens and after a sync, while run-history or library sync is on. `None`
+/// (the pane shows nothing) with both off or when signed out, with no request
+/// made, on an older service (404), or on any error. Not gated on Pro: an
+/// account whose Pro lapsed with a sync still on reads it too.
+#[tauri::command]
+pub async fn get_sync_summary() -> AppResult<Option<crate::sync::SyncSummary>> {
+    Ok(crate::sync::fetch_sync_summary(crate::chat_engine::shared_http_client()).await)
+}
+
 /// What `get_sync_status` answers of a record: a kind that is off answers
 /// none of its fields (its last attempt, what was refused, the run cap).
 pub(crate) fn sync_status_for(
@@ -3809,7 +3821,7 @@ pub(crate) async fn pull_history(
 struct DbRunDetails<'a>(&'a parking_lot::Mutex<crate::db::Db>);
 
 impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
-    fn detail(&self, run_id: &str) -> Option<crate::sync::SyncRunDetail> {
+    fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
         let run = self.0.lock().get_run(run_id).ok().flatten()?;
         if !matches!(run.status.as_str(), "completed" | "aborted") {
             return None; // only a terminal run is synced
@@ -3820,9 +3832,8 @@ impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
             let raw = self.0.lock().list_stage_log(&stage.id).unwrap_or_default();
             stages.push(crate::sync::build_stage_detail(stage, raw));
         }
-        let mut detail = crate::sync::SyncRunDetail { run_id: run.id, stages };
-        crate::sync::enforce_detail_budget(&mut detail);
-        Some(detail)
+        let detail = crate::sync::SyncRunDetail { run_id: run.id, stages };
+        Some(crate::sync::enforce_detail_budget(detail))
     }
 
     fn newest_terminal(&self, n: usize) -> Vec<String> {

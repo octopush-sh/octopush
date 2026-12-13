@@ -824,8 +824,8 @@ mod workspace_tests {
             .iter()
             .map(|st| crate::sync::build_stage_detail(st, db.list_stage_log(&st.id).unwrap_or_default()))
             .collect();
-        let mut detail = crate::sync::SyncRunDetail { run_id: run_id.clone(), stages: details };
-        crate::sync::enforce_detail_budget(&mut detail);
+        let detail = crate::sync::SyncRunDetail { run_id: run_id.clone(), stages: details };
+        let detail = crate::sync::enforce_detail_budget(detail);
 
         assert_eq!(detail.run_id, run_id);
         assert_eq!(detail.stages.len(), stages.len());
@@ -843,7 +843,7 @@ mod workspace_tests {
         assert!(diff.contains("DIFF-HEAD") && diff.contains("DIFF-TAIL"));
         assert!(diff.contains("truncated for sync"));
         // The whole blob serializes comfortably under the server's 1.5MB cap.
-        assert!(serde_json::to_string(&detail).unwrap().len() < 1_000_000);
+        assert!(serde_json::to_string(&*detail).unwrap().len() < 1_000_000);
     }
 
     #[test]
@@ -896,12 +896,13 @@ mod workspace_tests {
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
         let stages: Vec<_> = (0..16).map(|p| crate::sync::build_stage_detail(&mk(p), vec![])).collect();
-        let mut detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages };
+        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages };
         let before = serde_json::to_string(&detail).unwrap().len();
         assert!(before > 1_200_000, "fixture must exceed the budget, got {before}");
-        crate::sync::enforce_detail_budget(&mut detail);
-        let after = serde_json::to_string(&detail).unwrap().len();
+        let detail = crate::sync::enforce_detail_budget(detail);
+        let after = serde_json::to_string(&*detail).unwrap().len();
         assert!(after <= 1_200_000, "budget enforced, got {after}");
+        assert_eq!(detail.bytes(), after, "the size it carries is the trimmed detail's");
         // Degradation is oldest-first: the LAST stage keeps its diff longest.
         assert!(detail.stages[0].diff.is_none(), "oldest diff dropped first");
     }
@@ -22451,7 +22452,7 @@ mod sync_opt_in_tests {
         off_both();
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run()]).await, PushOutcome::Disabled);
-        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![] };
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![] });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let pulled = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
         assert!(pulled.contains("History sync is off"), "{pulled}");
@@ -22791,7 +22792,7 @@ mod sync_status_tests {
         test_net::set(Some(dead_base().await), Some(None));
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::SignedOut);
-        let detail = crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] };
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::SignedOut);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::SignedOut);
@@ -22804,7 +22805,7 @@ mod sync_status_tests {
         test_net::set(Some(serve(200).await), token());
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::Disabled);
-        let detail = crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] };
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::Disabled);
@@ -30175,10 +30176,16 @@ mod sync_contract_tests {
     #[derive(Clone, Debug)]
     struct Seen {
         line: String,
+        /// The request line and headers.
+        head: String,
         body: String,
     }
 
     impl Seen {
+        /// Whether it carried the test session token.
+        fn authed(&self) -> bool {
+            self.head.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-token"))
+        }
         fn path(&self) -> String {
             self.line.split_whitespace().nth(1).unwrap_or_default().to_string()
         }
@@ -30236,7 +30243,7 @@ mod sync_contract_tests {
                     let (code, answer) = {
                         let index = {
                             let mut log = log.lock().unwrap();
-                            log.push(Seen { line, body });
+                            log.push(Seen { line, head, body });
                             log.len() - 1
                         };
                         if let Some(hook) = on_request {
@@ -31899,8 +31906,7 @@ mod sync_contract_tests {
     }
 
     /// A detail of `stages` stages that hold only an error of `chars`
-    /// characters each, which `enforce_detail_budget` can't drop (few, large
-    /// stages: the budget re-measures the whole detail once per stage).
+    /// characters each, which `enforce_detail_budget` can't drop.
     fn detail_of_errors(id: &str, stages: usize, chars: usize) -> SyncRunDetail {
         let stage = |i: usize| SyncStageDetail {
             position: i as i64,
@@ -31924,9 +31930,9 @@ mod sync_contract_tests {
         let client = reqwest::Client::new();
         let id = fixture_id(1);
 
-        let mut big = detail_of_errors(&id, 40, 40_000);
-        crate::sync::enforce_detail_budget(&mut big);
+        let big = crate::sync::enforce_detail_budget(detail_of_errors(&id, 40, 40_000));
         assert!(detail_json_len(&big) > 1_500_000, "{}", detail_json_len(&big));
+        assert_eq!(big.bytes(), detail_json_len(&big), "the push reads the size the trim measured");
         assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Refused);
         assert!(requests(&seen).is_empty(), "never sent");
         let snap = status::snapshot();
@@ -31935,10 +31941,10 @@ mod sync_contract_tests {
 
         // Over the 1,200,000-byte budget but under the service's limit: sent,
         // and stored, so it leaves the list.
-        let mut fits = detail_of_errors(&id, 40, 32_000);
-        crate::sync::enforce_detail_budget(&mut fits);
+        let fits = crate::sync::enforce_detail_budget(detail_of_errors(&id, 40, 32_000));
         let len = detail_json_len(&fits);
         assert!(len > 1_200_000 && len <= 1_500_000, "{len}");
+        assert_eq!(fits.bytes(), len);
         assert_eq!(crate::sync::push_run_detail(&client, fits).await, PushOutcome::Sent);
         assert_eq!(requests(&seen).len(), 1);
         assert!(status::snapshot().history_detail_refused.is_empty());
@@ -31952,6 +31958,7 @@ mod sync_contract_tests {
         let mut detail: SyncRunDetail =
             serde_json::from_value(fixture_json("sync-run-detail.push.json")["data"].clone()).unwrap();
         detail.run_id = fixture_id(1); // the id the refusal fixture names
+        let detail = crate::sync::enforce_detail_budget(detail);
         let (base, _) = scripted(vec![
             (200, fixture("sync-run-detail.push.too-large.response.json")),
             (200, r#"{"ok":true,"refused":[]}"#.into()),
@@ -32051,8 +32058,10 @@ mod sync_contract_tests {
     struct LocalRuns(Vec<String>);
 
     impl crate::sync::LocalRunDetails for LocalRuns {
-        fn detail(&self, run_id: &str) -> Option<SyncRunDetail> {
-            self.0.iter().any(|id| id == run_id).then(|| SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+        fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
+            self.0.iter().any(|id| id == run_id).then(|| {
+                crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+            })
         }
         fn newest_terminal(&self, n: usize) -> Vec<String> {
             self.0.iter().take(n).cloned().collect()
@@ -32294,6 +32303,7 @@ mod sync_contract_tests {
         let mut detail: SyncRunDetail =
             serde_json::from_value(fixture_json("sync-run-detail.push.json")["data"].clone()).unwrap();
         detail.run_id = fixture_id(1);
+        let detail = crate::sync::enforce_detail_budget(detail);
         let (base, _) = scripted(vec![
             (200, fixture("sync-run-detail.push.too-large.response.json")),
             (200, fixture("sync-run-detail.push.unknown-run.response.json")),
@@ -32541,8 +32551,10 @@ mod sync_contract_tests {
             let detail = SyncRunDetail { run_id: run_id(1), stages };
             assert!(detail_json_len(&detail) > budget, "{case}");
             let size = assert_trims_as_before(&detail, budget, case);
-            let mut trimmed = detail.clone();
-            crate::sync::enforce_detail_budget(&mut trimmed);
+            let trimmed = crate::sync::enforce_detail_budget(detail.clone());
+            // The size the push reads instead of measuring again (#1642).
+            assert_eq!(trimmed.bytes(), size, "{case}");
+            assert_eq!(trimmed.bytes(), detail_json_len(&trimmed), "{case}");
             let k = kept(&trimmed);
             let (diffs, journals, artifacts) = (
                 k.iter().filter(|s| s.0).count(),
@@ -32564,17 +32576,20 @@ mod sync_contract_tests {
     }
 
     #[test]
-    fn an_800_stage_detail_trims_in_well_under_a_second() {
+    fn an_800_stage_detail_trims_in_well_under_three_seconds() {
         // The worst case: every diff, journal and artifact goes, and the
-        // stages' errors alone are still over the budget.
-        let mut detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
+        // stages' errors alone are still over the budget. It takes about
+        // 0.17 s in a debug build; 3 s leaves room for a loaded CI runner
+        // (#1642) and is still far under the old trim's 140 to 190 s.
+        let detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
         assert!(detail_json_len(&detail) > 3_500_000);
         let start = std::time::Instant::now();
-        crate::sync::enforce_detail_budget(&mut detail);
+        let detail = crate::sync::enforce_detail_budget(detail);
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
         assert!(kept(&detail).iter().all(|s| *s == (false, 0, false)));
         assert!(detail_json_len(&detail) > crate::sync::DETAIL_TOTAL_BUDGET);
+        assert_eq!(detail.bytes(), detail_json_len(&detail));
     }
 
     // ── The pull's heal gate, against this Mac's database (#1638) ───────
@@ -32658,6 +32673,118 @@ mod sync_contract_tests {
         let mirror = crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
         assert_eq!(mirror.len(), 13);
         assert_eq!(requests(&seen).len(), 3 + 10 + 1);
+    }
+
+    // ── What the account holds: GET /api/sync-summary (#1633) ────────────
+
+    #[tokio::test]
+    async fn the_sync_summary_reads_the_api_fixture() {
+        reset(true, false);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), token());
+        let summary = crate::sync::fetch_sync_summary(&reqwest::Client::new()).await.unwrap();
+        assert_eq!(
+            summary,
+            crate::sync::SyncSummary {
+                runs: crate::sync::SyncSummaryRuns {
+                    count: 1,
+                    details: 1,
+                    last_updated_at: Some("2026-11-01T12:00:00.123Z".into()),
+                },
+                library: crate::sync::SyncSummaryLibrary {
+                    count: 2,
+                    last_updated_at: Some("2026-11-01T13:00:00.500Z".into()),
+                },
+            }
+        );
+        let seen = requests(&seen);
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].line.starts_with("GET /api/sync-summary "), "{}", seen[0].line);
+        assert!(seen[0].authed(), "the session token is sent");
+        assert!(seen[0].body.is_empty(), "nothing is uploaded");
+        // To the frontend, in its casing.
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({
+                "runs": { "count": 1, "details": 1, "lastUpdatedAt": "2026-11-01T12:00:00.123Z" },
+                "library": { "count": 2, "lastUpdatedAt": "2026-11-01T13:00:00.500Z" },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_holding_nothing_reads_zero_and_no_time() {
+        reset(false, true);
+        let client = reqwest::Client::new();
+        // A library of only deletions: no item, but a time.
+        let empty = r#"{"runs":{"count":0,"details":0,"last_updated_at":null},
+                        "library":{"count":0,"last_updated_at":"2026-11-01T13:00:00.500Z"}}"#;
+        let (base, _) = scripted(vec![(200, empty.into()), (200, "{}".into())]).await;
+        test_net::set(Some(base), token());
+        let summary = crate::sync::fetch_sync_summary(&client).await.unwrap();
+        assert_eq!(summary.runs, crate::sync::SyncSummaryRuns::default());
+        assert_eq!(summary.library.count, 0);
+        assert_eq!(summary.library.last_updated_at.as_deref(), Some("2026-11-01T13:00:00.500Z"));
+        // Missing parts read as nothing held.
+        let summary = crate::sync::fetch_sync_summary(&client).await.unwrap();
+        assert_eq!(summary, crate::sync::SyncSummary::default());
+    }
+
+    #[tokio::test]
+    async fn the_sync_summary_is_none_on_404_503_or_any_error() {
+        reset(true, true);
+        let client = reqwest::Client::new();
+        let answers = [
+            (404, r#"{"error":"not found"}"#), // a service from before the route
+            (503, r#"{"error":"auth temporarily unavailable"}"#),
+            (401, r#"{"error":"unauthorized"}"#),
+            (500, r#"{"error":"sync failed"}"#),
+            (200, "not json"),
+            (200, r#"{"runs":{"count":"many"}}"#),
+        ];
+        for (code, body) in answers {
+            let (base, seen) = scripted(vec![(code, body.into())]).await;
+            test_net::set(Some(base), token());
+            assert_eq!(crate::sync::fetch_sync_summary(&client).await, None, "{code} {body}");
+            assert_eq!(requests(&seen).len(), 1, "{code}: one request, no retry");
+        }
+        // Nothing listening.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        test_net::set(Some(closed), token());
+        assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_sync_summary_is_read_only_with_a_sync_on() {
+        let client = reqwest::Client::new();
+        // Both off: no request (the published privacy policy: traffic to the
+        // sync service only once a sync is turned on).
+        reset(false, false);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+        assert!(requests(&seen).is_empty(), "both off: no request");
+        // Either one on is enough.
+        for (history, library) in [(true, false), (false, true)] {
+            reset(history, library);
+            let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+            test_net::set(Some(base), token());
+            let summary = crate::sync::fetch_sync_summary(&client).await;
+            assert_eq!(summary.map(|s| s.runs.count), Some(1), "history {history}, library {library}");
+            assert_eq!(requests(&seen).len(), 1, "history {history}, library {library}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_out_the_sync_summary_sends_no_request() {
+        reset(true, true);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), Some(None));
+        assert_eq!(crate::sync::fetch_sync_summary(&reqwest::Client::new()).await, None);
+        assert!(requests(&seen).is_empty());
     }
 }
 

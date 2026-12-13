@@ -619,9 +619,8 @@ impl Orchestrator {
                 let raw = db.lock().list_stage_log(&stage.id).unwrap_or_default();
                 details.push(crate::sync::build_stage_detail(stage, raw));
             }
-            let mut detail = crate::sync::SyncRunDetail { run_id: run_id_owned, stages: details };
-            crate::sync::enforce_detail_budget(&mut detail);
-            crate::sync::push_run_detail(&client, detail).await;
+            let detail = crate::sync::SyncRunDetail { run_id: run_id_owned, stages: details };
+            crate::sync::push_run_detail(&client, crate::sync::enforce_detail_budget(detail)).await;
         });
     }
 

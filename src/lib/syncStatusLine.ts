@@ -1,4 +1,4 @@
-import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind } from "./types";
+import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "./types";
 
 /** One run of a line's text. A `data` run (a time, an HTTP status) is set
  *  in mono inside a sans sentence. */
@@ -204,4 +204,75 @@ export function syncRefusedTitle(refused: HistoryRefusal[]): string {
         : `Run ${r.id}: ${refusalReason(r.reason)}`,
     )
     .join("\n");
+}
+
+/** The newest run's date on the summary line: local `Dec 12`, plus the year
+ *  when it isn't this year. A day is enough: it says how recent the history
+ *  is, not when anything was sent. */
+export function formatRunDate(at: Date, now: Date): string {
+  return at.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(at.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}
+
+/** A count as the summary reads it: a whole number of at least 0, or null. */
+const held = (n: unknown): number | null =>
+  typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+
+/** Joins neighbouring sentence runs, so only data stands apart. */
+function joinText(segments: LineSegment[]): LineSegment[] {
+  const out: LineSegment[] = [];
+  for (const s of segments) {
+    const last = out[out.length - 1];
+    if (last && !last.data && !s.data) last.text += s.text;
+    else out.push({ ...s });
+  }
+  return out;
+}
+
+/** The line under Settings › Account › Sync saying what Octopush's servers
+ *  hold for the account (#1633): "On Octopush's servers: 312 runs (290 with
+ *  details), 14 pipelines & roles · newest run Dec 12". A sentence, so sans,
+ *  with its numbers and date as data. The date is the newest run's own, never
+ *  "last synced": the service reports when that run was made, not when
+ *  anything was pushed, so it is left out when no run is held. `null` (show
+ *  nothing) without a summary, or with one whose counts can't be read. */
+export function syncSummaryLine(
+  summary: SyncSummary | null | undefined,
+  now: Date = new Date(),
+): SyncStatusLine | null {
+  if (!summary) return null;
+  const runs = held(summary.runs?.count);
+  const details = held(summary.runs?.details);
+  const items = held(summary.library?.count);
+  if (runs === null || details === null || items === null) return null;
+  const num = (n: number): LineSegment => ({ text: n.toLocaleString("en-US"), data: true });
+  const segments: LineSegment[] = [{ text: "On Octopush's servers: " }];
+  if (runs === 0 && items === 0) {
+    segments.push({ text: "nothing stored yet" });
+  } else {
+    if (runs === 0) {
+      segments.push({ text: "no runs" });
+    } else {
+      segments.push(num(runs), { text: runs === 1 ? " run" : " runs" });
+      if (details >= runs) {
+        segments.push({ text: runs === 1 ? " (with details)" : " (all with details)" });
+      } else if (details === 0) {
+        segments.push({ text: runs === 1 ? " (without details)" : " (none with details)" });
+      } else {
+        segments.push({ text: " (" }, num(details), { text: " with details)" });
+      }
+    }
+    segments.push({ text: ", " });
+    if (items === 0) segments.push({ text: "no pipelines or roles" });
+    else segments.push(num(items), { text: items === 1 ? " pipeline or role" : " pipelines & roles" });
+    const newest = runs > 0 && summary.runs.lastUpdatedAt ? new Date(summary.runs.lastUpdatedAt) : null;
+    if (newest && !Number.isNaN(newest.getTime())) {
+      segments.push({ text: " · newest run " }, { text: formatRunDate(newest, now), data: true });
+    }
+  }
+  const joined = joinText(segments);
+  return { text: joined.map((s) => s.text).join(""), tone: "mute", segments: joined };
 }
