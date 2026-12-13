@@ -340,6 +340,11 @@ export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise
   return call;
 }
 
+/** All the media of one run together may wait this long, so the drafts are never cut off. */
+export const MEDIA_BUDGET_MS = 8 * 60_000;
+/** Bluesky takes images up to about 976 KB; a larger picture goes there as text. */
+const CHANNEL_IMAGE_MAX = { bluesky: 976_000 };
+
 /**
  * Upload one post's media and wait until Buffer can attach it: an image is
  * ready at once; a video is transcoded first. Polls as Buffer asks (5 s,
@@ -399,33 +404,43 @@ export async function bufferChannels(call, orgId, pinned = {}) {
  * it is uploaded once and attached on every channel. When it can't be made or uploaded,
  * the drafts go out as text and the issue says which posts lack their media.
  */
-export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = async () => null, log = console.log, err = console.error } = {}) {
+export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = async () => null, mediaBudgetMs = MEDIA_BUDGET_MS, clock = Date.now, log = console.log, err = console.error } = {}) {
   const { ids, ambiguous, missing, org } = await bufferChannels(call, orgId, pinned);
   if (ambiguous.length) err(`buffer: several channels for ${ambiguous.join(", ")}: pin one with BUFFER_CHANNEL_<NAME>; skipped`);
   if (missing.length) err(`buffer: the pinned channel for ${missing.join(", ")} is not in the organization: skipped`);
   const skipped = CHANNELS.filter((ch) => !ids[ch] && posts.some((p) => p.texts[ch]));
   let created = 0, failed = 0, withMedia = 0;
   const mediaMissing = [];
+  const lacks = (id) => { if (!mediaMissing.includes(id)) mediaMissing.push(id); };
+  const uploaded = new Map();   // filename → asset id: a clip two posts share is uploaded once
+  const deadline = clock() + mediaBudgetMs;
+  const create = async (input) => {
+    try { return Boolean((await call(CREATE, { input }))?.createPost?.post?.id); } catch { return false; }
+  };
   for (const p of posts) {
     if (!CHANNELS.some((ch) => p.texts[ch] && ids[ch])) continue;
-    let asset = null;
-    const wants = p.media && p.media.kind !== "none";
-    if (wants) {
+    let m = null, asset = null;
+    if (p.media && p.media.kind !== "none") {
       try {
-        const m = await mediaOf(p);
+        const left = deadline - clock();
+        if (left < 5000) throw new Error("no time left for media");
+        m = await mediaOf(p);
         if (!m) throw new Error("no media");
-        asset = assetInput(m, await uploadMedia(call, org, m));
+        let id = uploaded.get(m.filename);
+        if (!id) { id = await uploadMedia(call, org, m, { budgetMs: Math.min(5 * 60_000, left) }); uploaded.set(m.filename, id); }
+        asset = assetInput(m, id);
         withMedia++;
-      } catch { mediaMissing.push(p.id); err(`${p.id}: its ${mediaLabel(p.media)} could not be made or uploaded; drafting the text alone`); }
+      } catch { lacks(p.id); err(`${p.id}: its ${mediaLabel(p.media)} could not be made or uploaded; drafting the text alone`); }
     }
     for (const ch of CHANNELS) {
       if (!p.texts[ch] || !ids[ch]) continue;
-      const input = { ...DRAFT_INPUT, channelId: ids[ch], text: p.texts[ch], ...(asset ? { assets: [asset] } : {}) };
-      try {
-        const r = (await call(CREATE, { input }))?.createPost;
-        if (r?.post?.id) { created++; log(`${p.id} ${ch}: draft saved`); }
-        else { failed++; err(`${p.id} ${ch}: Buffer refused the draft`); }
-      } catch { failed++; err(`${p.id} ${ch}: the request failed`); }
+      const base = { ...DRAFT_INPUT, channelId: ids[ch], text: p.texts[ch] };
+      const fits = asset && !(m.type === "image" && m.bytes.length > (CHANNEL_IMAGE_MAX[ch] ?? Infinity));
+      if (asset && !fits) { lacks(p.id); err(`${p.id} ${ch}: the picture is too large for ${ch}; drafting the text alone`); }
+      if (fits && await create({ ...base, assets: [asset] })) { created++; log(`${p.id} ${ch}: draft saved`); continue; }
+      if (fits) { lacks(p.id); err(`${p.id} ${ch}: Buffer refused the draft with its media; trying the text alone`); }
+      if (await create(base)) { created++; log(`${p.id} ${ch}: draft saved`); }
+      else { failed++; err(`${p.id} ${ch}: Buffer refused the draft`); }
     }
   }
   return { ok: true, created, failed, skipped, withMedia, mediaMissing };
@@ -526,7 +541,7 @@ export function makeMediaOf({ catalog, tag = null, dir = null, fetchImpl = fetch
     if (!res.ok || !/^image\/png\b/.test(res.headers.get("content-type") ?? "")) return null;
     const bytes = Buffer.from(await res.arrayBuffer());
     if (!bytes.length || bytes.length > MAX_UPLOAD.image) return null;
-    return { bytes, filename: `blog-${r.slug}.png`.slice(0, 68), type: "image", alt: "Cover image of the Octopush blog post" };
+    return { bytes, filename: `blog-${r.slug.slice(0, 59)}.png`, type: "image", alt: "Cover image of the Octopush blog post" };
   };
 }
 

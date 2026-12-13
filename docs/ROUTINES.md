@@ -717,15 +717,18 @@ every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
   [`owned-media.mjs`](../scripts/routines/owned-media.mjs)): `clip:<key>` (a released What's
   new changeset with steps), `change:<slug>` (release runs: one of that release's changesets with
   steps), `shot:<key>` (a `docs/screenshots/` file), `blog` (the cover image of the octopush.sh
-  blog post the text links to) or `none`. After the agent exits, and only if the checkout is
-  unchanged apart from `.agent-out/`, a step with no token records the clips with the What's new
-  recorder ([`scripts/clips`](../scripts/clips/README.md): the real frontend on mocked data,
-  headless Chromium, `--max-mb 8`) and turns them into H.264 MP4 for X. The agent picks a key; it
-  never chooses what is recorded. `post` uploads each post's file once to Buffer's media store
-  (`uploads.buffer.com`, one tus request; a video is polled until Buffer has processed it) and
-  attaches it to the post's drafts. A clip that fails to record or upload leaves that post as
-  text, and the issue's Buffer line names it. Assets no draft uses are deleted by Buffer after
-  seven days.
+  blog post the text links to) or `none`. The workflow has three jobs: `write` (the agent, which
+  hands on only its JSON file), `record` and `post`. `record` checks out `main` afresh and gets
+  no secret and no write permission, because it runs `npm ci` and a browser: it records the
+  clips with the What's new recorder ([`scripts/clips`](../scripts/clips/README.md): the real
+  frontend on mocked data, headless Chromium, `--max-mb 8`), turns them into H.264 MP4 for X and
+  hands them on as an artifact. The agent picks a key; it never chooses what is recorded. `post`
+  runs even when recording failed: it uploads each post's file once to Buffer's media store
+  (`uploads.buffer.com`, one tus request; a video is polled until Buffer has processed it, with
+  eight minutes for all the run's media together) and attaches it to the post's drafts. A clip
+  that fails to record or upload, or a draft Buffer refuses with its media, leaves that post as
+  text (a picture over Bluesky's size limit goes there as text), and the issue's Buffer line
+  names it. Assets no draft uses are deleted by Buffer after seven days.
 - **Approval is in Buffer:** open Drafts, edit if you like, tap **Add to Queue**, or delete the
   draft. Comments on the issue are not approvals (octopush-web `marketing/README.md`, "Owned
   accounts"). Without the secret the posts are in the issue only.

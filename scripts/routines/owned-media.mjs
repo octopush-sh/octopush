@@ -71,6 +71,8 @@ export function catalogProblems(catalog, root = ROOT) {
   const key = new RegExp(`^${KEY}$`);
   for (const [k, c] of Object.entries(catalog.clips ?? {})) {
     if (!key.test(k)) e.push(`clip ${k}: bad key`);
+    // The recorder skips notes*/readme* changesets, and change-<slug> names are taken by change: clips.
+    if (/^(notes|readme|change-)/.test(k)) e.push(`clip ${k}: reserved key`);
     if (!/^whats-new\/\d+\.\d+\.\d+\/[a-z0-9-]+\.md$/.test(c.changeset ?? "")) { e.push(`clip ${k}: changeset must be a released whats-new/<version>/<slug>.md`); continue; }
     const p = join(root, c.changeset);
     if (!existsSync(p)) e.push(`clip ${k}: ${c.changeset} does not exist`);
@@ -110,7 +112,7 @@ export function resolveMedia(media, texts, { catalog, tag = null, root = ROOT } 
   const m = typeof media === "string" ? parseMedia(media) : media;
   if (!m || m.kind === "none") return null;
   if (m.kind === "clip") {
-    const c = catalog.clips?.[m.key];
+    const c = Object.hasOwn(catalog.clips ?? {}, m.key) ? catalog.clips[m.key] : null;
     return c ? { kind: "clip", name: clipName(m), changeset: join(root, c.changeset) } : null;
   }
   if (m.kind === "change") {
@@ -118,7 +120,7 @@ export function resolveMedia(media, texts, { catalog, tag = null, root = ROOT } 
     return { kind: "clip", name: clipName(m), changeset: join(root, "whats-new", TAG.exec(tag)[1], `${m.key}.md`) };
   }
   if (m.kind === "shot") {
-    const s = catalog.shots?.[m.key];
+    const s = Object.hasOwn(catalog.shots ?? {}, m.key) ? catalog.shots[m.key] : null;
     return s ? { kind: "shot", file: join(root, s.file), alt: s.alt } : null;
   }
   if (m.kind === "blog") {

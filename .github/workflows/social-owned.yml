@@ -12,10 +12,12 @@
 #   clips    preview only: records every clip of owned-media.json and keeps
 #            them as a workflow artifact; files nothing, no Buffer
 #
-# Each post names a clip or picture from a fixed list (owned-media.mjs). The
-# clips are recorded here, after the agent, with the What's new recorder
-# (scripts/clips: the real frontend on mocked data, headless Chromium) and
-# uploaded to Buffer with the draft. A clip that fails leaves its post as text.
+# Each post names a clip or picture from a fixed list (owned-media.mjs). Three
+# jobs: `write` (the agent, or the seed) → `record` (the clips, with the What's
+# new recorder: the real frontend on mocked data, headless Chromium) → `post`
+# (the issue, and the drafts with their media). `record` gets no secret at
+# all, because it installs the app's npm dependencies; it hands the clips on
+# as an artifact. A clip that fails leaves its post as text.
 #
 # The agent has no GitHub and no Buffer access (agent.mjs role `social`). As in
 # social.yml, owned.mjs validates the file and files the issue with an
@@ -64,15 +66,19 @@ env:
   TZ: America/Bogota   # issues are titled with the owner's date
 
 jobs:
-  owned:
+  write:
     # Only main's code ever gets the Buffer key: a run dispatched on another
     # branch (whose owned.mjs could be anything) is refused.
     if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 35
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'agent' }}
       KIND: ${{ github.event_name == 'workflow_run' && 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && inputs.kind) || 'weekly' }}
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+      tag: ${{ steps.tag.outputs.tag }}
+      mode: ${{ env.MODE }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -142,7 +148,7 @@ jobs:
           { cat scripts/routines/briefs/social-owned.md; echo; node scripts/routines/owned.mjs context "$KIND" $TAG; } > "$RUNNER_TEMP/prompt.md"
 
       - name: Copy the routine scripts (before the agent can touch the checkout)
-        if: steps.check.outputs.go == '1'
+        if: steps.check.outputs.go == '1' && env.MODE == 'agent'
         run: cp -R scripts/routines "$RUNNER_TEMP/routines"
 
       - name: Revoke the context token
@@ -162,48 +168,107 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: node "$RUNNER_TEMP/routines/agent.mjs" social "$RUNNER_TEMP/prompt.md"
 
-      # No token in this step. It runs main's own code (the job is main-only),
-      # and only if the agent left the checkout as it was: the agent may write
-      # .agent-out/ alone. What to record comes from owned-media.json, never
-      # from the agent's text.
-      - name: Record the clips
-        id: clips
-        if: steps.check.outputs.go == '1' || env.MODE == 'clips'
+      # The agent's file is data for the next two jobs, which check out main
+      # afresh: nothing else the agent left behind travels on.
+      - name: Hand the posts on
+        if: steps.check.outputs.go == '1' && env.MODE == 'agent'
+        uses: actions/upload-artifact@v7
+        with:
+          name: owned-posts
+          path: .agent-out/social-owned.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # No secret and no write permission here: this job runs `npm ci` and a
+  # browser. What to record comes from owned-media.json and the release's own
+  # changesets, never from the agent's text.
+  record:
+    needs: write
+    if: needs.write.outputs.go == '1' || needs.write.outputs.mode == 'clips'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MODE: ${{ needs.write.outputs.mode }}
+      TAG: ${{ needs.write.outputs.tag }}
+      PLAYWRIGHT_VERSION: "1.64.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: The agent's posts
+        if: env.MODE == 'agent'
         continue-on-error: true
-        timeout-minutes: 20
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
+        uses: actions/download-artifact@v8
+        with:
+          name: owned-posts
+          path: ${{ runner.temp }}/posts
+
+      - name: Record the clips
         run: |
           set -euo pipefail
-          if [ -n "$(git status --porcelain --untracked-files=all | grep -v '^?? \.agent-out/' || true)" ]; then
-            echo "::warning title=clips::the checkout changed after the agent ran — no clips this time"; exit 0
-          fi
-          case "$MODE" in seed) src=seed ;; clips) src=all ;; *) src=.agent-out/social-owned.json ;; esac
-          [ "$src" != .agent-out/social-owned.json ] || [ -f "$src" ] || { echo "no posts file, no clips"; exit 0; }
+          case "$MODE" in seed) src=seed ;; clips) src=all ;; *) src="$RUNNER_TEMP/posts/social-owned.json" ;; esac
+          [ "$MODE" != agent ] || [ -f "$src" ] || { echo "no posts file, no clips"; exit 0; }
           dir="$RUNNER_TEMP/owned-media"
+          rm -rf "$dir"
           n="$(node scripts/routines/owned-media.mjs plan "$src" "$dir" $TAG)"
           echo "$n clip(s) to record"
           [ "$n" -gt 0 ] || exit 0
           npm ci --no-audit --no-fund
-          npm i --no-save --no-audit --no-fund playwright
+          npm i --no-save --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
           npx playwright install --with-deps chromium
           command -v ffmpeg >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ffmpeg; }
           node scripts/clips/record.mjs unreleased --from "$dir" --max-mb 8 || echo "::warning title=clips::some clips failed to record; their posts go out as text"
           node scripts/routines/owned-media.mjs mp4 "$dir"
 
-      - name: Keep the clips (preview)
-        if: env.MODE == 'clips'
+      - name: Hand the clips on
         uses: actions/upload-artifact@v7
         with:
           name: owned-clips
           path: ${{ runner.temp }}/owned-media/*.mp4
-          if-no-files-found: warn
-          retention-days: 14
+          if-no-files-found: ignore
+          retention-days: ${{ env.MODE == 'clips' && 14 || 3 }}
+
+  post:
+    needs: [write, record]
+    # Runs even when recording failed: the posts then go out as text.
+    if: always() && needs.write.result == 'success' && needs.write.outputs.go == '1' && needs.write.outputs.mode != 'clips'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MODE: ${{ needs.write.outputs.mode }}
+      TAG: ${{ needs.write.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: The agent's posts
+        if: env.MODE == 'agent'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: owned-posts
+          path: ${{ runner.temp }}/posts
+
+      - name: The clips
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: owned-clips
+          path: ${{ runner.temp }}/owned-media
 
       - name: Web token (file the issue)
         id: post-token
         continue-on-error: true
-        if: steps.check.outputs.go == '1'
         uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.OCTOPUSH_APP_ID }}
@@ -218,7 +283,7 @@ jobs:
         run: echo "::warning title=web lane::no octopush-web token to file with (does the Octopush Cycle App have Issues write on octopush-web?) — nothing filed"
 
       - name: File the issue and save the Buffer drafts
-        if: steps.check.outputs.go == '1' && steps.post-token.outcome == 'success'
+        if: steps.post-token.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           OCTOPUSH_WEB_TOKEN: ${{ steps.post-token.outputs.token }}
@@ -230,13 +295,12 @@ jobs:
           BUFFER_CHANNEL_BLUESKY: ${{ vars.BUFFER_CHANNEL_BLUESKY }}
           BUFFER_CHANNEL_LINKEDIN: ${{ vars.BUFFER_CHANNEL_LINKEDIN }}
           OWNED_MEDIA_DIR: ${{ runner.temp }}/owned-media
-          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
           if [ "$MODE" = seed ]; then
-            node "$RUNNER_TEMP/routines/owned.mjs" seed
+            node scripts/routines/owned.mjs seed
             exit 0
           fi
-          f=".agent-out/social-owned.json"
-          [ -f "$f" ] || { echo "::error::the agent wrote no $f"; exit 1; }
-          node "$RUNNER_TEMP/routines/owned.mjs" post "$f" $TAG
+          f="$RUNNER_TEMP/posts/social-owned.json"
+          [ -f "$f" ] || { echo "::error::the agent wrote no social-owned.json"; exit 1; }
+          node scripts/routines/owned.mjs post "$f" $TAG

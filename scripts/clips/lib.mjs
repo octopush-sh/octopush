@@ -38,7 +38,7 @@ export function parseArgs(argv) {
     else throw new Error(`unexpected argument "${a}"`);
   }
   if (!out.dir || !(out.dir === "unreleased" || VERSION.test(out.dir))) {
-    throw new Error("usage: npm run clips:record -- <version|unreleased> [--slug <s>] [--force] [--verbose]");
+    throw new Error("usage: npm run clips:record -- <version|unreleased> [--slug <s>] [--force] [--verbose] [--max-mb <n>]");
   }
   return out;
 }

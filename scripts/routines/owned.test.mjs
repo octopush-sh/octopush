@@ -57,7 +57,7 @@ const webRoutes = (issues = [], { owned = true } = {}) => [
 ];
 
 /** A fake Buffer: records every request, answers the two queries and the draft mutation. */
-function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }], orgs = [{ id: "o1" }], refuse = new Set(), status = [], upload = "ready", assets = [], uploadStatus = 201 } = {}) {
+function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }], orgs = [{ id: "o1" }], refuse = new Set(), refuseAssets = new Set(), status = [], upload = "ready", assets = [], uploadStatus = 201 } = {}) {
   const calls = [];
   const uploads = [];
   const fetchImpl = async (url, init) => {
@@ -73,7 +73,7 @@ function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs
     if (/query Orgs/.test(body.query)) data = { account: { organizations: orgs } };
     else if (/query Channels/.test(body.query)) data = { channels };
     else if (/query Assets/.test(body.query)) data = { assets: { edges: [{ node: { id: "asset1", status: assets.shift() ?? "processing", type: "video" } }] } };
-    else data = { createPost: refuse.has(body.variables.input.channelId) ? { __typename: "MutationError", message: "no" } : { __typename: "PostActionSuccess", post: { id: `post-${calls.length}` } } };
+    else data = { createPost: refuse.has(body.variables.input.channelId) || (body.variables.input.assets && refuseAssets.has(body.variables.input.channelId)) ? { __typename: "MutationError", message: "no" } : { __typename: "PostActionSuccess", post: { id: `post-${calls.length}` } } };
     return { ok: true, status: 200, headers: new Map(), json: async () => ({ data }) };
   };
   return { call: makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {} }), calls, uploads };
@@ -411,6 +411,41 @@ test("Buffer media: a clip that can't be made or never gets ready leaves the pos
   await assert.rejects(none.call.upload(Buffer.from("x"), "../a.png", "o1"), /malformed/);
   assert.throws(() => assetsQuery("o1", 'x"] } }) { x } mutation {'), /malformed/);
   await assert.rejects(none.call('query Assets { assets(input: { organizationId: "o1", ids: ["a"] }) { edges { node { id status type url } } } }'), /refusing/);
+});
+
+test("Buffer media: a channel that refuses the media still gets the text; a shared clip is uploaded once; the run's media has one deadline", async () => {
+  const { posts } = preparePosts(batch(p({ media: "clip:four-panes" }), p({ id: "P2", x: "Second.", bluesky: "Second.", media: "clip:four-panes" })));
+  const clip = async () => ({ bytes: Buffer.from("mp4"), filename: "four-panes.mp4", type: "video" });
+  const f = fakeBuffer({ refuseAssets: new Set(["c-bs"]) });
+  const r = await saveDrafts(f.call, posts, { mediaOf: clip, ...capture() });
+  assert.deepEqual([r.created, r.failed, r.withMedia, r.mediaMissing], [4, 0, 2, ["P1", "P2"]]);
+  assert.equal(f.uploads.length, 1, "the same clip is uploaded once");
+  const creates = f.calls.filter((q) => /createPost/.test(q.query)).map((q) => q.variables.input);
+  assert.deepEqual(creates.filter((i) => i.channelId === "c-bs").map((i) => !!i.assets), [true, false, true, false], "retried as text");
+  assert.ok(creates.filter((i) => i.channelId === "c-x").every((i) => i.assets));
+
+  const big = fakeBuffer();
+  const pic = async () => ({ bytes: Buffer.alloc(2 * 1024 * 1024), filename: "blog-a.png", type: "image" });
+  const b = await saveDrafts(big.call, posts.slice(0, 1), { mediaOf: pic, ...capture() });
+  const bc = big.calls.filter((q) => /createPost/.test(q.query)).map((q) => q.variables.input);
+  assert.deepEqual(bc.map((i) => [i.channelId, !!i.assets]), [["c-x", true], ["c-bs", false]], "Bluesky gets no picture over its size limit");
+  assert.deepEqual(b.mediaMissing, ["P1"]);
+
+  let t = 0;
+  const late = fakeBuffer();
+  const l = await saveDrafts(late.call, posts, { mediaOf: async () => { t += 9 * 60_000; return clip(); }, clock: () => t, ...capture() });
+  assert.deepEqual([l.created, l.withMedia, l.mediaMissing], [4, 1, ["P2"]], "past the deadline, the rest go out as text");
+});
+
+test("media: keys never reach the object prototype; a long blog slug keeps its .png", async () => {
+  const catalog = loadCatalog();
+  for (const v of ["clip:constructor", "shot:constructor", "clip:hasownproperty", "shot:tostring"]) assert.equal(resolveMedia(v, {}, { catalog }), null, v);
+  assert.deepEqual(clipJobs(postsOf(JSON.stringify({ posts: [{ media: "clip:constructor" }, { media: "clip:four-panes" }] })), { catalog }).map((j) => j.name), ["four-panes"]);
+  assert.deepEqual(catalogProblems({ clips: { "notes-x": { changeset: "whats-new/0.4.104/run-three-and-four-panes.md", about: "a" }, "change-x": { changeset: "whats-new/0.4.104/run-three-and-four-panes.md", about: "a" } } }), ["clip notes-x: reserved key", "clip change-x: reserved key"]);
+  const slug = "a".repeat(80);
+  const fetchImpl = async () => ({ ok: true, headers: new Map([["content-type", "image/png"]]), arrayBuffer: async () => new ArrayBuffer(3) });
+  const m = await makeMediaOf({ catalog, fetchImpl })({ media: { kind: "blog", key: null }, texts: { x: `https://octopush.sh/blog/${slug}/` } });
+  assert.match(m.filename, /^blog-a{59}\.png$/);
 });
 
 test("makeMediaOf: clips from the record dir, shots from the checkout, blog covers from octopush.sh only", async () => {
