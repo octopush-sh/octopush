@@ -4,11 +4,13 @@ import type { ModelRetirement, PipelineWithStages, Routine } from "../../lib/ipc
 
 const retirementsMock = vi.hoisted(() => ({ value: [] as ModelRetirement[] }));
 vi.mock("../../hooks/useModelRetirements", () => ({ useModelRetirements: () => retirementsMock.value }));
-const hooksMock = vi.hoisted(() => ({ list: [] as unknown[], approve: vi.fn(async () => {}), ids: [] as (string[] | null)[] }));
+const hooksMock = vi.hoisted(() => ({
+  list: [] as unknown[], unreadable: [] as string[], approve: vi.fn(async () => {}), ids: [] as (string[] | null)[],
+}));
 vi.mock("../../hooks/useUnapprovedRepoHooks", () => ({
   useUnapprovedRepoHooks: (ids: string[] | null) => {
     hooksMock.ids.push(ids);
-    return { list: hooksMock.list, approve: hooksMock.approve };
+    return { list: hooksMock.list, unreadable: hooksMock.unreadable, approve: hooksMock.approve };
   },
 }));
 
@@ -36,6 +38,7 @@ beforeEach(() => {
   usePipelineStore.setState({ pipelines: [], load: vi.fn(async () => {}) });
   retirementsMock.value = [];
   hooksMock.list = [];
+  hooksMock.unreadable = [];
   hooksMock.ids = [];
   hooksMock.approve.mockClear();
 });
@@ -134,6 +137,32 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     });
     render(<RoutinesPane />);
     expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toHaveClass("text-octo-warning");
+  });
+
+  it("says when a Routine's hooks can't be previewed, with nothing to approve, unless its fire skipped on a version (#1620)", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", routineIds: ["Skipped"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    }];
+    hooksMock.unreadable = ["Fresh", "Skipped"];
+    useRoutinesStore.setState({
+      routines: [
+        routine("Fresh", "pa"),
+        { ...routine("Skipped", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks not approved" },
+        routine("Other", "pa"),
+      ],
+    });
+    render(<RoutinesPane />);
+    const unreadable = screen.getAllByTestId("repo-hooks-unreadable");
+    expect(unreadable).toHaveLength(1);
+    expect(unreadable[0]).toHaveTextContent("Can't preview this repo's hooks. Each fire checks them in its checkout first.");
+    expect(unreadable[0]).toHaveAttribute("title", expect.stringContaining("skips if they run anything you haven't approved"));
+    expect(within(unreadable[0].parentElement as HTMLElement).queryByRole("button", { name: "Run with these" })).toBeNull();
+    // The version a fire skipped on wins: the row approves exactly that.
+    expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Run with these" })).toHaveLength(1);
   });
 });
 

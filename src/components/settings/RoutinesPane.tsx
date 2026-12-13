@@ -30,7 +30,7 @@ import {
 import { useModelRetirements } from "../../hooks/useModelRetirements";
 import { useUnapprovedRepoHooks } from "../../hooks/useUnapprovedRepoHooks";
 import { RepoHooksNote } from "../RepoHooksNote";
-import { skippedOnRepoHooks } from "../../lib/repoHooks";
+import { REPO_HOOKS_UNREADABLE_LINE, REPO_HOOKS_UNREADABLE_TITLE, skippedOnRepoHooks } from "../../lib/repoHooks";
 import { launchablePipelines } from "../../lib/firstBuild";
 import {
   draftFromRoutine,
@@ -100,6 +100,8 @@ export function RoutinesPane() {
   const firstUnapproved = routines.find((r) => hooksByRoutine.has(r.id))?.id;
   // Its fires skip while they stay unapproved (#1620): the row says so.
   const firstSkipped = routines.find((r) => hooksByRoutine.has(r.id) && skippedOnRepoHooks(r.lastOutcome))?.id;
+  // Hooks git can't show before the fire: the fire checks its checkout.
+  const unreadableHooks = new Set(unapprovedHooks.unreadable);
 
   const projectName = useMemo(() => {
     const m = new Map(recent.map((p) => [p.id, p.name]));
@@ -210,6 +212,15 @@ export function RoutinesPane() {
                           skipped={skippedOnRepoHooks(r.lastOutcome)}
                           skipTour={r.id === firstSkipped ? tourId("routines-skip-hooks-changed") : undefined}
                         />
+                      )}
+                      {!hooksByRoutine.has(r.id) && unreadableHooks.has(r.id) && (
+                        <p
+                          data-testid="repo-hooks-unreadable"
+                          title={REPO_HOOKS_UNREADABLE_TITLE}
+                          className="octo-fade-in mt-0.5 truncate text-[12px] leading-[1.5] text-octo-sage"
+                        >
+                          {REPO_HOOKS_UNREADABLE_LINE}
+                        </p>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">

@@ -2396,9 +2396,11 @@ export const ipc = {
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
   /** The repo hooks that run something not approved, one per project and
    *  version: read from the checkouts of `projectIds` (every open project
-   *  when null) and where each of their Routines' crews loads them. */
+   *  when null) and, for each of their Routines, the version its last fire
+   *  skipped on or a preview of where its crew loads them; plus the Routines
+   *  whose preview can't be read. */
   unapprovedRepoHooks: (projectIds: string[] | null = null) =>
-    invoke<UnapprovedRepoHooks[]>("unapproved_repo_hooks", { projectIds }),
+    invoke<RepoHooksReview>("unapproved_repo_hooks", { projectIds }),
   /** Whether the workspace's project turned on "Don't run skill shell commands in crews". */
   skillShellOff: (workspaceId: string) =>
     invoke<boolean>("skill_shell_off", { workspaceId }),
@@ -2789,6 +2791,14 @@ export interface UnapprovedRepoHooks extends RepoHooksNotice {
   projectName: string;
   /** The Routines whose fire reads this version and skips on it (#1620). */
   routineIds: string[];
+}
+
+/** What `unapprovedRepoHooks` reads (`commands::RepoHooksReview`, #1620). */
+export interface RepoHooksReview {
+  unapproved: UnapprovedRepoHooks[];
+  /** The Routines whose repo hooks can't be previewed before a fire: each
+   *  fire checks them in its own checkout. */
+  unreadableRoutineIds: string[];
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

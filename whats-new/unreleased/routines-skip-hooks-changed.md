@@ -12,6 +12,6 @@ steps:
     action: none
 ---
 A Routine on Claude Code no longer starts while its repo's hooks, MCP servers or skill shell
-commands run something you haven't approved for this version. It checks the ones its crew will
-load: a fixed Routine's workspace, or what a fresh Routine's base branch commits. Its row says it
-skipped and shows that version, with **Run with these**, and Readiness lists it too.
+commands run something you haven't approved. Right before its crew starts, it checks the files in
+the checkout the crew runs in. Its row says it skipped and shows that version, with **Run with
+these**, and Readiness lists it too.

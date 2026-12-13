@@ -1494,6 +1494,20 @@ impl Db {
             "#,
         )?;
 
+        // ── Routine hooks skips (#1620): the repo hooks (`repo_hooks::RepoHooks`
+        // as JSON) a Routine's last fire read in its checkout and skipped on,
+        // so the Routine's row approves exactly that version. Deleted with the
+        // Routine.
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS routine_hooks_skips (
+                routine_id  TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
+                hooks       TEXT NOT NULL,
+                skipped_at  TEXT NOT NULL
+            );
+            "#,
+        )?;
+
         // ── Starts after (#960): a mission that waits on another mission of
         // the same project. `after_workspace_id` names the prerequisite (no
         // foreign key: deleting or archiving it clears the link in
@@ -4361,6 +4375,33 @@ impl Db {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok(RepoHooksAck { acknowledged: this > 0, changed_since_ack: this == 0 && any > 0 })
+    }
+
+    /// Record the repo hooks a Routine's fire skipped on (#1620), replacing
+    /// the last ones.
+    pub fn record_routine_hooks_skip(&self, routine_id: &str, hooks: &crate::repo_hooks::RepoHooks) -> AppResult<()> {
+        let json = serde_json::to_string(hooks).map_err(|e| crate::error::AppError::Other(format!("repo hooks: {e}")))?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO routine_hooks_skips (routine_id, hooks, skipped_at) VALUES (?1, ?2, ?3)",
+            params![routine_id, json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget them: the Routine's fire passed its repo hooks check.
+    pub fn clear_routine_hooks_skip(&self, routine_id: &str) -> AppResult<()> {
+        self.conn.execute("DELETE FROM routine_hooks_skips WHERE routine_id = ?1", params![routine_id])?;
+        Ok(())
+    }
+
+    /// The repo hooks the Routine's last fire skipped on, if it did; `None`
+    /// for a record this build can't read.
+    pub fn routine_skipped_hooks(&self, routine_id: &str) -> AppResult<Option<crate::repo_hooks::RepoHooks>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT hooks FROM routine_hooks_skips WHERE routine_id = ?1", params![routine_id], |r| r.get(0))
+            .optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
     }
 
     /// Every approval, for Settings: project id and name, server, when.

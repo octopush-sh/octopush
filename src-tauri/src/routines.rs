@@ -1076,47 +1076,47 @@ impl Orchestrator {
     }
 
     /// #1620: the skip for a routine whose crew runs Claude Code where the
-    /// repo's committed hooks, MCP servers or skill shell commands
-    /// ([`routine_hooks_source`]) run something not approved for the
+    /// checkout it is about to run in (`checkout`) has repo hooks, MCP servers
+    /// or skill shell commands that run something not approved for the
     /// routine's project at this version. A Routine runs unattended, so
-    /// nobody would see the launcher's warning. `None` when they run
-    /// nothing, or this version is approved, or no stage runs Claude Code
-    /// (only it loads them).
-    pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow) -> crate::error::AppResult<Option<SkipReason>> {
+    /// nobody would see the launcher's warning. Read as the launcher reads
+    /// them ([`crate::repo_hooks::read`], on the real checkout: symlinks,
+    /// letter case and the initial commit as Claude Code meets them), and
+    /// checked last, right before the dispatch, so a condition or a setup
+    /// script that changes them is seen. A skip records that version
+    /// (`Db::record_routine_hooks_skip`) for the row's "Run with these"; a
+    /// pass forgets it. `None` when they run nothing, or this version is
+    /// approved, or no stage runs Claude Code (only it loads them).
+    pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow, checkout: &str) -> crate::error::AppResult<Option<SkipReason>> {
         if !runs_claude_code(&self.routine_crew(r)?) {
+            self.db().lock().clear_routine_hooks_skip(&r.id)?;
             return Ok(None);
         }
-        // The guard drops before the await.
-        let source = routine_hooks_source(&self.db().lock(), r)?;
-        let Some(source) = source else {
-            return Ok(None);
-        };
-        let hooks = tokio::task::spawn_blocking(move || source.read())
+        let path = std::path::PathBuf::from(checkout);
+        let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(&path))
             .await
-            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?
-            .map_err(|e| crate::error::AppError::Other(format!("couldn't read the repo hooks: {e}")))?;
-        let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) else {
-            return Ok(None);
-        };
-        let ack = self.db().lock().repo_hooks_ack(&r.project_id, &hooks.hash)?;
-        Ok((!ack.acknowledged).then_some(SkipReason::HooksChanged { approved_before: ack.changed_since_ack }))
+            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?;
+        let db = self.db().lock();
+        if let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) {
+            let ack = db.repo_hooks_ack(&r.project_id, &hooks.hash)?;
+            if !ack.acknowledged {
+                db.record_routine_hooks_skip(&r.id, &hooks)?;
+                return Ok(Some(SkipReason::HooksChanged { approved_before: ack.changed_since_ack }));
+            }
+        }
+        db.clear_routine_hooks_skip(&r.id)?;
+        Ok(None)
     }
 
     /// Fixed mode: resolve + guard the chosen workspace FIRST (so a deleted
     /// workspace still auto-disables and a busy one is labelled `Busy`, not run
     /// into), THEN evaluate the condition inside that healthy, idle worktree,
-    /// THEN dispatch.
+    /// THEN check its repo hooks, THEN dispatch.
     async fn fire_fixed(self: &Arc<Self>, r: &RoutineRow) -> crate::error::AppResult<FireOutcome> {
         let (workspace_id, worktree) = match self.resolve_fixed_workspace(r)? {
             FixedResolve::Ready { id, worktree } => (id, worktree),
             FixedResolve::Skip(reason) => return Ok(FireOutcome::Skipped(reason)),
         };
-
-        // Repo hooks nobody approved (#1620): checked in the worktree the crew
-        // runs in (the project's own checkout when it has none).
-        if let Some(skip) = self.routine_hooks_skip(r).await? {
-            return Ok(FireOutcome::Skipped(skip));
-        }
 
         // Condition gate — cwd = the resolved worktree (a healthy dir; the
         // resolver already skipped a deleted/off-disk one). A workspace with no
@@ -1133,14 +1133,30 @@ impl Orchestrator {
             }
         }
 
+        // Repo hooks nobody approved (#1620), last, after the condition (which
+        // may change them): in the checkout the crew runs in, its worktree or
+        // the project's own when it has none.
+        let checkout = match worktree {
+            Some(path) => path,
+            None => self
+                .db()
+                .lock()
+                .get_project_by_id(&r.project_id)?
+                .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
+                .2,
+        };
+        if let Some(skip) = self.routine_hooks_skip(r, &checkout).await? {
+            return Ok(FireOutcome::Skipped(skip));
+        }
+
         self.dispatch_run(r, &workspace_id).await
     }
 
     /// Fresh mode: guard against stacking a worktree on the previous crew, THEN
     /// evaluate the condition at the project root (the fresh worktree doesn't
     /// exist yet), THEN create the worktree (only now — a skip creates none),
-    /// run the project's setup script in it (a failure discards it and skips)
-    /// and dispatch.
+    /// run the project's setup script in it (a failure discards it and skips),
+    /// check its repo hooks (unapproved ones discard it and skip) and dispatch.
     async fn fire_fresh(self: &Arc<Self>, r: &RoutineRow) -> crate::error::AppResult<FireOutcome> {
         // Runaway guard: don't stack a new worktree while this routine's previous
         // crew is still active.
@@ -1161,13 +1177,6 @@ impl Orchestrator {
             .get_project_by_id(&r.project_id)?
             .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
             .2;
-
-        // Repo hooks nobody approved (#1620), read at the base commit the new
-        // worktree will hold, before any condition, worktree or setup (a skip
-        // creates none).
-        if let Some(skip) = self.routine_hooks_skip(r).await? {
-            return Ok(FireOutcome::Skipped(skip));
-        }
 
         // Condition gate — cwd = the project root (the fresh worktree doesn't
         // exist yet). `fire_condition` is already trimmed/None (DB-normalized).
@@ -1209,6 +1218,18 @@ impl Orchestrator {
                 }
                 return Ok(FireOutcome::Skipped(SkipReason::SetupFailed(msg)));
             }
+        }
+        // Repo hooks nobody approved (#1620), last: in the new worktree itself,
+        // as Claude Code will load them, after the condition and the setup
+        // script. A skip (or a failed read) discards the worktree, as a failed
+        // setup does: only when this fire made it.
+        let checkout = ws.worktree_path.clone().unwrap_or_else(|| project_path.clone());
+        let skip = self.routine_hooks_skip(r, &checkout).await;
+        if !matches!(skip, Ok(None)) && discards_on_setup_failure(outcome) {
+            self.discard_fresh_workspace(&project_path, &ws);
+        }
+        if let Some(skip) = skip? {
+            return Ok(FireOutcome::Skipped(skip));
         }
         self.dispatch_run(r, &ws.id).await
     }
@@ -1403,9 +1424,9 @@ pub(crate) fn fresh_plan_windows(
         .collect()
 }
 
-/// Where a Routine's crew loads the repo's Claude Code config (#1620). The
-/// fire, the Routine's row and Readiness all read it here, so "Run with
-/// these" approves the version the fire checks.
+/// Where a Routine's crew loads the repo's Claude Code config (#1620), as
+/// its row and Readiness preview it before a fire. The fire itself reads the
+/// checkout it is about to run in (`Orchestrator::routine_hooks_skip`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HooksSource {
     /// A fixed Routine's workspace worktree, or its project's checkout.
@@ -1416,8 +1437,9 @@ pub enum HooksSource {
 }
 
 impl HooksSource {
-    /// What it runs. Blocking.
-    pub fn read(&self) -> std::io::Result<Option<crate::repo_hooks::RepoHooks>> {
+    /// What it runs. A commit read without a checkout fails closed
+    /// ([`crate::repo_hooks::read_at_commit`]). Blocking.
+    pub fn read(&self) -> Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable> {
         match self {
             HooksSource::Checkout(path) => Ok(crate::repo_hooks::read(Path::new(path))),
             HooksSource::Commit { repo, base } => crate::repo_hooks::read_at_commit(Path::new(repo), base),

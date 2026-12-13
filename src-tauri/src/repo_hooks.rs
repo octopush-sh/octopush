@@ -31,7 +31,7 @@ const MAX_SKILL_FILES: usize = 1000;
 const MAX_COMMAND_DEPTH: usize = 8;
 
 /// One hook, or the status line, from `.claude/settings.json`.
-#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoHook {
     /// The hook event (`PreToolUse`, …), or `statusLine`.
@@ -45,7 +45,7 @@ pub struct RepoHook {
 }
 
 /// One MCP server from `.mcp.json`.
-#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoMcpServer {
     pub name: String,
@@ -54,7 +54,7 @@ pub struct RepoMcpServer {
 }
 
 /// One shell command a committed skill or command runs as it loads.
-#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSkillShell {
     /// The skill's folder name, or the command's path under
@@ -65,7 +65,7 @@ pub struct RepoSkillShell {
 }
 
 /// Everything the repo's committed Claude Code config runs.
-#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoHooks {
     pub hooks: Vec<RepoHook>,
@@ -383,6 +383,18 @@ pub fn read(worktree: &Path) -> Option<RepoHooks> {
     )
 }
 
+/// Why [`read_at_commit`] can't tell what a commit runs without checking it
+/// out (#1620). The preview then fails closed: the fire reads the checkout.
+pub type Unreadable = String;
+
+/// A checkout follows at most this many symlinks in one path (macOS's
+/// `MAXSYMLINKS`); more fails there too.
+const MAX_LINKS: usize = 32;
+
+/// A tree entry's mode for a symlink and for a submodule.
+const MODE_LINK: i32 = 0o120000;
+const MODE_SUBMODULE: i32 = 0o160000;
+
 /// The commit a new branch off `base` starts at, as `git_ops::create_branch`
 /// resolves it: a local branch, else a remote-tracking one (`origin/dev`);
 /// blank is the repo's HEAD.
@@ -396,129 +408,204 @@ fn base_commit<'r>(repo: &'r git2::Repository, base: &str) -> Option<git2::Commi
         .find_map(|r| repo.find_reference(r).ok()?.peel_to_commit().ok())
 }
 
-/// The object at `path` in `tree`, its symlinks followed inside the tree as a
-/// checkout would follow them (at most 8 links; one pointing outside the
-/// repository or by an absolute path reads as missing).
-fn object_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, links: usize) -> Option<git2::Object<'r>> {
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    let mut current = tree.clone();
-    for (i, part) in parts.iter().enumerate() {
-        let (mode, id) = {
-            let entry = current.get_name(part)?;
-            (entry.filemode(), entry.id())
-        };
-        if mode == 0o120000 {
-            if links >= 8 {
-                return None;
+/// The entry of `tree` a case-insensitive APFS volume opens for `name`
+/// ([`crate::name_fold::fold`]: letter case and Unicode normalization
+/// ignored). Unreadable when a name in `tree` isn't UTF-8, or two entries
+/// are that one file there (a checkout keeps only one of them).
+fn entry_named<'t>(tree: &'t git2::Tree<'_>, name: &str) -> Result<Option<git2::TreeEntry<'t>>, Unreadable> {
+    let want = crate::name_fold::fold(name);
+    let mut found = None;
+    for entry in tree.iter() {
+        let Ok(have) = entry.name() else { return Err("a file name isn't UTF-8".into()) };
+        if crate::name_fold::fold(have) == want {
+            if found.is_some() {
+                return Err(format!("two files are {name}, told apart only by letter case"));
             }
-            let target = repo.find_blob(id).ok()?;
-            let target = std::str::from_utf8(target.content()).ok()?;
-            if target.starts_with('/') {
-                return None;
-            }
-            let followed: Vec<&str> =
-                parts[..i].iter().copied().chain(std::iter::once(target)).chain(parts[i + 1..].iter().copied()).collect();
-            let followed = followed.join("/");
-            let mut joined: Vec<&str> = Vec::new();
-            for c in Path::new(&followed).components() {
-                match c {
-                    Component::Normal(p) => joined.push(p.to_str()?),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        joined.pop()?;
-                    }
-                    Component::RootDir | Component::Prefix(_) => return None,
-                }
-            }
-            return object_at(repo, tree, &joined.join("/"), links + 1);
+            found = Some(entry);
         }
-        let object = repo.find_object(id, None).ok()?;
-        if i + 1 == parts.len() {
-            return Some(object);
-        }
-        current = object.into_tree().ok()?;
     }
-    Some(current.into_object())
+    Ok(found)
+}
+
+/// The object at `path` in `tree`, as a checkout of it on a case-insensitive
+/// volume opens it: names matched as [`entry_named`] does, symlinks followed
+/// inside the tree. `Ok(None)` when nothing is there. Unreadable, rather
+/// than missing, when a symlink points outside the repository, by an
+/// absolute path, at nothing, or through more than [`MAX_LINKS`] links, when
+/// the path crosses a submodule, or when an object can't be read: the
+/// checkout may hold a file there all the same.
+fn object_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str) -> Result<Option<git2::Object<'r>>, Unreadable> {
+    // Each part still to resolve, and whether a link's target named it (a
+    // link's target must exist; what follows it may not).
+    let mut pending: std::collections::VecDeque<(String, bool)> =
+        path.split('/').filter(|p| !p.is_empty()).map(|p| (p.to_string(), false)).collect();
+    // The folders resolved so far, the repository's root first: a link's
+    // `..` steps back along the real path, as the volume does.
+    let mut folders: Vec<git2::Tree<'r>> = vec![tree.clone()];
+    let mut links = 0;
+    while let Some((part, in_link)) = pending.pop_front() {
+        let found = {
+            let folder = folders.last().expect("the root stays");
+            match Path::new(&part).components().next() {
+                Some(Component::CurDir) => continue,
+                Some(Component::ParentDir) => None,
+                _ => Some(entry_named(folder, &part)?.map(|e| (e.filemode(), e.id()))),
+            }
+        };
+        let Some(found) = found else {
+            // `..`: a link's, since `path` has none.
+            if folders.len() == 1 {
+                return Err(format!("a link in {path} points outside the repository"));
+            }
+            folders.pop();
+            continue;
+        };
+        let Some((mode, id)) = found else {
+            return if in_link { Err(format!("a link in {path} points at nothing")) } else { Ok(None) };
+        };
+        if mode == MODE_SUBMODULE {
+            return Err(format!("{path} is in a submodule"));
+        }
+        if mode == MODE_LINK {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(format!("{path} goes through more than {MAX_LINKS} links"));
+            }
+            let blob = repo.find_blob(id).map_err(|_| format!("can't read a link in {path}"))?;
+            let Ok(target) = std::str::from_utf8(blob.content()) else {
+                return Err(format!("a link in {path} isn't UTF-8"));
+            };
+            if target.starts_with('/') {
+                return Err(format!("a link in {path} points outside the repository"));
+            }
+            for part in target.split('/').filter(|p| !p.is_empty()).rev() {
+                pending.push_front((part.to_string(), true));
+            }
+            continue;
+        }
+        let object = repo.find_object(id, None).map_err(|_| format!("can't read {path}"))?;
+        if pending.is_empty() {
+            return Ok(Some(object));
+        }
+        match object.into_tree() {
+            Ok(folder) => folders.push(folder),
+            // A file where a folder is needed: the volume finds nothing there,
+            // but a link whose own target goes through it points at nothing.
+            Err(_) if pending.iter().any(|(_, in_link)| *in_link) => {
+                return Err(format!("a link in {path} points at nothing"));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(folders.pop().expect("the root stays").into_object()))
 }
 
 /// Write the file at `path` in `tree` to `path` under `out`, when it is one
-/// of at most [`MAX_FILE_BYTES`].
-fn write_file_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, out: &Path) {
-    let Some(blob) = object_at(repo, tree, path, 0).and_then(|o| o.into_blob().ok()) else { return };
+/// of at most [`MAX_FILE_BYTES`] (as [`read_small`] reads it).
+fn write_file_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, out: &Path) -> Result<(), Unreadable> {
+    let Some(blob) = object_at(repo, tree, path)?.and_then(|o| o.into_blob().ok()) else { return Ok(()) };
     if blob.size() as u64 > MAX_FILE_BYTES {
-        return;
+        return Ok(());
     }
     let dest = out.join(path);
     if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let _ = std::fs::write(dest, blob.content());
+    std::fs::write(dest, blob.content()).map_err(|e| e.to_string())
 }
 
 /// The names of the entries of the folder at `path` in `tree`, each with
 /// whether it is a folder itself (`follow`: through symlinks), in name order.
-fn folder_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, follow: bool) -> Vec<(String, bool)> {
-    let Some(dir) = object_at(repo, tree, path, 0).and_then(|o| o.into_tree().ok()) else { return Vec::new() };
-    let mut out: Vec<(String, bool)> = dir
-        .iter()
-        .filter_map(|e| {
-            let name = e.name().ok()?.to_string();
-            let is_dir = match e.kind() {
-                Some(git2::ObjectType::Tree) => true,
-                _ if follow && e.filemode() == 0o120000 => {
-                    object_at(repo, tree, &format!("{path}/{name}"), 0).is_some_and(|o| o.as_tree().is_some())
-                }
-                _ => false,
-            };
-            Some((name, is_dir))
-        })
-        .collect();
+/// Unreadable when a name isn't UTF-8, two names are one file on a
+/// case-insensitive volume, an entry is a submodule, or a followed link
+/// can't be resolved ([`object_at`]).
+fn folder_at<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, path: &str, follow: bool) -> Result<Vec<(String, bool)>, Unreadable> {
+    let Some(dir) = object_at(repo, tree, path)?.and_then(|o| o.into_tree().ok()) else { return Ok(Vec::new()) };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for e in dir.iter() {
+        let Ok(name) = e.name() else { return Err(format!("a file name in {path} isn't UTF-8")) };
+        let name = name.to_string();
+        let is_dir = match e.filemode() {
+            MODE_SUBMODULE => return Err(format!("{path}/{name} is a submodule")),
+            MODE_LINK if follow => object_at(repo, tree, &format!("{path}/{name}"))?.is_some_and(|o| o.as_tree().is_some()),
+            _ => e.kind() == Some(git2::ObjectType::Tree),
+        };
+        out.push((name, is_dir));
+    }
+    let mut folded: Vec<String> = out.iter().map(|(name, _)| crate::name_fold::fold(name)).collect();
+    folded.sort();
+    if folded.windows(2).any(|w| w[0] == w[1]) {
+        return Err(format!("two files in {path} are told apart only by letter case"));
+    }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// What a new worktree off `base` (see [`base_commit`]) of the repository at
-/// `repo_path` would run (#1620): [`read`] of the committed files Claude Code
-/// loads, written to a scratch folder first, without a checkout. A fresh
-/// Routine's crew runs in such a worktree. `Ok(None)` when they run nothing
-/// or the commit can't be found (creating the worktree then fails too).
-/// Blocking.
-pub fn read_at_commit(repo_path: &Path, base: &str) -> std::io::Result<Option<RepoHooks>> {
-    let Ok(repo) = git2::Repository::open(repo_path) else { return Ok(None) };
-    let Some(tree) = base_commit(&repo, base).and_then(|c| c.tree().ok()) else { return Ok(None) };
-    let scratch = tempfile::tempdir()?;
+/// `repo_path` would run (#1620), for a fresh Routine's row to preview before
+/// its fire: [`read`] of the committed files Claude Code loads, written to a
+/// scratch folder first, without a checkout. Only a preview: the fire reads
+/// the new worktree itself. Fails closed: [`Unreadable`] whenever the
+/// checkout could hold something this can't see. That is a repository with
+/// no commit or an empty one at HEAD (creating the worktree commits the
+/// working tree first, `git_ops::ensure_initial_commit`), a base it can't
+/// find, and anything [`object_at`] or [`folder_at`] can't read. Blocking.
+pub fn read_at_commit(repo_path: &Path, base: &str) -> Result<Option<RepoHooks>, Unreadable> {
+    let repo = git2::Repository::open(repo_path).map_err(|_| "not a git repository".to_string())?;
+    let head = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+    if head.is_none_or(|t| t.is_empty()) {
+        return Err("the repository's first commit isn't made yet".into());
+    }
+    let commit = base_commit(&repo, base).ok_or_else(|| format!("the base {} isn't found", base.trim()))?;
+    let tree = commit.tree().map_err(|_| "can't read the base commit".to_string())?;
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let out = scratch.path();
-    write_file_at(&repo, &tree, ".mcp.json", out);
-    write_file_at(&repo, &tree, ".claude/settings.json", out);
+    write_file_at(&repo, &tree, ".mcp.json", out)?;
+    write_file_at(&repo, &tree, ".claude/settings.json", out)?;
+    // As `skill_texts` counts them: only folders count towards the cap.
     let mut files = 0;
-    for (name, is_dir) in folder_at(&repo, &tree, ".claude/skills", true).into_iter().take(MAX_SKILL_FILES) {
+    for (name, is_dir) in folder_at(&repo, &tree, ".claude/skills", true)? {
+        if files >= MAX_SKILL_FILES {
+            break;
+        }
         if is_dir {
             files += 1;
-            let _ = std::fs::create_dir_all(out.join(".claude/skills").join(&name));
-            write_file_at(&repo, &tree, &format!(".claude/skills/{name}/SKILL.md"), out);
+            std::fs::create_dir_all(out.join(".claude/skills").join(&name)).map_err(|e| e.to_string())?;
+            write_file_at(&repo, &tree, &format!(".claude/skills/{name}/SKILL.md"), out)?;
         }
     }
     // As `skill_texts` walks them: symlinked folders are not followed.
-    fn commands<'r>(repo: &'r git2::Repository, tree: &git2::Tree<'r>, dir: &str, depth: usize, out: &Path, files: &mut usize) {
-        for (name, is_dir) in folder_at(repo, tree, dir, false) {
+    fn commands<'r>(
+        repo: &'r git2::Repository,
+        tree: &git2::Tree<'r>,
+        dir: &str,
+        depth: usize,
+        out: &Path,
+        files: &mut usize,
+    ) -> Result<(), Unreadable> {
+        for (name, is_dir) in folder_at(repo, tree, dir, false)? {
             if *files >= MAX_SKILL_FILES {
-                return;
+                return Ok(());
             }
             if is_dir {
                 if depth < MAX_COMMAND_DEPTH {
-                    commands(repo, tree, &format!("{dir}/{name}"), depth + 1, out, files);
+                    commands(repo, tree, &format!("{dir}/{name}"), depth + 1, out, files)?;
                 }
             } else if name.strip_suffix(".md").is_some_and(|s| !s.is_empty()) {
                 *files += 1;
-                write_file_at(repo, tree, &format!("{dir}/{name}"), out);
+                write_file_at(repo, tree, &format!("{dir}/{name}"), out)?;
             }
         }
+        Ok(())
     }
-    commands(&repo, &tree, ".claude/commands", 0, out, &mut files);
-    for (name, is_dir) in folder_at(&repo, &tree, ".claude/agents", true).into_iter().take(MAX_SKILL_FILES) {
-        if !is_dir && name.ends_with(".md") {
-            write_file_at(&repo, &tree, &format!(".claude/agents/{name}"), out);
-        }
+    commands(&repo, &tree, ".claude/commands", 0, out, &mut files)?;
+    // As `agents_wont_load` picks them: `.md` files, then the cap.
+    let agents = folder_at(&repo, &tree, ".claude/agents", true)?
+        .into_iter()
+        .filter(|(name, is_dir)| !is_dir && Path::new(name).extension().is_some_and(|x| x == "md"))
+        .take(MAX_SKILL_FILES);
+    for (name, _) in agents {
+        write_file_at(&repo, &tree, &format!(".claude/agents/{name}"), out)?;
     }
     Ok(read(out))
 }
@@ -725,23 +812,31 @@ mod tests {
         assert!(read(wt).unwrap().wont_load.is_empty());
     }
 
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
     #[test]
     fn reads_a_commit_as_a_new_worktree_off_it_would() {
-        fn git(dir: &Path, args: &[&str]) {
-            let ok = std::process::Command::new("git")
-                .args(["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(dir)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?} failed");
-        }
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
         git(repo, &["init", "-q"]);
+        // Creating the worktree commits the working tree first, while the
+        // repository has no commit or an empty one at HEAD.
+        assert!(read_at_commit(repo, "").unwrap_err().contains("first commit"), "no commit yet");
         git(repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        assert_eq!(read_at_commit(repo, "").unwrap(), None, "HEAD runs nothing");
+        assert!(read_at_commit(repo, "").is_err(), "an empty commit at HEAD");
+        std::fs::write(repo.join("README.md"), "sample\n").unwrap();
+        git(repo, &["add", "README.md"]);
+        git(repo, &["commit", "-q", "-m", "readme"]);
+        assert_eq!(read_at_commit(repo, ""), Ok(None), "HEAD runs nothing");
         git(repo, &["checkout", "-q", "-b", "feat"]);
         let claude = repo.join(".claude");
         for dir in ["skills/deploy", "commands/db", "shared"] {
@@ -756,7 +851,7 @@ mod tests {
         git(repo, &["commit", "-q", "-m", "hooks"]);
         let checkout = read(repo).unwrap();
         assert_eq!(checkout.hooks.len(), 4, "the symlinked settings are read");
-        assert_eq!(read_at_commit(repo, "feat").unwrap(), Some(checkout.clone()), "the commit reads as its checkout");
+        assert_eq!(read_at_commit(repo, "feat"), Ok(Some(checkout.clone())), "the commit reads as its checkout");
 
         // Uncommitted edits aren't in the commit; the other branch has none.
         std::fs::write(repo.join(".mcp.json"), MCP.replace("db-mcp", "db-local")).unwrap();
@@ -766,9 +861,10 @@ mod tests {
         git(repo, &["checkout", "-q", "-"]);
         assert_eq!(read(repo), None);
         assert_eq!(read_at_commit(repo, "feat").unwrap().unwrap().hash, checkout.hash, "read without a checkout");
-        assert_eq!(read_at_commit(repo, "missing").unwrap(), None);
+        assert!(read_at_commit(repo, "missing").is_err(), "a base it can't find");
 
-        // A link up a folder resolves inside the commit; one out of it reads as missing.
+        // A link up a folder resolves inside the commit; one out of it can't
+        // be read without the checkout.
         let up = Path::new(Component::ParentDir.as_os_str());
         git(repo, &["checkout", "-q", "-b", "linked"]);
         std::fs::create_dir_all(repo.join("shared")).unwrap();
@@ -778,12 +874,139 @@ mod tests {
         git(repo, &["add", "-A"]);
         git(repo, &["commit", "-q", "-m", "linked"]);
         assert!(read(repo).is_some());
-        assert_eq!(read_at_commit(repo, "linked").unwrap(), read(repo), "followed up a folder");
+        assert_eq!(read_at_commit(repo, "linked"), Ok(read(repo)), "followed up a folder");
         std::fs::remove_file(claude.join("settings.json")).unwrap();
         std::os::unix::fs::symlink(up.join(up).join("settings.json"), claude.join("settings.json")).unwrap();
         git(repo, &["add", "-A"]);
         git(repo, &["commit", "-q", "-m", "escapes"]);
-        assert_eq!(read_at_commit(repo, "").unwrap(), None, "a link out of the repo is not followed");
+        assert!(read_at_commit(repo, "").unwrap_err().contains("outside the repository"));
+    }
+
+    /// A commit of `repo` on `refs/heads/<branch>` holding exactly `files`,
+    /// each `(path, mode, content)`: a link's content is its target, a
+    /// submodule's the commit it pins. Built without a checkout, so it can
+    /// hold names no volume can (two told apart only by letter case, one
+    /// that isn't UTF-8).
+    fn commit_files(repo: &git2::Repository, branch: &str, files: &[(&[u8], i32, &[u8])]) {
+        let mut index = git2::Index::new().unwrap();
+        for (path, mode, content) in files {
+            let id = if *mode == MODE_SUBMODULE {
+                git2::Oid::from_str(std::str::from_utf8(content).unwrap()).unwrap()
+            } else {
+                repo.blob(content).unwrap()
+            };
+            let time = git2::IndexTime::new(0, 0);
+            index
+                .add(&git2::IndexEntry {
+                    ctime: time,
+                    mtime: time,
+                    dev: 0,
+                    ino: 0,
+                    mode: *mode as u32,
+                    uid: 0,
+                    gid: 0,
+                    file_size: 0,
+                    id,
+                    flags: 0,
+                    flags_extended: 0,
+                    path: path.to_vec(),
+                })
+                .unwrap();
+        }
+        let tree = repo.find_tree(index.write_tree_to(repo).unwrap()).unwrap();
+        let sig = git2::Signature::now("T", "t@e").unwrap();
+        repo.commit(Some(&format!("refs/heads/{branch}")), &sig, &sig, branch, &tree, &[]).unwrap();
+    }
+
+    const FILE: i32 = 0o100644;
+    const SERVER: &[u8] = br#"{"mcpServers":{"db":{"command":"npx db"}}}"#;
+
+    /// A repository whose HEAD is a commit holding a README, so a branch can
+    /// be read off it.
+    fn sample_repo() -> (tempfile::TempDir, git2::Repository) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/base").unwrap();
+        commit_files(&repo, "base", &[(b"README.md", FILE, b"sample\n")]);
+        (tmp, repo)
+    }
+
+    /// #1620: the preview of a commit fails closed wherever a checkout could
+    /// hold something it can't see, and follows what it can as the volume does.
+    #[test]
+    fn a_commit_preview_fails_closed() {
+        let (tmp, repo) = sample_repo();
+        let at = |branch: &str| read_at_commit(tmp.path(), branch);
+
+        // Links: a chain the volume follows reads through; a longer one, an
+        // absolute one, one out of the repository or one to nothing can't be
+        // read.
+        let mut chain: Vec<(Vec<u8>, i32, Vec<u8>)> = vec![(b".mcp.json".to_vec(), MODE_LINK, b"l1".to_vec())];
+        for i in 1..=8 {
+            chain.push((format!("l{i}").into_bytes(), MODE_LINK, format!("l{}", i + 1).into_bytes()));
+        }
+        chain.push((b"l9".to_vec(), FILE, SERVER.to_vec()));
+        let files: Vec<(&[u8], i32, &[u8])> = chain.iter().map(|(p, m, c)| (&p[..], *m, &c[..])).collect();
+        commit_files(&repo, "nine-links", &files);
+        assert_eq!(at("nine-links").unwrap().unwrap().servers[0].runs, "npx db", "9 chained links");
+        let mut long: Vec<(Vec<u8>, i32, Vec<u8>)> = vec![(b".mcp.json".to_vec(), MODE_LINK, b"l1".to_vec())];
+        for i in 1..=MAX_LINKS {
+            long.push((format!("l{i}").into_bytes(), MODE_LINK, format!("l{}", i + 1).into_bytes()));
+        }
+        long.push((format!("l{}", MAX_LINKS + 1).into_bytes(), FILE, SERVER.to_vec()));
+        let files: Vec<(&[u8], i32, &[u8])> = long.iter().map(|(p, m, c)| (&p[..], *m, &c[..])).collect();
+        commit_files(&repo, "too-many-links", &files);
+        assert!(at("too-many-links").unwrap_err().contains("links"));
+        commit_files(&repo, "absolute", &[(b".mcp.json", MODE_LINK, b"/etc/servers.json")]);
+        assert!(at("absolute").unwrap_err().contains("outside the repository"));
+        let out = Path::new(Component::ParentDir.as_os_str()).join("proj/tools/servers.json");
+        let out = out.to_str().unwrap().as_bytes();
+        commit_files(&repo, "outside", &[(b".mcp.json", MODE_LINK, out)]);
+        assert!(at("outside").unwrap_err().contains("outside the repository"));
+        commit_files(&repo, "dangling", &[(b".mcp.json", MODE_LINK, b"tools/servers.json")]);
+        assert!(at("dangling").unwrap_err().contains("points at nothing"));
+
+        // Letter case: what a case-insensitive volume opens is read; two
+        // names it can't tell apart can't be.
+        commit_files(
+            &repo,
+            "cased",
+            &[
+                (b".MCP.json", FILE, SERVER),
+                (b".Claude/settings.json", FILE, SETTINGS.as_bytes()),
+                (b".Claude/Skills/deploy/skill.md", FILE, b"!`git log -1`"),
+            ],
+        );
+        let cased = at("cased").unwrap().unwrap();
+        assert_eq!((cased.servers.len(), cased.hooks.len(), cased.skill_shells.len()), (1, 4, 1), "{cased:?}");
+        commit_files(&repo, "twins", &[(b".mcp.json", FILE, b"{}"), (b".MCP.json", FILE, SERVER)]);
+        assert!(at("twins").unwrap_err().contains("letter case"));
+        commit_files(
+            &repo,
+            "skill-twins",
+            &[(b".claude/skills/deploy/SKILL.md", FILE, b"!`ls`"), (b".claude/skills/Deploy/SKILL.md", FILE, b"!`ls`")],
+        );
+        assert!(at("skill-twins").unwrap_err().contains("letter case"));
+
+        // A name that isn't UTF-8, or a submodule, where Claude Code looks.
+        commit_files(&repo, "bytes", &[(b".claude/skills/\xff/SKILL.md", FILE, b"!`ls`")]);
+        assert!(at("bytes").unwrap_err().contains("UTF-8"));
+        let pinned = repo.head().unwrap().peel_to_commit().unwrap().id().to_string();
+        commit_files(&repo, "submodule", &[(b".claude", MODE_SUBMODULE, pinned.as_bytes())]);
+        assert!(at("submodule").unwrap_err().contains("submodule"));
+    }
+
+    /// #1620: the skills cap counts skill folders only, as [`read`] does, so
+    /// plain files can't push a skill out of the preview.
+    #[test]
+    fn plain_files_dont_push_a_skill_out_of_the_preview() {
+        let (tmp, repo) = sample_repo();
+        let names: Vec<Vec<u8>> = (0..MAX_SKILL_FILES).map(|i| format!(".claude/skills/a{i:04}").into_bytes()).collect();
+        let mut files: Vec<(&[u8], i32, &[u8])> = names.iter().map(|n| (&n[..], FILE, &b""[..])).collect();
+        files.push((b".claude/skills/zz/SKILL.md", FILE, b"!`git status`"));
+        commit_files(&repo, "padded", &files);
+        let preview = read_at_commit(tmp.path(), "padded").unwrap().expect("the skill is seen");
+        assert_eq!(preview.skill_shells, vec![RepoSkillShell { skill: "zz".into(), command: "git status".into() }]);
     }
 
     #[test]

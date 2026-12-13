@@ -57,6 +57,12 @@ export function repoHooksSkippedLine(notice: RepoHooksNotice): string {
     ? "Skipped: this repo's hooks changed since you approved them."
     : "Skipped: this repo's hooks aren't approved yet.";
 }
+/** A Routine whose repo hooks can't be read from git before its fire (#1620):
+ *  the line, and its tooltip. */
+export const REPO_HOOKS_UNREADABLE_LINE = "Can't preview this repo's hooks. Each fire checks them in its checkout first.";
+export const REPO_HOOKS_UNREADABLE_TITLE =
+  "Octopush can't read this Routine's repo hooks from git before it fires: a link, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in and skips if they run anything you haven't approved.";
+
 export const RUN_WITH_THESE = "Run with these";
 export const RUN_WITH_THESE_TITLE =
   "Approve this version of the repo's hooks and MCP servers for this project. If they change, Octopush asks again.";
