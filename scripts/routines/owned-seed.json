@@ -16,7 +16,8 @@
           "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         }
       ],
-      "flags": []
+      "flags": [],
+      "media": "clip:collision-radar"
     },
     {
       "id": "P2",
@@ -29,7 +30,8 @@
           "source": "https://octopush.sh/"
         }
       ],
-      "flags": []
+      "flags": [],
+      "media": "clip:first-build-decision"
     },
     {
       "id": "P3",
@@ -42,7 +44,8 @@
           "source": "https://octopush.sh/docs/free-vs-pro/"
         }
       ],
-      "flags": []
+      "flags": [],
+      "media": "clip:direct-run"
     },
     {
       "id": "P4",
@@ -60,7 +63,8 @@
           "source": "https://octopush.sh/docs/free-vs-pro/"
         }
       ],
-      "flags": []
+      "flags": [],
+      "media": "clip:model-suggestion"
     },
     {
       "id": "P5",
@@ -79,7 +83,8 @@
       ],
       "flags": [
         "plan-boundary"
-      ]
+      ],
+      "media": "blog"
     },
     {
       "id": "P6",
@@ -98,7 +103,8 @@
       ],
       "flags": [
         "plan-boundary"
-      ]
+      ],
+      "media": "clip:connect-ollama"
     },
     {
       "id": "P7",
@@ -111,7 +117,8 @@
           "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         }
       ],
-      "flags": []
+      "flags": [],
+      "media": "clip:run-grids"
     },
     {
       "id": "P8",
@@ -124,7 +131,8 @@
           "source": "https://github.com/octopush-sh/octopush/blob/v0.4.196/docs/FEATURES.md"
         }
       ],
-      "flags": []
+      "flags": [],
+      "media": "clip:four-panes"
     }
   ]
 }

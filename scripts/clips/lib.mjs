@@ -15,9 +15,13 @@ export function parseChangeset(text) {
   return { meta, body: m[2].trim() };
 }
 
-/** Parse `<version|unreleased> [--slug s] [--force] [--verbose] [--keep-raw]`. */
+/**
+ * Parse `<version|unreleased> [--slug s] [--force] [--verbose] [--keep-raw] [--max-mb n]`.
+ * `--max-mb` raises the size cap (1–50 MB) for clips made for elsewhere, such as the
+ * owned social posts; the What's new tips keep MAX_CLIP_BYTES.
+ */
 export function parseArgs(argv) {
-  const out = { dir: null, slug: null, force: false, verbose: false, keepRaw: false };
+  const out = { dir: null, slug: null, force: false, verbose: false, keepRaw: false, maxBytes: MAX_CLIP_BYTES };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--force") out.force = true;
@@ -25,6 +29,11 @@ export function parseArgs(argv) {
     else if (a === "--keep-raw") out.keepRaw = true;
     else if (a === "--slug") out.slug = argv[++i] ?? null;
     else if (a.startsWith("--slug=")) out.slug = a.slice(7);
+    else if (a === "--max-mb") {
+      const mb = Number(argv[++i]);
+      if (!(mb >= 1 && mb <= 50)) throw new Error("--max-mb takes a number of megabytes from 1 to 50");
+      out.maxBytes = Math.round(mb * 1024 * 1024);
+    }
     else if (!a.startsWith("-") && out.dir === null) out.dir = a.replace(/^v(?=\d)/, "");
     else throw new Error(`unexpected argument "${a}"`);
   }

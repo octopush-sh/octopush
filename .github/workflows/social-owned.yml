@@ -9,6 +9,13 @@
 #   release  the same for the release just promoted (1–2 posts)
 #   seed     no agent: files the hand-written first batch
 #            (scripts/routines/owned-seed.json) the same way
+#   clips    preview only: records every clip of owned-media.json and keeps
+#            them as a workflow artifact; files nothing, no Buffer
+#
+# Each post names a clip or picture from a fixed list (owned-media.mjs). The
+# clips are recorded here, after the agent, with the What's new recorder
+# (scripts/clips: the real frontend on mocked data, headless Chromium) and
+# uploaded to Buffer with the draft. A clip that fails leaves its post as text.
 #
 # The agent has no GitHub and no Buffer access (agent.mjs role `social`). As in
 # social.yml, owned.mjs validates the file and files the issue with an
@@ -33,9 +40,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: agent writes the posts; seed files owned-seed.json (no agent)
+        description: agent writes the posts; seed files owned-seed.json (no agent); clips records a preview of every clip (nothing filed)
         type: choice
-        options: [agent, seed]
+        options: [agent, seed, clips]
         default: agent
       kind:
         description: weekly, or release (about the latest stable release)
@@ -88,6 +95,7 @@ jobs:
 
       - name: Web token (check and context — revoked before the agent)
         id: read-token
+        if: env.MODE != 'clips'
         continue-on-error: true
         uses: actions/create-github-app-token@v3
         with:
@@ -100,7 +108,7 @@ jobs:
           permission-contents: read
 
       - name: Web lane offline?
-        if: steps.read-token.outcome == 'failure'
+        if: env.MODE != 'clips' && steps.read-token.outcome == 'failure'
         run: echo "::warning title=web lane::no octopush-web token (is the Octopush Cycle App installed on octopush-web?) — nowhere to file, skipping"
 
       - name: Already filed?
@@ -154,6 +162,44 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: node "$RUNNER_TEMP/routines/agent.mjs" social "$RUNNER_TEMP/prompt.md"
 
+      # No token in this step. It runs main's own code (the job is main-only),
+      # and only if the agent left the checkout as it was: the agent may write
+      # .agent-out/ alone. What to record comes from owned-media.json, never
+      # from the agent's text.
+      - name: Record the clips
+        id: clips
+        if: steps.check.outputs.go == '1' || env.MODE == 'clips'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain --untracked-files=all | grep -v '^?? \.agent-out/' || true)" ]; then
+            echo "::warning title=clips::the checkout changed after the agent ran — no clips this time"; exit 0
+          fi
+          case "$MODE" in seed) src=seed ;; clips) src=all ;; *) src=.agent-out/social-owned.json ;; esac
+          [ "$src" != .agent-out/social-owned.json ] || [ -f "$src" ] || { echo "no posts file, no clips"; exit 0; }
+          dir="$RUNNER_TEMP/owned-media"
+          n="$(node scripts/routines/owned-media.mjs plan "$src" "$dir" $TAG)"
+          echo "$n clip(s) to record"
+          [ "$n" -gt 0 ] || exit 0
+          npm ci --no-audit --no-fund
+          npm i --no-save --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+          command -v ffmpeg >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ffmpeg; }
+          node scripts/clips/record.mjs unreleased --from "$dir" --max-mb 8 || echo "::warning title=clips::some clips failed to record; their posts go out as text"
+          node scripts/routines/owned-media.mjs mp4 "$dir"
+
+      - name: Keep the clips (preview)
+        if: env.MODE == 'clips'
+        uses: actions/upload-artifact@v7
+        with:
+          name: owned-clips
+          path: ${{ runner.temp }}/owned-media/*.mp4
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Web token (file the issue)
         id: post-token
         continue-on-error: true
@@ -183,6 +229,7 @@ jobs:
           BUFFER_CHANNEL_X: ${{ vars.BUFFER_CHANNEL_X }}
           BUFFER_CHANNEL_BLUESKY: ${{ vars.BUFFER_CHANNEL_BLUESKY }}
           BUFFER_CHANNEL_LINKEDIN: ${{ vars.BUFFER_CHANNEL_LINKEDIN }}
+          OWNED_MEDIA_DIR: ${{ runner.temp }}/owned-media
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail

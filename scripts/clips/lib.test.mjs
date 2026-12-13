@@ -51,11 +51,14 @@ test("steps are normalised (default action none, text only when given)", () => {
 });
 
 test("parseArgs", () => {
-  assert.deepEqual(parseArgs(["v0.4.89", "--slug", "x", "--force", "--verbose"]), { dir: "0.4.89", slug: "x", force: true, verbose: true, keepRaw: false });
+  assert.deepEqual(parseArgs(["v0.4.89", "--slug", "x", "--force", "--verbose"]), { dir: "0.4.89", slug: "x", force: true, verbose: true, keepRaw: false, maxBytes: MAX_CLIP_BYTES });
   assert.equal(parseArgs(["unreleased"]).dir, "unreleased");
   assert.throws(() => parseArgs([]), /usage/);
   assert.throws(() => parseArgs(["latest"]), /usage/);
   assert.throws(() => parseArgs(["unreleased", "--nope"]), /unexpected/);
+  assert.equal(parseArgs(["unreleased", "--max-mb", "8"]).maxBytes, 8 * 1024 * 1024);
+  assert.throws(() => parseArgs(["unreleased", "--max-mb", "0"]), /1 to 50/);
+  assert.throws(() => parseArgs(["unreleased", "--max-mb", "x"]), /1 to 50/);
 });
 
 test("parseChangeset reads frontmatter", () => {

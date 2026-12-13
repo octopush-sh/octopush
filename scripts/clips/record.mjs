@@ -3,7 +3,7 @@
 // `steps` (docs/WHATS-NEW.md §4–5, scripts/clips/README.md).
 //
 //   npm run clips:record -- <version|unreleased> [--slug <s>] [--force] [--verbose]
-//                           [--from <dir>] [--keep-raw]
+//                           [--from <dir>] [--keep-raw] [--max-mb <n>]
 //
 // Runs the REAL frontend (clips.html → src/clips/entry.tsx) on a Vite dev
 // server, with Tauri IPC mocked from a scenario (scripts/clips/scenarios/),
@@ -214,13 +214,13 @@ function encode(raw, out, leadSec, rung) {
 }
 
 /** Re-encode until it fits; returns the final size or null when it cannot fit. */
-function fitClip(raw, dest, leadSec, durationSec, tmp, verbose) {
+function fitClip(raw, dest, leadSec, durationSec, tmp, verbose, limit = MAX_CLIP_BYTES) {
   const candidate = join(tmp, "fit.webm");
-  for (let i = firstRung(durationSec); i < ENCODE_LADDER.length; i++) {
+  for (let i = firstRung(durationSec, { limit }); i < ENCODE_LADDER.length; i++) {
     const rung = ENCODE_LADDER[i];
     const size = encode(raw, candidate, leadSec, rung);
     if (verbose) log(`  encode ${rung.fps} fps · ${rung.kbps} kbps → ${(size / 1024).toFixed(0)} KB`);
-    const d = fitDecision(size, i);
+    const d = fitDecision(size, i, { limit });
     if (d === "accept") { copyFileSync(candidate, dest); return size; }
     if (d === "give-up") return null;
   }
@@ -279,12 +279,12 @@ async function main() {
         if (opts.keepRaw) copyFileSync(r.raw, join(dir, `${item.slug}.raw.webm`));
         let size;
         if (ffmpeg) {
-          size = fitClip(r.raw, dest, r.leadSec, r.durationSec, tmp, opts.verbose);
+          size = fitClip(r.raw, dest, r.leadSec, r.durationSec, tmp, opts.verbose, opts.maxBytes);
         } else {
           const rawSize = statSync(r.raw).size;
-          size = fitDecision(rawSize, ENCODE_LADDER.length - 1) === "accept" ? (copyFileSync(r.raw, dest), rawSize) : null;
+          size = fitDecision(rawSize, ENCODE_LADDER.length - 1, { limit: opts.maxBytes }) === "accept" ? (copyFileSync(r.raw, dest), rawSize) : null;
         }
-        if (size == null) { warn(`${item.slug}: could not fit under ${MAX_CLIP_BYTES / 1024 / 1024} MB — skipped`); failures++; continue; }
+        if (size == null) { warn(`${item.slug}: could not fit under ${(opts.maxBytes / 1024 / 1024).toFixed(1)} MB — skipped`); failures++; continue; }
         log(`  ✓ ${relative(ROOT, dest)} · ${(size / 1024).toFixed(0)} KB · ${r.durationSec.toFixed(1)} s`);
       } catch (e) {
         warn(`${item.slug}: ${e.message.split("\n")[0]}`);

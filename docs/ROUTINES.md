@@ -679,8 +679,9 @@ accounts (X, Bluesky, the LinkedIn company page) around
 backup schedule at 11:10 skips a week already filed), and once after each successful
 `promote.yml` (kind `release`, about the latest stable release; `promote.yml` edits the release
 with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its completion).
-**Run workflow** takes `mode` (`agent`, or `seed` to file the hand-written first batch
-[`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent) and `kind`.
+**Run workflow** takes `mode` (`agent`; `seed` to file the hand-written first batch
+[`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent; or `clips` to record
+every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
 
 - **The agent** (role `social`, brief `briefs/social-owned.md`) has web search, the checkout
   read-only and one output file, `.agent-out/social-owned.json`. No GitHub, no Buffer, no shell.
@@ -711,6 +712,20 @@ with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its 
   organizations, set `BUFFER_ORGANIZATION_ID`. The key reaches only that last step, after the
   agent has exited, and is checked against the file and the issue like the other secrets. A
   refused draft fails the run. The public log gets post ids, fingerprints and counts, never texts.
+- **Media:** each post names one `media` value from a fixed list
+  ([`owned-media.json`](../scripts/routines/owned-media.json), read by
+  [`owned-media.mjs`](../scripts/routines/owned-media.mjs)): `clip:<key>` (a released What's
+  new changeset with steps), `change:<slug>` (release runs: one of that release's changesets with
+  steps), `shot:<key>` (a `docs/screenshots/` file), `blog` (the cover image of the octopush.sh
+  blog post the text links to) or `none`. After the agent exits, and only if the checkout is
+  unchanged apart from `.agent-out/`, a step with no token records the clips with the What's new
+  recorder ([`scripts/clips`](../scripts/clips/README.md): the real frontend on mocked data,
+  headless Chromium, `--max-mb 8`) and turns them into H.264 MP4 for X. The agent picks a key; it
+  never chooses what is recorded. `post` uploads each post's file once to Buffer's media store
+  (`uploads.buffer.com`, one tus request; a video is polled until Buffer has processed it) and
+  attaches it to the post's drafts. A clip that fails to record or upload leaves that post as
+  text, and the issue's Buffer line names it. Assets no draft uses are deleted by Buffer after
+  seven days.
 - **Approval is in Buffer:** open Drafts, edit if you like, tap **Add to Queue**, or delete the
   draft. Comments on the issue are not approvals (octopush-web `marketing/README.md`, "Owned
   accounts"). Without the secret the posts are in the issue only.
