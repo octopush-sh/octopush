@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
+  activatePathLink,
   expandHome,
   findPathLinks,
   pathLinksAt,
@@ -93,6 +94,15 @@ describe("findPathLinks", () => {
   it("matches paths with letters outside ASCII", () => {
     expect(texts("docs/año/señal.md")).toEqual(["docs/año/señal.md"]);
   });
+
+  it("stays linear on long runs that almost read as a URL or a path", () => {
+    // A `\b` before the URL scheme made `a.a.a…` quadratic (~0.4s at 40k).
+    for (const text of ["a.".repeat(20_000), "a/".repeat(20_000), "a:".repeat(20_000), `/${"a".repeat(40_000)}`]) {
+      const t0 = performance.now();
+      findPathLinks(text);
+      expect(performance.now() - t0).toBeLessThan(50);
+    }
+  });
 });
 
 describe("expandHome", () => {
@@ -107,14 +117,61 @@ describe("expandHome", () => {
   });
 });
 
+describe("activatePathLink", () => {
+  const plain = { metaKey: false, ctrlKey: false };
+  const cmd = { metaKey: true, ctrlKey: false };
+  const ctrl = { metaKey: false, ctrlKey: true };
+  const opener = (home: Promise<string> = Promise.resolve("/Users/sample")) => ({
+    open: vi.fn(),
+    homeDir: vi.fn(() => home),
+    fail: vi.fn(),
+  });
+  const linkOf = (text: string) => findPathLinks(text)[0];
+
+  it("ignores a plain click", async () => {
+    const o = opener();
+    await activatePathLink(linkOf("/tmp/sample/a.ts"), plain, o);
+    await activatePathLink(linkOf("~/a.ts"), plain, o);
+    expect(o.open).not.toHaveBeenCalled();
+    expect(o.homeDir).not.toHaveBeenCalled();
+  });
+
+  it("opens on a ⌘-click or a Ctrl-click, with the line and column", async () => {
+    const o = opener();
+    await activatePathLink(linkOf("src/a.ts:12:3"), cmd, o);
+    await activatePathLink(linkOf("/tmp/sample/b.rs:40"), ctrl, o);
+    await activatePathLink(linkOf("/tmp/sample/c.md"), cmd, o);
+    expect(o.open.mock.calls).toEqual([
+      ["src/a.ts", 12, 3],
+      ["/tmp/sample/b.rs", 40, undefined],
+      ["/tmp/sample/c.md", undefined, undefined],
+    ]);
+    expect(o.homeDir).not.toHaveBeenCalled();
+  });
+
+  it("opens a ~/ path in the home folder", async () => {
+    const o = opener();
+    await activatePathLink(linkOf("~/.octopush/projects/sample/a.png:7"), cmd, o);
+    expect(o.open).toHaveBeenCalledWith("/Users/sample/.octopush/projects/sample/a.png", 7, undefined);
+  });
+
+  it("reports a ~/ path when the home folder can't be read", async () => {
+    const o = opener(Promise.reject(new Error("no home")));
+    await activatePathLink(linkOf("~/a.ts"), ctrl, o);
+    expect(o.open).not.toHaveBeenCalled();
+    expect(o.fail).toHaveBeenCalledWith("~/a.ts", expect.any(Error));
+  });
+});
+
 // ─── The buffer side ─────────────────────────────────────────────────
 
-/** A row of `cols` cells holding `text` (one cell per character; a `＊` in it
- *  stands for a wide character, taking two cells). */
+/** A row of `cols` cells holding `text`: one cell per character, two for a
+ *  wide one (a Han character or `＊`), the second of them empty, as xterm
+ *  lays a wide character out. */
 function row(text: string, cols: number, isWrapped = false): LinkBufferLine {
   const cells: Array<{ chars: string; width: number }> = [];
   for (const ch of text) {
-    if (ch === "＊") {
+    if (/[\p{Script=Han}＊]/u.test(ch)) {
       cells.push({ chars: ch, width: 2 }, { chars: "", width: 0 });
     } else {
       cells.push({ chars: ch, width: 1 });
@@ -170,9 +227,13 @@ describe("pathLinksAt", () => {
   });
 
   it("does not join a row to one that is not its continuation", () => {
-    const buf = bufferOf([row("src/compo", 10), row("nents/a.ts", 10)]);
-    expect(pathLinksAt(buf, 1)).toEqual([]);
-    expect(pathLinksAt(buf, 2).map((l) => l.path)).toEqual(["nents/a.ts"]);
+    // Full rows, so joining them would read as one path: `src/components/a.ts`.
+    const down = bufferOf([row("src/compon", 10), row("ents/a.ts", 10)]);
+    expect(pathLinksAt(down, 1)).toEqual([]);
+    expect(pathLinksAt(down, 2).map((l) => l.path)).toEqual(["ents/a.ts"]);
+    // `/tmp/components/a.ts` if joined upward.
+    const up = bufferOf([row("/tmp/compo", 10), row("nents/a.ts", 10)]);
+    expect(pathLinksAt(up, 2).map((l) => l.path)).toEqual(["nents/a.ts"]);
   });
 
   it("maps cells past a wide character", () => {
@@ -181,6 +242,14 @@ describe("pathLinksAt", () => {
     expect(link.path).toBe("src/a.ts");
     // The wide character takes columns 1–2, the space 3: the path starts at 4.
     expect(link.range).toEqual({ start: { x: 4, y: 1 }, end: { x: 11, y: 1 } });
+  });
+
+  it("reads a wide letter inside a path as one character", () => {
+    const buf = bufferOf([row("docs/日本/a.md", 20)]);
+    const [link] = pathLinksAt(buf, 1);
+    expect(link.path).toBe("docs/日本/a.md");
+    // 日 takes columns 6–7, 本 8–9: the path ends in column 14.
+    expect(link.range).toEqual({ start: { x: 1, y: 1 }, end: { x: 14, y: 1 } });
   });
 
   it("never offers a piece of a path longer than the read window", () => {

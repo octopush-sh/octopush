@@ -9,7 +9,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import { attachOsc52Clipboard } from "../lib/osc52";
 import { registerTerminalBuffer } from "../lib/terminalBuffers";
 import { joinWrappedRows } from "../lib/talkContext";
-import { expandHome, pathLinksAt } from "../lib/terminalPathLinks";
+import { activatePathLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
   PtyDataEvent,
@@ -528,7 +528,9 @@ export function TerminalPane({
     // (lib/terminalPathLinks). Absolute paths link from their root, `~/` is
     // the home folder, relative ones resolve against the workspace, a
     // `:line[:col]` lands the cursor there, and a path wrapped across rows is
-    // one link. URLs stay the WebLinksAddon's.
+    // one link. URLs stay the WebLinksAddon's. A plain click does nothing:
+    // agent output is full of paths, and selecting text in it must not jump
+    // to Review.
     //
     // Some test environments stub Terminal without `registerLinkProvider`;
     // skip the link-provider registration there.
@@ -540,22 +542,17 @@ export function TerminalPane({
             links.map((link) => ({
               range: link.range,
               text: link.text,
-              activate: () => {
-                const open = (path: string) => onOpenFileRef.current?.(path, link.line, link.col);
-                if (!link.path.startsWith("~/")) {
-                  open(link.path);
-                  return;
-                }
-                ipc.homeDir().then(
-                  (home) => open(expandHome(link.path, home)),
-                  (e) =>
+              activate: (event) =>
+                void activatePathLink(link, event, {
+                  open: (path, line, col) => onOpenFileRef.current?.(path, line, col),
+                  homeDir: ipc.homeDir,
+                  fail: (path, e) =>
                     pushToast({
                       level: "error",
                       title: "Could not open file",
-                      body: `${link.path}: ${String(e)}`,
+                      body: `${path}: ${String(e)}`,
                     }),
-                );
-              },
+                }),
             })),
           );
         },

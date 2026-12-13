@@ -37,8 +37,11 @@ const PATH_RE = new RegExp(
 );
 
 /** A URL with a scheme. Its whole run up to whitespace belongs to the
- *  web-links addon: no path link starts inside one (a `?file=src/a.ts`). */
-const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`]*/gi;
+ *  web-links addon: no path link starts inside one (a `?file=src/a.ts`).
+ *  The scheme starts where a scheme character doesn't precede it: a `\b`
+ *  there would try again after every dot of an `a.a.a…` run, each try
+ *  scanning to its end (quadratic); the lookbehind keeps it linear. */
+const URL_RE = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`]*/gi;
 
 export interface PathLink {
   /** Index of the link's first character in the scanned text. */
@@ -84,6 +87,40 @@ export function findPathLinks(text: string): PathLink[] {
 export function expandHome(path: string, home: string): string {
   if (!path.startsWith("~/")) return path;
   return `${home.replace(/\/+$/, "")}${path.slice(1)}`;
+}
+
+/** What opening a path link needs from the pane around it. */
+export interface PathLinkOpener {
+  /** Opens the file at `path`; `line` and `col` are 1-based. */
+  open: (path: string, line?: number, col?: number) => void;
+  /** The user's home folder, for a `~/` path. */
+  homeDir: () => Promise<string>;
+  /** A `~/` path whose home folder couldn't be read. */
+  fail: (path: string, error: unknown) => void;
+}
+
+/**
+ * A click on a path link: a ⌘- or Ctrl-click opens it, with its line and
+ * column and `~/` expanded; a plain click does nothing, so selecting text in
+ * the terminal and focusing the pane never jump to Review. Resolves once the
+ * path is handed on or the click is ignored.
+ */
+export async function activatePathLink(
+  link: PathLink,
+  event: Pick<MouseEvent, "metaKey" | "ctrlKey">,
+  opener: PathLinkOpener,
+): Promise<void> {
+  if (!event.metaKey && !event.ctrlKey) return;
+  let path = link.path;
+  if (path.startsWith("~/")) {
+    try {
+      path = expandHome(path, await opener.homeDir());
+    } catch (e) {
+      opener.fail(link.path, e);
+      return;
+    }
+  }
+  opener.open(path, link.line, link.col);
 }
 
 // ─── The buffer side ─────────────────────────────────────────────────
