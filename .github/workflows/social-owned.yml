@@ -16,7 +16,8 @@
 # Buffer key reaches only that last step, after the agent has exited. Buffer is
 # asked for drafts only (saveToDraft): nothing is published until the owner
 # opens Buffer → Drafts and taps Add to Queue. Without the BUFFER_API_KEY
-# secret the posts are filed in the issue only.
+# secret the posts are filed in the issue only. The routine is inert until
+# octopush-web's marketing/README.md on main has an "Owned accounts" section.
 name: social-owned
 
 on:
@@ -177,6 +178,9 @@ jobs:
           OCTOPUSH_SECRETS: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           BUFFER_ORGANIZATION_ID: ${{ vars.BUFFER_ORGANIZATION_ID }}
+          BUFFER_CHANNEL_X: ${{ vars.BUFFER_CHANNEL_X }}
+          BUFFER_CHANNEL_BLUESKY: ${{ vars.BUFFER_CHANNEL_BLUESKY }}
+          BUFFER_CHANNEL_LINKEDIN: ${{ vars.BUFFER_CHANNEL_LINKEDIN }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail

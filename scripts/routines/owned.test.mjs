@@ -6,7 +6,7 @@ import { makeGh } from "./gh.mjs";
 import { MARKETING_FILES } from "./social.mjs";
 import {
   xLength, blueskyLength, linkedinLength, linkOk, textProblems, checkPost, preparePosts, ownedBody, seenFingerprints,
-  DRAFT_INPUT, makeBuffer, bufferChannels, saveDrafts, alreadyFiled, post, linkBudget, SEED_FILE, CAPS, TITLE,
+  DRAFT_INPUT, makeBuffer, bufferChannels, saveDrafts, alreadyFiled, post, linkBudget, SEED_FILE, CAPS, TITLE, sourceOk, forBuffer, ownedAllowed,
 } from "./owned.mjs";
 
 delete process.env.GITHUB_ACTIONS;
@@ -29,10 +29,11 @@ const errs = (o) => checkPost(o).errors ?? [];
 const batch = (...posts) => JSON.stringify({ posts });
 const capture = () => { const out = []; return { out, log: (s) => out.push(String(s)), err: (s) => out.push(String(s)) }; };
 
-function fakeGh(routes) {
+function fakeGh(routes, { failWrites = false } = {}) {
   const writes = [];
   const run = (args, input) => {
     if (args[0] === "-X") {
+      if (failWrites) throw new Error("HTTP 502");
       const [, method, path] = args;
       writes.push({ method, path, body: JSON.parse(input ?? "{}") });
       return JSON.stringify({ number: 900 + writes.length, html_url: `https://gh/${path}/${900 + writes.length}` });
@@ -44,8 +45,8 @@ function fakeGh(routes) {
   return { gh: makeGh(run), writes };
 }
 const b64 = (s) => ({ content: Buffer.from(s).toString("base64") });
-const webRoutes = (issues = []) => [
-  ...MARKETING_FILES.map((f) => [new RegExp(`contents/${f.replace(/[./]/g, "\\$&")}\\?ref=main$`), b64(`rules from ${f}`)]),
+const webRoutes = (issues = [], { owned = true } = {}) => [
+  ...MARKETING_FILES.map((f) => [new RegExp(`contents/${f.replace(/[./]/g, "\\$&")}\\?ref=main$`), b64(`rules from ${f}${owned && f.endsWith("README.md") ? "\n\n## Owned accounts\n\nApproval is Add to Queue in Buffer." : ""}`)]),
   [/contents\/src\/content\/docs\/docs\/free-vs-pro\.md\?ref=main$/, b64("Free is $0")],
   [/issues\?state=all&labels=social/, issues],
   [/\/comments$/, []],
@@ -69,10 +70,10 @@ function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs
 }
 
 // ---------------------------------------------------------------- lengths
-test("lengths: X counts a link as 23, Bluesky as host + 16, LinkedIn as 24", () => {
+test("lengths: X counts a link as 23, LinkedIn as 24, Bluesky counts it whole", () => {
   const url = "https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/";
   assert.equal(xLength(`hi ${url}`), 3 + 23);
-  assert.equal(blueskyLength(`hi ${url}`), 3 + "octopush.sh".length + 16);
+  assert.equal(blueskyLength(`hi ${url}`), 3 + url.length, "Bluesky counts the whole link");
   assert.equal(linkedinLength(`hi ${url}`), 3 + 24);
   assert.equal(xLength("a".repeat(280)), 280);
   assert.equal(xLength("漢"), 2, "CJK counts 2 on X");
@@ -107,7 +108,13 @@ test("the text rules: length, hype, emoji, mentions, hashtags, HTML, other produ
   assert.ok(errs(p({ x: "A <b>bold</b> claim." })).some((e) => /HTML/.test(e)));
   assert.ok(errs(p({ x: "Better than Cursor for this." })).some((e) => /another product/.test(e)));
   assert.ok(errs(p({ x: "Read https://example.com/x" })).some((e) => /link/.test(e)));
-  assert.deepEqual(errs(p({ x: "Write to dev@octopush.sh any time." })).filter((e) => /@mention/.test(e)), [], "an email address is not a mention");
+  assert.deepEqual(errs(p({ x: "Write to dev@octopush.sh any time." })).filter((e) => /@mention|bare domain/.test(e)), [], "an email address is not a mention");
+  assert.ok(errs(p({ x: "Try bit.ly/abc today." })).some((e) => /bare domain/.test(e)));
+  assert.ok(errs(p({ x: "See evil.com for more." })).some((e) => /bare domain/.test(e)));
+  assert.ok(errs(p({ x: "Get it at octopush.sh today." })).some((e) => /bare domain/.test(e)));
+  assert.deepEqual(errs(p({ x: "Works with Node.js and package.json." })).filter((e) => /bare domain/.test(e)), []);
+  assert.ok(errs(p({ x: "Thanks ＠someone." })).some((e) => /look-alike/.test(e)), "fullwidth @");
+  assert.ok(errs(p({ x: "Better than Cur\u200Bsor." })).some((e) => /invisible/.test(e)));
 });
 
 test("X and Bluesky are required, LinkedIn optional; unknown fields and pillars are refused", () => {
@@ -124,6 +131,9 @@ test("talk of plans or prices needs the plan-boundary flag", () => {
   assert.ok(errs(p({ bluesky: "Octopush Free includes 25 Direct runs a month." })).some((e) => /plan-boundary/.test(e)));
   assert.deepEqual(errs(p({ x: "Pro unlocks unlimited Direct runs.", flags: ["plan-boundary"] })), []);
   assert.ok(errs(p({ flags: ["approved"] })).some((e) => /flags/.test(e)));
+  for (const t of ["Parallel Direct runs in the background.", "Security is never paywalled.", "Your keys stay on your Mac.", "Zero telemetry.", "Only €20."])
+    assert.ok(errs(p({ x: t, bluesky: t })).some((e) => /plan-boundary/.test(e)), t);
+  assert.deepEqual(errs(p({ x: "Plan on one model, build on another.", bluesky: "Plan on one model." })), [], "the verb plan is not a plan");
 });
 
 test("every claim needs a source on the app repo or octopush.sh", () => {
@@ -131,6 +141,12 @@ test("every claim needs a source on the app repo or octopush.sh", () => {
   assert.ok(errs(p({ claims: [{ claim: "x", source: "https://news.ycombinator.com/" }] })).some((e) => /claims #1/.test(e)));
   assert.ok(errs(p({ claims: [{ claim: "x", source: "https://github.com/someone/octopush" }] })).some((e) => /claims #1/.test(e)));
   assert.deepEqual(errs(p({ claims: [{ claim: "x", source: "https://github.com/octopush-sh/octopush/releases/tag/v0.4.174" }] })), []);
+  assert.ok(sourceOk("https://github.com/octopush-sh/octopush/blob/v0.4.174/docs/FEATURES.md"));
+  assert.ok(sourceOk("https://octopush.sh/docs/free-vs-pro/"));
+  for (const bad of [
+    "https://github.com/octopush-sh/octopush/issues/1", "https://github.com/octopush-sh/octopush/pull/2", "https://github.com/octopush-sh/octopush/blob/main/README.md",
+    "https://octopush.sh/x) [evil](https://evil.sh", "https://octopush.sh/a b", "https://octopush.sh/?q=1", "https://github.com/octopush-sh/octopush/blob/v1.0.0/../x",
+  ]) assert.ok(!sourceOk(bad), bad);
 });
 
 // ---------------------------------------------------------------- a batch
@@ -138,10 +154,14 @@ test("a batch: bad posts, repeats and posts over the link budget are left out", 
   const link = (id, x) => p({ id, x: `${x} https://octopush.sh/`, bluesky: `${x} https://octopush.sh/` });
   const raw = batch(p(), p({ id: "P2" }), link("P3", "One."), link("P4", "Two."), p({ id: "P5", x: "A revolutionary IDE." }));
   const r = preparePosts(raw);
-  assert.deepEqual(r.posts.map((q) => q.id), ["P1", "P3", "P4"]);
-  assert.equal(linkBudget(5), 2);
-  assert.deepEqual(r.rejected.map((q) => q.label), ["P2", "P5"]);
+  assert.equal(linkBudget(3), 1, "the budget counts the 3 kept posts, not the 5 written");
+  assert.deepEqual(r.posts.map((q) => q.id), ["P1", "P3"]);
+  assert.deepEqual(r.rejected.map((q) => q.label), ["P2", "P5", "P4"]);
   assert.match(r.rejected[0].reasons[0], /same X text/);
+  assert.match(r.rejected[2].reasons[0], /link budget/);
+  const bsLink = p({ id: "P2", x: "No link on X.", bluesky: "But one here https://octopush.sh/" });
+  const r2 = preparePosts(batch(link("P1", "One."), bsLink, p({ id: "P3", x: "Third." })));
+  assert.deepEqual(r2.posts.map((q) => q.id), ["P1", "P3"], "a link on Bluesky counts too");
   const seen = new Set([checkPost(p()).post.fp]);
   assert.deepEqual(preparePosts(batch(p()), { seen }).errors, ["no usable post"], "a post drafted in an earlier week is not drafted again");
   assert.deepEqual(preparePosts("{oops").errors, ["social-owned.json is not valid JSON"]);
@@ -155,6 +175,8 @@ test("the checked-in seed batch passes the validator whole", () => {
   assert.equal(r.errors, undefined, JSON.stringify(r.errors));
   assert.deepEqual(r.rejected, [], JSON.stringify(r.rejected));
   assert.equal(r.posts.length, JSON.parse(raw).posts.length);
+  assert.equal(forBuffer(r.posts, { seed: true }).length, r.posts.length, "the reviewed seed goes to Buffer whole");
+  assert.ok(forBuffer(r.posts).length < r.posts.length, "an agent's plan-boundary post would not");
 });
 
 // ---------------------------------------------------------------- the issue
@@ -167,6 +189,12 @@ test("the issue quotes each text, and its fingerprints are read back next week",
   const fps = seenFingerprints(issues, NOW + 7 * DAYMS, webIds);
   assert.deepEqual([...fps].sort(), posts.map((q) => q.fp).sort());
   assert.equal(seenFingerprints([{ ...issues[0], user: { login: "stranger" } }], NOW, webIds).size, 0, "only the bot's issues count");
+  const later = preparePosts(batch(p({ id: "P1", x: "From a manual run.", bluesky: "From a manual run." }))).posts;
+  const comment = ownedBody({ posts: later, buffer: { ok: true, created: 0, failed: 0, skipped: [] }, title: "x" });
+  const withComments = [{ ...issues[0], comments: 2 }];
+  const fps2 = seenFingerprints(withComments, NOW, webIds, () => [{ user: { login: BOT }, body: comment }, { user: { login: "stranger" }, body: ownedBody({ posts: preparePosts(batch(p({ x: "Stranger.", bluesky: "Stranger." }))).posts, buffer: { ok: true, created: 0, failed: 0, skipped: [] }, title: "y" }) }]);
+  assert.ok(fps2.has(later[0].fp), "the bot's comment counts");
+  assert.equal(fps2.size, 3, "a stranger's comment doesn't");
 });
 
 test("alreadyFiled: this week's issue, or this release's", () => {
@@ -188,8 +216,8 @@ test("Buffer: every post input is a draft, and no other query can be sent", asyn
   await assert.rejects(call("mutation { deletePost(input: {id: \"1\"}) { __typename } }"), /refusing/);
 });
 
-test("Buffer: one draft per post per connected channel, LinkedIn skipped when not connected", async () => {
-  const { call, calls } = fakeBuffer();
+test("Buffer: one draft per post per connected channel; LinkedIn only when its channel is pinned", async () => {
+  const { call, calls } = fakeBuffer({ channels: [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }, { id: "c-li", service: "linkedin" }] });
   const { posts } = preparePosts(batch(p(), p({ id: "P2", x: "Second.", bluesky: "Second.", linkedin: "Second, longer." })));
   const c = capture();
   const r = await saveDrafts(call, posts, c);
@@ -203,6 +231,11 @@ test("Buffer: one draft per post per connected channel, LinkedIn skipped when no
   assert.equal(calls[0].url, "https://api.buffer.com");
   assert.equal(calls[0].auth, "Bearer buf-key-0123456789");
   assert.ok(!c.out.join("\n").includes("Second"), "no post text in the public log");
+  const pinned = fakeBuffer({ channels: [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }, { id: "c-li", service: "linkedin" }] });
+  assert.equal((await saveDrafts(pinned.call, posts, { pinned: { linkedin: "c-li" }, ...capture() })).created, 5);
+  const wrong = fakeBuffer();
+  const out = await bufferChannels(wrong.call, null, { x: "not-there" });
+  assert.deepEqual([out.ids, out.missing], [{ bluesky: "c-bs" }, ["x"]]);
 });
 
 test("Buffer: a refused draft is counted, a 429 is retried once, two channels of one kind are skipped", async () => {
@@ -227,10 +260,11 @@ test("post: files the issue as the bot, saves drafts, never logs the texts or th
   const c = capture();
   const rc = await post(batch(p()), { web: gh, now: NOW, webIds, env: {}, buffer: call, ...c });
   assert.equal(rc, 0);
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].method, "POST");
+  assert.equal(writes.length, 2, "the issue, then the Buffer result as a comment");
   assert.equal(writes[0].body.title, "Owned posts 2026-12-14");
-  assert.match(writes[0].body.body, /Buffer: 2 draft\(s\) saved/);
+  assert.match(writes[0].body.body, /saving the drafts now/);
+  assert.match(writes[1].path, /issues\/901\/comments$/);
+  assert.match(writes[1].body.body, /Buffer: 2 draft\(s\) saved/);
   assert.ok(!c.out.join("\n").includes("hold the gate"));
 });
 
@@ -250,4 +284,30 @@ test("post: a second run in the same week comments on that week's issue", async 
   const { gh, writes } = fakeGh(webRoutes([existing]));
   assert.equal(await post(batch(p()), { web: gh, now: NOW, webIds, env: {}, ...capture() }), 0);
   assert.match(writes[0].path, /issues\/77\/comments$/);
+});
+
+test("post: nothing is filed or drafted until the rulebook has an Owned accounts section", async () => {
+  const { gh, writes } = fakeGh(webRoutes([], { owned: false }));
+  const { call, calls } = fakeBuffer();
+  assert.equal(await post(batch(p()), { web: gh, now: NOW, webIds, env: {}, buffer: call, ...capture() }), 0);
+  assert.equal(writes.length, 0);
+  assert.equal(calls.length, 0);
+  assert.equal(ownedAllowed({ missing: [], files: { "marketing/README.md": "## Owned accounts" } }), true);
+});
+
+test("post: flagged posts stay in the issue; a failed issue leaves no drafts; a Buffer failure fails the run", async () => {
+  const f1 = fakeGh(webRoutes());
+  const b1 = fakeBuffer();
+  const flagged = p({ id: "P2", x: "Pro unlocks unlimited Direct runs.", bluesky: "Pro unlocks unlimited Direct runs.", flags: ["plan-boundary"] });
+  assert.equal(await post(batch(p(), flagged), { web: f1.gh, now: NOW, webIds, env: {}, buffer: b1.call, ...capture() }), 0);
+  assert.equal(b1.calls.filter((q) => /createPost/.test(q.query)).length, 2, "only P1, on two channels");
+  assert.match(f1.writes[0].body.body, /Not sent to Buffer: it carries a flag/);
+  const f2 = fakeGh(webRoutes(), { failWrites: true });
+  const b2 = fakeBuffer();
+  await assert.rejects(post(batch(p()), { web: f2.gh, now: NOW, webIds, env: {}, buffer: b2.call, ...capture() }));
+  assert.equal(b2.calls.length, 0, "the issue was not filed, so no draft was made");
+  const f3 = fakeGh(webRoutes());
+  const b3 = fakeBuffer({ refuse: new Set(["c-x", "c-bs"]) });
+  assert.equal(await post(batch(p()), { web: f3.gh, now: NOW, webIds, env: {}, buffer: b3.call, ...capture() }), 2);
+  assert.match(f3.writes[1].body.body, /2 failed/);
 });

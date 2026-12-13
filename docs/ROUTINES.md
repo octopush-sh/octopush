@@ -687,28 +687,38 @@ with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its 
   Its context (`owned.mjs context`) is the `marketing/` rulebook, `free-vs-pro.md`, the last four
   stable releases, the blog's slugs, the last six owned issues and VISION §2, §3 and §5, fenced as
   untrusted data and read with an App token revoked before the agent starts.
-- **`owned.mjs post`** validates the file and leaves out, with the reason in the issue, any post
-  that: is over X's 280 (a link counts 23), Bluesky's 300 graphemes or LinkedIn's 3,000; isn't
-  English; has hype words, emoji, an `@mention`, more than two hashtags, HTML or another product's
-  name; links anything but `https://octopush.sh/`, `/blog|docs|guides|vs|alternatives/…` with no
-  query, or `/download?src=<that text's channel>`; talks about plans or prices without the
-  `plan-boundary` flag; has a claim without a source on the app repo or octopush.sh; repeats the
-  X text of an owned post from the last 12 weeks; or goes past the link budget (one post in
-  three). A secret value anywhere in the file stops the run.
+- **Inert until allowed:** while octopush-web's `marketing/README.md` on `main` has no
+  `## Owned accounts` section, `check` exits 3 and `post` files and drafts nothing.
+- **`owned.mjs post`** validates the file (NFKC; invisible and look-alike characters refused) and
+  leaves out, with the reason in the issue, any post that: is over X's 280 (a link counts 23),
+  Bluesky's 300 graphemes (a link counted whole) or LinkedIn's 3,000; isn't English; has hype
+  words, emoji, an `@mention`, more than two hashtags, HTML, a competitor's name or a bare domain;
+  links anything but `https://octopush.sh/`, `/blog|docs|guides|vs|alternatives/…` with no query,
+  or `/download?src=<that text's channel>`; talks about plans, prices, accounts or privacy (the
+  `social.mjs` rule, plus any currency) without the `plan-boundary` flag; has a claim whose source
+  isn't a release, a file at a release tag, or an octopush.sh page; repeats the X text of an owned
+  post (issue or bot comment) from the last 12 weeks; or goes past the link budget (one kept post
+  in three, a link on any channel counting). A secret value anywhere in the file stops the run.
 - It files the issue "Owned posts YYYY-MM-DD" (or "… · vX.Y.Z") with a fresh issues-write App
-  token, then, when the `BUFFER_API_KEY` secret is set, saves each post as a **Buffer draft** on
-  each connected channel (`saveToDraft: true`, fixed in `DRAFT_INPUT`; the script defines no other
-  Buffer mutation). The key reaches only that last step, after the agent has exited, and is
-  checked against the file and the issue like the other secrets. With several Buffer
-  organizations, set the repo variable `BUFFER_ORGANIZATION_ID`. The public log gets post ids,
-  fingerprints and counts, never texts.
+  token **first**, then, when the `BUFFER_API_KEY` secret is set, saves each unflagged post as a
+  **Buffer draft** on each channel (`saveToDraft: true`, fixed in `DRAFT_INPUT`; the script
+  defines no other Buffer mutation), and comments the result on the issue. A post with a flag
+  (`plan-boundary`, `verify`) stays in the issue only, since flags don't show in Buffer; the seed's
+  `plan-boundary` posts are the exception, reviewed in their PR. X and Bluesky use the one channel
+  of that service, or the id pinned in the repo variable `BUFFER_CHANNEL_X` /
+  `BUFFER_CHANNEL_BLUESKY`; **LinkedIn is used only when `BUFFER_CHANNEL_LINKEDIN` is pinned**,
+  because Buffer can't tell the company page from a personal profile. With several Buffer
+  organizations, set `BUFFER_ORGANIZATION_ID`. The key reaches only that last step, after the
+  agent has exited, and is checked against the file and the issue like the other secrets. A
+  refused draft fails the run. The public log gets post ids, fingerprints and counts, never texts.
 - **Approval is in Buffer:** open Drafts, edit if you like, tap **Add to Queue**, or delete the
   draft. Comments on the issue are not approvals (octopush-web `marketing/README.md`, "Owned
   accounts"). Without the secret the posts are in the issue only.
 
 Setup: create the X, Bluesky and LinkedIn page accounts, connect them in Buffer (the free plan
 takes three channels), create a key at publish.buffer.com → Settings → API and save it as the
-repo secret `BUFFER_API_KEY`. Then **Run workflow** with `mode: seed` once.
+repo secret `BUFFER_API_KEY`; set `BUFFER_CHANNEL_LINKEDIN` to the company page's channel id
+(it is in the channel's URL in Buffer). Then **Run workflow** with `mode: seed` once.
 
 ### What keeps it safe
 

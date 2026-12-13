@@ -3,12 +3,12 @@
     {
       "id": "P1",
       "pillar": "parallel",
-      "x": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush every mission gets its own git worktree, so agents never touch each other's files. You review each diff before it lands.",
-      "bluesky": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush every mission gets its own git worktree, so agents never touch each other's files. You review each diff before it lands.",
-      "linkedin": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush every mission gets its own git worktree, so agents never touch each other's files, and Review mode shows you each diff before it lands.\n\nThat is the whole idea: more agents in flight, and a human who still decides what ships.",
+      "x": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush each build or fix mission gets its own workspace, a real git worktree, so parallel agents work on separate checkouts. You review each diff before it lands.",
+      "bluesky": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush each build or fix mission gets its own workspace, a real git worktree, so parallel agents work on separate checkouts. You review each diff before it lands.",
+      "linkedin": "Running three Claude Code agents on one repo used to mean three clones and a lot of hope.\n\nIn Octopush each build or fix mission gets its own workspace, a real git worktree, so parallel agents work on separate checkouts, and Review mode shows you each diff before it lands.\n\nThat is the whole idea: more agents in flight, and a human who still decides what ships.",
       "claims": [
         {
-          "claim": "Workspaces are git worktrees, one per mission",
+          "claim": "A code mission (build/fix) owns exactly one workspace, and workspaces are git worktrees",
           "source": "https://github.com/octopush-sh/octopush/blob/v0.4.174/docs/FEATURES.md"
         },
         {
@@ -77,7 +77,9 @@
           "source": "https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/"
         }
       ],
-      "flags": []
+      "flags": [
+        "plan-boundary"
+      ]
     },
     {
       "id": "P6",
@@ -94,7 +96,9 @@
           "source": "https://octopush.sh/"
         }
       ],
-      "flags": []
+      "flags": [
+        "plan-boundary"
+      ]
     },
     {
       "id": "P7",
