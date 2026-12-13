@@ -225,7 +225,9 @@ export interface FireOutcomeView {
     | "launch_refused"
     | "setup_failed"
     | "plan_limit"
-    | "sign_in_expired";
+    | "sign_in_expired"
+    | "hooks_changed"
+    | "hooks_unreadable";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */
@@ -2771,6 +2773,11 @@ export interface RepoHooksNotice {
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
    *  `.claude/commands/<skill>.md`, run as the skill loads. */
   skillShells: { skill: string; command: string }[];
+  /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
+   *  `awsAuthRefresh`, `awsCredentialExport`, `otelHeadersHelper`) or puts in
+   *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
+   *  project settings file (#1620). */
+  commandSettings?: { key: string; runs: string }[];
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)

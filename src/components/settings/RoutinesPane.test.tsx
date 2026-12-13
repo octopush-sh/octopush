@@ -139,6 +139,29 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toHaveClass("text-octo-warning");
   });
 
+  it("says a fire couldn't read the repo's hooks, with nothing to approve (#1620)", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    }];
+    hooksMock.unreadable = ["Nightly"];
+    useRoutinesStore.setState({
+      routines: [{
+        ...routine("Nightly", "pa"), lastCheckedAt: new Date().toISOString(),
+        lastOutcome: "repo hooks unreadable: .claude/settings.json is over 1 MB",
+      }],
+    });
+    render(<RoutinesPane />);
+    const line = screen.getByTestId("repo-hooks-unreadable-skip");
+    expect(line).toHaveTextContent("Can't read this repo's hooks: .claude/settings.json is over 1 MB. Fix the file to run this Routine.");
+    expect(line).toHaveClass("text-octo-warning");
+    expect(screen.queryByRole("button", { name: "Run with these" })).toBeNull();
+    expect(screen.queryByTestId("repo-hooks-note")).toBeNull();
+    expect(screen.queryByTestId("repo-hooks-unreadable")).toBeNull();
+  });
+
   it("says when a Routine's hooks can't be previewed, with nothing to approve, unless its fire skipped on a version (#1620)", () => {
     setPlan(["routines.scheduled"]);
     hooksMock.list = [{
@@ -158,7 +181,7 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     const unreadable = screen.getAllByTestId("repo-hooks-unreadable");
     expect(unreadable).toHaveLength(1);
     expect(unreadable[0]).toHaveTextContent("Can't preview this repo's hooks. Each fire checks them in its checkout first.");
-    expect(unreadable[0]).toHaveAttribute("title", expect.stringContaining("skips if they run anything you haven't approved"));
+    expect(unreadable[0]).toHaveAttribute("title", expect.stringContaining("they run anything you haven't approved"));
     expect(within(unreadable[0].parentElement as HTMLElement).queryByRole("button", { name: "Run with these" })).toBeNull();
     // The version a fire skipped on wins: the row approves exactly that.
     expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toBeInTheDocument();

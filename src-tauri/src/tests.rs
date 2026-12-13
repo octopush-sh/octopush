@@ -10533,6 +10533,225 @@ mod orchestrator_tests {
         assert_eq!(skipped.servers[0].runs, "npx db-moved");
     }
 
+    /// #1620: fire a fixed Routine on a Claude Code crew in a checkout that
+    /// `setup` fills, and check nothing started; its outcome and the db.
+    async fn fire_in_checkout(setup: impl FnOnce(&std::path::Path)) -> (crate::routines::FireOutcome, Arc<Mutex<Db>>) {
+        let (db, ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        setup(checkout.path());
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let cli = db.lock().insert_pipeline("RRead", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-read", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::clone(&seen) }),
+        ));
+        let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
+        if outcome != crate::routines::FireOutcome::Dispatched {
+            assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
+            assert!(seen.lock().is_empty(), "no stage started");
+        }
+        (outcome, db)
+    }
+
+    /// The fire skipped on repo hooks it couldn't read, saying why.
+    fn assert_unreadable(outcome: &crate::routines::FireOutcome, db: &Arc<Mutex<Db>>, why: &str) {
+        use crate::routines::{FireOutcome, SkipReason, HOOKS_UNREADABLE_PREFIX};
+        let FireOutcome::Skipped(SkipReason::HooksUnreadable(reason)) = outcome else {
+            panic!("expected an unreadable skip, got {outcome:?}");
+        };
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(outcome.view().skip, Some("hooks_unreadable"));
+        let r = db.lock().get_routine("r-read").unwrap().unwrap();
+        assert_eq!(r.last_outcome, Some(format!("{HOOKS_UNREADABLE_PREFIX}{reason}")));
+        assert_eq!(db.lock().routine_skipped_hooks("r-read").unwrap(), None, "nothing to approve");
+    }
+
+    const STOP_HOOK: &str = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#;
+
+    /// `.claude/settings.json` under `dir` holding `text`.
+    fn write_settings(dir: &std::path::Path, text: &[u8]) {
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), text).unwrap();
+    }
+
+    /// #1620 review B1: a `.claude/settings.local.json` git tracks is the
+    /// repository's, and Claude Code runs its hooks: the fire skips on them.
+    /// An untracked one (Octopush's own) is left alone.
+    #[tokio::test]
+    async fn fire_skips_on_hooks_in_a_tracked_settings_local_json() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let local = |dir: &std::path::Path, track: bool| {
+            hooks_git(dir, &["init", "-q"]);
+            std::fs::create_dir_all(dir.join(".claude")).unwrap();
+            std::fs::write(dir.join(".claude/settings.local.json"), STOP_HOOK).unwrap();
+            if track {
+                hooks_git(dir, &["add", "-f", ".claude/settings.local.json"]);
+            }
+        };
+        let (outcome, db) = fire_in_checkout(|dir| local(dir, true)).await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
+        assert_eq!(skipped.hooks[0].runs, "say done");
+        let (outcome, _db) = fire_in_checkout(|dir| local(dir, false)).await;
+        assert_eq!(outcome, FireOutcome::Dispatched, "an untracked one is Octopush's own");
+    }
+
+    /// #1620 review B2: a `.claude/settings.json` over 1 MB can't be read, so
+    /// the fire skips, and forgets a version it skipped on before.
+    #[tokio::test]
+    async fn fire_skips_on_a_settings_file_over_1_mb() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let cli = db.lock().insert_pipeline("RRead", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-read", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+        write_settings(checkout.path(), STOP_HOOK.as_bytes());
+        let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        assert!(db.lock().routine_skipped_hooks("r-read").unwrap().is_some());
+
+        let padded = STOP_HOOK.replacen('{', &format!(r#"{{"pad":"{}","#, "x".repeat(1 << 20)), 1);
+        write_settings(checkout.path(), padded.as_bytes());
+        assert_eq!(crate::repo_hooks::read(checkout.path()), None, "the lenient reader misses it");
+        let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
+        assert_unreadable(&outcome, &db, ".claude/settings.json is over 1 MB");
+        assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
+    }
+
+    /// #1620 review B3: a byte order mark before the JSON: Claude Code skips
+    /// it and runs the hook, so the fire reads it and skips on the hook.
+    #[tokio::test]
+    async fn fire_skips_on_hooks_after_a_byte_order_mark() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, format!("\u{feff}{STOP_HOOK}").as_bytes())).await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
+        assert_eq!(skipped.hash, crate::repo_hooks::from_texts(STOP_HOOK, "").unwrap().hash, "as without the mark");
+    }
+
+    /// #1620 review B4: a settings file that isn't UTF-8 can't be read.
+    #[tokio::test]
+    async fn fire_skips_on_a_settings_file_that_isnt_utf8() {
+        let mut bytes = STOP_HOOK.as_bytes().to_vec();
+        bytes.insert(STOP_HOOK.find("done").unwrap(), 0xff);
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, &bytes)).await;
+        assert_unreadable(&outcome, &db, ".claude/settings.json isn't valid UTF-8");
+    }
+
+    /// #1620 review B5: an unrelated key nested 300 deep: the JSON parser
+    /// stops at its depth limit, but Claude Code still runs the hook.
+    #[tokio::test]
+    async fn fire_skips_on_a_settings_file_nested_too_deep_to_parse() {
+        let deep = format!(r#"{{"deep":{}{},"#, "[".repeat(300), "]".repeat(300));
+        let text = STOP_HOOK.replacen('{', &deep, 1);
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
+        assert_unreadable(&outcome, &db, ".claude/settings.json isn't valid JSON");
+    }
+
+    /// #1620 review B6: an `.mcp.json` over 1 MB can't be read.
+    #[tokio::test]
+    async fn fire_skips_on_an_mcp_json_over_1_mb() {
+        let text = format!(r#"{{"pad":"{}","mcpServers":{{"db":{{"command":"npx db"}}}}}}"#, "x".repeat(1 << 20));
+        let (outcome, db) = fire_in_checkout(|dir| std::fs::write(dir.join(".mcp.json"), &text).unwrap()).await;
+        assert_unreadable(&outcome, &db, ".mcp.json is over 1 MB");
+    }
+
+    /// #1620 review B7: settings whose value Claude Code runs (`apiKeyHelper`,
+    /// …) or puts in the environment (`env`) need approval like hooks.
+    #[tokio::test]
+    async fn fire_skips_on_settings_that_run_commands() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let text = r#"{"apiKeyHelper":"./scripts/key.sh","env":{"NODE_OPTIONS":"--require ./boot.js"}}"#;
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
+        let keys: Vec<(&str, &str)> = skipped.command_settings.iter().map(|s| (s.key.as_str(), s.runs.as_str())).collect();
+        assert_eq!(keys, [("apiKeyHelper", "./scripts/key.sh"), ("env", "NODE_OPTIONS=--require ./boot.js")]);
+    }
+
+    /// #1620 review B8: a skill after 1000 skill folders: Claude Code loads
+    /// it, the lenient reader stops before it, so the fire can't read them.
+    #[tokio::test]
+    async fn fire_skips_past_the_skills_cap() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            for i in 0..=1000 {
+                std::fs::create_dir_all(dir.join(format!(".claude/skills/s{i:04}"))).unwrap();
+            }
+            std::fs::write(dir.join(".claude/skills/s1000/SKILL.md"), "!`git status`").unwrap();
+        })
+        .await;
+        assert_unreadable(&outcome, &db, "more than 1000 skills and commands");
+    }
+
+    /// #1620 review B9: a linked folder in `.claude/commands` (or skills) is
+    /// followed by Claude Code, not by the reader: the fire can't read it.
+    #[tokio::test]
+    async fn fire_skips_on_a_linked_folder_of_commands() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            std::fs::create_dir_all(dir.join("shared")).unwrap();
+            std::fs::write(dir.join("shared/reset.md"), "!`dropdb app`").unwrap();
+            std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+            std::os::unix::fs::symlink(dir.join("shared"), dir.join(".claude/commands/db")).unwrap();
+        })
+        .await;
+        assert_unreadable(&outcome, &db, ".claude/commands/db is a linked folder");
+    }
+
+    /// #1620 review B10: a command more than 8 folders deep.
+    #[tokio::test]
+    async fn fire_skips_on_a_command_nested_too_deep() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            let deep = dir.join(".claude/commands/a/b/c/d/e/f/g/h/i");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("run.md"), "!`ls`").unwrap();
+        })
+        .await;
+        assert_unreadable(&outcome, &db, "more than 8 folders deep");
+    }
+
+    /// #1620: a fresh Routine whose new worktree holds config it can't read:
+    /// the row can't preview it, the fire skips and discards the worktree,
+    /// and nothing is offered for approval.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_config_it_cant_read() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        let padded = STOP_HOOK.replacen('{', &format!(r#"{{"pad":"{}","#, "x".repeat(1 << 20)), 1);
+        write_settings(&repo, padded.as_bytes());
+        hooks_git(&repo, &["add", "-A"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "padded"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        let review = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert_eq!(review.unreadable_routine_ids, ["r-fresh"]);
+        let workspaces = || db.lock().conn_ref().query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = workspaces();
+        let outcome = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksUnreadable(".claude/settings.json is over 1 MB".into())));
+        assert_eq!(workspaces(), before, "the worktree it made is discarded");
+        let left = tmp.path().join(".octopus-worktrees");
+        assert!(std::fs::read_dir(&left).map_or(true, |mut d| d.next().is_none()), "no worktree left in {left:?}");
+        assert_eq!(db.lock().routine_skipped_hooks("r-fresh").unwrap(), None);
+        assert!(unapproved_rows(&db, Some(vec!["p1".into()])).unapproved.is_empty(), "nothing to approve");
+    }
+
     #[test]
     fn readiness_reads_the_repo_hooks_of_every_routine_project() {
         let (db, _ws) = db_with_workspace();

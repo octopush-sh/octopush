@@ -79,12 +79,20 @@ pub enum SkipReason {
     /// (#1620): nobody saw them, so nothing starts. `approved_before` when
     /// the project approved another version (they changed since).
     HooksChanged { approved_before: bool },
+    /// The crew runs Claude Code and its checkout holds Claude Code config
+    /// that `repo_hooks::read_strict` can't read in full (why, #1620): it
+    /// may run something nobody saw, and there is nothing to approve until
+    /// the file is fixed.
+    HooksUnreadable(String),
 }
 
 /// `last_outcome` of a fire skipped on repo hooks (`SkipReason::HooksChanged`);
 /// the Routines row matches them (`src/lib/repoHooks.ts`).
 pub const HOOKS_CHANGED_LABEL: &str = "repo hooks changed since approved";
 pub const HOOKS_NOT_APPROVED_LABEL: &str = "repo hooks not approved";
+/// The start of `last_outcome` of a fire skipped on repo hooks it couldn't
+/// read (`SkipReason::HooksUnreadable`); the reason follows.
+pub const HOOKS_UNREADABLE_PREFIX: &str = "repo hooks unreadable: ";
 
 impl SkipReason {
     /// A short human string for `last_outcome` and the run-now toast.
@@ -103,6 +111,7 @@ impl SkipReason {
             SkipReason::SignInExpired => "Claude sign-in expired · run claude /login".to_string(),
             SkipReason::HooksChanged { approved_before: true } => HOOKS_CHANGED_LABEL.to_string(),
             SkipReason::HooksChanged { approved_before: false } => HOOKS_NOT_APPROVED_LABEL.to_string(),
+            SkipReason::HooksUnreadable(why) => format!("{HOOKS_UNREADABLE_PREFIX}{why}"),
         }
     }
 
@@ -119,6 +128,7 @@ impl SkipReason {
             SkipReason::PlanLimit { .. } => "plan_limit",
             SkipReason::SignInExpired => "sign_in_expired",
             SkipReason::HooksChanged { .. } => "hooks_changed",
+            SkipReason::HooksUnreadable(_) => "hooks_unreadable",
         }
     }
 }
@@ -1076,27 +1086,36 @@ impl Orchestrator {
     }
 
     /// #1620: the skip for a routine whose crew runs Claude Code where the
-    /// checkout it is about to run in (`checkout`) has repo hooks, MCP servers
-    /// or skill shell commands that run something not approved for the
-    /// routine's project at this version. A Routine runs unattended, so
-    /// nobody would see the launcher's warning. Read as the launcher reads
-    /// them ([`crate::repo_hooks::read`], on the real checkout: symlinks,
+    /// checkout it is about to run in (`checkout`) has repo hooks, MCP
+    /// servers, skill shell commands or command settings that run something
+    /// not approved for the routine's project at this version. A Routine
+    /// runs unattended, so nobody would see the launcher's warning. Read on
+    /// the real checkout ([`crate::repo_hooks::read_strict`]: symlinks,
     /// letter case and the initial commit as Claude Code meets them), and
-    /// checked last, right before the dispatch, so a condition or a setup
-    /// script that changes them is seen. A skip records that version
-    /// (`Db::record_routine_hooks_skip`) for the row's "Run with these"; a
-    /// pass forgets it. `None` when they run nothing, or this version is
-    /// approved, or no stage runs Claude Code (only it loads them).
+    /// checked once, last, right before the dispatch, so a condition or a
+    /// setup script that changes them is seen. Config it can't read in full
+    /// skips too (`SkipReason::HooksUnreadable`), with nothing to approve. An
+    /// unapproved version is recorded (`Db::record_routine_hooks_skip`) for
+    /// the row's "Run with these"; any other outcome forgets it. `None` when
+    /// they run nothing, or this version is approved, or no stage runs
+    /// Claude Code (only it loads them).
     pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow, checkout: &str) -> crate::error::AppResult<Option<SkipReason>> {
         if !runs_claude_code(&self.routine_crew(r)?) {
             self.db().lock().clear_routine_hooks_skip(&r.id)?;
             return Ok(None);
         }
         let path = std::path::PathBuf::from(checkout);
-        let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(&path))
+        let read = tokio::task::spawn_blocking(move || crate::repo_hooks::read_strict(&path))
             .await
             .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?;
         let db = self.db().lock();
+        let hooks = match read {
+            Ok(hooks) => hooks,
+            Err(why) => {
+                db.clear_routine_hooks_skip(&r.id)?;
+                return Ok(Some(SkipReason::HooksUnreadable(why)));
+            }
+        };
         if let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) {
             let ack = db.repo_hooks_ack(&r.project_id, &hooks.hash)?;
             if !ack.acknowledged {
@@ -1437,11 +1456,12 @@ pub enum HooksSource {
 }
 
 impl HooksSource {
-    /// What it runs. A commit read without a checkout fails closed
-    /// ([`crate::repo_hooks::read_at_commit`]). Blocking.
+    /// What it runs, read as the fire reads it: failing closed
+    /// ([`crate::repo_hooks::read_strict`], or for a commit
+    /// [`crate::repo_hooks::read_at_commit`]). Blocking.
     pub fn read(&self) -> Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable> {
         match self {
-            HooksSource::Checkout(path) => Ok(crate::repo_hooks::read(Path::new(path))),
+            HooksSource::Checkout(path) => crate::repo_hooks::read_strict(Path::new(path)),
             HooksSource::Commit { repo, base } => crate::repo_hooks::read_at_commit(Path::new(repo), base),
         }
     }

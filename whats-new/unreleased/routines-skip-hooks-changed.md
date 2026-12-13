@@ -11,7 +11,7 @@ steps:
     caption: Run with these approves this version, and the next fire runs.
     action: none
 ---
-A Routine on Claude Code no longer starts while its repo's hooks, MCP servers or skill shell
-commands run something you haven't approved. Right before its crew starts, it checks the files in
-the checkout the crew runs in. Its row says it skipped and shows that version, with **Run with
-these**, and Readiness lists it too.
+A Routine on Claude Code no longer starts while its repo's Claude Code config runs something you
+haven't approved, or can't be read in full. Once, right before its crew starts, it checks the
+hooks, MCP servers, skill shell commands and command settings in the checkout the crew runs in.
+Its row says why it skipped, with **Run with these** when there's a version to approve.

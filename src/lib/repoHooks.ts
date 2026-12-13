@@ -3,11 +3,16 @@ import type { RepoHooksNotice } from "./ipc";
 /** The launcher's line naming what the repo's own Claude Code config runs,
  *  e.g. "This repo's own Claude Code config runs 2 hooks and 1 MCP server." */
 export function repoHooksLine(notice: RepoHooksNotice, sandboxed: boolean): string {
-  const list = runsList(notice);
-  if (!list) {
+  const does = doesPhrase(notice);
+  if (!does) {
     return `Some of this repo's own Claude Code files won't load in Claude CLI stages.`;
   }
-  return `This repo's own Claude Code config runs ${list}${sandboxed ? ", and it runs inside the sandbox" : ""}.`;
+  return `This repo's own Claude Code config ${does}${sandboxed ? ", and it runs inside the sandbox" : ""}.`;
+}
+
+/** The command settings of a notice (#1620; none from an older reader). */
+function commandSettings(notice: RepoHooksNotice): { key: string; runs: string }[] {
+  return notice.commandSettings ?? [];
 }
 
 /** "2 hooks and 1 MCP server", or "" when it runs nothing. */
@@ -15,14 +20,24 @@ function runsList(notice: RepoHooksNotice): string {
   const hooks = notice.hooks.filter((h) => h.kind !== "status_line").length;
   const status = notice.hooks.length - hooks;
   const shells = notice.skillShells.length;
+  const helpers = commandSettings(notice).filter((s) => s.key !== "env").length;
   const parts = [
     hooks > 0 ? `${hooks} ${hooks === 1 ? "hook" : "hooks"}` : "",
     status > 0 ? "a status line" : "",
     notice.servers.length > 0 ? `${notice.servers.length} MCP ${notice.servers.length === 1 ? "server" : "servers"}` : "",
     shells > 0 ? `${shells} skill shell ${shells === 1 ? "command" : "commands"}` : "",
+    helpers > 0 ? `${helpers} helper ${helpers === 1 ? "command" : "commands"}` : "",
   ].filter(Boolean);
   if (parts.length === 0) return "";
   return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
+}
+
+/** "runs 2 hooks", "runs 1 hook, and sets environment variables", "sets
+ *  environment variables", or "" when it does nothing to approve. */
+function doesPhrase(notice: RepoHooksNotice): string {
+  const list = runsList(notice);
+  const env = commandSettings(notice).some((s) => s.key === "env");
+  return [list ? `runs ${list}` : "", env ? "sets environment variables" : ""].filter(Boolean).join(", and ");
 }
 
 /** Where the notice stands with "Run with these" (#1596): `none` when it runs
@@ -30,14 +45,15 @@ function runsList(notice: RepoHooksNotice): string {
 export type RepoHooksApproval = "none" | "pending" | "approved" | "changed";
 
 export function repoHooksApproval(notice: RepoHooksNotice): RepoHooksApproval {
-  if (!runsList(notice)) return "none";
+  if (!doesPhrase(notice)) return "none";
   if (notice.acknowledged) return "approved";
   return notice.changedSinceAck ? "changed" : "pending";
 }
 
 /** The one mute line of an approved notice: "Runs 2 hooks and 1 MCP server you approved". */
 export function repoHooksApprovedLine(notice: RepoHooksNotice): string {
-  return `Runs ${runsList(notice)} you approved`;
+  const does = doesPhrase(notice);
+  return `${does.charAt(0).toUpperCase()}${does.slice(1)} you approved`;
 }
 
 export const REPO_HOOKS_CHANGED_LINE = "This repo's hooks changed since you approved them.";
@@ -57,24 +73,48 @@ export function repoHooksSkippedLine(notice: RepoHooksNotice): string {
     ? "Skipped: this repo's hooks changed since you approved them."
     : "Skipped: this repo's hooks aren't approved yet.";
 }
-/** A Routine whose repo hooks can't be read from git before its fire (#1620):
+/** A Routine whose repo hooks can't be read in full before its fire (#1620):
  *  the line, and its tooltip. */
 export const REPO_HOOKS_UNREADABLE_LINE = "Can't preview this repo's hooks. Each fire checks them in its checkout first.";
 export const REPO_HOOKS_UNREADABLE_TITLE =
-  "Octopush can't read this Routine's repo hooks from git before it fires: a link, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in and skips if they run anything you haven't approved.";
+  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a linked folder, more skills than it reads, a link it can't follow, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
+
+/** A Routine's `lastOutcome` when its fire skipped on repo hooks it couldn't
+ *  read (#1620; `routines::HOOKS_UNREADABLE_PREFIX` in Rust), then why. */
+const HOOKS_UNREADABLE_PREFIX = "repo hooks unreadable: ";
+
+/** Why the Routine's last fire couldn't read its repo hooks, or null. */
+export function repoHooksUnreadableReason(lastOutcome: string | null | undefined): string | null {
+  return lastOutcome?.startsWith(HOOKS_UNREADABLE_PREFIX) ? lastOutcome.slice(HOOKS_UNREADABLE_PREFIX.length) : null;
+}
+
+/** The row line of such a Routine: nothing to approve until the file is fixed. */
+export function repoHooksUnreadableLine(reason: string): string {
+  return `Can't read this repo's hooks: ${reason}. Fix the file to run this Routine.`;
+}
 
 export const RUN_WITH_THESE = "Run with these";
 export const RUN_WITH_THESE_TITLE =
   "Approve this version of the repo's hooks and MCP servers for this project. If they change, Octopush asks again.";
 
+/** What each command setting does, in plain words (`repo_hooks::COMMAND_SETTINGS`). */
+const COMMAND_SETTING_WORDS: Record<string, string> = {
+  apiKeyHelper: "Gets the API key with",
+  awsAuthRefresh: "Refreshes the AWS sign-in with",
+  awsCredentialExport: "Exports AWS credentials with",
+  otelHeadersHelper: "Gets the telemetry headers with",
+  env: "Sets environment variables",
+};
+
 /** One row per entry, mono: "PreToolUse Bash · ./scripts/guard.sh",
  *  "Runs as the skill loads · /deploy · git status --short" (a fenced
- *  block's lines joined by "; "). */
+ *  block's lines joined by "; "), "Gets the API key with · ./key.sh". */
 export function repoHooksItems(notice: RepoHooksNotice): string[] {
   return [
     ...notice.hooks.map((h) => `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`),
     ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}`),
     ...notice.skillShells.map((s) => `Runs as the skill loads · /${s.skill} · ${s.command.split("\n").join("; ")}`),
+    ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}`),
   ];
 }
 

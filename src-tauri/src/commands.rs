@@ -10515,13 +10515,15 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
     Ok(out)
 }
 
-/// What each target's hooks run, each source read once; a Routine's
-/// recorded skip instead of its source. Blocking.
+/// What each target's hooks run, each source read once: a project's own
+/// checkout as the launcher reads it (`repo_hooks::read`), a Routine's as
+/// its fire does (`HooksSource::read`, failing closed), or the Routine's
+/// recorded skip instead. Blocking.
 pub fn read_repo_hooks_targets(
     targets: Vec<RepoHooksTarget>,
 ) -> Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)> {
     type Read = Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>;
-    let mut seen: Vec<(crate::routines::HooksSource, Read)> = Vec::new();
+    let mut seen: Vec<((crate::routines::HooksSource, bool), Read)> = Vec::new();
     targets
         .into_iter()
         .map(|t| {
@@ -10529,11 +10531,17 @@ pub fn read_repo_hooks_targets(
                 let hooks = Ok(Some(hooks.clone()));
                 return (t, hooks);
             }
-            let hooks = match seen.iter().find(|(s, _)| *s == t.source) {
+            let key = (t.source.clone(), t.routine_id.is_some());
+            let hooks = match seen.iter().find(|(k, _)| *k == key) {
                 Some((_, hooks)) => hooks.clone(),
                 None => {
-                    let hooks = t.source.read();
-                    seen.push((t.source.clone(), hooks.clone()));
+                    let hooks = match (&t.source, t.routine_id.is_some()) {
+                        (crate::routines::HooksSource::Checkout(path), false) => {
+                            Ok(crate::repo_hooks::read(std::path::Path::new(path)))
+                        }
+                        (source, _) => source.read(),
+                    };
+                    seen.push((key, hooks.clone()));
                     hooks
                 }
             };
@@ -10550,8 +10558,8 @@ pub struct RepoHooksReview {
     /// version.
     pub unapproved: Vec<UnapprovedRepoHooks>,
     /// The Routines whose repo hooks can't be previewed before a fire
-    /// (`repo_hooks::read_at_commit` failed closed): each fire checks them
-    /// in its own checkout.
+    /// (`HooksSource::read` failed closed): each fire checks them in its own
+    /// checkout.
     pub unreadable_routine_ids: Vec<String>,
 }
 

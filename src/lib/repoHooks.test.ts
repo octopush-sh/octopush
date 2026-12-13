@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  repoHooksApprovedLine, repoHooksApproval, repoHooksItems, repoHooksLine, repoHooksSkippedLine, skippedOnRepoHooks,
+  repoHooksApprovedLine, repoHooksApproval, repoHooksItems, repoHooksLine, repoHooksSkippedLine, repoHooksUnreadableLine,
+  repoHooksUnreadableReason, skippedOnRepoHooks,
 } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
 
@@ -18,6 +19,47 @@ describe("a Routine skipped on repo hooks (#1620)", () => {
       .toBe("Skipped: this repo's hooks changed since you approved them.");
     expect(repoHooksSkippedLine({ ...base, acknowledged: false, changedSinceAck: false } as RepoHooksNotice))
       .toBe("Skipped: this repo's hooks aren't approved yet.");
+  });
+});
+
+describe("a Routine whose fire couldn't read its repo hooks (#1620)", () => {
+  it("reads the reason from the recorded outcome and says how to fix it", () => {
+    const reason = repoHooksUnreadableReason("repo hooks unreadable: .claude/settings.json is over 1 MB");
+    expect(reason).toBe(".claude/settings.json is over 1 MB");
+    expect(repoHooksUnreadableLine(reason!)).toBe(
+      "Can't read this repo's hooks: .claude/settings.json is over 1 MB. Fix the file to run this Routine.",
+    );
+    expect(repoHooksUnreadableReason("repo hooks not approved")).toBeNull();
+    expect(repoHooksUnreadableReason(undefined)).toBeNull();
+  });
+});
+
+describe("command settings (#1620)", () => {
+  const base = { hooks: [], servers: [], skillShells: [], hash: "h", wontLoad: [] };
+  const helper = { key: "apiKeyHelper", runs: "./scripts/key.sh" };
+  const env = { key: "env", runs: "NODE_OPTIONS=--require ./boot.js" };
+
+  it("counts helper commands and says it sets the environment, in plain words", () => {
+    expect(repoHooksLine({ ...base, commandSettings: [helper] }, false)).toBe(
+      "This repo's own Claude Code config runs 1 helper command.",
+    );
+    expect(repoHooksLine({ ...base, commandSettings: [env] }, false)).toBe(
+      "This repo's own Claude Code config sets environment variables.",
+    );
+    expect(
+      repoHooksLine({ ...base, hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "a" }], commandSettings: [helper, env] }, false),
+    ).toBe("This repo's own Claude Code config runs 1 hook and 1 helper command, and sets environment variables.");
+    expect(repoHooksApprovedLine({ ...base, commandSettings: [env] })).toBe("Sets environment variables you approved");
+    expect(repoHooksItems({ ...base, commandSettings: [helper, env, { key: "awsAuthRefresh", runs: "aws sso login" }] })).toEqual([
+      "Gets the API key with · ./scripts/key.sh",
+      "Sets environment variables · NODE_OPTIONS=--require ./boot.js",
+      "Refreshes the AWS sign-in with · aws sso login",
+    ]);
+  });
+
+  it("needs approval like a hook", () => {
+    expect(repoHooksApproval({ ...base, commandSettings: [env] })).toBe("pending");
+    expect(repoHooksApproval({ ...base, commandSettings: [helper], acknowledged: false, changedSinceAck: true })).toBe("changed");
   });
 });
 
