@@ -96,6 +96,11 @@ export function SyncStatusNote({
   );
 }
 
+/** A sentence under a Sync toggle about what wasn't synced: sans (a
+ *  sentence, not data), amber. */
+const REFUSED_NOTE_CLASS =
+  "octo-fade-in -mt-1 px-3.5 pb-[11px] font-sans text-[12px] leading-[1.5] text-octo-warning";
+
 /** The amber line under the library toggle naming the items the sync service
  *  refused, and why (#799). Nothing when off or when everything was stored.
  *  The tooltip lists every unsent item. */
@@ -114,7 +119,7 @@ export function SyncUnsentNote({
   return (
     <p
       key={line.text}
-      className="octo-fade-in -mt-1 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] text-octo-warning"
+      className={REFUSED_NOTE_CLASS}
       title={title}
       data-testid="sync-library-unsent"
       data-tour="settings-account-sync-library-unsent"
@@ -124,25 +129,27 @@ export function SyncUnsentNote({
   );
 }
 
-const REFUSED_NOTE_CLASS =
-  "octo-fade-in -mt-1 px-3.5 pb-[11px] font-mono text-[11px] leading-[1.5] text-octo-warning";
-
 /** The amber lines under the run-history toggle about the runs the sync
  *  service refused (#1603): one when the account is at its run cap, saying
  *  how many of this Mac's runs aren't synced; one counting the rest (runs,
  *  and runs' journals, artifacts and diffs) and why, its tooltip listing each
- *  by run id. Nothing when off or when everything was stored. */
+ *  by run id. A detail waiting for its run says so; one whose run is listed
+ *  isn't counted again (#1624). Nothing when off or when everything was
+ *  stored. */
 export function SyncRefusedNote({
   enabled,
   refused,
+  detailRefused,
   cap,
 }: {
   enabled: boolean;
   refused: HistoryRefusal[] | null | undefined;
+  detailRefused?: HistoryRefusal[] | null;
   cap: number | null | undefined;
 }) {
-  const capLine = syncRunCapLine(enabled, refused, cap);
-  const line = syncRefusedLine(enabled, refused);
+  const all = [...(refused ?? []), ...(detailRefused ?? [])];
+  const capLine = syncRunCapLine(enabled, all, cap);
+  const line = syncRefusedLine(enabled, all);
   return (
     <>
       {capLine && (
@@ -155,11 +162,11 @@ export function SyncRefusedNote({
           {capLine.text}
         </p>
       )}
-      {line && refused && (
+      {line && (
         <p
           key={line.text}
           className={REFUSED_NOTE_CLASS}
-          title={syncRefusedTitle(refused)}
+          title={syncRefusedTitle(all)}
           data-testid="sync-history-refused"
           data-tour="settings-account-sync-history-refused"
         >
@@ -327,6 +334,7 @@ export function AccountPane() {
             <SyncRefusedNote
               enabled={historySync}
               refused={syncStatus.historyRefused}
+              detailRefused={syncStatus.historyDetailRefused}
               cap={syncStatus.historyRunCap}
             />
           </div>

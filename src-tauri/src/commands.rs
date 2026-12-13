@@ -3675,23 +3675,31 @@ pub async fn get_sync_prefs() -> AppResult<crate::settings::SyncPrefs> {
 /// on, it also lists the library items still unsent because the sync service
 /// refused them (#799), each with its local name; an item no longer in the
 /// local library is left out. With history sync on, it also lists the runs and
-/// run details the service refused (#1603; kept in memory only). Local read only.
+/// run details the service refused, and the account's run cap (#1603; kept in
+/// memory only). A kind that is off answers none of its fields. Local read only.
 #[tauri::command]
 pub async fn get_sync_status(state: State<'_, AppState>) -> AppResult<crate::sync::SyncStatus> {
     let prefs = crate::settings::current_sync_prefs()?;
-    let mut status = crate::sync::status::snapshot();
-    if !prefs.history_sync {
-        status.history = None;
-        status.history_refused.clear();
-    }
-    if !prefs.library_sync {
-        status.library = None;
-        status.library_rejected.clear();
-    }
+    let mut status = sync_status_for(crate::sync::status::snapshot(), &prefs);
     if !status.library_rejected.is_empty() {
         name_library_rejections(&state.db.lock(), &mut status.library_rejected);
     }
     Ok(status)
+}
+
+/// What `get_sync_status` answers of a record: a kind that is off answers
+/// none of its fields (its last attempt, what was refused, the run cap).
+pub(crate) fn sync_status_for(
+    mut status: crate::sync::SyncStatus,
+    prefs: &crate::settings::SyncPrefs,
+) -> crate::sync::SyncStatus {
+    if !prefs.history_sync {
+        status.clear(crate::sync::SyncKind::History);
+    }
+    if !prefs.library_sync {
+        status.clear(crate::sync::SyncKind::Library);
+    }
+    status
 }
 
 /// Give each unsent library item its local display name (a pipeline's name, a
@@ -3759,18 +3767,58 @@ pub async fn history_list(state: State<'_, AppState>) -> AppResult<Vec<crate::sy
 /// failing (so opening History offline still shows the last-known data).
 /// `pull_runs` answers only once it has every page, so the mirror is never
 /// replaced with a partial set: a failed page lands in the fallback (#799).
+///
+/// With `heal_details` (the launch backfill, after `history_sync_push_all`;
+/// never the History sheet's refresh), a successful pull then heals run
+/// details (#1624, [`crate::sync::heal_run_details`]): among this Mac's 10
+/// newest terminal runs, it re-sends the details the pull says the account
+/// lacks, reusing this pull rather than making another. A failed pull heals
+/// nothing; the next launch does.
 #[tauri::command]
 pub async fn history_sync_pull(
     state: State<'_, AppState>,
+    heal_details: Option<bool>,
 ) -> AppResult<Vec<crate::sync::SyncRun>> {
     require_history_sync()?;
     let client = crate::chat_engine::shared_http_client();
     match crate::sync::pull_runs(client).await {
         Ok(runs) => {
             state.db.lock().replace_synced_runs(&runs)?;
+            if heal_details == Some(true) {
+                crate::sync::heal_run_details(client, &runs, &DbRunDetails(&state.db)).await;
+            }
             Ok(runs)
         }
         Err(_) => state.db.lock().list_synced_runs(),
+    }
+}
+
+/// This Mac's runs for the detail heal, read from the local database with
+/// one short lock per read and all string work outside: the lock is on the
+/// hot path of every live run's journal.
+struct DbRunDetails<'a>(&'a parking_lot::Mutex<crate::db::Db>);
+
+impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
+    fn detail(&self, run_id: &str) -> Option<crate::sync::SyncRunDetail> {
+        let run = self.0.lock().get_run(run_id).ok().flatten()?;
+        if !matches!(run.status.as_str(), "completed" | "aborted") {
+            return None; // only a terminal run is synced
+        }
+        let stage_rows = self.0.lock().list_run_stages(&run.id).unwrap_or_default();
+        let mut stages = Vec::with_capacity(stage_rows.len());
+        for stage in &stage_rows {
+            let raw = self.0.lock().list_stage_log(&stage.id).unwrap_or_default();
+            stages.push(crate::sync::build_stage_detail(stage, raw));
+        }
+        let mut detail = crate::sync::SyncRunDetail { run_id: run.id, stages };
+        crate::sync::enforce_detail_budget(&mut detail);
+        Some(detail)
+    }
+
+    fn newest_terminal(&self, n: usize) -> Vec<String> {
+        let limit = u32::try_from(n).unwrap_or(u32::MAX);
+        let runs = self.0.lock().list_terminal_runs(limit).unwrap_or_default();
+        runs.into_iter().map(|r| r.id).collect()
     }
 }
 
@@ -3781,7 +3829,9 @@ pub async fn history_sync_pull(
 /// AND Pro; the server
 /// upserts by run id so re-running it is idempotent. Returns how many runs the
 /// service stored (a run it refused isn't counted, #1603); errors when the
-/// metadata push itself failed (the detail heal stays silent).
+/// metadata push itself failed. Run details are healed after the pull that
+/// follows (`history_sync_pull` with `heal_details`, #1624), once the pull
+/// says which ones the account lacks.
 #[tauri::command]
 pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usize> {
     if !crate::sync::sync_active(crate::sync::SyncKind::History) {
@@ -3806,32 +3856,7 @@ pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usiz
     if pushed.outcome.is_failure() {
         return Err(AppError::Other("Couldn't reach Octopush's sync service".into()));
     }
-    let count = pushed.stored;
-
-    // Heal the B2 detail for the MOST RECENT terminal runs. The terminal-time
-    // detail push is fire-and-forget with no retry — a run finishing offline
-    // (or into a 503) would otherwise lose its story cloud-side FOREVER. The
-    // server upserts by run id, so re-pushing is idempotent; bounding to the
-    // newest few keeps launch traffic small while covering the common case
-    // (the run that finished right before the network hiccup). Granular locks:
-    // one short lock per read, all string work outside.
-    const DETAIL_HEAL_RECENT: usize = 10;
-    let recent: Vec<crate::db::RunRow> = {
-        let db = state.db.lock();
-        db.list_terminal_runs(DETAIL_HEAL_RECENT as u32)?
-    };
-    for run in recent {
-        let stage_rows = state.db.lock().list_run_stages(&run.id).unwrap_or_default();
-        let mut details = Vec::with_capacity(stage_rows.len());
-        for stage in &stage_rows {
-            let raw = state.db.lock().list_stage_log(&stage.id).unwrap_or_default();
-            details.push(crate::sync::build_stage_detail(stage, raw));
-        }
-        let mut detail = crate::sync::SyncRunDetail { run_id: run.id.clone(), stages: details };
-        crate::sync::enforce_detail_budget(&mut detail);
-        crate::sync::push_run_detail(client, detail).await;
-    }
-    Ok(count)
+    Ok(pushed.stored)
 }
 
 /// Fetch one synced run's full story — per-stage journals, artifact texts, and

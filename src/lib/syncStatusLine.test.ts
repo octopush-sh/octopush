@@ -155,6 +155,39 @@ describe("syncRefusedLine (#1603)", () => {
     expect(refusalReason("invalid_value")).toBe("invalid cost or token count");
   });
 
+  it("a detail waiting for its run says so, singular or plural (#1624)", () => {
+    expect(refusalReason("unknown_run")).toBe("waiting for its run");
+    expect(refusalReason("unknown_run", 2)).toBe("waiting for their runs");
+    const waiting = [r("detail", "run-1", "unknown_run"), r("detail", "run-2", "unknown_run")];
+    expect(syncRefusedLine(true, waiting.slice(0, 1))?.text).toBe(
+      "Not synced · 1 run's journals, artifacts and diffs (waiting for its run)",
+    );
+    expect(syncRefusedLine(true, [...waiting, r("detail", "run-3", "too_large")])?.text).toBe(
+      "Not synced · 2 runs' journals, artifacts and diffs (waiting for their runs) · 1 run's journals, artifacts and diffs (over the size limit)",
+    );
+    expect(syncRefusedTitle(waiting)).toBe(
+      "Run run-1, its journals, artifacts and diffs: waiting for its run\nRun run-2, its journals, artifacts and diffs: waiting for its run",
+    );
+  });
+
+  it("leaves out a detail whose run is listed, whatever the run's reason (#1624)", () => {
+    const refused = [
+      r("run", "run-1", "run_cap"),
+      r("run", "run-2", "invalid_value"),
+      r("detail", "run-1", "unknown_run"),
+      r("detail", "run-2", "invalid_value"),
+      r("detail", "run-3", "unknown_run"),
+    ];
+    expect(syncRefusedLine(true, refused)?.text).toBe(
+      "Not synced · 1 run (invalid cost or token count) · 1 run's journals, artifacts and diffs (waiting for its run)",
+    );
+    expect(syncRefusedTitle(refused)).toBe(
+      "Run run-2: invalid cost or token count\nRun run-3, its journals, artifacts and diffs: waiting for its run",
+    );
+    // Only details of runs at the cap: the cap line says it all.
+    expect(syncRefusedLine(true, refused.filter((x) => x.id === "run-1"))).toBeNull();
+  });
+
   it("shows nothing when off or empty", () => {
     expect(syncRefusedLine(false, [r("run", "a", "too_large")])).toBeNull();
     expect(syncRefusedLine(true, [])).toBeNull();

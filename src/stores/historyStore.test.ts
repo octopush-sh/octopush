@@ -12,7 +12,7 @@ import type { SyncedRun } from "../lib/ipc";
 // ─── Mocks ────────────────────────────────────────────────────────────
 
 const historyListMock = vi.fn<() => Promise<SyncedRun[]>>();
-const historySyncPullMock = vi.fn<() => Promise<SyncedRun[]>>();
+const historySyncPullMock = vi.fn<(opts?: { healDetails?: boolean }) => Promise<SyncedRun[]>>();
 const historySyncPushAllMock = vi.fn<() => Promise<number>>();
 const historyRunDetailMock = vi.fn();
 
@@ -87,6 +87,8 @@ describe("historyStore", () => {
     expect(s.runs).toHaveLength(1);
     expect(s.loaded).toBe(true);
     expect(s.error).toBeNull();
+    // The sheet's refresh never heals run details (#1624).
+    expect(historySyncPullMock).toHaveBeenCalledWith();
   });
 
   it("refresh records an error without throwing when the pull fails", async () => {
@@ -108,6 +110,23 @@ describe("historyStore", () => {
     expect(historySyncPushAllMock).toHaveBeenCalledOnce();
     expect(historySyncPullMock).toHaveBeenCalledOnce();
     expect(useHistoryStore.getState().runs).toHaveLength(1);
+  });
+
+  it("the backfill's pull, after the push, is the one that heals run details (#1624)", async () => {
+    const order: string[] = [];
+    historySyncPushAllMock.mockImplementation(async () => {
+      order.push("push");
+      return 2;
+    });
+    historySyncPullMock.mockImplementation(async (opts) => {
+      order.push(opts?.healDetails ? "pull+heal" : "pull");
+      return [mkRun("x")];
+    });
+
+    await expect(useHistoryStore.getState().backfill()).resolves.toBe(2);
+
+    expect(order).toEqual(["push", "pull+heal"]);
+    expect(historySyncPullMock).toHaveBeenCalledWith({ healDetails: true });
   });
 
   it("syncOnLaunch stays silent when not entitled / offline", async () => {

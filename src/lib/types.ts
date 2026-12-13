@@ -926,7 +926,8 @@ export interface HistoryRefusal {
   /** The run id. */
   id: string;
   /** The service's reason code, an open set: `too_large`, `invalid_value`,
-   *  `run_cap`, … */
+   *  `run_cap`, `unknown_run` (a detail whose run the account doesn't hold
+   *  yet; it goes once the run does), … */
   reason: string;
 }
 
@@ -937,8 +938,11 @@ export interface SyncStatus {
   library: SyncAttempt | null;
   /** Library items the service refused; empty or absent when none. */
   libraryRejected?: LibraryRejection[];
-  /** Runs and run details the service refused; empty or absent when none. */
+  /** Runs the service refused; empty or absent when none. */
   historyRefused?: HistoryRefusal[];
+  /** Run details the service refused, a list of their own (#1624); empty or
+   *  absent when none. */
+  historyDetailRefused?: HistoryRefusal[];
   /** The account's run cap, from the last run push answer that gave one
    *  (octopush-api#49); absent before that. */
   historyRunCap?: number | null;
