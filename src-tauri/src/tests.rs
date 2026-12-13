@@ -37979,3 +37979,101 @@ mod reduce_transparency_tests {
         assert_eq!(transition(false, false), None);
     }
 }
+
+// ── Entitlement tokens: golden vectors shared with octopush-api (#1189) ──────
+//
+// octopush-api signs entitlement tokens (`api/_lib/entitlement.ts`) and
+// `entitlement_token::verify_token` verifies them. Nothing else tests the two
+// against each other, and a mismatch would only show once a public key is
+// compiled in, as Pro users whose tokens never verify.
+// `tests/fixtures/entitlement-api/entitlement-vectors.json` is a byte-for-byte
+// copy of octopush-api's `test/fixtures/entitlement-vectors.json`, written by
+// its `scripts/gen-entitlement-vectors.mjs` from a TEST-ONLY key; that repo's
+// `test/entitlement-vectors.test.ts` proves its signer reproduces every issued
+// token byte for byte. Here every case runs through the real `verify_token`
+// with the vectors' test-only public key, never `ENTITLEMENT_PUBLIC_KEY`. Both
+// sides pin the file's SHA-256.
+//
+// When the SHA-256 test fails, the copy changed: copy the API's file again,
+// byte for byte, with the SHA-256 its test pins. Never edit the copy by hand.
+#[cfg(test)]
+mod entitlement_vector_tests {
+    use crate::entitlement_token::{
+        parse_public_key, verify_token, EntitlementClaims, TokenRejection, ENTITLEMENT_PUBLIC_KEY, LEASE_DAYS,
+        MAX_TOKEN_BYTES,
+    };
+    use chrono::TimeZone;
+    use sha2::{Digest, Sha256};
+
+    /// SHA-256 of the copy, the same value octopush-api's test pins.
+    const VECTORS_SHA256: &str = "0e1037bd15827e8b0b4a2067176c5a5205e5056260982c288c6c827e6e375f63";
+
+    fn vectors_bytes() -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/entitlement-api/entitlement-vectors.json");
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn rejection(name: &str) -> TokenRejection {
+        match name {
+            "Malformed" => TokenRejection::Malformed,
+            "BadSignature" => TokenRejection::BadSignature,
+            "WrongVersion" => TokenRejection::WrongVersion,
+            "WrongSubject" => TokenRejection::WrongSubject,
+            "Expired" => TokenRejection::Expired,
+            other => panic!("the vectors name a rejection this build doesn't have: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entitlement_vectors_match_the_pinned_sha256() {
+        let hash: String = Sha256::digest(vectors_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hash, VECTORS_SHA256,
+            "the entitlement vectors drifted from octopush-api's: copy its file again, byte for byte"
+        );
+    }
+
+    #[test]
+    fn entitlement_vectors_verify_as_the_api_expects() {
+        let v: serde_json::Value = serde_json::from_slice(&vectors_bytes()).expect("the vectors parse");
+        let test_key = v["testOnlyPublicKey"].as_str().expect("testOnlyPublicKey");
+        // The vectors carry a test-only key: never the one compiled into the app.
+        assert_ne!(test_key.trim(), ENTITLEMENT_PUBLIC_KEY.trim());
+        let key = parse_public_key(test_key).expect("the test-only key parses");
+        assert_eq!(v["maxTokenBytes"].as_u64(), Some(MAX_TOKEN_BYTES as u64));
+        assert_eq!(v["leaseSeconds"].as_i64(), Some(LEASE_DAYS * 86_400));
+
+        let cases = v["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 14, "only {} cases", cases.len());
+        let mut disagreements = Vec::new();
+        for c in cases {
+            let name = c["name"].as_str().expect("name");
+            let now = chrono::Utc.timestamp_opt(c["now"].as_i64().expect("now"), 0).single().expect("a valid now");
+            let got = verify_token(
+                c["token"].as_str().expect("token"),
+                &key,
+                c["expectedSub"].as_str().expect("expectedSub"),
+                now,
+            );
+            let expect = &c["expect"];
+            let agrees = match (expect["ok"].as_bool().expect("expect.ok"), &got) {
+                (true, Ok(claims)) => {
+                    let want: EntitlementClaims =
+                        serde_json::from_value(expect["claims"].clone()).expect("expect.claims");
+                    *claims == want
+                }
+                (false, Err(r)) => *r == rejection(expect["rejection"].as_str().expect("expect.rejection")),
+                _ => false,
+            };
+            if !agrees {
+                disagreements.push(format!("{name}: the API expects {expect}, verify_token gave {got:?}"));
+            }
+        }
+        assert!(
+            disagreements.is_empty(),
+            "verify_token disagrees with the API's entitlement vectors:\n{}",
+            disagreements.join("\n")
+        );
+    }
+}
