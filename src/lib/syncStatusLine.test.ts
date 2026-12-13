@@ -136,6 +136,20 @@ describe("syncUnsentLine (#799)", () => {
     expect(rejectionReason("oversize")).toBe("over the 64,000-byte limit");
     expect(rejectionReason("bad_stamp")).toBe("unreadable edit time");
     expect(rejectionReason("future_stamp")).toBe("edit time over a day ahead of the sync service");
+    expect(rejectionReason("missing_data")).toBe("it had no content to save");
+    expect(rejectionReason("id_mismatch")).toBe("its saved name didn't match its contents");
+    expect(rejectionReason("something_new")).toBe("refused by the sync service");
+  });
+
+  it("names the two inconsistent-item reasons (#1622)", () => {
+    expect(
+      syncUnsentLine(true, [
+        r("pipeline", "p1", "missing_data", "Big crew"),
+        r("role", "my-role", "id_mismatch", "Mine"),
+      ])?.text,
+    ).toBe(
+      'Not synced · pipeline "Big crew" (it had no content to save) · role "Mine" (its saved name didn\'t match its contents)',
+    );
   });
 });
 

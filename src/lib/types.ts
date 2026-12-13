@@ -911,7 +911,8 @@ export interface LibraryRejection {
   kind: "pipeline" | "role" | string;
   /** Pipeline id or role key. */
   id: string;
-  /** The service's reason code: `oversize`, `bad_stamp`, `future_stamp`, … */
+  /** The service's reason code: `oversize`, `bad_stamp`, `future_stamp`,
+   *  `missing_data`, `id_mismatch`, … */
   reason: string;
   /** The item's local name (filled in by `get_sync_status`). */
   name?: string | null;
