@@ -181,7 +181,18 @@ pub struct AppSettings {
     /// on sign-out, so those start with a full pull. Owned by
     /// `sync::library_since`; whole-file saves carry it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub library_pull_since: Option<LibraryPullSince>,
+    pub library_pull_since: Option<PullSince>,
+
+    /// The run pull's `next_since` (#1613), the same way: sent as `?since=`
+    /// on the next run-history pull, so only the runs pushed since come back
+    /// and are merged into the local mirror. Bound to the account that owns
+    /// the opt-ins; dropped with the run-history opt-in, on an owner change
+    /// and on sign-out, so those start with a full pull. Owned by
+    /// `sync::run_since`; whole-file saves carry it over. Read leniently: a
+    /// value this build can't read (one a newer build wrote) reads as none, a
+    /// full pull, instead of failing the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "enum_or_default")]
+    pub run_pull_since: Option<PullSince>,
 
     /// Update channel (Settings › About): `stable` (default) or `beta`.
     /// Owned by `set_update_channel` — whole-file saves carry it over.
@@ -233,8 +244,8 @@ impl TalkEngine {
 /// can't read (an unknown variant, or a wrong shape) falls back to the
 /// field's own default, never a failed file (malformed JSON still fails) — the same rule
 /// `SyncStatus::deserialize_lenient` applies to `lastSyncAttempt`. Every
-/// enum-valued field of [`AppSettings`] uses it, and so does
-/// `preferredConnection` (a wrong shape reads as none).
+/// enum-valued field of [`AppSettings`] uses it, and so do
+/// `preferredConnection` and `runPullSince` (a wrong shape reads as none).
 fn enum_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -361,10 +372,11 @@ pub(crate) fn save_settings(settings: &AppSettings) -> AppResult<()> {
     Ok(())
 }
 
-/// A stored library-pull `next_since` and the account it belongs to.
+/// A stored pull `next_since` (library or runs) and the account it belongs
+/// to.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct LibraryPullSince {
+pub struct PullSince {
     /// The Clerk `sub` that owned the opt-ins when it was stored.
     pub owner: String,
     /// The service's `next_since` (RFC 3339, server clock).
@@ -398,6 +410,11 @@ impl AppSettings {
         }
     }
 
+    /// Is this kind's opt-in flag set (ignoring which account set it)?
+    pub(crate) fn sync_flag(&self, kind: crate::sync::SyncKind) -> bool {
+        self.flag(kind)
+    }
+
     fn flag(&self, kind: crate::sync::SyncKind) -> bool {
         match kind {
             crate::sync::SyncKind::History => self.history_sync_enabled,
@@ -422,41 +439,69 @@ impl AppSettings {
             self.history_sync_enabled = false;
             self.library_sync_enabled = false;
             self.sync_owner = Some(sub.to_string());
-            self.library_pull_since = None; // another account: full pull
+            // Another account: full pulls.
+            self.library_pull_since = None;
+            self.run_pull_since = None;
         }
         self.set_flag(kind, enabled);
-        if kind == crate::sync::SyncKind::Library && !enabled {
-            self.library_pull_since = None;
+        if !enabled {
+            *self.pull_since_slot(kind) = None;
         }
     }
 
-    /// The stored library `next_since`, only while library sync is on and it
-    /// was stored for the account that owns the opt-ins.
-    pub fn library_since_for_owner(&self) -> Option<&str> {
-        let stored = self.library_pull_since.as_ref()?;
+    /// Where this kind's pull `next_since` is kept.
+    fn pull_since_slot(&mut self, kind: crate::sync::SyncKind) -> &mut Option<PullSince> {
+        match kind {
+            crate::sync::SyncKind::History => &mut self.run_pull_since,
+            crate::sync::SyncKind::Library => &mut self.library_pull_since,
+        }
+    }
+
+    /// The stored pull `next_since` of this kind, only while its sync is on
+    /// and it was stored for the account that owns the opt-ins.
+    pub fn pull_since_for_owner(&self, kind: crate::sync::SyncKind) -> Option<&str> {
+        let stored = match kind {
+            crate::sync::SyncKind::History => self.run_pull_since.as_ref(),
+            crate::sync::SyncKind::Library => self.library_pull_since.as_ref(),
+        }?;
         let owner = self.sync_owner.as_deref()?;
-        (self.library_sync_enabled && !owner.is_empty() && stored.owner == owner)
-            .then_some(stored.next_since.as_str())
+        (self.flag(kind) && !owner.is_empty() && stored.owner == owner).then_some(stored.next_since.as_str())
     }
 
-    /// Store the library `next_since` for `owner`, only if `owner` still owns
-    /// the opt-ins and library sync is on; otherwise nothing changes (a pull
-    /// that began under another account never writes over this one's).
-    pub fn set_library_since_for(&mut self, owner: &str, value: String) {
-        if self.library_sync_enabled && !owner.is_empty() && self.sync_owner.as_deref() == Some(owner) {
-            self.library_pull_since = Some(LibraryPullSince { owner: owner.to_string(), next_since: value });
+    /// Store this kind's pull `next_since` for `owner`, only if `owner` still
+    /// owns the opt-ins and the kind's sync is on; otherwise nothing changes
+    /// (a pull that began under another account never writes over this one's).
+    pub fn set_pull_since_for(&mut self, kind: crate::sync::SyncKind, owner: &str, value: String) {
+        if self.flag(kind) && !owner.is_empty() && self.sync_owner.as_deref() == Some(owner) {
+            *self.pull_since_slot(kind) = Some(PullSince { owner: owner.to_string(), next_since: value });
         }
     }
 
-    /// Store (or drop) the library `next_since` for the account that owns the
-    /// opt-ins. Nothing is stored while library sync is off or unowned.
-    pub fn set_library_since(&mut self, value: Option<String>) {
-        self.library_pull_since = match (value, self.sync_owner.as_deref()) {
-            (Some(v), Some(owner)) if self.library_sync_enabled && !owner.is_empty() => {
-                Some(LibraryPullSince { owner: owner.to_string(), next_since: v })
+    /// Store (or drop) this kind's pull `next_since` for the account that owns
+    /// the opt-ins. Nothing is stored while the kind's sync is off or unowned.
+    pub fn set_pull_since(&mut self, kind: crate::sync::SyncKind, value: Option<String>) {
+        let stored = match (value, self.sync_owner.as_deref()) {
+            (Some(v), Some(owner)) if self.flag(kind) && !owner.is_empty() => {
+                Some(PullSince { owner: owner.to_string(), next_since: v })
             }
             _ => None,
         };
+        *self.pull_since_slot(kind) = stored;
+    }
+
+    /// [`Self::pull_since_for_owner`] for the library.
+    pub fn library_since_for_owner(&self) -> Option<&str> {
+        self.pull_since_for_owner(crate::sync::SyncKind::Library)
+    }
+
+    /// [`Self::set_pull_since_for`] for the library.
+    pub fn set_library_since_for(&mut self, owner: &str, value: String) {
+        self.set_pull_since_for(crate::sync::SyncKind::Library, owner, value)
+    }
+
+    /// [`Self::set_pull_since`] for the library.
+    pub fn set_library_since(&mut self, value: Option<String>) {
+        self.set_pull_since(crate::sync::SyncKind::Library, value)
     }
 
     fn set_flag(&mut self, kind: crate::sync::SyncKind, enabled: bool) {
@@ -473,6 +518,7 @@ impl AppSettings {
         self.sync_owner = None;
         self.last_sync_attempt = crate::sync::SyncStatus::default();
         self.library_pull_since = None;
+        self.run_pull_since = None;
     }
 
     /// After a toggle change, drop the last-attempt record of every kind that
@@ -494,10 +540,8 @@ impl AppSettings {
             let on = self.flag(kind);
             if !on || !was_on || owner_changed {
                 self.last_sync_attempt.clear(kind);
-                if kind == crate::sync::SyncKind::Library {
-                    // Turned on again or another account: start with a full pull.
-                    self.library_pull_since = None;
-                }
+                // Turned on again or another account: start with a full pull.
+                *self.pull_since_slot(kind) = None;
                 dropped.push(kind);
             }
         }
@@ -513,6 +557,7 @@ impl AppSettings {
         self.sync_owner = on_disk.sync_owner.clone();
         self.last_sync_attempt = on_disk.last_sync_attempt.clone();
         self.library_pull_since = on_disk.library_pull_since.clone();
+        self.run_pull_since = on_disk.run_pull_since.clone();
     }
 
     /// Same rule for the updater prefs: `set_update_channel` /

@@ -29,6 +29,12 @@
 //! listed under it too: library items ([`LibraryRejection`], also kept in
 //! `settings.json`) and runs or run details ([`HistoryRefusal`], in memory only).
 //!
+//! The run pull is incremental once it has been through the whole history
+//! (#1613, [`pull_runs`]): it asks only for the runs pushed since the last
+//! complete pull (`?since=`, the value kept per account in `settings.json`,
+//! [`run_since`]) and merges them into the local mirror, the way the library
+//! pull already did ([`pull_library`], [`library_since`]).
+//!
 //! Run details are healed after the launch pull ([`heal_run_details`],
 //! #1624): the pull says which runs' details the account holds
 //! (`has_detail`), and this Mac re-pushes only the missing ones among its
@@ -598,34 +604,63 @@ fn api_base() -> String {
     SYNC_API_BASE.to_string()
 }
 
-/// The session's access token (tests inject one, or none).
+/// The session's access token (tests inject one, or none). In the app this
+/// reads the keychain, and refreshes an expired token.
 async fn access_token() -> Option<String> {
     #[cfg(test)]
-    if let Some(token) = test_net::token() {
-        return token;
+    {
+        // Counted whether or not a token is injected, so a test can prove a
+        // gate comes before the keychain read (#1653).
+        test_net::count_token_read();
+        if let Some(token) = test_net::token() {
+            return token;
+        }
     }
     crate::auth::current_access_token().await
 }
 
 /// Test-only, per-thread overrides of the sync API base URL and the access
 /// token, so push outcomes can be exercised against a local server without
-/// the keychain or the real service.
+/// the keychain or the real service, and a count of the token reads.
 #[cfg(test)]
 pub mod test_net {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     thread_local! {
         static BASE: RefCell<Option<String>> = const { RefCell::new(None) };
         static TOKEN: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static ROTATE: Cell<bool> = const { Cell::new(false) };
     }
     pub fn base() -> Option<String> {
         BASE.with(|b| b.borrow().clone())
     }
+    /// The injected token. Once [`rotate_tokens`] is on, read `n` (from 1)
+    /// of an injected `t` answers `t-n`, as if each read had refreshed it.
     pub fn token() -> Option<Option<String>> {
-        TOKEN.with(|t| t.borrow().clone())
+        let token = TOKEN.with(|t| t.borrow().clone());
+        if !ROTATE.with(|r| r.get()) {
+            return token;
+        }
+        let n = READS.with(|r| r.get());
+        token.map(|t| t.map(|t| format!("{t}-{n}")))
     }
+    /// Sets both overrides, and starts the token count over (rotation off).
     pub fn set(base: Option<String>, token: Option<Option<String>>) {
         BASE.with(|b| *b.borrow_mut() = base);
         TOKEN.with(|t| *t.borrow_mut() = token);
+        READS.with(|r| r.set(0));
+        ROTATE.with(|r| r.set(false));
+    }
+    pub(crate) fn count_token_read() {
+        READS.with(|r| r.set(r.get() + 1));
+    }
+    /// How many times the access token was read since [`set`].
+    pub fn token_reads() -> usize {
+        READS.with(|r| r.get())
+    }
+    /// Make every read of the injected token answer a new one (see [`token`]).
+    pub fn rotate_tokens() {
+        ROTATE.with(|r| r.set(true));
     }
 }
 
@@ -703,9 +738,10 @@ pub struct SyncRun {
     /// it, and for a value that isn't a boolean (never a reason to drop the
     /// run). The service's to state, so it is **never written**: not in a
     /// push (a run's payload and size are unchanged), not in the local mirror
-    /// and not to the frontend. A `since` pull would carry a stale value (a
-    /// detail push doesn't move the run's push time); the run pull is always
-    /// full ([`pull_runs`]).
+    /// and not to the frontend. The service reads it when it answers, so it
+    /// is current for every run a pull carries; an incremental pull
+    /// ([`pull_runs`]) carries only the runs pushed since the last one, and
+    /// says nothing of the others ([`details_to_heal`]).
     #[serde(default, skip_serializing, deserialize_with = "bool_or_none")]
     pub has_detail: Option<bool>,
 }
@@ -719,25 +755,24 @@ fn bool_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, 
 /// A compact per-stage summary — which role ran on which model, and its outcome.
 /// The list-row summary only — the heavy per-stage detail (journals, artifacts,
 /// diffs) travels separately as [`SyncRunDetail`], and only when opted in.
+///
+/// Read through [`SyncStageIn`] (`#[serde(from)]`), whose fields carry the
+/// defaults: a field attribute here applies to writing only.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(from = "SyncStageIn")]
 pub struct SyncStage {
-    #[serde(default)]
     pub role: String,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub cost_usd: f64,
     /// On the summary stage [`cap_run_payload`] folds trailing stages into:
     /// at least one of them had no cost and a model this Mac can't price, so
     /// History keeps the run's "+ unpriced" (#978). Also on a stage whose cost
-    /// had no figure (#1601): [`build_run_payload`] sends a non-finite cost as
+    /// had no figure (#1601): [`sync_stage_of`] sends a non-finite cost as
     /// 0.0 with this marker, and a `null` cost reads the same way. Sent only
     /// when true, so every other stage, and every run that isn't cut, goes out
     /// exactly as before; an older payload reads as false.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub includes_unpriced: bool,
 }
 
@@ -988,6 +1023,14 @@ impl TrimmedDetail {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// A detail whose size can't be measured ([`json_len`] answered
+    /// `usize::MAX`), which no real detail is: the push's refusal of one is
+    /// tested with this.
+    #[cfg(test)]
+    pub(crate) fn unmeasured(detail: SyncRunDetail) -> Self {
+        TrimmedDetail { detail, bytes: usize::MAX }
+    }
 }
 
 impl std::ops::Deref for TrimmedDetail {
@@ -1151,7 +1194,8 @@ pub fn read_history_push_answer(body: &str) -> HistoryPushAnswer {
 /// the run (and its already-pushed metadata) are never affected. A detail
 /// still over [`MAX_DETAIL_BYTES`] after [`enforce_detail_budget`] (the size
 /// is the one that trim measured, #1642) is not sent, since the service would
-/// refuse it: it is recorded as refused (`too_large`). A detail the service
+/// refuse it: it is recorded as refused (`too_large`), and so is one whose
+/// size couldn't be measured (`usize::MAX`, #1653). A detail the service
 /// names in its answer's `refused` (octopush-api#47, #52) is recorded the same
 /// way. Both answer [`PushOutcome::Refused`] and record no attempt: nothing
 /// was stored. A detail refused `unknown_run` (its run isn't in the account
@@ -1162,11 +1206,22 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
         return PushOutcome::Disabled;
     }
     let TrimmedDetail { detail, bytes } = detail;
-    if bytes > MAX_DETAIL_BYTES {
-        tracing::warn!(
-            "history sync: the detail of run {} is {bytes} bytes after trimming, over the sync service's {MAX_DETAIL_BYTES}; not sent",
-            detail.run_id
-        );
+    // `usize::MAX` is no size: the detail couldn't be measured, so the
+    // carried figure is not trusted as one. Refused as before #1643, when the
+    // push measured the detail itself and read that as over the limit (#1653).
+    let unmeasured = bytes == usize::MAX;
+    if unmeasured || bytes > MAX_DETAIL_BYTES {
+        if unmeasured {
+            tracing::warn!(
+                "history sync: the detail of run {} couldn't be measured; not sent",
+                detail.run_id
+            );
+        } else {
+            tracing::warn!(
+                "history sync: the detail of run {} is {bytes} bytes after trimming, over the sync service's {MAX_DETAIL_BYTES}; not sent",
+                detail.run_id
+            );
+        }
         let refusal = HistoryRefusal {
             kind: REFUSED_DETAIL.into(),
             id: detail.run_id.clone(),
@@ -1640,43 +1695,142 @@ pub async fn push_runs_report(client: &reqwest::Client, runs: Vec<SyncRun>) -> R
 /// bytes (octopush-api#44). One run is at most 262,144 bytes, so a page holds
 /// at least 15, and the largest history the service allows needs about 667
 /// pages. A pull that would need more is an error, so the local mirror is
-/// kept rather than replaced with a partial set; a repeated cursor stops the
-/// pull long before this.
+/// kept as it was rather than written from a partial set; a repeated cursor
+/// stops the pull long before this.
 pub(crate) const MAX_RUN_PULL_PAGES: usize = 700;
 
-/// GET the signed-in user's **whole** run history from the sync API, following
-/// `next_cursor` through every page (octopush-api#27). The first request has no
-/// query, exactly as before; each further page sends only the previous page's
-/// `next_cursor`. Any failed page fails the whole pull (`Err`), so the caller
-/// never replaces its mirror with a partial set. An older service that answers
-/// everything in one `{ runs }` with no cursor is a single page. Parses
-/// leniently — any blob this build can't read is skipped (forward/back compat)
-/// rather than failing the pull; a run repeated across pages is kept once.
-pub async fn pull_runs(client: &reqwest::Client) -> AppResult<Vec<SyncRun>> {
+/// What one run pull returned: every page of it, for one write to the local
+/// mirror (`commands::pull_history`).
+#[derive(Clone, Debug, Default)]
+pub struct RunPull {
+    /// The runs of every page, each once, in the service's order (newest run
+    /// first). After a full pull, the whole history, which replaces the
+    /// mirror. After an incremental one, only the runs pushed since the last
+    /// pull, merged into the mirror by run id: a run missing here is
+    /// unchanged, never removed (the service never deletes a run).
+    pub runs: Vec<SyncRun>,
+    /// The `since` for the next pull ([`earliest_next_since`]), when the
+    /// pages sent a usable one.
+    pub next_since: Option<String>,
+    /// Whether the requests carried `?since=`.
+    pub incremental: bool,
+    /// The account (`syncOwner`) the run-history opt-in belonged to when the
+    /// pull began. `next_since` is stored only while it still does, so a pull
+    /// racing an account switch never stores one account's value under
+    /// another.
+    pub owner: Option<String>,
+    /// Runs the service sent that this build couldn't read (skipped).
+    pub unreadable: usize,
+}
+
+/// The `since` for the next run pull, from the `next_since` of each page of
+/// this one. The service sends one on every page, the time it read that page
+/// less an overlap, so the **earliest** is kept: a run pushed while the pull
+/// was walking its pages, into a part it had already passed, is pushed after
+/// that time and comes back in the next pull. A page without one (`null` or
+/// missing) says nothing; a page with one this build can't use
+/// ([`run_since_usable`]) makes the answer `None`, so the next pull is full.
+pub(crate) fn earliest_next_since(
+    pages: &[Option<serde_json::Value>],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let mut earliest: Option<(chrono::DateTime<chrono::Utc>, &str)> = None;
+    for value in pages {
+        match value {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) if run_since_usable(s, now) => {
+                let at = chrono::DateTime::parse_from_rfc3339(s).ok()?.with_timezone(&chrono::Utc);
+                if earliest.is_none_or(|(e, _)| at < e) {
+                    earliest = Some((at, s));
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+    earliest.map(|(_, s)| s.to_string())
+}
+
+/// Is a stored run-pull `next_since` usable as `?since=` at `now`? The
+/// library's rule ([`library_since_usable`]): RFC 3339, at most 90 days old,
+/// not more than a day ahead. The service never deletes a run, so age alone
+/// loses nothing; past 90 days without a pull, the whole history is read
+/// again, which also re-checks the mirror.
+pub fn run_since_usable(since: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    library_since_usable(since, now)
+}
+
+/// GET the signed-in user's run history from the sync API, **every page of
+/// it** (`next_cursor`, octopush-api#27). With a usable stored `next_since`
+/// ([`run_since`]) and `resume` (the caller's mirror holds runs to merge
+/// into), it sends `?since=` and gets only the runs pushed since the last
+/// pull (#1613). Otherwise it is a full pull, whose first request has no
+/// query, as before: nothing stored (first pull, sign-in), an account
+/// switch, run-history sync turned off or on again, sign-out, a stored value
+/// older than 90 days or unreadable, an empty mirror (one lost or reset apart
+/// from `settings.json`), and after the service answers the first page
+/// `400 {"error":"bad_since"}` (the stored value is dropped and the pull
+/// retried once without it). Each further page sends the same `since` and the
+/// previous page's `next_cursor`.
+///
+/// Any failed or unreadable page, a repeated cursor, more than
+/// [`MAX_RUN_PULL_PAGES`] pages, or run-history sync turned off before a page
+/// is asked for or while it is in flight fails the whole pull (`Err`): the
+/// caller applies nothing and the stored `next_since` is kept. A `401` on a
+/// page after the first reads the access token again, refreshing an expired
+/// one, and asks for that page once more, since a pull of hundreds of pages
+/// can outlive the token it began with; a second `401` for the page fails the
+/// pull. An older service that answers everything in one `{ runs }` with no
+/// cursor is a single page, and one that ignores `since` answers the whole
+/// history, which merges the same way.
+///
+/// Lenient: a run this build can't read is skipped and counted
+/// ([`RunPull::unreadable`]), never fatal; a run repeated across pages is kept
+/// once. Storing the answer's `next_since` is the caller's step
+/// ([`commit_run_pull`]), once the runs are in the mirror.
+pub async fn pull_runs(client: &reqwest::Client, resume: bool) -> AppResult<RunPull> {
     if !opted_in(SyncKind::History) {
         return Err(sync_off_error(SyncKind::History));
     }
-    let token = access_token()
+    let mut token = access_token()
         .await
         .ok_or_else(|| AppError::Other("not signed in".into()))?;
     let url = format!("{}/api/sync-runs", api_base());
+
+    let owner = run_since::owner();
+    let stored = if resume { run_since::load() } else { None };
+    let mut since = stored.clone().filter(|s| run_since_usable(s, chrono::Utc::now()));
+    if stored.is_some() && since.is_none() {
+        run_since::store(None); // too old or unreadable: start over
+    }
+
     #[derive(Deserialize)]
     struct PullResp {
         #[serde(default)]
         runs: Vec<serde_json::Value>,
         #[serde(default)]
         next_cursor: Option<String>,
+        #[serde(default)]
+        next_since: Option<serde_json::Value>,
     }
     let mut runs: Vec<SyncRun> = Vec::new();
+    let mut unreadable = 0usize;
+    let mut page_since: Vec<Option<serde_json::Value>> = Vec::new();
     let mut seen_runs = std::collections::HashSet::new();
     let mut seen_cursors = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
-    for _page in 0..MAX_RUN_PULL_PAGES {
-        // Turning sync off mid-pull stops it (and keeps the old mirror).
+    let mut token_retried = false;
+    loop {
+        // Turning sync off mid-pull stops it, and nothing is applied.
         if !opted_in(SyncKind::History) {
             return Err(sync_off_error(SyncKind::History));
         }
+        if page_since.len() >= MAX_RUN_PULL_PAGES {
+            return Err(AppError::Other("history sync pull failed: too many pages".into()));
+        }
         let mut req = client.get(&url).bearer_auth(&token);
+        if let Some(s) = since.as_deref() {
+            req = req.query(&[("since", s)]); // the same `since` on every page
+        }
         if let Some(c) = cursor.as_deref() {
             req = req.query(&[("cursor", c)]);
         }
@@ -1684,23 +1838,58 @@ pub async fn pull_runs(client: &reqwest::Client) -> AppResult<Vec<SyncRun>> {
             .send()
             .await
             .map_err(|e| AppError::Other(format!("history sync pull failed: {}", crate::tls::describe_request_error(&e))))?;
-        if !resp.status().is_success() {
-            return Err(AppError::Other(format!(
-                "history sync pull failed: HTTP {}",
-                resp.status()
-            )));
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && !page_since.is_empty() && !token_retried {
+            token = access_token()
+                .await
+                .ok_or_else(|| AppError::Other("not signed in".into()))?;
+            token_retried = true;
+            continue; // the same page, with the token read again
+        }
+        // Only the first page is retried for its `since`: a later page sends
+        // the `since` the first one accepted.
+        if status == reqwest::StatusCode::BAD_REQUEST && since.is_some() && cursor.is_none() {
+            let body = resp.text().await.unwrap_or_default();
+            if is_error_body(&body, "bad_since") {
+                run_since::store(None);
+                since = None; // one full pull, then stop
+                continue;
+            }
+            return Err(AppError::Other(format!("history sync pull failed: HTTP {status}")));
+        }
+        if !status.is_success() {
+            return Err(AppError::Other(format!("history sync pull failed: HTTP {status}")));
         }
         let parsed: PullResp = resp
             .json()
             .await
             .map_err(|e| AppError::Other(format!("history sync pull decode failed: {e}")))?;
-        for run in parsed.runs.into_iter().filter_map(|v| serde_json::from_value::<SyncRun>(v).ok()) {
-            if seen_runs.insert(run.run_id.clone()) {
-                runs.push(run);
+        token_retried = false;
+        page_since.push(parsed.next_since);
+        for value in parsed.runs {
+            match serde_json::from_value::<SyncRun>(value) {
+                Ok(run) => {
+                    if seen_runs.insert(run.run_id.clone()) {
+                        runs.push(run);
+                    }
+                }
+                Err(_) => unreadable += 1,
             }
         }
+        // Turned off while this page was in flight, the last one included.
+        if !opted_in(SyncKind::History) {
+            return Err(sync_off_error(SyncKind::History));
+        }
         match parsed.next_cursor.filter(|c| !c.is_empty()) {
-            None => return Ok(runs),
+            None => {
+                return Ok(RunPull {
+                    runs,
+                    next_since: earliest_next_since(&page_since, chrono::Utc::now()),
+                    incremental: since.is_some(),
+                    owner,
+                    unreadable,
+                });
+            }
             Some(next) => {
                 if !seen_cursors.insert(next.clone()) {
                     return Err(AppError::Other(
@@ -1711,7 +1900,39 @@ pub async fn pull_runs(client: &reqwest::Client) -> AppResult<Vec<SyncRun>> {
             }
         }
     }
-    Err(AppError::Other("history sync pull failed: too many pages".into()))
+}
+
+/// Is this body the service's `{"error": <code>}`?
+fn is_error_body(body: &str, code: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|e| e == code))
+        .unwrap_or(false)
+}
+
+/// Should this run pull's `next_since` be kept? Only when nothing could have
+/// been missed: every run was read, and the pages sent a usable one.
+/// Otherwise the next pull is full, so a run this build skipped comes back
+/// once it can read it, instead of being missed by incremental pulls.
+pub fn run_since_to_keep(pull: &RunPull) -> Option<&str> {
+    if pull.unreadable > 0 {
+        return None;
+    }
+    pull.next_since.as_deref()
+}
+
+/// After the caller wrote a pull to the mirror: keep its `next_since` for the
+/// next pull, or drop the stored one so the next pull is full
+/// ([`run_since_to_keep`]). A value is stored only while run-history sync is
+/// on and still owned by the account the pull began under, so a pull racing a
+/// toggle-off, sign-out or account switch stores nothing for anyone.
+pub fn commit_run_pull(pull: &RunPull) {
+    match (run_since_to_keep(pull), pull.owner.as_deref()) {
+        (Some(next), Some(owner)) if opted_in(SyncKind::History) => {
+            run_since::store_for(owner, next.to_string());
+        }
+        _ => run_since::store(None),
+    }
 }
 
 // ─── Detail heal: re-push the newest details the account lacks (#1624) ──────
@@ -1722,7 +1943,11 @@ pub async fn pull_runs(client: &reqwest::Client) -> AppResult<Vec<SyncRun>> {
 // [`DETAIL_HEAL_RECENT`] terminal runs (the published privacy policy says
 // "full detail for the 10 most recent"), and with a service that says which
 // details it holds (`has_detail`) it sends only the ones the account lacks,
-// instead of re-pushing all ten every launch.
+// instead of re-pushing all ten every launch. After an incremental pull it
+// reads only the runs that pull carries (#1613): those are the runs pushed
+// since the last pull, the launch backfill's among them, so a run whose
+// detail push failed is there (its own push moved it), and a run that lands
+// late is there once it lands.
 
 /// The heal's window: this Mac's newest this-many terminal runs. Never
 /// widened without the owner's word (privacy policy).
@@ -1736,30 +1961,33 @@ pub enum DetailHeal {
     /// The pull said which details the account holds: the runs whose detail
     /// it lacks (`has_detail` false).
     Missing(Vec<String>),
-    /// No pulled run carries `has_detail` (an older service): every one of
-    /// them, blindly, as before #1624.
+    /// A full pull none of whose runs carries `has_detail` (an older
+    /// service): every one of them, blindly, as before #1624.
     Blind(Vec<String>),
 }
 
-/// Read a full run pull for the heal. Pure. `newest` is this Mac's newest
-/// terminal runs, newest first (at most [`DETAIL_HEAL_RECENT`]);
-/// `refused_for_good` the runs whose detail the service refused for good this
-/// session ([`SyncStatus::details_refused_for_good`]), never sent again. Once
-/// any pulled run carries the field, a run of `newest` is sent only when the
-/// pull has it with `has_detail` false: one the pull lacks, or has without the
-/// field, is not (the account doesn't hold the run, so the service would
-/// refuse its detail `unknown_run`).
+/// Read a run pull for the heal. Pure. `newest` is this Mac's newest terminal
+/// runs, newest first (at most [`DETAIL_HEAL_RECENT`]); `refused_for_good`
+/// the runs whose detail the service refused for good this session
+/// ([`SyncStatus::details_refused_for_good`]), never sent again. A run of
+/// `newest` is sent only when the pull has it with `has_detail` false: one the
+/// pull lacks, or has without the field, is not (the account doesn't hold the
+/// run, so the service would refuse its detail `unknown_run`; or, after an
+/// incremental pull, nothing was pushed for it since the last pull). The
+/// blind fallback is only for a **full** pull whose runs carry no field: an
+/// incremental pull says nothing of the runs it doesn't carry, so one with
+/// few runs, or none, would otherwise re-send all ten details every launch.
 pub fn details_to_heal(
-    pulled: &[SyncRun],
+    pull: &RunPull,
     newest: &[String],
     refused_for_good: &std::collections::HashSet<String>,
 ) -> DetailHeal {
     let newest = newest.iter().take(DETAIL_HEAL_RECENT).filter(|id| !refused_for_good.contains(*id));
-    if !pulled.iter().any(|r| r.has_detail.is_some()) {
+    if !pull.incremental && !pull.runs.iter().any(|r| r.has_detail.is_some()) {
         return DetailHeal::Blind(newest.cloned().collect());
     }
     let missing: std::collections::HashSet<&str> =
-        pulled.iter().filter(|r| r.has_detail == Some(false)).map(|r| r.run_id.as_str()).collect();
+        pull.runs.iter().filter(|r| r.has_detail == Some(false)).map(|r| r.run_id.as_str()).collect();
     DetailHeal::Missing(newest.filter(|id| missing.contains(id.as_str())).cloned().collect())
 }
 
@@ -1784,19 +2012,19 @@ pub struct DetailHealReport {
     pub attempted: Vec<String>,
 }
 
-/// After a **full** run pull ([`pull_runs`], which never sends `since`: a
-/// detail push doesn't move a run's push time, so a `since` pull's
-/// `has_detail` could be stale), send the details of this Mac's newest
+/// After a run pull ([`pull_runs`]), send the details of this Mac's newest
 /// [`DETAIL_HEAL_RECENT`] terminal runs that the account lacks
-/// ([`details_to_heal`]), newest first, or all of them when the service doesn't
-/// say. A detail refused for good this session is skipped either way; one
-/// refused `unknown_run` is not, so it goes again once its run is stored.
+/// ([`details_to_heal`]: among the runs the pull carries, so after an
+/// incremental pull only those pushed since the last one), newest first, or
+/// all of them after a full pull from a service that doesn't say. A detail
+/// refused for good this session is skipped either way; one refused
+/// `unknown_run` is not, so it goes again once its run is stored.
 /// **Best-effort**: each detail goes through [`push_run_detail`] (so it is
 /// listed if refused); the heal stops when sync is turned off, the session
 /// ends, or a request fails (the next launch tries again).
 pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
     client: &reqwest::Client,
-    pulled: &[SyncRun],
+    pull: &RunPull,
     local: &L,
 ) -> DetailHealReport {
     let mut report = DetailHealReport::default();
@@ -1805,7 +2033,7 @@ pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
     }
     let skip = status::with(|s| s.details_refused_for_good());
     let newest = local.newest_terminal(DETAIL_HEAL_RECENT);
-    let candidates = match details_to_heal(pulled, &newest, &skip) {
+    let candidates = match details_to_heal(pull, &newest, &skip) {
         DetailHeal::Missing(ids) => ids,
         DetailHeal::Blind(ids) => {
             report.blind = true;
@@ -2070,8 +2298,6 @@ pub struct LibraryPull {
     /// `next_since` is stored only while it still does, so a pull racing an
     /// account switch never stores one account's value under another.
     pub owner: Option<String>,
-    /// How many items the service sent over all pages, readable or not.
-    pub received: usize,
     /// Items the service sent that this build couldn't read: not an envelope,
     /// or an envelope of a kind it doesn't know ([`LIBRARY_KINDS`]).
     pub unreadable: usize,
@@ -2119,57 +2345,123 @@ pub fn library_since_usable(since: &str, now: chrono::DateTime<chrono::Utc>) -> 
     t >= now - chrono::Duration::days(LIBRARY_SINCE_MAX_AGE_DAYS) && t <= now + chrono::Duration::days(1)
 }
 
-/// The stored library `next_since` for the account that owns the opt-in
-/// (`settings.json` `libraryPullSince`, beside the other sync markers).
-pub mod library_since {
-    /// The stored value, if one is stored for the account that turned library
-    /// sync on. Any read failure reads as none (a full pull).
-    pub fn load() -> Option<String> {
+/// A pull's stored `next_since`, per sync kind, for the account that owns
+/// the kind's opt-in (`settings.json` `libraryPullSince` / `runPullSince`,
+/// beside the other sync markers). [`library_since`] and [`run_since`] are
+/// this, for their kind.
+mod pull_since {
+    use super::SyncKind;
+
+    /// The stored value, if one is stored for the account that turned this
+    /// kind's sync on. Any read failure reads as none (a full pull).
+    pub(super) fn load(kind: SyncKind) -> Option<String> {
         #[cfg(test)]
         if crate::settings::test_settings_path::get().is_none() {
             return None; // tests never read the developer's real settings
         }
         crate::settings::load_settings()
             .ok()
-            .and_then(|s| s.library_since_for_owner().map(str::to_string))
+            .and_then(|s| s.pull_since_for_owner(kind).map(str::to_string))
     }
 
-    /// The account that owns the library opt-in now (`syncOwner`, only while
-    /// library sync is on). Any read failure reads as none.
-    pub fn owner() -> Option<String> {
+    /// The account that owns this kind's opt-in now (`syncOwner`, only while
+    /// the kind's sync is on). Any read failure reads as none.
+    pub(super) fn owner(kind: SyncKind) -> Option<String> {
         #[cfg(test)]
         if crate::settings::test_settings_path::get().is_none() {
             return None;
         }
         crate::settings::load_settings()
             .ok()
-            .filter(|s| s.library_sync_enabled)
+            .filter(|s| s.sync_flag(kind))
             .and_then(|s| s.sync_owner)
             .filter(|o| !o.is_empty())
+    }
+
+    /// Store `value` for `owner`, only if `owner` still owns the kind's
+    /// opt-in when the write happens (checked under the settings write lock).
+    pub(super) fn store_for(kind: SyncKind, owner: &str, value: String) {
+        #[cfg(test)]
+        if crate::settings::test_settings_path::get().is_none() {
+            return;
+        }
+        if let Err(e) = crate::settings::update_settings(|s| s.set_pull_since_for(kind, owner, value)) {
+            tracing::debug!("{kind:?} sync: could not store next_since: {e}");
+        }
+    }
+
+    /// Store (or, with `None`, drop) the value for the account that turned
+    /// this kind's sync on. A failure is logged: the next pull is then a full
+    /// one.
+    pub(super) fn store(kind: SyncKind, value: Option<String>) {
+        #[cfg(test)]
+        if crate::settings::test_settings_path::get().is_none() {
+            return; // tests never write the developer's real settings
+        }
+        if let Err(e) = crate::settings::update_settings(|s| s.set_pull_since(kind, value)) {
+            tracing::debug!("{kind:?} sync: could not store next_since: {e}");
+        }
+    }
+}
+
+/// The stored library `next_since` for the account that owns the opt-in
+/// (`settings.json` `libraryPullSince`).
+pub mod library_since {
+    use super::{pull_since, SyncKind};
+
+    /// The stored value, if one is stored for the account that turned library
+    /// sync on. Any read failure reads as none (a full pull).
+    pub fn load() -> Option<String> {
+        pull_since::load(SyncKind::Library)
+    }
+
+    /// The account that owns the library opt-in now (`syncOwner`, only while
+    /// library sync is on). Any read failure reads as none.
+    pub fn owner() -> Option<String> {
+        pull_since::owner(SyncKind::Library)
     }
 
     /// Store `value` for `owner`, only if `owner` still owns the library
     /// opt-in when the write happens (checked under the settings write lock).
     pub fn store_for(owner: &str, value: String) {
-        #[cfg(test)]
-        if crate::settings::test_settings_path::get().is_none() {
-            return;
-        }
-        if let Err(e) = crate::settings::update_settings(|s| s.set_library_since_for(owner, value)) {
-            tracing::debug!("library sync: could not store next_since: {e}");
-        }
+        pull_since::store_for(SyncKind::Library, owner, value)
     }
 
     /// Store (or, with `None`, drop) the value for the account that turned
     /// library sync on. A failure is logged: the next pull is then a full one.
     pub fn store(value: Option<String>) {
-        #[cfg(test)]
-        if crate::settings::test_settings_path::get().is_none() {
-            return; // tests never write the developer's real settings
-        }
-        if let Err(e) = crate::settings::update_settings(|s| s.set_library_since(value)) {
-            tracing::debug!("library sync: could not store next_since: {e}");
-        }
+        pull_since::store(SyncKind::Library, value)
+    }
+}
+
+/// The stored run-pull `next_since` for the account that owns the
+/// run-history opt-in (`settings.json` `runPullSince`, #1613): the same
+/// mechanism and the same resets as [`library_since`].
+pub mod run_since {
+    use super::{pull_since, SyncKind};
+
+    /// The stored value, if one is stored for the account that turned
+    /// run-history sync on. Any read failure reads as none (a full pull).
+    pub fn load() -> Option<String> {
+        pull_since::load(SyncKind::History)
+    }
+
+    /// The account that owns the run-history opt-in now (`syncOwner`, only
+    /// while run-history sync is on). Any read failure reads as none.
+    pub fn owner() -> Option<String> {
+        pull_since::owner(SyncKind::History)
+    }
+
+    /// Store `value` for `owner`, only if `owner` still owns the run-history
+    /// opt-in when the write happens (checked under the settings write lock).
+    pub fn store_for(owner: &str, value: String) {
+        pull_since::store_for(SyncKind::History, owner, value)
+    }
+
+    /// Store (or, with `None`, drop) the value for the account that turned
+    /// run-history sync on. A failure is logged: the next pull is then full.
+    pub fn store(value: Option<String>) {
+        pull_since::store(SyncKind::History, value)
     }
 }
 
@@ -2215,7 +2507,8 @@ pub fn commit_library_pull(pull: &LibraryPull, skipped: usize) {
 /// `next_cursor`, until a page's `next_cursor` is null. The items of every page
 /// are returned together, for one merge. Any failed or unreadable page, a
 /// repeated cursor, more than [`MAX_LIBRARY_PULL_PAGES`] pages or the toggle
-/// going off mid-pull fails the whole pull (`Err`): nothing is applied and the
+/// going off mid-pull (before a page is asked for, or while it is in flight)
+/// fails the whole pull (`Err`): nothing is applied and the
 /// stored `next_since` is kept. Only the last page's `next_since` is returned
 /// ([`LibraryPull::next_since`]). An older service that sends no cursor is one
 /// page.
@@ -2277,11 +2570,7 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
         // the `since` the first one accepted.
         if status == reqwest::StatusCode::BAD_REQUEST && since.is_some() && cursor.is_none() {
             let body = resp.text().await.unwrap_or_default();
-            let bad_since = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|e| e == "bad_since"))
-                .unwrap_or(false);
-            if bad_since {
+            if is_error_body(&body, "bad_since") {
                 library_since::store(None);
                 since = None; // one full pull, then stop
                 continue;
@@ -2297,6 +2586,10 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
             .map_err(|e| AppError::Other(format!("library sync decode failed: {e}")))?;
         pages += 1;
         raw.extend(parsed.items);
+        // Turned off while this page was in flight, the last one included.
+        if !opted_in(SyncKind::Library) {
+            return Err(sync_off_error(SyncKind::Library));
+        }
         match parsed.next_cursor.filter(|c| !c.is_empty()) {
             Some(next) => {
                 if !seen_cursors.insert(next.clone()) {
@@ -2313,11 +2606,9 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
                     .next_since
                     .and_then(|v| v.as_str().map(str::to_string))
                     .filter(|s| library_since_usable(s, chrono::Utc::now()));
-                let received = raw.len();
                 let (items, unreadable) = read_library_items(raw);
                 return Ok(LibraryPull {
                     unreadable,
-                    received,
                     items,
                     next_since,
                     incremental: since.is_some(),

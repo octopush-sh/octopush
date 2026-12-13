@@ -3773,12 +3773,16 @@ pub async fn history_list(state: State<'_, AppState>) -> AppResult<Vec<crate::sy
     state.db.lock().list_synced_runs()
 }
 
-/// Pull the signed-in Pro user's run history from the cloud, replace the local
-/// mirror, and return it. Pro-gated (`history.sync`). Best-effort refresh: on a
-/// network/transient error it falls back to the current local mirror rather than
-/// failing (so opening History offline still shows the last-known data).
-/// `pull_runs` answers only once it has every page, so the mirror is never
-/// replaced with a partial set: a failed page lands in the fallback (#799).
+/// Pull the signed-in Pro user's run history from the cloud into the local
+/// mirror, and return the mirror. Pro-gated (`history.sync`). A full pull
+/// replaces the mirror; an incremental one (#1613, once a full pull has
+/// stored its `next_since`) merges the runs pushed since into it by run id.
+/// Best-effort refresh: on a network/transient error it falls back to the
+/// current local mirror rather than failing (so opening History offline still
+/// shows the last-known data). `pull_runs` answers only once it has every
+/// page, so the mirror is never written from a partial set: a failed page
+/// lands in the fallback (#799), and the stored `next_since` is kept. It is
+/// moved on only once the mirror is written ([`crate::sync::commit_run_pull`]).
 ///
 /// With `heal_details` (the launch backfill, after `history_sync_push_all`;
 /// never the History sheet's refresh), a successful pull then heals run
@@ -3803,13 +3807,28 @@ pub(crate) async fn pull_history(
     db: &parking_lot::Mutex<crate::db::Db>,
     heal_details: Option<bool>,
 ) -> AppResult<Vec<crate::sync::SyncRun>> {
-    match crate::sync::pull_runs(client).await {
-        Ok(runs) => {
-            db.lock().replace_synced_runs(&runs)?;
-            if heal_details == Some(true) {
-                crate::sync::heal_run_details(client, &runs, &DbRunDetails(db)).await;
+    // An empty mirror (lost or reset apart from settings.json) has nothing to
+    // merge into: a stored `next_since` isn't resumed from.
+    let resume = db.lock().has_synced_runs().unwrap_or(false);
+    match crate::sync::pull_runs(client, resume).await {
+        Ok(pull) => {
+            {
+                let db = db.lock();
+                if pull.incremental {
+                    db.merge_synced_runs(&pull.runs)?;
+                } else {
+                    db.replace_synced_runs(&pull.runs)?;
+                }
             }
-            Ok(runs)
+            crate::sync::commit_run_pull(&pull);
+            if heal_details == Some(true) {
+                crate::sync::heal_run_details(client, &pull, &DbRunDetails(db)).await;
+            }
+            if pull.incremental {
+                db.lock().list_synced_runs()
+            } else {
+                Ok(pull.runs)
+            }
         }
         Err(_) => db.lock().list_synced_runs(),
     }
