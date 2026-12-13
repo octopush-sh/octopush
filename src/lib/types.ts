@@ -911,7 +911,8 @@ export interface LibraryRejection {
   kind: "pipeline" | "role" | string;
   /** Pipeline id or role key. */
   id: string;
-  /** The service's reason code: `oversize`, `bad_stamp`, `future_stamp`, … */
+  /** The service's reason code: `oversize`, `bad_stamp`, `future_stamp`,
+   *  `missing_data`, `id_mismatch`, … */
   reason: string;
   /** The item's local name (filled in by `get_sync_status`). */
   name?: string | null;
@@ -946,6 +947,26 @@ export interface SyncStatus {
   /** The account's run cap, from the last run push answer that gave one
    *  (octopush-api#49); absent before that. */
   historyRunCap?: number | null;
+}
+
+/** What Octopush's sync service holds for the signed-in account
+ *  (`get_sync_summary`, #1633): counts and times only. */
+export interface SyncSummary {
+  runs: {
+    /** Runs held. */
+    count: number;
+    /** Of those, runs whose journals, artifacts and diffs are held. */
+    details: number;
+    /** The newest held run's own creation time, never a push time; null
+     *  when no run is held. */
+    lastUpdatedAt: string | null;
+  };
+  library: {
+    /** Custom pipelines and roles held (deletions not counted). */
+    count: number;
+    /** When the service last received an item, a deletion included. */
+    lastUpdatedAt: string | null;
+  };
 }
 
 export interface AppSettings {

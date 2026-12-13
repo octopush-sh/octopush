@@ -10,6 +10,7 @@ import type { Entitlement } from "../../lib/ipc";
 const getSyncPrefs = vi.fn();
 const setSyncPref = vi.fn();
 const getSyncStatus = vi.fn();
+const getSyncSummary = vi.fn();
 const PRO: Entitlement = {
   plan: "pro",
   features: ["history.sync", "library.sync"],
@@ -23,6 +24,7 @@ vi.mock("../../lib/ipc", () => ({
     getSyncPrefs: (...a: unknown[]) => getSyncPrefs(...a),
     setSyncPref: (...a: unknown[]) => setSyncPref(...a),
     getSyncStatus: (...a: unknown[]) => getSyncStatus(...a),
+    getSyncSummary: (...a: unknown[]) => getSyncSummary(...a),
     authStatus: () => Promise.resolve({ signedIn: true, email: "a@b.c", name: "A" }),
     authRefresh: () => Promise.resolve({ signedIn: true, email: "a@b.c", name: "A" }),
     getEntitlement: () => Promise.resolve(entitlement),
@@ -57,6 +59,10 @@ beforeEach(() => {
   getSyncPrefs.mockReset().mockResolvedValue({ historySync: false, librarySync: false });
   setSyncPref.mockReset();
   getSyncStatus.mockReset().mockResolvedValue({ history: null, library: null });
+  // An older service, or any error: nothing to show.
+  getSyncSummary.mockReset().mockResolvedValue(null);
+  useSyncPrefsStore.getState().closeSummary();
+  useAuthStore.setState({ error: null });
 });
 
 describe("AccountPane — plan chip", () => {
@@ -476,5 +482,132 @@ describe("AccountPane — library items the sync service refused (#799)", () => 
     render(<AccountPane />);
     await waitFor(() => expect(getSyncStatus).toHaveBeenCalled());
     expect(screen.queryByTestId("sync-library-unsent")).toBeNull();
+  });
+});
+
+describe("AccountPane — what Octopush's servers hold (#1633)", () => {
+  const newest = () => {
+    const d = new Date();
+    d.setHours(9, 15, 0, 0);
+    return d.toISOString();
+  };
+  const held = (runs: number, details: number, items: number) => ({
+    runs: { count: runs, details, lastUpdatedAt: runs > 0 ? newest() : null },
+    library: { count: items, lastUpdatedAt: null },
+  });
+  const today = () => new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
+  it("reads it once on opening, with run-history sync on, and says it in one muted sentence", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(312, 290, 14));
+    render(<AccountPane />);
+    const line = await screen.findByTestId("sync-summary");
+    expect(line).toHaveTextContent(
+      `On Octopush's servers: 312 runs (290 with details), 14 pipelines & roles · newest run ${today()}`,
+    );
+    expect(line).toHaveClass("font-sans", "text-octo-mute", "octo-fade-in");
+    expect(line).not.toHaveClass("font-mono");
+    expect(line).toHaveAttribute("data-tour", "settings-account-sync-summary");
+    const data = Array.from(line.querySelectorAll("span.font-mono")).map((s) => s.textContent);
+    expect(data).toEqual(["312", "290", "14", today()]);
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+  });
+
+  it("with both syncs off, it is never read or shown (the privacy policy: only once you turn sync on)", async () => {
+    setup("pro");
+    getSyncSummary.mockResolvedValue(held(3, 3, 1));
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
+    await waitFor(() => expect(getSyncStatus).toHaveBeenCalled());
+    expect(getSyncSummary).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("sync-summary")).toBeNull();
+  });
+
+  it("library sync on alone is enough", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: false, librarySync: true });
+    getSyncSummary.mockResolvedValue(held(0, 0, 14));
+    render(<AccountPane />);
+    expect(await screen.findByTestId("sync-summary")).toHaveTextContent(
+      "On Octopush's servers: no runs, 14 pipelines & roles",
+    );
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+  });
+
+  it("an account whose Pro lapsed with a sync still on reads it too", async () => {
+    setup("free");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(2, 2, 0));
+    render(<AccountPane />);
+    expect(await screen.findByTestId("sync-summary")).toHaveTextContent(
+      `On Octopush's servers: 2 runs (all with details), no pipelines or roles · newest run ${today()}`,
+    );
+  });
+
+  it("turning the last sync off clears the line and reads nothing more", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    setSyncPref.mockResolvedValue({ historySync: false, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(3, 3, 1));
+    render(<AccountPane />);
+    await screen.findByTestId("sync-summary");
+    fireEvent.click(screen.getByTestId("sync-history-toggle"));
+    await waitFor(() => expect(screen.queryByTestId("sync-summary")).toBeNull());
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+    expect(getSyncSummary).toHaveBeenCalledOnce();
+  });
+
+  it("an account holding nothing reads naturally", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: true });
+    getSyncSummary.mockResolvedValue(held(0, 0, 0));
+    render(<AccountPane />);
+    expect(await screen.findByTestId("sync-summary")).toHaveTextContent("On Octopush's servers: nothing stored yet");
+  });
+
+  it("an older service or an error shows nothing, and the pane still renders", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockRejectedValue(new Error("offline"));
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncSummary).toHaveBeenCalled());
+    expect(screen.getByTestId("sync-history-toggle")).toBeInTheDocument();
+    expect(screen.queryByTestId("sync-summary")).toBeNull();
+  });
+
+  it("signed out, it is never read or shown", async () => {
+    useAuthStore.setState({ status: { signedIn: false, email: null, name: null }, loaded: true });
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: true });
+    getSyncSummary.mockResolvedValue(held(3, 3, 1));
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
+    expect(getSyncSummary).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("sync-summary")).toBeNull();
+  });
+
+  it("closing the pane forgets it", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockResolvedValue(held(3, 3, 1));
+    const { unmount } = render(<AccountPane />);
+    await screen.findByTestId("sync-summary");
+    unmount();
+    expect(useSyncPrefsStore.getState().summary).toBeNull();
+  });
+});
+
+describe("AccountPane — the sign-in error (#1642)", () => {
+  it("is a sentence: sans 12px rouge, not mono", async () => {
+    useAuthStore.setState({
+      status: { signedIn: false, email: null, name: null },
+      loaded: true,
+      error: "Sign-in timed out. Try again.",
+    });
+    render(<AccountPane />);
+    const error = screen.getByTestId("account-error");
+    expect(error).toHaveTextContent("Sign-in timed out. Try again.");
+    expect(error).toHaveClass("font-sans", "text-[12px]", "text-octo-rouge", "octo-fade-in");
+    expect(error).not.toHaveClass("font-mono");
   });
 });

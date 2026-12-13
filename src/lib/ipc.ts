@@ -766,6 +766,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { emit, listen } from "@tauri-apps/api/event";
+import { homeDir as tauriHomeDir } from "@tauri-apps/api/path";
 import type {
   AdapterInfo,
   AppSettings,
@@ -775,6 +776,7 @@ import type {
   SyncPrefs,
   SyncKind,
   SyncStatus,
+  SyncSummary,
   Budget,
   BudgetPeriod,
   BudgetScope,
@@ -926,6 +928,9 @@ export interface SyncedRun {
 export type FileDropEvent =
   | { type: "enter" | "over" | "leave" }
   | { type: "drop"; paths: string[] };
+
+/** The home folder, once read (`ipc.homeDir`). */
+let homeDirRead: Promise<string> | null = null;
 
 export const ipc = {
   // ─── Sessions ─────────────────────────────────────────────────
@@ -1537,6 +1542,13 @@ export const ipc = {
   // ─── File operations ───────────────────────────────────────────
   openFileInSystem: (path: string) => invoke<void>("open_file_in_system", { path }),
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
+  /** The user's home folder (`/Users/<name>`), from Tauri's path API: read
+   *  once, and again only after a read that failed. */
+  homeDir: (): Promise<string> =>
+    (homeDirRead ??= tauriHomeDir().catch((e: unknown) => {
+      homeDirRead = null;
+      throw e;
+    })),
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
   openInEditor: (path: string) => invoke<void>("open_in_editor", { path }),
   detectEditors: () => invoke<EditorChoice[]>("detect_editors"),
@@ -2258,6 +2270,11 @@ export const ipc = {
   /** The last push attempt per sync kind, for the line under each toggle.
    *  Local read. */
   getSyncStatus: () => invoke<SyncStatus>("get_sync_status"),
+  /** What Octopush's sync service holds for the signed-in account (#1633).
+   *  One read, no upload, only with run-history or library sync on; null
+   *  with both off or signed out (no request either way), on an older service
+   *  or on any error. */
+  getSyncSummary: () => invoke<SyncSummary | null>("get_sync_summary"),
   /** Turn one cloud sync on/off; returns the new pair. Turning on is Pro-gated
    *  (throws `UpgradeRequired` for Free). Off never deletes server data. */
   setSyncPref: (kind: SyncKind, enabled: boolean) =>

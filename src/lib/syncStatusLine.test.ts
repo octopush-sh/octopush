@@ -7,9 +7,10 @@ import {
   syncRefusedTitle,
   syncRunCapLine,
   syncStatusLine,
+  syncSummaryLine,
   syncUnsentLine,
 } from "./syncStatusLine";
-import type { SyncAttempt } from "./types";
+import type { SyncAttempt, SyncSummary } from "./types";
 
 // Local times, so the assertions hold in any time zone.
 const NOW = new Date(2026, 10, 9, 18, 30);
@@ -136,6 +137,20 @@ describe("syncUnsentLine (#799)", () => {
     expect(rejectionReason("oversize")).toBe("over the 64,000-byte limit");
     expect(rejectionReason("bad_stamp")).toBe("unreadable edit time");
     expect(rejectionReason("future_stamp")).toBe("edit time over a day ahead of the sync service");
+    expect(rejectionReason("missing_data")).toBe("it had no content to save");
+    expect(rejectionReason("id_mismatch")).toBe("its saved name didn't match its contents");
+    expect(rejectionReason("something_new")).toBe("refused by the sync service");
+  });
+
+  it("names the two inconsistent-item reasons (#1622)", () => {
+    expect(
+      syncUnsentLine(true, [
+        r("pipeline", "p1", "missing_data", "Big crew"),
+        r("role", "my-role", "id_mismatch", "Mine"),
+      ])?.text,
+    ).toBe(
+      'Not synced · pipeline "Big crew" (it had no content to save) · role "Mine" (its saved name didn\'t match its contents)',
+    );
   });
 });
 
@@ -238,5 +253,102 @@ describe("syncRunCapLine (octopush-api#49)", () => {
     expect(syncRunCapLine(false, [r("run", "a", "run_cap")], 10000)).toBeNull();
     expect(syncRunCapLine(true, [r("run", "a", "too_large")], 10000)).toBeNull();
     expect(syncRunCapLine(true, undefined, 10000)).toBeNull();
+  });
+});
+
+describe("syncSummaryLine (#1633)", () => {
+  const summary = (
+    runs: number,
+    details: number,
+    items: number,
+    newest: string | null = at(2026, 11, 12, 9, 15),
+  ): SyncSummary => ({
+    runs: { count: runs, details, lastUpdatedAt: newest },
+    library: { count: items, lastUpdatedAt: null },
+  });
+  const DEC = new Date(2026, 11, 12, 18, 30);
+  const data = (s: SyncSummary, now = DEC) =>
+    syncSummaryLine(s, now)
+      ?.segments?.filter((x) => x.data)
+      .map((x) => x.text);
+
+  it("counts runs, details and the library, with the newest run's date", () => {
+    expect(syncSummaryLine(summary(312, 290, 14), DEC)).toEqual({
+      text: "On Octopush's servers: 312 runs (290 with details), 14 pipelines & roles · newest run Dec 12",
+      tone: "mute",
+      segments: [
+        { text: "On Octopush's servers: " },
+        { text: "312", data: true },
+        { text: " runs (" },
+        { text: "290", data: true },
+        { text: " with details), " },
+        { text: "14", data: true },
+        { text: " pipelines & roles · newest run " },
+        { text: "Dec 12", data: true },
+      ],
+    });
+  });
+
+  it("is a sentence with only its numbers and date as data", () => {
+    const line = syncSummaryLine(summary(1234, 1000, 2), DEC);
+    expect(line?.text).toBe(
+      "On Octopush's servers: 1,234 runs (1,000 with details), 2 pipelines & roles · newest run Dec 12",
+    );
+    expect(line?.segments?.map((s) => s.text).join("")).toBe(line?.text);
+    expect(data(summary(1234, 1000, 2))).toEqual(["1,234", "1,000", "2", "Dec 12"]);
+  });
+
+  it("pluralises one run and one pipeline or role", () => {
+    expect(syncSummaryLine(summary(1, 1, 1), DEC)?.text).toBe(
+      "On Octopush's servers: 1 run (with details), 1 pipeline or role · newest run Dec 12",
+    );
+    expect(syncSummaryLine(summary(1, 0, 2), DEC)?.text).toBe(
+      "On Octopush's servers: 1 run (without details), 2 pipelines & roles · newest run Dec 12",
+    );
+  });
+
+  it("says when every run, or none, has its details", () => {
+    expect(syncSummaryLine(summary(3, 3, 2), DEC)?.text).toBe(
+      "On Octopush's servers: 3 runs (all with details), 2 pipelines & roles · newest run Dec 12",
+    );
+    expect(syncSummaryLine(summary(3, 0, 2), DEC)?.text).toBe(
+      "On Octopush's servers: 3 runs (none with details), 2 pipelines & roles · newest run Dec 12",
+    );
+    expect(data(summary(3, 3, 2))).toEqual(["3", "2", "Dec 12"]);
+  });
+
+  it("reads zero naturally", () => {
+    expect(syncSummaryLine(summary(0, 0, 0, null), DEC)?.text).toBe("On Octopush's servers: nothing stored yet");
+    expect(syncSummaryLine(summary(0, 0, 14, null), DEC)?.text).toBe(
+      "On Octopush's servers: no runs, 14 pipelines & roles",
+    );
+    expect(syncSummaryLine(summary(5, 5, 0), DEC)?.text).toBe(
+      "On Octopush's servers: 5 runs (all with details), no pipelines or roles · newest run Dec 12",
+    );
+  });
+
+  it("labels the time as the newest run, never as a sync, and only with a run held", () => {
+    const text = syncSummaryLine(summary(2, 1, 0), DEC)?.text ?? "";
+    expect(text).toContain("newest run Dec 12");
+    expect(text).not.toMatch(/synced|sync /i);
+    // No time, an unreadable one, or a time with no run: no date at all.
+    expect(syncSummaryLine(summary(2, 1, 0, null), DEC)?.text).toBe(
+      "On Octopush's servers: 2 runs (1 with details), no pipelines or roles",
+    );
+    expect(syncSummaryLine(summary(2, 1, 0, "soon"), DEC)?.text).not.toContain("newest");
+    expect(syncSummaryLine(summary(0, 0, 3), DEC)?.text).toBe("On Octopush's servers: no runs, 3 pipelines & roles");
+  });
+
+  it("adds the year to a run from another year", () => {
+    expect(data(summary(2, 2, 0, at(2025, 10, 3, 8, 0)))).toEqual(["2", "Nov 3, 2025"]);
+  });
+
+  it("shows nothing without a summary, or with counts it can't read", () => {
+    expect(syncSummaryLine(null, DEC)).toBeNull();
+    expect(syncSummaryLine(undefined, DEC)).toBeNull();
+    const bad = { runs: { count: "many", details: 0, lastUpdatedAt: null }, library: { count: 1, lastUpdatedAt: null } };
+    expect(syncSummaryLine(bad as unknown as SyncSummary, DEC)).toBeNull();
+    expect(syncSummaryLine({ runs: { count: 1, details: 0 } } as unknown as SyncSummary, DEC)).toBeNull();
+    expect(syncSummaryLine(summary(-1, 0, 0), DEC)).toBeNull();
   });
 });

@@ -9,6 +9,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import { attachOsc52Clipboard } from "../lib/osc52";
 import { registerTerminalBuffer } from "../lib/terminalBuffers";
 import { joinWrappedRows } from "../lib/talkContext";
+import { activatePathLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
   PtyDataEvent,
@@ -38,6 +39,7 @@ import { remeasureOnFontLoad } from "../lib/xtermFontLoad";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
 import { Button, FOCUS_RING } from "./controls/Button";
+import { pushToast } from "./Toasts";
 import { SessionHeader } from "./run/SessionHeader";
 
 // Terminal zoom bounds. The zoom is session-local (not persisted): each pane
@@ -134,11 +136,13 @@ interface Props {
    */
   onReattach?: () => void;
   /**
-   * Called when the user clicks a file-path link rendered in the terminal
-   * output. Receives the raw matched path (may be relative to the workspace
-   * or absolute). The parent typically routes this through Review → Editor.
+   * Called when the user ⌘/Ctrl-clicks a file-path link in the terminal
+   * output. Receives the path as printed, relative to the workspace or
+   * absolute (a `~/` path arrives with the home folder put in), and the
+   * 1-based `line` and `col` of a `:line[:col]` suffix. The parent routes it
+   * through Review → Editor.
    */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, line?: number, col?: number) => void;
 }
 
 export function TerminalPane({
@@ -520,66 +524,39 @@ export function TerminalPane({
     };
     copyEl.addEventListener("wheel", onWheel, { passive: false });
 
-    // File-path link provider — scans each rendered terminal line for
-    // path-shaped tokens (anything with at least one slash + a short
-    // extension) and turns them into clickable links. Excludes URL
-    // fragments (the WebLinksAddon already handles those).
+    // File-path links: ⌘/Ctrl-click a path the terminal printed to open it
+    // (lib/terminalPathLinks). Absolute paths link from their root, `~/` is
+    // the home folder, relative ones resolve against the workspace, a
+    // `:line[:col]` lands the cursor there, and a path wrapped across rows is
+    // one link. URLs stay the WebLinksAddon's. A plain click does nothing:
+    // agent output is full of paths, and selecting text in it must not jump
+    // to Review.
     //
-    // Pattern intent:
-    //   - optional `./` or `../` prefix
-    //   - one or more `<chunk>/` segments
-    //   - a final `<chunk>.<ext>` token
-    //   - optional `:line` or `:line:col` suffix (Vite/TS error format)
-    const filePathRegex =
-      /(?<![\w/:])(?:\.{1,2}\/)?(?:[\w@.\-]+\/)+[\w@.\-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?/g;
-
     // Some test environments stub Terminal without `registerLinkProvider`;
     // skip the link-provider registration there.
     if (typeof term.registerLinkProvider === "function") {
-    term.registerLinkProvider({
-      provideLinks(bufferLineNumber, callback) {
-        const line = term.buffer.active.getLine(bufferLineNumber - 1);
-        if (!line) {
-          callback(undefined);
-          return;
-        }
-        const text = line.translateToString(true);
-        if (!text) {
-          callback([]);
-          return;
-        }
-        const links: Array<{
-          range: {
-            start: { x: number; y: number };
-            end: { x: number; y: number };
-          };
-          text: string;
-          activate: (_e: MouseEvent, txt: string) => void;
-          hover?: () => void;
-          leave?: () => void;
-        }> = [];
-        let match: RegExpExecArray | null;
-        filePathRegex.lastIndex = 0;
-        while ((match = filePathRegex.exec(text)) !== null) {
-          const startCol = match.index + 1;
-          const endCol = startCol + match[0].length - 1;
-          links.push({
-            range: {
-              start: { x: startCol, y: bufferLineNumber },
-              end: { x: endCol, y: bufferLineNumber },
-            },
-            text: match[0],
-            activate: (_e, txt) => {
-              // Strip any `:line[:col]` suffix — the editor opens at top
-              // for now; jumping to a line is a future enhancement.
-              const pathOnly = txt.replace(/:\d+(?::\d+)?$/, "");
-              onOpenFileRef.current?.(pathOnly);
-            },
-          });
-        }
-        callback(links);
-      },
-    });
+      term.registerLinkProvider({
+        provideLinks(bufferLineNumber, callback) {
+          const links = pathLinksAt(term.buffer.active, bufferLineNumber);
+          callback(
+            links.map((link) => ({
+              range: link.range,
+              text: link.text,
+              activate: (event) =>
+                void activatePathLink(link, event, {
+                  open: (path, line, col) => onOpenFileRef.current?.(path, line, col),
+                  homeDir: ipc.homeDir,
+                  fail: (path, e) =>
+                    pushToast({
+                      level: "error",
+                      title: "Could not open file",
+                      body: `${path}: ${String(e)}`,
+                    }),
+                }),
+            })),
+          );
+        },
+      });
     }
 
     // Debounced ResizeObserver — observe the WRAPPER (the pane's stable outer

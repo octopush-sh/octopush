@@ -824,8 +824,8 @@ mod workspace_tests {
             .iter()
             .map(|st| crate::sync::build_stage_detail(st, db.list_stage_log(&st.id).unwrap_or_default()))
             .collect();
-        let mut detail = crate::sync::SyncRunDetail { run_id: run_id.clone(), stages: details };
-        crate::sync::enforce_detail_budget(&mut detail);
+        let detail = crate::sync::SyncRunDetail { run_id: run_id.clone(), stages: details };
+        let detail = crate::sync::enforce_detail_budget(detail);
 
         assert_eq!(detail.run_id, run_id);
         assert_eq!(detail.stages.len(), stages.len());
@@ -843,7 +843,7 @@ mod workspace_tests {
         assert!(diff.contains("DIFF-HEAD") && diff.contains("DIFF-TAIL"));
         assert!(diff.contains("truncated for sync"));
         // The whole blob serializes comfortably under the server's 1.5MB cap.
-        assert!(serde_json::to_string(&detail).unwrap().len() < 1_000_000);
+        assert!(serde_json::to_string(&*detail).unwrap().len() < 1_000_000);
     }
 
     #[test]
@@ -896,12 +896,13 @@ mod workspace_tests {
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
         let stages: Vec<_> = (0..16).map(|p| crate::sync::build_stage_detail(&mk(p), vec![])).collect();
-        let mut detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages };
+        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages };
         let before = serde_json::to_string(&detail).unwrap().len();
         assert!(before > 1_200_000, "fixture must exceed the budget, got {before}");
-        crate::sync::enforce_detail_budget(&mut detail);
-        let after = serde_json::to_string(&detail).unwrap().len();
+        let detail = crate::sync::enforce_detail_budget(detail);
+        let after = serde_json::to_string(&*detail).unwrap().len();
         assert!(after <= 1_200_000, "budget enforced, got {after}");
+        assert_eq!(detail.bytes(), after, "the size it carries is the trimmed detail's");
         // Degradation is oldest-first: the LAST stage keeps its diff longest.
         assert!(detail.stages[0].diff.is_none(), "oldest diff dropped first");
     }
@@ -23213,9 +23214,9 @@ mod sync_opt_in_tests {
         off_both();
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run()]).await, PushOutcome::Disabled);
-        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![] };
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![] });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
-        let pulled = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
+        let pulled = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
         assert!(pulled.contains("History sync is off"), "{pulled}");
         let fetched = crate::sync::pull_run_detail(&client, "r1").await.unwrap_err().to_string();
         assert!(fetched.contains("History sync is off"), "{fetched}");
@@ -23313,8 +23314,9 @@ mod sync_pull_tests {
         reset(true, false);
         let (base, seen) = serve(200, RUNS).await;
         test_net::set(Some(base), token());
-        let runs = crate::sync::pull_runs(&reqwest::Client::new()).await.unwrap();
-        assert_eq!(runs.len(), 1, "the malformed rows are skipped");
+        let pull = crate::sync::pull_runs(&reqwest::Client::new(), true).await.unwrap();
+        let runs = &pull.runs;
+        assert_eq!((runs.len(), pull.unreadable), (1, 2), "the malformed rows are skipped, and counted");
         assert_eq!((runs[0].run_id.as_str(), runs[0].stages.len()), ("r1", 1));
         let (line, authed) = only_request(&seen);
         assert!(line.starts_with("GET /api/sync-runs "), "{line}");
@@ -23327,12 +23329,12 @@ mod sync_pull_tests {
         let client = reqwest::Client::new();
         for code in [401, 500] {
             test_net::set(Some(serve(code, "{}").await.0), token());
-            let err = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
+            let err = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
             assert!(err.contains(&format!("history sync pull failed: HTTP {code}")), "{err}");
         }
         let (base, seen) = serve(200, RUNS).await;
         test_net::set(Some(base), Some(None));
-        let err = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
+        let err = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
         assert!(err.contains("not signed in"), "{err}");
         assert!(seen.lock().unwrap().is_empty(), "signed out: no request");
     }
@@ -23553,7 +23555,7 @@ mod sync_status_tests {
         test_net::set(Some(dead_base().await), Some(None));
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::SignedOut);
-        let detail = crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] };
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::SignedOut);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::SignedOut);
@@ -23566,7 +23568,7 @@ mod sync_status_tests {
         test_net::set(Some(serve(200).await), token());
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::Disabled);
-        let detail = crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] };
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::Disabled);
@@ -30937,10 +30939,16 @@ mod sync_contract_tests {
     #[derive(Clone, Debug)]
     struct Seen {
         line: String,
+        /// The request line and headers.
+        head: String,
         body: String,
     }
 
     impl Seen {
+        /// Whether it carried the test session token.
+        fn authed(&self) -> bool {
+            self.head.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-token"))
+        }
         fn path(&self) -> String {
             self.line.split_whitespace().nth(1).unwrap_or_default().to_string()
         }
@@ -30998,7 +31006,7 @@ mod sync_contract_tests {
                     let (code, answer) = {
                         let index = {
                             let mut log = log.lock().unwrap();
-                            log.push(Seen { line, body });
+                            log.push(Seen { line, head, body });
                             log.len() - 1
                         };
                         if let Some(hook) = on_request {
@@ -31061,7 +31069,7 @@ mod sync_contract_tests {
         ])
         .await;
         test_net::set(Some(base), token());
-        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        let runs = crate::sync::pull_runs(&client, true).await.unwrap().runs;
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].stages.len(), 3);
         let detail = crate::sync::pull_run_detail(&client, "r1").await.unwrap().expect("detail");
@@ -31092,7 +31100,7 @@ mod sync_contract_tests {
         ])
         .await;
         test_net::set(Some(base), token());
-        let runs = crate::sync::pull_runs(&reqwest::Client::new()).await.unwrap();
+        let runs = crate::sync::pull_runs(&reqwest::Client::new(), true).await.unwrap().runs;
         let ids: Vec<&str> = runs.iter().map(|r| r.run_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -31121,7 +31129,7 @@ mod sync_contract_tests {
             let (base, seen) =
                 scripted(vec![(200, fixture("sync-runs.pull.page1.response.json")), second]).await;
             test_net::set(Some(base), token());
-            assert!(crate::sync::pull_runs(&client).await.is_err(), "a partial set is never returned");
+            assert!(crate::sync::pull_runs(&client, true).await.is_err(), "a partial set is never returned");
             assert_eq!(requests(&seen).len(), 2);
         }
         // history_sync_pull replaces the mirror only on Ok; on Err it lists the
@@ -31132,8 +31140,8 @@ mod sync_contract_tests {
         db.replace_synced_runs(std::slice::from_ref(&old)).unwrap();
         let (base, _) = scripted(vec![(200, fixture("sync-runs.pull.page1.response.json")), (503, "{}".into())]).await;
         test_net::set(Some(base), token());
-        if let Ok(runs) = crate::sync::pull_runs(&client).await {
-            db.replace_synced_runs(&runs).unwrap();
+        if let Ok(pull) = crate::sync::pull_runs(&client, true).await {
+            db.replace_synced_runs(&pull.runs).unwrap();
         }
         let kept = db.list_synced_runs().unwrap();
         assert_eq!(kept.len(), 1);
@@ -31146,7 +31154,7 @@ mod sync_contract_tests {
         // No next_cursor / next_since at all: the pre-#27 `{ runs }`.
         let (base, seen) = scripted(vec![(200, fixture("sync-runs.push.one.json"))]).await;
         test_net::set(Some(base), token());
-        let runs = crate::sync::pull_runs(&reqwest::Client::new()).await.unwrap();
+        let runs = crate::sync::pull_runs(&reqwest::Client::new(), true).await.unwrap().runs;
         assert_eq!(runs.len(), 1);
         assert_eq!(requests(&seen).len(), 1);
     }
@@ -31157,7 +31165,7 @@ mod sync_contract_tests {
         let page1 = fixture("sync-runs.pull.page1.response.json");
         let (base, seen) = scripted(vec![(200, page1.clone()), (200, page1.clone()), (200, page1)]).await;
         test_net::set(Some(base), token());
-        let err = crate::sync::pull_runs(&reqwest::Client::new()).await.unwrap_err().to_string();
+        let err = crate::sync::pull_runs(&reqwest::Client::new(), true).await.unwrap_err().to_string();
         assert!(err.contains("repeated a page"), "{err}");
         assert_eq!(requests(&seen).len(), 2, "the loop ends at the first repeat");
     }
@@ -31675,7 +31683,7 @@ mod sync_contract_tests {
         let (base, _) = scripted(vec![(200, body.to_string())]).await;
         test_net::set(Some(base), token());
         let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
-        assert_eq!((pull.received, pull.unreadable, pull.items.len()), (1, 1, 0));
+        assert_eq!((pull.unreadable, pull.items.len()), (1, 0));
         crate::sync::commit_library_pull(&pull, 0);
         assert_eq!(library_since::load(), None);
         test_settings_path::set(None);
@@ -31729,7 +31737,7 @@ mod sync_contract_tests {
         test_net::set(Some(base), token());
         let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
         assert_eq!(requests(&seen).len(), 1);
-        assert_eq!((pull.received, pull.items.len()), (2_000, 2_000));
+        assert_eq!((pull.unreadable, pull.items.len()), (0, 2_000));
         assert_eq!(crate::sync::library_since_to_keep(&pull, 0), Some(since.as_str()));
         crate::sync::commit_library_pull(&pull, 0);
         assert_eq!(library_since::load(), Some(since));
@@ -31857,7 +31865,7 @@ mod sync_contract_tests {
         let (base, _) = scripted(vec![(200, body.to_string())]).await;
         test_net::set(Some(base), token());
         let pull = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap();
-        assert_eq!((pull.received, pull.items.len(), pull.unreadable), (known + 1, known, 1));
+        assert_eq!((pull.items.len(), pull.unreadable), (known, 1));
         assert!(pull.next_since.is_some());
         assert_eq!(crate::sync::library_since_to_keep(&pull, 0), None);
         crate::sync::commit_library_pull(&pull, 0);
@@ -32050,7 +32058,7 @@ mod sync_contract_tests {
 
         // Both pages, in the service's order, for one merge.
         assert!(pull.incremental);
-        assert_eq!((pull.received, pull.items.len()), (page1.len() + page2.len(), page1.len() + page2.len()));
+        assert_eq!((pull.unreadable, pull.items.len()), (0, page1.len() + page2.len()));
         let ids: Vec<&str> = pull.items.iter().map(|i| i.item_id.as_str()).collect();
         let want: Vec<&str> = page1.iter().chain(&page2).map(|i| i["item_id"].as_str().unwrap()).collect();
         assert_eq!(ids, want);
@@ -32298,7 +32306,7 @@ mod sync_contract_tests {
         let (base, _) = scripted(vec![(200, runs_page), (200, detail.to_string())]).await;
         test_net::set(Some(base), token());
 
-        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        let runs = crate::sync::pull_runs(&client, true).await.unwrap().runs;
         assert_eq!(runs.len(), 2, "the run with null figures is no longer dropped");
         let run = &runs[0];
         assert_eq!((run.cost_usd, run.input_tokens, run.output_tokens), (0.0, 0, 0));
@@ -32385,12 +32393,12 @@ mod sync_contract_tests {
         // The largest history the service allows needs about 667 pages.
         let (base, seen) = scripted(pages(max)).await;
         test_net::set(Some(base), token());
-        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        let runs = crate::sync::pull_runs(&client, true).await.unwrap().runs;
         assert_eq!((runs.len(), requests(&seen).len()), (max, max));
 
         let (base, seen) = scripted(pages(max + 1)).await;
         test_net::set(Some(base), token());
-        let err = crate::sync::pull_runs(&client).await.unwrap_err().to_string();
+        let err = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
         assert!(err.contains("too many pages"), "{err}");
         assert_eq!(requests(&seen).len(), max);
     }
@@ -32661,8 +32669,7 @@ mod sync_contract_tests {
     }
 
     /// A detail of `stages` stages that hold only an error of `chars`
-    /// characters each, which `enforce_detail_budget` can't drop (few, large
-    /// stages: the budget re-measures the whole detail once per stage).
+    /// characters each, which `enforce_detail_budget` can't drop.
     fn detail_of_errors(id: &str, stages: usize, chars: usize) -> SyncRunDetail {
         let stage = |i: usize| SyncStageDetail {
             position: i as i64,
@@ -32686,9 +32693,9 @@ mod sync_contract_tests {
         let client = reqwest::Client::new();
         let id = fixture_id(1);
 
-        let mut big = detail_of_errors(&id, 40, 40_000);
-        crate::sync::enforce_detail_budget(&mut big);
+        let big = crate::sync::enforce_detail_budget(detail_of_errors(&id, 40, 40_000));
         assert!(detail_json_len(&big) > 1_500_000, "{}", detail_json_len(&big));
+        assert_eq!(big.bytes(), detail_json_len(&big), "the push reads the size the trim measured");
         assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Refused);
         assert!(requests(&seen).is_empty(), "never sent");
         let snap = status::snapshot();
@@ -32697,10 +32704,10 @@ mod sync_contract_tests {
 
         // Over the 1,200,000-byte budget but under the service's limit: sent,
         // and stored, so it leaves the list.
-        let mut fits = detail_of_errors(&id, 40, 32_000);
-        crate::sync::enforce_detail_budget(&mut fits);
+        let fits = crate::sync::enforce_detail_budget(detail_of_errors(&id, 40, 32_000));
         let len = detail_json_len(&fits);
         assert!(len > 1_200_000 && len <= 1_500_000, "{len}");
+        assert_eq!(fits.bytes(), len);
         assert_eq!(crate::sync::push_run_detail(&client, fits).await, PushOutcome::Sent);
         assert_eq!(requests(&seen).len(), 1);
         assert!(status::snapshot().history_detail_refused.is_empty());
@@ -32714,6 +32721,7 @@ mod sync_contract_tests {
         let mut detail: SyncRunDetail =
             serde_json::from_value(fixture_json("sync-run-detail.push.json")["data"].clone()).unwrap();
         detail.run_id = fixture_id(1); // the id the refusal fixture names
+        let detail = crate::sync::enforce_detail_budget(detail);
         let (base, _) = scripted(vec![
             (200, fixture("sync-run-detail.push.too-large.response.json")),
             (200, r#"{"ok":true,"refused":[]}"#.into()),
@@ -32809,12 +32817,24 @@ mod sync_contract_tests {
         serde_json::from_value(v).unwrap()
     }
 
+    /// A full run pull of `runs`, as the heal reads it.
+    fn full(runs: Vec<SyncRun>) -> crate::sync::RunPull {
+        crate::sync::RunPull { runs, ..Default::default() }
+    }
+
+    /// An incremental run pull (`?since=`) of `runs`, as the heal reads it.
+    fn since_pull(runs: Vec<SyncRun>) -> crate::sync::RunPull {
+        crate::sync::RunPull { runs, incremental: true, ..Default::default() }
+    }
+
     /// This Mac's terminal runs, newest first, as the heal reads them.
     struct LocalRuns(Vec<String>);
 
     impl crate::sync::LocalRunDetails for LocalRuns {
-        fn detail(&self, run_id: &str) -> Option<SyncRunDetail> {
-            self.0.iter().any(|id| id == run_id).then(|| SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+        fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
+            self.0.iter().any(|id| id == run_id).then(|| {
+                crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+            })
         }
         fn newest_terminal(&self, n: usize) -> Vec<String> {
             self.0.iter().take(n).cloned().collect()
@@ -32849,12 +32869,12 @@ mod sync_contract_tests {
         .await;
         test_net::set(Some(base), token());
         let client = reqwest::Client::new();
-        let runs = crate::sync::pull_runs(&client).await.unwrap();
+        let runs = crate::sync::pull_runs(&client, true).await.unwrap().runs;
         let flags: Vec<(String, Option<bool>)> = runs.iter().map(|r| (r.run_id.clone(), r.has_detail)).collect();
         assert_eq!(flags, [(fixture_id(2), Some(false)), (fixture_id(1), Some(true))]);
-        assert_eq!(crate::sync::pull_runs(&client).await.unwrap()[0].has_detail, Some(false), "re-synced fixture");
+        assert_eq!(crate::sync::pull_runs(&client, true).await.unwrap().runs[0].has_detail, Some(false), "re-synced fixture");
         // A service older than the field: every run reads None.
-        assert!(crate::sync::pull_runs(&client).await.unwrap().iter().all(|r| r.has_detail.is_none()));
+        assert!(crate::sync::pull_runs(&client, true).await.unwrap().runs.iter().all(|r| r.has_detail.is_none()));
 
         // Never written: not in a push body, not in the local mirror's blob,
         // not to the frontend (all three are this serialization).
@@ -32872,7 +32892,7 @@ mod sync_contract_tests {
 
         // The fixture's run missing its detail is the one the heal picks.
         assert_eq!(
-            crate::sync::details_to_heal(&runs, &[fixture_id(2), fixture_id(1)], &Default::default()),
+            crate::sync::details_to_heal(&full(runs), &[fixture_id(2), fixture_id(1)], &Default::default()),
             crate::sync::DetailHeal::Missing(vec![fixture_id(2)])
         );
     }
@@ -32888,6 +32908,7 @@ mod sync_contract_tests {
         let mut pull: Vec<SyncRun> =
             (0..15).map(|i| pulled(&run_id(i), THIS_MAC, Some(!missing.contains(&i)))).collect();
         pull.extend((100..105).map(|i| pulled(&run_id(i), OTHER_MAC, Some(false))));
+        let pull = full(pull);
         let (base, seen) = scripted(stored_answers(15)).await;
         test_net::set(Some(base), token());
 
@@ -32913,11 +32934,11 @@ mod sync_contract_tests {
         // Once one pulled run carries the field, only a `false` is sent: not a
         // held detail, a run without the field, a run the pull doesn't have,
         // or another Mac's run.
-        let pull = vec![
+        let pull = full(vec![
             pulled(&run_id(1), THIS_MAC, Some(true)),
             pulled(&run_id(2), OTHER_MAC, Some(false)),
             pulled(&run_id(3), THIS_MAC, None),
-        ];
+        ]);
         let local = LocalRuns([1, 3, 4].map(run_id).to_vec());
         let (base, seen) = scripted(stored_answers(3)).await;
         test_net::set(Some(base), token());
@@ -32929,7 +32950,7 @@ mod sync_contract_tests {
     #[tokio::test]
     async fn without_the_field_the_newest_10_are_sent_as_before() {
         reset(true, false);
-        let pull: Vec<SyncRun> = (0..4).map(|i| pulled(&run_id(i), THIS_MAC, None)).collect();
+        let pull = full((0..4).map(|i| pulled(&run_id(i), THIS_MAC, None)).collect());
         let local = LocalRuns((100..112).map(run_id).collect());
         let (base, seen) = scripted(stored_answers(12)).await;
         test_net::set(Some(base), token());
@@ -32944,11 +32965,11 @@ mod sync_contract_tests {
         reset(true, false);
         let (too_large, invalid, fine) = (fixture_id(1), fixture_id(2), fixture_id(3));
         let pull = |held: bool| {
-            vec![
+            full(vec![
                 pulled(&too_large, THIS_MAC, Some(false)),
                 pulled(&invalid, THIS_MAC, Some(false)),
                 pulled(&fine, THIS_MAC, Some(held)),
-            ]
+            ])
         };
         let local = LocalRuns(vec![too_large.clone(), invalid.clone(), fine.clone()]);
         let invalid_answer =
@@ -32973,7 +32994,7 @@ mod sync_contract_tests {
         assert!(second.attempted.is_empty(), "{second:?}");
         assert_eq!(requests(&seen).len(), 3);
         // The blind fallback skips them too.
-        let blind = crate::sync::heal_run_details(&client, &[], &LocalRuns(vec![too_large, invalid])).await;
+        let blind = crate::sync::heal_run_details(&client, &full(vec![]), &LocalRuns(vec![too_large, invalid])).await;
         assert_eq!(blind, crate::sync::DetailHealReport { blind: true, attempted: vec![] });
         assert_eq!(requests(&seen).len(), 3);
     }
@@ -32983,7 +33004,7 @@ mod sync_contract_tests {
         reset(true, false);
         let (log, _guard) = LogCapture::start();
         let id = fixture_id(1); // the id the unknown_run fixture names
-        let pull = vec![pulled(&id, THIS_MAC, Some(false))];
+        let pull = full(vec![pulled(&id, THIS_MAC, Some(false))]);
         let local = LocalRuns(vec![id.clone()]);
         let (base, seen) = scripted(vec![
             (200, fixture("sync-run-detail.push.unknown-run.response.json")),
@@ -33016,7 +33037,7 @@ mod sync_contract_tests {
     #[tokio::test]
     async fn the_heal_stops_at_a_failed_request_and_when_sync_is_off() {
         reset(true, false);
-        let pull: Vec<SyncRun> = (0..3).map(|i| pulled(&run_id(i), THIS_MAC, Some(false))).collect();
+        let pull = full((0..3).map(|i| pulled(&run_id(i), THIS_MAC, Some(false))).collect());
         let local = LocalRuns((0..3).map(run_id).collect());
         let (base, seen) = scripted(vec![(503, "{}".into())]).await;
         test_net::set(Some(base.clone()), token());
@@ -33056,6 +33077,7 @@ mod sync_contract_tests {
         let mut detail: SyncRunDetail =
             serde_json::from_value(fixture_json("sync-run-detail.push.json")["data"].clone()).unwrap();
         detail.run_id = fixture_id(1);
+        let detail = crate::sync::enforce_detail_budget(detail);
         let (base, _) = scripted(vec![
             (200, fixture("sync-run-detail.push.too-large.response.json")),
             (200, fixture("sync-run-detail.push.unknown-run.response.json")),
@@ -33303,8 +33325,10 @@ mod sync_contract_tests {
             let detail = SyncRunDetail { run_id: run_id(1), stages };
             assert!(detail_json_len(&detail) > budget, "{case}");
             let size = assert_trims_as_before(&detail, budget, case);
-            let mut trimmed = detail.clone();
-            crate::sync::enforce_detail_budget(&mut trimmed);
+            let trimmed = crate::sync::enforce_detail_budget(detail.clone());
+            // The size the push reads instead of measuring again (#1642).
+            assert_eq!(trimmed.bytes(), size, "{case}");
+            assert_eq!(trimmed.bytes(), detail_json_len(&trimmed), "{case}");
             let k = kept(&trimmed);
             let (diffs, journals, artifacts) = (
                 k.iter().filter(|s| s.0).count(),
@@ -33326,17 +33350,20 @@ mod sync_contract_tests {
     }
 
     #[test]
-    fn an_800_stage_detail_trims_in_well_under_a_second() {
+    fn an_800_stage_detail_trims_in_well_under_three_seconds() {
         // The worst case: every diff, journal and artifact goes, and the
-        // stages' errors alone are still over the budget.
-        let mut detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
+        // stages' errors alone are still over the budget. It takes about
+        // 0.17 s in a debug build; 3 s leaves room for a loaded CI runner
+        // (#1642) and is still far under the old trim's 140 to 190 s.
+        let detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
         assert!(detail_json_len(&detail) > 3_500_000);
         let start = std::time::Instant::now();
-        crate::sync::enforce_detail_budget(&mut detail);
+        let detail = crate::sync::enforce_detail_budget(detail);
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
         assert!(kept(&detail).iter().all(|s| *s == (false, 0, false)));
         assert!(detail_json_len(&detail) > crate::sync::DETAIL_TOTAL_BUDGET);
+        assert_eq!(detail.bytes(), detail_json_len(&detail));
     }
 
     // ── The pull's heal gate, against this Mac's database (#1638) ───────
@@ -33420,6 +33447,704 @@ mod sync_contract_tests {
         let mirror = crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
         assert_eq!(mirror.len(), 13);
         assert_eq!(requests(&seen).len(), 3 + 10 + 1);
+    }
+
+    // ── What the account holds: GET /api/sync-summary (#1633) ────────────
+
+    #[tokio::test]
+    async fn the_sync_summary_reads_the_api_fixture() {
+        reset(true, false);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), token());
+        let summary = crate::sync::fetch_sync_summary(&reqwest::Client::new()).await.unwrap();
+        assert_eq!(
+            summary,
+            crate::sync::SyncSummary {
+                runs: crate::sync::SyncSummaryRuns {
+                    count: 1,
+                    details: 1,
+                    last_updated_at: Some("2026-11-01T12:00:00.123Z".into()),
+                },
+                library: crate::sync::SyncSummaryLibrary {
+                    count: 2,
+                    last_updated_at: Some("2026-11-01T13:00:00.500Z".into()),
+                },
+            }
+        );
+        let seen = requests(&seen);
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].line.starts_with("GET /api/sync-summary "), "{}", seen[0].line);
+        assert!(seen[0].authed(), "the session token is sent");
+        assert!(seen[0].body.is_empty(), "nothing is uploaded");
+        // To the frontend, in its casing.
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({
+                "runs": { "count": 1, "details": 1, "lastUpdatedAt": "2026-11-01T12:00:00.123Z" },
+                "library": { "count": 2, "lastUpdatedAt": "2026-11-01T13:00:00.500Z" },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_holding_nothing_reads_zero_and_no_time() {
+        reset(false, true);
+        let client = reqwest::Client::new();
+        // A library of only deletions: no item, but a time.
+        let empty = r#"{"runs":{"count":0,"details":0,"last_updated_at":null},
+                        "library":{"count":0,"last_updated_at":"2026-11-01T13:00:00.500Z"}}"#;
+        let (base, _) = scripted(vec![(200, empty.into()), (200, "{}".into())]).await;
+        test_net::set(Some(base), token());
+        let summary = crate::sync::fetch_sync_summary(&client).await.unwrap();
+        assert_eq!(summary.runs, crate::sync::SyncSummaryRuns::default());
+        assert_eq!(summary.library.count, 0);
+        assert_eq!(summary.library.last_updated_at.as_deref(), Some("2026-11-01T13:00:00.500Z"));
+        // Missing parts read as nothing held.
+        let summary = crate::sync::fetch_sync_summary(&client).await.unwrap();
+        assert_eq!(summary, crate::sync::SyncSummary::default());
+    }
+
+    #[tokio::test]
+    async fn the_sync_summary_is_none_on_404_503_or_any_error() {
+        reset(true, true);
+        let client = reqwest::Client::new();
+        let answers = [
+            (404, r#"{"error":"not found"}"#), // a service from before the route
+            (503, r#"{"error":"auth temporarily unavailable"}"#),
+            (401, r#"{"error":"unauthorized"}"#),
+            (500, r#"{"error":"sync failed"}"#),
+            (200, "not json"),
+            (200, r#"{"runs":{"count":"many"}}"#),
+        ];
+        for (code, body) in answers {
+            let (base, seen) = scripted(vec![(code, body.into())]).await;
+            test_net::set(Some(base), token());
+            assert_eq!(crate::sync::fetch_sync_summary(&client).await, None, "{code} {body}");
+            assert_eq!(requests(&seen).len(), 1, "{code}: one request, no retry");
+        }
+        // Nothing listening.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        test_net::set(Some(closed), token());
+        assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_sync_summary_is_read_only_with_a_sync_on() {
+        let client = reqwest::Client::new();
+        // Both off: no request (the published privacy policy: traffic to the
+        // sync service only once a sync is turned on).
+        reset(false, false);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+        assert!(requests(&seen).is_empty(), "both off: no request");
+        // Either one on is enough.
+        for (history, library) in [(true, false), (false, true)] {
+            reset(history, library);
+            let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+            test_net::set(Some(base), token());
+            let summary = crate::sync::fetch_sync_summary(&client).await;
+            assert_eq!(summary.map(|s| s.runs.count), Some(1), "history {history}, library {library}");
+            assert_eq!(requests(&seen).len(), 1, "history {history}, library {library}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_out_the_sync_summary_sends_no_request() {
+        reset(true, true);
+        let (base, seen) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), Some(None));
+        assert_eq!(crate::sync::fetch_sync_summary(&reqwest::Client::new()).await, None);
+        assert!(requests(&seen).is_empty());
+    }
+
+    // ── Incremental run pull, token re-read, sync off mid-pull (#1613) ───
+
+    use crate::sync::run_since;
+
+    impl Seen {
+        /// The bearer token it carried.
+        fn bearer(&self) -> Option<String> {
+            self.head.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                if !name.trim().eq_ignore_ascii_case("authorization") {
+                    return None;
+                }
+                value.trim().strip_prefix("Bearer ").map(str::to_string)
+            })
+        }
+    }
+
+    /// A `next_since` `hours` old, at millisecond precision like the service's.
+    fn since_ago(hours: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    /// Point settings at a temp file where run-history sync is on for `user_a`.
+    fn history_settings(dir: &tempfile::TempDir) {
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| s.set_sync_opted_in_by(SyncKind::History, true, "user_a")).unwrap();
+    }
+
+    /// Store `since` as the run pull's `next_since`, for the account that owns the opt-in.
+    fn store_run_since(since: &str) {
+        crate::settings::update_settings(|s| s.set_pull_since(SyncKind::History, Some(since.to_string()))).unwrap();
+        assert_eq!(run_since::load().as_deref(), Some(since));
+    }
+
+    /// One page of `GET /api/sync-runs` holding the runs `(id, task)`.
+    fn runs_page(runs: &[(&str, &str)], cursor: Option<&str>, since: Option<&str>) -> String {
+        let runs: Vec<serde_json::Value> = runs
+            .iter()
+            .map(|(id, task)| {
+                serde_json::json!({
+                    "run_id": id, "machine_id": OTHER_MAC, "task": task, "status": "completed",
+                    "created_at": "2026-11-01T12:00:00+00:00", "has_detail": true,
+                })
+            })
+            .collect();
+        serde_json::json!({ "runs": runs, "next_cursor": cursor, "next_since": since }).to_string()
+    }
+
+    /// A local database whose history mirror starts empty.
+    fn mirror_db(dir: &tempfile::TempDir) -> parking_lot::Mutex<crate::db::Db> {
+        parking_lot::Mutex::new(crate::db::Db::open(&dir.path().join("octopush.db")).unwrap())
+    }
+
+    /// The mirror's runs as `(id, task)`, by id.
+    fn mirror(db: &parking_lot::Mutex<crate::db::Db>) -> Vec<(String, String)> {
+        let mut runs: Vec<(String, String)> =
+            db.lock().list_synced_runs().unwrap().into_iter().map(|r| (r.run_id, r.task)).collect();
+        runs.sort();
+        runs
+    }
+
+    fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_second_run_pull_asks_with_since_and_merges_only_what_is_new() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        let db = mirror_db(&dir);
+        let (first, second) = (since_ago(2), since_ago(1));
+        let (base, seen) = scripted(vec![
+            (200, runs_page(&[("r3", "third"), ("r2", "second"), ("r1", "first")], None, Some(&first))),
+            (200, runs_page(&[("r4", "fourth"), ("r2", "second, pushed again")], None, Some(&second))),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        let runs = crate::commands::pull_history(&client, &db, None).await.unwrap();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(run_since::load().as_deref(), Some(first.as_str()), "kept once the mirror is written");
+
+        let runs = crate::commands::pull_history(&client, &db, None).await.unwrap();
+        assert_eq!(runs.len(), 4, "the whole mirror, not only what the pull carried");
+        assert_eq!(
+            mirror(&db),
+            owned(&[("r1", "first"), ("r2", "second, pushed again"), ("r3", "third"), ("r4", "fourth")])
+        );
+        assert_eq!(run_since::load().as_deref(), Some(second.as_str()));
+        let reqs = requests(&seen);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].path(), "/api/sync-runs", "the first pull is full and sends no query");
+        assert_eq!(reqs[1].query("since").as_deref(), Some(first.as_str()));
+        assert_eq!(reqs[1].query("cursor"), None);
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn an_account_switch_makes_the_run_pull_full() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        store_run_since(&since_ago(1));
+        let db = mirror_db(&dir);
+        db.lock().replace_synced_runs(&[pulled("r-user-a", OTHER_MAC, None)]).unwrap();
+        // user_b turns run-history sync on, on this Mac.
+        crate::settings::update_settings(|s| s.set_sync_opted_in_by(SyncKind::History, true, "user_b")).unwrap();
+        assert_eq!(run_since::load(), None, "user_a's value is never used for user_b");
+
+        let next = since_ago(0);
+        let (base, seen) = scripted(vec![(200, runs_page(&[("r-user-b", "theirs")], None, Some(&next)))]).await;
+        test_net::set(Some(base), token());
+        crate::commands::pull_history(&reqwest::Client::new(), &db, None).await.unwrap();
+        assert_eq!(requests(&seen)[0].path(), "/api/sync-runs", "a full pull");
+        assert_eq!(mirror(&db), owned(&[("r-user-b", "theirs")]), "replaced, not merged");
+        let on_disk = crate::settings::load_settings().unwrap().run_pull_since.unwrap();
+        assert_eq!((on_disk.owner.as_str(), on_disk.next_since), ("user_b", next));
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn bad_since_makes_the_run_pull_full_and_any_other_400_keeps_the_value() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        store_run_since(&since_ago(1));
+        let db = mirror_db(&dir);
+        db.lock().replace_synced_runs(&[pulled("r-old", OTHER_MAC, None)]).unwrap();
+        let next = since_ago(0);
+        let (base, seen) = scripted(vec![
+            (400, r#"{"error":"bad_since"}"#.into()),
+            (200, runs_page(&[("r1", "first")], None, Some(&next))),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        crate::commands::pull_history(&client, &db, None).await.unwrap();
+        let reqs = requests(&seen);
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].query("since").is_some());
+        assert_eq!(reqs[1].path(), "/api/sync-runs", "retried once, as a full pull");
+        assert_eq!(mirror(&db), owned(&[("r1", "first")]), "a full pull replaces the mirror");
+        assert_eq!(run_since::load(), Some(next.clone()));
+
+        // Any other 400 fails the pull: nothing applied, the value kept.
+        let (base, seen) = scripted(vec![(400, r#"{"error":"bad_cursor"}"#.into())]).await;
+        test_net::set(Some(base), token());
+        let listed = crate::commands::pull_history(&client, &db, None).await.unwrap();
+        assert_eq!(listed.len(), 1, "the mirror as it was");
+        assert_eq!(requests(&seen).len(), 1);
+        assert_eq!(run_since::load(), Some(next));
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_incremental_run_pull_applies_nothing_and_keeps_its_since() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        let stored = since_ago(1);
+        store_run_since(&stored);
+        let db = mirror_db(&dir);
+        db.lock().replace_synced_runs(&[pulled("r1", OTHER_MAC, None)]).unwrap();
+        let (base, seen) = scripted(vec![
+            (200, runs_page(&[("r9", "new")], Some("cursor-1"), Some(&since_ago(0)))),
+            (503, "{}".into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let listed = crate::commands::pull_history(&reqwest::Client::new(), &db, None).await.unwrap();
+        let reqs = requests(&seen);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].query("since").as_deref(), Some(stored.as_str()), "the same since on every page");
+        assert_eq!(reqs[1].query("cursor").as_deref(), Some("cursor-1"));
+        assert_eq!(listed.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), ["r1"]);
+        assert_eq!(mirror(&db), owned(&[("r1", "sample task")]), "r9 isn't merged");
+        assert_eq!(run_since::load(), Some(stored));
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_mirror_is_filled_by_a_full_pull_whatever_is_stored() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        store_run_since(&since_ago(1));
+        // Say the database was reset apart from settings.json.
+        let db = mirror_db(&dir);
+        let page = runs_page(&[("r1", "first"), ("r2", "second")], None, Some(&since_ago(0)));
+        let (base, seen) = scripted(vec![(200, page)]).await;
+        test_net::set(Some(base), token());
+        crate::commands::pull_history(&reqwest::Client::new(), &db, None).await.unwrap();
+        assert_eq!(requests(&seen)[0].path(), "/api/sync-runs");
+        assert_eq!(mirror(&db).len(), 2);
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn the_next_run_pull_resumes_from_the_earliest_page() {
+        let now = chrono::Utc::now();
+        let at = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let s = |v: &str| Some(serde_json::Value::String(v.to_string()));
+        let earliest = crate::sync::earliest_next_since;
+        // Each page's is the time the service read it: the first page's is the earliest.
+        assert_eq!(earliest(&[s(&at(30)), s(&at(20)), s(&at(10))], now), Some(at(30)));
+        assert_eq!(earliest(&[s(&at(10)), s(&at(30))], now), Some(at(30)), "whatever the order");
+        // A page without one says nothing.
+        assert_eq!(earliest(&[None, Some(serde_json::Value::Null), s(&at(5))], now), Some(at(5)));
+        assert_eq!(earliest(&[None, Some(serde_json::Value::Null)], now), None);
+        assert_eq!(earliest(&[], now), None);
+        // One this build can't use: the next pull is full.
+        for bad in [s("yesterday"), s(&at(60 * 24 * 91)), Some(serde_json::json!(5))] {
+            assert_eq!(earliest(&[s(&at(30)), bad.clone()], now), None, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_pull_keeps_the_first_pages_since_and_none_after_an_unreadable_run() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        let (early, late) = (since_ago(2), since_ago(1));
+        let (base, _) = scripted(vec![
+            (200, runs_page(&[("r2", "second")], Some("cursor-1"), Some(&early))),
+            (200, runs_page(&[("r1", "first")], None, Some(&late))),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        let pull = crate::sync::pull_runs(&client, true).await.unwrap();
+        assert_eq!((pull.runs.len(), pull.next_since.as_deref()), (2, Some(early.as_str())));
+        assert_eq!(run_since::load(), None, "stored only once the caller wrote the mirror");
+        crate::sync::commit_run_pull(&pull);
+        assert_eq!(run_since::load(), Some(early));
+
+        // An incremental pull carrying a run this build can't read: the next
+        // pull is full, so the run comes back once this build can read it.
+        let body = serde_json::json!({
+            "runs": [ { "task": "no run id" }, { "run_id": "r3", "created_at": "2026-11-02T12:00:00Z" } ],
+            "next_cursor": null,
+            "next_since": since_ago(0),
+        });
+        let (base, seen) = scripted(vec![(200, body.to_string())]).await;
+        test_net::set(Some(base), token());
+        let pull = crate::sync::pull_runs(&client, true).await.unwrap();
+        assert!(pull.incremental && requests(&seen)[0].query("since").is_some());
+        assert_eq!((pull.runs.len(), pull.unreadable), (1, 1));
+        assert_eq!(crate::sync::run_since_to_keep(&pull), None);
+        crate::sync::commit_run_pull(&pull);
+        assert_eq!(run_since::load(), None);
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_401_on_page_3_reads_the_token_again_once_and_the_pull_completes() {
+        reset(true, false);
+        let page = |id: &str, cursor: Option<&str>| (200u16, runs_page(&[(id, "t")], cursor, None));
+        let (base, seen) = scripted(vec![
+            page("r1", Some("cursor-1")),
+            page("r2", Some("cursor-2")),
+            (401, r#"{"error":"unauthorized"}"#.into()),
+            page("r3", None),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        test_net::rotate_tokens();
+        let client = reqwest::Client::new();
+        let pull = crate::sync::pull_runs(&client, true).await.unwrap();
+        assert_eq!(pull.runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), ["r1", "r2", "r3"]);
+        assert_eq!(test_net::token_reads(), 2, "read once more, after the 401");
+        let reqs = requests(&seen);
+        let bearers: Vec<String> = reqs.iter().map(|r| r.bearer().unwrap()).collect();
+        assert_eq!(bearers, ["test-token-1", "test-token-1", "test-token-1", "test-token-2"]);
+        assert_eq!(reqs[3].query("cursor").as_deref(), Some("cursor-2"), "the same page again");
+
+        // A second 401 for the same page fails the pull.
+        let (base, seen) = scripted(vec![page("r1", Some("cursor-1")), (401, "{}".into()), (401, "{}".into())]).await;
+        test_net::set(Some(base), token());
+        let err = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
+        assert!(err.contains("history sync pull failed: HTTP 401"), "{err}");
+        assert_eq!((requests(&seen).len(), test_net::token_reads()), (3, 2));
+
+        // Each page may read it again once, so a pull that outlives two
+        // tokens still completes.
+        let (base, seen) = scripted(vec![
+            page("r1", Some("cursor-1")),
+            (401, "{}".into()),
+            page("r2", Some("cursor-2")),
+            (401, "{}".into()),
+            page("r3", None),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::pull_runs(&client, true).await.unwrap().runs.len(), 3);
+        assert_eq!((requests(&seen).len(), test_net::token_reads()), (5, 3));
+
+        // A 401 on the first page is not a token that ran out mid-pull: no retry.
+        let (base, seen) = scripted(vec![(401, "{}".into()), page("r1", None)]).await;
+        test_net::set(Some(base), token());
+        assert!(crate::sync::pull_runs(&client, true).await.is_err());
+        assert_eq!((requests(&seen).len(), test_net::token_reads()), (1, 1));
+    }
+
+    fn history_off_at_request_2(index: usize) {
+        if index == 1 {
+            test_sync_override::set(SyncKind::History, Some(false));
+        }
+    }
+
+    fn library_off_at_request_2(index: usize) {
+        if index == 1 {
+            test_sync_override::set(SyncKind::Library, Some(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_run_history_sync_off_mid_pull_applies_nothing() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        let stored = since_ago(1);
+        store_run_since(&stored);
+        let db = mirror_db(&dir);
+        db.lock().replace_synced_runs(&[pulled("r-old", OTHER_MAC, None)]).unwrap();
+        let client = reqwest::Client::new();
+        let script = |last: bool| {
+            vec![
+                (200, runs_page(&[("r1", "first")], Some("cursor-1"), Some(&since_ago(0)))),
+                (200, runs_page(&[("r2", "second")], (!last).then_some("cursor-2"), Some(&since_ago(0)))),
+                (200, runs_page(&[("r3", "third")], None, Some(&since_ago(0)))),
+            ]
+        };
+        // Off while page 2 is in flight, with pages to come and when it is the last.
+        for last in [false, true] {
+            test_sync_override::set(SyncKind::History, Some(true));
+            let (base, seen) = scripted_with(script(last), Some(history_off_at_request_2)).await;
+            test_net::set(Some(base), token());
+            let err = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
+            assert!(err.contains("History sync is off"), "last page {last}: {err}");
+            assert_eq!(requests(&seen).len(), 2, "last page {last}");
+
+            test_sync_override::set(SyncKind::History, Some(true));
+            let (base, seen) = scripted_with(script(last), Some(history_off_at_request_2)).await;
+            test_net::set(Some(base), token());
+            let listed = crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+            assert_eq!(requests(&seen).len(), 2, "last page {last}: no detail heal either");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(mirror(&db), owned(&[("r-old", "sample task")]), "nothing applied");
+            assert_eq!(run_since::load(), Some(stored.clone()), "the stored value is kept");
+        }
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn turning_library_sync_off_mid_pull_applies_nothing() {
+        reset(false, true);
+        let dir = tempfile::tempdir().unwrap();
+        library_settings(&dir);
+        let stored = fresh_since();
+        crate::settings::update_settings(|s| s.set_library_since(Some(stored.clone()))).unwrap();
+        let page1 = library_items("sync-library.pull.response.json");
+        let page2 = library_items("sync-library.pull.since.response.json");
+        for last in [false, true] {
+            test_sync_override::set(SyncKind::Library, Some(true));
+            let (base, seen) = scripted_with(
+                vec![
+                    (200, library_page(page1.clone(), Some("cursor-1"), None)),
+                    (200, library_page(page2.clone(), (!last).then_some("cursor-2"), Some(&fresh_since()))),
+                    (200, library_page(Vec::new(), None, Some(&fresh_since()))),
+                ],
+                Some(library_off_at_request_2),
+            )
+            .await;
+            test_net::set(Some(base), token());
+            // `library_sync_pull` returns on this error before it applies anything.
+            let err = crate::sync::pull_library(&reqwest::Client::new()).await.unwrap_err().to_string();
+            assert!(err.contains("Library sync is off"), "last page {last}: {err}");
+            assert_eq!(requests(&seen).len(), 2, "last page {last}");
+            assert_eq!(library_since::load(), Some(stored.clone()), "the stored value is kept");
+        }
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn an_incremental_pull_heals_only_the_runs_it_carries_and_is_never_blind() {
+        use crate::sync::{details_to_heal, DetailHeal};
+        let newest: Vec<String> = (0..10).map(run_id).collect();
+        let none = Default::default();
+        // No run, or runs without the field: nothing, never the blind ten.
+        assert_eq!(details_to_heal(&since_pull(vec![]), &newest, &none), DetailHeal::Missing(vec![]));
+        let without = vec![pulled(&run_id(0), THIS_MAC, None), pulled(&run_id(1), THIS_MAC, None)];
+        assert_eq!(details_to_heal(&since_pull(without.clone()), &newest, &none), DetailHeal::Missing(vec![]));
+        // A run it carries without its detail goes; one of the newest ten it
+        // doesn't carry doesn't (nothing was pushed for it since).
+        let some = since_pull(vec![pulled(&run_id(3), THIS_MAC, Some(false)), pulled(&run_id(5), THIS_MAC, Some(true))]);
+        assert_eq!(details_to_heal(&some, &newest, &none), DetailHeal::Missing(vec![run_id(3)]));
+        // A full pull with no field is still the blind fallback (an older service).
+        assert_eq!(details_to_heal(&full(vec![]), &newest, &none), DetailHeal::Blind(newest.clone()));
+        assert_eq!(details_to_heal(&full(without), &newest, &none), DetailHeal::Blind(newest.clone()));
+    }
+
+    #[tokio::test]
+    async fn an_incremental_launch_pull_sends_only_the_details_it_says_are_missing() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        history_settings(&dir);
+        let (db, newest, _) = db_with_runs(&dir, 12);
+        db.lock().replace_synced_runs(&[pulled("r-other", OTHER_MAC, Some(true))]).unwrap();
+        store_run_since(&since_ago(1));
+        let run = |id: &str, held: Option<bool>| {
+            let mut v = serde_json::json!({
+                "run_id": id, "machine_id": THIS_MAC, "task": "sample task", "status": "completed",
+                "created_at": "2026-11-01T12:00:00+00:00",
+            });
+            if let Some(held) = held {
+                v["has_detail"] = serde_json::Value::Bool(held);
+            }
+            v
+        };
+        // Launch 1: nothing pushed since the last pull. Launch 2: three of
+        // this Mac's newest, one lacking its detail and one without the field.
+        let nothing = serde_json::json!({ "runs": [], "next_cursor": null, "next_since": since_ago(0) });
+        let three = serde_json::json!({
+            "runs": [run(&newest[0], Some(true)), run(&newest[2], Some(false)), run(&newest[4], None)],
+            "next_cursor": null,
+            "next_since": since_ago(0),
+        });
+        let mut script = vec![(200, nothing.to_string()), (200, three.to_string())];
+        script.extend(stored_answers(1));
+        let (base, seen) = scripted(script).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        let reqs = requests(&seen);
+        let lines: Vec<&str> = reqs.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines.len(), 1, "an incremental pull of no runs sends no detail: {lines:?}");
+        assert!(reqs[0].query("since").is_some());
+
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        let reqs = requests(&seen);
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[2].line.starts_with("POST /api/sync-run-detail"), "{}", reqs[2].line);
+        let body: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
+        assert_eq!(body["run_id"].as_str(), Some(newest[2].as_str()));
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn run_since_is_per_account_and_reset_by_switch_sign_out_and_toggle() {
+        let since = fresh_since();
+        let mut s = AppSettings::default();
+        s.set_pull_since(SyncKind::History, Some(since.clone()));
+        assert_eq!(s.run_pull_since, None, "nothing is stored while run-history sync is off");
+
+        s.set_sync_opted_in_by(SyncKind::History, true, "user_a");
+        s.set_pull_since(SyncKind::History, Some(since.clone()));
+        assert_eq!(s.pull_since_for_owner(SyncKind::History), Some(since.as_str()));
+        assert_eq!(s.library_pull_since, None, "the library keeps its own");
+        // Carried over a whole-file save from the UI.
+        let mut incoming = AppSettings::default();
+        incoming.preserve_sync_fields_from(&s);
+        assert_eq!(incoming.pull_since_for_owner(SyncKind::History), Some(since.as_str()));
+
+        // A value stored for another account is never used, nor written over.
+        let mut other = s.clone();
+        other.sync_owner = Some("user_b".into());
+        assert_eq!(other.pull_since_for_owner(SyncKind::History), None);
+        let mut guarded = s.clone();
+        guarded.set_pull_since_for(SyncKind::History, "user_b", "x".into());
+        assert_eq!(guarded.pull_since_for_owner(SyncKind::History), Some(since.as_str()));
+        guarded.set_pull_since_for(SyncKind::History, "user_a", "x".into());
+        assert_eq!(guarded.pull_since_for_owner(SyncKind::History), Some("x"));
+
+        // Account switch, sign-out, and run-history sync off (and on again).
+        let mut switched = s.clone();
+        switched.set_sync_opted_in_by(SyncKind::History, true, "user_b");
+        assert_eq!(switched.run_pull_since, None);
+        let mut out = s.clone();
+        out.clear_sync_opt_ins();
+        assert_eq!(out.run_pull_since, None);
+        let mut off = s.clone();
+        let before = off.sync_prefs();
+        off.set_sync_opted_in_by(SyncKind::History, false, "user_a");
+        off.drop_stale_sync_attempts(before, Some("user_a"));
+        assert_eq!(off.run_pull_since, None);
+
+        // Library toggles leave it alone.
+        let mut lib = s.clone();
+        for on in [true, false] {
+            let before = lib.sync_prefs();
+            lib.set_sync_opted_in_by(SyncKind::Library, on, "user_a");
+            lib.drop_stale_sync_attempts(before, Some("user_a"));
+            assert_eq!(lib.pull_since_for_owner(SyncKind::History), Some(since.as_str()), "library {on}");
+        }
+    }
+
+    #[test]
+    fn settings_files_without_run_pull_since_load_and_it_round_trips() {
+        // A file from before #1613, on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let before = r#"{"historySyncEnabled":true,"librarySyncEnabled":true,"syncOwner":"user_a",
+            "libraryPullSince":{"owner":"user_a","nextSince":"2026-11-01T00:00:00.000Z"}}"#;
+        std::fs::write(&path, before).unwrap();
+        test_settings_path::set(Some(path.clone()));
+        let old = crate::settings::load_settings().unwrap();
+        assert_eq!(old.run_pull_since, None);
+        assert_eq!(old.library_since_for_owner(), Some("2026-11-01T00:00:00.000Z"));
+        assert_eq!(run_since::load(), None, "a full pull");
+
+        // Written under its own key, only once set, and read back.
+        assert!(!serde_json::to_string(&old).unwrap().contains("runPullSince"));
+        crate::settings::update_settings(|s| s.set_pull_since(SyncKind::History, Some("2026-11-02T00:00:00.000Z".into())))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["runPullSince"], serde_json::json!({ "owner": "user_a", "nextSince": "2026-11-02T00:00:00.000Z" }));
+        assert_eq!(json["libraryPullSince"]["nextSince"], "2026-11-01T00:00:00.000Z", "the library's is untouched");
+        assert_eq!(run_since::load().as_deref(), Some("2026-11-02T00:00:00.000Z"));
+        test_settings_path::set(None);
+
+        // One this build can't read (a newer shape, say) reads as none, and
+        // the rest of the file still loads.
+        for odd in ["5", r#""2026-11-02""#, r#"{"owner":1}"#] {
+            let s: AppSettings =
+                serde_json::from_str(&format!(r#"{{"syncOwner":"user_a","runPullSince":{odd}}}"#)).unwrap();
+            assert_eq!((s.run_pull_since.clone(), s.sync_owner.as_deref()), (None, Some("user_a")), "{odd}");
+        }
+    }
+
+    // ── #1653: the summary's gate before the keychain; an unmeasured detail ─
+
+    #[tokio::test]
+    async fn with_both_syncs_off_no_sync_call_reads_the_token() {
+        reset(false, false);
+        let (base, seen) = scripted(Vec::new()).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
+        assert_eq!(test_net::token_reads(), 0, "the opt-in gate comes before the keychain read");
+        // Every other call is gated before it the same way.
+        let detail = crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id(1), stages: Vec::new() });
+        assert_eq!(crate::sync::push_runs(&client, vec![run_of_size(&run_id(1), 2_000)]).await, PushOutcome::Disabled);
+        assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
+        assert!(crate::sync::pull_runs(&client, true).await.is_err());
+        assert!(crate::sync::pull_run_detail(&client, &run_id(1)).await.is_err());
+        let tombstone = SyncLibraryItem::tombstone("pipeline", "p1");
+        assert_eq!(crate::sync::push_library_items(&client, vec![tombstone]).await, PushOutcome::Disabled);
+        assert!(crate::sync::pull_library(&client).await.is_err());
+        assert_eq!(test_net::token_reads(), 0);
+        assert!(requests(&seen).is_empty());
+
+        // With one on, the summary reads it, once: the count sees a read.
+        test_sync_override::set(SyncKind::Library, Some(true));
+        let (base, _) = scripted(vec![(200, fixture("sync-summary.response.json"))]).await;
+        test_net::set(Some(base), token());
+        assert!(crate::sync::fetch_sync_summary(&client).await.is_some());
+        assert_eq!(test_net::token_reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_detail_that_cant_be_measured_is_refused_as_too_large_without_a_request() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let (base, seen) = scripted(stored_answers(1)).await;
+        test_net::set(Some(base), token());
+        let detail = crate::sync::TrimmedDetail::unmeasured(SyncRunDetail { run_id: run_id(1), stages: Vec::new() });
+        assert_eq!(detail.bytes(), usize::MAX);
+        let outcome = crate::sync::push_run_detail(&reqwest::Client::new(), detail).await;
+        assert_eq!(outcome, PushOutcome::Refused);
+        assert!(requests(&seen).is_empty(), "not sent");
+        assert_eq!(test_net::token_reads(), 0, "refused before the token is read");
+        let snap = status::snapshot();
+        assert_eq!(
+            snap.history_detail_refused,
+            [HistoryRefusal { kind: "detail".into(), id: run_id(1), reason: "too_large".into() }],
+            "the outcome a detail over the limit has"
+        );
+        assert!(snap.history.is_none(), "no attempt recorded");
+        assert!(snap.details_refused_for_good().contains(&run_id(1)), "the heal won't send it again");
+        let text = log.text();
+        assert!(text.contains("couldn't be measured") && !text.contains("bytes after trimming"), "{text}");
     }
 }
 
@@ -38612,5 +39337,103 @@ mod reduce_transparency_tests {
         assert_eq!(transition(true, false), Some(payload(false)));
         assert_eq!(transition(true, true), None);
         assert_eq!(transition(false, false), None);
+    }
+}
+
+// ── Entitlement tokens: golden vectors shared with octopush-api (#1189) ──────
+//
+// octopush-api signs entitlement tokens (`api/_lib/entitlement.ts`) and
+// `entitlement_token::verify_token` verifies them. Nothing else tests the two
+// against each other, and a mismatch would only show once a public key is
+// compiled in, as Pro users whose tokens never verify.
+// `tests/fixtures/entitlement-api/entitlement-vectors.json` is a byte-for-byte
+// copy of octopush-api's `test/fixtures/entitlement-vectors.json`, written by
+// its `scripts/gen-entitlement-vectors.mjs` from a TEST-ONLY key; that repo's
+// `test/entitlement-vectors.test.ts` proves its signer reproduces every issued
+// token byte for byte. Here every case runs through the real `verify_token`
+// with the vectors' test-only public key, never `ENTITLEMENT_PUBLIC_KEY`. Both
+// sides pin the file's SHA-256.
+//
+// When the SHA-256 test fails, the copy changed: copy the API's file again,
+// byte for byte, with the SHA-256 its test pins. Never edit the copy by hand.
+#[cfg(test)]
+mod entitlement_vector_tests {
+    use crate::entitlement_token::{
+        parse_public_key, verify_token, EntitlementClaims, TokenRejection, ENTITLEMENT_PUBLIC_KEY, LEASE_DAYS,
+        MAX_TOKEN_BYTES,
+    };
+    use chrono::TimeZone;
+    use sha2::{Digest, Sha256};
+
+    /// SHA-256 of the copy, the same value octopush-api's test pins.
+    const VECTORS_SHA256: &str = "0e1037bd15827e8b0b4a2067176c5a5205e5056260982c288c6c827e6e375f63";
+
+    fn vectors_bytes() -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/entitlement-api/entitlement-vectors.json");
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn rejection(name: &str) -> TokenRejection {
+        match name {
+            "Malformed" => TokenRejection::Malformed,
+            "BadSignature" => TokenRejection::BadSignature,
+            "WrongVersion" => TokenRejection::WrongVersion,
+            "WrongSubject" => TokenRejection::WrongSubject,
+            "Expired" => TokenRejection::Expired,
+            other => panic!("the vectors name a rejection this build doesn't have: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entitlement_vectors_match_the_pinned_sha256() {
+        let hash: String = Sha256::digest(vectors_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hash, VECTORS_SHA256,
+            "the entitlement vectors drifted from octopush-api's: copy its file again, byte for byte"
+        );
+    }
+
+    #[test]
+    fn entitlement_vectors_verify_as_the_api_expects() {
+        let v: serde_json::Value = serde_json::from_slice(&vectors_bytes()).expect("the vectors parse");
+        let test_key = v["testOnlyPublicKey"].as_str().expect("testOnlyPublicKey");
+        // The vectors carry a test-only key: never the one compiled into the app.
+        assert_ne!(test_key.trim(), ENTITLEMENT_PUBLIC_KEY.trim());
+        let key = parse_public_key(test_key).expect("the test-only key parses");
+        assert_eq!(v["maxTokenBytes"].as_u64(), Some(MAX_TOKEN_BYTES as u64));
+        assert_eq!(v["leaseSeconds"].as_i64(), Some(LEASE_DAYS * 86_400));
+
+        let cases = v["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 14, "only {} cases", cases.len());
+        let mut disagreements = Vec::new();
+        for c in cases {
+            let name = c["name"].as_str().expect("name");
+            let now = chrono::Utc.timestamp_opt(c["now"].as_i64().expect("now"), 0).single().expect("a valid now");
+            let got = verify_token(
+                c["token"].as_str().expect("token"),
+                &key,
+                c["expectedSub"].as_str().expect("expectedSub"),
+                now,
+            );
+            let expect = &c["expect"];
+            let agrees = match (expect["ok"].as_bool().expect("expect.ok"), &got) {
+                (true, Ok(claims)) => {
+                    let want: EntitlementClaims =
+                        serde_json::from_value(expect["claims"].clone()).expect("expect.claims");
+                    *claims == want
+                }
+                (false, Err(r)) => *r == rejection(expect["rejection"].as_str().expect("expect.rejection")),
+                _ => false,
+            };
+            if !agrees {
+                disagreements.push(format!("{name}: the API expects {expect}, verify_token gave {got:?}"));
+            }
+        }
+        assert!(
+            disagreements.is_empty(),
+            "verify_token disagrees with the API's entitlement vectors:\n{}",
+            disagreements.join("\n")
+        );
     }
 }
