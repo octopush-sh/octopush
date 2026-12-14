@@ -144,11 +144,14 @@ import { refetchForWorkspace } from "./lib/workspaceRefetch";
 import { useReviewSource } from "./stores/reviewSourceStore";
 import { useTurnDiff } from "./hooks/useTurnDiff";
 import { useWorkspaceListeners } from "./hooks/useWorkspaceListeners";
+import { useHandoffOnOpen, useHandoffWatch } from "./hooks/useHandoffs";
+import { useHandoffStore } from "./stores/handoffStore";
+import type { WaitingItem } from "./lib/handoffs";
 import { openServed } from "./lib/served";
 import { useReviewDefaultPin, type ReviewAnswers } from "./hooks/useReviewDefaultPin";
 import { shouldClearAttention } from "./lib/attentionFocus";
 import { resolveWorkspaceTarget } from "./lib/workspaceTarget";
-import { ipc, type OpenInWorkspacePayload, type OpenRunPayload, type OpenTalkPayload } from "./lib/ipc";
+import { ipc, type HandoffChanged, type OpenInWorkspacePayload, type OpenRunPayload, type OpenTalkPayload } from "./lib/ipc";
 import { noticeUnreadableSettings } from "./lib/settingsNotice";
 import { copyToClipboard } from "./lib/clipboard";
 import { conversationToMarkdown } from "./lib/exportConversation";
@@ -2094,6 +2097,61 @@ function App() {
     [handleSelectWorkspace],
   );
 
+  // ── Hand-offs from outside agents (#1686) ──
+  // octopush-mcp writes from another process; the backend watches the store
+  // and says when a hand-off arrives, with no need for window focus. Reload
+  // what it touches: the rail and missions of the open and recent projects,
+  // and the runs of a staged run's workspace (passively: a staged draft never
+  // takes the view).
+  const refreshForHandoffs = useCallback(
+    (changed: HandoffChanged) => {
+      const ids = new Set<string>();
+      if (project) ids.add(project.id);
+      recentProjects.forEach((p) => ids.add(p.id));
+      void loadAllWorkspaces([...ids]);
+      void useMissionsStore.getState().loadAll([...ids]);
+      const added = new Set(changed.added);
+      for (const r of changed.handoffs.runs) {
+        if (added.has(`run:${r.runId}`)) void useRunsStore.getState().loadRuns(r.workspaceId, { background: true });
+      }
+    },
+    [project, recentProjects, loadAllWorkspaces],
+  );
+  useHandoffWatch(refreshForHandoffs);
+  // Opening a workspace whose brief waits lands on its Talk, the brief in
+  // the composer, unsent.
+  useHandoffOnOpen(activeWorkspaceId, (wsId) => setModePerWorkspace((p) => ({ ...p, [wsId]: "talk" })));
+
+  // Mission Control's "Waiting to begin": a brief opens its workspace on
+  // Talk with the brief in the composer (taken once, never sent); a staged
+  // run opens on Direct, shown and ready to begin. Across projects as the
+  // menu bar Octo's crews do (the card carries the project's path).
+  const handleOpenHandoff = useCallback(
+    async (item: WaitingItem) => {
+      setMissionControlOpen(false);
+      const target = item.kind === "brief" ? item.workspace : item.run;
+      const wsId = target.workspaceId;
+      if (item.kind === "brief") {
+        setModePerWorkspace((p) => ({ ...p, [wsId]: "talk" }));
+        void useHandoffStore.getState().take(wsId);
+      } else {
+        setModePerWorkspace((p) => ({ ...p, [wsId]: "direct" }));
+        useRunsStore.getState().selectRun(wsId, item.run.runId);
+      }
+      if (target.projectId !== project?.id) {
+        rememberActiveForProject(target.projectId, wsId);
+        void openProject(target.projectPath);
+        return;
+      }
+      // A workspace the agent just made may not be in the rail's list yet.
+      if (!useWorkspaceStore.getState().workspaces.some((w) => w.id === wsId)) {
+        await loadAllWorkspaces([target.projectId]);
+      }
+      selectWorkspace(wsId);
+    },
+    [project, rememberActiveForProject, openProject, loadAllWorkspaces, selectWorkspace],
+  );
+
   // "Send out a crew" — close the room and land on the current workspace's
   // Direct surface (its launcher when no run is executing).
   const handleDispatchCrew = useCallback(() => {
@@ -3855,6 +3913,7 @@ function App() {
           onJumpToRun={handleJumpToRun}
           onJumpToAttention={handleJumpToAttention}
           onDispatch={handleDispatchCrew}
+          onOpenHandoff={(item) => void handleOpenHandoff(item)}
         />
         </ErrorBoundary>
       )}

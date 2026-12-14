@@ -3475,6 +3475,21 @@ pub async fn list_runs_settled_since(
     db.list_runs_settled_since(&since)
 }
 
+/// What outside agents handed over through `octopush-mcp` that nobody has
+/// begun (#1686): Mission Control's "Waiting to begin". Read-only.
+#[tauri::command]
+pub async fn list_handoffs(state: State<'_, AppState>) -> AppResult<crate::handoff::Handoffs> {
+    state.db.lock().list_handoffs()
+}
+
+/// The brief an outside agent left on a workspace, cleared as it is read, so
+/// it seeds one composer once (#1686). `None` when there is none (or another
+/// window took it first). It is never sent from here.
+#[tauri::command]
+pub async fn take_workspace_handoff(state: State<'_, AppState>, workspace_id: String) -> AppResult<Option<String>> {
+    state.db.lock().take_workspace_handoff(&workspace_id)
+}
+
 /// The current entitlement (derived from the signed-in user's Clerk plan). The
 /// frontend mirrors this for UX; the meaningful gates live in the Rust core.
 #[tauri::command]

@@ -665,6 +665,49 @@ export interface OpenRunPayload {
   projectPath: string;
 }
 
+/** A workspace an outside agent handed over with a brief that still waits
+ *  (#1686, `handoff::HandoffWorkspace`). The brief itself comes out only
+ *  through `takeWorkspaceHandoff`. */
+export interface HandoffWorkspace {
+  workspaceId: string;
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  name: string;
+  branch: string;
+  /** The brief's first line, cut at 120 characters. */
+  preview: string;
+  handoffAt: string;
+}
+
+/** A draft an outside agent staged with `create_run`, never started (#1686). */
+export interface HandoffRun {
+  runId: string;
+  workspaceId: string;
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  workspaceName: string;
+  /** The task's first line, cut at 120 characters. */
+  task: string;
+  pipelineName: string | null;
+  handoffAt: string;
+}
+
+/** What waits to begin (`list_handoffs`). */
+export interface Handoffs {
+  workspaces: HandoffWorkspace[];
+  runs: HandoffRun[];
+}
+
+/** Payload of `handoff://changed`: the list, and the keys of the hand-offs
+ *  that arrived since the app last looked (`workspace:<id>@<handoffAt>`,
+ *  `run:<id>`). */
+export interface HandoffChanged {
+  handoffs: Handoffs;
+  added: string[];
+}
+
 /** Payload of `octo://open-talk`: a Talk conversation whose approval card
  *  waits, chosen in the menu bar Octo's menu. Rust has already shown the window. */
 export interface OpenTalkPayload {
@@ -2153,6 +2196,19 @@ export const ipc = {
    *  (falling back to 24 h ago). Seeds Mission Control's "While you were away". */
   listRunsSettledSince: (since?: string) =>
     invoke<Run[]>("list_runs_settled_since", { since: since ?? null }),
+
+  /** What outside agents handed over through octopush-mcp that nobody has
+   *  begun (#1686): Mission Control's "Waiting to begin". */
+  listHandoffs: () => invoke<Handoffs>("list_handoffs"),
+
+  /** The brief waiting on a workspace, cleared as it is read (once; `null`
+   *  when there is none or another window took it). Never sent from here. */
+  takeWorkspaceHandoff: (workspaceId: string) =>
+    invoke<string | null>("take_workspace_handoff", { workspaceId }),
+
+  /** The app noticed hand-offs change under it (octopush-mcp wrote). */
+  onHandoffsChanged: (handler: (changed: HandoffChanged) => void) =>
+    listen<HandoffChanged>("handoff://changed", (ev) => handler(ev.payload)),
 
   resolveCheckpoint: (
     runId: string,

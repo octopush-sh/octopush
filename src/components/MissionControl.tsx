@@ -1,6 +1,8 @@
 // Mission Control — the fleet cockpit. Every Direct run across every workspace
 // as a live crew card in one full-screen room: triage bands (Needs you / In
 // flight / Settled), a live activity ticker per crew, and the fleet ledger.
+// Between Needs you and In flight, "Waiting to begin" lists what an outside
+// agent handed over through octopush-mcp and nobody has begun (#1686).
 // Design record: docs/superpowers/plans/2026-07-09-mission-control-design.md.
 //
 // Deliberate non-goals (v1): no checkpoint resolution on-card (approving a gate
@@ -12,7 +14,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { PrerequisiteCardLine } from "./PrerequisiteMark";
-import { ArrowDownUp, Check, ChevronRight, GitCompareArrows, Hammer, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, X } from "lucide-react";
+import { ArrowDownUp, Check, ChevronRight, GitCompareArrows, Hammer, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, Waypoints, X } from "lucide-react";
+import { useHandoffStore } from "../stores/handoffStore";
+import { runStatusOf, waitingItems, type WaitingItem } from "../lib/handoffs";
+import { fleetBeacon } from "../lib/beacon";
 import type { DiffSize, Run, RunStage } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
 import { useWorkspaceStore, findWorkspaceName } from "../stores/workspaceStore";
@@ -53,6 +58,9 @@ interface Props {
   onJumpToAttention: (workspaceId: string, kind: "chat" | "terminal") => void;
   /** "Send out a crew" — Direct mode in the current workspace. */
   onDispatch: () => void;
+  /** Open a hand-off waiting to begin (#1686): the workspace on Talk with its
+   *  brief in the composer, or the staged run on Direct, ready to begin. */
+  onOpenHandoff?: (item: WaitingItem) => void;
 }
 
 /** A run's board band. `paused` always means a human must act in this engine
@@ -79,8 +87,10 @@ type BoardItem = { kind: "run"; run: Run } | AttentionItem;
 
 const EMPTY_STAGES: RunStage[] = [];
 
-export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, onDispatch }: Props) {
+export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, onDispatch, onOpenHandoff }: Props) {
   const runsByWs = useRunsStore((s) => s.runsByWs);
+  const handoffWorkspaces = useHandoffStore((s) => s.workspaces);
+  const handoffRuns = useHandoffStore((s) => s.runs);
   const settledAt = useRunsStore((s) => s.settledAt);
   const statusSince = useRunsStore((s) => s.statusSince);
   const refreshDetail = useRunsStore((s) => s.refreshDetail);
@@ -129,6 +139,23 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
       paused,
     };
   }, [runsByWs, settledAt, statusSince, flagsByWs, missionByWorkspaceId]);
+
+  // Waiting to begin (#1686): what an outside agent handed over that nobody
+  // has begun, oldest first. A staged run the app has seen leave its draft
+  // (begun or discarded here) is gone before the backend's next look.
+  const waiting = useMemo(
+    () => waitingItems({ workspaces: handoffWorkspaces, runs: handoffRuns }, runStatusOf(runsByWs)),
+    [handoffWorkspaces, handoffRuns, runsByWs],
+  );
+  // The fleet's one beacon: the longest-waiting needs-you card, else the
+  // oldest hand-off waiting to begin.
+  const beacon = fleetBeacon(board.needsYou.length, waiting.length);
+
+  // The list is re-read as the room opens (the backend's watch keeps it
+  // current while it stays open).
+  useEffect(() => {
+    if (open) void useHandoffStore.getState().load();
+  }, [open]);
 
   // Runs only, for stage hydration + the fleet ledger (attention items carry no
   // run/cost of their own).
@@ -197,13 +224,18 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
 
   const counts: Array<{ n: number; label: string; cls: string }> = [
     { n: board.needsYou.length, label: "need you", cls: "text-octo-brass" },
+    { n: waiting.length, label: "waiting", cls: "text-octo-sage" },
     { n: board.inFlight.length, label: "in flight", cls: "text-octo-verdigris" },
     { n: board.settled.length, label: "settled", cls: "text-octo-mute" },
   ];
 
-  // Empty covers runs AND attention — an attention-only board is not "quiet".
+  // Empty covers runs, attention AND hand-offs — an attention-only board is
+  // not "quiet", and neither is one where a hand-off waits.
   const isEmpty =
-    board.needsYou.length === 0 && board.inFlight.length === 0 && board.settled.length === 0;
+    board.needsYou.length === 0 &&
+    waiting.length === 0 &&
+    board.inFlight.length === 0 &&
+    board.settled.length === 0;
 
   // "While you were away" — the settled cards seeded at launch that are still
   // on the board. Dismissing a card takes it off this line too.
@@ -285,6 +317,22 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
       ) : (
         <div className="flex-1 overflow-y-auto px-6 pb-8">
           <BandSection title="Needs you" items={board.needsYou} band="needs-you" onJumpToRun={onJumpToRun} onJumpToAttention={onJumpToAttention} />
+          {waiting.length > 0 && (
+            <section data-tour="mission-control-waiting" className="mt-8 first:mt-4">
+              <div className="octo-label mb-3 flex h-3 items-center justify-between">Waiting to begin</div>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(380px,1fr))] items-start gap-4">
+                {waiting.map((item, i) => (
+                  <HandoffCard
+                    key={item.key}
+                    item={item}
+                    index={i}
+                    beacon={beacon === "waiting" && i === 0}
+                    onOpen={onOpenHandoff}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
           <BandSection title="In flight" items={board.inFlight.map((r) => ({ kind: "run" as const, run: r }))} band="in-flight" onJumpToRun={onJumpToRun} onJumpToAttention={onJumpToAttention} />
           <BandSection
             title="Settled"
@@ -427,6 +475,89 @@ function AttentionCard({
       <span className="block h-4 truncate text-[12px] leading-4 text-octo-sage">{brief}</span>
     </div>
   );
+}
+
+/** A hand-off waiting to begin (#1686): a workspace an outside agent created
+ *  with a brief, or a run it staged. The card's geometry is the crew card's;
+ *  its border is the soft hairline unless it holds the fleet's beacon (no
+ *  needs-you card, and it is the oldest), which is brass and pulses. One
+ *  click opens it; nothing is sent, started or approved from here. */
+function HandoffCard({
+  item,
+  index,
+  beacon,
+  onOpen,
+}: {
+  item: WaitingItem;
+  index: number;
+  beacon: boolean;
+  onOpen?: (item: WaitingItem) => void;
+}) {
+  const brief = item.kind === "brief";
+  const inState = useTimeInState(brief ? item.workspace.handoffAt : item.run.handoffAt);
+  const Icon = brief ? MessageSquare : Waypoints;
+  const word = handoffWord(item);
+  const title = brief ? item.workspace.name : item.run.task || "A staged run";
+  const where = brief ? item.workspace.projectName : `${item.run.projectName} · ${item.run.workspaceName}`;
+  const line = brief
+    ? item.workspace.preview
+    : `${item.run.pipelineName ?? "A crew"} · staged by an agent, nothing has run yet`;
+  const open = () => onOpen?.(item);
+  const skin = beacon ? "border-octo-brass octo-stage-pulse" : "border-octo-hairline-soft hover:border-octo-border-strong";
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      data-tour="mission-control-waiting-card"
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          open();
+        }
+      }}
+      aria-label={brief ? `Open ${title}: a brief from an agent waits in Talk` : `Open the staged run in Direct: ${title}`}
+      title={
+        brief
+          ? "Handed over by an agent through Octopush's MCP server. Opening it puts the brief in Talk; nothing is sent until you send it."
+          : "Staged by an agent through Octopush's MCP server. Opening it shows the run in Direct; it begins only when you begin it."
+      }
+      style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
+      className={`octo-rise-in group relative flex cursor-pointer flex-col gap-1.5 rounded-card border bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] ${FOCUS_RING} ${skin}`}
+    >
+      {/* Row 1 — glyph · word · where · time waiting. */}
+      <span className="flex h-4 items-center gap-1.5 font-mono text-[11px]">
+        <Icon size={12} aria-hidden className="shrink-0 text-octo-mute" />
+        <span className="shrink-0 font-sans text-[12px] text-octo-mute">{word}</span>
+        <span aria-hidden className="shrink-0 text-octo-mute">·</span>
+        <span className="min-w-0 truncate text-octo-mute" title={where}>
+          {where}
+        </span>
+        <span className="octo-tabular ml-auto w-[7ch] shrink-0 text-right text-octo-mute" title="Time waiting">
+          {inState}
+        </span>
+      </span>
+
+      {/* Row 2 — the mission (a brief) or the run's task. */}
+      <span className="flex h-5 items-baseline gap-2">
+        <span className="min-w-0 truncate text-[14px] font-medium text-octo-ivory" title={title}>
+          {title}
+        </span>
+      </span>
+
+      {/* Row 3 — the brief's first line, or the crew and that nothing ran. */}
+      <span className="block h-4 truncate text-[12px] leading-4 text-octo-sage" title={line}>
+        {line}
+      </span>
+    </div>
+  );
+}
+
+/** A hand-off card's status word. */
+function handoffWord(item: Pick<WaitingItem, "kind">): string {
+  return item.kind === "brief" ? "brief waiting in Talk" : "run staged in Direct";
 }
 
 /** An attention card's status word and brief. A terminal whose Claude Code

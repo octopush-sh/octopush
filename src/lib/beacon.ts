@@ -52,6 +52,19 @@ export function beaconAnchor(opts: {
 }
 
 /**
+ * The fleet scope's one beacon (Mission Control). The longest-waiting
+ * needs-you card holds it; with none, the oldest hand-off waiting to begin
+ * (#1686: work an outside agent handed over waits on the person's start, as
+ * a draft does on the Direct canvas); otherwise the floor is calm. The
+ * band's first card (FIFO) is the one that pulses.
+ */
+export function fleetBeacon(needsYou: number, waitingToBegin: number): "needs-you" | "waiting" | null {
+  if (needsYou > 0) return "needs-you";
+  if (waitingToBegin > 0) return "waiting";
+  return null;
+}
+
+/**
  * Nearest visible ancestor: where a signal shows when its owner is folded
  * away. `ancestors` are the foldable containers around the owner, outermost
  * first (in the rail: the project, then the mission group). A folded container

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { nearestVisibleAncestor, beaconAnchor } from "./beacon";
+import { nearestVisibleAncestor, beaconAnchor, fleetBeacon } from "./beacon";
 
 const running = { status: "running" } as any;
 
@@ -78,5 +78,19 @@ describe("nearestVisibleAncestor", () => {
   it("is the outermost folded container, the only one still on screen", () => {
     expect(nearestVisibleAncestor([project(true), group(true)])?.id).toBe("project");
     expect(nearestVisibleAncestor([project(true), group(false)])?.id).toBe("project");
+  });
+});
+
+describe("fleetBeacon — the fleet scope's one beacon (#1686)", () => {
+  it("a needs-you card outranks a hand-off waiting to begin", () => {
+    expect(fleetBeacon(2, 3)).toBe("needs-you");
+  });
+
+  it("with nobody needing you, the oldest hand-off holds it", () => {
+    expect(fleetBeacon(0, 1)).toBe("waiting");
+  });
+
+  it("an empty floor is calm", () => {
+    expect(fleetBeacon(0, 0)).toBeNull();
   });
 });

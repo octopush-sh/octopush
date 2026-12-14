@@ -1533,6 +1533,15 @@ impl Db {
                  ON workspaces(port_base) WHERE port_base IS NOT NULL;",
         )?;
 
+        // ── Hand-offs from outside agents (#1686): a brief `octopush-mcp`
+        // `create_workspace` left for the person (`handoff_brief`, cleared
+        // once when the person opens it) and when it arrived (`handoff_at`);
+        // a run `create_run` staged (`runs.handoff_at`). All nullable: a row
+        // from before reads as no hand-off.
+        add_column_if_missing(&self.conn, "ALTER TABLE workspaces ADD COLUMN handoff_brief TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE workspaces ADD COLUMN handoff_at TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN handoff_at TEXT")?;
+
         self.backfill_default_threads()?;
 
         Ok(())
@@ -3600,6 +3609,121 @@ impl Db {
             })
             .optional()?;
         Ok(row)
+    }
+
+    // ── Hand-offs from outside agents (#1686) ───────────────────────────────
+
+    /// Leave `brief` on a workspace for the person, stamped now: an outside
+    /// agent's hand-off through `octopush-mcp`. A brief still waiting there
+    /// is replaced, so the person gets the newest one. Returns the stamp.
+    pub fn set_workspace_handoff(&self, workspace_id: &str, brief: &str) -> AppResult<String> {
+        let at = Utc::now().to_rfc3339();
+        let n = self.conn.execute(
+            "UPDATE workspaces SET handoff_brief = ?2, handoff_at = ?3 WHERE id = ?1",
+            params![workspace_id, brief, at],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no workspace with id '{workspace_id}'")));
+        }
+        Ok(at)
+    }
+
+    /// The brief waiting on a workspace, cleared in the same transaction, so
+    /// it is handed out once: a second caller (another window, a reload)
+    /// gets `None`. IMMEDIATE takes the write lock before the read, so
+    /// `octopush-mcp` can't leave a newer brief between the read and the
+    /// clear and have it wiped unread. `handoff_at` stays: it says where the
+    /// workspace came from.
+    pub fn take_workspace_handoff(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let brief: Option<String> = tx
+            .query_row(
+                "SELECT handoff_brief FROM workspaces WHERE id = ?1",
+                params![workspace_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if brief.is_some() {
+            tx.execute("UPDATE workspaces SET handoff_brief = NULL WHERE id = ?1", params![workspace_id])?;
+        }
+        tx.commit()?;
+        Ok(brief)
+    }
+
+    /// Mark a run as staged by an outside agent (`octopush-mcp` `create_run`):
+    /// it waits to begin while it is a draft.
+    pub fn mark_run_handoff(&self, run_id: &str) -> AppResult<()> {
+        let n = self.conn.execute(
+            "UPDATE runs SET handoff_at = ?2 WHERE id = ?1",
+            params![run_id, Utc::now().to_rfc3339()],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no run with id '{run_id}'")));
+        }
+        Ok(())
+    }
+
+    /// What outside agents handed over that nobody has begun: workspaces
+    /// whose brief is still waiting, and drafts `create_run` staged that were
+    /// never started. Archived workspaces and their runs wait out of sight
+    /// (a restore brings them back). Oldest first.
+    pub fn list_handoffs(&self) -> AppResult<crate::handoff::Handoffs> {
+        let mut stmt = self.conn.prepare(
+            "SELECT w.id, w.project_id, p.name, p.path, w.name, w.branch,
+                    substr(w.handoff_brief, 1, 400), w.handoff_at
+             FROM workspaces w JOIN projects p ON p.id = w.project_id
+             WHERE w.handoff_brief IS NOT NULL AND w.status != 'archived'
+             ORDER BY w.handoff_at ASC, w.id ASC",
+        )?;
+        let workspaces = stmt
+            .query_map([], |r| {
+                Ok(crate::handoff::HandoffWorkspace {
+                    workspace_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    project_name: r.get(2)?,
+                    project_path: r.get(3)?,
+                    name: r.get(4)?,
+                    branch: r.get(5)?,
+                    preview: crate::handoff::preview(&r.get::<_, String>(6)?),
+                    handoff_at: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.workspace_id, w.project_id, p.name, p.path, w.name,
+                    substr(r.task, 1, 400), pl.name, r.handoff_at
+             FROM runs r
+             JOIN workspaces w ON w.id = r.workspace_id
+             JOIN projects p ON p.id = w.project_id
+             LEFT JOIN pipelines pl ON pl.id = r.pipeline_id
+             WHERE r.handoff_at IS NOT NULL AND r.status = 'draft' AND w.status != 'archived'
+             ORDER BY r.handoff_at ASC, r.id ASC",
+        )?;
+        let runs = stmt
+            .query_map([], |r| {
+                Ok(crate::handoff::HandoffRun {
+                    run_id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    project_name: r.get(3)?,
+                    project_path: r.get(4)?,
+                    workspace_name: r.get(5)?,
+                    task: crate::handoff::preview(&r.get::<_, String>(6)?),
+                    pipeline_name: r.get(7)?,
+                    handoff_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(crate::handoff::Handoffs { workspaces, runs })
+    }
+
+    /// SQLite's `PRAGMA data_version` on this connection: a number that
+    /// changes only when another connection (another process, such as
+    /// `octopush-mcp` or a run worker) commits. This connection's own writes
+    /// leave it as it is.
+    pub fn data_version(&self) -> AppResult<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
     // ── Missions ────────────────────────────────────────────────────────────

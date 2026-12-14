@@ -189,7 +189,11 @@ pub fn tool_definitions() -> Value {
              the one tool that touches git (it may materialise a worktree). The \
              workspace shows up in Octopush's left rail (refresh the project, or \
              it appears when the window regains focus). Every workspace is paired \
-             with a mission — pass `intent` ('build' default, or 'fix').",
+             with a mission — pass `intent` ('build' default, or 'fix'). Pass \
+             `brief` to hand the work over: the person is notified, Mission \
+             Control lists the workspace as waiting to begin, and opening it \
+             puts the brief in its Talk composer. The brief is NEVER sent, \
+             started or approved for them — they read it and send it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -199,7 +203,8 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": ["string", "null"], "description": "Optional display name for the rail. Defaults to the branch." },
                     "fromBranch": { "type": ["string", "null"], "description": "Optional base to branch from (local like 'dev' or remote-tracking like 'origin/dev'). Defaults to the repo's default branch. Ignored when the branch already exists." },
                     "setupScript": { "type": ["string", "null"], "description": "Optional shell script to seed the workspace's setup. Default empty." },
-                    "intent": { "type": ["string", "null"], "description": "Intent for the auto-paired mission: 'build' (default) or 'fix'." }
+                    "intent": { "type": ["string", "null"], "description": "Intent for the auto-paired mission: 'build' (default) or 'fix'." },
+                    "brief": { "type": ["string", "null"], "description": "Optional hand-off: the prompt for the agent that will work in this workspace, placed (unsent) in its Talk composer when the person opens it. Plain text, at most 32768 bytes; newlines and tabs are fine, other control or invisible characters are refused. A newer brief replaces one still waiting. Omit or leave blank for none." }
                 },
                 "required": ["projectId", "task"],
                 "additionalProperties": false
@@ -267,8 +272,9 @@ pub fn tool_definitions() -> Value {
             "create_run",
             "Stage a DIRECT-mode run in 'draft' status from a pipeline + a task, \
              in a given workspace. The run is NOT started — the user launches it \
-             from the Octopush app's DIRECT mode. Optionally override per-stage \
-             models. Returns the new run id.",
+             from the Octopush app's DIRECT mode. The app notifies them and lists \
+             the run in Mission Control as waiting to begin. Optionally override \
+             per-stage models. Returns the new run id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -806,9 +812,20 @@ fn get_workspace(db: &Db, args: &Value) -> Result<Value, String> {
     Ok(json!({ "workspace": ws }))
 }
 
+/// `create_workspace`'s optional `brief` (#1686), checked before any git
+/// work so a refused brief never leaves a workspace behind.
+fn handoff_brief(args: &Value) -> Result<Option<String>, String> {
+    match args.get("brief") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => octopush_lib::handoff::clean_brief(s),
+        Some(_) => Err("brief must be a string".to_string()),
+    }
+}
+
 fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     let project_id = req_str(args, "projectId")?;
     let task = req_str(args, "task")?;
+    let brief = handoff_brief(args)?;
 
     // Resolve the project's on-disk path (brief lock). The DB stores absolute
     // paths, so we hand it straight to the shared creator (no tilde expansion).
@@ -921,7 +938,22 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
         ),
     };
 
-    Ok(json!({ "workspace": ws, "status": status, "note": note }))
+    // The hand-off (#1686): stored last, once the workspace and its mission
+    // exist, so a brief never waits on a workspace that failed to pair.
+    let Some(brief) = brief else {
+        return Ok(json!({ "workspace": ws, "status": status, "note": note }));
+    };
+    let handoff_at = db.lock().set_workspace_handoff(&ws.id, &brief).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "workspace": ws,
+        "status": status,
+        "note": note,
+        "handoff": {
+            "briefBytes": brief.len(),
+            "handoffAt": handoff_at,
+            "note": "The brief waits for the person: Octopush notifies them and lists this workspace in Mission Control as waiting to begin. Opening it puts the brief in its Talk composer, unsent; nothing runs until they send it."
+        }
+    }))
 }
 
 fn list_missions(db: &Db, args: &Value) -> Result<Value, String> {
@@ -1018,20 +1050,26 @@ fn create_run(db: &Db, args: &Value) -> Result<Value, String> {
             .map_err(|e| format!("stageModelOverrides is malformed: {e}"))?,
         _ => Vec::new(),
     };
+    // Staged and marked as a hand-off (#1686) in one savepoint: a run that
+    // exists waits to begin, in Mission Control, until the person begins it.
     let id = db
-        .create_run(
-            &workspace_id,
-            &pipeline_id,
-            &task,
-            reference_model.as_deref(),
-            linked_issue.as_deref(),
-            &overrides,
-        )
+        .in_savepoint(|db| {
+            let id = db.create_run(
+                &workspace_id,
+                &pipeline_id,
+                &task,
+                reference_model.as_deref(),
+                linked_issue.as_deref(),
+                &overrides,
+            )?;
+            db.mark_run_handoff(&id)?;
+            Ok(id)
+        })
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "runId": id,
         "status": "draft",
-        "note": "Run staged in 'draft'. Launch it from Octopush DIRECT mode to execute."
+        "note": "Run staged in 'draft'. Octopush notifies the person and lists it in Mission Control as waiting to begin; they launch it from DIRECT mode. It never starts on its own."
     }))
 }
 
@@ -2206,6 +2244,81 @@ mod tests {
         )
         .expect_err("a non-code intent must be rejected (no worktree created)");
         assert!(err.contains("must be 'build' or 'fix'"), "err: {err}");
+    }
+
+    /// #1686: a brief rides on the workspace for the person, is listed as
+    /// waiting to begin, and comes out once, as written.
+    #[test]
+    fn create_workspace_keeps_a_brief_for_the_person() {
+        use tempfile::TempDir;
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        octopush_lib::git_ops::init_repo(path).unwrap();
+        octopush_lib::git_ops::ensure_initial_commit(path).unwrap();
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "sample-project", path.to_str().unwrap()).unwrap();
+
+        let brief = "Add a dark mode toggle.\r\n\tKeep the tests green.\n";
+        let payload = create_workspace(&db, &json!({ "projectId": "p1", "task": "Dark mode", "brief": brief })).unwrap();
+        let ws_id = payload["workspace"]["id"].as_str().unwrap().to_string();
+        assert!(payload["handoff"]["note"].as_str().unwrap().contains("unsent"), "{payload}");
+        assert_eq!(payload["handoff"]["briefBytes"], "Add a dark mode toggle.\n\tKeep the tests green.".len());
+
+        let waiting = db.lock().list_handoffs().unwrap();
+        assert_eq!(waiting.workspaces.len(), 1);
+        assert_eq!(waiting.workspaces[0].workspace_id, ws_id);
+        assert_eq!(waiting.workspaces[0].preview, "Add a dark mode toggle.");
+        assert_eq!(
+            db.lock().take_workspace_handoff(&ws_id).unwrap().as_deref(),
+            Some("Add a dark mode toggle.\n\tKeep the tests green.")
+        );
+
+        // No brief (or a blank one): no hand-off, as before.
+        let plain = create_workspace(&db, &json!({ "projectId": "p1", "task": "Plain", "brief": "  " })).unwrap();
+        assert!(plain.get("handoff").is_none());
+        assert!(db.lock().list_handoffs().unwrap().workspaces.is_empty());
+    }
+
+    /// #1686: an oversize brief, one with a control or hidden character, or
+    /// a brief that isn't a string is a clean tool error, and it comes before
+    /// any git work, so nothing is left behind.
+    #[test]
+    fn create_workspace_refuses_a_bad_brief_before_any_git_work() {
+        let db = parking_lot::Mutex::new(test_db());
+        // No repository at this path: the refusal must come first.
+        db.lock().insert_project("p1", "sample-project", "/nonexistent/sample-project").unwrap();
+        let over = "x".repeat(octopush_lib::handoff::BRIEF_MAX_BYTES + 1);
+        for (brief, why) in [
+            (json!(over), "over the limit of 32768 bytes"),
+            (json!("Ship it\u{1b}[2J"), "control or hidden character"),
+            (json!("abc\u{202E}fed"), "control or hidden character"),
+            (json!(42), "brief must be a string"),
+        ] {
+            let err = create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "brief": brief })).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        assert!(db.lock().list_workspaces("p1").unwrap().is_empty());
+        // Through the dispatcher it is an in-band tool error.
+        let res = call_tool(&db, "create_workspace", &json!({ "projectId": "p1", "task": "t", "brief": over }));
+        assert_eq!(res["isError"], true);
+    }
+
+    /// #1686: a run `create_run` stages waits to begin, as a hand-off.
+    #[test]
+    fn create_run_stages_a_handoff() {
+        let db = test_db();
+        db.insert_project("p1", "sample-project", "/tmp/sample-project").unwrap();
+        db.insert_workspace("w1", "p1", "sample-mission", "", "b1", Some("/tmp/wt"), "", None).unwrap();
+        let pid = db.insert_pipeline("Sample crew", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25).unwrap();
+        let out = create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Sample task" })).unwrap();
+        let run_id = out["runId"].as_str().unwrap();
+        assert_eq!(db.get_run(run_id).unwrap().unwrap().status, "draft");
+        let waiting = db.list_handoffs().unwrap();
+        assert_eq!(waiting.runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), [run_id]);
+        // A run the app stages itself is not a hand-off.
+        db.create_run("w1", &pid, "The app's own", None, None, &[]).unwrap();
+        assert_eq!(db.list_handoffs().unwrap().runs.len(), 1);
     }
 
     #[test]

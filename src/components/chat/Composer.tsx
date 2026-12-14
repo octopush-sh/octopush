@@ -52,7 +52,8 @@ import { FadeSwap } from "../primitives/FadeSwap";
 import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
-import { CircleHelp, Paperclip, Square, TerminalSquare, WifiOff } from "lucide-react";
+import { Bot, CircleHelp, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
+import { useHandoffStore } from "../../stores/handoffStore";
 import { Button, IconAction } from "../controls/Button";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { usePopoverFit } from "../genesis/Fact";
@@ -106,6 +107,9 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const cycleMode = usePermissionModeStore((s) => s.cycle);
 
   const [input, setInputState] = useState("");
+  // The draft holds a brief an outside agent handed over (#1686): one line
+  // above the card says so, until it is sent or dismissed.
+  const [handoffNote, setHandoffNote] = useState(false);
   // Ref mirrors input so key handlers always read the latest value without a
   // stale closure (the arrow-history logic depends on this).
   const inputRef = useRef("");
@@ -506,6 +510,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     setContextGuard(null);
     expandingRef.current = false;
     setExpanding(false);
+    setHandoffNote(false);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId]);
@@ -523,6 +528,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     // A half-typed message is never replaced: the seed goes after it.
     const typed = inputRef.current;
     setInput(typed.trim() ? `${typed.replace(/\s+$/, "")}\n\n${seed}` : seed);
+    // A brief an outside agent handed over (#1686) says where it came from.
+    if (useHandoffStore.getState().takeProvenance(workspaceId)) setHandoffNote(true);
     textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composerSeed, workspaceId, takeComposerSeed]);
@@ -653,6 +660,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
       useChatStore.getState().getAttachments(workspaceId).length > 0;
     if ((!trimmed && !hasAttachments) || streaming || expandingRef.current) return;
     setInput("");
+    setHandoffNote(false);
     // The next draft estimates its tokens afresh (a diff or session moves on).
     resetEstimates();
     historyIdxRef.current = -1;
@@ -952,6 +960,21 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           onRaise={onOpenBudgets}
           onSendAnyway={sendAnyway}
         />
+      </Reveal>
+      {/* A brief an outside agent handed over (#1686): where it came from,
+          and that nothing has gone anywhere yet. */}
+      <Reveal open={handoffNote}>
+        <p
+          role="status"
+          data-tour="talk-handoff-note"
+          className="flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
+        >
+          <Bot size={14} aria-hidden className="shrink-0 text-octo-mute" />
+          <span className="min-w-0 flex-1">
+            Written by an agent through Octopush's MCP server. Nothing is sent until you send it.
+          </span>
+          <IconAction icon={X} label="Dismiss this note" onClick={() => setHandoffNote(false)} className="-my-1.5" />
+        </p>
       </Reveal>
       {/* The composer card (spec §3.1): panel, a soft hairline that turns
           strong while the focus is inside, 12px, the soft lift. */}
