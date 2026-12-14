@@ -17,7 +17,7 @@
         }
       ],
       "flags": [],
-      "media": "clip:collision-radar"
+      "media": "clip:mission-groups"
     },
     {
       "id": "P2",
@@ -64,7 +64,7 @@
         }
       ],
       "flags": [],
-      "media": "clip:model-suggestion"
+      "media": "shot:direct"
     },
     {
       "id": "P5",
