@@ -7,7 +7,11 @@ import { MARKETING_FILES } from "./social.mjs";
 import {
   xLength, blueskyLength, linkedinLength, linkOk, textProblems, checkPost, preparePosts, ownedBody, seenFingerprints,
   DRAFT_INPUT, makeBuffer, bufferChannels, saveDrafts, alreadyFiled, post, linkBudget, SEED_FILE, CAPS, TITLE, sourceOk, forBuffer, ownedAllowed,
+  BUFFER_UPLOADS, assetsQuery, uploadMedia, makeMediaOf, mediaContext,
 } from "./owned.mjs";
+import {
+  parseMedia, recordable, catalogProblems, loadCatalog, resolveMedia, clipJobs, postsOf, releaseChanges, mp4Args, allClips,
+} from "./owned-media.mjs";
 
 delete process.env.GITHUB_ACTIONS;
 const BOT = "octopush-cycle[bot]";
@@ -53,9 +57,16 @@ const webRoutes = (issues = [], { owned = true } = {}) => [
 ];
 
 /** A fake Buffer: records every request, answers the two queries and the draft mutation. */
-function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }], orgs = [{ id: "o1" }], refuse = new Set(), status = [] } = {}) {
+function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }], orgs = [{ id: "o1" }], refuse = new Set(), refuseAssets = new Set(), status = [], upload = "ready", assets = [], uploadStatus = 201 } = {}) {
   const calls = [];
+  const uploads = [];
+  const signals = [];
   const fetchImpl = async (url, init) => {
+    signals.push(init.signal instanceof AbortSignal);
+    if (url === BUFFER_UPLOADS) {
+      uploads.push({ headers: init.headers, size: init.body.length });
+      return { ok: uploadStatus < 300, status: uploadStatus, headers: new Map(), json: async () => ({ id: `asset${uploads.length}`, status: Array.isArray(upload) ? upload.shift() : upload }) };
+    }
     const body = JSON.parse(init.body);
     calls.push({ url, auth: init.headers.Authorization, ...body });
     const st = status.shift();
@@ -63,10 +74,11 @@ function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs
     let data;
     if (/query Orgs/.test(body.query)) data = { account: { organizations: orgs } };
     else if (/query Channels/.test(body.query)) data = { channels };
-    else data = { createPost: refuse.has(body.variables.input.channelId) ? { __typename: "MutationError", message: "no" } : { __typename: "PostActionSuccess", post: { id: `post-${calls.length}` } } };
+    else if (/query Assets/.test(body.query)) data = { assets: { edges: [{ node: { id: "asset1", status: assets.shift() ?? "processing", type: "video" } }] } };
+    else data = { createPost: refuse.has(body.variables.input.channelId) || (body.variables.input.assets && refuseAssets.has(body.variables.input.channelId)) ? { __typename: "MutationError", message: "no" } : { __typename: "PostActionSuccess", post: { id: `post-${calls.length}` } } };
     return { ok: true, status: 200, headers: new Map(), json: async () => ({ data }) };
   };
-  return { call: makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {} }), calls };
+  return { call: makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {} }), calls, uploads, signals };
 }
 
 // ---------------------------------------------------------------- lengths
@@ -221,7 +233,7 @@ test("Buffer: one draft per post per connected channel; LinkedIn only when its c
   const { posts } = preparePosts(batch(p(), p({ id: "P2", x: "Second.", bluesky: "Second.", linkedin: "Second, longer." })));
   const c = capture();
   const r = await saveDrafts(call, posts, c);
-  assert.deepEqual(r, { ok: true, created: 4, failed: 0, skipped: ["linkedin"] });
+  assert.deepEqual(r, { ok: true, created: 4, failed: 0, skipped: ["linkedin"], withMedia: 0, mediaMissing: [] });
   const creates = calls.filter((q) => /createPost/.test(q.query));
   assert.equal(creates.length, 4);
   for (const q of creates) {
@@ -241,7 +253,7 @@ test("Buffer: one draft per post per connected channel; LinkedIn only when its c
 test("Buffer: a refused draft is counted, a 429 is retried once, two channels of one kind are skipped", async () => {
   const { posts } = preparePosts(batch(p()));
   const a = fakeBuffer({ refuse: new Set(["c-bs"]) });
-  assert.deepEqual(await saveDrafts(a.call, posts, capture()), { ok: true, created: 1, failed: 1, skipped: [] });
+  assert.deepEqual(await saveDrafts(a.call, posts, capture()), { ok: true, created: 1, failed: 1, skipped: [], withMedia: 0, mediaMissing: [] });
   const b = fakeBuffer({ status: [429] });
   assert.equal((await saveDrafts(b.call, posts, capture())).created, 2);
   const c = fakeBuffer({ channels: [{ id: "x1", service: "twitter" }, { id: "x2", service: "twitter" }, { id: "b", service: "bluesky" }] });
@@ -310,4 +322,221 @@ test("post: flagged posts stay in the issue; a failed issue leaves no drafts; a 
   const b3 = fakeBuffer({ refuse: new Set(["c-x", "c-bs"]) });
   assert.equal(await post(batch(p()), { web: f3.gh, now: NOW, webIds, env: {}, buffer: b3.call, ...capture() }), 2);
   assert.match(f3.writes[1].body.body, /2 failed/);
+});
+
+// ---------------------------------------------------------------- media
+
+test("media: the field takes a clip, a release change, a shot, blog or none; absent means none", () => {
+  assert.deepEqual(parseMedia("clip:four-panes"), { kind: "clip", key: "four-panes" });
+  assert.deepEqual(parseMedia("change:open-what-a-workspace-serves"), { kind: "change", key: "open-what-a-workspace-serves" });
+  assert.deepEqual(parseMedia("blog"), { kind: "blog", key: null });
+  assert.deepEqual(parseMedia(undefined), { kind: "none", key: null });
+  for (const bad of ["clip:", "clip:Four", "clip:../x", "video:x", "https://evil.example/x.mp4", 3, "shot:a/b"]) assert.equal(parseMedia(bad), null, String(bad));
+  assert.ok(errs(p({ media: "clip:../../etc" })).some((e) => /^media:/.test(e)));
+  assert.deepEqual(checkPost(p({ media: "shot:review" })).post.media, { kind: "shot", key: "review" });
+});
+
+test("media: every catalog clip is a released changeset with app steps, every shot a file under 10 MB", () => {
+  const catalog = loadCatalog();
+  assert.deepEqual(catalogProblems(catalog), []);
+  assert.ok(Object.keys(catalog.clips).length >= 10);
+  assert.equal(recordable("---\ntitle: t\narea: app\nsteps:\n  - target: a\n    caption: c\n---\nbody"), true);
+  assert.equal(recordable("---\ntitle: t\narea: web\nsteps:\n  - target: a\n---\nbody"), false);
+  assert.equal(recordable("---\ntitle: t\narea: app\n---\nbody"), false);
+  const scenarios = readFileSync(new URL("../clips/scenarios/index.ts", import.meta.url), "utf8");
+  for (const c of Object.values(catalog.clips)) {
+    const sc = /^scenario:\s*([a-z0-9-]+)/m.exec(readFileSync(new URL(`../../${c.changeset}`, import.meta.url), "utf8"))?.[1];
+    if (sc) assert.ok(new RegExp(`(?:^|[\\s"{,])${sc}"?\\s*[:,]`, "m").test(scenarios), `${c.changeset}: scenario ${sc} is registered`);
+  }
+});
+
+test("media: what gets recorded comes from the catalog only; changes only in a release run; blog needs a blog link", () => {
+  const catalog = loadCatalog();
+  const texts = { x: "Read it: https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/", bluesky: "Read it." };
+  assert.equal(resolveMedia("clip:not-in-catalog", texts, { catalog }), null);
+  assert.equal(resolveMedia("blog", { x: "No link here." }, { catalog }), null);
+  assert.equal(resolveMedia("blog", texts, { catalog }).url, "https://octopush.sh/blog/og/seatbelt-sandbox-for-coding-agents.png");
+  assert.equal(resolveMedia("change:open-what-a-workspace-serves", texts, { catalog }), null, "no tag, no change clip");
+  assert.equal(resolveMedia("change:open-what-a-workspace-serves", texts, { catalog, tag: "v0.4.195" }).name, "change-open-what-a-workspace-serves");
+  assert.equal(resolveMedia("change:../../x", texts, { catalog, tag: "v0.4.195" }), null);
+  assert.ok(releaseChanges("v0.4.195").length >= 1);
+  assert.deepEqual(releaseChanges("not-a-tag"), []);
+  const jobs = clipJobs(postsOf(JSON.stringify({ posts: [{ media: "clip:four-panes" }, { media: "clip:four-panes" }, { media: "shot:review" }, { media: "clip:nope" }, { media: "blog", x: texts.x }] })), { catalog });
+  assert.deepEqual(jobs.map((j) => j.name), ["four-panes"], "one recording per clip, shots and blog need none");
+  assert.match(jobs[0].changeset, /whats-new\/0\.4\.104\/run-three-and-four-panes\.md$/);
+  assert.equal(allClips(catalog).length, Object.keys(catalog.clips).length);
+  const withRelease = allClips(catalog, "v0.4.195");
+  assert.ok(withRelease.some((j) => j.name === "change-open-what-a-workspace-serves"), "a release run records that release's changes too");
+  assert.equal(withRelease.length, Object.keys(catalog.clips).length + releaseChanges("v0.4.195").length);
+  const seedJobs = clipJobs(postsOf(readFileSync(SEED_FILE, "utf8")), { catalog });
+  assert.ok(seedJobs.length >= 6, "the seed posts carry clips");
+  assert.ok(mp4Args("a.webm", "a.mp4").includes("libx264") && mp4Args("a.webm", "a.mp4").includes("yuv420p"));
+});
+
+test("media: the agent's context lists the catalog, and a release's own changes", () => {
+  const ctx = mediaContext("release", "v0.4.195").join("\n");
+  assert.match(ctx, /`clip:four-panes`/);
+  assert.match(ctx, /`shot:review`/);
+  assert.match(ctx, /`change:open-what-a-workspace-serves`/);
+  assert.doesNotMatch(mediaContext("weekly").join("\n"), /`change:/);
+});
+
+test("Buffer media: uploaded once per post, attached on every channel; a video waits until ready", async () => {
+  const { posts } = preparePosts(batch(p({ media: "clip:four-panes" }), p({ id: "P2", x: "Second.", bluesky: "Second.", media: "shot:review" })));
+  const f = fakeBuffer({ upload: ["processing", "ready"], assets: ["processing", "ready"] });
+  const mediaOf = async (post) => (post.media.kind === "clip"
+    ? { bytes: Buffer.from("mp4"), filename: "four-panes.mp4", type: "video" }
+    : { bytes: Buffer.from("png"), filename: "03-review.png", type: "image", alt: "Review mode" });
+  const r = await saveDrafts(f.call, posts, { mediaOf, ...capture() });
+  assert.deepEqual([r.created, r.withMedia, r.mediaMissing], [4, 2, []]);
+  assert.equal(f.uploads.length, 2, "one upload per post, not per channel");
+  assert.equal(f.uploads[0].headers["Tus-Resumable"], "1.0.0");
+  assert.equal(f.uploads[0].headers.Authorization, "Bearer buf-key-0123456789");
+  assert.equal(Buffer.from(f.uploads[0].headers["Upload-Metadata"].split(",")[1].split(" ")[1], "base64").toString(), "o1");
+  const creates = f.calls.filter((q) => /createPost/.test(q.query)).map((q) => q.variables.input);
+  assert.deepEqual(creates[0].assets, [{ video: { id: "asset1" } }]);
+  assert.deepEqual(creates[2].assets, [{ image: { id: "asset2", metadata: { altText: "Review mode" } } }]);
+  assert.ok(creates.every((i) => i.saveToDraft === true));
+  assert.equal(f.calls.filter((q) => /query Assets/.test(q.query)).length, 2, "polled until ready");
+});
+
+test("Buffer media: a clip that can't be made or never gets ready leaves the post as text", async () => {
+  const { posts } = preparePosts(batch(p({ media: "clip:four-panes" })));
+  const none = fakeBuffer();
+  const r = await saveDrafts(none.call, posts, { mediaOf: async () => null, ...capture() });
+  assert.deepEqual([r.created, r.withMedia, r.mediaMissing], [2, 0, ["P1"]]);
+  assert.ok(none.calls.filter((q) => /createPost/.test(q.query)).every((q) => !q.variables.input.assets));
+  const stuck = fakeBuffer({ upload: "processing" });
+  await assert.rejects(uploadMedia(stuck.call, "o1", { bytes: Buffer.from("x"), filename: "a.mp4", type: "video" }, { budgetMs: 20000 }), /still processing/);
+  const failed = fakeBuffer({ upload: "processing", assets: ["failed"] });
+  await assert.rejects(uploadMedia(failed.call, "o1", { bytes: Buffer.from("x"), filename: "a.mp4", type: "video" }), /failed/);
+  const refused = fakeBuffer({ uploadStatus: 403 });
+  await assert.rejects(uploadMedia(refused.call, "o1", { bytes: Buffer.from("x"), filename: "a.png", type: "image" }), /HTTP 403/);
+  await assert.rejects(uploadMedia(none.call, "o1", { bytes: Buffer.alloc(11 * 1024 * 1024), filename: "a.png", type: "image" }), /too large/);
+  await assert.rejects(none.call.upload(Buffer.from("x"), "../a.png", "o1"), /malformed/);
+  assert.throws(() => assetsQuery("o1", 'x"] } }) { x } mutation {'), /malformed/);
+  await assert.rejects(none.call('query Assets { assets(input: { organizationId: "o1", ids: ["a"] }) { edges { node { id status type url } } } }'), /refusing/);
+});
+
+test("Buffer media: a channel that refuses the media still gets the text; a shared clip is uploaded once; the run's media has one deadline", async () => {
+  const { posts } = preparePosts(batch(p({ media: "clip:four-panes" }), p({ id: "P2", x: "Second.", bluesky: "Second.", media: "clip:four-panes" })));
+  const clip = async () => ({ bytes: Buffer.from("mp4"), filename: "four-panes.mp4", type: "video" });
+  const f = fakeBuffer({ refuseAssets: new Set(["c-bs"]) });
+  const r = await saveDrafts(f.call, posts, { mediaOf: clip, ...capture() });
+  assert.deepEqual([r.created, r.failed, r.withMedia, r.mediaMissing], [4, 0, 2, ["P1", "P2"]]);
+  assert.equal(f.uploads.length, 1, "the same clip is uploaded once");
+  const creates = f.calls.filter((q) => /createPost/.test(q.query)).map((q) => q.variables.input);
+  assert.deepEqual(creates.filter((i) => i.channelId === "c-bs").map((i) => !!i.assets), [true, false, true, false], "retried as text");
+  assert.ok(creates.filter((i) => i.channelId === "c-x").every((i) => i.assets));
+
+  const big = fakeBuffer();
+  const pic = async () => ({ bytes: Buffer.alloc(2 * 1024 * 1024), filename: "blog-a.png", type: "image" });
+  const b = await saveDrafts(big.call, posts.slice(0, 1), { mediaOf: pic, ...capture() });
+  const bc = big.calls.filter((q) => /createPost/.test(q.query)).map((q) => q.variables.input);
+  assert.deepEqual(bc.map((i) => [i.channelId, !!i.assets]), [["c-x", true], ["c-bs", false]], "Bluesky gets no picture over its size limit");
+  assert.deepEqual(b.mediaMissing, ["P1"]);
+
+  let t = 0;
+  const late = fakeBuffer();
+  const slow = async (post) => { t += 4 * 60_000; return { bytes: Buffer.from("mp4"), filename: `${post.id.toLowerCase()}.mp4`, type: "video" }; };
+  const l = await saveDrafts(late.call, posts, { mediaOf: slow, clock: () => t, ...capture() });
+  assert.deepEqual([l.created, l.withMedia, l.mediaMissing], [4, 1, ["P2"]], "making the media counts too; past the deadline, the rest go out as text");
+  assert.ok(late.signals.length && late.signals.every(Boolean), "every Buffer request can time out");
+});
+
+test("Buffer media: the budget is a hard end, every request is cut to it", async () => {
+  let t = 0;
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push(url);
+    t += 50_000;   // each request takes 50 s
+    if (url === BUFFER_UPLOADS) return { ok: true, status: 201, headers: new Map(), json: async () => ({ id: "asset1", status: "processing" }) };
+    return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { assets: { edges: [{ node: { id: "asset1", status: "processing" } }] } } }) };
+  };
+  const call = makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async (ms) => { t += ms; }, clock: () => t });
+  await assert.rejects(uploadMedia(call, "o1", { bytes: Buffer.from("x"), filename: "a.mp4", type: "video" }, { budgetMs: 120_000 }), /out of time|still processing/);
+  assert.ok(t <= 120_000 + 50_000, `stopped near the end (${t} ms)`);
+  assert.ok(seen.length <= 3);
+});
+
+test("Buffer media: a draft with media has the media deadline; out of time it goes as text; the log never shows the agent's key", async () => {
+  const { posts } = preparePosts(batch(p({ media: "clip:four-panes" })));
+  let t = 0;
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = url === BUFFER_UPLOADS ? null : JSON.parse(init.body);
+    if (url === BUFFER_UPLOADS) { t += 9_500; return { ok: true, status: 201, headers: new Map(), json: async () => ({ id: "asset1", status: "ready" }) }; }
+    if (/query Orgs/.test(body.query)) return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { account: { organizations: [{ id: "o1" }] } } }) };
+    if (/query Channels/.test(body.query)) return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { channels: [{ id: "c-x", service: "twitter" }] } }) };
+    calls.push(!!body.variables.input.assets);
+    return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { createPost: { post: { id: "p" } } } }) };
+  };
+  const call = makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {}, clock: () => t });
+  // Making the clip leaves 10 s; the upload takes 9.5 s; no time is left to draft it with media.
+  const mediaOf = async () => { t += 8 * 60_000 - 10_000; return { bytes: Buffer.from("x"), filename: "four-panes.mp4", type: "video" }; };
+  const r = await saveDrafts(call, posts, { mediaOf, clock: () => t, ...capture() });
+  assert.deepEqual([r.created, r.failed, r.mediaMissing], [1, 0, ["P1"]]);
+  assert.deepEqual(calls, [false], "the draft with media was never sent; the text was");
+  const lines = [];
+  await saveDrafts(fakeBuffer().call, preparePosts(batch(p({ media: "clip:secret-words-from-context" }))).posts, { mediaOf: async () => null, log: (l) => lines.push(l), err: (l) => lines.push(l) });
+  assert.ok(lines.length && lines.every((l) => !/secret-words/.test(l)), "only the media kind reaches the public log");
+});
+
+test("media: keys never reach the object prototype; a long blog slug keeps its .png", async () => {
+  const catalog = loadCatalog();
+  for (const v of ["clip:constructor", "shot:constructor", "clip:hasownproperty", "shot:tostring"]) assert.equal(resolveMedia(v, {}, { catalog }), null, v);
+  assert.deepEqual(clipJobs(postsOf(JSON.stringify({ posts: [{ media: "clip:constructor" }, { media: "clip:four-panes" }] })), { catalog }).map((j) => j.name), ["four-panes"]);
+  assert.deepEqual(catalogProblems({ clips: { "notes-x": { changeset: "whats-new/0.4.104/run-three-and-four-panes.md", about: "a" }, "change-x": { changeset: "whats-new/0.4.104/run-three-and-four-panes.md", about: "a" } } }), ["clip notes-x: reserved key", "clip change-x: reserved key"]);
+  const slug = "a".repeat(80);
+  const fetchImpl = async () => ({ ok: true, headers: new Map([["content-type", "image/png"]]), arrayBuffer: async () => new ArrayBuffer(3) });
+  const m = await makeMediaOf({ catalog, fetchImpl })({ media: { kind: "blog", key: null }, texts: { x: `https://octopush.sh/blog/${slug}/` } });
+  assert.match(m.filename, /^blog-a{59}\.png$/);
+});
+
+test("makeMediaOf: clips from the record dir, shots from the checkout, blog covers from octopush.sh only", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "owned-media-"));
+  writeFileSync(join(dir, "four-panes.mp4"), "video");
+  const fetched = [];
+  const fetchImpl = async (url, init) => { fetched.push([url, init]); return { ok: true, headers: new Map([["content-type", "image/png"]]), arrayBuffer: async () => new TextEncoder().encode("png").buffer }; };
+  const mediaOf = makeMediaOf({ catalog: loadCatalog(), dir, fetchImpl });
+  const clip = await mediaOf({ media: { kind: "clip", key: "four-panes" }, texts: {} });
+  assert.deepEqual([clip.type, clip.filename, String(clip.bytes)], ["video", "four-panes.mp4", "video"]);
+  assert.equal(await mediaOf({ media: { kind: "clip", key: "run-grids" }, texts: {} }), null, "not recorded: no clip");
+  const shot = await mediaOf({ media: { kind: "shot", key: "review" }, texts: {} });
+  assert.deepEqual([shot.type, shot.filename, !!shot.alt], ["image", "03-review.png", true]);
+  const blog = await mediaOf({ media: { kind: "blog", key: null }, texts: { x: "https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/" } });
+  assert.equal(blog.type, "image");
+  assert.equal(blog.key, "https://octopush.sh/blog/og/seatbelt-sandbox-for-coding-agents.png", "two covers never share an upload");
+  assert.ok(fetched[0][1].signal instanceof AbortSignal, "the cover fetch can time out");
+  assert.deepEqual(fetched.map(([u, i]) => [u, i.redirect]), [["https://octopush.sh/blog/og/seatbelt-sandbox-for-coding-agents.png", "error"]]);
+  const html = makeMediaOf({ catalog: loadCatalog(), dir, fetchImpl: async () => ({ ok: true, headers: new Map([["content-type", "text/html"]]), arrayBuffer: async () => new ArrayBuffer(3) }) });
+  assert.equal(await html({ media: { kind: "blog", key: null }, texts: { x: "https://octopush.sh/blog/a/" } }), null);
+});
+
+test("workflow: post runs from a snapshot that holds the media it reads", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/social-owned.yml", import.meta.url), "utf8");
+  for (const dir of ["scripts/routines", "docs/screenshots", "whats-new"]) assert.match(wf, new RegExp(`cp -R ${dir} "\\$snap/${dir}"`), dir);
+  assert.match(wf, /node "\$RUNNER_TEMP\/snapshot\/scripts\/routines\/owned\.mjs" post/);
+  assert.doesNotMatch(wf, /RUNNER_TEMP\/routines\//);
+  assert.doesNotMatch(wf, /owned-posts|path:.*agent-out/, "the posts are never an artifact");
+});
+
+test("owned-media mp4: a conversion that fails leaves no MP4 behind; a whole one is renamed into place", async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const bin = mkdtempSync(join(tmpdir(), "fake-ffmpeg-"));
+  const dir = mkdtempSync(join(tmpdir(), "owned-mp4-"));
+  // A stand-in ffmpeg: writes its output, then fails for clips named bad-*.
+  writeFileSync(join(bin, "ffmpeg"), '#!/bin/sh\nfor a; do last="$a"; done\necho half > "$last"\ncase "$*" in *bad-*) exit 1;; esac\n');
+  chmodSync(join(bin, "ffmpeg"), 0o755);
+  writeFileSync(join(dir, "good.webm"), "w");
+  writeFileSync(join(dir, "bad-one.webm"), "w");
+  const out = execFileSync(process.execPath, [new URL("./owned-media.mjs", import.meta.url).pathname, "mp4", dir], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  assert.match(out, /1 clip\(s\) ready as MP4: good/);
+  assert.deepEqual(readdirSync(dir).filter((f) => !f.endsWith(".webm")).sort(), ["good.mp4"]);
 });
