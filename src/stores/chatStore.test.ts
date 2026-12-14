@@ -501,6 +501,49 @@ describe("chatStore — the director's retry notice", () => {
   });
 });
 
+describe("chatStore — a tool call the director is still writing", () => {
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({ toolDraftByThread: {} });
+  });
+
+  const draft = (threadId: string, index: number, bytes: number, target: string | null, done = false) =>
+    emit("chat://tool-draft", { workspaceId: "ws-1", threadId, index, toolName: "write_file", target, bytes, done });
+
+  it("names the call as it grows, keeps when it began, and clears at its end", () => {
+    draft("t1", 1, 0, null);
+    const first = useChatStore.getState().toolDraftByThread.t1;
+    expect(first).toMatchObject({ index: 1, toolName: "write_file", target: null, bytes: 0 });
+    draft("t1", 1, 14_336, "docs/report.md");
+    const grown = useChatStore.getState().toolDraftByThread.t1;
+    expect(grown).toMatchObject({ target: "docs/report.md", bytes: 14_336 });
+    expect(grown.since).toBe(first.since);
+    expect(useChatStore.getState().toolDraftByThread.t2).toBeUndefined();
+
+    // The end of an older call leaves the newer one shown.
+    draft("t1", 2, 10, null);
+    draft("t1", 1, 20_000, "docs/report.md", true);
+    expect(useChatStore.getState().toolDraftByThread.t1?.index).toBe(2);
+    draft("t1", 2, 40, null, true);
+    expect(useChatStore.getState().toolDraftByThread.t1).toBeUndefined();
+  });
+
+  it("the turn moving on (a row, a delta, a tool, the end) clears it", () => {
+    const moves: Array<[string, unknown]> = [
+      ["chat://message-added", makeMsg({ threadId: "t1", id: 9, role: "assistant", content: "done" })],
+      ["chat://stream", { workspaceId: "ws-1", threadId: "t1", delta: "", done: true, inputTokens: null, outputTokens: null }],
+      ["chat://tool-start", { workspaceId: "ws-1", threadId: "t1", callId: "c", toolName: "write_file", toolInput: {}, startedAt: "" }],
+    ];
+    for (const [event, payload] of moves) {
+      draft("t1", 1, 100, "a.md");
+      draft("t2", 1, 100, "b.md");
+      emit(event, payload);
+      expect(useChatStore.getState().toolDraftByThread.t1, event).toBeUndefined();
+      expect(useChatStore.getState().toolDraftByThread.t2, `${event} leaves other threads alone`).toBeDefined();
+    }
+  });
+});
+
 describe("chatStore — assistant_tool_use rendering", () => {
   beforeEach(() => resetStore());
 

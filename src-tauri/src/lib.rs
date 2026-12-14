@@ -58,6 +58,7 @@ pub mod skills;
 mod state;
 pub mod sync;
 pub mod talk_checkpoints;
+pub mod talk_draft;
 pub mod talk_guard;
 pub mod permissions;
 pub mod talk_procs;

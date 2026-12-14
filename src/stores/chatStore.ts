@@ -113,6 +113,53 @@ export function clearTurnNotice(
   return rest;
 }
 
+/** A tool call the model is still writing, from `chat://tool-draft` (#1680):
+ *  its name, the file it writes or the start of its command once the input
+ *  says it, and the input's size so far. Never its content. */
+export const CHAT_TOOL_DRAFT_EVENT = "chat://tool-draft";
+
+export interface ToolDraft {
+  /** The call's place in the answer; its updates and its end share it. */
+  index: number;
+  toolName: string;
+  target: string | null;
+  bytes: number;
+  /** When this view first heard of the call (ms), for the elapsed time. */
+  since: number;
+}
+
+export interface ToolDraftEvent {
+  workspaceId: string;
+  threadId: string;
+  index: number;
+  toolName: string;
+  target: string | null;
+  bytes: number;
+  done: boolean;
+}
+
+/** Pure reducer: fold one `chat://tool-draft` into the per-thread drafts. A
+ *  thread shows its newest call; a call's end clears it only while it is
+ *  still the one shown. Returns the same map when nothing changes. */
+export function applyToolDraft(
+  drafts: Record<string, ToolDraft>,
+  ev: ToolDraftEvent,
+  now: number,
+): Record<string, ToolDraft> {
+  if (!ev.threadId) return drafts;
+  const current = drafts[ev.threadId];
+  if (ev.done) {
+    if (!current || current.index !== ev.index) return drafts;
+    const { [ev.threadId]: _gone, ...rest } = drafts;
+    return rest;
+  }
+  const since = current && current.index === ev.index ? current.since : now;
+  return {
+    ...drafts,
+    [ev.threadId]: { index: ev.index, toolName: ev.toolName, target: ev.target ?? null, bytes: ev.bytes, since },
+  };
+}
+
 /** A tool currently executing (between `chat://tool-start` and the resolved
  *  `chat://message-added` role=tool). Rendered as a live "running" card. */
 export interface LiveTool {
@@ -611,6 +658,9 @@ interface ChatState {
    *  Per thread, so a background thread's notice is still there when the
    *  user switches back to it. */
   turnNoticeByThread: Record<string, TurnNotice>;
+  /** The tool call the director is still writing, per thread (see
+   *  `ToolDraft`). Gone once the call is complete or the turn moves on. */
+  toolDraftByThread: Record<string, ToolDraft>;
 
   /** Global model preference. Applies to whichever workspace the user types in. */
   model: string;
@@ -956,6 +1006,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     const next = clearTurnNotice(current, threadId, seq);
     if (next !== current) set({ turnNoticeByThread: next });
   };
+  // The same moves end a call still being written: it is complete by then.
+  const dropDraft = (threadId: string | undefined) => {
+    if (!threadId || !get().toolDraftByThread[threadId]) return;
+    set((s) => {
+      const { [threadId]: _gone, ...rest } = s.toolDraftByThread;
+      return { toolDraftByThread: rest };
+    });
+  };
 
   // ── chat://message-added ──────────────────────────────────────
   // Append a message to ITS workspace's bucket, with idempotency on id.
@@ -963,6 +1021,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const payload = ev.payload;
     const wsId = payload.workspaceId;
     dropNotice(payload.threadId);
+    dropDraft(payload.threadId);
 
     set((s) => {
       // Only reflect events for the thread currently shown in this workspace;
@@ -1072,6 +1131,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const wsId = payload.workspaceId;
     if (!wsId) return;
     dropNotice(payload.threadId);
+    dropDraft(payload.threadId);
     const active = isActiveThread(get().activeThreadByWs, wsId, payload.threadId);
 
     if (payload.done) {
@@ -1139,12 +1199,22 @@ export const useChatStore = create<ChatState>((set, get) => {
     setTimeout(() => dropNotice(p.threadId, seq), Math.max(0, p.delaySecs) * 1000);
   });
 
+  // ── chat://tool-draft ─────────────────────────────────────────
+  // The director is still writing a tool call: the Player names it and its
+  // size instead of "Thinking…". Kept per thread, like the notice.
+  listen<ToolDraftEvent>(CHAT_TOOL_DRAFT_EVENT, (ev) => {
+    const current = get().toolDraftByThread;
+    const next = applyToolDraft(current, ev.payload, Date.now());
+    if (next !== current) set({ toolDraftByThread: next });
+  });
+
   // ── chat://tool-start ─────────────────────────────────────────
   // A tool began executing — show a live "running" card immediately.
   listen<ToolStartEvent>("chat://tool-start", (ev) => {
     const p = ev.payload;
     if (!p.workspaceId) return;
     dropNotice(p.threadId);
+    dropDraft(p.threadId);
     if (!isActiveThread(get().activeThreadByWs, p.workspaceId, p.threadId)) return;
     set((s) => {
       const live = s.liveToolsByWs[p.workspaceId] ?? EMPTY_LIVE_TOOLS;
@@ -1446,6 +1516,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     continueErrorByCall: {},
     composerSeedByWs: {},
     turnNoticeByThread: {},
+    toolDraftByThread: {},
     model: helperModelNow("review"),
     effort: "standard",
 

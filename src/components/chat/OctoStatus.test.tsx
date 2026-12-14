@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render } from "@testing-library/react";
-import { OctoStatus, roleForActivity } from "./OctoStatus";
-import type { LiveTool } from "../../stores/chatStore";
+import { draftLabel, formatDraftSize, formatElapsed, OctoStatus, roleForActivity } from "./OctoStatus";
+import type { LiveTool, ToolDraft } from "../../stores/chatStore";
 
 const tool = (toolName: string, done = false): LiveTool =>
   ({ callId: "c1", toolName, toolInput: {}, startedAt: "", done }) as LiveTool;
+
+const writing = (bytes: number, since = Date.now(), target: string | null = "docs/report.md"): ToolDraft => ({
+  index: 1,
+  toolName: "write_file",
+  target,
+  bytes,
+  since,
+});
 
 const base = {
   workspaceId: "ws-1",
@@ -55,6 +63,40 @@ describe("roleForActivity", () => {
     expect(roleForActivity({ approvals: 0, liveTools: [], streamBuffer: "hola" }).key).toBe("write");
     expect(roleForActivity({ approvals: 0, liveTools: [], streamBuffer: "" }).key).toBe("think");
   });
+  it("a call still being written replaces Thinking…, below approvals, notices and running tools", () => {
+    const draft = writing(14_336);
+    const r = roleForActivity({ approvals: 0, liveTools: [], streamBuffer: "", draft });
+    expect(r.label).toBe("Writing docs/report.md…");
+    expect(r.bodyClass).toBe("octo-mascot--write");
+    expect(roleForActivity({ approvals: 1, liveTools: [], streamBuffer: "", draft }).key).toBe("wait");
+    expect(roleForActivity({ approvals: 0, liveTools: [], streamBuffer: "", draft, notice: "Retrying" }).key).toBe("retry");
+    expect(roleForActivity({ approvals: 0, liveTools: [tool("Read")], streamBuffer: "", draft }).key).toBe("read");
+    const command = { ...draft, toolName: "run_command", target: "npm test" };
+    expect(roleForActivity({ approvals: 0, liveTools: [], streamBuffer: "", draft: command }).key).toBe("run");
+  });
+});
+
+describe("draftLabel", () => {
+  it("names the tool and its target, never more", () => {
+    expect(draftLabel({ toolName: "write_file", target: null })).toBe("Writing a file…");
+    expect(draftLabel({ toolName: "edit_file", target: "src/a.ts" })).toBe("Editing src/a.ts…");
+    expect(draftLabel({ toolName: "run_command", target: null })).toBe("Preparing a command…");
+    expect(draftLabel({ toolName: "run_command", target: "npm run build" })).toBe("Preparing a command · npm run build");
+    expect(draftLabel({ toolName: "mcp__docs__search", target: null })).toBe("Preparing mcp__docs__search…");
+    // A long path keeps its end; a long command its start.
+    const path = `src/${"deep/".repeat(20)}report.md`;
+    const shown = draftLabel({ toolName: "write_file", target: path });
+    expect(shown.endsWith("report.md…")).toBe(true);
+    expect(shown.length).toBeLessThan(path.length);
+    expect(draftLabel({ toolName: "run_command", target: "x".repeat(100) }).length).toBeLessThan(70);
+  });
+  it("formats size and elapsed time", () => {
+    expect(formatDraftSize(812)).toBe("812 B");
+    expect(formatDraftSize(14_336)).toBe("14 KB");
+    expect(formatDraftSize(1_258_291)).toBe("1.2 MB");
+    expect(formatElapsed(14_200)).toBe("14s");
+    expect(formatElapsed(125_000)).toBe("2m 05s");
+  });
 });
 
 describe("OctoStatus", () => {
@@ -87,6 +129,32 @@ describe("OctoStatus", () => {
     );
     const label = getByText("Rate limit reached — retrying in 4s (retry 2 of 5)");
     expect(label.className).toContain("text-octo-sage");
+  });
+
+  it("shows a call being written with its path and growing size, then elapsed time", () => {
+    const since = Date.now();
+    const { getByText, queryByText, rerender, container } = render(
+      <OctoStatus {...base} streaming draft={writing(0, since)} />,
+    );
+    expect(getByText("Writing docs/report.md…")).toBeTruthy();
+    expect(queryByText("Thinking…")).toBeNull();
+    rerender(<OctoStatus {...base} streaming draft={writing(4_096, since)} />);
+    expect(getByText("4 KB")).toBeTruthy();
+    rerender(<OctoStatus {...base} streaming draft={writing(14_336, since)} />);
+    expect(getByText("14 KB").className).toContain("font-mono");
+    expect(getByText("Writing docs/report.md…").className).toContain("opacity-100");
+    act(() => vi.advanceTimersByTime(12_000));
+    expect(getByText("14 KB · 12s")).toBeTruthy();
+    expect((container.firstElementChild as HTMLElement).dataset.tour).toBe("talk-player");
+  });
+
+  it("a long thought shows its elapsed time after ten seconds", () => {
+    const { getByText, queryByText } = render(<OctoStatus {...base} streaming />);
+    act(() => vi.advanceTimersByTime(9_000));
+    expect(queryByText(/^\d+s$/)).toBeNull();
+    act(() => vi.advanceTimersByTime(2_000));
+    expect(getByText("Thinking…")).toBeTruthy();
+    expect(getByText("11s")).toBeTruthy();
   });
 
   it("waiting label renders in brass", () => {

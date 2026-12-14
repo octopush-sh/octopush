@@ -20,11 +20,13 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult, ProviderErrorKind};
 use crate::providers::{
     anthropic::AnthropicProvider,
-    complete_cancellable, final_failure_text, interruptible_sleep,
+    final_failure_text, interruptible_sleep, is_loopback_base,
     openai_compat::OpenAICompatibleProvider,
-    retry_notice, Completion, Effort, LlmContent, LlmMessage, LlmProvider, LlmRequest, LlmResponse,
-    LlmRole, LlmStopReason, LlmTool, LlmToolResult, truncated_round_turn, DEFAULT_MAX_RETRIES,
+    retry_notice, stream_with_retry, Completion, Effort, LlmContent, LlmMessage, LlmProvider, LlmRequest, LlmResponse,
+    LlmRole, LlmStopReason, LlmTool, LlmToolResult, StreamEvent, truncated_round_turn, DEFAULT_MAX_RETRIES,
+    LOCAL_CONNECT_RETRIES,
 };
+use crate::talk_draft::{ToolDrafts, TOOL_DRAFT_EVENT};
 use crate::provider_router::ProviderRouter;
 use crate::orchestrator::agentic::{
     compute_throttle, resume_messages_for_answered_block, resume_messages_for_continuation, throttle_notice, BlockedTranscript,
@@ -5109,7 +5111,10 @@ impl ChatEngine {
     /// `retry-after` handling, each wait shown on the Player; a request that
     /// went out and got no answer is never sent again (`request_error`). The
     /// whole call is raced against the turn's cancel flag, so Stop abandons
-    /// the request in flight instead of waiting for its answer.
+    /// the request in flight instead of waiting for its answer. The answer
+    /// streams, so a tool call the model is still writing reaches the Player
+    /// as it grows (`talk_draft`, #1680); its text reaches Talk as before, and
+    /// a stream that goes silent ends the call (`stream_idle`).
     #[allow(clippy::too_many_arguments)]
     async fn director_call(
         &self,
@@ -5122,11 +5127,24 @@ impl ChatEngine {
         req: &LlmRequest,
         cancel: &AtomicBool,
     ) -> Completion {
-        let mut on_retry = |attempt: u32, of: u32, delay: u64, kind: ProviderErrorKind| {
+        let local = is_loopback_base(api_base);
+        let mut on_retry = |attempt: u32, delay: u64, kind: ProviderErrorKind| {
+            // The same budget `stream_with_retry` holds the attempt to.
+            let of = if local && kind == ProviderErrorKind::Network {
+                DEFAULT_MAX_RETRIES.min(LOCAL_CONNECT_RETRIES)
+            } else {
+                DEFAULT_MAX_RETRIES
+            };
             tracing::warn!(attempt, delay, kind = kind.label(), "Talk director: provider call failed; retrying");
             self.emit_turn_notice(app, workspace_id, thread_id, &retry_notice(attempt, of, delay, kind), delay);
         };
-        complete_cancellable(provider, api_base, api_key, req, &self.client, cancel, DEFAULT_MAX_RETRIES, &mut on_retry)
+        let mut drafts = ToolDrafts::default();
+        let mut sink = |event: StreamEvent| {
+            for draft in drafts.apply(&event, std::time::Instant::now()) {
+                let _ = app.emit(TOOL_DRAFT_EVENT, &draft.event(workspace_id, thread_id));
+            }
+        };
+        stream_with_retry(provider, api_base, api_key, req, &self.client, cancel, DEFAULT_MAX_RETRIES, &mut on_retry, &mut sink)
             .await
     }
 
