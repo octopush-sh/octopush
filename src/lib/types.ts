@@ -719,6 +719,8 @@ export interface ChatStreamEvent {
   done: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
+  /** On `done`: the id the composer sent with the turn (#1681). */
+  turnId?: string;
 }
 
 // ─── Git ──────────────────────────────────────────────────────────

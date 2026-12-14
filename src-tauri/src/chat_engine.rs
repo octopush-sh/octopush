@@ -395,6 +395,11 @@ pub struct ChatRequest {
     /// re-send the blocks abridged.
     #[serde(default)]
     pub context_blocks: Option<String>,
+    /// The composer's id for this turn, sent back on its `done` (#1681): a
+    /// view that already unlocked a stopped turn on its own tells that
+    /// turn's late `done` from a newer turn's.
+    #[serde(default)]
+    pub turn_id: Option<String>,
     /// The model's output cap (`ModelInfo::max_output`), looked up once the
     /// turn's model is known: every request's `max_tokens` stays within it.
     /// Never sent by the frontend.
@@ -1635,6 +1640,9 @@ pub struct ChatStreamEvent {
     pub done: bool,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// On `done`: the turn's id as the composer sent it (`ChatRequest::turn_id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// The director's live status line while it waits on the provider: a retry
@@ -2090,6 +2098,20 @@ impl ApprovalBroker {
         rx
     }
 
+    /// [`Self::park`], with the card's end tied to the wait: `resolved`
+    /// (the `approval-resolved` event) runs once the card is answered
+    /// ([`ParkedCard::answered`]), or as the wait is dropped unanswered.
+    fn park_card(
+        &self,
+        request: ApprovalRequestEvent,
+        since_ms: i64,
+        resolved: impl FnOnce() + Send + 'static,
+    ) -> (tokio::sync::oneshot::Receiver<ApprovalDecision>, ParkedCard<'_>) {
+        let call_id = request.call_id.clone();
+        let rx = self.park(request, since_ms);
+        (rx, ParkedCard { broker: self, call_id, resolved: Some(Box::new(resolved)) })
+    }
+
     /// Ask the user to approve a command `dangerous_command` flags and wait
     /// for the answer. The card waits as long as it takes (see the type's
     /// doc): never a silent denial. The thread's "don't ask again" answers
@@ -2301,7 +2323,22 @@ impl ApprovalBroker {
             trust_tool: offer.trust.as_ref().map(|o| o.tool.clone()),
             ask_first: offer.ask_first,
         };
-        let rx = self.park(request.clone(), chrono::Utc::now().timestamp_millis());
+        let resolved = {
+            let (app, event) = (app.clone(), ApprovalResolvedEvent {
+                workspace_id: workspace_id.to_string(),
+                thread_id: thread_id.to_string(),
+                call_id: call_id.to_string(),
+            });
+            move || {
+                let _ = app.emit("chat://approval-resolved", &event);
+                crate::fleet_status::refresh_later(&app);
+            }
+        };
+        // A turn aborted while its card waits (Stop's backstop, #1681) drops
+        // this wait: the card then leaves the broker and is announced
+        // resolved, so it never waits on the Dock badge, the menu bar or a
+        // reloaded view for an answer nobody can give.
+        let (rx, parked) = self.park_card(request.clone(), chrono::Utc::now().timestamp_millis(), resolved);
         let _ = app.emit("chat://approval-request", &request);
         // The Dock badge and the menu bar Octo count it while it waits.
         crate::fleet_status::refresh_later(app);
@@ -2310,13 +2347,36 @@ impl ApprovalBroker {
         // conversation's (or workspace's) deletion, which all answer it. Only
         // a responder dropped unanswered would end here, as a denial.
         let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
-        let _ = app.emit("chat://approval-resolved", &ApprovalResolvedEvent {
-            workspace_id: workspace_id.to_string(),
-            thread_id: thread_id.to_string(),
-            call_id: call_id.to_string(),
-        });
-        crate::fleet_status::refresh_later(app);
+        parked.answered();
         decision
+    }
+}
+
+/// A card [`ApprovalBroker::ask`] parked, for as long as its wait lasts.
+/// Answered, it was already taken out of the broker; dropped unanswered (the
+/// turn waiting on it was aborted), it is taken out here. Either way it is
+/// announced resolved once.
+struct ParkedCard<'a> {
+    broker: &'a ApprovalBroker,
+    call_id: String,
+    resolved: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ParkedCard<'_> {
+    /// The card was answered: announce it resolved.
+    fn answered(mut self) {
+        if let Some(resolved) = self.resolved.take() {
+            resolved();
+        }
+    }
+}
+
+impl Drop for ParkedCard<'_> {
+    fn drop(&mut self) {
+        let Some(resolved) = self.resolved.take() else { return };
+        let left = self.broker.approvals.lock().remove(&self.call_id);
+        drop(left);
+        resolved();
     }
 }
 
@@ -4317,21 +4377,39 @@ fn restamp_continued(record: &mut serde_json::Value, outcome: &AgentOutcome) {
 
 // ─── Engine ───────────────────────────────────────────────────────
 
+/// A running turn (or sub-agent continuation) in the engine's registry:
+/// the flag Stop raises, and the backstop that ends the turn when the flag
+/// isn't enough (`talk_stop`, #1681).
+struct Running {
+    flag: Arc<AtomicBool>,
+    backstop: Arc<crate::talk_stop::Backstop>,
+}
+
+/// The engine's registry of running turns, by key (`ChatEngine::cancels`).
+type Registry = Arc<Mutex<HashMap<String, Running>>>;
+
+/// Take `key`'s turn out of the registry, but only if it is still the one
+/// whose flag is `flag`: a later turn registered under the same key keeps
+/// its own.
+fn release_claim(cancels: &Mutex<HashMap<String, Running>>, key: &str, flag: &Arc<AtomicBool>) {
+    let mut cancels = cancels.lock();
+    if cancels.get(key).is_some_and(|r| Arc::ptr_eq(&r.flag, flag)) {
+        cancels.remove(key);
+    }
+}
+
 /// Removes a cancel flag from the registry when its turn ends, no matter
 /// which of `send_agentic`'s many exit paths is taken — and only ITS flag:
 /// a later turn that registered under the same key keeps its own.
 struct CancelGuard {
-    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    cancels: Registry,
     key: String,
     flag: Arc<AtomicBool>,
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        let mut cancels = self.cancels.lock();
-        if cancels.get(&self.key).is_some_and(|f| Arc::ptr_eq(f, &self.flag)) {
-            cancels.remove(&self.key);
-        }
+        release_claim(&self.cancels, &self.key, &self.flag);
     }
 }
 
@@ -4350,7 +4428,7 @@ pub const TURN_BUSY: &str = "A turn is already running in this conversation.";
 
 /// Whether the registry holds a turn, or a sub-agent continuation
 /// (`<thread>#continue:<call>`), on `thread_id`.
-fn running_in(cancels: &HashMap<String, Arc<AtomicBool>>, thread_id: &str) -> bool {
+fn running_in(cancels: &HashMap<String, Running>, thread_id: &str) -> bool {
     let prefix = format!("{thread_id}#");
     cancels.keys().any(|k| k == thread_id || k.starts_with(&prefix))
 }
@@ -4360,25 +4438,28 @@ fn running_in(cancels: &HashMap<String, Arc<AtomicBool>>, thread_id: &str) -> bo
 /// `list_running_threads` when `done` lands never finds the thread listed
 /// (which would show a running turn nobody can stop). Without a claim (the
 /// turn was refused) nothing is announced: whatever runs there isn't over.
+/// Once, too, against Stop's backstop: a turn it already ended from
+/// outside sends no second `done` (`Backstop::finish`).
 struct TurnEnd {
     claim: Option<CancelGuard>,
-    done: Option<Box<dyn FnOnce() + Send>>,
+    backstop: Arc<crate::talk_stop::Backstop>,
 }
 
 impl Drop for TurnEnd {
     fn drop(&mut self) {
         // Taking the claim drops it here: the thread is released first.
-        let began = self.claim.take().is_some();
-        if let Some(done) = self.done.take().filter(|_| began) {
-            done();
+        if self.claim.take().is_some() {
+            self.backstop.finish();
         }
     }
 }
 
-/// The `done` stream event for a thread, to fire once its claim is released.
-fn done_event(app: &AppHandle, workspace_id: &str, thread_id: &str) -> Box<dyn FnOnce() + Send> {
+/// The `done` stream event for a thread, to fire once its claim is
+/// released, carrying the composer's id for the turn when it sent one.
+fn done_event(app: &AppHandle, workspace_id: &str, thread_id: &str, turn_id: Option<&str>) -> impl FnOnce() + Send + 'static {
     let (app, workspace_id, thread_id) = (app.clone(), workspace_id.to_string(), thread_id.to_string());
-    Box::new(move || {
+    let turn_id = turn_id.map(str::to_string);
+    move || {
         let _ = app.emit("chat://stream", &ChatStreamEvent {
             workspace_id,
             thread_id,
@@ -4386,8 +4467,110 @@ fn done_event(app: &AppHandle, workspace_id: &str, thread_id: &str) -> Box<dyn F
             done: true,
             input_tokens: None,
             output_tokens: None,
+            turn_id,
         });
-    })
+    }
+}
+
+/// The stopped note a turn the backstop ended writes (`Backstop::on_note`):
+/// the same row `ChatEngine::finish_stopped` writes, with what the turn
+/// spent. Called off the runtime: it may wait on the database.
+fn stopped_note_writer(
+    app: &AppHandle,
+    db: &Arc<Mutex<Db>>,
+    workspace_id: &str,
+    thread_id: &str,
+    model: &str,
+) -> impl FnOnce(&TurnUsage) + Send + 'static {
+    let (app, db) = (app.clone(), Arc::clone(db));
+    let (workspace_id, thread_id, model) = (workspace_id.to_string(), thread_id.to_string(), model.to_string());
+    move |usage: &TurnUsage| {
+        // A conversation deleted meanwhile gets no orphaned row.
+        if matches!(db.lock().chat_thread_exists(&thread_id), Ok(false)) {
+            return;
+        }
+        if let Err(e) = insert_priced_row(&app, &db, &workspace_id, &thread_id, "stopped", STOPPED_NOTE, &model, usage) {
+            tracing::warn!(error = %e, "failed to keep the stopped note of a turn Stop's backstop ended");
+        }
+    }
+}
+
+/// What the Player says while Stop waits for a turn winding down on its own
+/// (`Backstop::on_wait`): what it waits for, for at most `left`. The
+/// composer waits that long too before it unlocks on its own.
+fn winding_notice(app: &AppHandle, workspace_id: &str, thread_id: &str) -> impl FnOnce(crate::talk_stop::Winding, std::time::Duration) + Send + 'static {
+    let (app, workspace_id, thread_id) = (app.clone(), workspace_id.to_string(), thread_id.to_string());
+    move |why, left| {
+        let _ = app.emit(TURN_NOTICE_EVENT, &TurnNoticeEvent {
+            workspace_id,
+            thread_id,
+            text: winding_line(why).to_string(),
+            delay_secs: left.as_secs().max(1),
+        });
+    }
+}
+
+/// The Player's line for a turn winding down after Stop.
+fn winding_line(why: crate::talk_stop::Winding) -> &'static str {
+    match why {
+        crate::talk_stop::Winding::Command => "Stopping — waiting for the command to exit",
+        crate::talk_stop::Winding::SubAgents => "Stopping — waiting for the sub-agents to stop",
+    }
+}
+
+/// [`ChatEngine::insert_and_emit_priced`], for a caller without the engine
+/// (`stopped_note_writer`).
+#[allow(clippy::too_many_arguments)]
+fn insert_priced_row(
+    app: &AppHandle,
+    db: &Mutex<Db>,
+    workspace_id: &str,
+    thread_id: &str,
+    role: &str,
+    content: &str,
+    model: &str,
+    usage: &TurnUsage,
+) -> AppResult<i64> {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let id = {
+        let db = db.lock();
+        let id = db.insert_chat_message(
+            workspace_id,
+            thread_id,
+            role,
+            content,
+            Some(model),
+            Some(usage.input as i64),
+            Some(usage.output as i64),
+            usage.shown_cost(),
+        )?;
+        if let Err(e) = db.set_chat_message_usage(
+            id,
+            usage.cache_read as i64,
+            usage.cache_creation as i64,
+            usage.last_context as i64,
+        ) {
+            tracing::warn!(error = %e, "failed to store cache usage on chat row");
+        }
+        id
+    };
+    let _ = app.emit("chat://message-added", &MessageAddedEvent {
+        workspace_id: workspace_id.to_string(),
+        thread_id: thread_id.to_string(),
+        id,
+        role: role.to_string(),
+        content: content.to_string(),
+        model: Some(model.to_string()),
+        input_tokens: Some(usage.input as i64),
+        output_tokens: Some(usage.output as i64),
+        cost_usd: usage.shown_cost(),
+        created_at: now,
+        cache_read_tokens: Some(usage.cache_read as i64),
+        cache_creation_tokens: Some(usage.cache_creation as i64),
+        context_tokens: Some(usage.last_context as i64),
+        error_kind: None,
+    });
+    Ok(id)
 }
 
 /// Marks one sub-agent as being continued for the life of the guard, so
@@ -4409,8 +4592,11 @@ pub struct ChatEngine {
     /// Per-workspace cancellation flags. A live `send_agentic` registers its
     /// flag here for the duration of the turn; `cancel` raises it so the
     /// agentic loop stops before its next iteration. Mirrors the orchestrator's
-    /// cancel registry.
-    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// cancel registry. Each turn's backstop sits beside its flag (#1681).
+    cancels: Registry,
+    /// How long Stop waits for a turn to end on its own before its backstop
+    /// aborts it, then ends it from outside (`talk_stop::Grace`).
+    stop_grace: crate::talk_stop::Grace,
     /// MCP server registry — connects to configured stdio MCP servers, injects
     /// their tools into the loop, and proxies tool calls. Shared so the
     /// `list_mcp_*` commands can read the same connections.
@@ -4463,6 +4649,7 @@ impl ChatEngine {
             client: shared_http_client().clone(),
             db,
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            stop_grace: crate::talk_stop::Grace::default(),
             mcp: Arc::new(crate::mcp::McpRegistry::new().with_approvals(project_approvals)),
             talk_shell,
             procs,
@@ -4593,12 +4780,22 @@ impl ChatEngine {
     /// that came to ship nothing or to run sandboxed.
     async fn enforce_procs(&self, app: &AppHandle, thread_id: &str, now: crate::talk_procs::Posture) {
         self.wire_procs(app);
-        let (procs, thread) = (Arc::clone(&self.procs), thread_id.to_string());
-        let stopped = tokio::task::spawn_blocking(move || procs.enforce(&thread, now)).await.unwrap_or_default();
+        let (procs, thread, db) = (Arc::clone(&self.procs), thread_id.to_string(), Arc::clone(&self.db));
+        // The workspace is read there too: nothing here waits on the
+        // database on the runtime thread (#1681).
+        let (stopped, workspace_id) = tokio::task::spawn_blocking(move || {
+            let stopped = procs.enforce(&thread, now);
+            let workspace_id = match stopped.is_empty() {
+                true => String::new(),
+                false => db.lock().chat_thread_workspace(&thread).ok().flatten().unwrap_or_default(),
+            };
+            (stopped, workspace_id)
+        })
+        .await
+        .unwrap_or_default();
         if !stopped.is_empty() {
             tracing::info!(thread_id, ?stopped, "stopped background processes a stricter posture outgrew");
             // The panel's one line: what stopped, and why.
-            let workspace_id = self.db.lock().chat_thread_workspace(thread_id).ok().flatten().unwrap_or_default();
             let _ = app.emit(BACKGROUND_STOPPED_EVENT, &BackgroundStoppedEvent {
                 workspace_id,
                 thread_id: thread_id.to_string(),
@@ -4793,15 +4990,22 @@ impl ChatEngine {
     /// No-op when nothing is running. The loop checks the flag between
     /// iterations and after each tool, then stops cleanly. Keyed by thread so
     /// two conversations in one workspace can be cancelled independently.
+    /// Stop always ends the turn (#1681): one that hasn't ended on its own
+    /// after the grace is aborted, then ended from outside (`talk_stop`).
     pub fn cancel(&self, thread_id: &str) {
         // The turn's own flag, and every sub-agent continuation running on
         // the thread (`<thread>#continue:<call>`).
         let prefix = format!("{thread_id}#");
-        for (key, flag) in self.cancels.lock().iter() {
-            if key == thread_id || key.starts_with(&prefix) {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
+        let stopped: Vec<Arc<crate::talk_stop::Backstop>> = self
+            .cancels
+            .lock()
+            .iter()
+            .filter(|(key, _)| *key == thread_id || key.starts_with(&prefix))
+            .map(|(_, running)| {
+                running.flag.store(true, Ordering::Relaxed);
+                Arc::clone(&running.backstop)
+            })
+            .collect();
         // Resolve every pending approval for this thread (the turn's own and
         // its sub-agents') as Deny — otherwise Stop leaves a loop parked in
         // await_command (and a later Approve would run a destructive command
@@ -4810,6 +5014,21 @@ impl ChatEngine {
         // A turn-limit card waiting on the thread resolves as "accept what it
         // has" — the stop ends the turn either way.
         self.cap_gate.deny_thread(thread_id);
+        // Whatever the turn is blocked on, it ends: an abort lands at its
+        // next await. Right before it, a card the turn raised since Stop is
+        // denied too (its entry leaves the broker, so it never counts as
+        // waiting), and the shared shell is interrupted when the turn waits
+        // there, as the running command's own Stop does.
+        for backstop in stopped {
+            let (shell, approvals, cap_gate) = (Arc::clone(&self.talk_shell), Arc::clone(&self.approvals), Arc::clone(&self.cap_gate));
+            backstop.watch(self.stop_grace, move |thread, in_shell| {
+                approvals.deny_thread(thread);
+                cap_gate.deny_thread(thread);
+                if in_shell {
+                    shell.interrupt(thread);
+                }
+            });
+        }
     }
 
     /// Stop one sub-agent of a running fan-out (`call_id`, its `Agent` call)
@@ -4854,15 +5073,36 @@ impl ChatEngine {
     /// Claim `thread_id` for a turn (`key` = the thread) or a sub-agent
     /// continuation (`<thread>#continue:<call>`): one running turn per
     /// conversation. Checked and registered under one lock, so two sends
-    /// can't both pass; the guard releases the claim.
-    fn begin_turn(&self, thread_id: &str, key: String) -> AppResult<(Arc<AtomicBool>, CancelGuard)> {
+    /// can't both pass; the guard releases the claim, and so can the turn's
+    /// `backstop` when Stop has to end it from outside (#1681).
+    fn begin_backstopped(
+        &self,
+        thread_id: &str,
+        key: String,
+        backstop: &Arc<crate::talk_stop::Backstop>,
+    ) -> AppResult<(Arc<AtomicBool>, CancelGuard)> {
         let mut cancels = self.cancels.lock();
         if running_in(&cancels, thread_id) {
             return Err(AppError::Other(TURN_BUSY.into()));
         }
         let flag = Arc::new(AtomicBool::new(false));
-        cancels.insert(key.clone(), Arc::clone(&flag));
+        cancels.insert(key.clone(), Running { flag: Arc::clone(&flag), backstop: Arc::clone(backstop) });
+        let (registry, k, f) = (Arc::clone(&self.cancels), key.clone(), Arc::clone(&flag));
+        backstop.on_release(move || release_claim(&registry, &k, &f));
         Ok((Arc::clone(&flag), CancelGuard { cancels: Arc::clone(&self.cancels), key, flag }))
+    }
+
+    /// [`Self::begin_backstopped`] with a backstop of its own, for tests.
+    #[cfg(test)]
+    fn begin_turn(&self, thread_id: &str, key: String) -> AppResult<(Arc<AtomicBool>, CancelGuard)> {
+        self.begin_backstopped(thread_id, key, &crate::talk_stop::Backstop::new(thread_id).0)
+    }
+
+    /// Tests: Stop's backstop waits `grace`.
+    #[cfg(test)]
+    fn with_stop_grace(mut self, grace: crate::talk_stop::Grace) -> Self {
+        self.stop_grace = grace;
+        self
     }
 
     /// Refuse when a turn (or a continuation) runs on `thread_id`: it owns
@@ -5069,24 +5309,35 @@ impl ChatEngine {
 
     /// The context guard at a round boundary (`context::budget`): older tool
     /// results stubbed in the request past the soft threshold, said on the
-    /// Player.
+    /// Player. Off the runtime thread, with the stubs it keeps (#1681): a
+    /// large history or a database another task holds makes the turn wait
+    /// at an await, where Stop's backstop can end it.
     #[allow(clippy::too_many_arguments)]
-    fn guard_context(
+    async fn guard_context(
         &self,
         app: &AppHandle,
         request: &ChatRequest,
         guard: &budget::ContextGuard,
-        messages: &mut [LlmMessage],
+        messages: &mut Vec<LlmMessage>,
         fixed_chars: usize,
         rows: &HashMap<String, i64>,
         v2: bool,
-    ) {
-        let Some(stubbed) = guard.before_round(messages, fixed_chars, rows).filter(|s| s.results > 0) else {
-            return;
+    ) -> AppResult<()> {
+        let (guard_now, rows_now, db) = (guard.clone(), rows.clone(), Arc::clone(&self.db));
+        let mut taken = std::mem::take(messages);
+        let worked = tokio::task::spawn_blocking(move || {
+            let stubbed = guard_now.before_round(&mut taken, fixed_chars, &rows_now).filter(|s| s.results > 0);
+            if let Some(stubbed) = stubbed.as_ref().filter(|_| v2) {
+                keep_stubs(&db.lock(), &taken, &stubbed.ids, &rows_now);
+            }
+            (taken, stubbed)
+        })
+        .await;
+        let (back, stubbed) = worked.map_err(|e| AppError::Other(format!("the context guard failed: {e}")))?;
+        *messages = back;
+        let Some(stubbed) = stubbed else {
+            return Ok(());
         };
-        if v2 {
-            keep_stubs(&self.db.lock(), messages, &stubbed.ids, rows);
-        }
         tracing::info!(
             results = stubbed.results,
             before = stubbed.before,
@@ -5095,6 +5346,16 @@ impl ChatEngine {
             "context budget: older tool results stubbed in the request"
         );
         self.emit_turn_notice(app, &request.workspace_id, &request.thread_id, &guard.stub_notice(&stubbed), CONTEXT_NOTICE_SECS);
+        Ok(())
+    }
+
+    /// `f` with the database, on a blocking thread: a turn waiting for the
+    /// lock waits at an await, where Stop's backstop can end it (#1681).
+    async fn off_runtime_db<T: Send + 'static>(&self, f: impl FnOnce(&Db) -> T + Send + 'static) -> AppResult<T> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || f(&db.lock()))
+            .await
+            .map_err(|e| AppError::Other(format!("database task failed: {e}")))
     }
 
     /// Keep what the context guard learned about `model` in `app_meta`.
@@ -5164,15 +5425,21 @@ impl ChatEngine {
     /// the history builder only replays user/assistant/tool rows, so a stopped
     /// marker never re-enters the model's context as something it "said"; and
     /// the frontend renders it as a quiet system note, not a model bubble.
+    /// Written once per turn: a turn Stop's backstop already noted (#1681)
+    /// writes none.
     #[allow(clippy::too_many_arguments)]
     fn finish_stopped(
         &self,
+        backstop: &crate::talk_stop::Backstop,
         app: &AppHandle,
         workspace_id: &str,
         thread_id: &str,
         model: &str,
         usage: &TurnUsage,
     ) -> AppResult<()> {
+        if !backstop.claim_note() {
+            return Ok(());
+        }
         self.finish_with_note(app, workspace_id, thread_id, model, usage, STOPPED_NOTE)
     }
 
@@ -5228,46 +5495,7 @@ impl ChatEngine {
         model: &str,
         usage: &TurnUsage,
     ) -> AppResult<i64> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        let id = {
-            let db = self.db.lock();
-            let id = db.insert_chat_message(
-                workspace_id,
-                thread_id,
-                role,
-                content,
-                Some(model),
-                Some(usage.input as i64),
-                Some(usage.output as i64),
-                usage.shown_cost(),
-            )?;
-            if let Err(e) = db.set_chat_message_usage(
-                id,
-                usage.cache_read as i64,
-                usage.cache_creation as i64,
-                usage.last_context as i64,
-            ) {
-                tracing::warn!(error = %e, "failed to store cache usage on chat row");
-            }
-            id
-        };
-        let _ = app.emit("chat://message-added", &MessageAddedEvent {
-            workspace_id: workspace_id.to_string(),
-            thread_id: thread_id.to_string(),
-            id,
-            role: role.to_string(),
-            content: content.to_string(),
-            model: Some(model.to_string()),
-            input_tokens: Some(usage.input as i64),
-            output_tokens: Some(usage.output as i64),
-            cost_usd: usage.shown_cost(),
-            created_at: now,
-            cache_read_tokens: Some(usage.cache_read as i64),
-            cache_creation_tokens: Some(usage.cache_creation as i64),
-            context_tokens: Some(usage.last_context as i64),
-            error_kind: None,
-        });
-        Ok(id)
+        insert_priced_row(app, &self.db, workspace_id, thread_id, role, content, model, usage)
     }
 
     /// Insert a message into the DB and emit a `chat://message-added` event
@@ -5414,83 +5642,113 @@ impl ChatEngine {
         // flips every `<thread>#continue:<call>` flag too. Refused while
         // anything else runs on the thread.
         let key = format!("{}#continue:{}", run.thread_id, call_id);
-        let (cancel, claim) = self.begin_turn(&run.thread_id, key)?;
-        let _end = TurnEnd { claim: Some(claim), done: Some(done_event(&app, &run.workspace_id, &run.thread_id)) };
+        // Stop always ends it (#1681), as it ends a turn: under its backstop.
+        let (backstop, registration) = crate::talk_stop::Backstop::new(&run.thread_id);
+        backstop.on_done(done_event(&app, &run.workspace_id, &run.thread_id, None));
+        backstop.on_wait(winding_notice(&app, &run.workspace_id, &run.thread_id));
+        let (cancel, claim) = self.begin_backstopped(&run.thread_id, key, &backstop)?;
+        let _end = TurnEnd { claim: Some(claim), backstop: Arc::clone(&backstop) };
+        backstop.on_note(stopped_note_writer(&app, &self.db, &run.workspace_id, &run.thread_id, &run.model));
+        let started = std::time::Instant::now();
+        let continued = async {
+            let _ = app.emit("chat://tool-start", &ToolStartEvent {
+                workspace_id: run.workspace_id.clone(),
+                thread_id: run.thread_id.clone(),
+                call_id: call_id.clone(),
+                tool_name: "Agent".to_string(),
+                tool_input: agent_input_for_display(&spec.call, spec.plan.as_ref()),
+                started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            });
 
-        let _ = app.emit("chat://tool-start", &ToolStartEvent {
-            workspace_id: run.workspace_id.clone(),
-            thread_id: run.thread_id.clone(),
-            call_id: call_id.clone(),
-            tool_name: "Agent".to_string(),
-            tool_input: agent_input_for_display(&spec.call, spec.plan.as_ref()),
-            started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-        });
+            backstop.enter("continuation: MCP discovery");
+            let mcp_tools = discover_thread_mcp_tools(Arc::clone(&self.mcp), &self.db, &spec.workspace_path, &run.thread_id).await;
+            let _ = app.emit(crate::mcp::scope::STATUS_CHANGED_EVENT, ());
+            let turnstiles = mcp_turnstiles(&mcp_tools);
+            let (known_models, tiers) = model_catalog();
+            backstop.enter("continuation: sub-agent run");
+            // After Stop the run winds down on its own; Stop's backstop waits
+            // for it (up to the winding grace) so its row is rewritten.
+            backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));
+            let outcome = run_one_subagent(
+                app.clone(),
+                Arc::clone(&self.db),
+                self.client.clone(),
+                self.approvals(),
+                Arc::clone(&self.mcp),
+                &mcp_tools,
+                turnstiles,
+                &known_models,
+                &tiers,
+                &spec,
+                &cancel,
+                None,
+            )
+            .await;
+            backstop.enter("continuation: saving its report");
+            self.record_subagent_spend(&run.workspace_id, &run.thread_id, &call_id, &outcome);
 
-        let mcp_tools = discover_thread_mcp_tools(Arc::clone(&self.mcp), &self.db, &spec.workspace_path, &run.thread_id).await;
-        let _ = app.emit(crate::mcp::scope::STATUS_CHANGED_EVENT, ());
-        let turnstiles = mcp_turnstiles(&mcp_tools);
-        let (known_models, tiers) = model_catalog();
-        let outcome = run_one_subagent(
-            app.clone(),
-            Arc::clone(&self.db),
-            self.client.clone(),
-            self.approvals(),
-            Arc::clone(&self.mcp),
-            &mcp_tools,
-            turnstiles,
-            &known_models,
-            &tiers,
-            &spec,
-            &cancel,
-            None,
-        )
-        .await;
-        self.record_subagent_spend(&run.workspace_id, &run.thread_id, &call_id, &outcome);
+            let _ = app.emit("chat://tool-end", &ToolEndEvent {
+                workspace_id: run.workspace_id.clone(),
+                thread_id: run.thread_id.clone(),
+                call_id: call_id.clone(),
+                ok: outcome.ok,
+                duration_ms: outcome.duration_ms,
+            });
 
-        let _ = app.emit("chat://tool-end", &ToolEndEvent {
-            workspace_id: run.workspace_id.clone(),
-            thread_id: run.thread_id.clone(),
-            call_id: call_id.clone(),
-            ok: outcome.ok,
-            duration_ms: outcome.duration_ms,
-        });
-
-        // Rewrite the row: the continued report replaces the old one, the
-        // meta carries both runs.
-        let mut record: serde_json::Value = serde_json::from_str(&row.content)
-            .unwrap_or_else(|_| serde_json::json!({ "callId": call_id, "toolName": "Agent" }));
-        restamp_continued(&mut record, &outcome);
-        let content = record.to_string();
-        self.db.lock().update_chat_message_content(message_id, &content)?;
-        let _ = app.emit("chat://message-updated", &MessageUpdatedEvent {
-            workspace_id: run.workspace_id.clone(),
-            thread_id: run.thread_id.clone(),
-            id: message_id,
-            content,
-        });
-        let label = spec.call.description.trim();
-        let note = format!(
-            "Sub-agent “{}” {} {} — its report was updated.",
-            if label.is_empty() { "Agent" } else { label },
-            if instruction.as_deref().is_some_and(|t| !t.trim().is_empty()) { "was answered and given" } else { "was given" },
-            match extra_turns {
-                Some(1) => "1 more turn".to_string(),
-                Some(n) => format!("{n} more turns"),
-                None => "the turns it needed".to_string(),
-            },
-        );
-        self.insert_and_emit_message(
-            &app,
-            &run.workspace_id,
-            &run.thread_id,
-            "stopped",
-            &note,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        Ok(())
+            // Rewrite the row: the continued report replaces the old one, the
+            // meta carries both runs.
+            let mut record: serde_json::Value = serde_json::from_str(&row.content)
+                .unwrap_or_else(|_| serde_json::json!({ "callId": call_id, "toolName": "Agent" }));
+            restamp_continued(&mut record, &outcome);
+            let content = record.to_string();
+            self.db.lock().update_chat_message_content(message_id, &content)?;
+            let _ = app.emit("chat://message-updated", &MessageUpdatedEvent {
+                workspace_id: run.workspace_id.clone(),
+                thread_id: run.thread_id.clone(),
+                id: message_id,
+                content,
+            });
+            let label = spec.call.description.trim();
+            let note = format!(
+                "Sub-agent “{}” {} {} — its report was updated.",
+                if label.is_empty() { "Agent" } else { label },
+                if instruction.as_deref().is_some_and(|t| !t.trim().is_empty()) { "was answered and given" } else { "was given" },
+                match extra_turns {
+                    Some(1) => "1 more turn".to_string(),
+                    Some(n) => format!("{n} more turns"),
+                    None => "the turns it needed".to_string(),
+                },
+            );
+            let noted = self.insert_and_emit_message(
+                &app,
+                &run.workspace_id,
+                &run.thread_id,
+                "stopped",
+                &note,
+                None,
+                None,
+                None,
+                None,
+            );
+            backstop.set_winding(None);
+            noted?;
+            Ok::<(), AppError>(())
+        };
+        match crate::talk_stop::run_under(&backstop, registration, continued).await {
+            Some(result) => result,
+            None => {
+                // Aborted: its report row stays as it was, its card
+                // resolves as failed, and the thread has the stopped note.
+                let _ = app.emit("chat://tool-end", &ToolEndEvent {
+                    workspace_id: run.workspace_id.clone(),
+                    thread_id: run.thread_id.clone(),
+                    call_id: call_id.clone(),
+                    ok: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
+                Ok(())
+            }
+        }
     }
 
     /// Give the thread's Talk shell the workspace's port block (#1219), for
@@ -5786,17 +6044,25 @@ impl ChatEngine {
         app: AppHandle,
         request: ChatRequest,
     ) -> AppResult<()> {
-        let done = done_event(&app, &request.workspace_id, &request.thread_id);
+        // Stop always ends the turn (#1681): its future runs under its
+        // backstop, which aborts it at an await when it doesn't end on its
+        // own after Stop.
+        let (backstop, registration) = crate::talk_stop::Backstop::new(&request.thread_id);
+        backstop.on_done(done_event(&app, &request.workspace_id, &request.thread_id, request.turn_id.as_deref()));
+        backstop.on_wait(winding_notice(&app, &request.workspace_id, &request.thread_id));
         let mut held = TurnHold::default();
-        let result = self.run_agentic_turn(app, request, &mut held).await;
+        // Aborted, it ends as a stop between rounds does.
+        let turn = self.run_agentic_turn(app, request, &mut held, &backstop);
+        let result = crate::talk_stop::run_under(&backstop, registration, turn).await.unwrap_or(Ok(()));
         // Talk checkpoint (#958): record how the turn left the tree, on every
         // exit path, while its cancel registration still marks it running.
         if let Some(after) = held.after.take() {
+            backstop.enter("checkpoint after the turn");
             after.record_off_runtime().await;
         }
         // Then release the thread and send the one `done`, whatever the
         // outcome (an answer, a Stop, a cap, an error).
-        drop(TurnEnd { claim: held.cancel.take(), done: Some(done) });
+        drop(TurnEnd { claim: held.cancel.take(), backstop });
         result
     }
 
@@ -5805,6 +6071,7 @@ impl ChatEngine {
         app: AppHandle,
         request: ChatRequest,
         held: &mut TurnHold,
+        backstop: &Arc<crate::talk_stop::Backstop>,
     ) -> AppResult<()> {
         // The folder the turn's tools work in comes from the database, as the
         // checkpoint commands' does, never from the webview.
@@ -5866,8 +6133,12 @@ impl ChatEngine {
         // or refuse: a turn already runs there. The guard removes it from the
         // registry on every exit path (Drop), once `send_agentic` has also
         // recorded the turn's checkpoint.
-        let (cancel, guard) = self.begin_turn(&request.thread_id, request.thread_id.clone())?;
+        let (cancel, guard) = self.begin_backstopped(&request.thread_id, request.thread_id.clone(), backstop)?;
         held.cancel = Some(guard);
+        // Ended by Stop's backstop, the turn closes with the note a stop
+        // between rounds writes, on its model.
+        backstop.on_note(stopped_note_writer(&app, &self.db, &request.workspace_id, &request.thread_id, &request.model));
+        backstop.enter("setup");
 
         // Persist user message and emit message-added so the frontend learns the
         // DB id. Skipped on regenerate: history already ends with the user turn
@@ -5927,6 +6198,7 @@ impl ChatEngine {
         let can_write = !matches!(sandbox_roots.as_deref(), Some([]));
         let turn_id = history.iter().rev().find(|m| m.role == "user").filter(|_| can_write).map(|m| m.id);
         if let Some(id) = turn_id {
+            backstop.enter("setup: checkpoint before the turn");
             let (ws, thread) = (workspace_path.clone(), request.thread_id.clone());
             let taken = crate::talk_checkpoints::off_runtime(move || {
                 Ok(crate::talk_checkpoints::capture_before(&ws, &thread, id))
@@ -6094,7 +6366,9 @@ impl ChatEngine {
         // didn't discover with `readOnlyHint` asks first (#1147), unless Edit
         // freely lets it run (`talk_guard::McpTools`, #1243).
         // A project's own server that waits for approval asks first (#1245).
+        backstop.enter("setup: project MCP servers");
         self.ask_project_servers(&app, &request.workspace_id, &request.workspace_path, &request.thread_id).await;
+        backstop.enter("setup: MCP discovery");
         let (mcp_read_only, mcp_tools): (std::collections::HashSet<String>, crate::talk_guard::McpTools) = {
             let discovered = discover_thread_mcp_tools(
                 Arc::clone(&self.mcp),
@@ -6162,7 +6436,9 @@ impl ChatEngine {
         // Snapshot files already modified before this turn started. Anything
         // present here was the user's own change — we won't credit it to the
         // agent even if a later iteration touches the same file.
-        let initial_modified = git_status_files(&workspace_path);
+        backstop.enter("setup: git status");
+        let initial_modified = git_status_off_runtime(&workspace_path).await;
+        backstop.enter("setup");
 
         // Track which (file, msg_id) pairs we've already inserted so the
         // git-status fallback doesn't double-up rows the write_file branch
@@ -6201,7 +6477,7 @@ impl ChatEngine {
             // after each tool; a request in flight is abandoned by
             // `director_call` itself.
             if cancel.load(Ordering::Relaxed) {
-                self.finish_stopped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
+                self.finish_stopped(backstop, &app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
                 return Ok(());
             }
 
@@ -6217,8 +6493,12 @@ impl ChatEngine {
             // its tool_result). Bind the verdict to a `let` BEFORE acting so the
             // parking_lot guard drops — `finish_budget_capped` re-locks the db
             // and would otherwise re-entrant-deadlock on edition 2021.
+            // Read off the runtime thread, so a turn waiting for the database
+            // waits at an await, where Stop's backstop can end it (#1681).
             if iteration > 0 && !request.override_budget {
-                let verdict = self.db.lock().check_budget(Some(&request.workspace_id))?;
+                backstop.enter(format!("round {iteration} boundary: budget"));
+                let workspace_id = request.workspace_id.clone();
+                let verdict = self.off_runtime_db(move |db| db.check_budget(Some(&workspace_id))).await??;
                 if should_stop_for_budget(iteration, request.override_budget, &verdict) {
                     self.finish_budget_capped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
                     return Ok(());
@@ -6226,27 +6506,36 @@ impl ChatEngine {
             }
 
             if let Some(wait) = pending_throttle.take() {
+                backstop.enter(format!("round {iteration} boundary: rate-limit pause"));
                 self.emit_turn_notice(&app, &request.workspace_id, &request.thread_id, &throttle_notice(wait), wait);
                 if !interruptible_sleep(wait, &cancel).await {
-                    self.finish_stopped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
+                    self.finish_stopped(backstop, &app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
                     return Ok(());
                 }
             }
 
             // The round boundary: every tool_use has its result.
-            self.guard_context(&app, &request, &context_guard, &mut messages, fixed_chars, &tool_rows, v2);
+            backstop.enter(format!("round {iteration} boundary: context guard"));
+            self.guard_context(&app, &request, &context_guard, &mut messages, fixed_chars, &tool_rows, v2).await?;
             // The thread's permission mode (#1146), read at the boundary so a
             // change applies from the next round. Plan only runs this round's
             // commands, and its sub-agents', under the read-only sandbox.
-            let mode = crate::permissions::effective(
-                crate::permissions::thread_mode(&self.db, &request.thread_id),
-                sandbox_roots.as_deref(),
-            );
+            backstop.enter(format!("round {iteration} boundary: permission mode"));
+            let stored_mode = {
+                let (db, thread_id) = (Arc::clone(&self.db), request.thread_id.clone());
+                // A read that fails is Plan only, as a failed read of the mode is.
+                tokio::task::spawn_blocking(move || crate::permissions::thread_mode(&db, &thread_id))
+                    .await
+                    .unwrap_or(crate::permissions::Mode::Plan)
+            };
+            let mode = crate::permissions::effective(stored_mode, sandbox_roots.as_deref());
             let exec_roots = crate::permissions::exec_roots(mode, sandbox_roots.as_deref());
             // A background process never outlives a stricter posture (#1160).
             let posture = crate::talk_procs::Posture { mode, ships_nothing, sandboxed: sandbox_roots.is_some() };
+            backstop.enter(format!("round {iteration} boundary: background processes"));
             self.enforce_procs(&app, &request.thread_id, posture).await;
 
+            backstop.enter(format!("round {iteration}: provider request"));
             let response = loop {
                 let llm_req = director_request(&request, &system_prompt, &messages, &tools);
                 context_guard.sent(fixed_chars, &messages);
@@ -6268,7 +6557,7 @@ impl ChatEngine {
                     // a stop between rounds. Every earlier round's rows are
                     // already persisted; the abandoned request left none.
                     Completion::Cancelled => {
-                        self.finish_stopped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
+                        self.finish_stopped(backstop, &app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
                         return Ok(());
                     }
                     Completion::Failed { error, retries } => {
@@ -6295,8 +6584,10 @@ impl ChatEngine {
             }
 
             usage.add(&request.model, &response);
+            backstop.set_usage(usage);
             self.record_usage(&request.workspace_id, &request.thread_id, &request.model, &response);
             pending_throttle = compute_throttle(&response);
+            backstop.enter(format!("round {iteration}: saving the reply"));
 
             // A switch during the turn applies from this round, and leaves a
             // quiet note naming the mode now in force (#1231), before the
@@ -6333,6 +6624,7 @@ impl ChatEngine {
                     done: false,
                     input_tokens: None,
                     output_tokens: None,
+                    turn_id: None,
                 });
             }
 
@@ -6583,6 +6875,11 @@ impl ChatEngine {
                     for spec in specs.iter_mut() {
                         spec.spend_limit = share;
                     }
+                    backstop.enter(format!("round {iteration}: sub-agents ({})", specs.len()));
+                    // After Stop the fan-out winds down on its own; Stop's
+                    // backstop waits for it (up to the winding grace) so each
+                    // finished report's row is written below (#1148, #1681).
+                    backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));
                     let done = run_subagents(
                         app.clone(),
                         Arc::clone(&self.db),
@@ -6620,6 +6917,7 @@ impl ChatEngine {
                     continue;
                 }
                 tracing::info!(tool = %u.name, "executing tool");
+                backstop.enter(format!("round {iteration}: tool {}", u.name));
 
                 // Build the display-safe input ONCE, up front: strip large
                 // write_file bodies (already destined for disk) so neither the
@@ -6899,14 +7197,15 @@ impl ChatEngine {
                     was_denied = true;
                     (refusal, false)
                 } else if crate::mcp::is_mcp_tool(&u.name) {
-                    // Bounded, and a timeout STOPS the server so the call can
-                    // never complete later in the background.
-                    match crate::mcp::call_bounded(
+                    // Bounded, and a timeout or Stop STOPS the server so the
+                    // call can never complete later in the background (#1681).
+                    match crate::mcp::call_bounded_until(
                         Arc::clone(&self.mcp),
-                        workspace_path.clone(),
+                        crate::mcp::CallConfigs::Worktree(workspace_path.clone()),
                         u.name.clone(),
                         u.input.clone(),
                         crate::mcp::CALL_TIMEOUT,
+                        Some(&cancel),
                     )
                     .await
                     {
@@ -6914,7 +7213,10 @@ impl ChatEngine {
                             mcp_original = out.original;
                             (out.text, true)
                         }
-                        Err(e) => (e, false),
+                        Err(e) => {
+                            interrupted = cancel.load(Ordering::Relaxed);
+                            (e, false)
+                        }
                     }
                 } else if u.name == "run_command" && crate::talk_procs::keeps_running(&u.input) {
                     // A command that keeps running (#1160): its own terminal in
@@ -6953,6 +7255,12 @@ impl ChatEngine {
                         shell.run_agent(&tid, &wp, &command, std::time::Duration::from_secs(timeout))
                     });
                     tokio::pin!(jh);
+                    // A turn Stop's backstop aborts here interrupts the shell
+                    // too (#1681), so the shell isn't left running it. After
+                    // Stop it waits for the command to exit after Ctrl-C, up
+                    // to the winding grace, so its row lands as stopped.
+                    backstop.set_in_shell(true);
+                    backstop.set_winding(Some(crate::talk_stop::Winding::Command));
                     let join_result = loop {
                         tokio::select! {
                             r = &mut jh => break r,
@@ -6964,6 +7272,7 @@ impl ChatEngine {
                             }
                         }
                     };
+                    backstop.set_in_shell(false);
                     match join_result {
                         Ok(Ok(crate::talk_shell::RunOutcome::Done(r))) => {
                             // Record where it ran (absolute) so the card shows the
@@ -7079,6 +7388,7 @@ impl ChatEngine {
                 let (result, command_full) = cut_command_output(&u.name, result, failed);
 
                 // ── Live card: announce completion (timing + status) ──
+                backstop.enter(format!("round {iteration}: saving tool {}", u.name));
                 let _ = app.emit("chat://tool-end", &ToolEndEvent {
                     workspace_id: request.workspace_id.clone(),
                     thread_id: request.thread_id.clone(),
@@ -7233,7 +7543,13 @@ impl ChatEngine {
                 // so does one whose arguments weren't valid JSON.
                 let is_error = u.input_error.is_some() || crate::context::transcript::tool_row_is_error(&tool_record);
                 tool_results.push(LlmToolResult { tool_use_id: u.id.clone(), content, is_error });
+                // A command that wound down after Stop has its row saved.
+                if !is_agent {
+                    backstop.set_winding(None);
+                }
             }
+            // Every finished sub-agent's row is saved.
+            backstop.set_winding(None);
 
             // ── Catch-all file-edit attribution ───────────────────
             // Some tools (most commonly `run_command` with sed/awk/redirects)
@@ -7243,7 +7559,8 @@ impl ChatEngine {
             // assistant_msg_id, so the Review canvas can always show the
             // agent message that produced the change.
             if assistant_msg_id >= 0 {
-                let current_modified = git_status_files(&workspace_path);
+                backstop.enter(format!("round {iteration} end: file attribution"));
+                let current_modified = git_status_off_runtime(&workspace_path).await;
                 for path in &current_modified {
                     // Skip files the user had already modified before this
                     // turn started — those are not agent-attributable unless
@@ -7300,15 +7617,17 @@ impl ChatEngine {
         // got to write its closing summary; a possibly-incomplete but real
         // answer beats an empty failure. (Mirrors `orchestrator::agentic`.)
         if cancel.load(Ordering::Relaxed) {
-            self.finish_stopped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
+            self.finish_stopped(backstop, &app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
             return Ok(());
         }
-        self.guard_context(&app, &request, &context_guard, &mut messages, fixed_chars, &tool_rows, v2);
+        backstop.enter("forced close: context guard");
+        self.guard_context(&app, &request, &context_guard, &mut messages, fixed_chars, &tool_rows, v2).await?;
         let close_req = forced_close_request(&request, &system_prompt, &mut messages, &tools);
+        backstop.enter("forced close: provider request");
         if let Some(wait) = pending_throttle.take() {
             self.emit_turn_notice(&app, &request.workspace_id, &request.thread_id, &throttle_notice(wait), wait);
             if !interruptible_sleep(wait, &cancel).await {
-                self.finish_stopped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
+                self.finish_stopped(backstop, &app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
                 return Ok(());
             }
         }
@@ -7337,6 +7656,7 @@ impl ChatEngine {
         {
             Completion::Done(response) => {
                 usage.add(&request.model, &response);
+                backstop.set_usage(usage);
                 self.record_usage(&request.workspace_id, &request.thread_id, &request.model, &response);
                 let final_text = response.text.trim().to_string();
                 if !final_text.is_empty() {
@@ -7347,6 +7667,7 @@ impl ChatEngine {
                         done: false,
                         input_tokens: None,
                         output_tokens: None,
+                        turn_id: None,
                     });
                     self.insert_and_emit_priced(
                         &app,
@@ -7376,7 +7697,7 @@ impl ChatEngine {
                 tracing::warn!("forced close returned no text; surfacing the cap as an error");
             }
             Completion::Cancelled => {
-                self.finish_stopped(&app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
+                self.finish_stopped(backstop, &app, &request.workspace_id, &request.thread_id, &request.model, &usage)?;
                 return Ok(());
             }
             Completion::Failed { error, .. } => {
@@ -7434,6 +7755,14 @@ fn git_status_files(workspace_path: &std::path::Path) -> std::collections::HashS
         files.insert(path.trim().to_string());
     }
     files
+}
+
+/// [`git_status_files`] on a blocking thread: `git status` on a large tree,
+/// or one waiting on a lock, never holds the runtime, and a turn waiting on
+/// it waits at an await, where Stop's backstop can end it (#1681).
+async fn git_status_off_runtime(workspace_path: &std::path::Path) -> std::collections::HashSet<String> {
+    let path = workspace_path.to_path_buf();
+    tokio::task::spawn_blocking(move || git_status_files(&path)).await.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -10433,7 +10762,8 @@ mod tests {
         let engine = ChatEngine::new(Arc::clone(&db), None);
         let flag = |key: &str| {
             let f = Arc::new(AtomicBool::new(false));
-            engine.cancels.lock().insert(key.to_string(), Arc::clone(&f));
+            let backstop = crate::talk_stop::Backstop::new(key).0;
+            engine.cancels.lock().insert(key.to_string(), Running { flag: Arc::clone(&f), backstop });
             f
         };
         let turn = flag("t1");
@@ -10486,25 +10816,506 @@ mod tests {
         let engine = ChatEngine::new(Arc::new(Mutex::new(Db::open(tmp.path()).unwrap())), None);
         // What a reload asking `list_running_threads` would read at each `done`.
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let done = |thread: &'static str| -> Box<dyn FnOnce() + Send> {
+        let backstop = |thread: &'static str| {
+            let (b, _) = crate::talk_stop::Backstop::new(thread);
             let (cancels, seen) = (Arc::clone(&engine.cancels), Arc::clone(&seen));
-            Box::new(move || seen.lock().push((thread, running_in(&cancels.lock(), thread))))
+            b.on_done(move || seen.lock().push((thread, running_in(&cancels.lock(), thread))));
+            b
         };
 
         // A turn that began, whatever its outcome (`send_agentic` ends every
         // one this way): one `done`, and the thread is already free by then,
         // so a reload in between can't list a turn that is over.
-        let (_flag, claim) = engine.begin_turn("t1", "t1".into()).unwrap();
-        drop(TurnEnd { claim: Some(claim), done: Some(done("t1")) });
+        let first = backstop("t1");
+        let (_flag, claim) = engine.begin_backstopped("t1", "t1".into(), &first).unwrap();
+        drop(TurnEnd { claim: Some(claim), backstop: Arc::clone(&first) });
         assert_eq!(*seen.lock(), [("t1", false)]);
+        // Once: Stop's backstop ending it again sends nothing more.
+        assert!(!first.finish());
+        assert_eq!(seen.lock().len(), 1);
 
         // A send refused because a turn runs there sends no `done`: the
         // running turn stays running in every view.
         let (_flag, _running) = engine.begin_turn("t2", "t2".into()).unwrap();
-        let refused = engine.begin_turn("t2", "t2".into()).ok().map(|(_, claim)| claim);
-        drop(TurnEnd { claim: refused, done: Some(done("t2")) });
+        let second = backstop("t2");
+        let refused = engine.begin_backstopped("t2", "t2".into(), &second).ok().map(|(_, claim)| claim);
+        drop(TurnEnd { claim: refused, backstop: second });
         assert_eq!(seen.lock().len(), 1, "no done for a refused send");
         assert!(engine.is_running("t2"));
+    }
+
+    /// A Talk turn framed as `send_agentic` frames it (no `AppHandle` can be
+    /// built in a test): the engine's claim on `thread`, `body` run under the
+    /// turn's backstop, `TurnEnd` last. Each `done` is counted, and the
+    /// stopped note is the row `finish_stopped` writes.
+    fn framed_turn<Fut>(
+        engine: &Arc<ChatEngine>,
+        db: &Arc<Mutex<Db>>,
+        thread: &str,
+        dones: &Arc<std::sync::atomic::AtomicUsize>,
+        body: impl FnOnce(Arc<AtomicBool>, Arc<crate::talk_stop::Backstop>) -> Fut,
+    ) -> tokio::task::JoinHandle<AppResult<()>>
+    where
+        Fut: std::future::Future<Output = AppResult<()>> + Send + 'static,
+    {
+        let (backstop, registration) = crate::talk_stop::Backstop::new(thread);
+        let counted = Arc::clone(dones);
+        backstop.on_done(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let (cancel, claim) = engine.begin_backstopped(thread, thread.to_string(), &backstop).unwrap();
+        let (notes, t) = (Arc::clone(db), thread.to_string());
+        backstop.on_note(move |_| {
+            notes.lock().insert_chat_message("ws", &t, "stopped", STOPPED_NOTE, None, None, None, None).unwrap();
+        });
+        let turn = body(cancel, Arc::clone(&backstop));
+        tokio::spawn(async move {
+            let _end = TurnEnd { claim: Some(claim), backstop: Arc::clone(&backstop) };
+            crate::talk_stop::run_under(&backstop, registration, turn).await.unwrap_or(Ok(()))
+        })
+    }
+
+    /// A conversation whose earlier round is saved: its ask, the round's
+    /// tool call and its result.
+    fn thread_with_a_round(db: &Arc<Mutex<Db>>) -> String {
+        let d = db.lock();
+        d.insert_project("p", "P", "/tmp/p").unwrap();
+        d.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let t = d.create_chat_thread("ws", "T").unwrap();
+        d.insert_chat_message("ws", &t.id, "user", "check the activity", None, None, None, None).unwrap();
+        d.insert_chat_message("ws", &t.id, "assistant_tool_use", "[tool_calls: []]", Some("m"), None, None, None).unwrap();
+        d.insert_chat_message("ws", &t.id, "tool", r#"{"callId":"c1","toolName":"read_file","result":"ok"}"#, None, None, None, None).unwrap();
+        t.id
+    }
+
+    fn roles(db: &Arc<Mutex<Db>>, thread: &str) -> Vec<String> {
+        db.lock().list_chat_messages(thread).unwrap().into_iter().map(|m| m.role).collect()
+    }
+
+    fn wait_until(what: &str, within: std::time::Duration, f: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !f() {
+            assert!(started.elapsed() < within, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Another task holds the database until the returned flag is lowered.
+    fn hold_the_database(db: &Arc<Mutex<Db>>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let (hold, held) = (Arc::clone(db), Arc::new(AtomicBool::new(true)));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let keep = Arc::clone(&held);
+        let holder = std::thread::spawn(move || {
+            let _guard = hold.lock();
+            locked_tx.send(()).unwrap();
+            while keep.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        locked_rx.recv().unwrap();
+        (held, holder)
+    }
+
+    const QUICK_STOP: crate::talk_stop::Grace = crate::talk_stop::Grace {
+        stop: std::time::Duration::from_millis(300),
+        abort: std::time::Duration::from_millis(300),
+        winding: std::time::Duration::from_secs(10),
+    };
+
+    /// The owner's case (#1681): Stop while the turn waits on an MCP server
+    /// that never answers. Talk's call looks at the flag, so the turn ends
+    /// at once, long before the grace, and its server is stopped.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_a_hung_mcp_call_ends_the_turn_at_once() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None));
+        let thread = thread_with_a_round(&db);
+        let (dir, log) = crate::mcp::hanging_worktree();
+        let registry = Arc::new(crate::mcp::McpRegistry::trusting_projects());
+        let _reset = crate::mcp::ResetOnDrop(Arc::clone(&registry), "hang");
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reg, wt, notes, t) = (Arc::clone(&registry), dir.path().to_path_buf(), Arc::clone(&db), thread.clone());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, backstop| async move {
+            // As the director's MCP branch calls it, then ends as the loop
+            // does once the flag is up.
+            let ran = crate::mcp::call_bounded_until(
+                reg,
+                crate::mcp::CallConfigs::Worktree(wt),
+                "mcp__hang__slow".into(),
+                serde_json::json!({}),
+                crate::mcp::CALL_TIMEOUT,
+                Some(&cancel),
+            )
+            .await;
+            let err = ran.expect_err("the call never answers");
+            assert!(err.contains("the change may exist — check before retrying"), "{err}");
+            if cancel.load(Ordering::Relaxed) && backstop.claim_note() {
+                notes.lock().insert_chat_message("ws", &t, "stopped", STOPPED_NOTE, None, None, None, None).unwrap();
+            }
+            Ok(())
+        });
+        let l = log.clone();
+        tokio::task::spawn_blocking(move || crate::mcp::wait_for(&l, "call", 1)).await.unwrap();
+
+        let stopped = std::time::Instant::now();
+        engine.cancel(&thread);
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap().unwrap();
+        assert!(stopped.elapsed() < crate::talk_stop::Grace::default().stop, "{:?}", stopped.elapsed());
+        assert_eq!(dones.load(Ordering::SeqCst), 1, "one done");
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"], "the earlier round stays");
+        // The server was stopped: the next use starts a fresh one.
+        let (reg, wt) = (Arc::clone(&registry), dir.path().to_path_buf());
+        assert_eq!(tokio::task::spawn_blocking(move || reg.list_tools(&wt).len()).await.unwrap(), 1);
+        assert_eq!(crate::mcp::log_lines(&log, "start"), 2);
+        // And the conversation takes the next message.
+        assert!(!engine.is_running(&thread));
+        assert!(engine.begin_turn(&thread, thread.clone()).is_ok());
+    }
+
+    /// Stop while the turn waits on something that doesn't look at the flag
+    /// (an MCP call made without it stands in for any such wait): the
+    /// backstop aborts the turn at that await after the grace. It ends with
+    /// one `done` and one stopped note, the earlier round stays, the call's
+    /// server is stopped, and a new turn can start.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_a_wait_nothing_looks_at_aborts_the_turn_after_the_grace() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(QUICK_STOP));
+        let thread = thread_with_a_round(&db);
+        let (dir, log) = crate::mcp::hanging_worktree();
+        let registry = Arc::new(crate::mcp::McpRegistry::trusting_projects());
+        let _reset = crate::mcp::ResetOnDrop(Arc::clone(&registry), "hang");
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reg, wt) = (Arc::clone(&registry), dir.path().to_path_buf());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |_cancel, backstop| async move {
+            backstop.enter("round 1: tool mcp__hang__slow");
+            let _ = crate::mcp::call_bounded_until(
+                reg,
+                crate::mcp::CallConfigs::Worktree(wt),
+                "mcp__hang__slow".into(),
+                serde_json::json!({}),
+                crate::mcp::CALL_TIMEOUT,
+                None,
+            )
+            .await;
+            Err(AppError::Other("the turn was meant to be aborted while it waited".into()))
+        });
+        let l = log.clone();
+        tokio::task::spawn_blocking(move || crate::mcp::wait_for(&l, "call", 1)).await.unwrap();
+
+        let stopped = std::time::Instant::now();
+        engine.cancel(&thread);
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn is aborted").unwrap().unwrap();
+        let took = stopped.elapsed();
+        assert!(took >= QUICK_STOP.stop && took < QUICK_STOP.stop + std::time::Duration::from_secs(3), "{took:?}");
+        assert_eq!(dones.load(Ordering::SeqCst), 1, "one done");
+        assert!(!engine.is_running(&thread), "the conversation is free");
+        let (rows, t) = (Arc::clone(&db), thread.clone());
+        tokio::task::spawn_blocking(move || {
+            wait_until("the stopped note", std::time::Duration::from_secs(5), || roles(&rows, &t).len() == 4)
+        })
+        .await
+        .unwrap();
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"]);
+        // The abandoned call's server was stopped: a later use starts anew.
+        let (reg, wt, l) = (Arc::clone(&registry), dir.path().to_path_buf(), log.clone());
+        tokio::task::spawn_blocking(move || {
+            wait_until("a fresh server", std::time::Duration::from_secs(5), || {
+                reg.list_tools(&wt);
+                crate::mcp::log_lines(&l, "start") == 2
+            })
+        })
+        .await
+        .unwrap();
+        assert!(engine.begin_turn(&thread, thread.clone()).is_ok(), "a new message can start");
+    }
+
+    /// Stop while the round boundary waits for the database another task
+    /// holds (the budget check reads it off the runtime, at an await): the
+    /// turn ends after the grace with the lock still held, and its note
+    /// lands once the lock is let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_a_blocked_round_boundary_ends_the_turn() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(QUICK_STOP));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (held, holder) = hold_the_database(&db);
+        let e = Arc::clone(&engine);
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |_cancel, backstop| async move {
+            backstop.enter("round 2 boundary: budget");
+            let _ = e.off_runtime_db(|db| db.check_budget(Some("ws"))).await;
+            Err(AppError::Other("the turn was meant to be aborted while it waited".into()))
+        });
+
+        let stopped = std::time::Instant::now();
+        engine.cancel(&thread);
+        turn.await.unwrap().unwrap();
+        assert!(stopped.elapsed() < QUICK_STOP.stop + std::time::Duration::from_secs(3));
+        // Ended while the database is still held: the composer unlocks and
+        // the next message can start.
+        assert!(held.load(Ordering::Relaxed));
+        assert_eq!(dones.load(Ordering::SeqCst), 1);
+        assert!(!engine.is_running(&thread));
+        assert!(engine.begin_turn(&thread, thread.clone()).is_ok());
+
+        held.store(false, Ordering::Relaxed);
+        holder.join().unwrap();
+        let (rows, t) = (Arc::clone(&db), thread.clone());
+        tokio::task::spawn_blocking(move || {
+            wait_until("the stopped note", std::time::Duration::from_secs(5), || roles(&rows, &t).len() == 4)
+        })
+        .await
+        .unwrap();
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"], "every earlier row stays, one note");
+    }
+
+    /// Stop while the turn is blocked outside any await (here a database
+    /// lock taken on the runtime thread, as the round boundary used to): no
+    /// abort can land, so the backstop ends the turn from outside. One
+    /// `done`, the thread free, one note; when the turn comes back it adds
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_ends_a_turn_blocked_outside_an_await_from_outside() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(QUICK_STOP));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (held, holder) = hold_the_database(&db);
+        let (blocked, notes, t) = (Arc::clone(&db), Arc::clone(&db), thread.clone());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, backstop| async move {
+            backstop.enter("round 2 boundary: budget");
+            let verdict = blocked.lock().check_budget(Some("ws"));
+            drop(verdict);
+            tokio::task::yield_now().await;
+            // Never reached once aborted; if it were, it would end as the
+            // loop does, and find the note already written.
+            if cancel.load(Ordering::Relaxed) && backstop.claim_note() {
+                notes.lock().insert_chat_message("ws", &t, "stopped", STOPPED_NOTE, None, None, None, None).unwrap();
+            }
+            Ok(())
+        });
+
+        engine.cancel(&thread);
+        let (d, e, t) = (Arc::clone(&dones), Arc::clone(&engine), thread.clone());
+        tokio::task::spawn_blocking(move || {
+            wait_until("the turn ends from outside", std::time::Duration::from_secs(5), || {
+                d.load(Ordering::SeqCst) == 1 && !e.is_running(&t)
+            })
+        })
+        .await
+        .unwrap();
+        assert!(held.load(Ordering::Relaxed), "ended while the lock is still held");
+        assert!(!turn.is_finished(), "the turn itself is still blocked");
+        assert!(engine.begin_turn(&thread, thread.clone()).is_ok(), "a new message can start");
+
+        held.store(false, Ordering::Relaxed);
+        holder.join().unwrap();
+        turn.await.unwrap().unwrap();
+        let (rows, t) = (Arc::clone(&db), thread.clone());
+        tokio::task::spawn_blocking(move || {
+            wait_until("the stopped note", std::time::Duration::from_secs(5), || roles(&rows, &t).len() == 4)
+        })
+        .await
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"], "one note");
+        assert_eq!(dones.load(Ordering::SeqCst), 1, "no second done when the turn comes back");
+    }
+
+    /// A clean stop keeps what it finishes (#1681): a command in the shared
+    /// shell that takes 5 s to exit after Ctrl-C is waited for (the director
+    /// marks it winding, as below), so its row lands as stopped, as before
+    /// the backstop, and nothing is aborted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_exiting_slowly_after_stop_still_gets_its_row() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (rows, t) = (Arc::clone(&db), thread.clone());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, backstop| async move {
+            backstop.enter("round 2: tool run_command");
+            backstop.set_in_shell(true);
+            backstop.set_winding(Some(crate::talk_stop::Winding::Command));
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Ctrl-C landed; the command's handler takes 5 s to exit.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            backstop.set_in_shell(false);
+            let row = r#"{"callId":"c2","toolName":"run_command","result":"interrupted","reason":"stopped"}"#;
+            rows.lock().insert_chat_message("ws", &t, "tool", row, None, None, None, None).unwrap();
+            backstop.set_winding(None);
+            // The loop's next check ends the turn.
+            if cancel.load(Ordering::Relaxed) && backstop.claim_note() {
+                rows.lock().insert_chat_message("ws", &t, "stopped", STOPPED_NOTE, None, None, None, None).unwrap();
+            }
+            Ok(())
+        });
+
+        let stopped = std::time::Instant::now();
+        engine.cancel(&thread);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), turn).await.expect("the turn ends").unwrap();
+        assert!(ended.is_ok(), "not aborted: {ended:?}");
+        assert!(stopped.elapsed() >= std::time::Duration::from_secs(5));
+        assert_eq!(dones.load(Ordering::SeqCst), 1);
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "tool", "stopped"], "the command's row, then one note");
+    }
+
+    /// The same for a fan-out stopping: sub-agents that take 5 s to wind
+    /// down after Stop keep their finished reports' rows (#1148).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fan_out_winding_down_after_stop_keeps_its_reports() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (rows, t) = (Arc::clone(&db), thread.clone());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, backstop| async move {
+            backstop.enter("round 2: sub-agents (2)");
+            backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            for call in ["a1", "a2"] {
+                let row = format!(r#"{{"callId":"{call}","toolName":"Agent","result":"what it found"}}"#);
+                rows.lock().insert_chat_message("ws", &t, "tool", &row, None, None, None, None).unwrap();
+            }
+            backstop.set_winding(None);
+            if cancel.load(Ordering::Relaxed) && backstop.claim_note() {
+                rows.lock().insert_chat_message("ws", &t, "stopped", STOPPED_NOTE, None, None, None, None).unwrap();
+            }
+            Ok(())
+        });
+
+        engine.cancel(&thread);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), turn).await.expect("the turn ends").unwrap();
+        assert!(ended.is_ok(), "not aborted: {ended:?}");
+        assert_eq!(dones.load(Ordering::SeqCst), 1);
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "tool", "tool", "stopped"]);
+    }
+
+    /// Where the director marks those stretches: a command in the shared
+    /// shell from before its wait until its row is saved, and a fan-out
+    /// until its reports' rows are. An `AppHandle` can't be built in a
+    /// test, so this reads the loop's source.
+    #[test]
+    fn the_director_marks_what_winds_down_after_stop() {
+        let engine = include_str!("chat_engine.rs");
+        let turn = engine.find("async fn run_agentic_turn(").unwrap();
+        let body = &engine[turn..turn + engine[turn..].find("\nfn git_status_files").unwrap()];
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("the director's loop no longer has: {s}"));
+        let command = at("backstop.set_winding(Some(crate::talk_stop::Winding::Command));");
+        assert!(command < at("let join_result = loop {"), "marked before the command's wait");
+        let fan_out = at("backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));");
+        assert!(fan_out < at("let done = run_subagents("), "marked before the fan-out");
+        let saved = at("tool_results.push(LlmToolResult { tool_use_id: u.id.clone(), content, is_error });");
+        let cleared = body[saved..].find("backstop.set_winding(None);").map(|i| i + saved).expect("cleared once the row is saved");
+        assert!(cleared < at("// ── Catch-all file-edit attribution"), "cleared before the round's next await");
+    }
+
+    /// A Stop of the director's turn writes its stopped note once: every
+    /// stop ending goes through `finish_stopped`, which claims the note
+    /// against Stop's backstop before writing it. An `AppHandle` can't be
+    /// built in a test, so this reads the source.
+    #[test]
+    fn the_directors_stopped_note_is_written_once() {
+        let engine = include_str!("chat_engine.rs");
+        let at = engine.find("    fn finish_stopped(").unwrap();
+        let body = &engine[at..at + engine[at..].find("\n    }\n").unwrap()];
+        let claim = body.find("if !backstop.claim_note() {").expect("finish_stopped claims the note");
+        assert!(claim < body.find("self.finish_with_note(").unwrap(), "{body}");
+        let turn = engine.find("async fn run_agentic_turn(").unwrap();
+        let loop_body = &engine[turn..turn + engine[turn..].find("\nfn git_status_files").unwrap()];
+        assert!(!loop_body.contains("STOPPED_NOTE"), "the turn writes the note only through finish_stopped");
+        let stops = loop_body.matches("self.finish_stopped(").count();
+        assert!(stops >= 6, "{stops}");
+        assert_eq!(stops, loop_body.matches("self.finish_stopped(backstop, ").count(), "each with the turn's backstop");
+        // The aborted turn's note is claimed the same way.
+        let stop = include_str!("talk_stop.rs");
+        let write = &stop[stop.find("pub fn write_note(").unwrap()..];
+        assert!(write[..write.find("\n    }\n").unwrap()].contains("if !self.claim_note() {"));
+    }
+
+    /// A card raised after Stop (a check Stop cut short) doesn't outlive its
+    /// turn (#1681): the watch denies it right before the abort, and a card
+    /// whose wait is dropped leaves the broker and is announced resolved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_card_raised_after_stop_never_outlives_its_turn() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(QUICK_STOP));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (e, t, r) = (Arc::clone(&engine), thread.clone(), Arc::clone(&resolved));
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, _backstop| async move {
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Raised after Stop's own denial: nothing has answered it yet.
+            let (rx, parked) = e.approvals.park_card(approval_request("ws", &t, "late", "git push -f"), 1, move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            });
+            let _ = rx.await;
+            parked.answered();
+            // Only reached if the denial lands before the abort: the loop
+            // would end the turn here.
+            Ok(())
+        });
+        engine.cancel(&thread);
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap().unwrap();
+        assert!(engine.approvals.waiting().is_empty(), "no card left waiting");
+        assert!(engine.approvals.pending_for_thread(&thread).is_empty());
+        assert_eq!(resolved.load(Ordering::SeqCst), 1, "announced resolved once");
+        assert_eq!(dones.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_parked_card_leaves_the_broker_however_its_wait_ends() {
+        let broker = ApprovalBroker::default();
+        let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = || {
+            let r = Arc::clone(&resolved);
+            move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // Dropped mid-wait (its turn aborted): gone, and resolved once.
+        let (rx, parked) = broker.park_card(approval_request("w1", "t1", "c1", "git push -f"), 1, counted());
+        let mut wait = Box::pin(async move {
+            let d = rx.await.unwrap_or(ApprovalDecision::Deny);
+            parked.answered();
+            d
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut wait).await.is_err(), "it waits");
+        assert_eq!(broker.waiting().len(), 1);
+        drop(wait);
+        assert!(broker.waiting().is_empty());
+        assert_eq!(resolved.load(Ordering::SeqCst), 1);
+        // Answered: resolved once, and nothing more as its wait ends.
+        let (rx, parked) = broker.park_card(approval_request("w1", "t1", "c2", "git push -f"), 2, counted());
+        broker.respond("c2", ApprovalDecision::Approve);
+        assert_eq!(rx.await.ok(), Some(ApprovalDecision::Approve));
+        parked.answered();
+        assert!(broker.waiting().is_empty());
+        assert_eq!(resolved.load(Ordering::SeqCst), 2);
+        // `ask` waits through it.
+        let src = include_str!("chat_engine.rs");
+        let at = src.find("    async fn ask(").unwrap();
+        let body = &src[at..at + src[at..].find("\n    }\n").unwrap()];
+        assert!(body.contains("self.park_card(") && body.contains("parked.answered();"), "{body}");
+        assert!(!body.contains("self.park("), "{body}");
     }
 
     #[test]

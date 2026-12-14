@@ -62,6 +62,7 @@ pub mod talk_guard;
 pub mod permissions;
 pub mod talk_procs;
 pub mod talk_shell;
+pub mod talk_stop;
 pub mod workspace;
 pub mod workspace_ports;
 pub mod workspace_setup;
