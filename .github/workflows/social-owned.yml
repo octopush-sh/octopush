@@ -206,6 +206,16 @@ jobs:
             *) echo "::error title=check::owned.mjs check failed (exit $rc)"; exit 1 ;;
           esac
 
+      # Main's own MP4s from job `record`, before the context, so the agent is
+      # offered only clips that recorded. The agent can't write to RUNNER_TEMP.
+      - name: The clips
+        if: steps.check.outputs.go == '1'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: owned-clips
+          path: ${{ runner.temp }}/owned-media
+
       - name: Context and brief
         if: steps.check.outputs.go == '1' && env.MODE == 'agent'
         env:
@@ -213,6 +223,7 @@ jobs:
           OCTOPUSH_WEB_TOKEN: ${{ steps.read-token.outputs.token }}
           OCTOPUSH_APP_BOT_LOGIN: ${{ steps.read-token.outputs.app-slug && format('{0}[bot]', steps.read-token.outputs.app-slug) || '' }}
           TAG: ${{ steps.tag.outputs.tag }}
+          OWNED_MEDIA_DIR: ${{ runner.temp }}/owned-media
         run: |
           set -euo pipefail
           { cat scripts/routines/briefs/social-owned.md; echo; node scripts/routines/owned.mjs context "$KIND" $TAG; } > "$RUNNER_TEMP/prompt.md"
@@ -245,15 +256,6 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: node "$RUNNER_TEMP/snapshot/scripts/routines/agent.mjs" social "$RUNNER_TEMP/prompt.md"
-
-      # After the agent has exited; only main's own MP4s from job `record`.
-      - name: The clips
-        if: steps.check.outputs.go == '1'
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: owned-clips
-          path: ${{ runner.temp }}/owned-media
 
       - name: Web token (file the issue)
         id: post-token

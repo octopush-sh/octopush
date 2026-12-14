@@ -1,7 +1,9 @@
 // node --test scripts/routines/owned.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { makeGh } from "./gh.mjs";
 import { MARKETING_FILES } from "./social.mjs";
 import {
@@ -379,6 +381,35 @@ test("media: the agent's context lists the catalog, and a release's own changes"
   assert.match(ctx, /`shot:review`/);
   assert.match(ctx, /`change:open-what-a-workspace-serves`/);
   assert.doesNotMatch(mediaContext("weekly").join("\n"), /`change:/);
+});
+
+test("media: with this run's clips dir, the agent is offered only the clips that recorded", () => {
+  const dir = mkdtempSync(join(tmpdir(), "owned-clips-"));
+  try {
+    const none = mediaContext("release", "v0.4.195", { clipsDir: dir }).join("\n");
+    assert.doesNotMatch(none, /`clip:/);
+    assert.match(none, /No clip recorded this run/);
+    assert.match(none, /`shot:review`/);
+    assert.match(none, /`none`: text only/);
+    assert.match(none, /own clips \(`change:<slug>`\).*: none\./);
+    writeFileSync(join(dir, "four-panes.mp4"), "x");
+    writeFileSync(join(dir, "change-open-what-a-workspace-serves.mp4"), "x");
+    writeFileSync(join(dir, "run-grids.webm"), "x");
+    const some = mediaContext("release", "v0.4.195", { clipsDir: dir }).join("\n");
+    assert.deepEqual(some.match(/`clip:[^`]+`/g), ["`clip:four-panes`"]);
+    assert.deepEqual(some.match(/`change:[a-z0-9-]+`/g), ["`change:open-what-a-workspace-serves`"]);
+    assert.doesNotMatch(some, /No clip recorded/);
+    assert.equal(mediaContext("weekly", null, { clipsDir: join(dir, "missing") }).join("\n").includes("`clip:"), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("media: every seed post names media the catalog still has", () => {
+  const catalog = loadCatalog();
+  for (const post of postsOf(readFileSync(SEED_FILE, "utf8"))) {
+    const m = String(post.media ?? "none");
+    if (m.startsWith("clip:")) assert.ok(Object.hasOwn(catalog.clips, m.slice(5)), `${post.id}: ${m}`);
+    if (m.startsWith("shot:")) assert.ok(Object.hasOwn(catalog.shots, m.slice(5)), `${post.id}: ${m}`);
+  }
 });
 
 test("Buffer media: uploaded once per post, attached on every channel; a video waits until ready", async () => {

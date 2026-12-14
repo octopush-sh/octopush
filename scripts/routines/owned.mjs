@@ -35,7 +35,7 @@ import {
   LABEL, FREE_VS_PRO, NO_RULEBOOK, MAX_BODY, fence, fingerprint, normText, quote, unquote, oneLine, isEnglish,
   secretValues, secretProblems, extractUrls, rulebook, readWebFile, socialIssues, fileIssue, vision, planWording, presentsProRuns,
 } from "./social.mjs";
-import { parseMedia, mediaLabel, resolveMedia, releaseChanges, loadCatalog } from "./owned-media.mjs";
+import { parseMedia, mediaLabel, resolveMedia, releaseChanges, loadCatalog, clipName } from "./owned-media.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
@@ -494,21 +494,27 @@ export function blogPosts(web) {
   });
 }
 
-/** The media the agent may name (from this checkout's catalog and, for a release, its changesets). */
-export function mediaContext(kind, tag, { catalog = loadCatalog(), root } = {}) {
+/**
+ * The media the agent may pick from. With `clipsDir` (the clips job `record` made this run),
+ * only the clips that really recorded are offered; without it, the whole catalog.
+ */
+export function mediaContext(kind, tag, { catalog = loadCatalog(), root, clipsDir = null } = {}) {
+  const have = (name) => !clipsDir || existsSync(join(clipsDir, `${name}.mp4`));
+  const clips = Object.entries(catalog.clips ?? {}).filter(([k]) => have(k));
   const L = ["## Media you can attach (the `media` field)", "",
-    "Clips are short recordings of the real app on sample data, with captions. Prefer one for a post about a feature.", ""];
-  for (const [k, c] of Object.entries(catalog.clips ?? {})) L.push(`- \`clip:${k}\`: ${oneLine(c.about)}`);
+    clips.length ? "Clips are short recordings of the real app on sample data, with captions. Prefer one for a post about a feature."
+      : "No clip recorded this run: use a screenshot, the blog cover or none.", ""];
+  for (const [k, c] of clips) L.push(`- \`clip:${k}\`: ${oneLine(c.about)}`);
   for (const [k, s] of Object.entries(catalog.shots ?? {})) L.push(`- \`shot:${k}\`: screenshot, ${oneLine(s.about)}`);
   L.push("- `blog`: the cover image of the blog post the text links to", "- `none`: text only");
   if (kind === "release") {
-    const ch = releaseChanges(tag, ...(root ? [root] : []));
+    const ch = releaseChanges(tag, ...(root ? [root] : [])).filter((c) => have(clipName({ kind: "change", key: c })));
     L.push("", `This release's own clips (\`change:<slug>\`), from whats-new/ in this checkout: ${ch.length ? ch.map((c) => `\`change:${c}\``).join(", ") : "none"}.`);
   }
   return L;
 }
 
-export function buildContext(kind, { web, app, now, webIds, visionText, tag }) {
+export function buildContext(kind, { web, app, now, webIds, visionText, tag, clipsDir = null }) {
   const date = localDate(new Date(now));
   const book = rulebook(web);
   if (!ownedAllowed(book)) throw new Error("the marketing rulebook on octopush-web main has no \"Owned accounts\" section");
@@ -532,7 +538,7 @@ export function buildContext(kind, { web, app, now, webIds, visionText, tag }) {
   if (!rels.length) L.push("(no stable release readable: make no claim about Octopush features)", "");
   for (const r of rels) L.push(fence(`${r.tag_name} · published ${r.published_at} · ${r.html_url}\n\n${String(r.body ?? "").slice(0, 8000)}`, `release ${r.tag_name}`), "");
   if (kind === "release") L.push(`This run is for ${tag}: write 1–2 posts about what it changed, from its notes above.`, "");
-  L.push(...mediaContext(kind, tag), "");
+  L.push(...mediaContext(kind, tag, { clipsDir }), "");
   const blog = blogPosts(web);
   L.push("## Blog posts on octopush.sh (link as https://octopush.sh/blog/<slug>/)", "", ...(blog.length ? blog.map((b) => `- ${b.slug}: ${oneLine(b.title)}`) : ["- none readable"]), "");
   const issues = socialIssues(web);
@@ -623,7 +629,7 @@ async function main() {
     return has ? 1 : 0;
   }
   if (cmd === "context") {
-    console.log(buildContext(kind, { web, app: makeGh(), now, webIds, tag, visionText: readFileSync(join(ROOT, "VISION.md"), "utf8") }));
+    console.log(buildContext(kind, { web, app: makeGh(), now, webIds, tag, visionText: readFileSync(join(ROOT, "VISION.md"), "utf8"), clipsDir: process.env.OWNED_MEDIA_DIR || null }));
     return 0;
   }
   assertActingAs(web, webIds.builder, ids);

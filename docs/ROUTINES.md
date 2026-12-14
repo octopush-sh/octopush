@@ -725,7 +725,9 @@ every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
   ([`scripts/clips`](../scripts/clips/README.md): the real frontend on mocked data, headless
   Chromium, `--max-mb 8`) and a conversion to H.264 MP4 for X. It hands the clips on as an
   artifact, so they are public for three days (fourteen after a `clips` run); the posts never leave the job that writes them,
-  because this repo's artifacts are public. The agent picks a key; it never chooses what is
+  because this repo's artifacts are public. The clips are downloaded before the agent's context
+  is written, and the agent is offered only the clips that recorded this run (with none, only
+  screenshots, the blog cover or text). The agent picks a key; it never chooses what is
   recorded. After the agent exits, `post` uploads each post's file once to Buffer's media store
   (`uploads.buffer.com`, one tus request; a video is polled until Buffer has processed it; every
   request has a timeout, and all the run's media share eight minutes) and attaches it to the
