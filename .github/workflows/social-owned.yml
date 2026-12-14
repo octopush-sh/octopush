@@ -87,20 +87,25 @@ jobs:
         with:
           node-version: 22
 
-      - name: Record the clips
+      - name: Which release?
+        id: tag
+        if: env.KIND == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=""
-          if [ "$KIND" = release ]; then
-            tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
-          fi
-          unset GH_TOKEN
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Record the clips
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
           dir="$RUNNER_TEMP/owned-media"
           rm -rf "$dir"
-          n="$(node scripts/routines/owned-media.mjs plan all "$dir" $tag)"
+          n="$(node scripts/routines/owned-media.mjs plan all "$dir" $TAG)"
           echo "$n clip(s) to record"
           [ "$n" -gt 0 ] || exit 0
           npm ci --no-audit --no-fund
@@ -125,7 +130,7 @@ jobs:
     needs: record
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.mode != 'clips') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'agent' }}
       KIND: ${{ github.event_name == 'workflow_run' && 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && inputs.kind) || 'weekly' }}
@@ -196,9 +201,17 @@ jobs:
           set -euo pipefail
           { cat scripts/routines/briefs/social-owned.md; echo; node scripts/routines/owned.mjs context "$KIND" $TAG; } > "$RUNNER_TEMP/prompt.md"
 
+      # A snapshot laid out like the checkout, so the scripts find the media
+      # (docs/screenshots, whats-new) the agent can't have touched.
       - name: Copy the routine scripts (before the agent can touch the checkout)
         if: steps.check.outputs.go == '1'
-        run: cp -R scripts/routines "$RUNNER_TEMP/routines"
+        run: |
+          set -euo pipefail
+          snap="$RUNNER_TEMP/snapshot"
+          mkdir -p "$snap/scripts" "$snap/docs"
+          cp -R scripts/routines "$snap/scripts/routines"
+          cp -R docs/screenshots "$snap/docs/screenshots"
+          cp -R whats-new "$snap/whats-new"
 
       - name: Revoke the context token
         if: always() && steps.read-token.outputs.token != ''
@@ -215,7 +228,7 @@ jobs:
         timeout-minutes: 25
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: node "$RUNNER_TEMP/routines/agent.mjs" social "$RUNNER_TEMP/prompt.md"
+        run: node "$RUNNER_TEMP/snapshot/scripts/routines/agent.mjs" social "$RUNNER_TEMP/prompt.md"
 
       # After the agent has exited; only main's own MP4s from job `record`.
       - name: The clips
@@ -260,9 +273,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$MODE" = seed ]; then
-            node "$RUNNER_TEMP/routines/owned.mjs" seed
+            node "$RUNNER_TEMP/snapshot/scripts/routines/owned.mjs" seed
             exit 0
           fi
           f=".agent-out/social-owned.json"
           [ -f "$f" ] || { echo "::error::the agent wrote no $f"; exit 1; }
-          node "$RUNNER_TEMP/routines/owned.mjs" post "$f" $TAG
+          node "$RUNNER_TEMP/snapshot/scripts/routines/owned.mjs" post "$f" $TAG

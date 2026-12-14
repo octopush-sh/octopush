@@ -444,6 +444,21 @@ test("Buffer media: a channel that refuses the media still gets the text; a shar
   assert.ok(late.signals.length && late.signals.every(Boolean), "every Buffer request can time out");
 });
 
+test("Buffer media: the budget is a hard end, every request is cut to it", async () => {
+  let t = 0;
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push(url);
+    t += 50_000;   // each request takes 50 s
+    if (url === BUFFER_UPLOADS) return { ok: true, status: 201, headers: new Map(), json: async () => ({ id: "asset1", status: "processing" }) };
+    return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { assets: { edges: [{ node: { id: "asset1", status: "processing" } }] } } }) };
+  };
+  const call = makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async (ms) => { t += ms; }, clock: () => t });
+  await assert.rejects(uploadMedia(call, "o1", { bytes: Buffer.from("x"), filename: "a.mp4", type: "video" }, { budgetMs: 120_000 }), /out of time|still processing/);
+  assert.ok(t <= 120_000 + 50_000, `stopped near the end (${t} ms)`);
+  assert.ok(seen.length <= 3);
+});
+
 test("media: keys never reach the object prototype; a long blog slug keeps its .png", async () => {
   const catalog = loadCatalog();
   for (const v of ["clip:constructor", "shot:constructor", "clip:hasownproperty", "shot:tostring"]) assert.equal(resolveMedia(v, {}, { catalog }), null, v);
@@ -476,4 +491,12 @@ test("makeMediaOf: clips from the record dir, shots from the checkout, blog cove
   assert.deepEqual(fetched.map(([u, i]) => [u, i.redirect]), [["https://octopush.sh/blog/og/seatbelt-sandbox-for-coding-agents.png", "error"]]);
   const html = makeMediaOf({ catalog: loadCatalog(), dir, fetchImpl: async () => ({ ok: true, headers: new Map([["content-type", "text/html"]]), arrayBuffer: async () => new ArrayBuffer(3) }) });
   assert.equal(await html({ media: { kind: "blog", key: null }, texts: { x: "https://octopush.sh/blog/a/" } }), null);
+});
+
+test("workflow: post runs from a snapshot that holds the media it reads", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/social-owned.yml", import.meta.url), "utf8");
+  for (const dir of ["scripts/routines", "docs/screenshots", "whats-new"]) assert.match(wf, new RegExp(`cp -R ${dir} "\\$snap/${dir}"`), dir);
+  assert.match(wf, /node "\$RUNNER_TEMP\/snapshot\/scripts\/routines\/owned\.mjs" post/);
+  assert.doesNotMatch(wf, /RUNNER_TEMP\/routines\//);
+  assert.doesNotMatch(wf, /owned-posts|path:.*agent-out/, "the posts are never an artifact");
 });

@@ -302,10 +302,16 @@ const ASSETS_RE = /^query Assets \{ assets\(input: \{ organizationId: "[A-Za-z0-
  * query and the draft mutation above are ever sent. `call.upload` sends one
  * file to Buffer's media store (a single tus request, as in "Hosting media").
  */
-export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), timeoutMs = 60_000, uploadTimeoutMs = 180_000 } = {}) {
+export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), timeoutMs = 60_000, uploadTimeoutMs = 180_000, clock = Date.now } = {}) {
   const allowed = new Set([ORGS, CHANNELS_Q, CREATE]);
+  // A request's time limit: its own, cut to what is left before `until` (an absolute clock time).
+  const limit = (own, until) => {
+    const ms = until == null ? own : Math.min(own, until - clock());
+    if (ms < 1000) throw new Error("buffer: out of time");
+    return ms;
+  };
   const b64 = (v) => Buffer.from(String(v)).toString("base64");
-  async function upload(bytes, filename, orgId) {
+  async function upload(bytes, filename, orgId, { until } = {}) {
     if (!ID.test(orgId ?? "") || !/^[a-z0-9-]{1,64}\.(?:png|mp4)$/.test(filename)) throw new Error("buffer: a malformed upload");
     const res = await fetchImpl(BUFFER_UPLOADS, {
       method: "POST",
@@ -314,23 +320,27 @@ export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise
         "Upload-Length": String(bytes.length), "Upload-Metadata": `filename ${b64(filename)},organizationId ${b64(orgId)}`,
       },
       body: bytes,
-      signal: AbortSignal.timeout(uploadTimeoutMs),
+      signal: AbortSignal.timeout(limit(uploadTimeoutMs, until)),
     });
     if (res.status !== 201 && res.status !== 200) throw new Error(`buffer: upload HTTP ${res.status}`);
     const a = await res.json().catch(() => null);
     if (!ID.test(a?.id ?? "")) throw new Error("buffer: the upload returned no asset");
     return { id: a.id, status: a.status ?? "processing" };
   }
-  async function call(query, variables = {}) {
+  async function call(query, variables = {}, { until } = {}) {
     if (!allowed.has(query) && !ASSETS_RE.test(query)) throw new Error("buffer: refusing a query this script doesn't define");
     for (let attempt = 1; ; attempt++) {
       const res = await fetchImpl(BUFFER_API, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
         body: JSON.stringify({ query, variables }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(limit(timeoutMs, until)),
       });
-      if (res.status === 429 && attempt === 1) { await sleep(Math.min(60, Number(res.headers.get("retry-after")) || 15) * 1000); continue; }
+      if (res.status === 429 && attempt === 1) {
+        const wait = Math.min(60, Number(res.headers.get("retry-after")) || 15) * 1000;
+        if (until != null && clock() + wait >= until) throw new Error("buffer: out of time");
+        await sleep(wait); continue;
+      }
       if (!res.ok) throw new Error(`buffer: HTTP ${res.status}`);
       const json = await res.json();
       if (json.errors?.length) throw new Error("buffer: the API returned an error");
@@ -339,6 +349,7 @@ export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise
   }
   call.upload = upload;
   call.sleep = sleep;
+  call.clock = clock;
   return call;
 }
 
@@ -352,14 +363,15 @@ const CHANNEL_IMAGE_MAX = { bluesky: 976_000 };
  * ready at once; a video is transcoded first. Polls as Buffer asks (5 s,
  * doubling, at most 60 s apart), for at most `budgetMs`. Returns the asset id.
  */
-export async function uploadMedia(call, orgId, m, { budgetMs = 5 * 60_000 } = {}) {
+export async function uploadMedia(call, orgId, m, { budgetMs = 5 * 60_000, clock = call.clock ?? Date.now } = {}) {
   if (!m.bytes?.length || m.bytes.length > MAX_UPLOAD[m.type]) throw new Error("buffer: media missing or too large");
-  const a = await call.upload(m.bytes, m.filename, orgId);
+  const until = clock() + budgetMs;   // a hard end: every request is cut to it
+  const a = await call.upload(m.bytes, m.filename, orgId, { until });
   if (a.status === "ready") return a.id;
   const sleep = call.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-  for (let wait = 5000, spent = 0; spent + wait <= budgetMs; spent += wait, wait = Math.min(60000, wait * 2)) {
+  for (let wait = 5000, spent = 0; spent + wait <= budgetMs && clock() + wait < until; spent += wait, wait = Math.min(60000, wait * 2)) {
     await sleep(wait);
-    const node = (await call(assetsQuery(orgId, a.id)))?.assets?.edges?.[0]?.node;
+    const node = (await call(assetsQuery(orgId, a.id), {}, { until }))?.assets?.edges?.[0]?.node;
     if (node?.status === "ready") return a.id;
     if (node?.status === "failed") throw new Error("buffer: the media failed to process");
   }
