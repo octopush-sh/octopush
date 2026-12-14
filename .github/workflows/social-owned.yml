@@ -69,11 +69,12 @@ env:
 
 jobs:
   # No secret, no write permission and nothing from the agent: this job runs
-  # `npm ci` and a browser on main's own code.
+  # `npm ci` and a browser on main's own code. Its only token is the read-only
+  # GITHUB_TOKEN, in the release lookup before any dependency is installed.
   record:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'agent' }}
       KIND: ${{ github.event_name == 'workflow_run' && 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && inputs.kind) || 'weekly' }}
@@ -121,12 +122,12 @@ jobs:
       - name: Record the clips
         if: steps.prep.outcome == 'success' && steps.prep.outputs.n != '0'
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 22
         run: node scripts/clips/record.mjs unreleased --from "$RUNNER_TEMP/owned-media" --max-mb 8 || echo "::warning title=clips::some clips failed to record; their posts go out as text"
 
       - name: Convert them to MP4
         if: always() && steps.prep.outcome == 'success' && steps.prep.outputs.n != '0'
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: node scripts/routines/owned-media.mjs mp4 "$RUNNER_TEMP/owned-media"
 
       - name: Hand the clips on

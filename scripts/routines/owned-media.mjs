@@ -20,7 +20,7 @@
 //       the networks (X takes MP4, not WebM)
 //
 // No token and no network here. Uploading to Buffer is owned.mjs's job.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -183,12 +183,17 @@ function main() {
   }
   if (cmd === "mp4" && a) {
     let n = 0;
+    const ready = [];
     for (const f of existsSync(a) ? readdirSync(a) : []) {
       if (!/^[a-z0-9-]+\.webm$/.test(f)) continue;
-      try { execFileSync("ffmpeg", mp4Args(join(a, f), join(a, f.replace(/\.webm$/, ".mp4"))), { stdio: ["ignore", "ignore", "pipe"] }); n++; }
-      catch { console.error(`owned-media: could not convert ${f}`); }
+      // Written under another name and renamed when whole, so a cut-off conversion is never uploaded.
+      const part = join(a, f.replace(/\.webm$/, ".part")), out = join(a, f.replace(/\.webm$/, ".mp4"));
+      try {
+        execFileSync("ffmpeg", [...mp4Args(join(a, f), part).slice(0, -1), "-f", "mp4", part], { stdio: ["ignore", "ignore", "pipe"], timeout: 90_000 });
+        renameSync(part, out); ready.push(f.replace(/\.webm$/, "")); n++;
+      } catch { rmSync(part, { force: true }); console.error(`owned-media: could not convert ${f}`); }
     }
-    console.log(`${n} clip(s) ready as MP4`);
+    console.log(`${n} clip(s) ready as MP4${ready.length ? `: ${ready.join(", ")}` : ""}`);
     return 0;
   }
   console.error("usage: owned-media.mjs plan <posts.json|seed|all> <dir> [vX.Y.Z] | mp4 <dir>");

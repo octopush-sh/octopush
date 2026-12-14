@@ -523,3 +523,20 @@ test("workflow: post runs from a snapshot that holds the media it reads", () => 
   assert.doesNotMatch(wf, /RUNNER_TEMP\/routines\//);
   assert.doesNotMatch(wf, /owned-posts|path:.*agent-out/, "the posts are never an artifact");
 });
+
+test("owned-media mp4: a conversion that fails leaves no MP4 behind; a whole one is renamed into place", async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const bin = mkdtempSync(join(tmpdir(), "fake-ffmpeg-"));
+  const dir = mkdtempSync(join(tmpdir(), "owned-mp4-"));
+  // A stand-in ffmpeg: writes its output, then fails for clips named bad-*.
+  writeFileSync(join(bin, "ffmpeg"), '#!/bin/sh\nfor a; do last="$a"; done\necho half > "$last"\ncase "$*" in *bad-*) exit 1;; esac\n');
+  chmodSync(join(bin, "ffmpeg"), 0o755);
+  writeFileSync(join(dir, "good.webm"), "w");
+  writeFileSync(join(dir, "bad-one.webm"), "w");
+  const out = execFileSync(process.execPath, [new URL("./owned-media.mjs", import.meta.url).pathname, "mp4", dir], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  assert.match(out, /1 clip\(s\) ready as MP4: good/);
+  assert.deepEqual(readdirSync(dir).filter((f) => !f.endsWith(".webm")).sort(), ["good.mp4"]);
+});

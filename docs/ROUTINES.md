@@ -719,7 +719,8 @@ every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
   steps), `shot:<key>` (a `docs/screenshots/` file), `blog` (the cover image of the octopush.sh
   blog post the text links to) or `none`. A first job, `record`, records every clip a post may
   name (the whole catalog, and on a release run that release's changes) before the agent writes
-  anything. It checks out `main`, gets no secret, no write permission and nothing from the agent,
+  anything. It checks out `main`, gets no secret (only the read-only `GITHUB_TOKEN`, to find a release, before any
+  dependency is installed), no write permission and nothing from the agent,
   because it runs `npm ci` and a browser: the What's new recorder
   ([`scripts/clips`](../scripts/clips/README.md): the real frontend on mocked data, headless
   Chromium, `--max-mb 8`) and a conversion to H.264 MP4 for X. It hands the clips on as an
