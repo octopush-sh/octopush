@@ -459,6 +459,29 @@ test("Buffer media: the budget is a hard end, every request is cut to it", async
   assert.ok(seen.length <= 3);
 });
 
+test("Buffer media: a draft with media has the media deadline; out of time it goes as text; the log never shows the agent's key", async () => {
+  const { posts } = preparePosts(batch(p({ media: "clip:four-panes" })));
+  let t = 0;
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = url === BUFFER_UPLOADS ? null : JSON.parse(init.body);
+    if (url === BUFFER_UPLOADS) { t += 9_500; return { ok: true, status: 201, headers: new Map(), json: async () => ({ id: "asset1", status: "ready" }) }; }
+    if (/query Orgs/.test(body.query)) return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { account: { organizations: [{ id: "o1" }] } } }) };
+    if (/query Channels/.test(body.query)) return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { channels: [{ id: "c-x", service: "twitter" }] } }) };
+    calls.push(!!body.variables.input.assets);
+    return { ok: true, status: 200, headers: new Map(), json: async () => ({ data: { createPost: { post: { id: "p" } } } }) };
+  };
+  const call = makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {}, clock: () => t });
+  // Making the clip leaves 10 s; the upload takes 9.5 s; no time is left to draft it with media.
+  const mediaOf = async () => { t += 8 * 60_000 - 10_000; return { bytes: Buffer.from("x"), filename: "four-panes.mp4", type: "video" }; };
+  const r = await saveDrafts(call, posts, { mediaOf, clock: () => t, ...capture() });
+  assert.deepEqual([r.created, r.failed, r.mediaMissing], [1, 0, ["P1"]]);
+  assert.deepEqual(calls, [false], "the draft with media was never sent; the text was");
+  const lines = [];
+  await saveDrafts(fakeBuffer().call, preparePosts(batch(p({ media: "clip:secret-words-from-context" }))).posts, { mediaOf: async () => null, log: (l) => lines.push(l), err: (l) => lines.push(l) });
+  assert.ok(lines.length && lines.every((l) => !/secret-words/.test(l)), "only the media kind reaches the public log");
+});
+
 test("media: keys never reach the object prototype; a long blog slug keeps its .png", async () => {
   const catalog = loadCatalog();
   for (const v of ["clip:constructor", "shot:constructor", "clip:hasownproperty", "shot:tostring"]) assert.equal(resolveMedia(v, {}, { catalog }), null, v);

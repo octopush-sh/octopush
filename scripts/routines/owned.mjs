@@ -428,8 +428,9 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
   const lacks = (id) => { if (!mediaMissing.includes(id)) mediaMissing.push(id); };
   const uploaded = new Map();   // media key → asset id: a clip two posts share is uploaded once
   const deadline = clock() + mediaBudgetMs;
-  const create = async (input) => {
-    try { return Boolean((await call(CREATE, { input }))?.createPost?.post?.id); } catch { return false; }
+  const until = (call.clock ?? Date.now)() + mediaBudgetMs;   // the same end, on the Buffer client's clock
+  const create = async (input, opts) => {
+    try { return Boolean((await call(CREATE, { input }, opts))?.createPost?.post?.id); } catch { return false; }
   };
   for (const p of posts) {
     if (!CHANNELS.some((ch) => p.texts[ch] && ids[ch])) continue;
@@ -449,14 +450,15 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
         }
         asset = assetInput(m, id);
         withMedia++;
-      } catch { lacks(p.id); err(`${p.id}: its ${mediaLabel(p.media)} could not be made or uploaded; drafting the text alone`); }
+      } catch { lacks(p.id); err(`${p.id}: its ${p.media.kind} could not be made or uploaded; drafting the text alone`); }
     }
     for (const ch of CHANNELS) {
       if (!p.texts[ch] || !ids[ch]) continue;
       const base = { ...DRAFT_INPUT, channelId: ids[ch], text: p.texts[ch] };
       const fits = asset && !(m.type === "image" && m.bytes.length > (CHANNEL_IMAGE_MAX[ch] ?? Infinity));
       if (asset && !fits) { lacks(p.id); err(`${p.id} ${ch}: the picture is too large for ${ch}; drafting the text alone`); }
-      if (fits && await create({ ...base, assets: [asset] })) { created++; log(`${p.id} ${ch}: draft saved`); continue; }
+      // A draft with media counts against the media deadline too; out of time, it goes as text.
+      if (fits && await create({ ...base, assets: [asset] }, { until })) { created++; log(`${p.id} ${ch}: draft saved`); continue; }
       if (fits) { lacks(p.id); err(`${p.id} ${ch}: Buffer refused the draft with its media; trying the text alone`); }
       if (await create(base)) { created++; log(`${p.id} ${ch}: draft saved`); }
       else { failed++; err(`${p.id} ${ch}: Buffer refused the draft`); }

@@ -98,7 +98,10 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+      # Its own limit, so the clips that did record are still handed on.
       - name: Record the clips
+        continue-on-error: true
+        timeout-minutes: 18
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |

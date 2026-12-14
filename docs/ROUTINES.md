@@ -738,7 +738,8 @@ every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
 
 Setup: create the X, Bluesky and LinkedIn page accounts, connect them in Buffer (the free plan
 takes three channels), create a key at publish.buffer.com → Settings → API and save it as the
-repo secret `BUFFER_API_KEY`; set `BUFFER_CHANNEL_LINKEDIN` to the company page's channel id
+repo secret `BUFFER_API_KEY` (it needs the `assets:write` and `assets:read` scopes for media;
+without them every post is drafted as text); set `BUFFER_CHANNEL_LINKEDIN` to the company page's channel id
 (it is in the channel's URL in Buffer). Then **Run workflow** with `mode: seed` once.
 
 ### What keeps it safe
