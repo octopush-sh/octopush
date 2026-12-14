@@ -38,10 +38,13 @@ const PATH_RE = new RegExp(
 
 /** A URL with a scheme. Its whole run up to whitespace belongs to the
  *  web-links addon: no path link starts inside one (a `?file=src/a.ts`).
- *  The scheme starts where a scheme character doesn't precede it: a `\b`
- *  there would try again after every dot of an `a.a.a…` run, each try
- *  scanning to its end (quadratic); the lookbehind keeps it linear. */
-const URL_RE = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`]*/gi;
+ *  The match takes the whole run of scheme characters before `://`, so a URL
+ *  glued to what precedes it (`1.https://…`, `x-https://…`) is still found.
+ *  It only starts where a scheme character doesn't precede it: a `\b` there
+ *  would try again after every dot of an `a.a.a…` run, each try scanning to
+ *  its end (quadratic); the lookbehind tries each run once, so it stays
+ *  linear. */
+const URL_RE = /(?<![a-z0-9+.-])[a-z0-9+.-]+:\/\/[^\s"'<>`]*/gi;
 
 export interface PathLink {
   /** Index of the link's first character in the scanned text. */
@@ -99,6 +102,12 @@ export interface PathLinkOpener {
   fail: (path: string, error: unknown) => void;
 }
 
+/** A click that follows a terminal link, a path or a URL alike: ⌘ or Ctrl
+ *  held. A plain click only selects and focuses. */
+export function isLinkClick(event: Pick<MouseEvent, "metaKey" | "ctrlKey">): boolean {
+  return event.metaKey || event.ctrlKey;
+}
+
 /**
  * A click on a path link: a ⌘- or Ctrl-click opens it, with its line and
  * column and `~/` expanded; a plain click does nothing, so selecting text in
@@ -110,7 +119,7 @@ export async function activatePathLink(
   event: Pick<MouseEvent, "metaKey" | "ctrlKey">,
   opener: PathLinkOpener,
 ): Promise<void> {
-  if (!event.metaKey && !event.ctrlKey) return;
+  if (!isLinkClick(event)) return;
   let path = link.path;
   if (path.startsWith("~/")) {
     try {
@@ -121,6 +130,31 @@ export async function activatePathLink(
     }
   }
   opener.open(path, link.line, link.col);
+}
+
+/** Opens `uri` in a new browser window that can't reach back into this one. */
+function openInBrowser(uri: string): void {
+  const win = window.open();
+  if (!win) return;
+  try {
+    win.opener = null;
+  } catch {
+    // Some hosts make `opener` read-only; the window still opens.
+  }
+  win.location.href = uri;
+}
+
+/**
+ * A click on a URL the terminal printed: like a path, it opens only on a ⌘-
+ * or Ctrl-click, so both kinds of link answer the same gesture and a plain
+ * click never leaves for the browser.
+ */
+export function activateWebLink(
+  event: Pick<MouseEvent, "metaKey" | "ctrlKey">,
+  uri: string,
+  open: (uri: string) => void = openInBrowser,
+): void {
+  if (isLinkClick(event)) open(uri);
 }
 
 // ─── The buffer side ─────────────────────────────────────────────────

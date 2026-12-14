@@ -9,7 +9,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import { attachOsc52Clipboard } from "../lib/osc52";
 import { registerTerminalBuffer } from "../lib/terminalBuffers";
 import { joinWrappedRows } from "../lib/talkContext";
-import { activatePathLink, pathLinksAt } from "../lib/terminalPathLinks";
+import { activatePathLink, activateWebLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
   PtyDataEvent,
@@ -340,7 +340,20 @@ export function TerminalPane({
 
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon());
+    // Whether the pointer is over a link, a path or a URL (each provider's
+    // hover/leave). A macOS Ctrl-click on one is the link's, not a secondary
+    // click: see the `contextmenu` guard below.
+    let overLink = false;
+    const linkHover = {
+      hover: () => {
+        overLink = true;
+      },
+      leave: () => {
+        overLink = false;
+      },
+    };
+    // URLs open on ⌘/Ctrl-click, like the path links below.
+    term.loadAddon(new WebLinksAddon((event, uri) => activateWebLink(event, uri), linkHover));
     term.open(hostRef.current);
     termRef.current = term;
     fitRef.current = fit;
@@ -463,6 +476,16 @@ export function TerminalPane({
       });
     }
     const copyEl = containerRef.current;
+    // On macOS a Ctrl-click is also a secondary click and fires `contextmenu`
+    // before the link opens on mouseup. Over a link that click is the link's:
+    // no native menu, no copy, and xterm doesn't select the word under it
+    // (this runs in the capture phase, ahead of xterm's own listener).
+    const onLinkContextMenu = (e: MouseEvent) => {
+      if (!overLink || !e.ctrlKey || !isMac()) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    copyEl.addEventListener("contextmenu", onLinkContextMenu, true);
     const onContextMenu = (e: MouseEvent) => {
       const sel = term.getSelection?.();
       if (sel) {
@@ -528,7 +551,7 @@ export function TerminalPane({
     // (lib/terminalPathLinks). Absolute paths link from their root, `~/` is
     // the home folder, relative ones resolve against the workspace, a
     // `:line[:col]` lands the cursor there, and a path wrapped across rows is
-    // one link. URLs stay the WebLinksAddon's. A plain click does nothing:
+    // one link. URLs stay the WebLinksAddon's (same modifier). A plain click does nothing:
     // agent output is full of paths, and selecting text in it must not jump
     // to Review.
     //
@@ -542,6 +565,7 @@ export function TerminalPane({
             links.map((link) => ({
               range: link.range,
               text: link.text,
+              ...linkHover,
               activate: (event) =>
                 void activatePathLink(link, event, {
                   open: (path, line, col) => onOpenFileRef.current?.(path, line, col),
@@ -858,6 +882,7 @@ export function TerminalPane({
       unsubscribePrefs();
       motionQuery?.removeEventListener?.("change", onMotionChange);
       copyEl.removeEventListener("contextmenu", onContextMenu);
+      copyEl.removeEventListener("contextmenu", onLinkContextMenu, true);
       copyEl.removeEventListener("mousedown", onMouseDownCapture, true);
       copyEl.removeEventListener("wheel", onWheel);
       unregisterBuffer();
