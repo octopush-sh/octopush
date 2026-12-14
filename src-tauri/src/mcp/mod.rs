@@ -1794,7 +1794,7 @@ impl Default for McpRegistry {
 
 /// The hung-server fixture, for Talk's Stop tests (#1681).
 #[cfg(all(test, unix))]
-pub(crate) use tests::{hanging_worktree, log_lines, wait_for};
+pub(crate) use tests::{hanging_worktree, log_lines, wait_for, ResetOnDrop};
 
 #[cfg(test)]
 mod tests {
@@ -2669,11 +2669,23 @@ done
         assert_eq!(log_lines(&log, "start"), 2);
     }
 
+    /// Stops the fixture's server as the test ends, passing or failing, so a
+    /// regression fails instead of leaving a blocked call the runtime would
+    /// wait on forever.
+    pub(crate) struct ResetOnDrop(pub(crate) Arc<McpRegistry>, pub(crate) &'static str);
+
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            self.0.reset_server(self.1);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_ends_a_hung_call_at_once_and_stops_its_server() {
         let (dir, log) = hanging_worktree();
         let reg = Arc::new(McpRegistry::trusting_projects());
+        let _reset = ResetOnDrop(Arc::clone(&reg), "hang");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (r, wt, flag) = (Arc::clone(&reg), dir.path().to_path_buf(), Arc::clone(&stop));
         let call = tokio::spawn(async move {
@@ -2683,7 +2695,7 @@ done
         tokio::task::spawn_blocking(move || wait_for(&l2, "call", 1)).await.unwrap();
         let started = std::time::Instant::now();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let err = call.await.unwrap().unwrap_err();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the stop ends the call").unwrap().unwrap_err();
         // Long before the 60s bound: the flag is looked at every 100ms.
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
         assert!(err.starts_with("Stopped: `mcp__hang__slow` hadn't answered"), "{err}");
@@ -2703,6 +2715,7 @@ done
     async fn a_call_abandoned_mid_flight_stops_its_server() {
         let (dir, log) = hanging_worktree();
         let reg = Arc::new(McpRegistry::trusting_projects());
+        let _reset = ResetOnDrop(Arc::clone(&reg), "hang");
         let (r, wt) = (Arc::clone(&reg), dir.path().to_path_buf());
         let call = tokio::spawn(call_bounded(r, wt, "mcp__hang__slow".into(), json!({}), CALL_TIMEOUT));
         let (r2, l2) = (Arc::clone(&reg), log.clone());
@@ -2715,7 +2728,8 @@ done
         // The turn holding the call is aborted (Stop's backstop): the call's
         // future is dropped, and its server must not keep the request open.
         call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the aborted call returns");
+        assert!(joined.unwrap_err().is_cancelled());
         let started = std::time::Instant::now();
         while !reaped(&child) {
             assert!(started.elapsed() < std::time::Duration::from_secs(5), "the abandoned call's server was never stopped");

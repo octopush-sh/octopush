@@ -1438,6 +1438,67 @@ describe("chatStore — Stop always ends the turn (#1681)", () => {
     expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
   });
 
+  it("a stopped turn's late done still ends its thread once a view re-read it as running", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    const stuck = lastTurnId();
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+
+    // The user looks at another conversation and comes back while the
+    // backend still lists the turn as running: the thread reads as running.
+    (ipc.listRunningThreads as ReturnType<typeof vi.fn>).mockResolvedValue(["t1"]);
+    try {
+      await useChatStore.getState().selectThread("ws-1", "t2");
+      await useChatStore.getState().selectThread("ws-1", "t1");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    } finally {
+      (ipc.listRunningThreads as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    }
+    // No newer turn runs there: the stuck turn's done ends it, so the
+    // composer can't stay locked.
+    done("t1", stuck);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+  });
+
+  it("ignores a done whose id isn't the thread's current turn", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    const current = lastTurnId();
+    done("t1", "turn-from-elsewhere");
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    done("t1", current);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+  });
+
+  it("waits as long as the backend says the turn winds down after Stop", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "run the build" });
+    const turn = lastTurnId();
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    // The command is exiting after Ctrl-C: the backend waits up to 17 s more.
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17 });
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
+    // It exits; its done ends the turn and the fallback with it.
+    done("t1", turn);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    vi.advanceTimersByTime(30_000);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
+
+    // With no done at all, the composer unlocks once that wait is over too.
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "again" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17 });
+    vi.advanceTimersByTime(21_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+  });
+
   it("the turn's own stopped note replaces the quiet row", async () => {
     await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
     useChatStore.getState().stop("ws-1");
