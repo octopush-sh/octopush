@@ -63,7 +63,18 @@ const xtermHoisted = vi.hoisted(() => ({
     dataHandler: ((data: string) => void) | null;
     /** The options passed to `new Terminal(...)`. */
     ctorOptions: Record<string, unknown>;
+    /** The rows `term.buffer.active` holds, one text per row. */
+    rows: string[];
+    /** The link provider the pane registered (file paths). */
+    linkProvider: {
+      provideLinks(y: number, cb: (links: unknown[] | undefined) => void): void;
+    } | null;
   } | null,
+  /** The WebLinksAddon the pane loaded: its click handler and options. */
+  webLinks: null as null | {
+    handler?: (event: Partial<MouseEvent>, uri: string) => void;
+    options?: { hover?: () => void; leave?: () => void };
+  },
 }));
 
 vi.mock("@xterm/xterm", () => {
@@ -102,6 +113,30 @@ vi.mock("@xterm/xterm", () => {
     };
     options = { fontSize: 13, altClickMovesCursor: true };
     modes = { mouseTrackingMode: "none" };
+    rows: string[] = [];
+    linkProvider: { provideLinks(y: number, cb: (links: unknown[] | undefined) => void): void } | null = null;
+    registerLinkProvider = vi.fn((p: NonNullable<Terminal["linkProvider"]>) => {
+      this.linkProvider = p;
+      return { dispose: vi.fn() };
+    });
+    // One cell per character, nothing wrapped: enough for the path links.
+    buffer = {
+      active: {
+        getLine: (y: number) => {
+          const text = this.rows[y];
+          if (text === undefined) return undefined;
+          return {
+            isWrapped: false,
+            length: text.length,
+            getCell: (x: number) => ({ getChars: () => text[x] ?? "", getWidth: () => 1 }),
+            translateToString: () => text,
+          };
+        },
+        get length() {
+          return 0;
+        },
+      },
+    };
     // What the FitAddon and the pane read off xterm's private core: the cell
     // as laid out.
     get _core() {
@@ -124,7 +159,14 @@ vi.mock("@xterm/addon-fit", () => {
 });
 
 vi.mock("@xterm/addon-web-links", () => {
-  class WebLinksAddon {}
+  class WebLinksAddon {
+    constructor(
+      public handler?: (event: Partial<MouseEvent>, uri: string) => void,
+      public options?: { hover?: () => void; leave?: () => void },
+    ) {
+      xtermHoisted.webLinks = this;
+    }
+  }
   return { WebLinksAddon };
 });
 
@@ -179,6 +221,7 @@ const mockIpc = {
   onPtySettled: vi.fn(() => Promise.resolve(() => {})),
   onSpendIngested: vi.fn(() => Promise.resolve(() => {})),
   listProviders: vi.fn(() => Promise.resolve([])),
+  homeDir: vi.fn(() => Promise.resolve("/Users/sample")),
 };
 
 vi.mock("../lib/ipc", () => ({ ipc: mockIpc }));
@@ -248,6 +291,100 @@ describe("TerminalPane — clipboard", () => {
 
     expect(writeText).not.toHaveBeenCalled();
     expect(ev.defaultPrevented).toBe(false);
+  });
+});
+
+// ─── Links: file paths and URLs ───────────────────────────────────
+
+type ProvidedLink = {
+  text: string;
+  activate: (event: Partial<MouseEvent>, text: string) => void;
+  hover?: (event: Partial<MouseEvent>, text: string) => void;
+  leave?: (event: Partial<MouseEvent>, text: string) => void;
+};
+
+describe("TerminalPane — links", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function mountWithRow(id: string, row: string) {
+    const onOpenFile = vi.fn();
+    const writeText = vi.fn();
+    Object.assign(navigator, { clipboard: { writeText } });
+    const { container } = render(
+      <TerminalPane terminalId={id} workspaceId="ws" workspacePath="/p" label="L" shown focused onOpenFile={onOpenFile} />,
+    );
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last!;
+    term.rows = [row];
+    let links: ProvidedLink[] = [];
+    term.linkProvider!.provideLinks(1, (l) => {
+      links = (l ?? []) as ProvidedLink[];
+    });
+    const el = container.querySelector(".xterm-container") as HTMLElement;
+    return { onOpenFile, writeText, term, links, el };
+  }
+
+  it("opens a path the terminal printed on ⌘/Ctrl-click, never on a plain click", async () => {
+    const { onOpenFile, links } = await mountWithRow("lk1", "error in src/a.ts:12:3 and ~/notes/b.md");
+    expect(links.map((l) => l.text)).toEqual(["src/a.ts:12:3", "~/notes/b.md"]);
+
+    links[0].activate({ metaKey: false, ctrlKey: false }, links[0].text);
+    await act(async () => { await Promise.resolve(); });
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    links[0].activate({ metaKey: true, ctrlKey: false }, links[0].text);
+    links[1].activate({ metaKey: false, ctrlKey: true }, links[1].text);
+    await vi.waitFor(() => expect(onOpenFile).toHaveBeenCalledTimes(2));
+    expect(onOpenFile).toHaveBeenCalledWith("src/a.ts", 12, 3);
+    expect(onOpenFile).toHaveBeenCalledWith("/Users/sample/notes/b.md", undefined, undefined);
+  });
+
+  it("opens a URL on ⌘/Ctrl-click only, like a path", async () => {
+    await mountWithRow("lk2", "");
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const { handler } = xtermHoisted.webLinks!;
+    handler!({ metaKey: false, ctrlKey: false }, "https://example.com/");
+    expect(open).not.toHaveBeenCalled();
+    handler!({ metaKey: true, ctrlKey: false }, "https://example.com/");
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("on macOS, keeps a Ctrl-click on a link from opening the menu or copying", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const { writeText, term, links, el } = await mountWithRow("lk3", "see src/a.ts");
+    term.getSelection.mockReturnValue("selected text");
+    const ctrlMenu = () => {
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, ctrlKey: true });
+      el.dispatchEvent(ev);
+      return ev;
+    };
+
+    // Over the path link: the Ctrl-click is the link's.
+    links[0].hover!({}, links[0].text);
+    expect(ctrlMenu().defaultPrevented).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+
+    // Off it: a Ctrl-click is a secondary click again, and copies.
+    links[0].leave!({}, links[0].text);
+    ctrlMenu();
+    expect(writeText).toHaveBeenCalledWith("selected text");
+
+    // A URL counts the same.
+    writeText.mockClear();
+    xtermHoisted.webLinks!.options!.hover!();
+    expect(ctrlMenu().defaultPrevented).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("leaves a right-click over a link alone off macOS", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const { writeText, term, links, el } = await mountWithRow("lk4", "see src/a.ts");
+    term.getSelection.mockReturnValue("selected text");
+    links[0].hover!({}, links[0].text);
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, ctrlKey: true }));
+    expect(writeText).toHaveBeenCalledWith("selected text");
   });
 });
 

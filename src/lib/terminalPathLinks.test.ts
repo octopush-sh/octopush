@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   activatePathLink,
+  activateWebLink,
   expandHome,
   findPathLinks,
   pathLinksAt,
@@ -72,6 +73,14 @@ describe("findPathLinks", () => {
     expect(texts("https://example.com/x.js and src/a.ts")).toEqual(["src/a.ts"]);
   });
 
+  it("never matches inside a URL glued to what comes before it", () => {
+    expect(texts("1.https://x.com/?file=src/a.ts")).toEqual([]);
+    expect(texts("x-https://x.com/?file=src/a.ts")).toEqual([]);
+    expect(texts("a+http://x.com/?file=src/a.ts")).toEqual([]);
+    expect(texts("v1.2.https://x.com/?file=src/a.ts")).toEqual([]);
+    expect(texts("(https://x.com/?file=src/a.ts) src/b.ts")).toEqual(["src/b.ts"]);
+  });
+
   it("excludes trailing punctuation", () => {
     expect(texts("open /tmp/sample/a.png.")).toEqual(["/tmp/sample/a.png"]);
     expect(texts("src/a.ts, src/b.ts;")).toEqual(["src/a.ts", "src/b.ts"]);
@@ -97,7 +106,15 @@ describe("findPathLinks", () => {
 
   it("stays linear on long runs that almost read as a URL or a path", () => {
     // A `\b` before the URL scheme made `a.a.a…` quadratic (~0.4s at 40k).
-    for (const text of ["a.".repeat(20_000), "a/".repeat(20_000), "a:".repeat(20_000), `/${"a".repeat(40_000)}`]) {
+    for (const text of [
+      "a.".repeat(20_000),
+      "1.".repeat(20_000),
+      "a-".repeat(20_000),
+      "a/".repeat(20_000),
+      "a:".repeat(20_000),
+      "a:/".repeat(15_000),
+      `/${"a".repeat(40_000)}`,
+    ]) {
       const t0 = performance.now();
       findPathLinks(text);
       expect(performance.now() - t0).toBeLessThan(50);
@@ -160,6 +177,17 @@ describe("activatePathLink", () => {
     await activatePathLink(linkOf("~/a.ts"), ctrl, o);
     expect(o.open).not.toHaveBeenCalled();
     expect(o.fail).toHaveBeenCalledWith("~/a.ts", expect.any(Error));
+  });
+});
+
+describe("activateWebLink", () => {
+  it("opens a URL on a ⌘- or Ctrl-click and ignores a plain click", () => {
+    const open = vi.fn();
+    activateWebLink({ metaKey: false, ctrlKey: false }, "https://example.com/", open);
+    expect(open).not.toHaveBeenCalled();
+    activateWebLink({ metaKey: true, ctrlKey: false }, "https://example.com/a", open);
+    activateWebLink({ metaKey: false, ctrlKey: true }, "https://example.com/b", open);
+    expect(open.mock.calls).toEqual([["https://example.com/a"], ["https://example.com/b"]]);
   });
 });
 
