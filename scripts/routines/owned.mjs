@@ -12,7 +12,9 @@
 // approval (octopush-web marketing/README.md "Owned accounts"). This script can
 // only create drafts: `saveToDraft: true` is fixed in DRAFT_INPUT and no other
 // Buffer mutation exists here. It never schedules, publishes, replies or
-// mentions anyone.
+// mentions anyone. Besides drafts it only uploads the post's clip or picture
+// (owned-media.mjs) to Buffer's media store, where an asset no post uses is
+// deleted after seven days.
 //
 //   owned.mjs check <weekly|release> [tag]   0 = go · 1 = already filed · 3 = no rulebook on main
 //   owned.mjs context <weekly|release> [tag] Markdown context for the agent (untrusted data, fenced)
@@ -22,8 +24,8 @@
 // The Actions log and this repo are public: only fixed messages, counts, post
 // ids and fingerprints are printed. The texts go in the private issue.
 //
-// social-owned.json: { posts: [{ id: "P1", pillar, x, bluesky, linkedin?, claims: [{ claim, source }], flags: [] }] }
-import { readFileSync } from "node:fs";
+// social-owned.json: { posts: [{ id: "P1", pillar, x, bluesky, linkedin?, claims: [{ claim, source }], flags: [], media? }] }
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { makeGh, ghForRepo, hasWebToken, APP_REPO, WEB_REPO, reportFatal } from "./gh.mjs";
@@ -33,6 +35,7 @@ import {
   LABEL, FREE_VS_PRO, NO_RULEBOOK, MAX_BODY, fence, fingerprint, normText, quote, unquote, oneLine, isEnglish,
   secretValues, secretProblems, extractUrls, rulebook, readWebFile, socialIssues, fileIssue, vision, planWording, presentsProRuns,
 } from "./social.mjs";
+import { parseMedia, mediaLabel, resolveMedia, releaseChanges, loadCatalog } from "./owned-media.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
@@ -145,12 +148,14 @@ export function sourceOk(raw) {
 export function checkPost(p) {
   const e = [];
   if (!p || typeof p !== "object" || Array.isArray(p)) return { errors: ["not an object"] };
-  const known = ["id", "pillar", ...CHANNELS, "claims", "flags"];
+  const known = ["id", "pillar", ...CHANNELS, "claims", "flags", "media"];
   for (const k of Object.keys(p)) if (!known.includes(k)) e.push("an unknown field");
   if (!/^P\d{1,2}$/.test(p.id ?? "")) e.push("id: P1–P99");
   if (!PILLARS.includes(p.pillar)) e.push("pillar: not one of the pillars");
   const flags = Array.isArray(p.flags) ? p.flags : [];
   if (!Array.isArray(p.flags) || flags.length > CAPS.flags || flags.some((f) => !FLAGS.includes(f))) e.push(`flags: a list from ${FLAGS.join(", ")}`);
+  const media = parseMedia(p.media);
+  if (!media) e.push("media: clip:<key>, change:<slug>, shot:<key>, blog or none");
   const texts = {};
   for (const ch of CHANNELS) {
     if (p[ch] === undefined && !REQUIRED.includes(ch)) continue;
@@ -164,7 +169,7 @@ export function checkPost(p) {
     if (!c || !str(c.claim, 1, CAPS.claim) || !sourceOk(c.source)) e.push(`claims #${j + 1}: a claim and a source (a release or a file at a release tag of the app repo, or an octopush.sh page)`);
   });
   if (e.length) return { errors: [...new Set(e)] };
-  return { post: { id: p.id, pillar: p.pillar, texts, claims: p.claims.map((c) => ({ claim: oneLine(c.claim), source: c.source })), flags, fp: fingerprint(texts.x), link: hasLink(texts) } };
+  return { post: { id: p.id, pillar: p.pillar, texts, claims: p.claims.map((c) => ({ claim: oneLine(c.claim), source: c.source })), flags, media, fp: fingerprint(texts.x), link: hasLink(texts) } };
 }
 
 /**
@@ -218,14 +223,18 @@ export const FOOTER = [
 ];
 
 export function bufferLine(b) {
-  return b.ok ? `Buffer: ${b.created} draft(s) saved${b.failed ? `, ${b.failed} failed` : ""}${b.skipped.length ? `; no Buffer channel for ${b.skipped.join(", ")}` : ""}. Open Buffer → Drafts to approve.` : `Buffer: not reached (${b.reason}). The posts are here only.`;
+  if (!b.ok) return `Buffer: not reached (${b.reason}). The posts are here only.`;
+  const media = b.withMedia || b.mediaMissing?.length
+    ? `; ${b.withMedia ?? 0} with a clip or picture${b.mediaMissing?.length ? `, ${b.mediaMissing.join(", ")} without (its media could not be made or uploaded)` : ""}` : "";
+  return `Buffer: ${b.created} draft(s) saved${b.failed ? `, ${b.failed} failed` : ""}${media}${b.skipped.length ? `; no Buffer channel for ${b.skipped.join(", ")}` : ""}. Open Buffer → Drafts to approve.`;
 }
 
 export function ownedBody({ posts, rejected = [], buffer, title }) {
   const L = [`${title}. ${posts.length} post(s) for X and Bluesky${posts.some((p) => p.texts.linkedin) ? ", some for the LinkedIn page" : ""}.`, ""];
   L.push(buffer.pending ? "Buffer: saving the drafts now; the result follows in a comment." : bufferLine(buffer), "");
   for (const p of posts) {
-    L.push(`### ${p.id} · ${p.pillar} · fp ${p.fp}${p.flags.length ? ` · ${p.flags.join(", ")}` : ""}`, "");
+    const media = p.media && p.media.kind !== "none" ? ` · ${mediaLabel(p.media)}` : "";
+    L.push(`### ${p.id} · ${p.pillar} · fp ${p.fp}${media}${p.flags.length ? ` · ${p.flags.join(", ")}` : ""}`, "");
     if (p.issueOnly) L.push("_Not sent to Buffer: it carries a flag. Check it against its sources, then paste it in Buffer yourself if it holds._", "");
     for (const ch of CHANNELS) if (p.texts[ch]) L.push(`**${ch}**`, "", quote(p.texts[ch]), "");
     L.push("<details><summary>Claims and sources</summary>", "", ...p.claims.map((c) => `- ${c.claim} ([source](${c.source}))`), "", "</details>", "");
@@ -266,6 +275,8 @@ export function seenFingerprints(issues, now, webIds, commentsOf = () => []) {
 // ------------------------------------------------------------------ Buffer (drafts only)
 
 export const BUFFER_API = "https://api.buffer.com";
+export const BUFFER_UPLOADS = "https://uploads.buffer.com/uploads";
+export const MAX_UPLOAD = { image: 10 * 1024 * 1024, video: 100 * 1024 * 1024 };
 /** The only post input this script ever sends. `saveToDraft: true` keeps every post a draft. */
 export const DRAFT_INPUT = Object.freeze({ schedulingType: "automatic", mode: "addToQueue", saveToDraft: true });
 const CREATE = `mutation CreateDraft($input: CreatePostInput!) {
@@ -278,26 +289,98 @@ const CREATE = `mutation CreateDraft($input: CreatePostInput!) {
 const ORGS = "query Orgs { account { organizations { id } } }";
 const CHANNELS_Q = "query Channels($input: ChannelsInput!) { channels(input: $input) { id service } }";
 const SERVICE = { twitter: "x", x: "x", bluesky: "bluesky", linkedin: "linkedin" };
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** An asset's status (developers.buffer.com, "Hosting media"). Ids are checked, so the query stays one of ours. */
+export const assetsQuery = (org, id) => {
+  if (!ID.test(org) || !ID.test(id)) throw new Error("buffer: a malformed id");
+  return `query Assets { assets(input: { organizationId: "${org}", ids: ["${id}"] }) { edges { node { id status type } } } }`;
+};
+const ASSETS_RE = /^query Assets \{ assets\(input: \{ organizationId: "[A-Za-z0-9_-]{1,64}", ids: \["[A-Za-z0-9_-]{1,64}"\] \}\) \{ edges \{ node \{ id status type \} \} \} \}$/;
 
-/** A minimal GraphQL client over fetch. Only the two queries and the draft mutation above are ever sent. */
-export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+/**
+ * A minimal GraphQL client over fetch. Only the two queries, the asset status
+ * query and the draft mutation above are ever sent. `call.upload` sends one
+ * file to Buffer's media store (a single tus request, as in "Hosting media").
+ */
+export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), timeoutMs = 60_000, uploadTimeoutMs = 180_000, clock = Date.now } = {}) {
   const allowed = new Set([ORGS, CHANNELS_Q, CREATE]);
-  return async function call(query, variables = {}) {
-    if (!allowed.has(query)) throw new Error("buffer: refusing a query this script doesn't define");
+  // A request's time limit: its own, cut to what is left before `until` (an absolute clock time).
+  const limit = (own, until) => {
+    const ms = until == null ? own : Math.min(own, until - clock());
+    if (ms < 1000) throw new Error("buffer: out of time");
+    return ms;
+  };
+  const b64 = (v) => Buffer.from(String(v)).toString("base64");
+  async function upload(bytes, filename, orgId, { until } = {}) {
+    if (!ID.test(orgId ?? "") || !/^[a-z0-9-]{1,64}\.(?:png|mp4)$/.test(filename)) throw new Error("buffer: a malformed upload");
+    const res = await fetchImpl(BUFFER_UPLOADS, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`, "Tus-Resumable": "1.0.0", "Content-Type": "application/offset+octet-stream",
+        "Upload-Length": String(bytes.length), "Upload-Metadata": `filename ${b64(filename)},organizationId ${b64(orgId)}`,
+      },
+      body: bytes,
+      signal: AbortSignal.timeout(limit(uploadTimeoutMs, until)),
+    });
+    if (res.status !== 201 && res.status !== 200) throw new Error(`buffer: upload HTTP ${res.status}`);
+    const a = await res.json().catch(() => null);
+    if (!ID.test(a?.id ?? "")) throw new Error("buffer: the upload returned no asset");
+    return { id: a.id, status: a.status ?? "processing" };
+  }
+  async function call(query, variables = {}, { until } = {}) {
+    if (!allowed.has(query) && !ASSETS_RE.test(query)) throw new Error("buffer: refusing a query this script doesn't define");
     for (let attempt = 1; ; attempt++) {
       const res = await fetchImpl(BUFFER_API, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
         body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(limit(timeoutMs, until)),
       });
-      if (res.status === 429 && attempt === 1) { await sleep(Math.min(60, Number(res.headers.get("retry-after")) || 15) * 1000); continue; }
+      if (res.status === 429 && attempt === 1) {
+        const wait = Math.min(60, Number(res.headers.get("retry-after")) || 15) * 1000;
+        if (until != null && clock() + wait >= until) throw new Error("buffer: out of time");
+        await sleep(wait); continue;
+      }
       if (!res.ok) throw new Error(`buffer: HTTP ${res.status}`);
       const json = await res.json();
       if (json.errors?.length) throw new Error("buffer: the API returned an error");
       return json.data;
     }
-  };
+  }
+  call.upload = upload;
+  call.sleep = sleep;
+  call.clock = clock;
+  return call;
 }
+
+/** All the media of one run together may wait this long, so the drafts are never cut off. */
+export const MEDIA_BUDGET_MS = 8 * 60_000;
+/** Bluesky takes images up to about 976 KB; a larger picture goes there as text. */
+const CHANNEL_IMAGE_MAX = { bluesky: 976_000 };
+
+/**
+ * Upload one post's media and wait until Buffer can attach it: an image is
+ * ready at once; a video is transcoded first. Polls as Buffer asks (5 s,
+ * doubling, at most 60 s apart), for at most `budgetMs`. Returns the asset id.
+ */
+export async function uploadMedia(call, orgId, m, { budgetMs = 5 * 60_000, clock = call.clock ?? Date.now } = {}) {
+  if (!m.bytes?.length || m.bytes.length > MAX_UPLOAD[m.type]) throw new Error("buffer: media missing or too large");
+  const until = clock() + budgetMs;   // a hard end: every request is cut to it
+  const a = await call.upload(m.bytes, m.filename, orgId, { until });
+  if (a.status === "ready") return a.id;
+  const sleep = call.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  for (let wait = 5000, spent = 0; spent + wait <= budgetMs && clock() + wait < until; spent += wait, wait = Math.min(60000, wait * 2)) {
+    await sleep(wait);
+    const node = (await call(assetsQuery(orgId, a.id), {}, { until }))?.assets?.edges?.[0]?.node;
+    if (node?.status === "ready") return a.id;
+    if (node?.status === "failed") throw new Error("buffer: the media failed to process");
+  }
+  throw new Error("buffer: the media was still processing");
+}
+
+/** The assets entry of a draft for an uploaded file. */
+export const assetInput = (m, id) =>
+  m.type === "video" ? { video: { id } } : { image: m.alt ? { id, metadata: { altText: m.alt } } : { id } };
 
 /**
  * The Buffer channel id per our channel name. A pinned id (repo variables
@@ -326,28 +409,63 @@ export async function bufferChannels(call, orgId, pinned = {}) {
     else if (by[ch]?.length === 1) out[ch] = by[ch][0];
     else if (by[ch]?.length > 1) ambiguous.push(ch);
   }
-  return { ids: out, ambiguous, missing };
+  return { ids: out, ambiguous, missing, org };
 }
 
-/** Save each post as a Buffer draft on each channel it has text for. Never schedules. */
-export async function saveDrafts(call, posts, { orgId, pinned = {}, log = console.log, err = console.error } = {}) {
-  const { ids, ambiguous, missing } = await bufferChannels(call, orgId, pinned);
+/**
+ * Save each post as a Buffer draft on each channel it has text for. Never schedules.
+ * `mediaOf(post)` gives the post's clip or picture ({ bytes, filename, type, alt }) or null;
+ * it is uploaded once and attached on every channel. When it can't be made or uploaded,
+ * the drafts go out as text and the issue says which posts lack their media.
+ */
+export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = async () => null, mediaBudgetMs = MEDIA_BUDGET_MS, clock = Date.now, log = console.log, err = console.error } = {}) {
+  const { ids, ambiguous, missing, org } = await bufferChannels(call, orgId, pinned);
   if (ambiguous.length) err(`buffer: several channels for ${ambiguous.join(", ")}: pin one with BUFFER_CHANNEL_<NAME>; skipped`);
   if (missing.length) err(`buffer: the pinned channel for ${missing.join(", ")} is not in the organization: skipped`);
   const skipped = CHANNELS.filter((ch) => !ids[ch] && posts.some((p) => p.texts[ch]));
-  let created = 0, failed = 0;
+  let created = 0, failed = 0, withMedia = 0;
+  const mediaMissing = [];
+  const lacks = (id) => { if (!mediaMissing.includes(id)) mediaMissing.push(id); };
+  const uploaded = new Map();   // media key → asset id: a clip two posts share is uploaded once
+  const deadline = clock() + mediaBudgetMs;
+  const until = (call.clock ?? Date.now)() + mediaBudgetMs;   // the same end, on the Buffer client's clock
+  const create = async (input, opts) => {
+    try { return Boolean((await call(CREATE, { input }, opts))?.createPost?.post?.id); } catch { return false; }
+  };
   for (const p of posts) {
+    if (!CHANNELS.some((ch) => p.texts[ch] && ids[ch])) continue;
+    let m = null, asset = null, attached = false;
+    if (p.media && p.media.kind !== "none") {
+      try {
+        if (deadline - clock() < 5000) throw new Error("no time left for media");
+        m = await mediaOf(p);
+        if (!m) throw new Error("no media");
+        const key = m.key ?? m.filename;
+        let id = uploaded.get(key);
+        if (!id) {
+          const left = deadline - clock();
+          if (left < 5000) throw new Error("no time left for media");
+          id = await uploadMedia(call, org, m, { budgetMs: Math.min(5 * 60_000, left) });
+          uploaded.set(key, id);
+        }
+        asset = assetInput(m, id);
+      } catch { lacks(p.id); err(`${p.id}: its ${p.media.kind} could not be made or uploaded; drafting the text alone`); }
+    }
     for (const ch of CHANNELS) {
       if (!p.texts[ch] || !ids[ch]) continue;
-      const input = { ...DRAFT_INPUT, channelId: ids[ch], text: p.texts[ch] };
-      try {
-        const r = (await call(CREATE, { input }))?.createPost;
-        if (r?.post?.id) { created++; log(`${p.id} ${ch}: draft saved`); }
-        else { failed++; err(`${p.id} ${ch}: Buffer refused the draft`); }
-      } catch { failed++; err(`${p.id} ${ch}: the request failed`); }
+      const base = { ...DRAFT_INPUT, channelId: ids[ch], text: p.texts[ch] };
+      const fits = asset && !(m.type === "image" && m.bytes.length > (CHANNEL_IMAGE_MAX[ch] ?? Infinity));
+      if (asset && !fits) { lacks(p.id); err(`${p.id} ${ch}: the picture is too large for ${ch}; drafting the text alone`); }
+      // A draft with media counts against the media deadline too; out of time, it goes as text.
+      if (fits && await create({ ...base, assets: [asset] }, { until })) { created++; attached = true; log(`${p.id} ${ch}: draft saved`); continue; }
+      // A draft with media that timed out after Buffer saved it leaves a text twin: both are only drafts.
+      if (fits) { lacks(p.id); err(`${p.id} ${ch}: Buffer refused the draft with its media; trying the text alone`); }
+      if (await create(base)) { created++; log(`${p.id} ${ch}: draft saved`); }
+      else { failed++; err(`${p.id} ${ch}: Buffer refused the draft`); }
     }
+    if (attached) withMedia++;   // counted once a draft really carries it
   }
-  return { ok: true, created, failed, skipped };
+  return { ok: true, created, failed, skipped, withMedia, mediaMissing };
 }
 
 // ------------------------------------------------------------------ GitHub
@@ -376,6 +494,20 @@ export function blogPosts(web) {
   });
 }
 
+/** The media the agent may name (from this checkout's catalog and, for a release, its changesets). */
+export function mediaContext(kind, tag, { catalog = loadCatalog(), root } = {}) {
+  const L = ["## Media you can attach (the `media` field)", "",
+    "Clips are short recordings of the real app on sample data, with captions. Prefer one for a post about a feature.", ""];
+  for (const [k, c] of Object.entries(catalog.clips ?? {})) L.push(`- \`clip:${k}\`: ${oneLine(c.about)}`);
+  for (const [k, s] of Object.entries(catalog.shots ?? {})) L.push(`- \`shot:${k}\`: screenshot, ${oneLine(s.about)}`);
+  L.push("- `blog`: the cover image of the blog post the text links to", "- `none`: text only");
+  if (kind === "release") {
+    const ch = releaseChanges(tag, ...(root ? [root] : []));
+    L.push("", `This release's own clips (\`change:<slug>\`), from whats-new/ in this checkout: ${ch.length ? ch.map((c) => `\`change:${c}\``).join(", ") : "none"}.`);
+  }
+  return L;
+}
+
 export function buildContext(kind, { web, app, now, webIds, visionText, tag }) {
   const date = localDate(new Date(now));
   const book = rulebook(web);
@@ -400,6 +532,7 @@ export function buildContext(kind, { web, app, now, webIds, visionText, tag }) {
   if (!rels.length) L.push("(no stable release readable: make no claim about Octopush features)", "");
   for (const r of rels) L.push(fence(`${r.tag_name} · published ${r.published_at} · ${r.html_url}\n\n${String(r.body ?? "").slice(0, 8000)}`, `release ${r.tag_name}`), "");
   if (kind === "release") L.push(`This run is for ${tag}: write 1–2 posts about what it changed, from its notes above.`, "");
+  L.push(...mediaContext(kind, tag), "");
   const blog = blogPosts(web);
   L.push("## Blog posts on octopush.sh (link as https://octopush.sh/blog/<slug>/)", "", ...(blog.length ? blog.map((b) => `- ${b.slug}: ${oneLine(b.title)}`) : ["- none readable"]), "");
   const issues = socialIssues(web);
@@ -412,7 +545,29 @@ export function buildContext(kind, { web, app, now, webIds, visionText, tag }) {
 
 const issueNumber = (url) => Number(/\/issues\/(\d+)/.exec(String(url ?? ""))?.[1]) || null;
 
-export async function post(raw, { web, now, webIds, kind = "weekly", tag, seed = false, env = process.env, buffer = null, log = console.log, err = console.error }) {
+/**
+ * The bytes of a post's media, or null: a recorded clip from `dir` (the workflow's
+ * record step), a screenshot of this checkout, or a blog cover image from octopush.sh.
+ */
+export function makeMediaOf({ catalog, tag = null, dir = null, fetchImpl = fetch, root } = {}) {
+  return async (p) => {
+    const r = resolveMedia(p.media, p.texts, { catalog, tag, ...(root ? { root } : {}) });
+    if (!r) return null;
+    if (r.kind === "clip") {
+      const f = dir && join(dir, `${r.name}.mp4`);
+      if (!f || !existsSync(f) || statSync(f).size > MAX_UPLOAD.video) return null;
+      return { key: `clip:${r.name}`, bytes: readFileSync(f), filename: `${r.name}.mp4`, type: "video" };
+    }
+    if (r.kind === "shot") return { key: `shot:${r.file}`, bytes: readFileSync(r.file), filename: `${r.file.split("/").pop()}`, type: "image", alt: r.alt };
+    const res = await fetchImpl(r.url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
+    if (!res.ok || !/^image\/png\b/.test(res.headers.get("content-type") ?? "")) return null;
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (!bytes.length || bytes.length > MAX_UPLOAD.image) return null;
+    return { key: r.url, bytes, filename: `blog-${r.slug.slice(0, 59)}.png`, type: "image", alt: "Cover image of the Octopush blog post" };
+  };
+}
+
+export async function post(raw, { web, now, webIds, kind = "weekly", tag, seed = false, env = process.env, buffer = null, mediaOf = async () => null, log = console.log, err = console.error }) {
   const date = localDate(new Date(now));
   const title = kind === "release" ? TITLE.release(date, tag) : TITLE.weekly(date);
   if (!ownedAllowed(rulebook(web))) { log("::warning title=rulebook::octopush-web main has no \"Owned accounts\" rulebook section — nothing filed or drafted"); return 0; }
@@ -436,7 +591,7 @@ export async function post(raw, { web, now, webIds, kind = "weekly", tag, seed =
   if (!buffer) { log("::warning title=buffer::no BUFFER_API_KEY: posts filed in the issue only"); return 0; }
   if (!toBuffer.size) return 0;
   let state;
-  try { state = await saveDrafts(buffer, [...toBuffer], { orgId: env.BUFFER_ORGANIZATION_ID || null, pinned: { x: env.BUFFER_CHANNEL_X, bluesky: env.BUFFER_CHANNEL_BLUESKY, linkedin: env.BUFFER_CHANNEL_LINKEDIN }, log, err }); }
+  try { state = await saveDrafts(buffer, [...toBuffer], { orgId: env.BUFFER_ORGANIZATION_ID || null, pinned: { x: env.BUFFER_CHANNEL_X, bluesky: env.BUFFER_CHANNEL_BLUESKY, linkedin: env.BUFFER_CHANNEL_LINKEDIN }, mediaOf, log, err }); }
   catch (e) { state = { ok: false, reason: /^buffer: /.test(e?.message ?? "") ? e.message.slice(8) : "the Buffer request failed" }; err(`buffer: ${state.reason}`); }
   const target = existing ?? { number: issueNumber(url), html_url: url };
   if (target.number) fileIssue(web, { title, body: bufferLine(state), existing: target });
@@ -474,7 +629,8 @@ async function main() {
   assertActingAs(web, webIds.builder, ids);
   const key = (process.env.BUFFER_API_KEY ?? "").trim();
   const raw = readFileSync(cmd === "seed" ? SEED_FILE : a, "utf8");
-  return post(raw, { web, now, webIds, kind, tag, seed: cmd === "seed", buffer: key ? makeBuffer(key) : null });
+  const mediaOf = makeMediaOf({ catalog: loadCatalog(), tag, dir: process.env.OWNED_MEDIA_DIR || null });
+  return post(raw, { web, now, webIds, kind, tag, seed: cmd === "seed", buffer: key ? makeBuffer(key) : null, mediaOf });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
