@@ -694,6 +694,12 @@ export interface HandoffRun {
   handoffAt: string;
 }
 
+/** A workspace's waiting brief and its stamp (`get_workspace_handoff`). */
+export interface WorkspaceBrief {
+  brief: string;
+  handoffAt: string;
+}
+
 /** What waits to begin (`list_handoffs`). */
 export interface Handoffs {
   workspaces: HandoffWorkspace[];
@@ -2201,10 +2207,15 @@ export const ipc = {
    *  begun (#1686): Mission Control's "Waiting to begin". */
   listHandoffs: () => invoke<Handoffs>("list_handoffs"),
 
-  /** The brief waiting on a workspace, cleared as it is read (once; `null`
-   *  when there is none or another window took it). Never sent from here. */
-  takeWorkspaceHandoff: (workspaceId: string) =>
-    invoke<string | null>("take_workspace_handoff", { workspaceId }),
+  /** The brief waiting on a workspace and its stamp, read without clearing
+   *  it (`null` when there is none). Never sent from here. */
+  getWorkspaceHandoff: (workspaceId: string) =>
+    invoke<WorkspaceBrief | null>("get_workspace_handoff", { workspaceId }),
+
+  /** Clear the brief stamped `handoffAt`: the draft holding it was sent,
+   *  dismissed or emptied. A newer brief stays. */
+  clearWorkspaceHandoff: (workspaceId: string, handoffAt: string) =>
+    invoke<boolean>("clear_workspace_handoff", { workspaceId, handoffAt }),
 
   /** The app noticed hand-offs change under it (octopush-mcp wrote). */
   onHandoffsChanged: (handler: (changed: HandoffChanged) => void) =>

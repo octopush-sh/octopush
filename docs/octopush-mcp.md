@@ -54,7 +54,7 @@ SQLite store the desktop app uses.
 | `get_workspace` | read | One workspace: branch, path, status, linked issue. |
 | `list_missions` | read | A project's missions (threads of intent): intent, title, status, the two isolation axes, linked workspace/issue. |
 | `get_mission` | read | One mission by id. |
-| `create_workspace` | author | Ensure a workspace for a branch (explicit branch used **verbatim**; task-derived ones slugified). Returns `status`: created \| adopted \| existed \| restored. Reuses a tracked workspace, **adopts** an already-checked-out branch rather than failing, else creates a worktree. **Pairs the workspace with a mission** — pass `intent` (`build` default / `fix`) — so MCP-created workspaces match the app's "no workspace without a mission" guarantee. Never duplicates. The one tool that touches git. Shows in the rail on next focus/refresh. Optional `brief` hands the work over (see below). |
+| `create_workspace` | author | Ensure a workspace for a branch (explicit branch used **verbatim**; task-derived ones slugified). Returns `status`: created \| adopted \| existed \| restored. Reuses a tracked workspace, **adopts** an already-checked-out branch rather than failing, else creates a worktree. **Pairs the workspace with a mission** — pass `intent` (`build` default / `fix`) — so MCP-created workspaces match the app's "no workspace without a mission" guarantee. Never duplicates. The one tool that touches git. Shows in the rail on next focus/refresh. Optional `brief` hands the work over, only with a workspace the call creates (see below). |
 | `create_mission` | author | Author a mission (a thread of intent). For code work prefer `create_workspace` (it pairs a `build` mission); use this for missions with no worktree (design/probe) or to attach a specific intent/isolation. Authoring only — never executes. |
 | `link_workspace_issue` | author | Link/unlink a workspace to an issue key (metadata only). |
 | `create_run` | author | Stage a run in `draft` from a pipeline + task (does **not** start it). The app lists it as waiting to begin and notifies the user. |
@@ -70,19 +70,28 @@ SQLite store the desktop app uses.
 
 `create_workspace` takes an optional `brief`: the prompt for the agent that will
 work in the workspace. Octopush stores it on the workspace, notifies the user
-(one macOS notification, under the "Notify when a crew needs you" setting) and
-lists the workspace in Mission Control's **Waiting to begin**. When the user
-opens the workspace, the brief is placed in its Talk composer, **unsent**, with a
-line saying an agent wrote it through Octopush's MCP server; it comes out once.
-Runs staged with `create_run` are listed there too until they are begun.
-Nothing handed over is ever sent, started or approved for the user.
+(one macOS notification per look at the store, under the "Notify when a crew
+needs you" setting) and lists the workspace in Mission Control's **Waiting to
+begin**. When the user opens the workspace, the brief is placed in its Talk
+composer, **unsent**, with a line saying an agent wrote it through Octopush's MCP
+server. It stays stored until the user sends, dismisses or empties that draft, so
+switching away, reloading or quitting doesn't lose it. Runs staged with
+`create_run` are listed there too until they are begun. Nothing handed over is
+ever sent, started or approved for the user.
 
 The brief is plain text of at most 32,768 bytes (UTF-8). CRLF line ends become
 `\n` and the ends are trimmed; a blank brief is no brief. Newlines and tabs are
 fine; any other control character, a bidirectional mark or an invisible
-character is refused, so the user reads what will be sent. A refusal is an
-in-band tool error, returned before any git work. A newer brief replaces one
-still waiting. The answer then carries `handoff { briefBytes, handoffAt, note }`.
+character is refused, so the user reads what will be sent. A brief starting with
+`$ ` or `/run ` is refused: Talk would run it as a shell command instead of
+sending it to the agent. A brief only goes with a workspace the call creates: it
+is refused when a workspace already tracks the branch, or when the branch is the
+project's main checkout (pass a new branch, or omit it). A refusal is an in-band
+tool error, returned before any git work. The answer then carries
+`handoff { briefBytes, handoffAt, note }`.
+
+The workspace's `task` and `name`, and `create_run`'s `task`, refuse the same
+control, bidirectional and invisible characters.
 
 The app notices without window focus: it reads SQLite's `PRAGMA data_version`
 every few seconds while it runs and refreshes when another process wrote.

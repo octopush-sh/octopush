@@ -53,7 +53,7 @@ import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
 import { Bot, CircleHelp, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
-import { useHandoffStore } from "../../stores/handoffStore";
+import { useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
 import { Button, IconAction } from "../controls/Button";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { usePopoverFit } from "../genesis/Fact";
@@ -108,8 +108,15 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
 
   const [input, setInputState] = useState("");
   // The draft holds a brief an outside agent handed over (#1686): one line
-  // above the card says so, until it is sent or dismissed.
-  const [handoffNote, setHandoffNote] = useState(false);
+  // above the card says so. The stored brief stays until this draft is
+  // sent, dismissed or emptied; leaving the workspace unsent gives the draft
+  // back to its own workspace. The ref mirrors it for the effects.
+  const [heldHandoff, setHeldHandoffState] = useState<HeldHandoff | null>(null);
+  const heldHandoffRef = useRef<HeldHandoff | null>(null);
+  function setHeldHandoff(held: HeldHandoff | null) {
+    heldHandoffRef.current = held;
+    setHeldHandoffState(held);
+  }
   // Ref mirrors input so key handlers always read the latest value without a
   // stale closure (the arrow-history logic depends on this).
   const inputRef = useRef("");
@@ -497,6 +504,14 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
 
   // Reset per-workspace prompt history when switching workspaces.
   useEffect(() => {
+    // An unsent draft holding a hand-off's brief (#1686) goes back to its
+    // own workspace, with its provenance, as a draft the secret guard holds
+    // does below: the brief is never lost to a switch.
+    const handoff = heldHandoffRef.current;
+    if (handoff && handoff.workspaceId !== workspaceId && inputRef.current.trim()) {
+      useHandoffStore.getState().giveBack(handoff, inputRef.current);
+    }
+    setHeldHandoff(null);
     historyRef.current = [];
     historyIdxRef.current = -1;
     setInput("");
@@ -510,7 +525,6 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     setContextGuard(null);
     expandingRef.current = false;
     setExpanding(false);
-    setHandoffNote(false);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId]);
@@ -529,10 +543,33 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const typed = inputRef.current;
     setInput(typed.trim() ? `${typed.replace(/\s+$/, "")}\n\n${seed}` : seed);
     // A brief an outside agent handed over (#1686) says where it came from.
-    if (useHandoffStore.getState().takeProvenance(workspaceId)) setHandoffNote(true);
+    const handoff = useHandoffStore.getState().takeProvenance(workspaceId);
+    if (handoff) setHeldHandoff(handoff);
     textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composerSeed, workspaceId, takeComposerSeed]);
+
+  // The hand-off's draft is done with (#1686): sent, dismissed or emptied.
+  // Its stored brief is cleared; the text, if any, stays an ordinary draft.
+  function finishHandoff() {
+    const held = heldHandoffRef.current;
+    if (!held) return;
+    setHeldHandoff(null);
+    void useHandoffStore.getState().finish(held);
+  }
+  useEffect(() => {
+    const held = heldHandoffRef.current;
+    if (held && held.workspaceId === workspaceId && !input.trim()) finishHandoff();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [input]);
+  // Unmounted with the draft unsent (a project switch), it goes back too.
+  useEffect(
+    () => () => {
+      const held = heldHandoffRef.current;
+      if (held && inputRef.current.trim()) useHandoffStore.getState().giveBack(held, inputRef.current);
+    },
+    [],
+  );
 
   // Text handed over from another surface (Review's "Ask Talk about this"):
   // appended to the draft on its own word, caret after it, focus here.
@@ -659,8 +696,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const hasAttachments =
       useChatStore.getState().getAttachments(workspaceId).length > 0;
     if ((!trimmed && !hasAttachments) || streaming || expandingRef.current) return;
+    finishHandoff();
     setInput("");
-    setHandoffNote(false);
     // The next draft estimates its tokens afresh (a diff or session moves on).
     resetEstimates();
     historyIdxRef.current = -1;
@@ -882,6 +919,10 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      // A held Enter sends once, never again on its repeats: a key held from
+      // another surface (a card opened with Enter) can't send a draft it
+      // just seeded.
+      if (e.repeat) return;
       handleSend();
     }
   }
@@ -963,7 +1004,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
       </Reveal>
       {/* A brief an outside agent handed over (#1686): where it came from,
           and that nothing has gone anywhere yet. */}
-      <Reveal open={handoffNote}>
+      <Reveal open={heldHandoff !== null}>
         <p
           role="status"
           data-tour="talk-handoff-note"
@@ -973,7 +1014,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           <span className="min-w-0 flex-1">
             Written by an agent through Octopush's MCP server. Nothing is sent until you send it.
           </span>
-          <IconAction icon={X} label="Dismiss this note" onClick={() => setHandoffNote(false)} className="-my-1.5" />
+          <IconAction icon={X} label="Dismiss this note" onClick={finishHandoff} className="-my-1.5" />
         </p>
       </Reveal>
       {/* The composer card (spec §3.1): panel, a soft hairline that turns

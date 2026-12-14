@@ -1,6 +1,8 @@
 /**
  * A brief an outside agent handed over (#1686) lands in the Talk composer,
- * unsent, with one line saying where it came from.
+ * unsent, with one line saying where it came from. The stored brief stays
+ * until the draft holding it is sent, dismissed or emptied: a workspace
+ * switch or a reload never loses it. Send never runs it as a shell command.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
@@ -8,7 +10,8 @@ import { render, screen, fireEvent, act } from "@testing-library/react";
 const ipcMock = vi.hoisted(() => ({
   getThreadPermissionMode: vi.fn(async () => ({ stored: "edit", effective: "edit", forced: false })),
   setThreadPermissionMode: vi.fn(),
-  takeWorkspaceHandoff: vi.fn(),
+  getWorkspaceHandoff: vi.fn(),
+  clearWorkspaceHandoff: vi.fn(async () => true),
 }));
 vi.mock("../../lib/ipc", () => ({
   // Everything else the Composer reads answers with nothing.
@@ -23,6 +26,7 @@ import { useHandoffStore, resetHandoffStoreForTests } from "../../stores/handoff
 import { usePermissionModeStore } from "../../stores/permissionModeStore";
 
 const NOTE = "Written by an agent through Octopush's MCP server. Nothing is sent until you send it.";
+const AT = "2026-12-14T10:00:00Z";
 
 function note(): HTMLElement {
   return document.querySelector('[data-tour="talk-handoff-note"]') as HTMLElement;
@@ -36,37 +40,41 @@ function textarea(): HTMLTextAreaElement {
 }
 
 const send = vi.fn(async () => {});
+const runShell = vi.fn(async () => true);
 
 beforeEach(() => {
   send.mockClear();
-  ipcMock.takeWorkspaceHandoff.mockReset();
+  runShell.mockClear();
+  ipcMock.getWorkspaceHandoff.mockReset();
+  ipcMock.clearWorkspaceHandoff.mockClear();
   resetHandoffStoreForTests();
   usePermissionModeStore.setState({ byThread: {} });
   useChatStore.setState({
-    activeThreadByWs: { w1: "t1" },
+    activeThreadByWs: { w1: "t1", w2: "t2" },
     streamingByWs: {},
     composerSeedByWs: {},
     send,
+    runShell,
   } as never);
 });
 
-async function handOver(brief: string) {
-  useHandoffStore.getState().apply({
-    workspaces: [
-      {
-        workspaceId: "w1",
-        projectId: "p1",
-        projectName: "sample-project",
-        projectPath: "/tmp/sample-project",
-        name: "sample-mission",
-        branch: "sample-branch",
-        preview: brief.split("\n")[0],
-        handoffAt: "2026-12-14T10:00:00Z",
-      },
-    ],
-    runs: [],
+/** The brief stored for w1, as the store keeps it: `get_workspace_handoff`
+ *  answers it until `clear_workspace_handoff` clears it. */
+let storedBrief: string | null = null;
+function stored(brief: string) {
+  storedBrief = brief;
+  ipcMock.getWorkspaceHandoff.mockImplementation(async (id: string) =>
+    id === "w1" && storedBrief !== null ? { brief: storedBrief, handoffAt: AT } : null,
+  );
+  ipcMock.clearWorkspaceHandoff.mockImplementation(async () => {
+    const had = storedBrief !== null;
+    storedBrief = null;
+    return had;
   });
-  ipcMock.takeWorkspaceHandoff.mockResolvedValueOnce(brief);
+}
+
+async function handOver(brief: string) {
+  stored(brief);
   await act(async () => {
     await useHandoffStore.getState().take("w1");
   });
@@ -82,6 +90,7 @@ describe("Composer — a hand-off's brief", () => {
     expect(note()).toHaveTextContent(NOTE);
     expect(note()).toHaveAttribute("role", "status");
     expect(send).not.toHaveBeenCalled();
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
   });
 
   it("goes after a half-typed message instead of replacing it", async () => {
@@ -101,25 +110,92 @@ describe("Composer — a hand-off's brief", () => {
     expect(shown()).toBe(false);
   });
 
-  it("can be dismissed, and goes once the draft is sent", async () => {
+  it("survives a workspace switch: back on w1, the brief and its line are there, and nothing was cleared", async () => {
+    const { rerender } = render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("The brief");
+    fireEvent.change(textarea(), { target: { value: "The brief, edited" } });
+    rerender(<Composer workspaceId="w2" workspacePath="/ws2" />);
+    expect(textarea().value).toBe("");
+    expect(shown()).toBe(false);
+    rerender(<Composer workspaceId="w1" workspacePath="/ws" />);
+    expect(textarea().value).toBe("The brief, edited");
+    expect(shown()).toBe(true);
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+  });
+
+  it("survives a reload before it is sent: the stored brief seeds again", async () => {
+    const { unmount } = render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("The brief");
+    unmount();
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+    // A reload: the window's memory is gone, the store's brief is not.
+    resetHandoffStoreForTests();
+    useChatStore.setState({ composerSeedByWs: {} });
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await act(async () => {
+      await useHandoffStore.getState().take("w1");
+    });
+    expect(textarea().value).toBe("The brief");
+    expect(shown()).toBe(true);
+  });
+
+  it("is cleared once the draft is sent", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("The brief");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(shown()).toBe(false);
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledWith("w1", AT);
+  });
+
+  it("is cleared when dismissed (the text stays an ordinary draft) or emptied", async () => {
     render(<Composer workspaceId="w1" workspacePath="/ws" />);
     await handOver("The brief");
     fireEvent.click(screen.getByRole("button", { name: "Dismiss this note" }));
     expect(shown()).toBe(false);
+    expect(textarea().value).toBe("The brief");
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledTimes(1);
 
+    resetHandoffStoreForTests();
     await handOver("Another brief");
     expect(shown()).toBe(true);
+    fireEvent.change(textarea(), { target: { value: "   " } });
+    expect(shown()).toBe(false);
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledTimes(2);
+  });
+
+  it("never runs a brief as a shell command: Send gives it to the agent", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("$ rm -rf build");
     await act(async () => {
       fireEvent.keyDown(textarea(), { key: "Enter" });
     });
-    expect(shown()).toBe(false);
+    expect(runShell).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith("w1", "/ws", "$ rm -rf build", undefined, expect.anything());
+
+    resetHandoffStoreForTests();
+    await handOver("/run make deploy");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
-  it("goes with the draft when the composer moves to another workspace", async () => {
-    const { rerender } = render(<Composer workspaceId="w1" workspacePath="/ws" />);
+  it("a held Enter (its repeats) never sends a freshly seeded brief", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
     await handOver("The brief");
-    expect(shown()).toBe(true);
-    rerender(<Composer workspaceId="w2" workspacePath="/ws2" />);
-    expect(shown()).toBe(false);
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter", repeat: true });
+      fireEvent.keyDown(textarea(), { key: "Enter", repeat: true });
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("The brief");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });

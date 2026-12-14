@@ -1,18 +1,22 @@
 /** The hand-off store (#1686): a brief goes into the Talk composer, unsent,
- *  once. */
+ *  once a session; the stored brief stays until the draft holding it is
+ *  done with. */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const ipcMock = vi.hoisted(() => ({
   listHandoffs: vi.fn(),
-  takeWorkspaceHandoff: vi.fn(),
+  getWorkspaceHandoff: vi.fn(),
+  clearWorkspaceHandoff: vi.fn(async () => true),
 }));
 vi.mock("../lib/ipc", () => ({ ipc: ipcMock }));
 
-import { resetHandoffStoreForTests, useHandoffStore } from "./handoffStore";
+import { composerSafe, resetHandoffStoreForTests, useHandoffStore } from "./handoffStore";
 import { useChatStore } from "./chatStore";
+import { parseShellCommand } from "../lib/shellCommand";
 import type { HandoffWorkspace, Handoffs } from "../lib/ipc";
 
-const ws = (id: string, at = "2026-12-14T10:00:00Z"): HandoffWorkspace => ({
+const AT = "2026-12-14T10:00:00Z";
+const ws = (id: string, at = AT): HandoffWorkspace => ({
   workspaceId: id,
   projectId: "p1",
   projectName: "sample-project",
@@ -26,57 +30,85 @@ const list = (...workspaces: HandoffWorkspace[]): Handoffs => ({ workspaces, run
 
 beforeEach(() => {
   ipcMock.listHandoffs.mockReset();
-  ipcMock.takeWorkspaceHandoff.mockReset();
+  ipcMock.getWorkspaceHandoff.mockReset();
+  ipcMock.clearWorkspaceHandoff.mockClear();
   resetHandoffStoreForTests();
   useChatStore.setState({ composerSeedByWs: {} });
 });
 
 describe("handoffStore.take", () => {
-  it("seeds the composer with the brief and marks where it came from; nothing is sent", async () => {
+  it("seeds the composer with the brief and holds where it came from; nothing is sent or cleared", async () => {
     const send = vi.spyOn(useChatStore.getState(), "send");
     useHandoffStore.getState().apply(list(ws("w1")));
-    ipcMock.takeWorkspaceHandoff.mockResolvedValueOnce("Add a dark mode toggle.\nKeep the tests green.");
+    ipcMock.getWorkspaceHandoff.mockResolvedValue({ brief: "Add a dark mode toggle.\nKeep the tests green.", handoffAt: AT });
     expect(await useHandoffStore.getState().take("w1")).toBe(true);
     expect(useChatStore.getState().composerSeedByWs.w1).toBe("Add a dark mode toggle.\nKeep the tests green.");
-    expect(useHandoffStore.getState().workspaces).toEqual([]);
-    expect(useHandoffStore.getState().takeProvenance("w1")).toBe(true);
-    // The flag is taken with the seed, once.
-    expect(useHandoffStore.getState().takeProvenance("w1")).toBe(false);
+    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT });
+    // The hold is taken with the seed, once.
+    expect(useHandoffStore.getState().takeProvenance("w1")).toBeNull();
+    // Still waiting: it hasn't begun.
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("seeds once: a second open (another window took it, or a double click) seeds nothing", async () => {
+  it("seeds once a session: a second open, or one while the first reads, seeds nothing more", async () => {
     useHandoffStore.getState().apply(list(ws("w1")));
-    let resolve: (v: string | null) => void = () => {};
-    ipcMock.takeWorkspaceHandoff.mockImplementationOnce(() => new Promise((r) => (resolve = r)));
+    let resolve: (v: unknown) => void = () => {};
+    ipcMock.getWorkspaceHandoff.mockImplementationOnce(() => new Promise((r) => (resolve = r)));
     const first = useHandoffStore.getState().take("w1");
-    // While the first take is in flight, a second asks nothing.
     expect(await useHandoffStore.getState().take("w1")).toBe(false);
-    resolve("the brief");
+    resolve({ brief: "the brief", handoffAt: AT });
     expect(await first).toBe(true);
-    // The backend hands it out once: a later take gets null and seeds nothing more.
-    ipcMock.takeWorkspaceHandoff.mockResolvedValueOnce(null);
+    ipcMock.getWorkspaceHandoff.mockResolvedValue({ brief: "the brief", handoffAt: AT });
     expect(await useHandoffStore.getState().take("w1")).toBe(false);
     expect(useChatStore.getState().composerSeedByWs.w1).toBe("the brief");
-    expect(ipcMock.takeWorkspaceHandoff).toHaveBeenCalledTimes(2);
+    // A reload starts the session afresh: the stored brief seeds again.
+    resetHandoffStoreForTests();
+    useChatStore.setState({ composerSeedByWs: {} });
+    expect(await useHandoffStore.getState().take("w1")).toBe(true);
+    expect(useChatStore.getState().composerSeedByWs.w1).toBe("the brief");
   });
 
-  it("a list read before the take committed doesn't bring the card back; a newer brief does", async () => {
-    useHandoffStore.getState().apply(list(ws("w1")));
-    ipcMock.takeWorkspaceHandoff.mockResolvedValueOnce("the brief");
-    await useHandoffStore.getState().take("w1");
-    useHandoffStore.getState().apply(list(ws("w1")));
-    expect(useHandoffStore.getState().workspaces).toEqual([]);
-    useHandoffStore.getState().apply(list(ws("w1", "2026-12-14T11:00:00Z")));
-    expect(useHandoffStore.getState().workspaces.map((w) => w.handoffAt)).toEqual(["2026-12-14T11:00:00Z"]);
+  it("puts a brief Talk would run as a shell command behind the \\ escape", async () => {
+    for (const brief of ["$ rm -rf build", "  /run make deploy"]) {
+      resetHandoffStoreForTests();
+      useChatStore.setState({ composerSeedByWs: {} });
+      ipcMock.getWorkspaceHandoff.mockResolvedValue({ brief, handoffAt: AT });
+      await useHandoffStore.getState().take("w1");
+      const seeded = useChatStore.getState().composerSeedByWs.w1 ?? "";
+      expect(seeded.startsWith("\\")).toBe(true);
+      expect(parseShellCommand(seeded)).toBeNull();
+    }
+    expect(composerSafe("Fix the header.")).toBe("Fix the header.");
   });
 
-  it("keeps the card when the take fails, so the next open asks again", async () => {
+  it("keeps the card when the read fails, so the next open asks again", async () => {
     useHandoffStore.getState().apply(list(ws("w1")));
-    ipcMock.takeWorkspaceHandoff.mockRejectedValueOnce(new Error("database is locked"));
+    ipcMock.getWorkspaceHandoff.mockRejectedValueOnce(new Error("database is locked"));
     expect(await useHandoffStore.getState().take("w1")).toBe(false);
     expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
     expect(useChatStore.getState().composerSeedByWs.w1 ?? null).toBeNull();
+  });
+});
+
+describe("handoffStore.giveBack and finish", () => {
+  it("gives an unsent draft back to its own workspace, with its hold", () => {
+    useHandoffStore.getState().giveBack({ workspaceId: "w1", handoffAt: AT }, "the brief, edited");
+    expect(useChatStore.getState().composerSeedByWs.w1).toBe("the brief, edited");
+    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT });
+  });
+
+  it("clears the stored brief for its stamp, and a list read before that doesn't bring the card back", async () => {
+    useHandoffStore.getState().apply(list(ws("w1")));
+    await useHandoffStore.getState().finish({ workspaceId: "w1", handoffAt: AT });
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledWith("w1", AT);
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(false);
+    useHandoffStore.getState().apply(list(ws("w1")));
+    expect(useHandoffStore.getState().workspaces).toEqual([]);
+    // A newer brief shows.
+    useHandoffStore.getState().apply(list(ws("w1", "2026-12-14T11:00:00Z")));
+    expect(useHandoffStore.getState().workspaces.map((w) => w.handoffAt)).toEqual(["2026-12-14T11:00:00Z"]);
   });
 });
 

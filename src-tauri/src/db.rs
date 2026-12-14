@@ -1541,6 +1541,13 @@ impl Db {
         add_column_if_missing(&self.conn, "ALTER TABLE workspaces ADD COLUMN handoff_brief TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE workspaces ADD COLUMN handoff_at TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN handoff_at TEXT")?;
+        // `list_handoffs` reads only the few rows that carry one.
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_workspaces_handoff
+                 ON workspaces(handoff_at) WHERE handoff_brief IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_runs_handoff
+                 ON runs(handoff_at) WHERE handoff_at IS NOT NULL;",
+        )?;
 
         self.backfill_default_threads()?;
 
@@ -3614,9 +3621,15 @@ impl Db {
     // ── Hand-offs from outside agents (#1686) ───────────────────────────────
 
     /// Leave `brief` on a workspace for the person, stamped now: an outside
-    /// agent's hand-off through `octopush-mcp`. A brief still waiting there
-    /// is replaced, so the person gets the newest one. Returns the stamp.
+    /// agent's hand-off through `octopush-mcp`. The brief is checked here too
+    /// ([`crate::handoff::clean_brief`]), whoever calls: a blank, oversize,
+    /// hidden-character or shell-command brief is refused. A brief still
+    /// waiting there is replaced, so the person gets the newest one. Returns
+    /// the stamp.
     pub fn set_workspace_handoff(&self, workspace_id: &str, brief: &str) -> AppResult<String> {
+        let brief = crate::handoff::clean_brief(brief)
+            .map_err(crate::error::AppError::Other)?
+            .ok_or_else(|| crate::error::AppError::Other("brief is blank".into()))?;
         let at = Utc::now().to_rfc3339();
         let n = self.conn.execute(
             "UPDATE workspaces SET handoff_brief = ?2, handoff_at = ?3 WHERE id = ?1",
@@ -3628,27 +3641,37 @@ impl Db {
         Ok(at)
     }
 
-    /// The brief waiting on a workspace, cleared in the same transaction, so
-    /// it is handed out once: a second caller (another window, a reload)
-    /// gets `None`. IMMEDIATE takes the write lock before the read, so
-    /// `octopush-mcp` can't leave a newer brief between the read and the
-    /// clear and have it wiped unread. `handoff_at` stays: it says where the
-    /// workspace came from.
-    pub fn take_workspace_handoff(&self, workspace_id: &str) -> AppResult<Option<String>> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-        let brief: Option<String> = tx
+    /// The brief waiting on a workspace and its stamp, read without clearing
+    /// it: it stays stored until the draft holding it is sent, dismissed or
+    /// emptied ([`Db::clear_workspace_handoff`]), so a workspace switch, a
+    /// reload or a quit never loses it.
+    pub fn workspace_handoff(&self, workspace_id: &str) -> AppResult<Option<(String, String)>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
             .query_row(
-                "SELECT handoff_brief FROM workspaces WHERE id = ?1",
+                "SELECT handoff_brief, handoff_at FROM workspaces WHERE id = ?1",
                 params![workspace_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .flatten();
-        if brief.is_some() {
-            tx.execute("UPDATE workspaces SET handoff_brief = NULL WHERE id = ?1", params![workspace_id])?;
-        }
-        tx.commit()?;
-        Ok(brief)
+            .optional()?;
+        Ok(match row {
+            Some((Some(brief), at)) => Some((brief, at.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
+    /// Clear the brief stamped `handoff_at` on a workspace: the draft holding
+    /// it was sent, dismissed or emptied. One statement, compared on the
+    /// stamp, so a newer brief that arrived meanwhile stays waiting. True when
+    /// it cleared one. `handoff_at` itself stays: it says where the workspace
+    /// came from.
+    pub fn clear_workspace_handoff(&self, workspace_id: &str, handoff_at: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE workspaces SET handoff_brief = NULL
+             WHERE id = ?1 AND handoff_at = ?2 AND handoff_brief IS NOT NULL",
+            params![workspace_id, handoff_at],
+        )?;
+        Ok(n == 1)
     }
 
     /// Mark a run as staged by an outside agent (`octopush-mcp` `create_run`):

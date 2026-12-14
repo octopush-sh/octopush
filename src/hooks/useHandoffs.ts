@@ -34,12 +34,15 @@ export function useHandoffWatch(refresh: (changed: HandoffChanged) => void): voi
 
 /**
  * Opening a workspace whose brief waits (#1686) lands on its Talk, with the
- * brief in the composer, unsent; the brief is taken once. "Opening" is the
- * workspace becoming the active one (a rail click, a jump, the launch
- * restoring it), looked at once the list has been read. The effect reads the
- * list but doesn't follow it: a brief that arrives for the workspace already
- * on screen doesn't pull the person away from what they are doing (the
- * notification and Mission Control say so).
+ * brief in the composer, unsent. "Opening" is the workspace becoming the
+ * active one, so on screen (a rail click, a jump, the launch restoring it),
+ * looked at once the list has been read. It switches to Talk only when it
+ * seeds the brief: once a session, and again after a relaunch while the
+ * brief is still unsent; a draft given back on a switch waits in Talk without
+ * pulling the person there. The effect reads the list but doesn't follow it:
+ * a brief that arrives for the workspace already on screen doesn't pull the
+ * person away from what they are doing (the notification and Mission Control
+ * say so).
  */
 export function useHandoffOnOpen(workspaceId: string | null, toTalk: (workspaceId: string) => void): void {
   const loaded = useHandoffStore((s) => s.loaded);
@@ -49,7 +52,8 @@ export function useHandoffOnOpen(workspaceId: string | null, toTalk: (workspaceI
     if (!workspaceId || !loaded) return;
     const store = useHandoffStore.getState();
     if (!store.hasBrief(workspaceId)) return;
-    toTalkRef.current(workspaceId);
-    void store.take(workspaceId);
+    void store.take(workspaceId).then((seededNow) => {
+      if (seededNow) toTalkRef.current(workspaceId);
+    });
   }, [workspaceId, loaded]);
 }

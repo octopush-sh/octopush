@@ -8,7 +8,7 @@ import type { HandoffChanged, HandoffWorkspace } from "../lib/ipc";
 const bus = vi.hoisted(() => ({ handler: null as null | ((c: HandoffChanged) => void) }));
 const ipcMock = vi.hoisted(() => ({
   listHandoffs: vi.fn(),
-  takeWorkspaceHandoff: vi.fn(),
+  getWorkspaceHandoff: vi.fn(),
   onHandoffsChanged: vi.fn(async (h: (c: HandoffChanged) => void) => {
     bus.handler = h;
     return () => {
@@ -41,7 +41,7 @@ beforeEach(() => {
   resetHandoffStoreForTests();
   resetAnnouncedForTests();
   ipcMock.listHandoffs.mockReset();
-  ipcMock.takeWorkspaceHandoff.mockReset();
+  ipcMock.getWorkspaceHandoff.mockReset();
   notify.sendNotification.mockClear();
   useNotifyPrefs.setState({ crewNotifications: true });
   useChatStore.setState({ composerSeedByWs: {} });
@@ -50,22 +50,22 @@ beforeEach(() => {
 describe("useHandoffOnOpen", () => {
   it("opening a workspace whose brief waits lands on Talk and seeds the brief once", async () => {
     useHandoffStore.getState().apply({ workspaces: [ws("w1")], runs: [] });
-    ipcMock.takeWorkspaceHandoff.mockResolvedValue("the brief");
+    ipcMock.getWorkspaceHandoff.mockResolvedValue({ brief: "the brief", handoffAt: "2026-12-14T10:00:00Z" });
     const toTalk = vi.fn();
     const { rerender } = renderHook(({ id }) => useHandoffOnOpen(id, toTalk), { initialProps: { id: "w0" as string | null } });
     expect(toTalk).not.toHaveBeenCalled();
     await act(async () => rerender({ id: "w1" }));
     expect(toTalk).toHaveBeenCalledWith("w1");
-    expect(ipcMock.takeWorkspaceHandoff).toHaveBeenCalledTimes(1);
     expect(useChatStore.getState().composerSeedByWs.w1).toBe("the brief");
-    // Leaving and coming back doesn't ask again (it was taken).
+    // Leaving and coming back seeds nothing more and doesn't pull to Talk again.
     await act(async () => rerender({ id: "w0" }));
     await act(async () => rerender({ id: "w1" }));
-    expect(ipcMock.takeWorkspaceHandoff).toHaveBeenCalledTimes(1);
+    expect(toTalk).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().composerSeedByWs.w1).toBe("the brief");
   });
 
   it("waits for the list on launch, then looks once", async () => {
-    ipcMock.takeWorkspaceHandoff.mockResolvedValue("the brief");
+    ipcMock.getWorkspaceHandoff.mockResolvedValue({ brief: "the brief", handoffAt: "2026-12-14T10:00:00Z" });
     const toTalk = vi.fn();
     renderHook(() => useHandoffOnOpen("w1", toTalk));
     expect(toTalk).not.toHaveBeenCalled();
@@ -79,7 +79,7 @@ describe("useHandoffOnOpen", () => {
     renderHook(() => useHandoffOnOpen("w1", toTalk));
     await act(async () => useHandoffStore.getState().apply({ workspaces: [ws("w1")], runs: [] }));
     expect(toTalk).not.toHaveBeenCalled();
-    expect(ipcMock.takeWorkspaceHandoff).not.toHaveBeenCalled();
+    expect(ipcMock.getWorkspaceHandoff).not.toHaveBeenCalled();
   });
 });
 

@@ -1,7 +1,7 @@
 /**
  * Mission Control's "Waiting to begin" (#1686): what an outside agent handed
- * over through octopush-mcp that nobody has begun, one click from opening,
- * under the fleet's one-beacon law.
+ * over through octopush-mcp that nobody has begun, one click from opening.
+ * A hand-off never takes the fleet's beacon.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/react";
@@ -116,19 +116,19 @@ describe("Mission Control — Waiting to begin", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  it("the oldest hand-off holds the fleet's one beacon when nobody needs you", () => {
+  it("a hand-off never pulses: the fleet's one beacon stays with needs-you", () => {
     setHandoffs({ workspaces: [ws("w1", "2026-12-14T10:00:00Z"), ws("w2", "2026-12-14T10:05:00Z")], runs: [] });
-    renderRoom();
-    const [oldest, newer] = cards();
-    expect(oldest.className).toContain("octo-stage-pulse");
-    expect(oldest.className).toContain("border-octo-brass");
-    expect(newer.className).not.toContain("octo-stage-pulse");
-    expect(newer.className).toContain("border-octo-hairline-soft");
-    expect(document.querySelectorAll(".octo-stage-pulse")).toHaveLength(1);
-  });
+    const { unmount } = render(
+      <MissionControl open onClose={() => {}} onJumpToRun={() => {}} onJumpToAttention={() => {}} onDispatch={() => {}} />,
+    );
+    for (const card of cards()) {
+      expect(card.className).not.toContain("octo-stage-pulse");
+      expect(card.className).not.toContain("border-octo-brass");
+      expect(card.className).toContain("border-octo-hairline-soft");
+    }
+    expect(document.querySelectorAll(".octo-stage-pulse")).toHaveLength(0);
+    unmount();
 
-  it("a crew that needs you keeps the beacon; no hand-off pulses", () => {
-    setHandoffs({ workspaces: [ws("w1", "2026-12-14T10:00:00Z")], runs: [] });
     useRunsStore.setState({ runsByWs: { w8: [mkRun("p1", "paused", { workspaceId: "w8" })] } });
     renderRoom();
     expect(cards()[0].className).not.toContain("octo-stage-pulse");

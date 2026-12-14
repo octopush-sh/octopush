@@ -17,7 +17,6 @@ import { PrerequisiteCardLine } from "./PrerequisiteMark";
 import { ArrowDownUp, Check, ChevronRight, GitCompareArrows, Hammer, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, Waypoints, X } from "lucide-react";
 import { useHandoffStore } from "../stores/handoffStore";
 import { runStatusOf, waitingItems, type WaitingItem } from "../lib/handoffs";
-import { fleetBeacon } from "../lib/beacon";
 import type { DiffSize, Run, RunStage } from "../lib/ipc";
 import { useRunsStore } from "../stores/runsStore";
 import { useWorkspaceStore, findWorkspaceName } from "../stores/workspaceStore";
@@ -147,9 +146,6 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
     () => waitingItems({ workspaces: handoffWorkspaces, runs: handoffRuns }, runStatusOf(runsByWs)),
     [handoffWorkspaces, handoffRuns, runsByWs],
   );
-  // The fleet's one beacon: the longest-waiting needs-you card, else the
-  // oldest hand-off waiting to begin.
-  const beacon = fleetBeacon(board.needsYou.length, waiting.length);
 
   // The list is re-read as the room opens (the backend's watch keeps it
   // current while it stays open).
@@ -326,7 +322,6 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
                     key={item.key}
                     item={item}
                     index={i}
-                    beacon={beacon === "waiting" && i === 0}
                     onOpen={onOpenHandoff}
                   />
                 ))}
@@ -478,19 +473,18 @@ function AttentionCard({
 }
 
 /** A hand-off waiting to begin (#1686): a workspace an outside agent created
- *  with a brief, or a run it staged. The card's geometry is the crew card's;
- *  its border is the soft hairline unless it holds the fleet's beacon (no
- *  needs-you card, and it is the oldest), which is brass and pulses. One
- *  click opens it; nothing is sent, started or approved from here. */
+ *  with a brief, or a run it staged. The card's geometry is the crew card's,
+ *  on the soft hairline: it never pulses (Law 2's fleet scope keeps its one
+ *  beacon on the longest-waiting needs-you card; the notification already
+ *  said a hand-off arrived). One click opens it; nothing is sent, started or
+ *  approved from here. */
 function HandoffCard({
   item,
   index,
-  beacon,
   onOpen,
 }: {
   item: WaitingItem;
   index: number;
-  beacon: boolean;
   onOpen?: (item: WaitingItem) => void;
 }) {
   const brief = item.kind === "brief";
@@ -503,7 +497,6 @@ function HandoffCard({
     ? item.workspace.preview
     : `${item.run.pipelineName ?? "A crew"} · staged by an agent, nothing has run yet`;
   const open = () => onOpen?.(item);
-  const skin = beacon ? "border-octo-brass octo-stage-pulse" : "border-octo-hairline-soft hover:border-octo-border-strong";
 
   return (
     <div
@@ -512,7 +505,7 @@ function HandoffCard({
       data-tour="mission-control-waiting-card"
       onClick={open}
       onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return;
+        if (e.target !== e.currentTarget || e.repeat) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           open();
@@ -525,7 +518,7 @@ function HandoffCard({
           : "Staged by an agent through Octopush's MCP server. Opening it shows the run in Direct; it begins only when you begin it."
       }
       style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
-      className={`octo-rise-in group relative flex cursor-pointer flex-col gap-1.5 rounded-card border bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] ${FOCUS_RING} ${skin}`}
+      className={`octo-rise-in group relative flex cursor-pointer flex-col gap-1.5 rounded-card border bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] ${FOCUS_RING} border-octo-hairline-soft hover:border-octo-border-strong`}
     >
       {/* Row 1 — glyph · word · where · time waiting. */}
       <span className="flex h-4 items-center gap-1.5 font-mono text-[11px]">

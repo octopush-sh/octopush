@@ -2123,9 +2123,11 @@ function App() {
   useHandoffOnOpen(activeWorkspaceId, (wsId) => setModePerWorkspace((p) => ({ ...p, [wsId]: "talk" })));
 
   // Mission Control's "Waiting to begin": a brief opens its workspace on
-  // Talk with the brief in the composer (taken once, never sent); a staged
-  // run opens on Direct, shown and ready to begin. Across projects as the
-  // menu bar Octo's crews do (the card carries the project's path).
+  // Talk with the brief in the composer (never sent); a staged run opens on
+  // Direct, shown and ready to begin. Across projects as the menu bar Octo's
+  // crews do (the card carries the project's path). The brief is read only
+  // once its workspace is on screen: here when it already is, otherwise by
+  // `useHandoffOnOpen` as it becomes the active one.
   const handleOpenHandoff = useCallback(
     async (item: WaitingItem) => {
       setMissionControlOpen(false);
@@ -2133,7 +2135,10 @@ function App() {
       const wsId = target.workspaceId;
       if (item.kind === "brief") {
         setModePerWorkspace((p) => ({ ...p, [wsId]: "talk" }));
-        void useHandoffStore.getState().take(wsId);
+        if (useWorkspaceStore.getState().activeId === wsId) {
+          void useHandoffStore.getState().take(wsId);
+          return;
+        }
       } else {
         setModePerWorkspace((p) => ({ ...p, [wsId]: "direct" }));
         useRunsStore.getState().selectRun(wsId, item.run.runId);

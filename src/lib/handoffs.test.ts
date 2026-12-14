@@ -71,18 +71,54 @@ describe("waitingItems", () => {
 
 describe("decideHandoffNotifications", () => {
   const changed = (handoffs: Handoffs, added: string[]): HandoffChanged => ({ handoffs, added });
+  const NOW = 1_000_000;
+  const none = new Map<string, number>();
 
   it("says where and what kind, never the brief or the task", () => {
     const w = ws("w1", "2026-12-14T10:00:00Z", { preview: "secret plan" });
+    const brief = decideHandoffNotifications(changed(list([w], []), [handoffKey({ kind: "brief", workspace: w })]), new Set(), none, NOW);
+    expect(brief.notification).toEqual({
+      title: "A mission is waiting to begin",
+      body: "mission-w1 — An agent handed over a brief. It waits in Talk, unsent.",
+    });
     const r = run("r1", "2026-12-14T10:01:00Z", { task: "secret task" });
+    const staged = decideHandoffNotifications(changed(list([], [r]), ["run:r1"]), new Set(), none, NOW);
+    expect(staged.notification?.body).toBe("mission-w9 — An agent staged a run. It waits in Direct for you to begin it.");
+    expect(`${brief.notification?.body} ${staged.notification?.body}`).not.toContain("secret");
+  });
+
+  it("raises one notification naming the count when several arrive in one look", () => {
+    const a = ws("w1", "2026-12-14T10:00:00Z");
+    const b = ws("w2", "2026-12-14T10:00:01Z");
+    const r = run("r1", "2026-12-14T10:00:02Z");
     const out = decideHandoffNotifications(
-      changed(list([w], [r]), [handoffKey({ kind: "brief", workspace: w }), handoffKey({ kind: "run", run: r })]),
+      changed(list([a, b], [r]), [handoffKey({ kind: "brief", workspace: a }), handoffKey({ kind: "brief", workspace: b }), "run:r1"]),
       new Set(),
+      none,
+      NOW,
     );
-    expect(out.map((n) => n.title)).toEqual(["A mission is waiting to begin", "A mission is waiting to begin"]);
-    expect(out[0].body).toBe("mission-w1 — An agent handed over a brief. It waits in Talk, unsent.");
-    expect(out[1].body).toBe("mission-w9 — An agent staged a run. It waits in Direct for you to begin it.");
-    expect(out.map((n) => n.body).join(" ")).not.toContain("secret");
+    expect(out.keys).toHaveLength(3);
+    expect(out.notification).toEqual({
+      title: "3 missions are waiting to begin",
+      body: "mission-w1, mission-w2 and 1 more — An agent handed them over. They wait in Mission Control.",
+    });
+    expect(out.workspaceIds).toEqual(["w1", "w2", "w9"]);
+  });
+
+  it("names a workspace at most once a minute, and once per look", () => {
+    const a = ws("w1", "2026-12-14T10:00:00Z");
+    const key = handoffKey({ kind: "brief", workspace: a });
+    const recently = new Map([["w1", NOW - 30_000]]);
+    const quiet = decideHandoffNotifications(changed(list([a], []), [key]), new Set(), recently, NOW);
+    expect(quiet.notification).toBeNull();
+    expect(quiet.keys).toEqual([key]); // still counted as announced
+    const later = decideHandoffNotifications(changed(list([a], []), [key]), new Set(), new Map([["w1", NOW - 60_000]]), NOW);
+    expect(later.notification?.title).toBe("A mission is waiting to begin");
+    // A brief and a run for the same workspace in one look: one mention.
+    const r = run("r1", "2026-12-14T10:00:02Z", { workspaceId: "w1", workspaceName: "mission-w1" });
+    const both = decideHandoffNotifications(changed(list([a], [r]), [key, "run:r1"]), new Set(), none, NOW);
+    expect(both.notification?.title).toBe("A mission is waiting to begin");
+    expect(both.workspaceIds).toEqual(["w1"]);
   });
 
   it("announces only what was added, and nothing already announced or no longer listed", () => {
@@ -90,8 +126,10 @@ describe("decideHandoffNotifications", () => {
     const fresh = ws("w2", "2026-12-14T10:05:00Z");
     const key = handoffKey({ kind: "brief", workspace: fresh });
     const event = changed(list([old, fresh], []), [key, "run:gone"]);
-    expect(decideHandoffNotifications(event, new Set()).map((n) => n.key)).toEqual([key]);
-    expect(decideHandoffNotifications(event, new Set([key]))).toEqual([]);
+    expect(decideHandoffNotifications(event, new Set(), none, NOW).keys).toEqual([key]);
+    const again = decideHandoffNotifications(event, new Set([key]), none, NOW);
+    expect(again.keys).toEqual([]);
+    expect(again.notification).toBeNull();
   });
 });
 
@@ -99,13 +137,27 @@ describe("notifyHandoffs", () => {
   it("raises one notification per hand-off, even when the event repeats", () => {
     const w = ws("w1", "2026-12-14T10:00:00Z");
     const event: HandoffChanged = { handoffs: list([w], []), added: [handoffKey({ kind: "brief", workspace: w })] };
-    notifyHandoffs(event);
-    notifyHandoffs(event);
+    notifyHandoffs(event, 0);
+    notifyHandoffs(event, 1_000);
     expect(notify.sendNotification).toHaveBeenCalledTimes(1);
-    // A newer brief on the same workspace is a new hand-off.
+    // A newer brief on the same workspace is a new hand-off, named once its minute is over.
     const again = ws("w1", "2026-12-14T11:00:00Z");
-    notifyHandoffs({ handoffs: list([again], []), added: [handoffKey({ kind: "brief", workspace: again })] });
+    notifyHandoffs({ handoffs: list([again], []), added: [handoffKey({ kind: "brief", workspace: again })] }, 61_000);
     expect(notify.sendNotification).toHaveBeenCalledTimes(2);
+  });
+
+  it("several hand-offs in one look make one notification", () => {
+    const a = ws("w1", "2026-12-14T10:00:00Z");
+    const b = ws("w2", "2026-12-14T10:00:01Z");
+    notifyHandoffs(
+      { handoffs: list([a, b], []), added: [handoffKey({ kind: "brief", workspace: a }), handoffKey({ kind: "brief", workspace: b })] },
+      0,
+    );
+    expect(notify.sendNotification).toHaveBeenCalledTimes(1);
+    expect(notify.sendNotification).toHaveBeenCalledWith({
+      title: "2 missions are waiting to begin",
+      body: "mission-w1 and mission-w2 — An agent handed them over. They wait in Mission Control.",
+    });
   });
 
   it("follows the notification setting", () => {

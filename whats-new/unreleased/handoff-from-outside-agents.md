@@ -12,7 +12,7 @@ steps:
     action: none
   - open: mode/talk
     target: talk-handoff-note
-    caption: The brief waits in the composer, unsent, with a line saying where it came from.
+    caption: The brief waits in the composer, unsent, until you send or dismiss it, with a line saying where it came from.
     action: none
 ---
-An agent outside Octopush can pass a **brief** when it creates a workspace through Octopush's MCP server. You get a notification, Mission Control lists it under **Waiting to begin** with runs it staged, and opening it puts the brief in Talk, unsent. Nothing starts until you do.
+An agent outside Octopush can pass a **brief** when it creates a workspace through Octopush's MCP server. You get a notification, Mission Control lists it under **Waiting to begin** with runs it staged, and opening it puts the brief in Talk, unsent, until you send or dismiss it. Nothing starts until you do.
