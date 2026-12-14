@@ -434,7 +434,7 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
   };
   for (const p of posts) {
     if (!CHANNELS.some((ch) => p.texts[ch] && ids[ch])) continue;
-    let m = null, asset = null;
+    let m = null, asset = null, attached = false;
     if (p.media && p.media.kind !== "none") {
       try {
         if (deadline - clock() < 5000) throw new Error("no time left for media");
@@ -449,7 +449,6 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
           uploaded.set(key, id);
         }
         asset = assetInput(m, id);
-        withMedia++;
       } catch { lacks(p.id); err(`${p.id}: its ${p.media.kind} could not be made or uploaded; drafting the text alone`); }
     }
     for (const ch of CHANNELS) {
@@ -458,11 +457,13 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
       const fits = asset && !(m.type === "image" && m.bytes.length > (CHANNEL_IMAGE_MAX[ch] ?? Infinity));
       if (asset && !fits) { lacks(p.id); err(`${p.id} ${ch}: the picture is too large for ${ch}; drafting the text alone`); }
       // A draft with media counts against the media deadline too; out of time, it goes as text.
-      if (fits && await create({ ...base, assets: [asset] }, { until })) { created++; log(`${p.id} ${ch}: draft saved`); continue; }
+      if (fits && await create({ ...base, assets: [asset] }, { until })) { created++; attached = true; log(`${p.id} ${ch}: draft saved`); continue; }
+      // A draft with media that timed out after Buffer saved it leaves a text twin: both are only drafts.
       if (fits) { lacks(p.id); err(`${p.id} ${ch}: Buffer refused the draft with its media; trying the text alone`); }
       if (await create(base)) { created++; log(`${p.id} ${ch}: draft saved`); }
       else { failed++; err(`${p.id} ${ch}: Buffer refused the draft`); }
     }
+    if (attached) withMedia++;   // counted once a draft really carries it
   }
   return { ok: true, created, failed, skipped, withMedia, mediaMissing };
 }

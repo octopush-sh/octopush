@@ -723,7 +723,7 @@ every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
   because it runs `npm ci` and a browser: the What's new recorder
   ([`scripts/clips`](../scripts/clips/README.md): the real frontend on mocked data, headless
   Chromium, `--max-mb 8`) and a conversion to H.264 MP4 for X. It hands the clips on as an
-  artifact, so they are public for three days; the posts never leave the job that writes them,
+  artifact, so they are public for three days (fourteen after a `clips` run); the posts never leave the job that writes them,
   because this repo's artifacts are public. The agent picks a key; it never chooses what is
   recorded. After the agent exits, `post` uploads each post's file once to Buffer's media store
   (`uploads.buffer.com`, one tus request; a video is polled until Buffer has processed it; every

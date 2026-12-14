@@ -98,27 +98,39 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      # Its own limit, so the clips that did record are still handed on.
-      - name: Record the clips
-        continue-on-error: true
-        timeout-minutes: 18
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
+      - name: Get ready to record
+        id: prep
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/owned-media"
           rm -rf "$dir"
           n="$(node scripts/routines/owned-media.mjs plan all "$dir" $TAG)"
           echo "$n clip(s) to record"
+          echo "n=$n" >> "$GITHUB_OUTPUT"
           [ "$n" -gt 0 ] || exit 0
           npm ci --no-audit --no-fund
           npm i --no-save --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
           npx playwright install --with-deps chromium
           command -v ffmpeg >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ffmpeg; }
-          node scripts/clips/record.mjs unreleased --from "$dir" --max-mb 8 || echo "::warning title=clips::some clips failed to record; their posts go out as text"
-          node scripts/routines/owned-media.mjs mp4 "$dir"
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+
+      # Its own limit: when it runs out, the clips already recorded are still
+      # converted and handed on.
+      - name: Record the clips
+        if: steps.prep.outcome == 'success' && steps.prep.outputs.n != '0'
+        continue-on-error: true
+        timeout-minutes: 12
+        run: node scripts/clips/record.mjs unreleased --from "$RUNNER_TEMP/owned-media" --max-mb 8 || echo "::warning title=clips::some clips failed to record; their posts go out as text"
+
+      - name: Convert them to MP4
+        if: always() && steps.prep.outcome == 'success' && steps.prep.outputs.n != '0'
+        timeout-minutes: 3
+        run: node scripts/routines/owned-media.mjs mp4 "$RUNNER_TEMP/owned-media"
 
       - name: Hand the clips on
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: owned-clips
