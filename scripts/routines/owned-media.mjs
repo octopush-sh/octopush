@@ -12,7 +12,7 @@
 //   blog           the cover image of the octopush.sh blog post the text links to
 //   none           text only
 //
-//   owned-media.mjs plan <posts.json|seed|all> <dir> [tag]
+//   owned-media.mjs plan <posts.json|seed|all> <dir> [tag]   (all + tag: also that release's changes)
 //       copy the changesets of the clips to record into <dir> (named after the
 //       clip), and print how many; `all` takes the whole catalog (preview runs)
 //   owned-media.mjs mp4 <dir>
@@ -152,8 +152,18 @@ export function clipJobs(posts, opts) {
   return [...jobs].map(([name, changeset]) => ({ name, changeset }));
 }
 
-export const allClips = (catalog, root = ROOT) =>
-  Object.entries(catalog.clips ?? {}).map(([k, c]) => ({ name: k, changeset: join(root, c.changeset) }));
+/**
+ * Every clip a run may need: the whole catalog, plus (with a release tag) that
+ * release's recordable changes. Recorded before the agent writes, so nothing
+ * the agent wrote has to leave its job.
+ */
+export function allClips(catalog, tag = null, root = ROOT) {
+  const v = TAG.exec(tag ?? "")?.[1];
+  return [
+    ...Object.entries(catalog.clips ?? {}).map(([k, c]) => ({ name: k, changeset: join(root, c.changeset) })),
+    ...releaseChanges(tag, root).map((slug) => ({ name: clipName({ kind: "change", key: slug }), changeset: join(root, "whats-new", v, `${slug}.md`) })),
+  ];
+}
 
 /** ffmpeg arguments for a WebM → H.264 MP4 the networks take (pure). */
 export function mp4Args(src, dest) {
@@ -165,7 +175,7 @@ function main() {
   const [cmd, a, b, c] = process.argv.slice(2);
   if (cmd === "plan" && a && b) {
     const catalog = loadCatalog();
-    const jobs = a === "all" ? allClips(catalog) : clipJobs(postsOf(readFileSync(a === "seed" ? SEED_FILE : a, "utf8")), { catalog, tag: c ?? null });
+    const jobs = a === "all" ? allClips(catalog, c ?? null) : clipJobs(postsOf(readFileSync(a === "seed" ? SEED_FILE : a, "utf8")), { catalog, tag: c ?? null });
     mkdirSync(b, { recursive: true });
     for (const j of jobs) copyFileSync(j.changeset, join(b, `${j.name}.md`));
     console.log(String(jobs.length));

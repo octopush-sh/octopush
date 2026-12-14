@@ -60,7 +60,9 @@ const webRoutes = (issues = [], { owned = true } = {}) => [
 function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs", service: "bluesky" }], orgs = [{ id: "o1" }], refuse = new Set(), refuseAssets = new Set(), status = [], upload = "ready", assets = [], uploadStatus = 201 } = {}) {
   const calls = [];
   const uploads = [];
+  const signals = [];
   const fetchImpl = async (url, init) => {
+    signals.push(init.signal instanceof AbortSignal);
     if (url === BUFFER_UPLOADS) {
       uploads.push({ headers: init.headers, size: init.body.length });
       return { ok: uploadStatus < 300, status: uploadStatus, headers: new Map(), json: async () => ({ id: `asset${uploads.length}`, status: Array.isArray(upload) ? upload.shift() : upload }) };
@@ -76,7 +78,7 @@ function fakeBuffer({ channels = [{ id: "c-x", service: "twitter" }, { id: "c-bs
     else data = { createPost: refuse.has(body.variables.input.channelId) || (body.variables.input.assets && refuseAssets.has(body.variables.input.channelId)) ? { __typename: "MutationError", message: "no" } : { __typename: "PostActionSuccess", post: { id: `post-${calls.length}` } } };
     return { ok: true, status: 200, headers: new Map(), json: async () => ({ data }) };
   };
-  return { call: makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {} }), calls, uploads };
+  return { call: makeBuffer("buf-key-0123456789", { fetchImpl, sleep: async () => {} }), calls, uploads, signals };
 }
 
 // ---------------------------------------------------------------- lengths
@@ -363,6 +365,9 @@ test("media: what gets recorded comes from the catalog only; changes only in a r
   assert.deepEqual(jobs.map((j) => j.name), ["four-panes"], "one recording per clip, shots and blog need none");
   assert.match(jobs[0].changeset, /whats-new\/0\.4\.104\/run-three-and-four-panes\.md$/);
   assert.equal(allClips(catalog).length, Object.keys(catalog.clips).length);
+  const withRelease = allClips(catalog, "v0.4.195");
+  assert.ok(withRelease.some((j) => j.name === "change-open-what-a-workspace-serves"), "a release run records that release's changes too");
+  assert.equal(withRelease.length, Object.keys(catalog.clips).length + releaseChanges("v0.4.195").length);
   const seedJobs = clipJobs(postsOf(readFileSync(SEED_FILE, "utf8")), { catalog });
   assert.ok(seedJobs.length >= 6, "the seed posts carry clips");
   assert.ok(mp4Args("a.webm", "a.mp4").includes("libx264") && mp4Args("a.webm", "a.mp4").includes("yuv420p"));
@@ -433,8 +438,10 @@ test("Buffer media: a channel that refuses the media still gets the text; a shar
 
   let t = 0;
   const late = fakeBuffer();
-  const l = await saveDrafts(late.call, posts, { mediaOf: async () => { t += 9 * 60_000; return clip(); }, clock: () => t, ...capture() });
-  assert.deepEqual([l.created, l.withMedia, l.mediaMissing], [4, 1, ["P2"]], "past the deadline, the rest go out as text");
+  const slow = async (post) => { t += 4 * 60_000; return { bytes: Buffer.from("mp4"), filename: `${post.id.toLowerCase()}.mp4`, type: "video" }; };
+  const l = await saveDrafts(late.call, posts, { mediaOf: slow, clock: () => t, ...capture() });
+  assert.deepEqual([l.created, l.withMedia, l.mediaMissing], [4, 1, ["P2"]], "making the media counts too; past the deadline, the rest go out as text");
+  assert.ok(late.signals.length && late.signals.every(Boolean), "every Buffer request can time out");
 });
 
 test("media: keys never reach the object prototype; a long blog slug keeps its .png", async () => {
@@ -464,6 +471,8 @@ test("makeMediaOf: clips from the record dir, shots from the checkout, blog cove
   assert.deepEqual([shot.type, shot.filename, !!shot.alt], ["image", "03-review.png", true]);
   const blog = await mediaOf({ media: { kind: "blog", key: null }, texts: { x: "https://octopush.sh/blog/seatbelt-sandbox-for-coding-agents/" } });
   assert.equal(blog.type, "image");
+  assert.equal(blog.key, "https://octopush.sh/blog/og/seatbelt-sandbox-for-coding-agents.png", "two covers never share an upload");
+  assert.ok(fetched[0][1].signal instanceof AbortSignal, "the cover fetch can time out");
   assert.deepEqual(fetched.map(([u, i]) => [u, i.redirect]), [["https://octopush.sh/blog/og/seatbelt-sandbox-for-coding-agents.png", "error"]]);
   const html = makeMediaOf({ catalog: loadCatalog(), dir, fetchImpl: async () => ({ ok: true, headers: new Map([["content-type", "text/html"]]), arrayBuffer: async () => new ArrayBuffer(3) }) });
   assert.equal(await html({ media: { kind: "blog", key: null }, texts: { x: "https://octopush.sh/blog/a/" } }), null);

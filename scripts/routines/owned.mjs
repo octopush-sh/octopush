@@ -302,7 +302,7 @@ const ASSETS_RE = /^query Assets \{ assets\(input: \{ organizationId: "[A-Za-z0-
  * query and the draft mutation above are ever sent. `call.upload` sends one
  * file to Buffer's media store (a single tus request, as in "Hosting media").
  */
-export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), timeoutMs = 60_000, uploadTimeoutMs = 180_000 } = {}) {
   const allowed = new Set([ORGS, CHANNELS_Q, CREATE]);
   const b64 = (v) => Buffer.from(String(v)).toString("base64");
   async function upload(bytes, filename, orgId) {
@@ -314,9 +314,10 @@ export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise
         "Upload-Length": String(bytes.length), "Upload-Metadata": `filename ${b64(filename)},organizationId ${b64(orgId)}`,
       },
       body: bytes,
+      signal: AbortSignal.timeout(uploadTimeoutMs),
     });
     if (res.status !== 201 && res.status !== 200) throw new Error(`buffer: upload HTTP ${res.status}`);
-    const a = await res.json();
+    const a = await res.json().catch(() => null);
     if (!ID.test(a?.id ?? "")) throw new Error("buffer: the upload returned no asset");
     return { id: a.id, status: a.status ?? "processing" };
   }
@@ -327,6 +328,7 @@ export function makeBuffer(key, { fetchImpl = fetch, sleep = (ms) => new Promise
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
         body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.status === 429 && attempt === 1) { await sleep(Math.min(60, Number(res.headers.get("retry-after")) || 15) * 1000); continue; }
       if (!res.ok) throw new Error(`buffer: HTTP ${res.status}`);
@@ -412,7 +414,7 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
   let created = 0, failed = 0, withMedia = 0;
   const mediaMissing = [];
   const lacks = (id) => { if (!mediaMissing.includes(id)) mediaMissing.push(id); };
-  const uploaded = new Map();   // filename → asset id: a clip two posts share is uploaded once
+  const uploaded = new Map();   // media key → asset id: a clip two posts share is uploaded once
   const deadline = clock() + mediaBudgetMs;
   const create = async (input) => {
     try { return Boolean((await call(CREATE, { input }))?.createPost?.post?.id); } catch { return false; }
@@ -422,12 +424,17 @@ export async function saveDrafts(call, posts, { orgId, pinned = {}, mediaOf = as
     let m = null, asset = null;
     if (p.media && p.media.kind !== "none") {
       try {
-        const left = deadline - clock();
-        if (left < 5000) throw new Error("no time left for media");
+        if (deadline - clock() < 5000) throw new Error("no time left for media");
         m = await mediaOf(p);
         if (!m) throw new Error("no media");
-        let id = uploaded.get(m.filename);
-        if (!id) { id = await uploadMedia(call, org, m, { budgetMs: Math.min(5 * 60_000, left) }); uploaded.set(m.filename, id); }
+        const key = m.key ?? m.filename;
+        let id = uploaded.get(key);
+        if (!id) {
+          const left = deadline - clock();
+          if (left < 5000) throw new Error("no time left for media");
+          id = await uploadMedia(call, org, m, { budgetMs: Math.min(5 * 60_000, left) });
+          uploaded.set(key, id);
+        }
         asset = assetInput(m, id);
         withMedia++;
       } catch { lacks(p.id); err(`${p.id}: its ${mediaLabel(p.media)} could not be made or uploaded; drafting the text alone`); }
@@ -534,14 +541,14 @@ export function makeMediaOf({ catalog, tag = null, dir = null, fetchImpl = fetch
     if (r.kind === "clip") {
       const f = dir && join(dir, `${r.name}.mp4`);
       if (!f || !existsSync(f) || statSync(f).size > MAX_UPLOAD.video) return null;
-      return { bytes: readFileSync(f), filename: `${r.name}.mp4`, type: "video" };
+      return { key: `clip:${r.name}`, bytes: readFileSync(f), filename: `${r.name}.mp4`, type: "video" };
     }
-    if (r.kind === "shot") return { bytes: readFileSync(r.file), filename: `${r.file.split("/").pop()}`, type: "image", alt: r.alt };
-    const res = await fetchImpl(r.url, { redirect: "error" });
+    if (r.kind === "shot") return { key: `shot:${r.file}`, bytes: readFileSync(r.file), filename: `${r.file.split("/").pop()}`, type: "image", alt: r.alt };
+    const res = await fetchImpl(r.url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
     if (!res.ok || !/^image\/png\b/.test(res.headers.get("content-type") ?? "")) return null;
     const bytes = Buffer.from(await res.arrayBuffer());
     if (!bytes.length || bytes.length > MAX_UPLOAD.image) return null;
-    return { bytes, filename: `blog-${r.slug.slice(0, 59)}.png`, type: "image", alt: "Cover image of the Octopush blog post" };
+    return { key: r.url, bytes, filename: `blog-${r.slug.slice(0, 59)}.png`, type: "image", alt: "Cover image of the Octopush blog post" };
   };
 }
 
