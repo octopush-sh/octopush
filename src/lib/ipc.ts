@@ -1234,6 +1234,8 @@ export const ipc = {
     overrideBudget?: boolean;
     /** Where the `@` context blocks sit in `userMessage` (`SentContextBlock[]` as JSON). */
     contextBlocks?: string;
+    /** This turn's id, sent back on its `done` (#1681). */
+    turnId?: string;
   }) => invoke<void>("send_chat_message", { request }),
   listChatMessages: (threadId: string) => invoke<ChatMessage[]>("list_chat_messages", { threadId }),
   /** What `@chat:` attaches of another conversation (#1162): its summary
