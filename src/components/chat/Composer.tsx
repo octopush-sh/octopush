@@ -52,7 +52,8 @@ import { FadeSwap } from "../primitives/FadeSwap";
 import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
-import { CircleHelp, Paperclip, Square, TerminalSquare, WifiOff } from "lucide-react";
+import { Bot, CircleHelp, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
+import { useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
 import { Button, IconAction } from "../controls/Button";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { usePopoverFit } from "../genesis/Fact";
@@ -106,6 +107,19 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const cycleMode = usePermissionModeStore((s) => s.cycle);
 
   const [input, setInputState] = useState("");
+  // The draft holds a brief an outside agent handed over (#1686): one line
+  // above the card says so (dismissing it only hides it). The stored brief
+  // stays until Talk accepts the draft holding it, or the draft is emptied;
+  // leaving the workspace unsent gives the draft back to its own workspace.
+  // The ref mirrors it for the effects.
+  const [heldHandoff, setHeldHandoffState] = useState<HeldHandoff | null>(null);
+  const [handoffNoteHidden, setHandoffNoteHidden] = useState(false);
+  const heldHandoffRef = useRef<HeldHandoff | null>(null);
+  function setHeldHandoff(held: HeldHandoff | null) {
+    heldHandoffRef.current = held;
+    setHeldHandoffState(held);
+    setHandoffNoteHidden(false);
+  }
   // Ref mirrors input so key handlers always read the latest value without a
   // stale closure (the arrow-history logic depends on this).
   const inputRef = useRef("");
@@ -401,6 +415,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     draft: string;
     workspaceId: string;
     workspacePath: string;
+    /** The hand-off the draft holds (#1686), held again if it is cancelled. */
+    handoff: HeldHandoff | null;
   } | null>(null);
   const contextGuardRef = useRef(contextGuard);
   contextGuardRef.current = contextGuard;
@@ -493,6 +509,14 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
 
   // Reset per-workspace prompt history when switching workspaces.
   useEffect(() => {
+    // An unsent draft holding a hand-off's brief (#1686) goes back to its
+    // own workspace, with its provenance, as a draft the secret guard holds
+    // does below: the brief is never lost to a switch.
+    const handoff = heldHandoffRef.current;
+    if (handoff && handoff.workspaceId !== workspaceId && inputRef.current.trim()) {
+      useHandoffStore.getState().giveBack(handoff, inputRef.current);
+    }
+    setHeldHandoff(null);
     historyRef.current = [];
     historyIdxRef.current = -1;
     setInput("");
@@ -502,7 +526,10 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     // A message held by the secret guard isn't sent: its draft waits in its
     // own workspace's composer.
     const held = contextGuardRef.current;
-    if (held && held.workspaceId !== workspaceId) useChatStore.getState().seedComposer(held.workspaceId, held.draft);
+    if (held && held.workspaceId !== workspaceId) {
+      useChatStore.getState().seedComposer(held.workspaceId, held.draft);
+      if (held.handoff) useHandoffStore.getState().holdFor(held.handoff);
+    }
     setContextGuard(null);
     expandingRef.current = false;
     setExpanding(false);
@@ -520,12 +547,56 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     if (composerSeed === null) return;
     const seed = takeComposerSeed(workspaceId);
     if (seed === null) return;
-    // A half-typed message is never replaced: the seed goes after it.
+    // A half-typed message is never replaced: the seed goes after it. A seed
+    // ends a history recall: what the composer holds is a new draft now, so
+    // the recall keys (↑ ↓ Esc) can't replace or wipe it.
     const typed = inputRef.current;
+    historyIdxRef.current = -1;
+    setHistoryActive(false);
     setInput(typed.trim() ? `${typed.replace(/\s+$/, "")}\n\n${seed}` : seed);
+    // A brief an outside agent handed over (#1686) says where it came from.
+    const handoff = useHandoffStore.getState().takeProvenance(workspaceId);
+    if (handoff) setHeldHandoff(handoff);
     textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composerSeed, workspaceId, takeComposerSeed]);
+
+  // The hand-off's draft was emptied (#1686): its stored brief is cleared.
+  function finishHandoff() {
+    const held = heldHandoffRef.current;
+    if (!held) return;
+    setHeldHandoff(null);
+    void useHandoffStore.getState().finish(held);
+  }
+  // Taken off the composer as its draft is sent: cleared once Talk accepts
+  // the turn (`onDispatched`), held again if the send is refused (the budget
+  // cap, no conversation, a busy turn) or called off (the secret guard).
+  function detachHandoff(): HeldHandoff | null {
+    const held = heldHandoffRef.current;
+    if (held) setHeldHandoff(null);
+    return held;
+  }
+  function rehold(held: HeldHandoff | null) {
+    if (!held) return;
+    if (workspaceIdRef.current === held.workspaceId) setHeldHandoff(held);
+    else useHandoffStore.getState().holdFor(held);
+  }
+  function dispatched(held: HeldHandoff | null) {
+    if (held) void useHandoffStore.getState().finish(held);
+  }
+  useEffect(() => {
+    const held = heldHandoffRef.current;
+    if (held && held.workspaceId === workspaceId && !input.trim()) finishHandoff();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [input]);
+  // Unmounted with the draft unsent (a project switch), it goes back too.
+  useEffect(
+    () => () => {
+      const held = heldHandoffRef.current;
+      if (held && inputRef.current.trim()) useHandoffStore.getState().giveBack(held, inputRef.current);
+    },
+    [],
+  );
 
   // Text handed over from another surface (Review's "Ask Talk about this"):
   // appended to the draft on its own word, caret after it, focus here.
@@ -652,6 +723,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const hasAttachments =
       useChatStore.getState().getAttachments(workspaceId).length > 0;
     if ((!trimmed && !hasAttachments) || streaming || expandingRef.current) return;
+    const handoff = detachHandoff();
     setInput("");
     // The next draft estimates its tokens afresh (a diff or session moves on).
     resetEstimates();
@@ -674,7 +746,9 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const shellCmd = parseShellCommand(trimmed);
     if (shellCmd) {
       void runShell(workspaceId, workspacePath, shellCmd).then((ran) => {
-        if (!ran) giveBack(workspaceId, trimmed);
+        if (ran) return dispatched(handoff);
+        giveBack(workspaceId, trimmed);
+        rehold(handoff);
       });
       return;
     }
@@ -693,7 +767,13 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     // for the confirm (#1046).
     const refs = capRefs(extractContextRefs(outgoing, catalog)).kept;
     if (refs.length === 0) {
-      send(workspaceId, workspacePath, outgoing, undefined, { onRefused: () => giveBack(workspaceId, trimmed) });
+      send(workspaceId, workspacePath, outgoing, undefined, {
+        onDispatched: () => dispatched(handoff),
+        onRefused: () => {
+          giveBack(workspaceId, trimmed);
+          rehold(handoff);
+        },
+      });
       return;
     }
     expandingRef.current = true;
@@ -708,13 +788,14 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           // draft waits in its own workspace's composer.
           if (workspaceIdRef.current !== workspaceId) {
             useChatStore.getState().seedComposer(workspaceId, trimmed);
+            rehold(handoff);
             return;
           }
           held = true;
-          setContextGuard({ ...verdict, blocks, outgoing, draft: trimmed, workspaceId, workspacePath });
+          setContextGuard({ ...verdict, blocks, outgoing, draft: trimmed, workspaceId, workspacePath, handoff });
           return;
         }
-        sendWithContext(workspaceId, workspacePath, outgoing, trimmed, blocks);
+        sendWithContext(workspaceId, workspacePath, outgoing, trimmed, blocks, undefined, undefined, handoff);
       } finally {
         if (!held) {
           expandingRef.current = false;
@@ -726,9 +807,16 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
 
   /** Send the typed text with its blocks, and where each one sits (#1150).
    *  `draft` is what the composer held, given back if the send is refused. */
-  function sendWithContext(wsId: string, wsPath: string, typed: string, draft: string, blocks: ResolvedBlock[], leaveOut?: Set<number>, unchecked?: Set<number>) {
+  function sendWithContext(wsId: string, wsPath: string, typed: string, draft: string, blocks: ResolvedBlock[], leaveOut?: Set<number>, unchecked?: Set<number>, handoff: HeldHandoff | null = null) {
     const { content, context } = withContext(typed, blocks, leaveOut, unchecked);
-    send(wsId, wsPath, content, undefined, { context, onRefused: () => giveBack(wsId, draft) });
+    send(wsId, wsPath, content, undefined, {
+      context,
+      onDispatched: () => dispatched(handoff),
+      onRefused: () => {
+        giveBack(wsId, draft);
+        rehold(handoff);
+      },
+    });
   }
 
   /** A send refused before it ran (a turn already running in this
@@ -753,7 +841,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     setContextGuard(null);
     expandingRef.current = false;
     setExpanding(false);
-    sendWithContext(g.workspaceId, g.workspacePath, g.outgoing, g.draft, g.blocks, sendAnyway ? undefined : g.flagged, g.unchecked);
+    sendWithContext(g.workspaceId, g.workspacePath, g.outgoing, g.draft, g.blocks, sendAnyway ? undefined : g.flagged, g.unchecked, g.handoff);
     textareaRef.current?.focus();
   }
 
@@ -769,6 +857,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const draft = typed.trim() ? `${g.draft}\n\n${typed}` : g.draft;
     pendingCaretRef.current = draft.length;
     setInput(draft);
+    rehold(g.handoff);
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -874,6 +963,10 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      // A held Enter sends once, never again on its repeats: a key held from
+      // another surface (a card opened with Enter) can't send a draft it
+      // just seeded.
+      if (e.repeat) return;
       handleSend();
     }
   }
@@ -952,6 +1045,23 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           onRaise={onOpenBudgets}
           onSendAnyway={sendAnyway}
         />
+      </Reveal>
+      {/* A brief an outside agent handed over (#1686): where it came from,
+          and that nothing has gone anywhere yet. */}
+      <Reveal open={heldHandoff !== null && !handoffNoteHidden}>
+        <p
+          role="status"
+          data-tour="talk-handoff-note"
+          className="flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
+        >
+          <Bot size={14} aria-hidden className="shrink-0 text-octo-mute" />
+          <span className="min-w-0 flex-1">
+            Written by an agent through Octopush's MCP server. Nothing is sent until you send it.
+          </span>
+          {/* Hides the line only: the brief stays held, and stored, until
+              its draft is sent or emptied. */}
+          <IconAction icon={X} label="Dismiss this note" onClick={() => setHandoffNoteHidden(true)} className="-my-1.5" />
+        </p>
       </Reveal>
       {/* The composer card (spec §3.1): panel, a soft hairline that turns
           strong while the focus is inside, 12px, the soft lift. */}

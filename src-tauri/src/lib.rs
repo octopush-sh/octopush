@@ -29,6 +29,7 @@ mod file_open;
 mod file_seen;
 mod fleet_status;
 pub mod fs_safe;
+pub mod handoff;
 mod menu_bar;
 pub mod gateway;
 pub mod git_ops;
@@ -373,6 +374,9 @@ pub fn run() {
             commands::list_runs,
             commands::list_active_runs,
             commands::list_runs_settled_since,
+            commands::list_handoffs,
+            commands::get_workspace_handoff,
+            commands::clear_workspace_handoff,
             commands::resolve_checkpoint,
             commands::answer_blocker,
             commands::abort_run,
@@ -681,6 +685,9 @@ pub fn run() {
 
             // Claude Code hook signals from Run terminals → attention events.
             claude_hooks::spawn_poller(app.handle().clone(), std::sync::Arc::clone(&state.db));
+            // Hand-offs from outside agents (#1686): octopush-mcp writes from
+            // another process, so the app watches the store for them.
+            handoff::spawn_watcher(app.handle().clone(), std::sync::Arc::clone(&state.db));
             // Existing worktrees follow the setting too, not only new ones.
             commands::sync_claude_hooks_later(&state.db);
 

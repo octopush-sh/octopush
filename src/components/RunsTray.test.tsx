@@ -14,6 +14,7 @@ vi.mock("../lib/ipc", async (orig) => {
 const { RunsTray } = await import("./RunsTray");
 const { useRunsStore } = await import("../stores/runsStore");
 const { ipc } = await import("../lib/ipc");
+const { useHandoffStore, resetHandoffStoreForTests } = await import("../stores/handoffStore");
 
 const OVERNIGHT: Run = {
   id: "r9", workspaceId: "w9", pipelineId: "p", task: "overnight", status: "completed",
@@ -24,6 +25,7 @@ const OVERNIGHT: Run = {
 
 beforeEach(() => {
   useRunsStore.setState({ runsByWs: {}, settledAt: {}, awayRunIds: [], awayStatus: "idle" });
+  resetHandoffStoreForTests();
 });
 
 describe("RunsTray", () => {
@@ -53,5 +55,30 @@ describe("RunsTray", () => {
     // The square is filled, like the aborted ■ everywhere else (#891).
     const square = screen.getByRole("button", { name: /ended without completing/ }).querySelector("svg");
     expect(square?.getAttribute("fill")).toBe("currentColor");
+  });
+
+  it("says what an outside agent handed over waits to begin, quietly (#1686)", () => {
+    const handoff = (id: string) => ({
+      workspaceId: id, projectId: "p1", projectName: "sample-project", projectPath: "/tmp/sample-project",
+      name: `mission-${id}`, branch: `branch-${id}`, preview: "a brief", handoffAt: "2026-12-14T10:00:00Z",
+    });
+    useHandoffStore.getState().apply({ workspaces: [handoff("w1"), handoff("w2")], runs: [] });
+    render(<RunsTray onOpen={() => {}} />);
+    const chip = screen.getByRole("button", { name: "2 hand-offs waiting to begin — open Mission Control" });
+    expect(chip.textContent).toBe("2 waiting");
+    expect(chip.querySelector(".octo-stage-pulse")).toBeNull();
+  });
+
+  it("a crew that needs you outranks a hand-off in the chip", () => {
+    useHandoffStore.getState().apply({
+      workspaces: [{
+        workspaceId: "w1", projectId: "p1", projectName: "sample-project", projectPath: "/tmp/sample-project",
+        name: "mission-w1", branch: "branch-w1", preview: "a brief", handoffAt: "2026-12-14T10:00:00Z",
+      }],
+      runs: [],
+    });
+    useRunsStore.setState({ runsByWs: { w9: [{ ...OVERNIGHT, id: "r1", status: "paused", finishedAt: null }] } });
+    render(<RunsTray onOpen={() => {}} />);
+    expect(screen.getByRole("button", { name: /needs you/ }).textContent).toBe("1 needs you");
   });
 });

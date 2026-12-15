@@ -3475,6 +3475,40 @@ pub async fn list_runs_settled_since(
     db.list_runs_settled_since(&since)
 }
 
+/// What outside agents handed over through `octopush-mcp` that nobody has
+/// begun (#1686): Mission Control's "Waiting to begin". Read-only.
+#[tauri::command]
+pub async fn list_handoffs(state: State<'_, AppState>) -> AppResult<crate::handoff::Handoffs> {
+    state.db.lock().list_handoffs()
+}
+
+/// The brief an outside agent left on a workspace and its stamp (#1686),
+/// read without clearing it: the composer it seeds clears it once the draft
+/// holding it is sent or emptied. `None` when there is none. It
+/// is never sent from here.
+#[tauri::command]
+pub async fn get_workspace_handoff(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Option<crate::handoff::WorkspaceBrief>> {
+    Ok(state
+        .db
+        .lock()
+        .workspace_handoff(&workspace_id)?
+        .map(|(brief, handoff_at)| crate::handoff::WorkspaceBrief { brief, handoff_at }))
+}
+
+/// Clear the brief stamped `handoffAt` (#1686): the draft holding it was
+/// sent or emptied. A newer brief stays. True when one was cleared.
+#[tauri::command]
+pub async fn clear_workspace_handoff(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    handoff_at: String,
+) -> AppResult<bool> {
+    state.db.lock().clear_workspace_handoff(&workspace_id, &handoff_at)
+}
+
 /// The current entitlement (derived from the signed-in user's Clerk plan). The
 /// frontend mirrors this for UX; the meaningful gates live in the Rust core.
 #[tauri::command]
