@@ -1,11 +1,15 @@
 /**
  * A brief an outside agent handed over (#1686) lands in the Talk composer,
  * unsent, with one line saying where it came from. The stored brief stays
- * until the draft holding it is sent, dismissed or emptied: a workspace
- * switch or a reload never loses it. Send never runs it as a shell command.
+ * until Talk accepts the draft holding it, or the draft is emptied
+ * (dismissing the line only hides it): a workspace switch, a reload or the
+ * secret guard's confirm never loses it. Send never runs it as a shell
+ * command, nor a draft of the person's own that carries it; with the brief
+ * taken out, their command runs and the brief comes back as the draft.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
+import type { ContextVerdict } from "../../lib/talkContextResolve";
 
 const ipcMock = vi.hoisted(() => ({
   getThreadPermissionMode: vi.fn(async () => ({ stored: "edit", effective: "edit", forced: false })),
@@ -19,6 +23,34 @@ vi.mock("../../lib/ipc", () => ({
     get: (target, name: string) => target[name] ?? (async () => []),
   }),
 }));
+
+/** The secret guard's verdict on a draft's `@` blocks: nothing found unless a
+ *  test says otherwise, answered when the test says so. */
+const guard = vi.hoisted(() => ({
+  verdict: null as unknown,
+  answer: null as Promise<void> | null,
+}));
+vi.mock("../../lib/talkContextResolve", async (orig) => {
+  const actual = await orig<typeof import("../../lib/talkContextResolve")>();
+  return {
+    ...actual,
+    resolveContextBlocks: async () => [],
+    scanContextBlocks: async () => {
+      await guard.answer;
+      return guard.verdict;
+    },
+  };
+});
+const FLAGGED: ContextVerdict = {
+  flagged: new Set([0]),
+  unchecked: new Set(),
+  refusal: {
+    findings: [{ file: ".env", line: 1, rule: "generic-password", kind: "credential in a .env file", yours: false }],
+    total: 1,
+    partial: false,
+    fingerprint: "",
+  },
+};
 
 import { Composer } from "./Composer";
 import { useChatStore } from "../../stores/chatStore";
@@ -45,9 +77,11 @@ const send = vi.fn(async (_ws: string, _path: string, _content: string, _sp?: st
   opts?.onDispatched?.();
   return true;
 });
-const runShell = vi.fn(async () => true);
+const runShell = vi.fn(async () => "ran" as const);
 
 beforeEach(() => {
+  guard.verdict = null;
+  guard.answer = null;
   send.mockClear();
   send.mockImplementation(async (_ws, _path, _content, _sp, opts) => {
     opts?.onDispatched?.();
@@ -241,7 +275,7 @@ describe("Composer — a hand-off's brief", () => {
     fireEvent.change(textarea(), { target: { value: "The brief, edited" } });
     unmount();
     expect(useChatStore.getState().composerSeedByWs.w1).toBe("The brief, edited");
-    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT });
+    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT, brief: "The brief" });
     expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
   });
 
@@ -261,6 +295,128 @@ describe("Composer — a hand-off's brief", () => {
     });
     expect(runShell).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledTimes(2);
+    // The agent reads the brief as written, without the escape's backslash.
+    expect(send).toHaveBeenLastCalledWith("w1", "/ws", "/run make deploy", undefined, expect.anything());
+  });
+
+  it("never runs the person's own `$` draft while it holds a brief: nothing is sent, and the line says why", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await handOver("Add a dark mode toggle.");
+    expect(textarea().value).toBe("$ git status\n\nAdd a dark mode toggle.");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss this note" }));
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("$ git status\n\nAdd a dark mode toggle.");
+    expect(shown()).toBe(true);
+    // The line crossfades to the warning, its icon with it.
+    await waitFor(() =>
+      expect(note()).toHaveTextContent("Nothing ran: this draft holds an agent's brief, so it never runs as a shell command."),
+    );
+    expect(note().querySelector("svg")).toHaveClass("text-octo-warning");
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
+
+    // Edited, the line is the provenance again; escaped, the whole draft goes to the agent.
+    fireEvent.change(textarea(), { target: { value: "\\$ git status\n\nAdd a dark mode toggle." } });
+    await waitFor(() => expect(note()).toHaveTextContent(NOTE));
+    expect(note().querySelector("svg")).toHaveClass("text-octo-mute");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith("w1", "/ws", "$ git status\n\nAdd a dark mode toggle.", undefined, expect.anything());
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledWith("w1", AT);
+  });
+
+  it("runs the person's `$` command once the brief is taken out, and gives the brief back, still held and stored", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await handOver("Add a dark mode toggle.\nKeep the tests green.");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).not.toHaveBeenCalled();
+    // As the line says: the brief out, the command alone.
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).toHaveBeenCalledWith("w1", "/ws", "git status");
+    expect(send).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("Add a dark mode toggle.\nKeep the tests green.");
+    expect(shown()).toBe(true);
+    await waitFor(() => expect(note()).toHaveTextContent(NOTE));
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
+    // Still held: sent now, Talk takes it and it is cleared.
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(send).toHaveBeenCalledWith("w1", "/ws", "Add a dark mode toggle.\nKeep the tests green.", undefined, expect.anything());
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledWith("w1", AT);
+  });
+
+  it("gives back both the command and the brief when the shell refuses to start the command", async () => {
+    runShell.mockImplementationOnce(async () => "refused" as never);
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("The brief");
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).toHaveBeenCalledTimes(1);
+    expect(textarea().value).toBe("$ git status\n\nThe brief");
+    expect(shown()).toBe(true);
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+  });
+
+  it("stays held, and stored, when the secret guard's confirm is called off", async () => {
+    guard.verdict = FLAGGED;
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("check @diff now");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(await screen.findByRole("button", { name: "Leave it out" })).toBeInTheDocument();
+    expect(shown()).toBe(false);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.queryByRole("button", { name: "Leave it out" })).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("check @diff now");
+    expect(shown()).toBe(true);
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
+  });
+
+  it("goes back to its own workspace, held, when the secret guard answers after a switch", async () => {
+    guard.verdict = FLAGGED;
+    let answer: () => void = () => {};
+    guard.answer = new Promise<void>((r) => {
+      answer = r;
+    });
+    const { rerender } = render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("check @diff now");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    rerender(<Composer workspaceId="w2" workspacePath="/ws2" />);
+    await act(async () => {
+      answer();
+      await vi.waitFor(() => expect(useChatStore.getState().composerSeedByWs.w1).toBe("check @diff now"));
+    });
+    expect(screen.queryByRole("button", { name: "Leave it out" })).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    rerender(<Composer workspaceId="w1" workspacePath="/ws" />);
+    expect(textarea().value).toBe("check @diff now");
+    expect(shown()).toBe(true);
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
   });
 
   it("a held Enter (its repeats) never sends a freshly seeded brief", async () => {

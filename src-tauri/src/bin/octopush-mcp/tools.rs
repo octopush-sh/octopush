@@ -861,6 +861,19 @@ fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// checkout, where it would slip into a workspace the person may be using.
 const BRIEF_NEEDS_A_NEW_WORKSPACE: &str = "a brief only goes with a workspace this call creates";
 
+/// The rule above, read again after `create` answered: another caller may
+/// have made the workspace (or the main checkout's) between the check before
+/// it and this call's own create, so `create` returned one this call didn't make.
+fn brief_lands_elsewhere(
+    outcome: octopush_lib::workspace::CreateOutcome,
+    worktree_path: Option<&str>,
+    project_path: &str,
+) -> bool {
+    use octopush_lib::workspace::CreateOutcome;
+    let on_main = worktree_path.is_some_and(|p| same_dir(std::path::Path::new(p), std::path::Path::new(project_path)));
+    matches!(outcome, CreateOutcome::Existed | CreateOutcome::Restored) || on_main
+}
+
 fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     let project_id = req_str(args, "projectId")?;
     let task = plain_line_ends(&req_str(args, "task")?);
@@ -1011,11 +1024,7 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     };
     // The same rule after the fact, should another caller have made the
     // workspace between the check above and this call's own create.
-    let landed_on_main = ws
-        .worktree_path
-        .as_deref()
-        .is_some_and(|p| same_dir(std::path::Path::new(p), std::path::Path::new(&project_path)));
-    if matches!(outcome, CreateOutcome::Existed | CreateOutcome::Restored) || landed_on_main {
+    if brief_lands_elsewhere(outcome, ws.worktree_path.as_deref(), &project_path) {
         return Err(format!(
             "{BRIEF_NEEDS_A_NEW_WORKSPACE}; branch '{branch}' resolved to workspace '{}' ({status}), \
              so the brief was not stored. Pass a new branch (or omit it)",
@@ -2415,6 +2424,29 @@ mod tests {
         // Without a brief, the same calls still return the workspace.
         let again = create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "branch": "feat/sample" })).unwrap();
         assert_eq!(again["status"], "existed");
+    }
+
+    /// #1689: the re-check after `create`, for a workspace another caller
+    /// made between the check before it and this call's own create: a brief
+    /// only goes with one this call created or adopted, off the main checkout.
+    #[test]
+    fn a_brief_is_refused_when_the_create_resolved_to_another_workspace() {
+        use octopush_lib::workspace::CreateOutcome;
+        let main = tempfile::TempDir::new().unwrap();
+        let other = tempfile::TempDir::new().unwrap();
+        let main_s = main.path().to_str().unwrap();
+        let other_s = other.path().to_str().unwrap();
+        for outcome in [CreateOutcome::Created, CreateOutcome::Adopted] {
+            assert!(!brief_lands_elsewhere(outcome, Some(other_s), main_s), "{outcome:?}");
+            assert!(!brief_lands_elsewhere(outcome, None, main_s), "{outcome:?}");
+        }
+        for outcome in [CreateOutcome::Existed, CreateOutcome::Restored] {
+            assert!(brief_lands_elsewhere(outcome, Some(other_s), main_s), "{outcome:?}");
+        }
+        // The main checkout, as written or by another spelling of its path.
+        assert!(brief_lands_elsewhere(CreateOutcome::Created, Some(main_s), main_s));
+        let dotted = main.path().join(".");
+        assert!(brief_lands_elsewhere(CreateOutcome::Adopted, dotted.to_str(), main_s));
     }
 
     /// #1686: what an agent writes for the person to read (a workspace's

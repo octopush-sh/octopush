@@ -74,6 +74,10 @@ export interface HandoffAnnouncement {
 
 /** At most one notification per workspace in this window. */
 export const NOTIFY_WORKSPACE_EVERY_MS = 60_000;
+/** At most this many hand-off notifications in that window, across
+ *  workspaces: an agent that creates many new workspaces can't flood the
+ *  person. What arrives past the cap waits in Mission Control, unannounced. */
+export const NOTIFY_HANDOFFS_PER_WINDOW = 3;
 
 /** "a", "a and b", "a, b and 2 more". */
 function namesOf(names: string[]): string {
@@ -86,14 +90,16 @@ function namesOf(names: string[]): string {
  *  (finished between the look and now) announce nothing. A workspace counts
  *  once per look, and not at all within a minute of its last notification.
  *  One notification for the look: the hand-off itself, or the count when
- *  several arrived together. What it says: where, and what kind of thing
- *  waits, never the brief or the task (a notification shows on a lock
- *  screen, and the text is another agent's). */
+ *  several arrived together. None once `sentAt` (when the last hand-off
+ *  notifications went out) holds the window's cap. What it says: where, and
+ *  what kind of thing waits, never the brief or the task (a notification
+ *  shows on a lock screen, and the text is another agent's). */
 export function decideHandoffNotifications(
   changed: HandoffChanged,
   announced: ReadonlySet<string>,
   lastByWorkspace: ReadonlyMap<string, number>,
   now: number,
+  sentAt: readonly number[] = [],
 ): HandoffAnnouncement {
   const fresh = new Set(changed.added.filter((k) => !announced.has(k)));
   const arrived: { key: string; workspaceId: string; name: string; kind: "brief" | "run" }[] = [];
@@ -113,8 +119,9 @@ export function decideHandoffNotifications(
     due.push(a);
   }
   const keys = arrived.map((a) => a.key);
+  const capped = sentAt.filter((at) => now - at < NOTIFY_WORKSPACE_EVERY_MS).length >= NOTIFY_HANDOFFS_PER_WINDOW;
+  if (due.length === 0 || capped) return { keys, workspaceIds: [], notification: null };
   const workspaceIds = due.map((d) => d.workspaceId);
-  if (due.length === 0) return { keys, workspaceIds, notification: null };
   if (due.length === 1) {
     const [one] = due;
     return {
@@ -144,13 +151,16 @@ const announced = new Set<string>();
 const ANNOUNCED_MAX = 500;
 /** When each workspace was last named in a notification. */
 const lastByWorkspace = new Map<string, number>();
+/** When the hand-off notifications of the last window went out. */
+let sentAt: number[] = [];
 
 /** Announce what one look found, once each, in at most one notification.
  *  Like a crew's needs-you ping it fires whether or not the window has
  *  focus: the app can't tell a locked screen from someone watching. Off with
  *  "Notify when a crew needs you". */
 export function notifyHandoffs(changed: HandoffChanged, now: number = Date.now()): void {
-  const { keys, workspaceIds, notification } = decideHandoffNotifications(changed, announced, lastByWorkspace, now);
+  sentAt = sentAt.filter((at) => now - at < NOTIFY_WORKSPACE_EVERY_MS);
+  const { keys, workspaceIds, notification } = decideHandoffNotifications(changed, announced, lastByWorkspace, now, sentAt);
   for (const key of keys) {
     announced.add(key);
     if (announced.size > ANNOUNCED_MAX) {
@@ -161,6 +171,7 @@ export function notifyHandoffs(changed: HandoffChanged, now: number = Date.now()
   for (const [id, at] of lastByWorkspace) if (now - at >= NOTIFY_WORKSPACE_EVERY_MS) lastByWorkspace.delete(id);
   for (const id of workspaceIds) lastByWorkspace.set(id, now);
   if (!notification || !useNotifyPrefs.getState().crewNotifications) return;
+  sentAt.push(now);
   try {
     sendNotification({ title: notification.title, body: notification.body });
   } catch {
@@ -172,4 +183,5 @@ export function notifyHandoffs(changed: HandoffChanged, now: number = Date.now()
 export function resetAnnouncedForTests(): void {
   announced.clear();
   lastByWorkspace.clear();
+  sentAt = [];
 }
