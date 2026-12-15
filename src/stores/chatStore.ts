@@ -1100,16 +1100,12 @@ export const useChatStore = create<ChatState>((set, get) => {
     const payload = ev.payload;
     const wsId = payload.workspaceId;
     dropNotice(payload.threadId);
-<<<<<<< HEAD
     dropDraft(payload.threadId);
-||||||| dc6702ca
-=======
     // The turn's own stopped note replaces the one Stop showed on its own.
     if (payload.role === "stopped" && payload.threadId && get().stopUnconfirmedByThread[payload.threadId]) {
       const { [payload.threadId]: _replaced, ...rest } = get().stopUnconfirmedByThread;
       set({ stopUnconfirmedByThread: rest });
     }
->>>>>>> origin/main
 
     set((s) => {
       // Only reflect events for the thread currently shown in this workspace;

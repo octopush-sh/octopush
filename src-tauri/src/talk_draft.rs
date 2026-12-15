@@ -262,7 +262,7 @@ mod tests {
         // Pieces inside the throttle window send nothing.
         assert!(drafts.apply(&input(1, r#"{"path": "docs/rep"#), at(100)).is_empty());
         // The path whole: named once the window passed.
-        let sent = drafts.apply(&input(1, r#"ort.md", "content": "# Report\n"#), at(300));
+        let sent = drafts.apply(&input(1, r##"ort.md", "content": "# Report\n"##), at(300));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].target.as_deref(), Some("docs/report.md"));
         let first = sent[0].bytes;
