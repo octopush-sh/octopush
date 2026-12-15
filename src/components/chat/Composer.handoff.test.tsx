@@ -175,7 +175,7 @@ describe("Composer — a hand-off's brief", () => {
     expect(useHandoffStore.getState().hasBrief("w1")).toBe(false);
   });
 
-  it("stays held when Talk refuses the send (the budget cap, a busy turn)", async () => {
+  it("stays held, and stored, when Talk refuses the send before starting it (the budget cap)", async () => {
     send.mockImplementation(async (_ws, _path, _content, _sp, opts) => {
       opts?.onRefused?.();
       return false;
