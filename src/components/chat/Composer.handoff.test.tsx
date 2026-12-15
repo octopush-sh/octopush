@@ -4,10 +4,11 @@
  * until Talk accepts the draft holding it, or the draft is emptied
  * (dismissing the line only hides it): a workspace switch, a reload or the
  * secret guard's confirm never loses it. Send never runs it as a shell
- * command, nor a draft of the person's own that holds it.
+ * command, nor a draft of the person's own that carries it; with the brief
+ * taken out, their command runs and the brief comes back as the draft.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import type { ContextVerdict } from "../../lib/talkContextResolve";
 
 const ipcMock = vi.hoisted(() => ({
@@ -274,7 +275,7 @@ describe("Composer — a hand-off's brief", () => {
     fireEvent.change(textarea(), { target: { value: "The brief, edited" } });
     unmount();
     expect(useChatStore.getState().composerSeedByWs.w1).toBe("The brief, edited");
-    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT });
+    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT, brief: "The brief" });
     expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
   });
 
@@ -311,19 +312,66 @@ describe("Composer — a hand-off's brief", () => {
     expect(send).not.toHaveBeenCalled();
     expect(textarea().value).toBe("$ git status\n\nAdd a dark mode toggle.");
     expect(shown()).toBe(true);
-    expect(note()).toHaveTextContent("Nothing ran: this draft holds an agent's brief, so it never runs as a shell command.");
+    // The line crossfades to the warning, its icon with it.
+    await waitFor(() =>
+      expect(note()).toHaveTextContent("Nothing ran: this draft holds an agent's brief, so it never runs as a shell command."),
+    );
+    expect(note().querySelector("svg")).toHaveClass("text-octo-warning");
     expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
     expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
 
     // Edited, the line is the provenance again; escaped, the whole draft goes to the agent.
     fireEvent.change(textarea(), { target: { value: "\\$ git status\n\nAdd a dark mode toggle." } });
-    expect(note()).toHaveTextContent(NOTE);
+    await waitFor(() => expect(note()).toHaveTextContent(NOTE));
+    expect(note().querySelector("svg")).toHaveClass("text-octo-mute");
     await act(async () => {
       fireEvent.keyDown(textarea(), { key: "Enter" });
     });
     expect(runShell).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith("w1", "/ws", "$ git status\n\nAdd a dark mode toggle.", undefined, expect.anything());
     expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledWith("w1", AT);
+  });
+
+  it("runs the person's `$` command once the brief is taken out, and gives the brief back, still held and stored", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await handOver("Add a dark mode toggle.\nKeep the tests green.");
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).not.toHaveBeenCalled();
+    // As the line says: the brief out, the command alone.
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).toHaveBeenCalledWith("w1", "/ws", "git status");
+    expect(send).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("Add a dark mode toggle.\nKeep the tests green.");
+    expect(shown()).toBe(true);
+    await waitFor(() => expect(note()).toHaveTextContent(NOTE));
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
+    // Still held: sent now, Talk takes it and it is cleared.
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(send).toHaveBeenCalledWith("w1", "/ws", "Add a dark mode toggle.\nKeep the tests green.", undefined, expect.anything());
+    expect(ipcMock.clearWorkspaceHandoff).toHaveBeenCalledWith("w1", AT);
+  });
+
+  it("gives back both the command and the brief when the shell refuses to start the command", async () => {
+    runShell.mockImplementationOnce(async () => "refused" as never);
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    await handOver("The brief");
+    fireEvent.change(textarea(), { target: { value: "$ git status" } });
+    await act(async () => {
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+    });
+    expect(runShell).toHaveBeenCalledTimes(1);
+    expect(textarea().value).toBe("$ git status\n\nThe brief");
+    expect(shown()).toBe(true);
+    expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
   });
 
   it("stays held, and stored, when the secret guard's confirm is called off", async () => {

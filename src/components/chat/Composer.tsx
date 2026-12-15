@@ -53,7 +53,7 @@ import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
 import { Bot, CircleHelp, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
-import { useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
+import { draftCarriesBrief, useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
 import { Button, IconAction } from "../controls/Button";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { usePopoverFit } from "../genesis/Fact";
@@ -575,7 +575,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   // Taken off the composer as its draft is sent: cleared once Talk accepts
   // the turn (`onDispatched`), held again if the send is refused (the budget
   // cap, no conversation, a busy turn) or called off (the secret guard). A
-  // `$` draft never takes it: Send refuses to run one while it is held.
+  // `$` draft never takes it: Send refuses to run one that carries the brief,
+  // and puts the brief back as the next draft after one that doesn't.
   function detachHandoff(): HeldHandoff | null {
     const held = heldHandoffRef.current;
     if (held) setHeldHandoff(null);
@@ -730,11 +731,16 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
       useChatStore.getState().getAttachments(workspaceId).length > 0;
     if ((!trimmed && !hasAttachments) || streaming || expandingRef.current) return;
     const shellCmd = parseShellCommand(trimmed);
-    // A draft holding an agent's brief (#1686) never runs as shell: the
+    // A draft carrying an agent's brief (#1686) never runs as shell: the
     // person's own `$ …` before it would carry the brief's lines into the
     // script. Nothing is sent; the draft and its hand-off stay, and the note
-    // says why.
-    if (shellCmd !== null && heldHandoffRef.current?.workspaceId === workspaceId) {
+    // says why. With the brief taken out, the command runs.
+    const holding = heldHandoffRef.current;
+    if (
+      shellCmd !== null &&
+      holding?.workspaceId === workspaceId &&
+      draftCarriesBrief(trimmed, holding.brief)
+    ) {
       setHandoffNoteHidden(false);
       setHandoffShellRefused(true);
       return;
@@ -761,12 +767,13 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     // next actual chat message instead of being dropped here.
     if (shellCmd) {
       void runShell(workspaceId, workspacePath, shellCmd).then((outcome) => {
-        if (outcome === "ran") return dispatched(handoff);
-        // Held by the secret guard: its confirm carries the command on, and
-        // a hand-off (none reaches here, see above) is never cleared by it.
-        if (outcome === "held") return;
-        giveBack(workspaceId, trimmed);
-        rehold(handoff);
+        // Held by the secret guard: its confirm carries the command on.
+        if (outcome === "refused") giveBack(workspaceId, trimmed);
+        // The person took the brief out to run their own command: it was
+        // never part of it, so it comes back as the next draft, still held
+        // and stored, whatever became of the command.
+        if (handoff?.brief !== undefined) useHandoffStore.getState().giveBack(handoff, handoff.brief);
+        else rehold(handoff);
       });
       return;
     }
@@ -1067,21 +1074,24 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
       {/* A brief an outside agent handed over (#1686): where it came from,
           and that nothing has gone anywhere yet. */}
       <Reveal open={heldHandoff !== null && !handoffNoteHidden}>
-        <p
+        <div
           role="status"
           data-tour="talk-handoff-note"
           className="flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
         >
-          <Bot size={14} aria-hidden className={`shrink-0 ${handoffShellRefused ? "text-octo-warning" : "text-octo-mute"}`} />
-          <span className="min-w-0 flex-1">
-            {handoffShellRefused
-              ? "Nothing ran: this draft holds an agent's brief, so it never runs as a shell command. Send your command on its own, or start with \\ to give it all to the agent."
-              : "Written by an agent through Octopush's MCP server. Nothing is sent until you send it."}
-          </span>
+          {/* The provenance and the refusal crossfade, icon tint with them. */}
+          <FadeSwap swapKey={handoffShellRefused ? "refused" : "provenance"} className="flex min-w-0 flex-1 items-center gap-2">
+            <Bot size={14} aria-hidden className={`shrink-0 ${handoffShellRefused ? "text-octo-warning" : "text-octo-mute"}`} />
+            <span className="min-w-0 flex-1">
+              {handoffShellRefused
+                ? "Nothing ran: this draft holds an agent's brief, so it never runs as a shell command. Take the brief out to run your command (the brief comes back after it), or start with \\ to give it all to the agent."
+                : "Written by an agent through Octopush's MCP server. Nothing is sent until you send it."}
+            </span>
+          </FadeSwap>
           {/* Hides the line only: the brief stays held, and stored, until
               its draft is sent or emptied. */}
           <IconAction icon={X} label="Dismiss this note" onClick={() => setHandoffNoteHidden(true)} className="-my-1.5" />
-        </p>
+        </div>
       </Reveal>
       {/* The composer card (spec §3.1): panel, a soft hairline that turns
           strong while the focus is inside, 12px, the soft lift. */}

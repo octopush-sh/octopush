@@ -26,6 +26,9 @@ describe("parseShellCommand", () => {
     expect(isShellEscape("  \\/run make deploy")).toBe(true);
     expect(isShellEscape("/run make deploy")).toBe(false);
     expect(isShellEscape("a \\$ in the middle")).toBe(false);
+    // Like `/run`, its escape needs whitespace after it.
+    expect(isShellEscape("\\/runtime flags are odd")).toBe(false);
+    expect(isShellEscape("\\/run\tmake")).toBe(true);
   });
 
   it("returns null for normal messages and bare triggers", () => {

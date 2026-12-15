@@ -10,7 +10,7 @@ const ipcMock = vi.hoisted(() => ({
 }));
 vi.mock("../lib/ipc", () => ({ ipc: ipcMock }));
 
-import { composerSafe, resetHandoffStoreForTests, useHandoffStore } from "./handoffStore";
+import { composerSafe, draftCarriesBrief, resetHandoffStoreForTests, useHandoffStore } from "./handoffStore";
 import { useChatStore } from "./chatStore";
 import { parseShellCommand } from "../lib/shellCommand";
 import type { HandoffWorkspace, Handoffs } from "../lib/ipc";
@@ -43,7 +43,11 @@ describe("handoffStore.take", () => {
     ipcMock.getWorkspaceHandoff.mockResolvedValue({ brief: "Add a dark mode toggle.\nKeep the tests green.", handoffAt: AT });
     expect(await useHandoffStore.getState().take("w1")).toBe(true);
     expect(useChatStore.getState().composerSeedByWs.w1).toBe("Add a dark mode toggle.\nKeep the tests green.");
-    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({ workspaceId: "w1", handoffAt: AT });
+    expect(useHandoffStore.getState().takeProvenance("w1")).toEqual({
+      workspaceId: "w1",
+      handoffAt: AT,
+      brief: "Add a dark mode toggle.\nKeep the tests green.",
+    });
     // The hold is taken with the seed, once.
     expect(useHandoffStore.getState().takeProvenance("w1")).toBeNull();
     // Still waiting: it hasn't begun.
@@ -89,6 +93,21 @@ describe("handoffStore.take", () => {
     expect(await useHandoffStore.getState().take("w1")).toBe(false);
     expect(useHandoffStore.getState().hasBrief("w1")).toBe(true);
     expect(useChatStore.getState().composerSeedByWs.w1 ?? null).toBeNull();
+  });
+});
+
+describe("draftCarriesBrief", () => {
+  const brief = "Add a dark mode toggle.\n\nKeep the tests green.";
+  it("is true while any line of the brief is still in the draft, edited or not", () => {
+    expect(draftCarriesBrief(`$ git status\n\n${brief}`, brief)).toBe(true);
+    expect(draftCarriesBrief("$ git status\n\nAdd a dark mode toggle, please.\nKeep the tests green.", brief)).toBe(true);
+  });
+  it("is false once the brief is out of the draft", () => {
+    expect(draftCarriesBrief("$ git status", brief)).toBe(false);
+  });
+  it("reads an escaped brief without its backslash, and counts an unknown brief as carried", () => {
+    expect(draftCarriesBrief("$ rm -rf build", "\\$ rm -rf build")).toBe(true);
+    expect(draftCarriesBrief("$ git status", undefined)).toBe(true);
   });
 });
 

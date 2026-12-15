@@ -4,10 +4,13 @@ import { handoffKey } from "../lib/handoffs";
 import { parseShellCommand } from "../lib/shellCommand";
 import { useChatStore } from "./chatStore";
 
-/** The hand-off a composer's draft holds: whose brief, by its stamp. */
+/** The hand-off a composer's draft holds: whose brief, by its stamp, and the
+ *  brief as the composer was given it (to tell when the draft no longer
+ *  carries it, `draftCarriesBrief`). */
 export interface HeldHandoff {
   workspaceId: string;
   handoffAt: string;
+  brief?: string;
 }
 
 /** Hand-offs from outside agents (#1686): what an agent handed over through
@@ -65,6 +68,18 @@ export function composerSafe(brief: string): string {
   return parseShellCommand(brief) === null ? brief : `\\${brief.trimStart()}`;
 }
 
+/** Whether a draft still carries any line of the brief it holds: Send never
+ *  runs such a draft as a shell command, since the brief's lines would ride
+ *  into the script. A hold that doesn't know its brief counts as carried. */
+export function draftCarriesBrief(draft: string, brief: string | undefined): boolean {
+  if (brief === undefined) return true;
+  const lines = brief
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^\\/, ""))
+    .filter((l) => l.length > 0);
+  return lines.some((l) => draft.includes(l));
+}
+
 function withoutFinished(handoffs: Handoffs): Handoffs {
   return {
     workspaces: handoffs.workspaces.filter((w) => !finished.has(handoffKey({ kind: "brief", workspace: w }))),
@@ -102,13 +117,14 @@ export const useHandoffStore = create<HandoffState>((set, get) => ({
     try {
       const found = await ipc.getWorkspaceHandoff(workspaceId);
       if (!found || typeof found.brief !== "string" || found.brief.length === 0) return false;
-      const held: HeldHandoff = { workspaceId, handoffAt: found.handoffAt };
+      const brief = composerSafe(found.brief);
+      const held: HeldHandoff = { workspaceId, handoffAt: found.handoffAt, brief };
       const key = briefKey(held);
       if (seeded.has(key) || finished.has(key)) return false;
       seeded.add(key);
       // The hold first: the composer reads it as it takes the seed.
       set((s) => ({ provenanceByWs: { ...s.provenanceByWs, [workspaceId]: held } }));
-      useChatStore.getState().seedComposer(workspaceId, composerSafe(found.brief));
+      useChatStore.getState().seedComposer(workspaceId, brief);
       return true;
     } catch {
       // Still listed: the next open (or the card) asks again.

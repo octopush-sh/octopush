@@ -23,8 +23,9 @@ export function parseShellCommand(input: string): string | null {
 
 /** Whether the input starts with the escape hatch: a backslash before what
  *  would otherwise run (`\$ …`, `\/run …`). The backslash goes; the rest is
- *  sent to the agent as written. */
+ *  sent to the agent as written. Like `/run` itself, `\/run` needs
+ *  whitespace after it: `\/runtime …` is not an escape. */
 export function isShellEscape(input: string): boolean {
   const t = input.trimStart();
-  return t.startsWith("\\$") || t.startsWith("\\/run");
+  return t.startsWith("\\$") || /^\\\/run\s/.test(t);
 }
