@@ -61,7 +61,8 @@ interface Props {
    *  octopus leads and the label follows, so its width still can't move it. */
   placement?: "pinned" | "inline";
   /** Data after the label ("14 KB · 42s"): mono, and never crossfaded, so it
-   *  can tick without the label flickering. */
+   *  can tick without the label flickering. Hidden from screen readers: it
+   *  ticks every second, and the root is a live region. */
   detail?: string | null;
   /** The root's `data-tour` id, for a surface whose tours point at it. */
   tour?: string;
@@ -192,7 +193,12 @@ export function OctoPlayer({ identity, active, role, skipBeat, placement = "pinn
             {shownLabel}
           </span>
           {detail && (
-            <span className="whitespace-nowrap font-mono text-[11px] tabular-nums text-octo-mute">{detail}</span>
+            <span
+              aria-hidden="true"
+              className="octo-fade-in octo-tabular whitespace-nowrap font-mono text-[11px] text-octo-mute"
+            >
+              {detail}
+            </span>
           )}
         </span>
       )}

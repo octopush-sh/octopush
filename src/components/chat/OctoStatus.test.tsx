@@ -141,7 +141,14 @@ describe("OctoStatus", () => {
     rerender(<OctoStatus {...base} streaming draft={writing(4_096, since)} />);
     expect(getByText("4 KB")).toBeTruthy();
     rerender(<OctoStatus {...base} streaming draft={writing(14_336, since)} />);
-    expect(getByText("14 KB").className).toContain("font-mono");
+    const detail = getByText("14 KB");
+    expect(detail.className).toContain("font-mono");
+    expect(detail.className).toContain("octo-tabular");
+    expect(detail.className).toContain("octo-fade-in");
+    // The detail ticks; the root is a live region, so it stays out of what's announced.
+    expect(detail.getAttribute("aria-hidden")).toBe("true");
+    expect(detail.closest("[aria-live]")).toBe(container.firstElementChild);
+    expect(getByText("Writing docs/report.md…").getAttribute("aria-hidden")).toBeNull();
     expect(getByText("Writing docs/report.md…").className).toContain("opacity-100");
     act(() => vi.advanceTimersByTime(12_000));
     expect(getByText("14 KB · 12s")).toBeTruthy();
