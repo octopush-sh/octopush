@@ -667,7 +667,7 @@ export interface OpenRunPayload {
 
 /** A workspace an outside agent handed over with a brief that still waits
  *  (#1686, `handoff::HandoffWorkspace`). The brief itself comes out only
- *  through `takeWorkspaceHandoff`. */
+ *  through `getWorkspaceHandoff`. */
 export interface HandoffWorkspace {
   workspaceId: string;
   projectId: string;
@@ -2212,8 +2212,8 @@ export const ipc = {
   getWorkspaceHandoff: (workspaceId: string) =>
     invoke<WorkspaceBrief | null>("get_workspace_handoff", { workspaceId }),
 
-  /** Clear the brief stamped `handoffAt`: the draft holding it was sent,
-   *  dismissed or emptied. A newer brief stays. */
+  /** Clear the brief stamped `handoffAt`: Talk accepted the draft holding
+   *  it, or the draft was emptied. A newer brief stays. */
   clearWorkspaceHandoff: (workspaceId: string, handoffAt: string) =>
     invoke<boolean>("clear_workspace_handoff", { workspaceId, handoffAt }),
 

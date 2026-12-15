@@ -839,6 +839,13 @@ fn refuse_hidden(field: &str, text: &str) -> Result<(), String> {
     }
 }
 
+/// `text` with CRLF line ends made `\n`, as a brief's are: a task some
+/// caller sends with CRLF is stored plain instead of refused (a lone `\r`
+/// is still refused as a control character).
+fn plain_line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 /// Whether `a` and `b` name the same folder (as the filesystem resolves
 /// them, or as written when one can't be resolved).
 fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -856,7 +863,7 @@ const BRIEF_NEEDS_A_NEW_WORKSPACE: &str = "a brief only goes with a workspace th
 
 fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     let project_id = req_str(args, "projectId")?;
-    let task = req_str(args, "task")?;
+    let task = plain_line_ends(&req_str(args, "task")?);
     let brief = handoff_brief(args)?;
     refuse_hidden("task", &task)?;
     if let Some(name) = opt_str(args, "name") {
@@ -1114,7 +1121,7 @@ fn link_workspace_issue(db: &Db, args: &Value) -> Result<Value, String> {
 fn create_run(db: &Db, args: &Value) -> Result<Value, String> {
     let workspace_id = req_str(args, "workspaceId")?;
     let pipeline_id = req_str(args, "pipelineId")?;
-    let task = req_str(args, "task")?;
+    let task = plain_line_ends(&req_str(args, "task")?);
     refuse_hidden("task", &task)?;
     let reference_model = opt_str(args, "referenceModel");
     let linked_issue = opt_str(args, "linkedIssueKey");
@@ -2433,8 +2440,29 @@ mod tests {
         let err = create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Ship\u{2066}it" })).unwrap_err();
         assert!(err.contains("task holds a control or hidden character"), "{err}");
         assert!(db.list_runs("w1").unwrap().is_empty());
-        // Newlines and tabs are plain text.
-        create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Line one\n\tLine two" })).unwrap();
+        // Newlines and tabs are plain text, and CRLF is a line end: stored as `\n`.
+        let ok = create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Line one\r\n\tLine two" })).unwrap();
+        let run = db.get_run(ok["runId"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(run.task, "Line one\n\tLine two");
+        // A lone carriage return is still refused.
+        assert!(create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "a\rb" })).is_err());
+    }
+
+    /// #1686: a CRLF task, as some callers send, isn't refused as hidden: it
+    /// is stored with `\n` line ends, before any git work.
+    #[test]
+    fn create_workspace_takes_a_crlf_task_with_plain_line_ends() {
+        use tempfile::TempDir;
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        octopush_lib::git_ops::init_repo(path).unwrap();
+        octopush_lib::git_ops::ensure_initial_commit(path).unwrap();
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "sample-project", path.to_str().unwrap()).unwrap();
+        let out = create_workspace(&db, &json!({ "projectId": "p1", "task": "Fix the header\r\nand the footer" })).unwrap();
+        assert_eq!(out["workspace"]["task"], "Fix the header\nand the footer");
+        let err = create_workspace(&db, &json!({ "projectId": "p1", "task": "lone\rreturn" })).unwrap_err();
+        assert!(err.contains("control or hidden character"), "{err}");
     }
 
     /// #1686: a run `create_run` stages waits to begin, as a hand-off.

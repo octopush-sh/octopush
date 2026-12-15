@@ -5,7 +5,7 @@
 //! staged with `create_run`. The brief waits on the workspace
 //! (`workspaces.handoff_brief`, stamped `handoff_at`) until the person opens
 //! the workspace; it then goes into the Talk composer, unsent, and stays
-//! stored until the draft holding it is sent, dismissed or emptied
+//! stored until the draft holding it is sent or emptied
 //! ([`Db::clear_workspace_handoff`]), so a switch, a reload or a quit never
 //! loses it. A staged run waits as a draft marked `runs.handoff_at` until it
 //! is begun or discarded.
@@ -356,8 +356,8 @@ mod tests {
         assert_eq!(db.list_handoffs().unwrap(), Handoffs::default());
     }
 
-    /// The brief stays stored until the draft holding it is sent, dismissed
-    /// or emptied: reading it clears nothing, so a switch, a reload or a quit
+    /// The brief stays stored until the draft holding it is sent or
+    /// emptied: reading it clears nothing, so a switch, a reload or a quit
     /// never loses it. Clearing is compared on the stamp, so a newer brief
     /// that arrived meanwhile stays.
     #[test]

@@ -74,7 +74,7 @@ work in the workspace. Octopush stores it on the workspace, notifies the user
 needs you" setting) and lists the workspace in Mission Control's **Waiting to
 begin**. When the user opens the workspace, the brief is placed in its Talk
 composer, **unsent**, with a line saying an agent wrote it through Octopush's MCP
-server. It stays stored until the user sends, dismisses or empties that draft, so
+server. It stays stored until Talk accepts that draft or the user empties it, so
 switching away, reloading or quitting doesn't lose it. Runs staged with
 `create_run` are listed there too until they are begun. Nothing handed over is
 ever sent, started or approved for the user.
@@ -91,7 +91,8 @@ tool error, returned before any git work. The answer then carries
 `handoff { briefBytes, handoffAt, note }`.
 
 The workspace's `task` and `name`, and `create_run`'s `task`, refuse the same
-control, bidirectional and invisible characters.
+control, bidirectional and invisible characters (a task's CRLF line ends are
+made `\n` first).
 
 The app notices without window focus: it reads SQLite's `PRAGMA data_version`
 every few seconds while it runs and refreshes when another process wrote.

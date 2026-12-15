@@ -3484,7 +3484,7 @@ pub async fn list_handoffs(state: State<'_, AppState>) -> AppResult<crate::hando
 
 /// The brief an outside agent left on a workspace and its stamp (#1686),
 /// read without clearing it: the composer it seeds clears it once the draft
-/// holding it is sent, dismissed or emptied. `None` when there is none. It
+/// holding it is sent or emptied. `None` when there is none. It
 /// is never sent from here.
 #[tauri::command]
 pub async fn get_workspace_handoff(
@@ -3499,7 +3499,7 @@ pub async fn get_workspace_handoff(
 }
 
 /// Clear the brief stamped `handoffAt` (#1686): the draft holding it was
-/// sent, dismissed or emptied. A newer brief stays. True when one was cleared.
+/// sent or emptied. A newer brief stays. True when one was cleared.
 #[tauri::command]
 pub async fn clear_workspace_handoff(
     state: State<'_, AppState>,

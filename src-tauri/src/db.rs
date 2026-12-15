@@ -3642,8 +3642,8 @@ impl Db {
     }
 
     /// The brief waiting on a workspace and its stamp, read without clearing
-    /// it: it stays stored until the draft holding it is sent, dismissed or
-    /// emptied ([`Db::clear_workspace_handoff`]), so a workspace switch, a
+    /// it: it stays stored until the draft holding it is sent or emptied
+    /// ([`Db::clear_workspace_handoff`]), so a workspace switch, a
     /// reload or a quit never loses it.
     pub fn workspace_handoff(&self, workspace_id: &str) -> AppResult<Option<(String, String)>> {
         let row: Option<(Option<String>, Option<String>)> = self
@@ -3661,7 +3661,7 @@ impl Db {
     }
 
     /// Clear the brief stamped `handoff_at` on a workspace: the draft holding
-    /// it was sent, dismissed or emptied. One statement, compared on the
+    /// it was sent or emptied. One statement, compared on the
     /// stamp, so a newer brief that arrived meanwhile stays waiting. True when
     /// it cleared one. `handoff_at` itself stays: it says where the workspace
     /// came from.

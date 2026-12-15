@@ -13,9 +13,9 @@ export interface HeldHandoff {
 /** Hand-offs from outside agents (#1686): what an agent handed over through
  *  octopush-mcp that nobody has begun. Mission Control's "Waiting to begin"
  *  reads it; opening a workspace puts its brief in the Talk composer,
- *  unsent. The stored brief stays until the draft holding it is sent,
- *  dismissed or emptied (`finish`), so a switch, a reload or a quit never
- *  loses it. */
+ *  unsent. The stored brief stays until Talk accepts the draft holding it,
+ *  or the draft is emptied (`finish`), so a switch, a reload, a quit or a
+ *  dismissed note never loses it. */
 interface HandoffState {
   workspaces: HandoffWorkspace[];
   runs: HandoffRun[];
@@ -36,7 +36,10 @@ interface HandoffState {
   /** An unsent draft holding a hand-off goes back to its own workspace's
    *  seed, with its provenance, when the composer leaves that workspace. */
   giveBack: (held: HeldHandoff, draft: string) => void;
-  /** The draft holding the hand-off was sent, dismissed or emptied: clear
+  /** Hold a hand-off for a workspace's next seed (a draft a refused or
+   *  called-off send gave back there): the composer takes it with the seed. */
+  holdFor: (held: HeldHandoff) => void;
+  /** Talk accepted the draft holding the hand-off, or it was emptied: clear
    *  the stored brief (that stamp only; a newer one stays). */
   finish: (held: HeldHandoff) => Promise<void>;
 }
@@ -126,9 +129,11 @@ export const useHandoffStore = create<HandoffState>((set, get) => ({
   },
 
   giveBack: (held, draft) => {
-    set((s) => ({ provenanceByWs: { ...s.provenanceByWs, [held.workspaceId]: held } }));
+    get().holdFor(held);
     useChatStore.getState().seedComposer(held.workspaceId, draft);
   },
+
+  holdFor: (held) => set((s) => ({ provenanceByWs: { ...s.provenanceByWs, [held.workspaceId]: held } })),
 
   finish: async (held) => {
     const key = briefKey(held);
