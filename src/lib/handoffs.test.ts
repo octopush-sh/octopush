@@ -121,6 +121,18 @@ describe("decideHandoffNotifications", () => {
     expect(both.workspaceIds).toEqual(["w1"]);
   });
 
+  it("raises none once the window holds the cap across hand-offs, and starts no workspace's minute", () => {
+    const a = ws("w1", "2026-12-14T10:00:00Z");
+    const key = handoffKey({ kind: "brief", workspace: a });
+    const full = decideHandoffNotifications(changed(list([a], []), [key]), new Set(), none, NOW, [NOW - 50_000, NOW - 20_000, NOW - 1_000]);
+    expect(full.notification).toBeNull();
+    expect(full.keys).toEqual([key]);
+    expect(full.workspaceIds).toEqual([]);
+    // One of them is past the window: room for one more.
+    const room = decideHandoffNotifications(changed(list([a], []), [key]), new Set(), none, NOW, [NOW - 60_000, NOW - 20_000, NOW - 1_000]);
+    expect(room.notification?.title).toBe("A mission is waiting to begin");
+  });
+
   it("announces only what was added, and nothing already announced or no longer listed", () => {
     const old = ws("w1", "2026-12-14T10:00:00Z");
     const fresh = ws("w2", "2026-12-14T10:05:00Z");
@@ -158,6 +170,18 @@ describe("notifyHandoffs", () => {
       title: "2 missions are waiting to begin",
       body: "mission-w1 and mission-w2 — An agent handed them over. They wait in Mission Control.",
     });
+  });
+
+  it("an agent creating many new workspaces raises at most three notifications a minute", () => {
+    for (let i = 0; i < 10; i++) {
+      const w = ws(`w${i}`, `2026-12-14T10:00:0${i}Z`);
+      notifyHandoffs({ handoffs: list([w], []), added: [handoffKey({ kind: "brief", workspace: w })] }, i * 1_000);
+    }
+    expect(notify.sendNotification).toHaveBeenCalledTimes(3);
+    // A minute after the first, the next one is announced again.
+    const late = ws("w10", "2026-12-14T10:01:00Z");
+    notifyHandoffs({ handoffs: list([late], []), added: [handoffKey({ kind: "brief", workspace: late })] }, 60_000);
+    expect(notify.sendNotification).toHaveBeenCalledTimes(4);
   });
 
   it("follows the notification setting", () => {

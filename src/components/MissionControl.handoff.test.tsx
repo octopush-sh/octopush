@@ -116,6 +116,20 @@ describe("Mission Control — Waiting to begin", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it("a held key (its repeats) never opens a hand-off; a key from inside the card doesn't either", () => {
+    setHandoffs({ workspaces: [ws("w1", "2026-12-14T10:00:00Z")], runs: [] });
+    const onOpen = renderRoom();
+    const card = screen.getByRole("button", { name: "Open mission-w1: a brief from an agent waits in Talk" });
+    fireEvent.keyDown(card, { key: "Enter", repeat: true });
+    fireEvent.keyDown(card, { key: " ", repeat: true });
+    expect(onOpen).not.toHaveBeenCalled();
+    const inner = card.querySelector("*");
+    if (inner) fireEvent.keyDown(inner, { key: "Enter" });
+    expect(onOpen).not.toHaveBeenCalled();
+    fireEvent.keyDown(card, { key: " " });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
   it("a hand-off never pulses: the fleet's one beacon stays with needs-you", () => {
     setHandoffs({ workspaces: [ws("w1", "2026-12-14T10:00:00Z"), ws("w2", "2026-12-14T10:05:00Z")], runs: [] });
     const { unmount } = render(

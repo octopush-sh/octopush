@@ -45,7 +45,7 @@ import { ComposerEstimate } from "./ComposerEstimate";
 import { CommandHistoryPopover } from "./CommandHistoryPopover";
 import { AttachmentTray } from "./AttachmentTray";
 import { fileToAttachment } from "../../lib/attachments";
-import { parseShellCommand } from "../../lib/shellCommand";
+import { isShellEscape, parseShellCommand } from "../../lib/shellCommand";
 import { applySkillMention, findActiveSkillMention } from "../../lib/skillMentions";
 import { SkillHighlights } from "./SkillHighlights";
 import { FadeSwap } from "../primitives/FadeSwap";
@@ -114,11 +114,15 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   // The ref mirrors it for the effects.
   const [heldHandoff, setHeldHandoffState] = useState<HeldHandoff | null>(null);
   const [handoffNoteHidden, setHandoffNoteHidden] = useState(false);
+  // Send was pressed on a `$` / `/run` draft while it holds a hand-off: the
+  // note says why nothing ran, until the draft changes.
+  const [handoffShellRefused, setHandoffShellRefused] = useState(false);
   const heldHandoffRef = useRef<HeldHandoff | null>(null);
   function setHeldHandoff(held: HeldHandoff | null) {
     heldHandoffRef.current = held;
     setHeldHandoffState(held);
     setHandoffNoteHidden(false);
+    setHandoffShellRefused(false);
   }
   // Ref mirrors input so key handlers always read the latest value without a
   // stale closure (the arrow-history logic depends on this).
@@ -570,7 +574,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   }
   // Taken off the composer as its draft is sent: cleared once Talk accepts
   // the turn (`onDispatched`), held again if the send is refused (the budget
-  // cap, no conversation, a busy turn) or called off (the secret guard).
+  // cap, no conversation, a busy turn) or called off (the secret guard). A
+  // `$` draft never takes it: Send refuses to run one while it is held.
   function detachHandoff(): HeldHandoff | null {
     const held = heldHandoffRef.current;
     if (held) setHeldHandoff(null);
@@ -585,6 +590,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     if (held) void useHandoffStore.getState().finish(held);
   }
   useEffect(() => {
+    setHandoffShellRefused(false);
     const held = heldHandoffRef.current;
     if (held && held.workspaceId === workspaceId && !input.trim()) finishHandoff();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -723,6 +729,16 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const hasAttachments =
       useChatStore.getState().getAttachments(workspaceId).length > 0;
     if ((!trimmed && !hasAttachments) || streaming || expandingRef.current) return;
+    const shellCmd = parseShellCommand(trimmed);
+    // A draft holding an agent's brief (#1686) never runs as shell: the
+    // person's own `$ …` before it would carry the brief's lines into the
+    // script. Nothing is sent; the draft and its hand-off stay, and the note
+    // says why.
+    if (shellCmd !== null && heldHandoffRef.current?.workspaceId === workspaceId) {
+      setHandoffNoteHidden(false);
+      setHandoffShellRefused(true);
+      return;
+    }
     const handoff = detachHandoff();
     setInput("");
     // The next draft estimates its tokens afresh (a diff or session moves on).
@@ -743,19 +759,21 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     // Any staged attachments are intentionally left in the tray (a shell
     // command doesn't consume images): they stay visible and ride the user's
     // next actual chat message instead of being dropped here.
-    const shellCmd = parseShellCommand(trimmed);
     if (shellCmd) {
-      void runShell(workspaceId, workspacePath, shellCmd).then((ran) => {
-        if (ran) return dispatched(handoff);
+      void runShell(workspaceId, workspacePath, shellCmd).then((outcome) => {
+        if (outcome === "ran") return dispatched(handoff);
+        // Held by the secret guard: its confirm carries the command on, and
+        // a hand-off (none reaches here, see above) is never cleared by it.
+        if (outcome === "held") return;
         giveBack(workspaceId, trimmed);
         rehold(handoff);
       });
       return;
     }
 
-    // `\$…` escape hatch: a leading backslash sends the literal `$…` text to
-    // the agent instead of running it.
-    const outgoing = trimmed.startsWith("\\$") ? trimmed.slice(1) : trimmed;
+    // `\$…` / `\/run …` escape hatch: a leading backslash sends the literal
+    // text to the agent instead of running it.
+    const outgoing = isShellEscape(trimmed) ? trimmed.slice(1) : trimmed;
 
     // Expand the @ mentions — files, line ranges, folders, Run sessions, the
     // diff — into fenced context blocks appended to the message, so the model
@@ -1054,9 +1072,11 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           data-tour="talk-handoff-note"
           className="flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
         >
-          <Bot size={14} aria-hidden className="shrink-0 text-octo-mute" />
+          <Bot size={14} aria-hidden className={`shrink-0 ${handoffShellRefused ? "text-octo-warning" : "text-octo-mute"}`} />
           <span className="min-w-0 flex-1">
-            Written by an agent through Octopush's MCP server. Nothing is sent until you send it.
+            {handoffShellRefused
+              ? "Nothing ran: this draft holds an agent's brief, so it never runs as a shell command. Send your command on its own, or start with \\ to give it all to the agent."
+              : "Written by an agent through Octopush's MCP server. Nothing is sent until you send it."}
           </span>
           {/* Hides the line only: the brief stays held, and stored, until
               its draft is sent or emptied. */}

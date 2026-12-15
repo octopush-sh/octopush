@@ -164,7 +164,8 @@ describe("chatStore — live `$`-direct process lifecycle", () => {
       .mockResolvedValueOnce({ output: "", exitCode: 0, ok: true, cwd: "/r", cwdLabel: "", live: false });
     Object.assign(ipc, { runShellCommand: run, listShellHistory: vi.fn().mockResolvedValue([]) });
 
-    await useChatStore.getState().runShell("ws-1", "/r", "git commit -m x");
+    // Held for the confirm, not run: the caller mustn't count it as sent.
+    await expect(useChatStore.getState().runShell("ws-1", "/r", "git commit -m x")).resolves.toBe("held");
     const pending = useChatStore.getState().shellSecretByWs["ws-1"];
     expect(pending?.refusal.fingerprint).toBe("fp-1");
     expect(pending?.command).toBe("git commit -m x");
@@ -887,7 +888,7 @@ describe("chatStore — message actions (regenerate / edit-and-resend)", () => {
     expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
     expect(useChatStore.getState().streamSinceByWs["ws-1"]).toBe(2);
     release({ output: "", exitCode: 0, ok: true, cwd: "/r", cwdLabel: "", live: false });
-    await pending;
+    await expect(pending).resolves.toBe("ran");
   });
 
   it("editAndResend is a no-op for blank content", async () => {

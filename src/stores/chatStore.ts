@@ -237,6 +237,11 @@ export interface ShellSecretRefusal {
   refusal: SecretRefusal;
 }
 
+/** What became of a `$`-direct command (`runShell`): it ran (or failed while
+ *  running), was refused before it ran, or waits on the secret guard's
+ *  confirm. */
+export type ShellOutcome = "ran" | "refused" | "held";
+
 /** A writing sub-agent that ran out of turns mid-work; the director's turn
  *  is paused on this card until the user grants more turns or accepts the
  *  partial report. */
@@ -741,14 +746,16 @@ interface ChatState {
   ) => Promise<void>;
   /** Run a `$`-direct command in the thread's TALK shell, bypassing the LLM.
    *  The command + output are persisted into the conversation as context.
-   *  Resolves `false` when it was refused before it ran (no thread, or a
-   *  turn already running there), so the caller can give the draft back. */
+   *  Resolves `"refused"` when it was refused before it ran (no thread, or a
+   *  turn already running there), so the caller can give the draft back, and
+   *  `"held"` when the secret guard holds it for its confirm: it hasn't run,
+   *  and the confirm, not the draft, carries it on. */
   runShell: (
     workspaceId: string,
     workspacePath: string,
     command: string,
     allowFindings?: string,
-  ) => Promise<boolean>;
+  ) => Promise<ShellOutcome>;
   /** Answer the secret guard's confirm for a refused `$` command: leave it
    *  out (close), or run it regardless for exactly what was shown. */
   resolveShellSecret: (workspaceId: string, runRegardless: boolean) => Promise<void>;
@@ -1866,7 +1873,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         set((s) => ({
           errorByWs: { ...s.errorByWs, [workspaceId]: "Could not start a conversation." },
         }));
-        return false;
+        return "refused";
       }
 
       // Name an untouched thread after its first command, mirroring `send`.
@@ -1921,7 +1928,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         }
         // Refresh the recall history so the just-run command surfaces.
         void get().loadShellHistory(workspaceId);
-        return true;
+        return "ran";
       } catch (e) {
         // The secret guard refused it before it ran: ask, don't error.
         const refusal = secretRefusal(e);
@@ -1929,10 +1936,10 @@ export const useChatStore = create<ChatState>((set, get) => {
           set((s) => ({
             shellSecretByWs: { ...s.shellSecretByWs, [workspaceId]: { workspacePath, command, refusal } },
           }));
-        } else {
-          set((s) => ({ errorByWs: { ...s.errorByWs, [workspaceId]: String(e) } }));
+          return "held";
         }
-        return !String(e).includes(TURN_BUSY_MSG);
+        set((s) => ({ errorByWs: { ...s.errorByWs, [workspaceId]: String(e) } }));
+        return String(e).includes(TURN_BUSY_MSG) ? "refused" : "ran";
       } finally {
         // Only this command's own mark: a turn the thread was already running
         // (the backend refuses the command then) and other threads' turns stay.
