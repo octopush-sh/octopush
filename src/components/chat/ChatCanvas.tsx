@@ -81,6 +81,7 @@ export function ChatCanvas({
   const turnNotice = useChatStore((s) =>
     activeThreadId ? (s.turnNoticeByThread[activeThreadId]?.text ?? null) : null,
   );
+  const toolDraft = useChatStore((s) => (activeThreadId ? (s.toolDraftByThread[activeThreadId] ?? null) : null));
   const respondApproval = useChatStore((s) => s.respondApproval);
   const pendingCaps = useChatStore((s) => s.getPendingCaps(workspaceId));
   const skillNames = useChatStore((s) => s.getSkillNames(workspaceId));
@@ -532,6 +533,7 @@ export function ChatCanvas({
         liveTools={liveTools}
         approvals={approvalsForThread.length}
         notice={streaming ? turnNotice : null}
+        draft={streaming ? toolDraft : null}
       />
       {showJump && (
         <button
