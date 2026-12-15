@@ -1108,34 +1108,106 @@ pub async fn call_bounded_from(
     input: Value,
     bound: std::time::Duration,
 ) -> Result<content::McpOutput, String> {
+    call_bounded_until(registry, configs, namespaced, input, bound, None).await
+}
+
+/// How often a bounded call looks at its stop flag, as the providers look
+/// at theirs.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// What a call ended before it answered says last: its server was stopped,
+/// and a request it had already sent may have landed.
+const STOPPED_CALL_TAIL: &str = "The server was stopped, so this call cannot complete later; if it had already \
+     sent its request, the change may exist — check before retrying.";
+
+/// [`call_bounded_from`], also ended by `stop` when one is given (Talk's
+/// Stop and a sub-agent's, #1681). The flag is looked at every
+/// [`STOP_POLL`]; a raised one ends the call exactly as its bound does: the
+/// server process it was using is stopped (`abort_call`), so the call can
+/// never complete later in the background, and the error says so, with
+/// the same warning that a request already sent may have landed. A call
+/// whose future is dropped before it ended (its turn was aborted) stops
+/// its server the same way, on a plain thread, so an abandoned call never
+/// keeps its server busy or completes unseen.
+pub async fn call_bounded_until(
+    registry: Arc<McpRegistry>,
+    configs: CallConfigs,
+    namespaced: String,
+    input: Value,
+    bound: std::time::Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<content::McpOutput, String> {
     let reg = Arc::clone(&registry);
     let name = namespaced.clone();
     let target = CallTarget::default();
     let t = Arc::clone(&target);
+    let server = server_of(&namespaced);
+    let mut abandoned = AbandonedCall { registry: Arc::clone(&registry), server: server.clone(), target: Arc::clone(&target), armed: true };
     let work = tokio::task::spawn_blocking(move || match &configs {
         CallConfigs::Worktree(worktree) => reg.call_on(&reg.configs(worktree), &name, &input, Some(&t)),
         CallConfigs::Pinned(pinned) => reg.call_on(pinned, &name, &input, Some(&t)),
     });
-    match tokio::time::timeout(bound, work).await {
-        Ok(Ok(Ok(out))) => Ok(out),
-        Ok(Ok(Err(e))) => Err(e.to_string()),
-        Ok(Err(e)) => Err(format!("MCP error: call task failed: {e}")),
-        Err(_) => {
-            let server = server_of(&namespaced);
-            if let Some(server) = server.clone() {
-                // Kill + reap off the runtime thread.
-                let reg = Arc::clone(&registry);
-                let _ = tokio::task::spawn_blocking(move || reg.abort_call(&server, &target)).await;
+    let stopped = async {
+        match stop {
+            Some(flag) => {
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(STOP_POLL).await;
+                }
             }
-            Err(format!(
-                "{} The server was stopped, so this call cannot complete later; if it had already \
-                 sent its request, the change may exist — check before retrying.",
-                connection_failure_text(
-                    server.as_deref().unwrap_or(&namespaced),
-                    &format!("`{namespaced}` timed out after {}s", bound.as_secs()),
-                )
-            ))
+            None => std::future::pending::<()>().await,
         }
+    };
+    let by_stop = tokio::select! {
+        done = work => {
+            abandoned.armed = false;
+            return match done {
+                Ok(Ok(out)) => Ok(out),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("MCP error: call task failed: {e}")),
+            };
+        }
+        _ = tokio::time::sleep(bound) => false,
+        _ = stopped => true,
+    };
+    // From here the stop below runs to its end even if this future is
+    // dropped: a blocking task isn't cancelled.
+    abandoned.armed = false;
+    if let Some(server) = server.clone() {
+        // Kill + reap off the runtime thread.
+        let reg = Arc::clone(&registry);
+        let _ = tokio::task::spawn_blocking(move || reg.abort_call(&server, &target)).await;
+    }
+    if by_stop {
+        return Err(format!("Stopped: `{namespaced}` hadn't answered when the turn was stopped. {STOPPED_CALL_TAIL}"));
+    }
+    Err(format!(
+        "{} {STOPPED_CALL_TAIL}",
+        connection_failure_text(
+            server.as_deref().unwrap_or(&namespaced),
+            &format!("`{namespaced}` timed out after {}s", bound.as_secs()),
+        )
+    ))
+}
+
+/// A bounded call whose future is dropped while it is still on the wire
+/// (its turn was aborted, #1681): the server process it was using is
+/// stopped as a timeout stops it, on a plain thread, since a drop may run
+/// outside the runtime.
+struct AbandonedCall {
+    registry: Arc<McpRegistry>,
+    server: Option<String>,
+    target: CallTarget,
+    armed: bool,
+}
+
+impl Drop for AbandonedCall {
+    fn drop(&mut self) {
+        let Some(server) = self.server.take().filter(|_| self.armed) else { return };
+        let (registry, target) = (Arc::clone(&self.registry), Arc::clone(&self.target));
+        tracing::warn!(server = %server, reason = "its call was abandoned", "stopping MCP server");
+        let _ = std::thread::Builder::new()
+            .name("mcp-abandoned-call".into())
+            .spawn(move || registry.abort_call(&server, &target));
     }
 }
 
@@ -1720,6 +1792,10 @@ impl Default for McpRegistry {
     }
 }
 
+/// The hung-server fixture, for Talk's Stop tests (#1681).
+#[cfg(all(test, unix))]
+pub(crate) use tests::{hanging_worktree, log_lines, wait_for, ResetOnDrop};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1878,12 +1954,12 @@ sleep 30
 "#;
 
     #[cfg(unix)]
-    fn log_lines(log: &std::path::Path, word: &str) -> usize {
+    pub(crate) fn log_lines(log: &std::path::Path, word: &str) -> usize {
         std::fs::read_to_string(log).unwrap_or_default().lines().filter(|l| *l == word).count()
     }
 
     #[cfg(unix)]
-    fn wait_for(log: &std::path::Path, word: &str, n: usize) {
+    pub(crate) fn wait_for(log: &std::path::Path, word: &str, n: usize) {
         let started = std::time::Instant::now();
         while log_lines(log, word) < n {
             assert!(started.elapsed() < std::time::Duration::from_secs(10), "fixture never wrote {word}");
@@ -1892,12 +1968,12 @@ sleep 30
     }
 
     #[cfg(unix)]
-    fn hanging_worktree() -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(crate) fn hanging_worktree() -> (tempfile::TempDir, std::path::PathBuf) {
         fixture_worktree(HANGING_FIXTURE)
     }
 
     #[cfg(unix)]
-    fn fixture_worktree(fixture: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(crate) fn fixture_worktree(fixture: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let (dir, log) = fixture_dir(fixture);
         write_servers(dir.path(), &HashMap::from([("hang".to_string(), fixture_config(dir.path(), &[]))]));
         (dir, log)
@@ -1906,7 +1982,7 @@ sleep 30
     /// A temp worktree holding the fixture script (`hang.sh`); its spawn log
     /// is `spawns.log`. No config is written yet.
     #[cfg(unix)]
-    fn fixture_dir(fixture: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(crate) fn fixture_dir(fixture: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("hang.sh");
@@ -1919,7 +1995,7 @@ sleep 30
     /// The config that runs the worktree's fixture, with `SPAWN_LOG` and
     /// `extra` in its environment.
     #[cfg(unix)]
-    fn fixture_config(dir: &std::path::Path, extra: &[(&str, &str)]) -> McpServerConfig {
+    pub(crate) fn fixture_config(dir: &std::path::Path, extra: &[(&str, &str)]) -> McpServerConfig {
         let mut env = HashMap::from([("SPAWN_LOG".to_string(), dir.join("spawns.log").to_string_lossy().into_owned())]);
         env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         McpServerConfig {
@@ -1932,7 +2008,7 @@ sleep 30
 
     /// Write `servers` as the worktree's project-level `.claude/mcp.json`.
     #[cfg(unix)]
-    fn write_servers(dir: &std::path::Path, servers: &HashMap<String, McpServerConfig>) {
+    pub(crate) fn write_servers(dir: &std::path::Path, servers: &HashMap<String, McpServerConfig>) {
         let claude = dir.join(".claude");
         std::fs::create_dir_all(&claude).unwrap();
         std::fs::write(claude.join("mcp.json"), json!({ "mcpServers": servers }).to_string()).unwrap();
@@ -2591,6 +2667,75 @@ done
         let tools = tokio::task::spawn_blocking(move || reg.list_tools(&wt)).await.unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(log_lines(&log, "start"), 2);
+    }
+
+    /// Stops the fixture's server as the test ends, passing or failing, so a
+    /// regression fails instead of leaving a blocked call the runtime would
+    /// wait on forever.
+    pub(crate) struct ResetOnDrop(pub(crate) Arc<McpRegistry>, pub(crate) &'static str);
+
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            self.0.reset_server(self.1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_a_hung_call_at_once_and_stops_its_server() {
+        let (dir, log) = hanging_worktree();
+        let reg = Arc::new(McpRegistry::trusting_projects());
+        let _reset = ResetOnDrop(Arc::clone(&reg), "hang");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, wt, flag) = (Arc::clone(&reg), dir.path().to_path_buf(), Arc::clone(&stop));
+        let call = tokio::spawn(async move {
+            call_bounded_until(r, CallConfigs::Worktree(wt), "mcp__hang__slow".into(), json!({}), CALL_TIMEOUT, Some(&flag)).await
+        });
+        let l2 = log.clone();
+        tokio::task::spawn_blocking(move || wait_for(&l2, "call", 1)).await.unwrap();
+        let started = std::time::Instant::now();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the stop ends the call").unwrap().unwrap_err();
+        // Long before the 60s bound: the flag is looked at every 100ms.
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(err.starts_with("Stopped: `mcp__hang__slow` hadn't answered"), "{err}");
+        assert!(err.contains("the change may exist — check before retrying"), "{err}");
+        assert!(!err.contains("reconnect"), "a stop is not a broken connection: {err}");
+        // Stopped as a timeout stops it: nothing cached, and the next use
+        // starts a fresh process.
+        assert!(reg.conns.lock().is_empty() && reg.pending.lock().is_empty());
+        let wt = dir.path().to_path_buf();
+        let tools = tokio::task::spawn_blocking(move || reg.list_tools(&wt)).await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(log_lines(&log, "start"), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_abandoned_mid_flight_stops_its_server() {
+        let (dir, log) = hanging_worktree();
+        let reg = Arc::new(McpRegistry::trusting_projects());
+        let _reset = ResetOnDrop(Arc::clone(&reg), "hang");
+        let (r, wt) = (Arc::clone(&reg), dir.path().to_path_buf());
+        let call = tokio::spawn(call_bounded(r, wt, "mcp__hang__slow".into(), json!({}), CALL_TIMEOUT));
+        let (r2, l2) = (Arc::clone(&reg), log.clone());
+        let child = tokio::task::spawn_blocking(move || {
+            wait_for(&l2, "call", 1);
+            Arc::clone(&r2.conns.lock()["hang"].child)
+        })
+        .await
+        .unwrap();
+        // The turn holding the call is aborted (Stop's backstop): the call's
+        // future is dropped, and its server must not keep the request open.
+        call.abort();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the aborted call returns");
+        assert!(joined.unwrap_err().is_cancelled());
+        let started = std::time::Instant::now();
+        while !reaped(&child) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "the abandoned call's server was never stopped");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(reg.conns.lock().is_empty(), "and it is no longer cached");
     }
 
     #[cfg(unix)]

@@ -189,7 +189,14 @@ pub fn tool_definitions() -> Value {
              the one tool that touches git (it may materialise a worktree). The \
              workspace shows up in Octopush's left rail (refresh the project, or \
              it appears when the window regains focus). Every workspace is paired \
-             with a mission — pass `intent` ('build' default, or 'fix').",
+             with a mission — pass `intent` ('build' default, or 'fix'). Pass \
+             `brief` to hand the work over: the person is notified, Mission \
+             Control lists the workspace as waiting to begin, and opening it \
+             puts the brief in its Talk composer. The brief is NEVER sent, \
+             started or approved for them — they read it and send it. A brief \
+             only goes with a workspace this call creates: it is refused when \
+             the branch already has a workspace or is the project's main \
+             checkout (pass a new branch, or omit it).",
             json!({
                 "type": "object",
                 "properties": {
@@ -199,7 +206,8 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": ["string", "null"], "description": "Optional display name for the rail. Defaults to the branch." },
                     "fromBranch": { "type": ["string", "null"], "description": "Optional base to branch from (local like 'dev' or remote-tracking like 'origin/dev'). Defaults to the repo's default branch. Ignored when the branch already exists." },
                     "setupScript": { "type": ["string", "null"], "description": "Optional shell script to seed the workspace's setup. Default empty." },
-                    "intent": { "type": ["string", "null"], "description": "Intent for the auto-paired mission: 'build' (default) or 'fix'." }
+                    "intent": { "type": ["string", "null"], "description": "Intent for the auto-paired mission: 'build' (default) or 'fix'." },
+                    "brief": { "type": ["string", "null"], "description": "Optional hand-off: the prompt for the agent that will work in this workspace, placed (unsent) in its Talk composer when the person opens it. Plain text, at most 32768 bytes; newlines and tabs are fine, other control or invisible characters are refused, and so is a brief starting with `$ ` or `/run ` (Talk would run it as a shell command). Only with a workspace this call creates: refused for a branch that already has a workspace or is the project's main checkout. Omit or leave blank for none." }
                 },
                 "required": ["projectId", "task"],
                 "additionalProperties": false
@@ -267,8 +275,9 @@ pub fn tool_definitions() -> Value {
             "create_run",
             "Stage a DIRECT-mode run in 'draft' status from a pipeline + a task, \
              in a given workspace. The run is NOT started — the user launches it \
-             from the Octopush app's DIRECT mode. Optionally override per-stage \
-             models. Returns the new run id.",
+             from the Octopush app's DIRECT mode. The app notifies them and lists \
+             the run in Mission Control as waiting to begin. Optionally override \
+             per-stage models. Returns the new run id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -806,9 +815,60 @@ fn get_workspace(db: &Db, args: &Value) -> Result<Value, String> {
     Ok(json!({ "workspace": ws }))
 }
 
+/// `create_workspace`'s optional `brief` (#1686), checked before any git
+/// work so a refused brief never leaves a workspace behind.
+fn handoff_brief(args: &Value) -> Result<Option<String>, String> {
+    match args.get("brief") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => octopush_lib::handoff::clean_brief(s),
+        Some(_) => Err("brief must be a string".to_string()),
+    }
+}
+
+/// Agent-written text the app shows the person (a workspace's name and
+/// task, a staged run's task) must say what it seems to say: a control,
+/// bidirectional or invisible character is refused (`crew::first_hidden`,
+/// the check crew imports and briefs use; newlines and tabs pass).
+fn refuse_hidden(field: &str, text: &str) -> Result<(), String> {
+    match octopush_lib::crew::first_hidden(text) {
+        Some(c) => Err(format!(
+            "{field} holds a control or hidden character (U+{:04X}); write it in plain text",
+            c as u32
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `text` with CRLF line ends made `\n`, as a brief's are: a task some
+/// caller sends with CRLF is stored plain instead of refused (a lone `\r`
+/// is still refused as a control character).
+fn plain_line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Whether `a` and `b` name the same folder (as the filesystem resolves
+/// them, or as written when one can't be resolved).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Why a brief can't go with this call (#1686): a brief only lands on a
+/// workspace the call creates (a fresh worktree, or an outside checkout it
+/// adopts), never on one that already exists or on the project's main
+/// checkout, where it would slip into a workspace the person may be using.
+const BRIEF_NEEDS_A_NEW_WORKSPACE: &str = "a brief only goes with a workspace this call creates";
+
 fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     let project_id = req_str(args, "projectId")?;
-    let task = req_str(args, "task")?;
+    let task = plain_line_ends(&req_str(args, "task")?);
+    let brief = handoff_brief(args)?;
+    refuse_hidden("task", &task)?;
+    if let Some(name) = opt_str(args, "name") {
+        refuse_hidden("name", &name)?;
+    }
 
     // Resolve the project's on-disk path (brief lock). The DB stores absolute
     // paths, so we hand it straight to the shared creator (no tilde expansion).
@@ -875,6 +935,29 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
         ));
     }
 
+    // A brief goes only with a workspace this call creates: checked before
+    // any git work, so the refusal leaves nothing behind (a task-derived
+    // branch is always a new one).
+    if brief.is_some() {
+        let tracked = db.lock().find_workspace_by_branch(&project_id, &branch).map_err(|e| e.to_string())?;
+        if let Some(existing) = tracked {
+            return Err(format!(
+                "{BRIEF_NEEDS_A_NEW_WORKSPACE}; workspace '{}' already tracks branch '{branch}'. \
+                 Pass a new branch (or omit it), or call create_workspace without a brief",
+                existing.name
+            ));
+        }
+        let main_branch = octopush_lib::git_ops::open_repo(std::path::Path::new(&project_path))
+            .ok()
+            .and_then(|repo| octopush_lib::git_ops::current_branch(&repo));
+        if main_branch.as_deref() == Some(branch.as_str()) {
+            return Err(format!(
+                "{BRIEF_NEEDS_A_NEW_WORKSPACE}; branch '{branch}' is the project's main checkout. \
+                 Pass a new branch (or omit it)"
+            ));
+        }
+    }
+
     let (ws, outcome) = octopush_lib::workspace::create(
         db,
         &project_id,
@@ -921,7 +1004,35 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
         ),
     };
 
-    Ok(json!({ "workspace": ws, "status": status, "note": note }))
+    // The hand-off (#1686): stored last, once the workspace and its mission
+    // exist, so a brief never waits on a workspace that failed to pair.
+    let Some(brief) = brief else {
+        return Ok(json!({ "workspace": ws, "status": status, "note": note }));
+    };
+    // The same rule after the fact, should another caller have made the
+    // workspace between the check above and this call's own create.
+    let landed_on_main = ws
+        .worktree_path
+        .as_deref()
+        .is_some_and(|p| same_dir(std::path::Path::new(p), std::path::Path::new(&project_path)));
+    if matches!(outcome, CreateOutcome::Existed | CreateOutcome::Restored) || landed_on_main {
+        return Err(format!(
+            "{BRIEF_NEEDS_A_NEW_WORKSPACE}; branch '{branch}' resolved to workspace '{}' ({status}), \
+             so the brief was not stored. Pass a new branch (or omit it)",
+            ws.name
+        ));
+    }
+    let handoff_at = db.lock().set_workspace_handoff(&ws.id, &brief).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "workspace": ws,
+        "status": status,
+        "note": note,
+        "handoff": {
+            "briefBytes": brief.len(),
+            "handoffAt": handoff_at,
+            "note": "The brief waits for the person: Octopush notifies them and lists this workspace in Mission Control as waiting to begin. Opening it puts the brief in its Talk composer, unsent; nothing runs until they send it."
+        }
+    }))
 }
 
 fn list_missions(db: &Db, args: &Value) -> Result<Value, String> {
@@ -1010,7 +1121,8 @@ fn link_workspace_issue(db: &Db, args: &Value) -> Result<Value, String> {
 fn create_run(db: &Db, args: &Value) -> Result<Value, String> {
     let workspace_id = req_str(args, "workspaceId")?;
     let pipeline_id = req_str(args, "pipelineId")?;
-    let task = req_str(args, "task")?;
+    let task = plain_line_ends(&req_str(args, "task")?);
+    refuse_hidden("task", &task)?;
     let reference_model = opt_str(args, "referenceModel");
     let linked_issue = opt_str(args, "linkedIssueKey");
     let overrides: Vec<(i64, String)> = match args.get("stageModelOverrides") {
@@ -1018,20 +1130,26 @@ fn create_run(db: &Db, args: &Value) -> Result<Value, String> {
             .map_err(|e| format!("stageModelOverrides is malformed: {e}"))?,
         _ => Vec::new(),
     };
+    // Staged and marked as a hand-off (#1686) in one savepoint: a run that
+    // exists waits to begin, in Mission Control, until the person begins it.
     let id = db
-        .create_run(
-            &workspace_id,
-            &pipeline_id,
-            &task,
-            reference_model.as_deref(),
-            linked_issue.as_deref(),
-            &overrides,
-        )
+        .in_savepoint(|db| {
+            let id = db.create_run(
+                &workspace_id,
+                &pipeline_id,
+                &task,
+                reference_model.as_deref(),
+                linked_issue.as_deref(),
+                &overrides,
+            )?;
+            db.mark_run_handoff(&id)?;
+            Ok(id)
+        })
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "runId": id,
         "status": "draft",
-        "note": "Run staged in 'draft'. Launch it from Octopush DIRECT mode to execute."
+        "note": "Run staged in 'draft'. Octopush notifies the person and lists it in Mission Control as waiting to begin; they launch it from DIRECT mode. It never starts on its own."
     }))
 }
 
@@ -2206,6 +2324,163 @@ mod tests {
         )
         .expect_err("a non-code intent must be rejected (no worktree created)");
         assert!(err.contains("must be 'build' or 'fix'"), "err: {err}");
+    }
+
+    /// #1686: a brief rides on the workspace for the person, is listed as
+    /// waiting to begin, and comes out once, as written.
+    #[test]
+    fn create_workspace_keeps_a_brief_for_the_person() {
+        use tempfile::TempDir;
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        octopush_lib::git_ops::init_repo(path).unwrap();
+        octopush_lib::git_ops::ensure_initial_commit(path).unwrap();
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "sample-project", path.to_str().unwrap()).unwrap();
+
+        let brief = "Add a dark mode toggle.\r\n\tKeep the tests green.\n";
+        let payload = create_workspace(&db, &json!({ "projectId": "p1", "task": "Dark mode", "brief": brief })).unwrap();
+        let ws_id = payload["workspace"]["id"].as_str().unwrap().to_string();
+        assert!(payload["handoff"]["note"].as_str().unwrap().contains("unsent"), "{payload}");
+        assert_eq!(payload["handoff"]["briefBytes"], "Add a dark mode toggle.\n\tKeep the tests green.".len());
+
+        let waiting = db.lock().list_handoffs().unwrap();
+        assert_eq!(waiting.workspaces.len(), 1);
+        assert_eq!(waiting.workspaces[0].workspace_id, ws_id);
+        assert_eq!(waiting.workspaces[0].preview, "Add a dark mode toggle.");
+        assert_eq!(
+            db.lock().workspace_handoff(&ws_id).unwrap().map(|(b, _)| b).as_deref(),
+            Some("Add a dark mode toggle.\n\tKeep the tests green.")
+        );
+
+        // No brief (or a blank one): no hand-off, as before. The first one
+        // still waits: reading it cleared nothing.
+        let plain = create_workspace(&db, &json!({ "projectId": "p1", "task": "Plain", "brief": "  " })).unwrap();
+        assert!(plain.get("handoff").is_none());
+        let waiting = db.lock().list_handoffs().unwrap();
+        assert_eq!(waiting.workspaces.iter().map(|w| w.workspace_id.as_str()).collect::<Vec<_>>(), [ws_id.as_str()]);
+    }
+
+    /// #1686: an oversize brief, one with a control or hidden character, or
+    /// a brief that isn't a string is a clean tool error, and it comes before
+    /// any git work, so nothing is left behind.
+    #[test]
+    fn create_workspace_refuses_a_bad_brief_before_any_git_work() {
+        let db = parking_lot::Mutex::new(test_db());
+        // No repository at this path: the refusal must come first.
+        db.lock().insert_project("p1", "sample-project", "/nonexistent/sample-project").unwrap();
+        let over = "x".repeat(octopush_lib::handoff::BRIEF_MAX_BYTES + 1);
+        for (brief, why) in [
+            (json!(over), "over the limit of 32768 bytes"),
+            (json!("Ship it\u{1b}[2J"), "control or hidden character"),
+            (json!("abc\u{202E}fed"), "control or hidden character"),
+            (json!("$ rm -rf build"), "runs as a shell command"),
+            (json!("/run make deploy"), "runs as a shell command"),
+            (json!(42), "brief must be a string"),
+        ] {
+            let err = create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "brief": brief })).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        assert!(db.lock().list_workspaces("p1").unwrap().is_empty());
+        // Through the dispatcher it is an in-band tool error.
+        let res = call_tool(&db, "create_workspace", &json!({ "projectId": "p1", "task": "t", "brief": over }));
+        assert_eq!(res["isError"], true);
+    }
+
+    /// #1686: a brief only goes with a workspace this call creates: not with
+    /// a branch a workspace already tracks, nor with the project's main
+    /// checkout. Refused in-band, before any git work, storing nothing.
+    #[test]
+    fn create_workspace_refuses_a_brief_for_a_workspace_it_does_not_create() {
+        use tempfile::TempDir;
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        octopush_lib::git_ops::init_repo(path).unwrap();
+        octopush_lib::git_ops::ensure_initial_commit(path).unwrap();
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "sample-project", path.to_str().unwrap()).unwrap();
+
+        // A branch a workspace already tracks.
+        create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "branch": "feat/sample" })).unwrap();
+        let err = create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "branch": "feat/sample", "brief": "Do it." })).unwrap_err();
+        assert!(err.contains("a brief only goes with a workspace this call creates"), "{err}");
+        // The main checkout, with or without a workspace row for it.
+        let main = octopush_lib::git_ops::current_branch(&octopush_lib::git_ops::open_repo(path).unwrap()).unwrap();
+        let err = create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "branch": main, "brief": "Do it." })).unwrap_err();
+        assert!(err.contains("main checkout"), "{err}");
+        assert_eq!(db.lock().list_workspaces("p1").unwrap().len(), 1, "nothing adopted for the refused brief");
+        assert!(db.lock().list_handoffs().unwrap().workspaces.is_empty());
+        let res = call_tool(&db, "create_workspace", &json!({ "projectId": "p1", "task": "t", "branch": "feat/sample", "brief": "Do it." }));
+        assert_eq!(res["isError"], true);
+        // Without a brief, the same calls still return the workspace.
+        let again = create_workspace(&db, &json!({ "projectId": "p1", "task": "t", "branch": "feat/sample" })).unwrap();
+        assert_eq!(again["status"], "existed");
+    }
+
+    /// #1686: what an agent writes for the person to read (a workspace's
+    /// name and task, a staged run's task) carries no hidden characters.
+    #[test]
+    fn agent_written_names_and_tasks_refuse_hidden_characters() {
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "sample-project", "/nonexistent/sample-project").unwrap();
+        for args in [
+            json!({ "projectId": "p1", "task": "Fix\u{202E}redaeh" }),
+            json!({ "projectId": "p1", "task": "t", "name": "nice\u{200B}name" }),
+            json!({ "projectId": "p1", "task": "t\u{1b}[2J" }),
+        ] {
+            let err = create_workspace(&db, &args).unwrap_err();
+            assert!(err.contains("control or hidden character"), "{args}: {err}");
+        }
+        assert!(db.lock().list_workspaces("p1").unwrap().is_empty());
+
+        let db = db.into_inner();
+        db.insert_workspace("w1", "p1", "sample-mission", "", "b1", Some("/tmp/wt"), "", None).unwrap();
+        let pid = db.insert_pipeline("Sample crew", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25).unwrap();
+        let err = create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Ship\u{2066}it" })).unwrap_err();
+        assert!(err.contains("task holds a control or hidden character"), "{err}");
+        assert!(db.list_runs("w1").unwrap().is_empty());
+        // Newlines and tabs are plain text, and CRLF is a line end: stored as `\n`.
+        let ok = create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Line one\r\n\tLine two" })).unwrap();
+        let run = db.get_run(ok["runId"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(run.task, "Line one\n\tLine two");
+        // A lone carriage return is still refused.
+        assert!(create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "a\rb" })).is_err());
+    }
+
+    /// #1686: a CRLF task, as some callers send, isn't refused as hidden: it
+    /// is stored with `\n` line ends, before any git work.
+    #[test]
+    fn create_workspace_takes_a_crlf_task_with_plain_line_ends() {
+        use tempfile::TempDir;
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        octopush_lib::git_ops::init_repo(path).unwrap();
+        octopush_lib::git_ops::ensure_initial_commit(path).unwrap();
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "sample-project", path.to_str().unwrap()).unwrap();
+        let out = create_workspace(&db, &json!({ "projectId": "p1", "task": "Fix the header\r\nand the footer" })).unwrap();
+        assert_eq!(out["workspace"]["task"], "Fix the header\nand the footer");
+        let err = create_workspace(&db, &json!({ "projectId": "p1", "task": "lone\rreturn" })).unwrap_err();
+        assert!(err.contains("control or hidden character"), "{err}");
+    }
+
+    /// #1686: a run `create_run` stages waits to begin, as a hand-off.
+    #[test]
+    fn create_run_stages_a_handoff() {
+        let db = test_db();
+        db.insert_project("p1", "sample-project", "/tmp/sample-project").unwrap();
+        db.insert_workspace("w1", "p1", "sample-mission", "", "b1", Some("/tmp/wt"), "", None).unwrap();
+        let pid = db.insert_pipeline("Sample crew", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25).unwrap();
+        let out = create_run(&db, &json!({ "workspaceId": "w1", "pipelineId": pid, "task": "Sample task" })).unwrap();
+        let run_id = out["runId"].as_str().unwrap();
+        assert_eq!(db.get_run(run_id).unwrap().unwrap().status, "draft");
+        let waiting = db.list_handoffs().unwrap();
+        assert_eq!(waiting.runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), [run_id]);
+        // A run the app stages itself is not a hand-off.
+        db.create_run("w1", &pid, "The app's own", None, None, &[]).unwrap();
+        assert_eq!(db.list_handoffs().unwrap().runs.len(), 1);
     }
 
     #[test]

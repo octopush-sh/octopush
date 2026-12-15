@@ -192,6 +192,7 @@ Current anchors:
 | `talk-model` · `talk-effort` | Talk composer bar: the model selector (`Cpu`, the model's name, a chevron) · the effort selector (`Gauge`, Swift · Standard · Deep) | `ModelPicker.tsx` via `chat/Composer.tsx` · `chat/EffortSelector.tsx` |
 | `talk-attach` · `talk-send` · `talk-stop` | Talk composer bar: Attach an image · Send (the ink button; while no turn runs) · Stop (a ghost; while a turn runs) | `chat/Composer.tsx` |
 | `talk-offline` | Talk composer: the line above the card while the Mac is offline ("You're offline. Cloud models can't answer; a local model still can.") | `chat/Composer.tsx` |
+| `talk-handoff-note` | Talk composer: the line above the card while its draft holds a brief an outside agent handed over ("Written by an agent through Octopush's MCP server. Nothing is sent until you send it."; only then) | `chat/Composer.tsx` |
 | `talk-budget-cap` | Talk composer: the budget line above the box (only while a cap covering the conversation is reached): the cap's scope and amount, "Raise the cap", "Send this turn anyway" | `chat/BudgetCapLine.tsx` via `chat/Composer.tsx` |
 | `talk-permission-mode` | Talk composer bar: the permission-mode selector (Plan only · Ask first · Edit freely; a lock while a read-only mission forces Plan only) | `chat/PermissionModeControl.tsx` |
 | `talk-empty-starters` | Talk, in a conversation with no messages yet: the row of starters ("Review what changed" · "Ask about a file" · "Explain this workspace"), each filling the draft without sending | `chat/ChatCanvas.tsx` |
@@ -325,6 +326,7 @@ Current anchors:
 | `mission-control-card-task` · `mission-control-card-workspace` · `mission-control-card-spent` | Mission Control crew card: its task title · the workspace name in its meta row · the spent figure in its ledger foot | `MissionControl.tsx` |
 | `mission-control-card-size` · `mission-control-settled-order` | Mission Control crew card (settled and needs-you): the `+N −M · K files` diff size in its ledger foot (only once measured) · the Settled band's Oldest first / Smallest first toggle | `MissionControl.tsx` |
 | `mission-control-ask-toggle` · `mission-control-ask-accept` | Mission Control `?` card (an `ask_director` block): the questions disclosure · "Accept recommended" | `MissionControl.tsx` |
+| `mission-control-waiting` · `mission-control-waiting-card` | Mission Control: the "Waiting to begin" band · a card in it (a brief waiting in Talk, or a run staged in Direct; only while an outside agent's hand-off waits) | `MissionControl.tsx` |
 
 A target only counts as found when it is visible; the tour waits up to 2s for it after
 opening the step's surface, then skips the step.

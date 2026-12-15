@@ -520,6 +520,16 @@ const EMPTY_THREAD_IDS: string[] = [];
  *  (`chat_engine::TURN_BUSY`). */
 export const TURN_BUSY_MSG = "A turn is already running in this conversation.";
 
+/** How long after Stop the composer waits for the turn's `done` before it
+ *  unlocks on its own (#1681). The backend's backstop ends a turn within
+ *  about 4 s of Stop (`talk_stop::Grace`), so this only fires when that
+ *  `done` never arrives. */
+export const STOP_FALLBACK_MS = 5_000;
+
+/** The quiet row a turn the composer unlocked on its own ends with. */
+export const STOP_UNCONFIRMED_NOTE =
+  "Stopped. The turn didn't confirm the stop in time, so the conversation was unlocked here.";
+
 /** A send refused before it ran (nothing of it was saved): a busy thread or
  *  the backend's budget gate. */
 function isRefusal(e: unknown): boolean {
@@ -595,6 +605,10 @@ interface ChatState {
   /** True between the user pressing Stop and the next turn starting — lets
    *  the pinned mascot skip the ✓ celebration for a turn the user killed. */
   stopRequestedByThread: Record<string, boolean>;
+  /** Per thread: Stop unlocked the composer on its own, the turn's `done`
+   *  never having come (#1681). Shown as one quiet row until the backend's
+   *  own stopped note lands or the next turn starts. */
+  stopUnconfirmedByThread: Record<string, boolean>;
 
   /** Conversation threads per workspace (most-recent-first). */
   threadsByWs: Record<string, ChatThread[]>;
@@ -808,8 +822,10 @@ interface ChatState {
   queueDraftInsert: (workspaceId: string, text: string) => void;
   /** Take (and clear) the text queued for the workspace's Talk draft. */
   takeDraftInsert: (workspaceId: string) => string | null;
-  /** Stop the in-flight turn for this workspace (best-effort; backend halts
-   *  before its next iteration/tool and emits the done event). */
+  /** Stop the in-flight turn for this workspace: the backend halts before
+   *  its next iteration/tool and emits the done event, or ends the turn
+   *  from outside when it is blocked (#1681); with no done after
+   *  `STOP_FALLBACK_MS`, the composer unlocks on its own. */
   stop: (workspaceId: string) => void;
   clear: (workspaceId: string) => void;
   clearError: (workspaceId: string) => void;
@@ -980,6 +996,69 @@ export const useChatStore = create<ChatState>((set, get) => {
   // running-threads answer read before that end can't mark it running again.
   let endEpoch = 0;
   const endedAt = new Map<string, number>();
+
+  // Stop always ends the turn (#1681). Each turn the composer sends carries
+  // an id its `done` sends back. A turn Stop unlocked on its own (no `done`
+  // within STOP_FALLBACK_MS) is abandoned: its late `done` is ignored while
+  // a newer turn runs in the thread, so it can't end that one, and ends the
+  // thread as any `done` does otherwise (a view that re-read the running
+  // threads since may show it running again).
+  let turnSeq = 0;
+  const turnOfThread = new Map<string, string>();
+  const abandonedTurns = new Set<string>();
+  const stopFallbacks = new Map<string, { timer: ReturnType<typeof setTimeout>; workspaceId: string; turnId: string | undefined }>();
+  const clearStopFallback = (threadId: string) => {
+    const pending = stopFallbacks.get(threadId);
+    if (pending !== undefined) clearTimeout(pending.timer);
+    stopFallbacks.delete(threadId);
+  };
+  // What a turn's end does to the view: the thread leaves the running list,
+  // and for the thread on screen the stream buffer and the live cards clear
+  // (but not the card of a `$`-direct process still running in the
+  // workspace: the LLM turn finishing must not erase it).
+  const endTurnView = (s: ChatState, wsId: string, threadId: string | undefined, active: boolean) => {
+    const left = threadId == null ? EMPTY_THREAD_IDS : withoutThread(s.streamingThreadsByWs[wsId], threadId);
+    const streaming = streamingPatch(s, wsId, left);
+    if (!active) return streaming;
+    const liveCallIds = new Set(
+      Object.values(s.liveProcessByThread)
+        .filter((p) => p.workspaceId === wsId)
+        .map((p) => p.callId),
+    );
+    const kept = (s.liveToolsByWs[wsId] ?? EMPTY_LIVE_TOOLS).filter((t) => liveCallIds.has(t.callId));
+    return {
+      ...streaming,
+      streamBufferByWs: { ...s.streamBufferByWs, [wsId]: "" },
+      liveToolsByWs: {
+        ...s.liveToolsByWs,
+        [wsId]: kept.length ? kept : EMPTY_LIVE_TOOLS,
+      },
+    };
+  };
+  // After Stop: with no `done` in `ms`, the composer unlocks on its own, the
+  // turn reads as stopped, and its late `done` is ignored while a newer
+  // turn runs (see above).
+  const armStopFallback = (workspaceId: string, threadId: string, turnId: string | undefined, ms: number) => {
+    clearStopFallback(threadId);
+    const timer = setTimeout(() => {
+      stopFallbacks.delete(threadId);
+      // A newer turn runs there, or this one ended.
+      if (turnOfThread.get(threadId) !== turnId) return;
+      if (!(get().streamingThreadsByWs[workspaceId] ?? EMPTY_THREAD_IDS).includes(threadId)) return;
+      if (turnId) {
+        abandonedTurns.add(turnId);
+        turnOfThread.delete(threadId);
+      }
+      endedAt.set(threadId, ++endEpoch);
+      // Once more, for a Stop that landed before the turn had begun.
+      void ipc.cancelChat(threadId).catch(() => {});
+      set((s) => ({
+        ...endTurnView(s, workspaceId, threadId, isActiveThread(s.activeThreadByWs, workspaceId, threadId)),
+        stopUnconfirmedByThread: { ...s.stopUnconfirmedByThread, [threadId]: true },
+      }));
+    }, ms);
+    stopFallbacks.set(threadId, { timer, workspaceId, turnId });
+  };
   // A reloaded view learns which threads still run a turn from the backend.
   // Added to what this view already knows: every turn ends with a `done`.
   const rehydrateRunning = async (workspaceId: string) => {
@@ -1021,7 +1100,16 @@ export const useChatStore = create<ChatState>((set, get) => {
     const payload = ev.payload;
     const wsId = payload.workspaceId;
     dropNotice(payload.threadId);
+<<<<<<< HEAD
     dropDraft(payload.threadId);
+||||||| dc6702ca
+=======
+    // The turn's own stopped note replaces the one Stop showed on its own.
+    if (payload.role === "stopped" && payload.threadId && get().stopUnconfirmedByThread[payload.threadId]) {
+      const { [payload.threadId]: _replaced, ...rest } = get().stopUnconfirmedByThread;
+      set({ stopUnconfirmedByThread: rest });
+    }
+>>>>>>> origin/main
 
     set((s) => {
       // Only reflect events for the thread currently shown in this workspace;
@@ -1135,38 +1223,27 @@ export const useChatStore = create<ChatState>((set, get) => {
     const active = isActiveThread(get().activeThreadByWs, wsId, payload.threadId);
 
     if (payload.done) {
+      // Another turn's `done` while a newer composer turn runs in the
+      // thread: a turn Stop already unlocked on its own (#1681). It mustn't
+      // end the newer one. With no newer turn it ends the thread as usual.
+      if (payload.turnId) {
+        abandonedTurns.delete(payload.turnId);
+        const current = payload.threadId ? turnOfThread.get(payload.threadId) : undefined;
+        if (current !== undefined && current !== payload.turnId) return;
+      }
       // The done event takes its thread off the workspace's running list and
       // fires the attention ping even for a BACKGROUND thread (so its flag
       // never sticks and its completion is still announced); the workspace's
       // other running threads stay running. View state only clears for the
       // thread currently on screen.
-      if (payload.threadId) endedAt.set(payload.threadId, ++endEpoch);
-      set((s) => {
-        const left = payload.threadId == null ? EMPTY_THREAD_IDS : withoutThread(s.streamingThreadsByWs[wsId], payload.threadId);
-        const streaming = streamingPatch(s, wsId, left);
-        if (!active) return streaming;
-        // Clear any stragglers (e.g. a tool whose result errored before its
-        // resolved row landed) so no spinner outlives the turn — BUT keep the
-        // live card of a `$`-direct process that's still running in this
-        // workspace (its callId is tracked in liveProcessByThread); the LLM
-        // turn finishing must not erase a concurrently streaming process.
-        const liveCallIds = new Set(
-          Object.values(s.liveProcessByThread)
-            .filter((p) => p.workspaceId === wsId)
-            .map((p) => p.callId),
-        );
-        const kept = (s.liveToolsByWs[wsId] ?? EMPTY_LIVE_TOOLS).filter((t) =>
-          liveCallIds.has(t.callId),
-        );
-        return {
-          ...streaming,
-          streamBufferByWs: { ...s.streamBufferByWs, [wsId]: "" },
-          liveToolsByWs: {
-            ...s.liveToolsByWs,
-            [wsId]: kept.length ? kept : EMPTY_LIVE_TOOLS,
-          },
-        };
-      });
+      if (payload.threadId) {
+        endedAt.set(payload.threadId, ++endEpoch);
+        clearStopFallback(payload.threadId);
+        if (!payload.turnId || turnOfThread.get(payload.threadId) === payload.turnId) turnOfThread.delete(payload.threadId);
+      }
+      // Clear any stragglers (e.g. a tool whose result errored before its
+      // resolved row landed) so no spinner outlives the turn.
+      set((s) => endTurnView(s, wsId, payload.threadId, active));
       // Only ring the chime / pulse the rail if the user isn't already
       // looking at this chat — otherwise they'll just be told what
       // they're already seeing.
@@ -1194,6 +1271,13 @@ export const useChatStore = create<ChatState>((set, get) => {
     if (!p.threadId || !p.text) return;
     const seq = ++noticeSeq;
     set((s) => ({ turnNoticeByThread: { ...s.turnNoticeByThread, [p.threadId]: { text: p.text, seq } } }));
+    // After Stop, the backend says how long it waits for the turn to wind
+    // down on its own (a command exiting, sub-agents stopping, #1681): the
+    // composer waits that long too before it unlocks on its own.
+    const fallback = stopFallbacks.get(p.threadId);
+    if (fallback) {
+      armStopFallback(fallback.workspaceId, p.threadId, fallback.turnId, Math.max(0, p.delaySecs) * 1000 + STOP_FALLBACK_MS);
+    }
     // The wait is over and the request goes out again: back to the turn's
     // own role ("Thinking…") unless a newer notice replaced this one.
     setTimeout(() => dropNotice(p.threadId, seq), Math.max(0, p.delaySecs) * 1000);
@@ -1493,6 +1577,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     streamSinceByWs: {},
     streamBufferByWs: {},
     stopRequestedByThread: {},
+    stopUnconfirmedByThread: {},
     errorByWs: {},
     budgetCapByWs: {},
     liveToolsByWs: {},
@@ -1659,6 +1744,14 @@ export const useChatStore = create<ChatState>((set, get) => {
       // A thread already running (the backend refuses the send) keeps its
       // place when this dispatch fails.
       const wasRunning = (get().streamingThreadsByWs[workspaceId] ?? EMPTY_THREAD_IDS).includes(threadId);
+      // Its `done` carries this id back (#1681). A refused send keeps the
+      // running turn's.
+      const turnId = `turn-${Date.now().toString(36)}-${++turnSeq}`;
+      const earlierTurn = turnOfThread.get(threadId);
+      if (!wasRunning) {
+        turnOfThread.set(threadId, turnId);
+        clearStopFallback(threadId);
+      }
       set((s) => ({
         ...streamingPatch(s, workspaceId, withThread(s.streamingThreadsByWs[workspaceId], threadId)),
         // Read after regenerate/editAndResend truncated the view, so the rows
@@ -1669,6 +1762,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         },
         streamBufferByWs: { ...s.streamBufferByWs, [workspaceId]: "" },
         stopRequestedByThread: { ...s.stopRequestedByThread, [threadId]: false },
+        stopUnconfirmedByThread: { ...s.stopUnconfirmedByThread, [threadId]: false },
         errorByWs: { ...s.errorByWs, [workspaceId]: null },
         budgetCapByWs: { ...s.budgetCapByWs, [workspaceId]: null },
         liveToolsByWs: { ...s.liveToolsByWs, [workspaceId]: EMPTY_LIVE_TOOLS },
@@ -1693,8 +1787,14 @@ export const useChatStore = create<ChatState>((set, get) => {
           regenerate: opts.regenerate || undefined,
           overrideBudget: opts.overrideBudget || undefined,
           contextBlocks,
+          turnId,
         });
       } catch (e) {
+        // Refused or failed: no turn of this id runs.
+        if (turnOfThread.get(threadId) === turnId) {
+          if (earlierTurn === undefined) turnOfThread.delete(threadId);
+          else turnOfThread.set(threadId, earlierTurn);
+        }
         // A backend budget block (spend the client's cached figures hadn't
         // caught up with, or a direct-IPC bypass) surfaces like the client
         // gate's: the cap it names, beside the Composer. The figures are
@@ -1871,6 +1971,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           [workspaceId]: maxMessageId(s.messagesByWs[workspaceId] ?? EMPTY_MESSAGES),
         },
         stopRequestedByThread: { ...s.stopRequestedByThread, [threadId]: false },
+        stopUnconfirmedByThread: { ...s.stopUnconfirmedByThread, [threadId]: false },
         errorByWs: { ...s.errorByWs, [workspaceId]: null },
         liveToolsByWs: { ...s.liveToolsByWs, [workspaceId]: EMPTY_LIVE_TOOLS },
       }));
@@ -2026,6 +2127,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       const threadId = get().activeThreadByWs[workspaceId];
       if (threadId) set((s) => ({ stopRequestedByThread: { ...s.stopRequestedByThread, [threadId]: true } }));
       if (threadId) void ipc.cancelChat(threadId).catch(() => {});
+      // Stop always ends the turn (#1681): with no `done` after
+      // STOP_FALLBACK_MS, the composer unlocks on its own.
+      if (threadId) armStopFallback(workspaceId, threadId, turnOfThread.get(threadId), STOP_FALLBACK_MS);
       // Retire the cancelled thread's pending approval card immediately — the
       // backend also resolves it as Deny on cancel. Only this thread's cards are
       // cleared (cancel() denies only this thread), so another thread's pending

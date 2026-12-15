@@ -70,7 +70,10 @@ A mission is the first-level unit of intent; every workspace is paired with one 
 This server is read-and-author only: it never executes runs, spends tokens, or \
 mutates git working trees. Pipelines you create/update are saved as reusable \
 templates; runs you create are staged in 'draft' for the user to launch from \
-the Octopush app's DIRECT mode.\n\n\
+the Octopush app's DIRECT mode. To hand work over, pass a `brief` to \
+create_workspace: the user is notified and finds it in the workspace's Talk \
+composer, unsent. Nothing you hand over is ever sent, started or approved for \
+the user.\n\n\
 Before authoring a pipeline, call `describe_pipeline_schema` to learn the valid \
 stage roles, tools, substrates, and the loop/checkpoint rules the validator \
 enforces.";

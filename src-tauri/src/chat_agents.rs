@@ -1238,6 +1238,10 @@ pub struct McpSubagentTools {
     /// the registry serialises calls per server anyway, so queueing here
     /// keeps the 60s bound on the wire time, not on the wait for a sibling.
     pub turnstiles: Arc<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// The run's stop flag (a Talk sub-agent's): a call still waiting on its
+    /// server when it is raised ends at once and stops the server, as its
+    /// bound does (#1681). `None` keeps the bound alone.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// One turnstile per server named in `discovered`.
@@ -1269,7 +1273,13 @@ impl McpSubagentTools {
             configs: crate::mcp::CallConfigs::Worktree(worktree.to_path_buf()),
             tools,
             turnstiles,
+            stop: None,
         })
+    }
+
+    /// The same tools, each call also ended by `stop` (`McpSubagentTools::stop`).
+    pub fn with_stop(self, stop: Arc<AtomicBool>) -> Self {
+        Self { stop: Some(stop), ..self }
     }
 }
 
@@ -1288,14 +1298,16 @@ impl ExternalTools for McpSubagentTools {
             None => None,
         };
         // Bounded on the wire (the turnstile above absorbs the queue), and a
-        // timeout STOPS the server so the call can never complete later.
-        // A sub-agent reads the rendered text (binary payloads replaced).
-        crate::mcp::call_bounded_from(
+        // timeout or a stop STOPS the server so the call can never complete
+        // later. A sub-agent reads the rendered text (binary payloads
+        // replaced).
+        crate::mcp::call_bounded_until(
             Arc::clone(&self.registry),
             self.configs.clone(),
             name.to_string(),
             input.clone(),
             crate::mcp::CALL_TIMEOUT,
+            self.stop.as_deref(),
         )
         .await
         .map(|out| out.text)
@@ -1662,7 +1674,8 @@ pub async fn run_one_subagent(
         mcp_tools,
         spec.definition.as_ref(),
         turnstiles,
-    );
+    )
+    .map(|tools| tools.with_stop(Arc::clone(cancel)));
     let external_ref: Option<&dyn ExternalTools> = external.as_ref().map(|e| e as &dyn ExternalTools);
     let sink = ChatAgentSink {
         app,

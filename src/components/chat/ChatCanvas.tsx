@@ -1,6 +1,6 @@
 import { useEffect, useRef, useMemo, useState, useCallback } from "react";
 import { AlertTriangle, Settings, Copy, CopyPlus, Check, ArrowDown, RefreshCw, Pencil, History, GitFork, CircleSlash, BookmarkPlus } from "lucide-react";
-import { useChatStore, buildTimeline, isAgentToolName, type ConversationItem } from "../../stores/chatStore";
+import { useChatStore, buildTimeline, isAgentToolName, STOP_UNCONFIRMED_NOTE, type ConversationItem } from "../../stores/chatStore";
 import { ipc } from "../../lib/ipc";
 import { rewindError, skippedLabel } from "../../lib/talkRewind";
 import { pushToast } from "../Toasts";
@@ -76,6 +76,8 @@ export function ChatCanvas({
   const activeThreadId = useChatStore((s) => s.activeThreadByWs[workspaceId]);
   // Per thread: a Stop in one conversation says nothing about another's turn.
   const stopRequested = useChatStore((s) => (activeThreadId ? s.stopRequestedByThread[activeThreadId] : false) ?? false);
+  // Stop unlocked the composer on its own: the turn never confirmed (#1681).
+  const stopUnconfirmed = useChatStore((s) => (activeThreadId ? s.stopUnconfirmedByThread[activeThreadId] : false) ?? false);
   const turnNotice = useChatStore((s) =>
     activeThreadId ? (s.turnNoticeByThread[activeThreadId]?.text ?? null) : null,
   );
@@ -479,6 +481,14 @@ export function ChatCanvas({
                   outputTokens: null,
                 }}
                 onOpenInEditor={onOpenInEditor}
+              />
+            </div>
+          )}
+
+          {stopUnconfirmed && !streaming && (
+            <div className="octo-fade-in" data-role="stop-unconfirmed">
+              <ChatMessage
+                message={{ role: "stopped", content: STOP_UNCONFIRMED_NOTE, model: null, inputTokens: null, outputTokens: null }}
               />
             </div>
           )}

@@ -157,6 +157,7 @@ pub async fn stage_mcp_tools(
         configs: crate::mcp::CallConfigs::Pinned(Arc::clone(&mcp.pinned)),
         tools: kept.iter().map(crate::chat_agents::mcp_llm_tool).collect(),
         turnstiles: crate::chat_agents::mcp_turnstiles(&kept),
+        stop: None,
     })
 }
 
