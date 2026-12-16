@@ -1549,6 +1549,40 @@ impl Db {
                  ON runs(handoff_at) WHERE handoff_at IS NOT NULL;",
         )?;
 
+        // ── Hand-offs through Epiku (#1698). A project's "Receive hand-offs
+        // from Epiku" switch: NULL or 0 = off (every project before this),
+        // 1 = on. Each hand-off read from Epiku is kept once, keyed by the
+        // connection's base URL, the Epiku project and its id, whatever
+        // becomes of it: `waiting` (title and brief kept until opened or
+        // dismissed), `opened` (the brief moved to `workspace_id`'s
+        // `handoff_brief`, stamped `handoff_at`), `dismissed` or `refused`
+        // (no text kept, only the key), so the same id never lands twice.
+        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN epiku_handoffs INTEGER")?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS epiku_handoffs (
+                 base_url      TEXT NOT NULL,
+                 epiku_project TEXT NOT NULL,
+                 handoff_id    TEXT NOT NULL,
+                 state         TEXT NOT NULL,
+                 title         TEXT,
+                 brief         TEXT,
+                 intent        TEXT NOT NULL DEFAULT 'build',
+                 story         TEXT,
+                 client        TEXT,
+                 agent         TEXT,
+                 created_at    TEXT,
+                 received_at   TEXT NOT NULL,
+                 refused       TEXT,
+                 workspace_id  TEXT,
+                 handoff_at    TEXT,
+                 PRIMARY KEY (base_url, epiku_project, handoff_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_waiting
+                 ON epiku_handoffs(received_at) WHERE state = 'waiting';
+             CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_opened
+                 ON epiku_handoffs(workspace_id, handoff_at) WHERE workspace_id IS NOT NULL;",
+        )?;
+
         self.backfill_default_threads()?;
 
         Ok(())
@@ -2801,6 +2835,49 @@ impl Db {
         Ok(())
     }
 
+    /// Whether a project receives hand-offs from Epiku (#1698): its "Receive
+    /// hand-offs from Epiku" switch, off unless turned on.
+    pub fn project_epiku_handoffs(&self, project_id: &str) -> AppResult<bool> {
+        let on: Option<Option<i64>> = self
+            .conn
+            .query_row("SELECT epiku_handoffs FROM projects WHERE id = ?1", params![project_id], |r| r.get(0))
+            .optional()?;
+        Ok(on.flatten() == Some(1))
+    }
+
+    /// Turn a project's "Receive hand-offs from Epiku" on or off.
+    pub fn set_project_epiku_handoffs(&self, project_id: &str, on: bool) -> AppResult<()> {
+        let n = self.conn.execute(
+            "UPDATE projects SET epiku_handoffs = ?1 WHERE id = ?2",
+            params![i64::from(on), project_id],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no project with id '{project_id}'")));
+        }
+        Ok(())
+    }
+
+    /// Every open project's tracker choice, Epiku project and hand-off
+    /// switch: what the Epiku hand-off reader routes by
+    /// (`epiku_handoffs::routes`).
+    pub fn list_project_trackers(&self) -> AppResult<Vec<crate::epiku_handoffs::ProjectTracker>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, issue_tracker, epiku_project, epiku_handoffs FROM projects
+             WHERE closed_at IS NULL ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::epiku_handoffs::ProjectTracker {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                choice: r.get(3)?,
+                epiku_project: r.get(4)?,
+                receive_handoffs: r.get::<_, Option<i64>>(5)? == Some(1),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn get_project_by_path(&self, path: &str) -> AppResult<Option<(String, String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, path FROM projects WHERE path = ?1",
@@ -3692,15 +3769,22 @@ impl Db {
     /// never started. Archived workspaces and their runs wait out of sight
     /// (a restore brings them back). Oldest first.
     pub fn list_handoffs(&self) -> AppResult<crate::handoff::Handoffs> {
+        // A brief opened from an Epiku hand-off (#1698) says so: the hand-off
+        // that was opened into this workspace with this very stamp.
         let mut stmt = self.conn.prepare(
             "SELECT w.id, w.project_id, p.name, p.path, w.name, w.branch,
-                    substr(w.handoff_brief, 1, 400), w.handoff_at
+                    substr(w.handoff_brief, 1, 400), w.handoff_at,
+                    (SELECT 1 FROM epiku_handoffs e
+                      WHERE e.workspace_id = w.id AND e.handoff_at = w.handoff_at LIMIT 1),
+                    (SELECT COALESCE(e.client, e.agent) FROM epiku_handoffs e
+                      WHERE e.workspace_id = w.id AND e.handoff_at = w.handoff_at LIMIT 1)
              FROM workspaces w JOIN projects p ON p.id = w.project_id
              WHERE w.handoff_brief IS NOT NULL AND w.status != 'archived'
              ORDER BY w.handoff_at ASC, w.id ASC",
         )?;
         let workspaces = stmt
             .query_map([], |r| {
+                let via_epiku = r.get::<_, Option<i64>>(8)?.is_some();
                 Ok(crate::handoff::HandoffWorkspace {
                     workspace_id: r.get(0)?,
                     project_id: r.get(1)?,
@@ -3710,6 +3794,7 @@ impl Db {
                     branch: r.get(5)?,
                     preview: crate::handoff::preview(&r.get::<_, String>(6)?),
                     handoff_at: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    via: via_epiku.then(|| crate::handoff::HandoffVia::epiku(r.get(9).ok().flatten())),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3738,7 +3823,7 @@ impl Db {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(crate::handoff::Handoffs { workspaces, runs })
+        Ok(crate::handoff::Handoffs { workspaces, runs, epiku: Vec::new() })
     }
 
     /// SQLite's `PRAGMA data_version` on this connection: a number that
@@ -3747,6 +3832,162 @@ impl Db {
     /// leave it as it is.
     pub fn data_version(&self) -> AppResult<i64> {
         Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    // ── Hand-offs through Epiku (#1698) ─────────────────────────────────────
+
+    /// Keep a hand-off read from Epiku, once: `INSERT OR IGNORE` on its key,
+    /// so an id already kept, in any state, is never kept again. True when
+    /// it was new. `refused` keeps only the key and why.
+    pub fn insert_epiku_handoff(&self, h: &crate::epiku_handoffs::NewHandoff) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO epiku_handoffs
+                 (base_url, epiku_project, handoff_id, state, title, brief, intent, story, client, agent,
+                  created_at, received_at, refused)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                h.key.base_url,
+                h.key.epiku_project,
+                h.key.handoff_id,
+                if h.refused.is_some() { "refused" } else { "waiting" },
+                h.title,
+                h.brief,
+                h.intent,
+                h.story,
+                h.client,
+                h.agent,
+                h.created_at,
+                h.received_at,
+                h.refused,
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// How many hand-offs from one Epiku project wait on this Mac.
+    pub fn count_waiting_epiku_handoffs(&self, base_url: &str, epiku_project: &str) -> AppResult<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND state = 'waiting'",
+            params![base_url, epiku_project],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// The hand-offs from Epiku that wait to be opened, oldest arrival first.
+    /// The brief comes out cut to its first 400 bytes' worth (the card shows
+    /// its first line); [`Db::get_epiku_handoff`] reads it whole.
+    pub fn list_waiting_epiku_handoffs(&self) -> AppResult<Vec<crate::epiku_handoffs::StoredHandoff>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT base_url, epiku_project, handoff_id, state, title, substr(brief, 1, 400), intent, story,
+                    client, agent, received_at
+             FROM epiku_handoffs WHERE state = 'waiting'
+             ORDER BY received_at ASC, handoff_id ASC",
+        )?;
+        let rows = stmt.query_map([], Self::stored_epiku_handoff)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// One hand-off from Epiku, whole, in any state.
+    pub fn get_epiku_handoff(
+        &self,
+        key: &crate::epiku_handoffs::HandoffKey,
+    ) -> AppResult<Option<crate::epiku_handoffs::StoredHandoff>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT base_url, epiku_project, handoff_id, state, title, brief, intent, story,
+                        client, agent, received_at
+                 FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3",
+                params![key.base_url, key.epiku_project, key.handoff_id],
+                Self::stored_epiku_handoff,
+            )
+            .optional()?)
+    }
+
+    fn stored_epiku_handoff(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::epiku_handoffs::StoredHandoff> {
+        Ok(crate::epiku_handoffs::StoredHandoff {
+            key: crate::epiku_handoffs::HandoffKey {
+                base_url: r.get(0)?,
+                epiku_project: r.get(1)?,
+                handoff_id: r.get(2)?,
+            },
+            state: r.get(3)?,
+            title: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            brief: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            intent: r.get(6)?,
+            story: r.get(7)?,
+            client: r.get(8)?,
+            agent: r.get(9)?,
+            received_at: r.get(10)?,
+        })
+    }
+
+    /// Dismiss a waiting hand-off: its text leaves this Mac (title, brief,
+    /// story and labels are cleared) and only its key stays, so it never
+    /// lands again. True when one waited.
+    pub fn dismiss_epiku_handoff(&self, key: &crate::epiku_handoffs::HandoffKey) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE epiku_handoffs
+                SET state = 'dismissed', title = NULL, brief = NULL, story = NULL, client = NULL, agent = NULL
+              WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND state = 'waiting'",
+            params![key.base_url, key.epiku_project, key.handoff_id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// A waiting hand-off was opened into `workspace_id`, whose brief is now
+    /// stamped `handoff_at`: the brief lives on the workspace from here, so
+    /// it is cleared here. The labels stay, for the brief's provenance line.
+    /// True when one waited.
+    pub fn mark_epiku_handoff_opened(
+        &self,
+        key: &crate::epiku_handoffs::HandoffKey,
+        workspace_id: &str,
+        handoff_at: &str,
+    ) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE epiku_handoffs SET state = 'opened', brief = NULL, workspace_id = ?4, handoff_at = ?5
+              WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND state = 'waiting'",
+            params![key.base_url, key.epiku_project, key.handoff_id, workspace_id, handoff_at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The hand-offs from one Epiku project that were kept out, and why the
+    /// latest one was (`epiku_handoffs::Refusal::code`).
+    pub fn epiku_refusals(&self, base_url: &str, epiku_project: &str) -> AppResult<(usize, Option<String>)> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND state = 'refused'",
+            params![base_url, epiku_project],
+            |r| r.get(0),
+        )?;
+        let last: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT refused FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND state = 'refused'
+                 ORDER BY received_at DESC, handoff_id DESC LIMIT 1",
+                params![base_url, epiku_project],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((usize::try_from(n).unwrap_or(0), last.flatten()))
+    }
+
+    /// Where a workspace's waiting brief came from, when an Epiku hand-off
+    /// was opened into it with that very stamp: the client or agent label it
+    /// carried, if any. `None` for any other brief (octopush-mcp's).
+    pub fn workspace_handoff_via(&self, workspace_id: &str, handoff_at: &str) -> AppResult<Option<crate::handoff::HandoffVia>> {
+        let row: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(client, agent) FROM epiku_handoffs
+                  WHERE workspace_id = ?1 AND handoff_at = ?2 LIMIT 1",
+                params![workspace_id, handoff_at],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(crate::handoff::HandoffVia::epiku))
     }
 
     // ── Missions ────────────────────────────────────────────────────────────

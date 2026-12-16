@@ -151,7 +151,7 @@ import { openServed } from "./lib/served";
 import { useReviewDefaultPin, type ReviewAnswers } from "./hooks/useReviewDefaultPin";
 import { shouldClearAttention } from "./lib/attentionFocus";
 import { resolveWorkspaceTarget } from "./lib/workspaceTarget";
-import { ipc, type HandoffChanged, type OpenInWorkspacePayload, type OpenRunPayload, type OpenTalkPayload } from "./lib/ipc";
+import { ipc, type EpikuHandoff, type HandoffChanged, type HandoffWorkspace, type OpenInWorkspacePayload, type OpenRunPayload, type OpenTalkPayload } from "./lib/ipc";
 import { noticeUnreadableSettings } from "./lib/settingsNotice";
 import { copyToClipboard } from "./lib/clipboard";
 import { conversationToMarkdown } from "./lib/exportConversation";
@@ -2130,6 +2130,9 @@ function App() {
   // `useHandoffOnOpen` as it becomes the active one.
   const handleOpenHandoff = useCallback(
     async (item: WaitingItem) => {
+      // An Epiku hand-off has no workspace yet: its card's Open makes one
+      // (`handleOpenEpikuHandoff`).
+      if (item.kind === "epiku") return;
       setMissionControlOpen(false);
       const target = item.kind === "brief" ? item.workspace : item.run;
       const wsId = target.workspaceId;
@@ -2155,6 +2158,30 @@ function App() {
       selectWorkspace(wsId);
     },
     [project, rememberActiveForProject, openProject, loadAllWorkspaces, selectWorkspace],
+  );
+
+  // A hand-off from Epiku (#1698): Open makes the workspace in the chosen
+  // project (the backend, as `create_workspace` with a brief does), then it
+  // opens like any brief: on Talk, the brief in the composer, unsent. A
+  // failure stays on the card (it rejects); the room closes only once the
+  // workspace exists.
+  const handleOpenEpikuHandoff = useCallback(
+    async (handoff: EpikuHandoff, projectId: string) => {
+      const opened = await useHandoffStore.getState().openEpiku(handoff, projectId);
+      const brief = useHandoffStore.getState().workspaces.find((w) => w.workspaceId === opened.workspaceId);
+      const workspace: HandoffWorkspace = brief ?? {
+        workspaceId: opened.workspaceId,
+        projectId: opened.projectId,
+        projectPath: opened.projectPath,
+        projectName: "",
+        name: "",
+        branch: "",
+        preview: "",
+        handoffAt: opened.handoffAt,
+      };
+      await handleOpenHandoff({ kind: "brief", key: `workspace:${opened.workspaceId}@${opened.handoffAt}`, at: 0, workspace });
+    },
+    [handleOpenHandoff],
   );
 
   // "Send out a crew" — close the room and land on the current workspace's
@@ -3779,9 +3806,11 @@ function App() {
           <JiraProjectKeyModal
             initialValue={proj.jiraProjectKey ?? ""}
             projectName={proj.name}
+            projectId={proj.id}
             tracker={{
               choice: trackerByProject[proj.id]?.choice ?? null,
               epikuProject: trackerByProject[proj.id]?.epikuProject ?? null,
+              receiveHandoffs: trackerByProject[proj.id]?.epikuHandoffs ?? false,
               epikuDefault: epikuSettings?.project ?? null,
               epikuConnected: !!epikuSettings?.hasToken,
             }}
@@ -3789,6 +3818,10 @@ function App() {
               try {
                 await ipc.updateProjectJiraKey(proj.id, value);
                 if (tracker) await ipc.setProjectIssueTracker(proj.id, tracker.choice, tracker.epikuProject);
+                // Hand-offs from Epiku (#1698): only a change is written.
+                if (tracker && tracker.receiveHandoffs !== (trackerByProject[proj.id]?.epikuHandoffs ?? false)) {
+                  await ipc.setProjectEpikuHandoffs(proj.id, tracker.receiveHandoffs);
+                }
               } catch (e) {
                 pushToast({ level: "error", title: "Issue tracking wasn't saved", body: String(e).replace(/^other: /, "") });
                 return;
@@ -3796,6 +3829,8 @@ function App() {
               await loadRecentProjects();
               await useIssuesStore.getState().loadTracker(proj.id);
               await refreshIssueTrackerConfigured();
+              // Which projects receive hand-offs from Epiku may have changed.
+              void useHandoffStore.getState().load();
               setJiraProjectKeyEditorOpen(null);
             }}
             onClose={() => setJiraProjectKeyEditorOpen(null)}
@@ -3919,6 +3954,7 @@ function App() {
           onJumpToAttention={handleJumpToAttention}
           onDispatch={handleDispatchCrew}
           onOpenHandoff={(item) => void handleOpenHandoff(item)}
+          onOpenEpikuHandoff={handleOpenEpikuHandoff}
         />
         </ErrorBoundary>
       )}

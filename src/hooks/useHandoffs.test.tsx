@@ -9,6 +9,7 @@ const bus = vi.hoisted(() => ({ handler: null as null | ((c: HandoffChanged) => 
 const ipcMock = vi.hoisted(() => ({
   listHandoffs: vi.fn(),
   getWorkspaceHandoff: vi.fn(),
+  pokeEpikuHandoffs: vi.fn(async () => {}),
   onHandoffsChanged: vi.fn(async (h: (c: HandoffChanged) => void) => {
     bus.handler = h;
     return () => {
@@ -84,6 +85,20 @@ describe("useHandoffOnOpen", () => {
 });
 
 describe("useHandoffWatch", () => {
+  // #1698: window focus reads the list and asks Epiku for hand-offs at once.
+  it("on window focus, reads the list again and wakes the Epiku reader", async () => {
+    ipcMock.listHandoffs.mockResolvedValue({ workspaces: [], runs: [], epiku: [] });
+    ipcMock.pokeEpikuHandoffs.mockClear();
+    renderHook(() => useHandoffWatch(vi.fn()));
+    await act(async () => {});
+    expect(ipcMock.pokeEpikuHandoffs).not.toHaveBeenCalled();
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(ipcMock.listHandoffs).toHaveBeenCalledTimes(2);
+    expect(ipcMock.pokeEpikuHandoffs).toHaveBeenCalledTimes(1);
+  });
+
   it("replaces the list, announces each new hand-off once and refreshes for it", async () => {
     ipcMock.listHandoffs.mockResolvedValue({ workspaces: [], runs: [] });
     const refresh = vi.fn();

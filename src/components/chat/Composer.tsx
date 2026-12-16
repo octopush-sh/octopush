@@ -54,6 +54,7 @@ import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
 import { Bot, CircleHelp, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
 import { draftCarriesBrief, useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
+import { handoffProvenance } from "../../lib/handoffs";
 import { Button, IconAction } from "../controls/Button";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { usePopoverFit } from "../genesis/Fact";
@@ -1071,8 +1072,9 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           onSendAnyway={sendAnyway}
         />
       </Reveal>
-      {/* A brief an outside agent handed over (#1686): where it came from,
-          and that nothing has gone anywhere yet. */}
+      {/* A brief an outside agent handed over (#1686), here or through
+          Epiku (#1698): where it came from, and that nothing has gone
+          anywhere yet. */}
       <Reveal open={heldHandoff !== null && !handoffNoteHidden}>
         <div
           role="status"
@@ -1085,7 +1087,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
             <span className="min-w-0 flex-1">
               {handoffShellRefused
                 ? "Nothing ran: this draft holds an agent's brief, so it never runs as a shell command. Take the brief out to run your command (the brief comes back after it), or start with \\ to give it all to the agent."
-                : "Written by an agent through Octopush's MCP server. Nothing is sent until you send it."}
+                : handoffProvenance(heldHandoff?.via)}
             </span>
           </FadeSwap>
           {/* Hides the line only: the brief stays held, and stored, until

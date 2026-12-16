@@ -20,7 +20,13 @@
 //! list changed it emits [`CHANGED_EVENT`] with the list and the keys that are
 //! new since its last look, which the frontend announces (once each, one
 //! notification per look).
+//!
+//! Hand-offs through Epiku (#1698, `epiku_handoffs`) join the same list: the
+//! app's own reader keeps them, on the app's connection (which leaves
+//! `data_version` as it is), and [`Nudge`]s the watcher, whose next look lists
+//! and announces them the same way.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +34,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 /// The most a brief may hold, in bytes (UTF-8), after its line ends are made
 /// plain and its ends trimmed. Far more than a ticket's worth of task text;
@@ -105,6 +111,23 @@ pub fn preview(text: &str) -> String {
     out
 }
 
+/// Where a brief came from when it wasn't `octopush-mcp` (#1698): an Epiku
+/// hand-off opened into the workspace, with the client (or, failing that,
+/// the agent) it named, self-reported and never verified.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffVia {
+    /// Always `epiku` today.
+    pub source: String,
+    pub by: Option<String>,
+}
+
+impl HandoffVia {
+    pub fn epiku(by: Option<String>) -> Self {
+        Self { source: "epiku".into(), by: by.filter(|b| !b.trim().is_empty()) }
+    }
+}
+
 /// A workspace whose brief waits for the person.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +142,8 @@ pub struct HandoffWorkspace {
     /// through [`Db::workspace_handoff`].
     pub preview: String,
     pub handoff_at: String,
+    /// `None` for a brief `octopush-mcp` left; an Epiku hand-off's says so.
+    pub via: Option<HandoffVia>,
 }
 
 /// A draft an outside agent staged, never started.
@@ -144,26 +169,58 @@ pub struct HandoffRun {
 pub struct WorkspaceBrief {
     pub brief: String,
     pub handoff_at: String,
+    /// Where it came from, when an Epiku hand-off was opened into it.
+    pub via: Option<HandoffVia>,
 }
 
-/// What waits to begin: [`Db::list_handoffs`].
+/// What waits to begin: [`list_all`].
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Handoffs {
     pub workspaces: Vec<HandoffWorkspace>,
     pub runs: Vec<HandoffRun>,
+    /// Hand-offs read from Epiku that wait to be opened (#1698): no
+    /// workspace yet.
+    pub epiku: Vec<crate::epiku_handoffs::WaitingHandoff>,
 }
 
 impl Handoffs {
     /// One key per hand-off: `workspace:<id>@<handoff_at>` (a newer brief on
-    /// the same workspace is a new hand-off) and `run:<id>`. The frontend
-    /// keys its notifications the same way (`src/lib/handoffs.ts`).
+    /// the same workspace is a new hand-off), `run:<id>` and
+    /// `epiku:<base url>|<project>|<id>`. The frontend keys its
+    /// notifications the same way (`src/lib/handoffs.ts`).
     pub fn keys(&self) -> Vec<String> {
         self.workspaces
             .iter()
             .map(|w| format!("workspace:{}@{}", w.workspace_id, w.handoff_at))
             .chain(self.runs.iter().map(|r| format!("run:{}", r.run_id)))
+            .chain(self.epiku.iter().map(|e| e.key.notification_key()))
             .collect()
+    }
+}
+
+/// Everything that waits to begin: what `octopush-mcp` handed over
+/// ([`Db::list_handoffs`]) and the hand-offs from Epiku that a project
+/// receives now (`epiku_handoffs::waiting`).
+pub fn list_all(db: &Db, settings: &crate::epiku_handoffs::ReaderSettings) -> AppResult<Handoffs> {
+    let mut all = db.list_handoffs()?;
+    all.epiku = crate::epiku_handoffs::waiting(db, settings)?;
+    Ok(all)
+}
+
+/// Tells the watcher to list on its next look even though `data_version`
+/// didn't move: the app itself kept a hand-off (the Epiku reader, #1698),
+/// and its own writes leave that number as it is.
+#[derive(Clone, Default)]
+pub struct Nudge(Arc<AtomicBool>);
+
+impl Nudge {
+    pub fn nudge(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -183,25 +240,39 @@ pub struct HandoffChanged {
 }
 
 /// The watcher's memory: the `data_version` it last read and the list it
-/// saw then.
-#[derive(Default)]
+/// saw then; the [`Nudge`] the Epiku reader pulls; and where it reads which
+/// projects receive Epiku hand-offs (settings.json in the app; none by
+/// default, so a test never reads a real file).
 pub struct Watcher {
     version: Option<i64>,
     last: Option<Handoffs>,
+    nudge: Nudge,
+    settings: fn() -> crate::epiku_handoffs::ReaderSettings,
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self::new(Nudge::default(), crate::epiku_handoffs::ReaderSettings::none)
+    }
 }
 
 impl Watcher {
+    pub fn new(nudge: Nudge, settings: fn() -> crate::epiku_handoffs::ReaderSettings) -> Self {
+        Self { version: None, last: None, nudge, settings }
+    }
+
     /// One look. Lists the hand-offs only when another connection committed
-    /// since the last look, and answers only when the list changed. The first
-    /// look learns what is there and announces nothing: a hand-off that
-    /// arrived while the app was closed is listed in Mission Control, not
-    /// announced.
+    /// since the last look, or the watcher was nudged, and answers only when
+    /// the list changed. The first look learns what is there and announces
+    /// nothing: a hand-off that arrived while the app was closed is listed in
+    /// Mission Control, not announced.
     pub fn tick(&mut self, db: &Db) -> AppResult<Option<HandoffChanged>> {
         let version = db.data_version()?;
-        if self.last.is_some() && self.version == Some(version) {
+        let nudged = self.nudge.take();
+        if self.last.is_some() && self.version == Some(version) && !nudged {
             return Ok(None);
         }
-        let now = db.list_handoffs()?;
+        let now = list_all(db, &(self.settings)())?;
         self.version = Some(version);
         let Some(before) = self.last.replace(now.clone()) else {
             return Ok(None);
@@ -215,11 +286,12 @@ impl Watcher {
 }
 
 /// Watch the store for hand-offs while the app runs: one look now (the
-/// baseline), then one every [`WATCH_EVERY`].
-pub fn spawn_watcher(app: tauri::AppHandle, db: Arc<Mutex<Db>>) {
+/// baseline), then one every [`WATCH_EVERY`]. `nudge` is the Epiku reader's
+/// way to say it kept one.
+pub fn spawn_watcher(app: tauri::AppHandle, db: Arc<Mutex<Db>>, nudge: Nudge) {
     use tauri::Emitter;
     tauri::async_runtime::spawn(async move {
-        let watcher = Arc::new(Mutex::new(Watcher::default()));
+        let watcher = Arc::new(Mutex::new(Watcher::new(nudge, crate::epiku_handoffs::ReaderSettings::load)));
         loop {
             let db = Arc::clone(&db);
             let w = Arc::clone(&watcher);
@@ -234,6 +306,81 @@ pub fn spawn_watcher(app: tauri::AppHandle, db: Arc<Mutex<Db>>) {
             tokio::time::sleep(WATCH_EVERY).await;
         }
     });
+}
+
+/// Why a brief can't go with a workspace (#1686): a brief only lands on a
+/// workspace the call creates (a fresh worktree, or an outside checkout it
+/// adopts), never on one that already exists or on the project's main
+/// checkout, where it would slip into a workspace the person may be using.
+pub const BRIEF_NEEDS_A_NEW_WORKSPACE: &str = "a brief only goes with a workspace this call creates";
+
+/// The rule above, read after `workspace::create` answered: another caller
+/// may have made the workspace (or the main checkout's) meanwhile, so the
+/// create returned one this call didn't make.
+pub fn brief_lands_elsewhere(
+    outcome: crate::workspace::CreateOutcome,
+    worktree_path: Option<&str>,
+    project_path: &str,
+) -> bool {
+    use crate::workspace::CreateOutcome;
+    let on_main = worktree_path.is_some_and(|p| {
+        crate::worktree_share::same_dir(std::path::Path::new(p), std::path::Path::new(project_path))
+    });
+    matches!(outcome, CreateOutcome::Existed | CreateOutcome::Restored) || on_main
+}
+
+/// A workspace to create for a brief: `octopush-mcp`'s `create_workspace`
+/// with a `brief` and no `branch` (#1686), which an Epiku hand-off's Open
+/// takes too (#1698).
+pub struct BriefedWorkspace<'a> {
+    pub project_id: &'a str,
+    /// Absolute, tilde-expanded.
+    pub project_path: &'a str,
+    /// The workspace's task; its branch and name are derived from it.
+    pub task: &'a str,
+    /// `build` or `fix`: the mission it pairs.
+    pub intent: &'a str,
+    pub brief: &'a str,
+    /// A ticket or story to link the workspace (and its mission) to.
+    pub linked_issue_key: Option<&'a str>,
+}
+
+/// Create a workspace for a brief, as `create_workspace` does with a brief
+/// and no branch: the brief is checked ([`clean_brief`]) before any git work;
+/// the branch is derived from the task (`workspace::derived_branch`, never
+/// another workspace's) and names the workspace; the worktree comes from
+/// `workspace::create` with no base branch and no setup script; the
+/// workspace pairs a code mission; and the brief is stored last
+/// ([`Db::set_workspace_handoff`]), unsent. Returns the workspace and the
+/// brief's stamp. Installing Claude Code's hooks is the caller's (it knows
+/// the hook command).
+pub fn create_briefed_workspace(
+    db: &Mutex<Db>,
+    req: &BriefedWorkspace<'_>,
+) -> AppResult<(crate::db::WorkspaceRow, String)> {
+    let brief = clean_brief(req.brief)
+        .map_err(AppError::Other)?
+        .ok_or_else(|| AppError::Other("brief is blank".into()))?;
+    if req.intent != "build" && req.intent != "fix" {
+        return Err(AppError::Other(format!("a brief pairs a code mission, 'build' or 'fix', not '{}'", req.intent)));
+    }
+    let path = std::path::Path::new(req.project_path);
+    let branch = crate::workspace::derived_branch(db, req.project_id, path, req.task);
+    let (mut ws, outcome) = crate::workspace::create(db, req.project_id, path, &branch, req.task, &branch, "", "")?;
+    if brief_lands_elsewhere(outcome, ws.worktree_path.as_deref(), req.project_path) {
+        return Err(AppError::Other(format!(
+            "{BRIEF_NEEDS_A_NEW_WORKSPACE}; branch '{branch}' resolved to workspace '{}', so the brief was not stored",
+            ws.name
+        )));
+    }
+    let d = db.lock();
+    if let Some(key) = req.linked_issue_key.map(str::trim).filter(|k| !k.is_empty()) {
+        d.update_workspace_link(&ws.id, Some(key.to_string()))?;
+        ws.linked_issue_key = Some(key.to_string());
+    }
+    crate::mission::ensure_for_workspace(&d, &ws, req.intent, "worktree")?;
+    let handoff_at = d.set_workspace_handoff(&ws.id, &brief)?;
+    Ok((ws, handoff_at))
 }
 
 #[cfg(test)]

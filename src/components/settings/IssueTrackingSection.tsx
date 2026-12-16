@@ -319,6 +319,11 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
   );
 }
 
+/** What Octopush reads from Epiku and sends it (#1127; the hand-offs,
+ *  #1698). Privacy copy: it must stay exactly true. */
+export const EPIKU_READS_COPY =
+  "Octopush reads the project's stories for the backlog and the ticket chip and, for a project that turns them on in its Issue tracking, the hand-offs addressed to you. It never writes to Epiku. Requests carry only the token, the project id and a story or epic id. The token is kept in the macOS Keychain.";
+
 type EpikuStatus =
   | { kind: "none" }
   | { kind: "checking" }
@@ -404,10 +409,8 @@ function EpikuDetail({ connection, onConfigSaved }: {
         <h4 className="text-[13.5px] font-semibold text-octo-ivory">Epiku</h4>
         <Chip>Read-only</Chip>
       </div>
-      <p className={ROW_HELP}>
-        Octopush reads the project&apos;s stories for the backlog and the ticket chip, and never writes to
-        Epiku. Requests carry only the token, the project id and a story or epic id. The token is kept in
-        the macOS Keychain.
+      <p className={ROW_HELP} data-testid="settings-epiku-reads">
+        {EPIKU_READS_COPY}
       </p>
 
       <div className="mt-4 space-y-3">

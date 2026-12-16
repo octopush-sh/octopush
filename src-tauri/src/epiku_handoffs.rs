@@ -1,0 +1,1225 @@
+//! Hand-offs through Epiku (#1698).
+//!
+//! An assistant that isn't on this Mac can't reach Octopush, which opens no
+//! port. It can hand a mission to Epiku instead, addressed to one person
+//! (`hand_off_story`, `POST /api/handoffs`), and the person's Octopush picks
+//! it up: for each project whose tracker is Epiku **and** whose "Receive
+//! hand-offs from Epiku" switch is on ([`routes`]), a background reader
+//! ([`spawn_reader`]) asks Epiku for the hand-offs addressed to the token's
+//! person, every [`READ_EVERY`] while the app runs, backing off after errors
+//! ([`delay_after`], up to [`BACKOFF_MAX`]) and at once when the window gets
+//! focus ([`poke`]). The request carries the token and the project id,
+//! nothing else, to the saved base URL only (`EpikuClient::list_handoffs`).
+//! Octopush still writes nothing to Epiku.
+//!
+//! Each hand-off is checked and kept once ([`ingest`]): keyed by the base
+//! URL, the Epiku project and its id, so the same one never lands twice,
+//! whatever became of it. Its brief goes through the same rules as a local
+//! hand-off's ([`crate::handoff::clean_brief`]): one that Talk would run as a
+//! shell command, that holds a hidden character or that is over the cap is
+//! kept out, its key kept so it isn't read again, and the project's Issue
+//! tracking says so in a quiet line ([`status_for`]). Arrival creates nothing
+//! in git: the hand-off waits in Mission Control ([`waiting`]) and the
+//! watcher announces it (`handoff::Nudge`). Opening it ([`open`]) creates the
+//! workspace the way `create_workspace` with a brief does, and the brief
+//! waits in Talk, unsent. Nothing here sends, starts or approves anything.
+//!
+//! What a hand-off can't do: choose a branch, a crew, a model, a posture,
+//! tools or a path. Its title names the workspace and derives the branch,
+//! its intent (`build` or `fix`) pairs the mission, and its story, when it
+//! names one, is linked.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use crate::issue_tracker::epiku::{self, EpikuClient, EpikuConfig, RemoteHandoff};
+use crate::mcp::secrets::SecretStore;
+
+/// How often the reader asks each Epiku project while the app runs.
+pub const READ_EVERY: Duration = Duration::from_secs(60);
+/// The longest wait after failed reads: the delay doubles from
+/// [`READ_EVERY`] after each one, up to this.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Window focus reads at once, but a source is read at most once in this
+/// long that way, so focus going back and forth is no retry storm.
+pub const FOCUS_GAP: Duration = Duration::from_secs(15);
+/// The most hand-offs one read takes in (Epiku's own cap per person and
+/// project is 50).
+pub const MAX_PER_READ: usize = 50;
+/// The most hand-offs from one Epiku project that wait on this Mac at once;
+/// past it, new ones stay in Epiku until some are opened or dismissed.
+pub const MAX_WAITING: usize = 100;
+/// The longest title kept, in characters (Epiku's own limit is 200).
+pub const TITLE_MAX_CHARS: usize = 200;
+/// The longest client or agent label kept, in characters (Epiku's is 80).
+pub const LABEL_MAX_CHARS: usize = 80;
+/// The longest story id linked.
+pub const STORY_MAX_CHARS: usize = 64;
+/// The longest hand-off id kept.
+pub const ID_MAX_CHARS: usize = 64;
+
+/// Which hand-off: the connection's base URL, the Epiku project, its id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffKey {
+    pub base_url: String,
+    pub epiku_project: String,
+    pub handoff_id: String,
+}
+
+impl HandoffKey {
+    /// `epiku:<base url>|<project>|<id>`: its key among the hand-offs
+    /// (`Handoffs::keys`), as the frontend makes it (`src/lib/handoffs.ts`).
+    pub fn notification_key(&self) -> String {
+        format!("epiku:{}|{}|{}", self.base_url, self.epiku_project, self.handoff_id)
+    }
+
+    fn source(&self) -> Source {
+        Source { base_url: self.base_url.clone(), project: self.epiku_project.clone() }
+    }
+}
+
+/// One Epiku project the reader asks: the connection's base URL (normalized)
+/// and the project id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Source {
+    pub base_url: String,
+    pub project: String,
+}
+
+/// A project as the reader routes by: its tracker choice, Epiku project and
+/// switch (`Db::list_project_trackers`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectTracker {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// `jira`, `epiku`, `none`, or `None` for the default.
+    pub choice: Option<String>,
+    /// The Epiku project it reads; `None` = the one in Settings.
+    pub epiku_project: Option<String>,
+    /// "Receive hand-offs from Epiku".
+    pub receive_handoffs: bool,
+}
+
+/// A project a hand-off can be opened in.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffProject {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+}
+
+/// What the reader needs from settings.json: the Epiku connection (when it
+/// is complete) and whether Jira is configured (the default tracker).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReaderSettings {
+    pub epiku: Option<EpikuConfig>,
+    pub jira_configured: bool,
+}
+
+impl ReaderSettings {
+    /// No connection: nothing is routed. Tests' default.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// From settings.json; an unreadable file routes nothing.
+    pub fn load() -> Self {
+        match crate::settings::load_settings() {
+            Ok(s) => {
+                let (jira, epiku) = crate::issue_tracker::configured(&s);
+                Self { epiku: s.epiku.filter(|_| epiku), jira_configured: jira }
+            }
+            Err(_) => Self::default(),
+        }
+    }
+}
+
+/// The Epiku project a project receives hand-offs from, or `None`: only
+/// when its tracker resolves to Epiku **and** its switch is on.
+pub fn route_of(project: &ProjectTracker, settings: &ReaderSettings) -> Option<Source> {
+    use crate::issue_tracker::{resolve_tracker, TrackerKind};
+    if !project.receive_handoffs {
+        return None;
+    }
+    let cfg = settings.epiku.as_ref()?;
+    if resolve_tracker(project.choice.as_deref(), settings.jira_configured, true) != Some(TrackerKind::Epiku) {
+        return None;
+    }
+    let base_url = epiku::normalized_base_url(&cfg.base_url).ok()?;
+    let id = project.epiku_project.as_deref().unwrap_or(cfg.project.as_str()).trim();
+    epiku::valid_project_id(id).then(|| Source { base_url, project: id.to_string() })
+}
+
+/// Every Epiku project the reader asks, with the projects that receive from
+/// it (two projects may read the same one: a hand-off then asks which).
+pub fn routes(projects: &[ProjectTracker], settings: &ReaderSettings) -> BTreeMap<Source, Vec<HandoffProject>> {
+    let mut out: BTreeMap<Source, Vec<HandoffProject>> = BTreeMap::new();
+    for p in projects {
+        if let Some(source) = route_of(p, settings) {
+            out.entry(source).or_default().push(HandoffProject {
+                project_id: p.id.clone(),
+                project_name: p.name.clone(),
+                project_path: p.path.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Why a hand-off was kept out. Its code is what the store keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Talk would run the brief as a shell command (`handoff::runs_as_shell`).
+    Shell,
+    /// A control, bidirectional or invisible character in the title or brief.
+    Hidden,
+    /// The brief is over `handoff::BRIEF_MAX_BYTES`.
+    TooLong,
+    /// No title or no brief.
+    Blank,
+}
+
+impl Refusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::Shell => "shell",
+            Refusal::Hidden => "hidden",
+            Refusal::TooLong => "too_long",
+            Refusal::Blank => "blank",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        [Refusal::Shell, Refusal::Hidden, Refusal::TooLong, Refusal::Blank].into_iter().find(|r| r.code() == code)
+    }
+
+    /// Why, as the end of a sentence ("1 hand-off kept out: …").
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Refusal::Shell => "its brief would run as a shell command in Talk",
+            Refusal::Hidden => "its text holds control or hidden characters",
+            Refusal::TooLong => "its brief is over 32 KB",
+            Refusal::Blank => "it has no title or no brief",
+        }
+    }
+}
+
+/// A brief as it is kept, or why not: [`crate::handoff::clean_brief`]'s
+/// rules, the very ones a local hand-off's brief meets.
+pub fn check_brief(raw: &str) -> Result<String, Refusal> {
+    match crate::handoff::clean_brief(raw) {
+        Ok(Some(brief)) => Ok(brief),
+        Ok(None) => Err(Refusal::Blank),
+        // The same order `clean_brief` checks in: size, hidden, shell.
+        Err(_) => {
+            let text = raw.replace("\r\n", "\n");
+            let text = text.trim();
+            Err(if text.len() > crate::handoff::BRIEF_MAX_BYTES {
+                Refusal::TooLong
+            } else if crate::crew::first_hidden(text).is_some() {
+                Refusal::Hidden
+            } else {
+                Refusal::Shell
+            })
+        }
+    }
+}
+
+/// `text` on one line (line breaks and tabs become spaces), trimmed, cut at
+/// `max` characters with an ellipsis; `None` when blank, `Err` when it holds
+/// a hidden character.
+fn one_line(text: &str, max: usize) -> Result<Option<String>, Refusal> {
+    let line: String = text.chars().map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c }).collect();
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if crate::crew::first_hidden(line).is_some() {
+        return Err(Refusal::Hidden);
+    }
+    if line.chars().count() <= max {
+        return Ok(Some(line.to_string()));
+    }
+    let mut cut: String = line.chars().take(max).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    Ok(Some(cut))
+}
+
+/// The title as kept: one line, at most [`TITLE_MAX_CHARS`].
+pub fn check_title(raw: &str) -> Result<String, Refusal> {
+    one_line(raw, TITLE_MAX_CHARS)?.ok_or(Refusal::Blank)
+}
+
+/// A client or agent label as kept, or `None` (absent, blank, or not plain
+/// text: a label is a nicety, so a bad one is dropped, not the hand-off).
+pub fn check_label(raw: Option<&str>) -> Option<String> {
+    one_line(raw?, LABEL_MAX_CHARS).ok().flatten()
+}
+
+/// A story id to link, or `None`: 1 to [`STORY_MAX_CHARS`] characters, no
+/// whitespace, nothing hidden.
+pub fn check_story(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let ok = (1..=STORY_MAX_CHARS).contains(&s.chars().count())
+        && !s.chars().any(char::is_whitespace)
+        && crate::crew::first_hidden(s).is_none();
+    ok.then(|| s.to_string())
+}
+
+/// A hand-off id this store keys by: 1 to [`ID_MAX_CHARS`] ASCII letters,
+/// digits, `-`, `_` or `.`.
+pub fn valid_handoff_id(id: &str) -> bool {
+    (1..=ID_MAX_CHARS).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A hand-off to keep (`Db::insert_epiku_handoff`): checked and cleaned, or
+/// refused (`refused` set, no text kept).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewHandoff {
+    pub key: HandoffKey,
+    pub title: Option<String>,
+    pub brief: Option<String>,
+    /// `build` or `fix`.
+    pub intent: String,
+    pub story: Option<String>,
+    pub client: Option<String>,
+    pub agent: Option<String>,
+    /// Epiku's stamp, as sent.
+    pub created_at: Option<String>,
+    /// When this Mac read it.
+    pub received_at: String,
+    /// [`Refusal::code`] when kept out.
+    pub refused: Option<String>,
+}
+
+/// A hand-off as the store keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredHandoff {
+    pub key: HandoffKey,
+    /// `waiting`, `opened`, `dismissed` or `refused`.
+    pub state: String,
+    pub title: String,
+    pub brief: String,
+    pub intent: String,
+    pub story: Option<String>,
+    pub client: Option<String>,
+    pub agent: Option<String>,
+    pub received_at: String,
+}
+
+/// A hand-off from Epiku waiting in Mission Control.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingHandoff {
+    #[serde(flatten)]
+    pub key: HandoffKey,
+    pub title: String,
+    /// The brief's first line (`handoff::preview`).
+    pub preview: String,
+    pub intent: String,
+    pub story: Option<String>,
+    /// The client it named, else the agent; self-reported, never verified.
+    pub by: Option<String>,
+    pub received_at: String,
+    /// Where it can be opened: the projects that receive from its Epiku
+    /// project now. Two or more, and the card asks which.
+    pub projects: Vec<HandoffProject>,
+}
+
+/// What one read kept.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ingested {
+    /// The hand-offs that now wait, in Epiku's order.
+    pub added: Vec<HandoffKey>,
+    /// How many new ones were kept out ([`Refusal`]).
+    pub refused: usize,
+}
+
+/// Keep what one read of `source` answered: each queued hand-off for
+/// Octopush that this Mac has never kept, checked and cleaned, or kept out
+/// with its key only. At most [`MAX_PER_READ`] are looked at, and no more
+/// than [`MAX_WAITING`] wait at once. Anything the store already holds,
+/// in any state (waiting, opened, dismissed, refused), is left as it is:
+/// the store keeps each key once (`Db::insert_epiku_handoff`).
+pub fn ingest(db: &Db, source: &Source, items: &[RemoteHandoff], received_at: &str) -> AppResult<Ingested> {
+    let mut out = Ingested::default();
+    let mut waiting = db.count_waiting_epiku_handoffs(&source.base_url, &source.project)?;
+    for h in items.iter().take(MAX_PER_READ) {
+        let Some(id) = h.id.as_deref().map(str::trim).filter(|id| valid_handoff_id(id)) else {
+            continue;
+        };
+        // Only a queued one, for Octopush (a later target is someone else's).
+        if h.state.as_deref() != Some("queued") || h.target.as_deref().unwrap_or("octopush") != "octopush" {
+            continue;
+        }
+        let key = HandoffKey {
+            base_url: source.base_url.clone(),
+            epiku_project: source.project.clone(),
+            handoff_id: id.to_string(),
+        };
+        let checked = check_title(h.title.as_deref().unwrap_or(""))
+            .and_then(|title| check_brief(h.brief.as_deref().unwrap_or("")).map(|brief| (title, brief)));
+        let base = NewHandoff {
+            key: key.clone(),
+            title: None,
+            brief: None,
+            intent: if h.intent.as_deref() == Some("fix") { "fix" } else { "build" }.to_string(),
+            story: None,
+            client: None,
+            agent: None,
+            created_at: h.created_at.clone().filter(|c| c.len() <= 64),
+            received_at: received_at.to_string(),
+            refused: None,
+        };
+        let new = match checked {
+            Ok((title, brief)) => {
+                if waiting >= MAX_WAITING {
+                    continue;
+                }
+                NewHandoff {
+                    title: Some(title),
+                    brief: Some(brief),
+                    story: check_story(h.story.as_deref()),
+                    client: check_label(h.client.as_deref()),
+                    agent: check_label(h.agent.as_deref()),
+                    ..base
+                }
+            }
+            Err(refusal) => NewHandoff { refused: Some(refusal.code().to_string()), ..base },
+        };
+        if !db.insert_epiku_handoff(&new)? {
+            continue;
+        }
+        if new.refused.is_some() {
+            out.refused += 1;
+        } else {
+            waiting += 1;
+            out.added.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// The hand-offs from Epiku that wait to be opened and that a project
+/// receives now, oldest arrival first. One whose Epiku project no project
+/// receives any more (its switch turned off) stays stored, out of sight.
+pub fn waiting(db: &Db, settings: &ReaderSettings) -> AppResult<Vec<WaitingHandoff>> {
+    let routes = routes(&db.list_project_trackers()?, settings);
+    if routes.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(db
+        .list_waiting_epiku_handoffs()?
+        .into_iter()
+        .filter_map(|h| {
+            let projects = routes.get(&h.key.source())?.clone();
+            Some(WaitingHandoff {
+                preview: crate::handoff::preview(&h.brief),
+                by: h.client.or(h.agent),
+                title: h.title,
+                intent: h.intent,
+                story: h.story,
+                received_at: h.received_at,
+                key: h.key,
+                projects,
+            })
+        })
+        .collect())
+}
+
+/// How long to wait after `errors` failed reads in a row: [`READ_EVERY`],
+/// doubled after each failure, at most [`BACKOFF_MAX`].
+pub fn delay_after(errors: u32) -> Duration {
+    let factor = 1u64 << errors.min(16);
+    Duration::from_secs(READ_EVERY.as_secs().saturating_mul(factor)).min(BACKOFF_MAX)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    errors: u32,
+    next: Instant,
+    last: Option<Instant>,
+}
+
+/// When each source is read next.
+#[derive(Default, Debug)]
+pub struct Schedule {
+    slots: HashMap<Source, Slot>,
+}
+
+impl Schedule {
+    /// The sources to read now: a new one at once; one that is due; and, on
+    /// window focus, any not read in the last [`FOCUS_GAP`]. Sources no
+    /// longer routed are forgotten.
+    pub fn due(&mut self, sources: &[Source], now: Instant, focus: bool) -> Vec<Source> {
+        self.slots.retain(|s, _| sources.contains(s));
+        sources
+            .iter()
+            .filter(|s| match self.slots.get(*s) {
+                None => true,
+                Some(slot) => {
+                    now >= slot.next || (focus && slot.last.is_none_or(|last| now.duration_since(last) >= FOCUS_GAP))
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// A read of `source` ended: the next one waits [`delay_after`] the
+    /// failures in a row (none after a good read).
+    pub fn record(&mut self, source: &Source, ok: bool, now: Instant) {
+        let slot = self.slots.entry(source.clone()).or_insert(Slot { errors: 0, next: now, last: None });
+        slot.errors = if ok { 0 } else { slot.errors.saturating_add(1) };
+        slot.last = Some(now);
+        slot.next = now + delay_after(slot.errors);
+    }
+
+    /// How long until `source` is read again, after a failed read; `None`
+    /// while its reads succeed.
+    pub fn retry_in(&self, source: &Source, now: Instant) -> Option<Duration> {
+        self.slots
+            .get(source)
+            .filter(|s| s.errors > 0)
+            .map(|s| s.next.saturating_duration_since(now))
+    }
+
+    /// How long until the next source is due (at least a second, at most
+    /// [`READ_EVERY`], which is also how often new routes are noticed).
+    pub fn wait(&self, now: Instant) -> Duration {
+        self.slots
+            .values()
+            .map(|s| s.next.saturating_duration_since(now))
+            .min()
+            .unwrap_or(READ_EVERY)
+            .clamp(Duration::from_secs(1), READ_EVERY)
+    }
+}
+
+/// The last read of one source, for the quiet status line.
+#[derive(Clone, Debug, Default)]
+struct SourceStatus {
+    read_at: Option<String>,
+    error: Option<String>,
+    retry_at: Option<String>,
+}
+
+static STATUS: LazyLock<Mutex<HashMap<Source, SourceStatus>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// An error in the words the user reads (no `other:` prefix).
+fn plain(e: &AppError) -> String {
+    match e {
+        AppError::Other(s) => s.clone(),
+        e => e.to_string(),
+    }
+}
+
+fn set_status(source: &Source, result: Result<(), String>, retry_in: Option<Duration>) {
+    let mut all = STATUS.lock();
+    let status = all.entry(source.clone()).or_default();
+    match result {
+        Ok(()) => {
+            status.read_at = Some(Utc::now().to_rfc3339());
+            status.error = None;
+            status.retry_at = None;
+        }
+        Err(e) => {
+            status.error = Some(e);
+            status.retry_at = retry_in
+                .and_then(|d| chrono::Duration::from_std(d).ok())
+                .map(|d| (Utc::now() + d).to_rfc3339());
+        }
+    }
+}
+
+/// What a project's Issue tracking says about its hand-offs (#1698): quiet,
+/// a line, never a modal.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadStatus {
+    /// Its tracker is Epiku and its switch is on.
+    pub receiving: bool,
+    /// When the last read answered.
+    pub read_at: Option<String>,
+    /// Why the last read failed; `None` after a good one.
+    pub error: Option<String>,
+    /// When the reader tries again after that failure.
+    pub retry_at: Option<String>,
+    /// How many hand-offs from its Epiku project were kept out.
+    pub refused: usize,
+    /// Why the latest one was ([`Refusal::sentence`]).
+    pub refused_why: Option<String>,
+}
+
+/// The status line of `project_id`'s hand-offs.
+pub fn status_for(db: &Db, settings: &ReaderSettings, project_id: &str) -> AppResult<ReadStatus> {
+    let projects = db.list_project_trackers()?;
+    let Some(source) = projects.iter().find(|p| p.id == project_id).and_then(|p| route_of(p, settings)) else {
+        return Ok(ReadStatus::default());
+    };
+    let (refused, last) = db.epiku_refusals(&source.base_url, &source.project)?;
+    let read = STATUS.lock().get(&source).cloned().unwrap_or_default();
+    Ok(ReadStatus {
+        receiving: true,
+        read_at: read.read_at,
+        error: read.error,
+        retry_at: read.retry_at,
+        refused,
+        refused_why: last.as_deref().and_then(Refusal::from_code).map(|r| r.sentence().to_string()),
+    })
+}
+
+/// Read `source` once with the token kept for its base URL in `store`, and
+/// keep what it answered ([`ingest`]).
+pub async fn read_into(
+    db: &Arc<Mutex<Db>>,
+    store: &dyn SecretStore,
+    source: &Source,
+) -> AppResult<Ingested> {
+    let cfg = EpikuConfig { base_url: source.base_url.clone(), project: source.project.clone() };
+    let client: EpikuClient = epiku::client_from(&cfg, store)?;
+    let items = client.list_handoffs().await?;
+    let received_at = Utc::now().to_rfc3339();
+    let db = Arc::clone(db);
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || ingest(&db.lock(), &source, &items, &received_at))
+        .await
+        .map_err(|e| AppError::Other(format!("hand-off read stopped: {e}")))?
+}
+
+/// What Open made: the workspace whose Talk holds the brief, unsent.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedHandoff {
+    pub workspace_id: String,
+    pub project_id: String,
+    pub project_path: String,
+    /// The brief's stamp on the workspace.
+    pub handoff_at: String,
+}
+
+/// Hand-offs being opened now: a double click opens one workspace.
+static OPENING: LazyLock<Mutex<HashSet<HandoffKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct Opening(HandoffKey);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.lock().remove(&self.0);
+    }
+}
+
+/// Open a waiting hand-off in `project_id`, one of the projects that
+/// receive from its Epiku project: the workspace is created the way
+/// `create_workspace` with a brief does (`handoff::create_briefed_workspace`):
+/// its branch from the title, its mission from the intent, the story linked
+/// when it names one, and the brief stored on the workspace, unsent, for
+/// Talk. The hand-off is then `opened` and its brief leaves the Epiku
+/// record. Nothing is sent, started or approved, and nothing is written to
+/// Epiku. Returns what was opened and the workspace (for its hooks).
+pub fn open(
+    db: &Mutex<Db>,
+    settings: &ReaderSettings,
+    key: &HandoffKey,
+    project_id: &str,
+) -> AppResult<(OpenedHandoff, crate::db::WorkspaceRow)> {
+    if !OPENING.lock().insert(key.clone()) {
+        return Err(AppError::Other("This hand-off is being opened already.".into()));
+    }
+    let _opening = Opening(key.clone());
+    let stored = db
+        .lock()
+        .get_epiku_handoff(key)?
+        .filter(|h| h.state == "waiting")
+        .ok_or_else(|| AppError::Other("This hand-off isn't waiting any more.".into()))?;
+    let projects = db.lock().list_project_trackers()?;
+    let project = routes(&projects, settings)
+        .remove(&key.source())
+        .and_then(|ps| ps.into_iter().find(|p| p.project_id == project_id))
+        .ok_or_else(|| {
+            AppError::Other(
+                "That project doesn't receive this hand-off. Open it in a project that reads its Epiku project with hand-offs on."
+                    .into(),
+            )
+        })?;
+    let project_path = crate::commands::expand_tilde(&project.project_path);
+    let (ws, handoff_at) = crate::handoff::create_briefed_workspace(
+        db,
+        &crate::handoff::BriefedWorkspace {
+            project_id: &project.project_id,
+            project_path: &project_path,
+            task: &stored.title,
+            intent: &stored.intent,
+            brief: &stored.brief,
+            linked_issue_key: stored.story.as_deref(),
+        },
+    )?;
+    db.lock().mark_epiku_handoff_opened(key, &ws.id, &handoff_at)?;
+    Ok((
+        OpenedHandoff {
+            workspace_id: ws.id.clone(),
+            project_id: project.project_id,
+            project_path,
+            handoff_at,
+        },
+        ws,
+    ))
+}
+
+static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// Wake the reader: the window got focus (`focus`), or a project's switch
+/// or tracker changed.
+pub fn poke(focus: bool) {
+    if focus {
+        FOCUSED.store(true, Ordering::SeqCst);
+    }
+    WAKE.notify_one();
+}
+
+/// Read hand-offs from Epiku while the app runs (see the module docs). A
+/// hand-off kept nudges the watcher, which lists and announces it.
+pub fn spawn_reader(db: Arc<Mutex<Db>>, nudge: crate::handoff::Nudge) {
+    tauri::async_runtime::spawn(async move {
+        let mut schedule = Schedule::default();
+        loop {
+            let focus = FOCUSED.swap(false, Ordering::SeqCst);
+            let d = Arc::clone(&db);
+            let routed = tauri::async_runtime::spawn_blocking(move || {
+                let settings = ReaderSettings::load();
+                d.lock().list_project_trackers().map(|p| routes(&p, &settings))
+            })
+            .await;
+            let sources: Vec<Source> = match routed {
+                Ok(Ok(r)) => r.into_keys().collect(),
+                _ => Vec::new(),
+            };
+            for source in schedule.due(&sources, Instant::now(), focus) {
+                let store = epiku::token_store();
+                let result = read_into(&db, &*store, &source).await;
+                let now = Instant::now();
+                schedule.record(&source, result.is_ok(), now);
+                match result {
+                    Ok(kept) => {
+                        if !kept.added.is_empty() {
+                            nudge.nudge();
+                        }
+                        set_status(&source, Ok(()), None);
+                    }
+                    Err(e) => {
+                        // Quiet: a line in the project's Issue tracking, no
+                        // modal, and the next read waits longer.
+                        tracing::debug!(error = %e, "epiku hand-offs: read failed");
+                        set_status(&source, Err(plain(&e)), schedule.retry_in(&source, now));
+                    }
+                }
+            }
+            let wait = schedule.wait(Instant::now());
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = WAKE.notified() => {}
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::issue_tracker::epiku::tests::serve;
+
+    const HANDOFFS: &str = include_str!("../tests/fixtures/epiku/handoffs.json");
+    const BASE: &str = "https://epiku.example.com";
+    const FIRST: &str = "ho-0123456789abcdef0123456789abcdef";
+    const SECOND: &str = "ho-fedcba9876543210fedcba9876543210";
+
+    fn settings() -> ReaderSettings {
+        ReaderSettings {
+            epiku: Some(EpikuConfig { base_url: format!("{BASE}/"), project: "sample-project".into() }),
+            jira_configured: true,
+        }
+    }
+
+    fn source() -> Source {
+        Source { base_url: BASE.into(), project: "sample-project".into() }
+    }
+
+    fn key(id: &str) -> HandoffKey {
+        HandoffKey { base_url: BASE.into(), epiku_project: "sample-project".into(), handoff_id: id.into() }
+    }
+
+    /// The recorded fixture, as the adapter reads it.
+    fn recorded() -> Vec<RemoteHandoff> {
+        let v: serde_json::Value = serde_json::from_str(HANDOFFS).unwrap();
+        v["handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                let t = |k: &str| h[k].as_str().map(str::to_string);
+                RemoteHandoff {
+                    id: t("id"),
+                    target: t("target"),
+                    story: t("story"),
+                    title: t("title"),
+                    brief: t("brief"),
+                    intent: t("intent"),
+                    state: t("state"),
+                    client: t("client"),
+                    agent: t("agent"),
+                    created_at: t("created_at"),
+                    expires_at: t("expires_at"),
+                }
+            })
+            .collect()
+    }
+
+    fn remote(id: &str, title: &str, brief: &str) -> RemoteHandoff {
+        RemoteHandoff {
+            id: Some(id.into()),
+            target: Some("octopush".into()),
+            title: Some(title.into()),
+            brief: Some(brief.into()),
+            intent: Some("build".into()),
+            state: Some("queued".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A store with one project that reads Epiku with hand-offs on (`p1`).
+    fn db_receiving() -> (tempfile::NamedTempFile, Db) {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p1", "sample-app", "/tmp/sample-app").unwrap();
+        db.update_project_issue_tracker("p1", Some("epiku"), None).unwrap();
+        db.set_project_epiku_handoffs("p1", true).unwrap();
+        (tmp, db)
+    }
+
+    fn waiting_ids(db: &Db) -> Vec<String> {
+        waiting(db, &settings()).unwrap().into_iter().map(|w| w.key.handoff_id).collect()
+    }
+
+    fn project(id: &str, choice: Option<&str>, epiku_project: Option<&str>, on: bool) -> ProjectTracker {
+        ProjectTracker {
+            id: id.into(),
+            name: format!("name-{id}"),
+            path: format!("/tmp/{id}"),
+            choice: choice.map(str::to_string),
+            epiku_project: epiku_project.map(str::to_string),
+            receive_handoffs: on,
+        }
+    }
+
+    /// The release before #1698 had neither the switch nor the table:
+    /// opening such a database adds them, every project reads as off, and
+    /// nothing waits.
+    #[test]
+    fn an_old_database_gains_the_switch_and_the_table_and_receives_nothing() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let db = Db::open(tmp.path()).unwrap();
+            db.insert_project("p1", "sample-app", "/tmp/sample-app").unwrap();
+            db.update_project_issue_tracker("p1", Some("epiku"), Some("sample-project")).unwrap();
+            db.conn_ref()
+                .execute_batch(
+                    "DROP INDEX idx_epiku_handoffs_waiting;
+                     DROP INDEX idx_epiku_handoffs_opened;
+                     DROP TABLE epiku_handoffs;
+                     ALTER TABLE projects DROP COLUMN epiku_handoffs;",
+                )
+                .unwrap();
+        }
+        let db = Db::open(tmp.path()).unwrap();
+        let notnull: i64 = db
+            .conn_ref()
+            .query_row("SELECT \"notnull\" FROM pragma_table_info('projects') WHERE name = 'epiku_handoffs'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notnull, 0, "the switch is nullable: an old row reads as off");
+        assert!(!db.project_epiku_handoffs("p1").unwrap());
+        assert_eq!(db.project_issue_tracker("p1").unwrap(), (Some("epiku".into()), Some("sample-project".into())));
+        let trackers = db.list_project_trackers().unwrap();
+        assert_eq!(trackers, vec![project_named("p1", "sample-app", Some("epiku"), Some("sample-project"), false)]);
+        assert!(routes(&trackers, &settings()).is_empty());
+        assert!(db.list_waiting_epiku_handoffs().unwrap().is_empty());
+        assert_eq!(db.list_handoffs().unwrap().epiku, vec![]);
+        // Opening it again changes nothing; the table takes hand-offs.
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        db.set_project_epiku_handoffs("p1", true).unwrap();
+        let src = Source { base_url: BASE.into(), project: "sample-project".into() };
+        assert_eq!(ingest(&db, &src, &recorded(), "2026-12-15T10:00:00Z").unwrap().added.len(), 2);
+    }
+
+    fn project_named(id: &str, name: &str, choice: Option<&str>, epiku_project: Option<&str>, on: bool) -> ProjectTracker {
+        ProjectTracker { name: name.into(), path: "/tmp/sample-app".into(), ..project(id, choice, epiku_project, on) }
+    }
+
+    /// Only a project whose tracker is Epiku and whose switch is on is read
+    /// (switch gating). Two projects on one Epiku project are one source.
+    #[test]
+    fn only_a_project_that_reads_epiku_with_the_switch_on_is_read() {
+        let s = settings();
+        assert_eq!(route_of(&project("a", Some("epiku"), None, true), &s), Some(source()));
+        assert_eq!(route_of(&project("a", Some("epiku"), None, false), &s), None, "the switch is off");
+        assert_eq!(route_of(&project("a", Some("jira"), None, true), &s), None, "Jira is its tracker");
+        assert_eq!(route_of(&project("a", None, None, true), &s), None, "the default tracker is Jira");
+        assert_eq!(route_of(&project("a", Some("none"), None, true), &s), None);
+        assert_eq!(route_of(&project("a", Some("epiku"), None, true), &ReaderSettings::none()), None, "no connection");
+        assert_eq!(
+            route_of(&project("a", Some("epiku"), Some("other-project"), true), &s),
+            Some(Source { base_url: BASE.into(), project: "other-project".into() })
+        );
+        let insecure = ReaderSettings {
+            epiku: Some(EpikuConfig { base_url: "http://epiku.example.com".into(), project: "sample-project".into() }),
+            jira_configured: false,
+        };
+        assert_eq!(route_of(&project("a", Some("epiku"), None, true), &insecure), None, "never over plain http");
+
+        let all = routes(
+            &[
+                project("a", Some("epiku"), None, true),
+                project("b", Some("epiku"), Some("sample-project"), true),
+                project("c", Some("epiku"), None, false),
+                project("d", Some("jira"), None, true),
+            ],
+            &s,
+        );
+        assert_eq!(all.len(), 1);
+        let ids: Vec<&str> = all[&source()].iter().map(|p| p.project_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    /// A hand-off id lands once, ever: read again, it is ignored, and so it
+    /// is after it was dismissed, opened or kept out.
+    #[test]
+    fn a_handoff_id_lands_once_ever() {
+        let (_tmp, db) = db_receiving();
+        let src = source();
+        let first = ingest(&db, &src, &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(first.added, vec![key(FIRST), key(SECOND)]);
+        assert_eq!(waiting_ids(&db), [FIRST, SECOND]);
+        // The next read answers the same list: nothing new.
+        assert_eq!(ingest(&db, &src, &recorded(), "2026-12-15T10:01:00Z").unwrap(), Ingested::default());
+        assert_eq!(waiting_ids(&db), [FIRST, SECOND]);
+
+        // Dismissed, it leaves this Mac: its text is gone, its key stays,
+        // and Epiku listing it again brings nothing back.
+        assert!(db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
+        assert!(!db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
+        let gone = db.get_epiku_handoff(&key(FIRST)).unwrap().unwrap();
+        assert_eq!((gone.state.as_str(), gone.title.as_str(), gone.brief.as_str()), ("dismissed", "", ""));
+        assert_eq!((gone.client, gone.agent, gone.story), (None, None, None));
+        assert_eq!(ingest(&db, &src, &recorded(), "2026-12-15T10:02:00Z").unwrap(), Ingested::default());
+        assert_eq!(waiting_ids(&db), [SECOND]);
+
+        // A replay of the same id with other text is the same hand-off.
+        let replay = remote(SECOND, "Another title", "Another brief");
+        assert_eq!(ingest(&db, &src, &[replay], "2026-12-15T10:03:00Z").unwrap(), Ingested::default());
+        assert_eq!(db.get_epiku_handoff(&key(SECOND)).unwrap().unwrap().title, "Add a sample settings page");
+
+        // The same id from another Epiku project, or another connection, is
+        // another hand-off.
+        let other = Source { base_url: BASE.into(), project: "other-project".into() };
+        assert_eq!(ingest(&db, &other, &recorded(), "2026-12-15T10:04:00Z").unwrap().added.len(), 2);
+    }
+
+    /// The brief meets `clean_brief`'s rules: one that Talk would run as a
+    /// shell command is kept out, with its key only, and said in a quiet
+    /// line; so is one with a hidden character, or over the cap.
+    #[test]
+    fn a_shell_like_brief_is_kept_out_with_its_key_only() {
+        let (_tmp, db) = db_receiving();
+        let src = source();
+        let items = [
+            remote("ho-shell", "Clean the build", "$ rm -rf build"),
+            remote("ho-run", "Deploy", "  /run make deploy"),
+            remote("ho-hidden", "Sample", "abc\u{202E}fed"),
+            remote("ho-big", "Sample", &"x".repeat(crate::handoff::BRIEF_MAX_BYTES + 1)),
+            remote("ho-blank", "   ", "A brief"),
+            remote("ho-ok", "Sample", "\\$ 5 is the price; $PATH is fine too"),
+        ];
+        let kept = ingest(&db, &src, &items, "2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(kept.added, vec![key("ho-ok")]);
+        assert_eq!(kept.refused, 5);
+        assert_eq!(waiting_ids(&db), ["ho-ok"]);
+        for (id, code) in [("ho-shell", "shell"), ("ho-run", "shell"), ("ho-hidden", "hidden"), ("ho-big", "too_long"), ("ho-blank", "blank")] {
+            let row = db.get_epiku_handoff(&key(id)).unwrap().unwrap();
+            assert_eq!((row.state.as_str(), row.title.as_str(), row.brief.as_str()), ("refused", "", ""), "{id}");
+            let stored: Option<String> = db
+                .conn_ref()
+                .query_row("SELECT refused FROM epiku_handoffs WHERE handoff_id = ?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some(code), "{id}");
+        }
+        // Read again: kept out once, never re-checked or counted twice.
+        assert_eq!(ingest(&db, &src, &items, "2026-12-15T10:01:00Z").unwrap(), Ingested::default());
+        assert_eq!(db.epiku_refusals(BASE, "sample-project").unwrap().0, 5);
+
+        let status = status_for(&db, &settings(), "p1").unwrap();
+        assert!(status.receiving);
+        assert_eq!(status.refused, 5);
+        assert!(status.refused_why.is_some());
+        assert_eq!(check_brief("$ rm -rf build"), Err(Refusal::Shell));
+        assert_eq!(Refusal::Shell.sentence(), "its brief would run as a shell command in Talk");
+    }
+
+    #[test]
+    fn titles_labels_and_stories_are_cleaned_and_capped() {
+        assert_eq!(check_title("  Fix the\nheader\tlayout "), Ok("Fix the header layout".into()));
+        assert_eq!(check_title(""), Err(Refusal::Blank));
+        assert_eq!(check_title("a\u{200B}b"), Err(Refusal::Hidden));
+        let long = check_title(&"word ".repeat(100)).unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= TITLE_MAX_CHARS + 1, "{long}");
+
+        assert_eq!(check_label(Some(" Sample assistant ")), Some("Sample assistant".into()));
+        assert_eq!(check_label(Some("   ")), None);
+        assert_eq!(check_label(Some("evil\u{202E}label")), None, "a bad label is dropped, not shown");
+        assert_eq!(check_label(None), None);
+        assert!(check_label(Some(&"x".repeat(200))).unwrap().chars().count() <= LABEL_MAX_CHARS + 1);
+
+        assert_eq!(check_story(Some(" ST-1.1 ")), Some("ST-1.1".into()));
+        assert_eq!(check_story(Some("ST 1")), None);
+        assert_eq!(check_story(Some("")), None);
+        assert_eq!(check_story(Some(&"S".repeat(STORY_MAX_CHARS + 1))), None);
+
+        assert!(valid_handoff_id(FIRST));
+        for bad in ["", "ho/x", "ho:x", "ho x", &"a".repeat(ID_MAX_CHARS + 1)] {
+            assert!(!valid_handoff_id(bad), "{bad}");
+        }
+    }
+
+    /// Only queued hand-offs for Octopush are kept; a bad id or a missing
+    /// field is skipped or kept out, never trusted.
+    #[test]
+    fn only_queued_handoffs_for_octopush_with_an_id_are_kept() {
+        let (_tmp, db) = db_receiving();
+        let mut withdrawn = remote("ho-withdrawn", "Sample", "Brief");
+        withdrawn.state = Some("withdrawn".into());
+        let mut elsewhere = remote("ho-elsewhere", "Sample", "Brief");
+        elsewhere.target = Some("another-app".into());
+        let no_id = RemoteHandoff { id: None, ..remote("x", "Sample", "Brief") };
+        let bad_id = remote("ho/sub/path", "Sample", "Brief");
+        let mut fix = remote("ho-fix", "Sample", "Brief");
+        fix.intent = Some("fix".into());
+        let mut odd = remote("ho-odd", "Sample", "Brief");
+        odd.intent = Some("deploy-to-prod".into());
+        let kept = ingest(&db, &source(), &[withdrawn, elsewhere, no_id, bad_id, fix, odd], "2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(kept.added, vec![key("ho-fix"), key("ho-odd")]);
+        let listed = waiting(&db, &settings()).unwrap();
+        assert_eq!(listed[0].intent, "fix");
+        assert_eq!(listed[1].intent, "build", "a hand-off can't choose a posture: anything else builds");
+    }
+
+    #[test]
+    fn at_most_max_waiting_wait_and_one_read_takes_at_most_max_per_read() {
+        let (_tmp, db) = db_receiving();
+        let many: Vec<RemoteHandoff> = (0..MAX_PER_READ + 5).map(|i| remote(&format!("ho-{i}"), "Sample", "Brief")).collect();
+        assert_eq!(ingest(&db, &source(), &many, "2026-12-15T10:00:00Z").unwrap().added.len(), MAX_PER_READ);
+        let more: Vec<RemoteHandoff> = (0..MAX_PER_READ).map(|i| remote(&format!("ho-more-{i}"), "Sample", "Brief")).collect();
+        let next: Vec<RemoteHandoff> = (0..MAX_PER_READ).map(|i| remote(&format!("ho-next-{i}"), "Sample", "Brief")).collect();
+        ingest(&db, &source(), &more, "2026-12-15T10:01:00Z").unwrap();
+        assert_eq!(db.count_waiting_epiku_handoffs(BASE, "sample-project").unwrap(), MAX_WAITING);
+        // Full: the rest stay in Epiku (not kept, so a later read can).
+        assert!(ingest(&db, &source(), &next, "2026-12-15T10:02:00Z").unwrap().added.is_empty());
+        db.dismiss_epiku_handoff(&key("ho-0")).unwrap();
+        assert_eq!(ingest(&db, &source(), &next, "2026-12-15T10:03:00Z").unwrap().added, vec![key("ho-next-0")]);
+    }
+
+    #[test]
+    fn backoff_doubles_to_five_minutes_and_focus_reads_at_once() {
+        assert_eq!(delay_after(0), READ_EVERY);
+        assert_eq!(delay_after(1), Duration::from_secs(120));
+        assert_eq!(delay_after(2), Duration::from_secs(240));
+        assert_eq!(delay_after(3), BACKOFF_MAX);
+        assert_eq!(delay_after(u32::MAX), BACKOFF_MAX);
+
+        let t0 = Instant::now();
+        let src = source();
+        let sources = [src.clone()];
+        let mut s = Schedule::default();
+        assert_eq!(s.due(&sources, t0, false), sources, "a new source is read at once");
+        s.record(&src, true, t0);
+        assert!(s.due(&sources, t0 + Duration::from_secs(59), false).is_empty());
+        assert_eq!(s.due(&sources, t0 + READ_EVERY, false), sources);
+        assert_eq!(s.wait(t0), READ_EVERY);
+        assert_eq!(s.retry_in(&src, t0), None);
+
+        // Two failures: the next read waits four minutes, then five.
+        let t1 = t0 + READ_EVERY;
+        s.record(&src, false, t1);
+        s.record(&src, false, t1);
+        assert_eq!(s.retry_in(&src, t1), Some(Duration::from_secs(240)));
+        assert!(s.due(&sources, t1 + Duration::from_secs(239), false).is_empty());
+        s.record(&src, false, t1);
+        assert_eq!(s.retry_in(&src, t1), Some(BACKOFF_MAX));
+        // Focus reads at once, even while backing off, but not twice within the gap.
+        assert!(s.due(&sources, t1 + Duration::from_secs(5), true).is_empty(), "read 5 s ago");
+        assert_eq!(s.due(&sources, t1 + FOCUS_GAP, true), sources);
+        // A good read resets the wait.
+        s.record(&src, true, t1);
+        assert_eq!(s.retry_in(&src, t1), None);
+        // A source no longer routed is forgotten.
+        assert!(s.due(&[], t1, true).is_empty());
+        assert!(s.slots.is_empty());
+    }
+
+    /// The reader end to end against a recorded Epiku: the token is the one
+    /// kept for the base URL, the request carries it and the project id and
+    /// is a `GET`; what it answers waits; a second read adds nothing.
+    #[tokio::test]
+    async fn the_reader_reads_through_the_adapter_and_keeps_each_once() {
+        let target = "/api/handoffs?proyecto=sample-project";
+        let (base, seen) = serve(vec![(target, 200, HANDOFFS)]).await;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let store = crate::mcp::secrets::MemoryStore::with(&[(base.as_str(), "epk_sample")]);
+        let src = Source { base_url: base.clone(), project: "sample-project".into() };
+
+        let kept = read_into(&db, &store, &src).await.unwrap();
+        assert_eq!(kept.added.len(), 2);
+        assert_eq!(read_into(&db, &store, &src).await.unwrap(), Ingested::default());
+        assert_eq!(store.reads.lock().as_slice(), [base.as_str(), base.as_str()], "the token kept for this base URL only");
+        let heads = seen.lock().clone();
+        assert_eq!(heads.len(), 2);
+        for head in heads {
+            assert!(head.starts_with(&format!("GET {target} HTTP/1.1")), "{head}");
+            assert!(head.contains("authorization: Bearer epk_sample") || head.contains("Authorization: Bearer epk_sample"), "{head}");
+        }
+
+        // No token for this URL: nothing is sent.
+        let empty = crate::mcp::secrets::MemoryStore::default();
+        assert!(read_into(&db, &empty, &src).await.is_err());
+        assert_eq!(seen.lock().len(), 2);
+    }
+
+    /// The list Mission Control shows: each waiting hand-off with the
+    /// projects it can be opened in; two projects on one Epiku project are
+    /// both offered; one no project receives any more is out of sight.
+    #[test]
+    fn waiting_offers_every_project_that_receives_it() {
+        let (_tmp, db) = db_receiving();
+        ingest(&db, &source(), &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        let listed = waiting(&db, &settings()).unwrap();
+        assert_eq!(listed.len(), 2);
+        let first = &listed[0];
+        assert_eq!(first.title, "Fix the sample header layout");
+        assert_eq!(first.preview, "The sample header wraps on narrow windows.");
+        assert_eq!((first.story.as_deref(), first.by.as_deref(), first.intent.as_str()), (Some("ST-1.1"), Some("Sample assistant"), "fix"));
+        assert_eq!(first.projects.iter().map(|p| p.project_id.as_str()).collect::<Vec<_>>(), ["p1"]);
+        assert_eq!(listed[1].by, None);
+        let json = serde_json::to_value(first).unwrap();
+        assert_eq!(json["baseUrl"], BASE);
+        assert_eq!(json["epikuProject"], "sample-project");
+        assert_eq!(json["handoffId"], FIRST);
+        assert!(json.get("brief").is_none(), "the list carries the first line, not the brief");
+
+        db.insert_project("p2", "sample-api", "/tmp/sample-api").unwrap();
+        db.update_project_issue_tracker("p2", Some("epiku"), Some("sample-project")).unwrap();
+        db.set_project_epiku_handoffs("p2", true).unwrap();
+        let both = waiting(&db, &settings()).unwrap();
+        assert_eq!(both[0].projects.iter().map(|p| p.project_id.as_str()).collect::<Vec<_>>(), ["p1", "p2"]);
+
+        db.set_project_epiku_handoffs("p1", false).unwrap();
+        db.set_project_epiku_handoffs("p2", false).unwrap();
+        assert!(waiting(&db, &settings()).unwrap().is_empty(), "no project receives it now");
+        assert_eq!(db.list_waiting_epiku_handoffs().unwrap().len(), 2, "still kept");
+        assert!(!status_for(&db, &settings(), "p1").unwrap().receiving);
+    }
+
+    /// The watcher lists what the reader kept once nudged (the app's own
+    /// writes don't move `data_version`) and announces it once.
+    #[test]
+    fn a_kept_handoff_is_announced_once_the_watcher_is_nudged() {
+        let (_tmp, db) = db_receiving();
+        let nudge = crate::handoff::Nudge::default();
+        let mut watcher = crate::handoff::Watcher::new(nudge.clone(), settings);
+        assert_eq!(watcher.tick(&db).unwrap(), None, "the baseline");
+        ingest(&db, &source(), &recorded()[..1], "2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(watcher.tick(&db).unwrap(), None, "not nudged, not listed");
+        nudge.nudge();
+        let changed = watcher.tick(&db).unwrap().expect("listed once nudged");
+        assert_eq!(changed.added, vec![key(FIRST).notification_key()]);
+        assert_eq!(changed.handoffs.epiku.len(), 1);
+        nudge.nudge();
+        assert_eq!(watcher.tick(&db).unwrap(), None, "nothing new");
+    }
+
+    /// Open creates the workspace the way `create_workspace` with a brief
+    /// does: branch from the title, the mission from the intent, the story
+    /// linked, the brief stored unsent with an Epiku provenance. The
+    /// hand-off is opened once.
+    #[test]
+    fn opening_creates_the_workspace_with_the_brief_unsent_and_the_story_linked() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let path = repo.path().to_str().unwrap().to_string();
+        crate::git_ops::init_repo(repo.path()).unwrap();
+        crate::git_ops::ensure_initial_commit(repo.path()).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Mutex::new(Db::open(tmp.path()).unwrap());
+        {
+            let d = db.lock();
+            d.insert_project("p1", "sample-app", &path).unwrap();
+            d.update_project_issue_tracker("p1", Some("epiku"), None).unwrap();
+            d.set_project_epiku_handoffs("p1", true).unwrap();
+            d.insert_project("p2", "sample-other", "/tmp/sample-other").unwrap();
+            ingest(&d, &source(), &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        }
+
+        let err = open(&db, &settings(), &key(FIRST), "p2").unwrap_err().to_string();
+        assert!(err.contains("doesn't receive this hand-off"), "{err}");
+
+        let (opened, ws) = open(&db, &settings(), &key(FIRST), "p1").unwrap();
+        assert_eq!(opened.project_id, "p1");
+        assert_eq!(ws.branch, "fix-sample-header-layout");
+        assert_eq!(ws.name, ws.branch);
+        assert_eq!(ws.task, "Fix the sample header layout");
+        let d = db.lock();
+        let stored = d.get_workspace(&opened.workspace_id).unwrap().unwrap();
+        assert_eq!(stored.linked_issue_key.as_deref(), Some("ST-1.1"));
+        let mission = d.mission_for_workspace(&opened.workspace_id).unwrap().unwrap();
+        assert_eq!((mission.intent.as_str(), mission.git_isolation.as_str()), ("fix", "worktree"));
+        assert_eq!(mission.linked_issue_key.as_deref(), Some("ST-1.1"));
+        let (brief, at) = d.workspace_handoff(&opened.workspace_id).unwrap().unwrap();
+        assert_eq!(brief, "The sample header wraps on narrow windows.\nKeep the title on one line and add a test.");
+        assert_eq!(at, opened.handoff_at);
+        assert_eq!(
+            d.workspace_handoff_via(&opened.workspace_id, &at).unwrap(),
+            Some(crate::handoff::HandoffVia::epiku(Some("Sample assistant".into())))
+        );
+        // It waits as a brief in Talk now, with where it came from, and no
+        // longer as a hand-off from Epiku; its brief left the Epiku record.
+        let all = crate::handoff::list_all(&d, &settings()).unwrap();
+        assert_eq!(all.epiku.iter().map(|e| e.key.handoff_id.as_str()).collect::<Vec<_>>(), [SECOND]);
+        assert_eq!(all.workspaces.len(), 1);
+        assert_eq!(all.workspaces[0].via.as_ref().map(|v| v.source.as_str()), Some("epiku"));
+        let row = d.get_epiku_handoff(&key(FIRST)).unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.brief.as_str()), ("opened", ""));
+        // Nothing was run or sent: no run, no chat message.
+        let runs: i64 = d.conn_ref().query_row("SELECT count(*) FROM runs", [], |r| r.get(0)).unwrap();
+        assert_eq!(runs, 0);
+        drop(d);
+
+        let again = open(&db, &settings(), &key(FIRST), "p1").unwrap_err().to_string();
+        assert!(again.contains("isn't waiting any more"), "{again}");
+
+        // No story, a build: the second one, on a branch of its own.
+        let (second, ws2) = open(&db, &settings(), &key(SECOND), "p1").unwrap();
+        assert_eq!(ws2.branch, "add-sample-settings-page");
+        assert_eq!(db.lock().get_workspace(&second.workspace_id).unwrap().unwrap().linked_issue_key, None);
+        // The provenance of a brief that didn't come through Epiku is none.
+        assert_eq!(db.lock().workspace_handoff_via(&second.workspace_id, "another-stamp").unwrap(), None);
+    }
+}

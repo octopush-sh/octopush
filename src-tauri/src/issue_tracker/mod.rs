@@ -106,6 +106,18 @@ pub fn resolve_tracker(choice: Option<&str>, jira_configured: bool, epiku_config
     }
 }
 
+/// Whether Jira and Epiku each have a saved connection, from settings.json.
+/// Epiku's token is looked up only when its client is built (a Keychain
+/// read).
+pub fn configured(settings: &crate::settings::AppSettings) -> (bool, bool) {
+    let jira = settings.issue_tracker.as_ref().is_some_and(|j| j.is_complete());
+    let epiku = settings
+        .epiku
+        .as_ref()
+        .is_some_and(|e| !e.base_url.trim().is_empty() && !e.project.trim().is_empty());
+    (jira, epiku)
+}
+
 /// A project's choice as stored: empty means the default, any other value
 /// must be one of [`TRACKER_CHOICES`]; the Epiku project override must be a
 /// valid Epiku project id, empty meaning the one in Settings.

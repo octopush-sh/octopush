@@ -1,10 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { JiraProjectKeyModal } from "./JiraProjectKeyModal";
+import type { EpikuHandoffStatus } from "../lib/ipc";
 
+const ipcMock = vi.hoisted(() => ({ getEpikuHandoffStatus: vi.fn() }));
 vi.mock("../lib/ipc", () => ({
-  ipc: {},
+  ipc: ipcMock,
 }));
+
+const { JiraProjectKeyModal, RECEIVE_HANDOFFS_HELP, handoffStatusLine } = await import("./JiraProjectKeyModal");
 
 describe("JiraProjectKeyModal", () => {
   it("renders with initial value pre-filled in the input", () => {
@@ -52,7 +55,7 @@ describe("JiraProjectKeyModal", () => {
 
   it("offers Jira, Epiku and None, and saves the Epiku project", () => {
     const onSave = vi.fn();
-    const tracker = { choice: null, epikuProject: null, epikuDefault: "sample-project", epikuConnected: true };
+    const tracker = { choice: null, epikuProject: null, receiveHandoffs: false, epikuDefault: "sample-project", epikuConnected: true };
     render(<JiraProjectKeyModal initialValue="" projectName="P" tracker={tracker} onSave={onSave} onClose={vi.fn()} />);
     expect(screen.getByRole("radio", { name: "Jira" })).toHaveAttribute("aria-checked", "true");
     fireEvent.click(screen.getByRole("radio", { name: "Epiku" }));
@@ -60,18 +63,64 @@ describe("JiraProjectKeyModal", () => {
     expect(field).toHaveAttribute("placeholder", "sample-project");
     fireEvent.change(field, { target: { value: " other-project " } });
     fireEvent.click(screen.getByRole("button", { name: /save/i }));
-    expect(onSave).toHaveBeenCalledWith(null, { choice: "epiku", epikuProject: "other-project" });
+    expect(onSave).toHaveBeenCalledWith(null, { choice: "epiku", epikuProject: "other-project", receiveHandoffs: false });
   });
 
   it("leaves an untouched default unset, and None stores none", () => {
     const onSave = vi.fn();
-    const tracker = { choice: null, epikuProject: null, epikuDefault: null, epikuConnected: false };
+    const tracker = { choice: null, epikuProject: null, receiveHandoffs: false, epikuDefault: null, epikuConnected: false };
     render(<JiraProjectKeyModal initialValue="OCT" projectName="P" tracker={tracker} onSave={onSave} onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: /save/i }));
-    expect(onSave).toHaveBeenLastCalledWith("OCT", { choice: null, epikuProject: null });
+    expect(onSave).toHaveBeenLastCalledWith("OCT", { choice: null, epikuProject: null, receiveHandoffs: false });
     fireEvent.click(screen.getByRole("radio", { name: "None" }));
     expect(screen.getByText("This project shows no tickets and no backlog.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /save/i }));
-    expect(onSave).toHaveBeenLastCalledWith("OCT", { choice: "none", epikuProject: null });
+    expect(onSave).toHaveBeenLastCalledWith("OCT", { choice: "none", epikuProject: null, receiveHandoffs: false });
+  });
+
+  // #1698: a project that reads Epiku can receive hand-offs; off by default.
+  it("offers Receive hand-offs from Epiku under Epiku, off by default, with what it does", async () => {
+    ipcMock.getEpikuHandoffStatus.mockResolvedValue({
+      receiving: true, readAt: null, error: "Epiku rejected the token.", retryAt: null, refused: 1,
+      refusedWhy: "its brief would run as a shell command in Talk",
+    } satisfies EpikuHandoffStatus);
+    const onSave = vi.fn();
+    const tracker = { choice: "epiku" as const, epikuProject: null, receiveHandoffs: false, epikuDefault: "sample-project", epikuConnected: true };
+    render(<JiraProjectKeyModal initialValue="" projectName="P" projectId="p1" tracker={tracker} onSave={onSave} onClose={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Receive hand-offs from Epiku" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText(RECEIVE_HANDOFFS_HELP)).toBeInTheDocument();
+    expect(RECEIVE_HANDOFFS_HELP).toBe(
+      "Octopush asks Epiku for hand-offs addressed to you, sending only your token and the project id, and nothing is started for you.",
+    );
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    // The quiet line: a failed read and a refusal, no modal.
+    expect(await screen.findByText(/Couldn't read hand-offs: Epiku rejected the token\./)).toBeInTheDocument();
+    expect(ipcMock.getEpikuHandoffStatus).toHaveBeenCalledWith("p1");
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSave).toHaveBeenCalledWith(null, { choice: "epiku", epikuProject: null, receiveHandoffs: true });
+  });
+
+  it("offers no switch while Epiku isn't connected, or under Jira, and keeps the saved value there", () => {
+    const onSave = vi.fn();
+    const tracker = { choice: "jira" as const, epikuProject: null, receiveHandoffs: true, epikuDefault: null, epikuConnected: true };
+    render(<JiraProjectKeyModal initialValue="" projectName="P" tracker={tracker} onSave={onSave} onClose={vi.fn()} />);
+    expect(screen.queryByRole("switch")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSave).toHaveBeenCalledWith(null, { choice: "jira", epikuProject: null, receiveHandoffs: true });
+  });
+
+  it("says when hand-offs were read and how many were kept out", () => {
+    expect(handoffStatusLine(null)).toBeNull();
+    expect(handoffStatusLine({ receiving: false, readAt: null, error: null, retryAt: null, refused: 0, refusedWhy: null })).toBeNull();
+    const fresh = handoffStatusLine({ receiving: true, readAt: null, error: null, retryAt: null, refused: 0, refusedWhy: null });
+    expect(fresh).toEqual({ text: "Hand-offs are read once a minute while Octopush is open.", failed: false });
+    const read = handoffStatusLine({ receiving: true, readAt: "2026-12-15T10:00:00Z", error: null, retryAt: null, refused: 2, refusedWhy: "its text holds control or hidden characters" });
+    expect(read?.failed).toBe(false);
+    expect(read?.text).toMatch(/^Hand-offs read at .+\. 2 hand-offs kept out: the latest because its text holds control or hidden characters\.$/);
+    const failed = handoffStatusLine({ receiving: true, readAt: null, error: "Couldn't reach Epiku: timed out", retryAt: "2026-12-15T10:05:00Z", refused: 0, refusedWhy: null });
+    expect(failed?.failed).toBe(true);
+    expect(failed?.text).toMatch(/^Couldn't read hand-offs: Couldn't reach Epiku: timed out\. Trying again at .+\.$/);
   });
 });
