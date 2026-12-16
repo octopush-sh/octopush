@@ -22,6 +22,14 @@ const ids = { owner: "johnatan", builder: "octo-builder", reviewer: "octo-review
 // Deterministic whether or not the suite itself runs in GitHub Actions; the
 // Actions-specific tests set GITHUB_ACTIONS explicitly.
 delete process.env.GITHUB_ACTIONS;
+/**
+ * The first line of a fake `gh` on PATH that may be handed a body (gh.mjs send()
+ * and graphql() pass it on stdin, `--input -`): read it to its end before
+ * answering. A fake that exits first races Node's write of the body, which then
+ * fails with EPIPE under load (#1676). Reads pass no `--input -`: they skip it
+ * and never block.
+ */
+const DRAIN_BODY = `case " $* " in *" --input - "*) cat > /dev/null ;; esac`;
 /** In-memory GitHub: routes GETs to fixtures, records every write. */
 function fakeGh(routes) {
   const writes = [];
@@ -1920,7 +1928,7 @@ async function fakeGhBin(cases) {
   const bin = mkdtempSync(join(tmpdir(), "fakegh-epiku-"));
   // Answers come from files: a shell `echo` would rewrite the `\n` inside the JSON.
   const lines = cases.map(([glob, text], i) => { writeFileSync(join(bin, `a${i}.json`), text); return `  ${glob}) cat "${join(bin, `a${i}.json`)}" ;;`; });
-  writeFileSync(join(bin, "gh"), ["#!/bin/sh", '[ "$GH_TOKEN" = epiku-token ] || { echo "wrong token PRIVATE-STDERR" >&2; exit 1; }', 'case "$2" in',
+  writeFileSync(join(bin, "gh"), ["#!/bin/sh", DRAIN_BODY, '[ "$GH_TOKEN" = epiku-token ] || { echo "wrong token PRIVATE-STDERR" >&2; exit 1; }', 'case "$2" in',
     '  -X) echo "gh: PRIVATE-STDERR lib/identidad.ts (HTTP 422)" >&2; exit 1 ;;', ...lines, "  *) echo '[]' ;;", "esac"].join("\n") + "\n");
   chmodSync(join(bin, "gh"), 0o755);
   return bin;
@@ -3038,7 +3046,7 @@ test("merge queue: in Actions the CLI never enqueues with the workflow's own tok
   const { fileURLToPath } = await import("node:url");
   const { existsSync } = await import("node:fs");
   const dir = mkdtempSync(join(tmpdir(), "mq-"));
-  writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash\necho "gh $*" >> "${join(dir, "log")}"\necho '[]'\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash\necho "gh $*" >> "${join(dir, "log")}"\n${DRAIN_BODY}\necho '[]'\n`, { mode: 0o755 });
   const r = spawnSync(process.execPath, [fileURLToPath(new URL("./merge-queue.mjs", import.meta.url)), "enqueue", "7", QSHA], {
     encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_ACTIONS: "true", OCTOPUSH_QUEUE_TOKEN: "" },
   });
@@ -3443,6 +3451,7 @@ if [ "$1" = "-X" ] && [ "$3" = "graphql" ]; then
   esac
   exit 0
 fi
+${DRAIN_BODY}
 case "$1" in
   repos/*/pulls/7) echo '{"number":7,"state":"open","draft":false,"node_id":"PR_7","base":{"ref":"main"},"head":{"sha":"${QSHA}"}}' ;;
   *) echo '[]' ;;
