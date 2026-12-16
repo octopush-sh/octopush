@@ -1013,7 +1013,10 @@ export const useChatStore = create<ChatState>((set, get) => {
   let turnSeq = 0;
   const turnOfThread = new Map<string, string>();
   const abandonedTurns = new Set<string>();
-  const stopFallbacks = new Map<string, { timer: ReturnType<typeof setTimeout>; workspaceId: string; turnId: string | undefined }>();
+  const stopFallbacks = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; workspaceId: string; turnId: string | undefined; at: number }
+  >();
   const clearStopFallback = (threadId: string) => {
     const pending = stopFallbacks.get(threadId);
     if (pending !== undefined) clearTimeout(pending.timer);
@@ -1064,7 +1067,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         stopUnconfirmedByThread: { ...s.stopUnconfirmedByThread, [threadId]: true },
       }));
     }, ms);
-    stopFallbacks.set(threadId, { timer, workspaceId, turnId });
+    stopFallbacks.set(threadId, { timer, workspaceId, turnId, at: Date.now() + ms });
   };
   // A reloaded view learns which threads still run a turn from the backend.
   // Added to what this view already knows: every turn ends with a `done`.
@@ -1269,17 +1272,20 @@ export const useChatStore = create<ChatState>((set, get) => {
   // dropped connection, or a rate-limit pause): the Player says so for the
   // length of the wait. Kept per thread, whichever one is on screen.
   let noticeSeq = 0;
-  listen<{ workspaceId: string; threadId: string; text: string; delaySecs: number }>(CHAT_NOTICE_EVENT, (ev) => {
+  listen<{ workspaceId: string; threadId: string; text: string; delaySecs: number; stopping?: boolean }>(CHAT_NOTICE_EVENT, (ev) => {
     const p = ev.payload;
     if (!p.threadId || !p.text) return;
     const seq = ++noticeSeq;
     set((s) => ({ turnNoticeByThread: { ...s.turnNoticeByThread, [p.threadId]: { text: p.text, seq } } }));
     // After Stop, the backend says how long it waits for the turn to wind
     // down on its own (a command exiting, sub-agents stopping, #1681): the
-    // composer waits that long too before it unlocks on its own.
+    // composer waits that long too before it unlocks on its own. Only that
+    // notice moves the unlock, and never earlier than it was (#1685): a
+    // retry or a pause notice says nothing about Stop's wait.
     const fallback = stopFallbacks.get(p.threadId);
-    if (fallback) {
-      armStopFallback(fallback.workspaceId, p.threadId, fallback.turnId, Math.max(0, p.delaySecs) * 1000 + STOP_FALLBACK_MS);
+    if (fallback && p.stopping) {
+      const ms = Math.max(Math.max(0, p.delaySecs) * 1000 + STOP_FALLBACK_MS, fallback.at - Date.now());
+      armStopFallback(fallback.workspaceId, p.threadId, fallback.turnId, ms);
     }
     // The wait is over and the request goes out again: back to the turn's
     // own role ("Thinking…") unless a newer notice replaced this one.

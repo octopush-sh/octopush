@@ -12,14 +12,16 @@
 //!    `AbortHandle`). It stops at its next await and ends there as a stop
 //!    between rounds ends it: the stopped note, its checkpoint, the thread
 //!    released, then `done`. Every row its earlier rounds wrote stays; the
-//!    round it was in leaves what it had already saved. Right before the
-//!    abort, the cards the turn may have raised since Stop are denied and,
-//!    when it waits on the shared shell, the shell is interrupted.
+//!    round it was in leaves what it had already saved. The cards the turn
+//!    may have raised since Stop are denied as soon as the watch finds it
+//!    still running, and again right before the abort; then, when it waits
+//!    on the shared shell, the shell is interrupted.
 //!    A turn that is **winding down** on its own ([`Backstop::set_winding`]:
 //!    a command exiting after Ctrl-C, a fan-out whose sub-agents are
 //!    stopping) is given up to [`Grace::winding`] from Stop first, so the
 //!    rows it finishes land as after any stop; the watch says so once
-//!    ([`Backstop::on_wait`]).
+//!    ([`Backstop::on_wait`]). The first denial lets a card raised in the
+//!    race just after Stop (a sub-agent's) end its wait at once.
 //! 2. [`Grace::abort`] after that, a turn still running is blocked outside
 //!    any await, where no abort lands. It is **ended from outside**: the
 //!    thread is released and `done` sent, so the composer unlocks and the
@@ -233,28 +235,38 @@ impl Backstop {
     /// Stop was pressed: watch the turn on a plain thread (independent of
     /// the async runtime, which a blocked turn may be starving), aborting
     /// it and then ending it from outside if it doesn't end on its own
-    /// within `grace`. `at_abort` runs right before the abort, with whether
-    /// the turn waits on the shared shell: it denies the cards the turn
-    /// raised since Stop and interrupts the shell. A turn already watched
-    /// gets no second watch.
-    pub fn watch(self: &Arc<Self>, grace: Grace, at_abort: impl FnOnce(&str, bool) + Send + 'static) {
+    /// within `grace`. `deny` denies the cards the turn raised since Stop:
+    /// it runs once the turn is still running after [`Grace::stop`], and
+    /// again right before the abort. `interrupt` interrupts the shared
+    /// shell right before the abort, when the turn waits there. A turn
+    /// already watched gets no second watch.
+    pub fn watch(
+        self: &Arc<Self>,
+        grace: Grace,
+        deny: impl Fn(&str) + Send + 'static,
+        interrupt: impl FnOnce(&str) + Send + 'static,
+    ) {
         if self.watched.swap(true, Ordering::AcqRel) || self.ended() {
             return;
         }
         let backstop = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("talk-stop-watch".into())
-            .spawn(move || backstop.run_watch(grace, at_abort));
+            .spawn(move || backstop.run_watch(grace, deny, interrupt));
         if let Err(e) = spawned {
             tracing::error!(error = %e, "could not watch a stopped Talk turn");
         }
     }
 
-    fn run_watch(&self, grace: Grace, at_abort: impl FnOnce(&str, bool)) {
+    fn run_watch(&self, grace: Grace, deny: impl Fn(&str), interrupt: impl FnOnce(&str)) {
         let stopped = Instant::now();
         if self.wait_for_end(grace.stop) {
             return;
         }
+        // Still running: a card raised in the race just after Stop (a
+        // sub-agent's, say) would hold a fan-out winding down until the
+        // cap, and the abort would then drop its finished reports (#1685).
+        deny(&self.thread_id);
         if self.wait_while_winding(stopped + grace.winding, grace.abort) {
             return;
         }
@@ -265,7 +277,12 @@ impl Backstop {
             in_phase_ms = took.as_millis() as u64,
             "Stop: the Talk turn didn't end in time; aborting it"
         );
-        at_abort(&self.thread_id, self.in_shell.load(Ordering::Relaxed));
+        // A card raised while it wound down is denied too: a wait the abort
+        // doesn't reach at once (a sub-agent's task) never outlives it.
+        deny(&self.thread_id);
+        if self.in_shell.load(Ordering::Relaxed) {
+            interrupt(&self.thread_id);
+        }
         self.abort.abort();
         if self.wait_for_end(grace.abort) {
             return;
@@ -381,15 +398,14 @@ mod tests {
         }
     }
 
-    /// Each call the watch made right before its abort: the thread, and
-    /// whether the turn waited on the shared shell.
-    type AbortLog = Arc<Mutex<Vec<(String, bool)>>>;
+    /// What the watch did, in order: `deny t1`, `interrupt t1`.
+    type StepLog = Arc<Mutex<Vec<String>>>;
 
-    /// What the watch did right before its abort.
-    fn at_abort_log() -> (AbortLog, impl FnOnce(&str, bool) + Send + 'static) {
+    /// A watch's `deny` and `interrupt`, logged.
+    fn step_log() -> (StepLog, impl Fn(&str) + Send + 'static, impl FnOnce(&str) + Send + 'static) {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let l = Arc::clone(&log);
-        (log, move |thread: &str, in_shell: bool| l.lock().push((thread.to_string(), in_shell)))
+        let (d, i) = (Arc::clone(&log), Arc::clone(&log));
+        (log, move |thread: &str| d.lock().push(format!("deny {thread}")), move |thread: &str| i.lock().push(format!("interrupt {thread}")))
     }
 
     #[test]
@@ -406,13 +422,13 @@ mod tests {
     #[test]
     fn a_turn_that_ends_within_the_grace_is_left_alone() {
         let (b, _reg, seen) = counted("t1");
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         b.set_in_shell(true);
-        b.watch(QUICK, at_abort);
+        b.watch(QUICK, deny, interrupt);
         b.finish();
         std::thread::sleep(QUICK.stop + QUICK.abort + Duration::from_millis(200));
         assert_eq!(*seen.lock(), ["release", "done"], "no note, no second done");
-        assert!(aborts.lock().is_empty(), "nothing was denied, interrupted or aborted");
+        assert!(steps.lock().is_empty(), "nothing was denied, interrupted or aborted");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,12 +438,13 @@ mod tests {
         let turn = Abortable::new(std::future::pending::<()>(), reg);
         let started = Instant::now();
         let grace = Grace { stop: Duration::from_millis(200), abort: Duration::from_secs(10), ..QUICK };
-        let (aborts, at_abort) = at_abort_log();
-        b.watch(grace, at_abort);
+        let (steps, deny, interrupt) = step_log();
+        b.watch(grace, deny, interrupt);
         assert!(tokio::time::timeout(Duration::from_secs(5), turn).await.expect("aborted in time").is_err(), "the abort lands at the await");
         assert!(started.elapsed() >= grace.stop);
-        // Cards raised since Stop are denied right before the abort, shell or not.
-        assert_eq!(*aborts.lock(), [("t1".to_string(), false)]);
+        // Cards raised since Stop are denied once the turn is found still
+        // running and again right before the abort; no shell, no interrupt.
+        assert_eq!(*steps.lock(), ["deny t1", "deny t1"]);
         assert!(seen.lock().is_empty(), "the turn's own ending runs next, not the watch's");
         assert_eq!(b.phase().0, "round 3: tool mcp__tracker__activity", "the log names where it was stuck");
         // That ending: the watch sees it and does nothing more.
@@ -439,14 +456,14 @@ mod tests {
     fn a_turn_blocked_outside_an_await_is_ended_from_outside_once() {
         let (b, _reg, seen) = counted("t1");
         b.set_usage(TurnUsage { input: 7, ..TurnUsage::default() });
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         b.set_in_shell(true);
-        b.watch(QUICK, at_abort);
-        b.watch(QUICK, |_, _| panic!("a second Stop starts no second watch"));
+        b.watch(QUICK, deny, interrupt);
+        b.watch(QUICK, |_| panic!("a second Stop starts no second watch"), |_| panic!("nor interrupts twice"));
         wait_until("the turn ends from outside", || b.ended());
         wait_until("its note is written", || seen.lock().len() == 3);
         assert_eq!(*seen.lock(), ["release", "done", "note"]);
-        assert_eq!(*aborts.lock(), [("t1".to_string(), true)], "a turn in the shared shell has it interrupted");
+        assert_eq!(*steps.lock(), ["deny t1", "deny t1", "interrupt t1"], "a turn in the shared shell has it interrupted");
         // The blocked turn comes back later: its own ending finds both taken.
         assert!(!b.finish());
         assert!(!b.claim_note());
@@ -463,16 +480,17 @@ mod tests {
         let w = Arc::clone(&waits);
         b.on_wait(move |why, left| w.lock().push((why, left)));
         b.set_winding(Some(Winding::Command));
-        let (aborts, at_abort) = at_abort_log();
+        b.set_in_shell(true);
+        let (steps, deny, interrupt) = step_log();
         let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(300), winding: Duration::from_secs(5) };
-        b.watch(grace, at_abort);
+        b.watch(grace, deny, interrupt);
         // The command exits 1 s after Stop; the turn saves its row and ends.
         std::thread::sleep(Duration::from_secs(1));
         b.set_winding(None);
         std::thread::sleep(Duration::from_millis(100));
         assert!(b.finish());
         std::thread::sleep(grace.abort + Duration::from_millis(200));
-        assert!(aborts.lock().is_empty(), "not aborted: {:?}", aborts.lock());
+        assert_eq!(*steps.lock(), ["deny t1"], "denied once it was found running, never aborted");
         assert_eq!(*seen.lock(), ["release", "done"]);
         let waits = waits.lock();
         assert_eq!(waits.len(), 1, "said once");
@@ -484,14 +502,36 @@ mod tests {
     fn a_turn_winding_down_past_its_cap_is_aborted() {
         let (b, _reg, seen) = counted("t1");
         b.set_winding(Some(Winding::SubAgents));
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(100), winding: Duration::from_millis(700) };
         let started = Instant::now();
-        b.watch(grace, at_abort);
+        b.watch(grace, deny, interrupt);
         wait_until("the turn ends from outside", || b.ended());
         assert!(started.elapsed() >= grace.winding, "{:?}", started.elapsed());
-        assert_eq!(aborts.lock().len(), 1);
+        assert_eq!(*steps.lock(), ["deny t1", "deny t1"], "denied at the grace and again before the abort");
         wait_until("its note is written", || seen.lock().len() == 3);
+    }
+
+    /// A card raised in the race just after Stop is denied as soon as the
+    /// watch finds the turn still running, not only at the abort: a fan-out
+    /// it held can then wind down well before the cap (#1685).
+    #[test]
+    fn a_turn_still_running_at_the_grace_has_its_cards_denied_then() {
+        let (b, _reg, _seen) = counted("t1");
+        b.set_winding(Some(Winding::SubAgents));
+        let (steps, deny, interrupt) = step_log();
+        let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(100), winding: Duration::from_secs(10) };
+        let started = Instant::now();
+        b.watch(grace, deny, interrupt);
+        wait_until("the first denial", || !steps.lock().is_empty());
+        let took = started.elapsed();
+        assert!(took >= grace.stop && took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(*steps.lock(), ["deny t1"]);
+        // The fan-out, freed, saves its rows and the turn ends on its own.
+        b.set_winding(None);
+        assert!(b.finish());
+        std::thread::sleep(grace.abort + Duration::from_millis(200));
+        assert_eq!(*steps.lock(), ["deny t1"], "no abort");
     }
 
     /// Once it is no longer winding, the turn has a moment to end on its
@@ -500,16 +540,16 @@ mod tests {
     fn a_turn_done_winding_gets_a_moment_to_end() {
         let (b, _reg, seen) = counted("t1");
         b.set_winding(Some(Winding::Command));
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(600), winding: Duration::from_secs(5) };
-        b.watch(grace, at_abort);
+        b.watch(grace, deny, interrupt);
         std::thread::sleep(Duration::from_millis(400));
         b.set_winding(None);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(aborts.lock().is_empty(), "no abort while it can still end on its own");
+        assert_eq!(*steps.lock(), ["deny t1"], "no abort while it can still end on its own");
         assert!(b.finish());
         std::thread::sleep(Duration::from_millis(600));
-        assert!(aborts.lock().is_empty());
+        assert_eq!(*steps.lock(), ["deny t1"]);
         assert_eq!(*seen.lock(), ["release", "done"]);
     }
 

@@ -1663,6 +1663,10 @@ pub struct TurnNoticeEvent {
     pub thread_id: String,
     pub text: String,
     pub delay_secs: u64,
+    /// Stop's watch waits `delay_secs` at most for the turn to wind down
+    /// (`winding_notice`): the one notice that moves the composer's own
+    /// unlock after Stop (#1685).
+    pub stopping: bool,
 }
 
 /// A journal line ("model overloaded — retrying in 8s …") as the Player's
@@ -4508,6 +4512,7 @@ fn winding_notice(app: &AppHandle, workspace_id: &str, thread_id: &str) -> impl 
             thread_id,
             text: winding_line(why).to_string(),
             delay_secs: left.as_secs().max(1),
+            stopping: true,
         });
     }
 }
@@ -5017,19 +5022,23 @@ impl ChatEngine {
         // has" — the stop ends the turn either way.
         self.cap_gate.deny_thread(thread_id);
         // Whatever the turn is blocked on, it ends: an abort lands at its
-        // next await. Right before it, a card the turn raised since Stop is
-        // denied too (its entry leaves the broker, so it never counts as
-        // waiting), and the shared shell is interrupted when the turn waits
-        // there, as the running command's own Stop does.
+        // next await. A card the turn raised since Stop is denied too (its
+        // entry leaves the broker, so it never counts as waiting): once the
+        // watch finds the turn still running, so a fan-out it held winds
+        // down at once (#1685), and again right before the abort. Then the
+        // shared shell is interrupted when the turn waits there, as the
+        // running command's own Stop does.
         for backstop in stopped {
-            let (shell, approvals, cap_gate) = (Arc::clone(&self.talk_shell), Arc::clone(&self.approvals), Arc::clone(&self.cap_gate));
-            backstop.watch(self.stop_grace, move |thread, in_shell| {
-                approvals.deny_thread(thread);
-                cap_gate.deny_thread(thread);
-                if in_shell {
-                    shell.interrupt(thread);
-                }
-            });
+            let (approvals, cap_gate) = (Arc::clone(&self.approvals), Arc::clone(&self.cap_gate));
+            let shell = Arc::clone(&self.talk_shell);
+            backstop.watch(
+                self.stop_grace,
+                move |thread| {
+                    approvals.deny_thread(thread);
+                    cap_gate.deny_thread(thread);
+                },
+                move |thread| shell.interrupt(thread),
+            );
         }
     }
 
@@ -5306,6 +5315,7 @@ impl ChatEngine {
             thread_id: thread_id.to_string(),
             text: notice_label(line),
             delay_secs,
+            stopping: false,
         });
     }
 
@@ -6926,12 +6936,16 @@ impl ChatEngine {
 
             // Execute each tool, persist to DB, and collect results.
             let mut tool_results: Vec<LlmToolResult> = Vec::new();
+            // The sub-agents' rows still to save: the fan-out's mark holds
+            // until the last is (#1685), not through the round's other tools.
+            let mut agents_left = response.tool_uses.iter().filter(|u| agent_outcomes.contains_key(&u.id)).count();
             for u in &response.tool_uses {
+                let reported = agent_outcomes.contains_key(&u.id);
                 // Honor a cancel that landed between tools — never kick off
                 // another (possibly long) tool. A sub-agent the fan-out
                 // already ran is still persisted and fed back (#1148); the
                 // next check of the loop ends the turn as stopped.
-                if cancel.load(Ordering::Relaxed) && !kept_after_stop(&u.name, agent_outcomes.contains_key(&u.id)) {
+                if cancel.load(Ordering::Relaxed) && !kept_after_stop(&u.name, reported) {
                     continue;
                 }
                 tracing::info!(tool = %u.name, "executing tool");
@@ -7561,10 +7575,12 @@ impl ChatEngine {
                 // so does one whose arguments weren't valid JSON.
                 let is_error = u.input_error.is_some() || crate::context::transcript::tool_row_is_error(&tool_record);
                 tool_results.push(LlmToolResult { tool_use_id: u.id.clone(), content, is_error });
-                // A command that wound down after Stop has its row saved.
-                if !is_agent {
-                    backstop.set_winding(None);
+                // A command that wound down after Stop has its row saved; the
+                // fan-out's mark stays only while a sub-agent's row is to come.
+                if reported {
+                    agents_left = agents_left.saturating_sub(1);
                 }
+                backstop.set_winding((agents_left > 0).then_some(crate::talk_stop::Winding::SubAgents));
             }
             // Every finished sub-agent's row is saved.
             backstop.set_winding(None);
@@ -10872,7 +10888,7 @@ mod tests {
         thread: &str,
         dones: &Arc<std::sync::atomic::AtomicUsize>,
         body: impl FnOnce(Arc<AtomicBool>, Arc<crate::talk_stop::Backstop>) -> Fut,
-    ) -> tokio::task::JoinHandle<AppResult<()>>
+    ) -> tokio::task::JoinHandle<Option<AppResult<()>>>
     where
         Fut: std::future::Future<Output = AppResult<()>> + Send + 'static,
     {
@@ -10889,7 +10905,8 @@ mod tests {
         let turn = body(cancel, Arc::clone(&backstop));
         tokio::spawn(async move {
             let _end = TurnEnd { claim: Some(claim), backstop: Arc::clone(&backstop) };
-            crate::talk_stop::run_under(&backstop, registration, turn).await.unwrap_or(Ok(()))
+            // `None`: Stop's backstop aborted it.
+            crate::talk_stop::run_under(&backstop, registration, turn).await
         })
     }
 
@@ -10979,7 +10996,8 @@ mod tests {
 
         let stopped = std::time::Instant::now();
         engine.cancel(&thread);
-        tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap().unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap();
+        assert!(matches!(ended, Some(Ok(()))), "ended on its own: {ended:?}");
         assert!(stopped.elapsed() < crate::talk_stop::Grace::default().stop, "{:?}", stopped.elapsed());
         assert_eq!(dones.load(Ordering::SeqCst), 1, "one done");
         assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"], "the earlier round stays");
@@ -11027,7 +11045,8 @@ mod tests {
 
         let stopped = std::time::Instant::now();
         engine.cancel(&thread);
-        tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn is aborted").unwrap().unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn is aborted").unwrap();
+        assert!(ended.is_none(), "aborted: {ended:?}");
         let took = stopped.elapsed();
         assert!(took >= QUICK_STOP.stop && took < QUICK_STOP.stop + std::time::Duration::from_secs(3), "{took:?}");
         assert_eq!(dones.load(Ordering::SeqCst), 1, "one done");
@@ -11073,7 +11092,7 @@ mod tests {
 
         let stopped = std::time::Instant::now();
         engine.cancel(&thread);
-        turn.await.unwrap().unwrap();
+        assert!(turn.await.unwrap().is_none(), "aborted at the await");
         assert!(stopped.elapsed() < QUICK_STOP.stop + std::time::Duration::from_secs(3));
         // Ended while the database is still held: the composer unlocks and
         // the next message can start.
@@ -11135,7 +11154,7 @@ mod tests {
 
         held.store(false, Ordering::Relaxed);
         holder.join().unwrap();
-        turn.await.unwrap().unwrap();
+        assert!(turn.await.unwrap().is_none(), "the abort lands at its next await");
         let (rows, t) = (Arc::clone(&db), thread.clone());
         tokio::task::spawn_blocking(move || {
             wait_until("the stopped note", std::time::Duration::from_secs(5), || roles(&rows, &t).len() == 4)
@@ -11182,7 +11201,7 @@ mod tests {
         let stopped = std::time::Instant::now();
         engine.cancel(&thread);
         let ended = tokio::time::timeout(std::time::Duration::from_secs(30), turn).await.expect("the turn ends").unwrap();
-        assert!(ended.is_ok(), "not aborted: {ended:?}");
+        assert!(matches!(ended, Some(Ok(()))), "ended on its own, not aborted: {ended:?}");
         assert!(stopped.elapsed() >= std::time::Duration::from_secs(5));
         assert_eq!(dones.load(Ordering::SeqCst), 1);
         assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "tool", "stopped"], "the command's row, then one note");
@@ -11218,15 +11237,102 @@ mod tests {
 
         engine.cancel(&thread);
         let ended = tokio::time::timeout(std::time::Duration::from_secs(30), turn).await.expect("the turn ends").unwrap();
-        assert!(ended.is_ok(), "not aborted: {ended:?}");
+        assert!(matches!(ended, Some(Ok(()))), "ended on its own, not aborted: {ended:?}");
         assert_eq!(dones.load(Ordering::SeqCst), 1);
         assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "tool", "tool", "stopped"]);
     }
 
+    /// A sub-agent's card raised in the race just after Stop (after Stop's
+    /// own denial) is denied as soon as the watch finds the turn still
+    /// running (#1685): the fan-out winds down at once and keeps its
+    /// reports, instead of waiting for the cap and being aborted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_card_raised_just_after_stop_doesnt_hold_a_fan_out_to_the_cap() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(QUICK_STOP));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (e, rows, t) = (Arc::clone(&engine), Arc::clone(&db), thread.clone());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, backstop| async move {
+            backstop.enter("round 2: sub-agents (1)");
+            backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The sub-agent's check raises its card just after Stop's own
+            // denial.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (rx, parked) = e.approvals.park_card(approval_request("ws", &t, "a1-late", "git push -f"), 1, || {});
+            let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
+            parked.answered();
+            assert_eq!(decision, ApprovalDecision::Deny);
+            let row = r#"{"callId":"a1","toolName":"Agent","result":"what it found"}"#;
+            rows.lock().insert_chat_message("ws", &t, "tool", row, None, None, None, None).unwrap();
+            backstop.set_winding(None);
+            if cancel.load(Ordering::Relaxed) && backstop.claim_note() {
+                rows.lock().insert_chat_message("ws", &t, "stopped", STOPPED_NOTE, None, None, None, None).unwrap();
+            }
+            Ok(())
+        });
+
+        let stopped = std::time::Instant::now();
+        engine.cancel(&thread);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), turn).await.expect("the turn ends").unwrap();
+        assert!(matches!(ended, Some(Ok(()))), "ended on its own, not aborted: {ended:?}");
+        let took = stopped.elapsed();
+        assert!(took >= QUICK_STOP.stop && took < QUICK_STOP.winding / 2, "freed at the grace, not the cap: {took:?}");
+        assert_eq!(dones.load(Ordering::SeqCst), 1);
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "tool", "stopped"], "the report's row, then one note");
+        assert!(engine.approvals.waiting().is_empty());
+    }
+
+    /// A card raised while the turn winds down, by work the abort doesn't
+    /// reach at once (a sub-agent's task), is denied right before the abort
+    /// (#1685): it never stays waiting after its turn ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_card_raised_while_winding_down_is_denied_before_the_abort() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let grace = crate::talk_stop::Grace { winding: std::time::Duration::from_millis(1500), ..QUICK_STOP };
+        let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(grace));
+        let thread = thread_with_a_round(&db);
+        let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (decided_tx, decided_rx) = tokio::sync::oneshot::channel();
+        let (e, t) = (Arc::clone(&engine), thread.clone());
+        let turn = framed_turn(&engine, &db, &thread, &dones, move |cancel, backstop| async move {
+            backstop.enter("round 2: sub-agents (1)");
+            backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Past the first denial, a sub-agent on its own task raises a card.
+            tokio::time::sleep(grace.stop * 2).await;
+            tokio::spawn(async move {
+                let (rx, parked) = e.approvals.park_card(approval_request("ws", &t, "a1-later", "git push -f"), 1, || {});
+                let decision = rx.await.ok();
+                parked.answered();
+                let _ = decided_tx.send(decision);
+            });
+            // The fan-out never winds down: the cap aborts the turn.
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+
+        engine.cancel(&thread);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap();
+        assert!(ended.is_none(), "aborted at the cap: {ended:?}");
+        let decided = tokio::time::timeout(std::time::Duration::from_secs(5), decided_rx).await.expect("the card was answered").unwrap();
+        assert_eq!(decided, Some(ApprovalDecision::Deny));
+        assert!(engine.approvals.waiting().is_empty(), "no card left waiting");
+        assert_eq!(dones.load(Ordering::SeqCst), 1);
+    }
+
     /// Where the director marks those stretches: a command in the shared
     /// shell from before its wait until its row is saved, and a fan-out
-    /// until its reports' rows are. An `AppHandle` can't be built in a
-    /// test, so this reads the loop's source.
+    /// until its last report's row is, not through the round's other tools
+    /// (#1685); after the round's tools, nothing is marked. An `AppHandle`
+    /// can't be built in a test, so this reads the loop's source.
     #[test]
     fn the_director_marks_what_winds_down_after_stop() {
         let engine = include_str!("chat_engine.rs");
@@ -11237,8 +11343,19 @@ mod tests {
         assert!(command < at("let join_result = loop {"), "marked before the command's wait");
         let fan_out = at("backstop.set_winding(Some(crate::talk_stop::Winding::SubAgents));");
         assert!(fan_out < at("let done = run_subagents("), "marked before the fan-out");
+        // Counted before the round's tools, and the count taken down as each
+        // report's row is saved (its outcome is taken from the map midway).
+        let counted = at("let mut agents_left = response.tool_uses.iter().filter(|u| agent_outcomes.contains_key(&u.id)).count();");
+        let tools = at("for u in &response.tool_uses {");
+        assert!(counted < tools);
+        let reported = at("let reported = agent_outcomes.contains_key(&u.id);");
+        assert!(tools < reported && reported < at("let outcome = agent_outcomes.remove(&u.id)"), "read before the outcome is taken");
         let saved = at("tool_results.push(LlmToolResult { tool_use_id: u.id.clone(), content, is_error });");
-        let cleared = body[saved..].find("backstop.set_winding(None);").map(|i| i + saved).expect("cleared once the row is saved");
+        let after_row = "if reported {\n                    agents_left = agents_left.saturating_sub(1);\n                }\n                backstop.set_winding((agents_left > 0).then_some(crate::talk_stop::Winding::SubAgents));\n            }\n";
+        let each = body[saved..].find(after_row).map(|i| i + saved).expect("each row saved clears the mark, unless a report is to come");
+        // The loop's end clears whatever is left (a row skipped after Stop).
+        let after_loop = "// Every finished sub-agent's row is saved.\n            backstop.set_winding(None);\n";
+        let cleared = body[each..].find(after_loop).map(|i| i + each).expect("cleared after the round's tools");
         assert!(cleared < at("// ── Catch-all file-edit attribution"), "cleared before the round's next await");
     }
 
@@ -11266,8 +11383,9 @@ mod tests {
     }
 
     /// A card raised after Stop (a check Stop cut short) doesn't outlive its
-    /// turn (#1681): the watch denies it right before the abort, and a card
-    /// whose wait is dropped leaves the broker and is announced resolved.
+    /// turn (#1681): the watch denies it once it finds the turn still
+    /// running (#1685), and a card whose wait is dropped leaves the broker
+    /// and is announced resolved.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_card_raised_after_stop_never_outlives_its_turn() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -11287,12 +11405,12 @@ mod tests {
             });
             let _ = rx.await;
             parked.answered();
-            // Only reached if the denial lands before the abort: the loop
-            // would end the turn here.
+            // The denial lands before any abort: the loop ends the turn here.
             Ok(())
         });
         engine.cancel(&thread);
-        tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap().unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await.expect("the turn ends").unwrap();
+        assert!(matches!(ended, Some(Ok(()))), "ended on its own once denied: {ended:?}");
         assert!(engine.approvals.waiting().is_empty(), "no card left waiting");
         assert!(engine.approvals.pending_for_thread(&thread).is_empty());
         assert_eq!(resolved.load(Ordering::SeqCst), 1, "announced resolved once");
@@ -11667,11 +11785,13 @@ mod director_reliability_tests {
             thread_id: "t".into(),
             text: "Model overloaded — retrying in 2s (retry 1 of 5)".into(),
             delay_secs: 2,
+            stopping: false,
         })
         .unwrap();
         assert_eq!(v["workspaceId"], "ws");
         assert_eq!(v["threadId"], "t");
         assert_eq!(v["delaySecs"], 2);
+        assert_eq!(v["stopping"], false);
         assert_eq!(TURN_NOTICE_EVENT, "chat://notice");
     }
 }

@@ -1521,7 +1521,7 @@ describe("chatStore — Stop always ends the turn (#1681)", () => {
     useChatStore.getState().stop("ws-1");
     vi.advanceTimersByTime(3_000);
     // The command is exiting after Ctrl-C: the backend waits up to 17 s more.
-    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17 });
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17, stopping: true });
     vi.advanceTimersByTime(5_000);
     expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
     expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
@@ -1535,12 +1535,41 @@ describe("chatStore — Stop always ends the turn (#1681)", () => {
     await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "again" });
     useChatStore.getState().stop("ws-1");
     vi.advanceTimersByTime(3_000);
-    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17 });
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17, stopping: true });
     vi.advanceTimersByTime(21_999);
     expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
     vi.advanceTimersByTime(1);
     expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
     expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+  });
+
+  it("a retry notice after Stop doesn't move the composer's own unlock", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(1_000);
+    // The request it was retrying says so as Stop lands: the backend still
+    // ends the turn on Stop's own clock.
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Model overloaded — retrying in 8s (retry 1 of 5)", delaySecs: 8 });
+    vi.advanceTimersByTime(3_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+  });
+
+  it("a shorter notice after the winding one never brings the unlock forward", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the sub-agents to stop", delaySecs: 17, stopping: true });
+    vi.advanceTimersByTime(1_000);
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Model overloaded — retrying in 2s (retry 1 of 5)", delaySecs: 2 });
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 1, stopping: true });
+    // Still 22 s from the winding notice, as the backend may wait 17 s.
+    vi.advanceTimersByTime(20_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
   });
 
   it("the turn's own stopped note replaces the quiet row", async () => {
