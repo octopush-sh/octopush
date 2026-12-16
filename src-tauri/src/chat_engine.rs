@@ -11248,14 +11248,8 @@ mod tests {
 
         held.store(false, Ordering::Relaxed);
         holder.join().unwrap();
-<<<<<<< HEAD
         assert!(turn.await.unwrap().is_none(), "the abort lands at its next await");
-||||||| 419f4b41
-        turn.await.unwrap().unwrap();
-=======
-        turn.await.unwrap().unwrap();
         assert!(!engine.is_unwinding(&thread), "settled once its code is done");
->>>>>>> origin/main
         let (rows, t) = (Arc::clone(&db), thread.clone());
         tokio::task::spawn_blocking(move || {
             wait_until("the stopped note", std::time::Duration::from_secs(5), || roles(&rows, &t).len() == 4)

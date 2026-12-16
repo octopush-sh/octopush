@@ -577,8 +577,8 @@ mod tests {
         };
         let runs = Arc::clone(&b);
         let running = tokio::spawn(async move { run_under(&runs, reg, turn).await });
-        let (_aborts, at_abort) = at_abort_log();
-        b.watch(QUICK, at_abort);
+        let (_steps, deny, interrupt) = step_log();
+        b.watch(QUICK, deny, interrupt);
         let ended = Arc::clone(&b);
         tokio::task::spawn_blocking(move || wait_until("the turn ends from outside", || ended.ended())).await.unwrap();
         assert!(b.unwinding());
