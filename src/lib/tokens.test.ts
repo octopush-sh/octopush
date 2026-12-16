@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { tokens, fonts, ease, dur, stateInks, vellumInks, radius, bars, terminalPad, terminalFaces } from "./tokens";
+import { tokens, fonts, ease, dur, stateInks, vellumInks, radius, bars, terminalPad, terminalFaces, composerRoom } from "./tokens";
 import { SESSION_HEADER_PX } from "./sessionHeader";
 
 describe("design tokens — Onyx & Brass", () => {
@@ -64,6 +64,16 @@ describe("Atelier, refined tokens (#1352) mirror styles.css", () => {
     }
     expect(radius.control).toBe("6px");
     expect(Object.values(radius).map((v) => parseInt(v, 10))).toEqual([6, 8, 10, 12, 14]);
+  });
+
+  it("declares the Talk composer's room (#1714): one line, then shares of the canvas", async () => {
+    const src = await css();
+    expect(declared(src, "--composer-min-h")).toBe(composerRoom.minH);
+    expect(declared(src, "--composer-auto-share")).toBe(composerRoom.autoShare);
+    expect(declared(src, "--composer-max-share")).toBe(composerRoom.maxShare);
+    expect(declared(src, "--composer-sheet-share")).toBe(composerRoom.sheetShare);
+    // Fitting the draft stops before a chosen height may.
+    expect(Number(composerRoom.autoShare)).toBeLessThan(Number(composerRoom.maxShare));
   });
 
   it("declares the terminal's padding for each density, and the session header's line", async () => {

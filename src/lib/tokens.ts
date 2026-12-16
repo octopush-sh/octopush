@@ -131,6 +131,18 @@ export const talkSeat = {
   chatFloor: "18rem",
 } as const;
 
+/** Talk composer's room (#1714; mirrors `--composer-*` in styles.css; see
+ *  `lib/composerRoom.ts`). The draft's floor is one line (`minH`); it grows
+ *  with its text up to `autoShare` of the canvas's height and scrolls after
+ *  that; a height dragged on its top edge goes up to `maxShare`; the
+ *  expanded draft takes `sheetShare` of the canvas's height. */
+export const composerRoom = {
+  minH: "52px",
+  autoShare: "0.45",
+  maxShare: "0.7",
+  sheetShare: "0.85",
+} as const;
+
 /** The terminal's curated monospace faces (Settings › Appearance › Terminal),
  *  by key: the key is the stored choice and names the face's token in
  *  styles.css, `--font-face-<key>`, which holds it as a font-family value.
