@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(check_story(Some(&"S".repeat(STORY_MAX_CHARS + 1))), None);
 
         assert!(valid_handoff_id(FIRST));
-        for bad in ["", "ho/../x", "ho x", &"a".repeat(ID_MAX_CHARS + 1)] {
+        for bad in ["", "ho/x", "ho:x", "ho x", &"a".repeat(ID_MAX_CHARS + 1)] {
             assert!(!valid_handoff_id(bad), "{bad}");
         }
     }
@@ -1011,7 +1011,7 @@ mod tests {
         let mut elsewhere = remote("ho-elsewhere", "Sample", "Brief");
         elsewhere.target = Some("another-app".into());
         let no_id = RemoteHandoff { id: None, ..remote("x", "Sample", "Brief") };
-        let bad_id = remote("ho/../../etc", "Sample", "Brief");
+        let bad_id = remote("ho/sub/path", "Sample", "Brief");
         let mut fix = remote("ho-fix", "Sample", "Brief");
         fix.intent = Some("fix".into());
         let mut odd = remote("ho-odd", "Sample", "Brief");
