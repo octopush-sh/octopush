@@ -3508,7 +3508,7 @@ pub async fn open_epiku_handoff(
     Ok(opened)
 }
 
-/// Dismiss a hand-off from Epiku (#1698): its text leaves this Mac and only
+/// Dismiss a hand-off from Epiku (#1698): its text is removed from this Mac and only
 /// its key stays, so it never lands again. Epiku is not told. True when one
 /// waited.
 #[tauri::command]

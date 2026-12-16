@@ -82,8 +82,25 @@ impl HandoffKey {
         format!("epiku:{}|{}|{}", self.base_url, self.epiku_project, self.handoff_id)
     }
 
+    /// The Epiku project it came from, in key form ([`key_base_url`]), so a
+    /// key kept before the host's casing changed still finds its route.
     fn source(&self) -> Source {
-        Source { base_url: self.base_url.clone(), project: self.epiku_project.clone() }
+        Source { base_url: key_base_url(&self.base_url), project: self.epiku_project.clone() }
+    }
+}
+
+/// A base URL as hand-off keys hold it: its scheme and host lower-cased,
+/// the rest (port, path) as it is. Requests and the Keychain keep the URL
+/// as saved; only the de-dup key folds the casing, so re-saving the URL
+/// with another host casing doesn't land every hand-off again
+/// (`Db::canonicalize_epiku_handoff_keys` folds keys kept before).
+pub fn key_base_url(base_url: &str) -> String {
+    match base_url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (host, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+            format!("{}://{}{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), path)
+        }
+        None => base_url.to_string(),
     }
 }
 
@@ -93,6 +110,13 @@ impl HandoffKey {
 pub struct Source {
     pub base_url: String,
     pub project: String,
+}
+
+impl Source {
+    /// The same project with its base URL in key form ([`key_base_url`]).
+    fn keyed(&self) -> Source {
+        Source { base_url: key_base_url(&self.base_url), project: self.project.clone() }
+    }
 }
 
 /// A project as the reader routes by: its tracker choice, Epiku project and
@@ -175,6 +199,11 @@ pub fn routes(projects: &[ProjectTracker], settings: &ReaderSettings) -> BTreeMa
         }
     }
     out
+}
+
+/// [`routes`] keyed by [`Source::keyed`], to match stored hand-off keys.
+fn keyed_routes(projects: &[ProjectTracker], settings: &ReaderSettings) -> BTreeMap<Source, Vec<HandoffProject>> {
+    routes(projects, settings).into_iter().map(|(s, ps)| (s.keyed(), ps)).collect()
 }
 
 /// Why a hand-off was kept out. Its code is what the store keeps.
@@ -355,7 +384,8 @@ pub struct Ingested {
 /// the store keeps each key once (`Db::insert_epiku_handoff`).
 pub fn ingest(db: &Db, source: &Source, items: &[RemoteHandoff], received_at: &str) -> AppResult<Ingested> {
     let mut out = Ingested::default();
-    let mut waiting = db.count_waiting_epiku_handoffs(&source.base_url, &source.project)?;
+    let keyed = source.keyed();
+    let mut waiting = db.count_waiting_epiku_handoffs(&keyed.base_url, &keyed.project)?;
     for h in items.iter().take(MAX_PER_READ) {
         let Some(id) = h.id.as_deref().map(str::trim).filter(|id| valid_handoff_id(id)) else {
             continue;
@@ -365,8 +395,8 @@ pub fn ingest(db: &Db, source: &Source, items: &[RemoteHandoff], received_at: &s
             continue;
         }
         let key = HandoffKey {
-            base_url: source.base_url.clone(),
-            epiku_project: source.project.clone(),
+            base_url: keyed.base_url.clone(),
+            epiku_project: keyed.project.clone(),
             handoff_id: id.to_string(),
         };
         let checked = check_title(h.title.as_deref().unwrap_or(""))
@@ -416,7 +446,7 @@ pub fn ingest(db: &Db, source: &Source, items: &[RemoteHandoff], received_at: &s
 /// receives now, oldest arrival first. One whose Epiku project no project
 /// receives any more (its switch turned off) stays stored, out of sight.
 pub fn waiting(db: &Db, settings: &ReaderSettings) -> AppResult<Vec<WaitingHandoff>> {
-    let routes = routes(&db.list_project_trackers()?, settings);
+    let routes = keyed_routes(&db.list_project_trackers()?, settings);
     if routes.is_empty() {
         return Ok(Vec::new());
     }
@@ -568,7 +598,8 @@ pub fn status_for(db: &Db, settings: &ReaderSettings, project_id: &str) -> AppRe
     let Some(source) = projects.iter().find(|p| p.id == project_id).and_then(|p| route_of(p, settings)) else {
         return Ok(ReadStatus::default());
     };
-    let (refused, last) = db.epiku_refusals(&source.base_url, &source.project)?;
+    let keyed = source.keyed();
+    let (refused, last) = db.epiku_refusals(&keyed.base_url, &keyed.project)?;
     let read = STATUS.lock().get(&source).cloned().unwrap_or_default();
     Ok(ReadStatus {
         receiving: true,
@@ -644,7 +675,7 @@ pub fn open(
         .filter(|h| h.state == "waiting")
         .ok_or_else(|| AppError::Other("This hand-off isn't waiting any more.".into()))?;
     let projects = db.lock().list_project_trackers()?;
-    let project = routes(&projects, settings)
+    let project = keyed_routes(&projects, settings)
         .remove(&key.source())
         .and_then(|ps| ps.into_iter().find(|p| p.project_id == project_id))
         .ok_or_else(|| {
@@ -915,7 +946,7 @@ mod tests {
         assert_eq!(ingest(&db, &src, &recorded(), "2026-12-15T10:01:00Z").unwrap(), Ingested::default());
         assert_eq!(waiting_ids(&db), [FIRST, SECOND]);
 
-        // Dismissed, it leaves this Mac: its text is gone, its key stays,
+        // Dismissed, it is removed from this Mac: its text is gone, its key stays,
         // and Epiku listing it again brings nothing back.
         assert!(db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
         assert!(!db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
@@ -934,6 +965,133 @@ mod tests {
         // another hand-off.
         let other = Source { base_url: BASE.into(), project: "other-project".into() };
         assert_eq!(ingest(&db, &other, &recorded(), "2026-12-15T10:04:00Z").unwrap().added.len(), 2);
+    }
+
+    /// Dismiss removes the text from the database file itself (#1710): the
+    /// write runs under `secure_delete` and the WAL is checkpointed, so the
+    /// cleared bytes are left neither in free space nor in the WAL.
+    #[test]
+    fn dismissing_leaves_no_bytes_of_the_text_in_the_database_files() {
+        let (tmp, db) = db_receiving();
+        let marker = "zq-dismissed-marker-7f3a";
+        let h = remote(FIRST, &format!("Title {marker}"), &format!("Brief {marker}"));
+        ingest(&db, &source(), &[h], "2026-12-15T10:00:00Z").unwrap();
+        let files = |tmp: &tempfile::NamedTempFile| -> Vec<u8> {
+            let mut bytes = std::fs::read(tmp.path()).unwrap_or_default();
+            bytes.extend(std::fs::read(format!("{}-wal", tmp.path().display())).unwrap_or_default());
+            bytes
+        };
+        let has = |bytes: &[u8]| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+        assert!(has(&files(&tmp)), "the waiting hand-off's text is stored");
+        assert!(db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
+        assert!(!has(&files(&tmp)), "no byte of the dismissed text is left");
+        let mode: i64 = db.conn_ref().query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, 0, "secure_delete is only on for that write");
+    }
+
+    /// Dismiss's checkpoint never waits on another process's reader (the run
+    /// worker, the MCP server): it gives up at once, under the app-wide lock,
+    /// and the busy timeout is back afterwards.
+    #[test]
+    fn dismissing_does_not_wait_for_another_reader() {
+        let (tmp, db) = db_receiving();
+        ingest(&db, &source(), &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        let reader = rusqlite::Connection::open(tmp.path()).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM epiku_handoffs", [], |r| r.get(0)).unwrap();
+        let before: i64 = db.conn_ref().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+        let after: i64 = db.conn_ref().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, before, "the busy timeout is put back");
+        reader.execute_batch("COMMIT").unwrap();
+    }
+
+    /// Hand-offs kept in the same read wait in Epiku's `created_at` order,
+    /// not by their random ids; one without a stamp comes after (#1710).
+    #[test]
+    fn one_reads_handoffs_wait_in_epikus_order() {
+        let (_tmp, db) = db_receiving();
+        let at = |id: &str, created: Option<&str>| RemoteHandoff {
+            created_at: created.map(str::to_string),
+            ..remote(id, "A title", "A brief")
+        };
+        let ids = ["ho-c", "ho-a", "ho-b"].map(|s| format!("{s}{}", "0".repeat(32)));
+        let read = [
+            at(&ids[1], None),
+            at(&ids[2], Some("2026-12-15T09:58:00Z")),
+            at(&ids[0], Some("2026-12-15T09:59:00Z")),
+        ];
+        ingest(&db, &source(), &read, "2026-12-15T10:00:00Z").unwrap();
+        assert_eq!(waiting_ids(&db), [ids[2].clone(), ids[0].clone(), ids[1].clone()]);
+        // A later read still comes after, whatever its stamp.
+        let late = format!("ho-0{}", "0".repeat(32));
+        ingest(&db, &source(), &[at(&late, Some("2026-12-15T08:00:00Z"))], "2026-12-15T10:01:00Z").unwrap();
+        assert_eq!(waiting_ids(&db).last(), Some(&late));
+    }
+
+    /// The host's casing is not part of a hand-off's key (#1710): re-saving
+    /// the URL with another casing lands nothing again, and the waiting one
+    /// still shows and opens where it did.
+    #[test]
+    fn the_hosts_casing_does_not_land_a_handoff_again() {
+        assert_eq!(key_base_url("HTTPS://Epiku.Example.COM/Path/X"), "https://epiku.example.com/Path/X");
+        assert_eq!(key_base_url("http://LocalHost:3000"), "http://localhost:3000");
+        let (_tmp, db) = db_receiving();
+        let shouty = ReaderSettings {
+            epiku: Some(EpikuConfig { base_url: "https://Epiku.Example.com".into(), project: "sample-project".into() }),
+            jira_configured: true,
+        };
+        let src = route_of(&project("p1", Some("epiku"), None, true), &shouty).unwrap();
+        assert_eq!(src.base_url, "https://Epiku.Example.com", "requests and the Keychain keep the URL as saved");
+        assert_eq!(ingest(&db, &src, &recorded(), "2026-12-15T10:00:00Z").unwrap().added, vec![key(FIRST), key(SECOND)]);
+        assert_eq!(ingest(&db, &source(), &recorded(), "2026-12-15T10:01:00Z").unwrap(), Ingested::default());
+        assert_eq!(waiting_ids(&db), [FIRST, SECOND]);
+        let shown: Vec<String> = waiting(&db, &shouty).unwrap().into_iter().map(|w| w.key.handoff_id).collect();
+        assert_eq!(shown, [FIRST, SECOND]);
+    }
+
+    /// Keys kept before #1710 under another host casing are folded when the
+    /// store opens: the hand-off is still known, a twin that landed under
+    /// both casings is kept once, and an opened one keeps its record.
+    #[test]
+    fn keys_kept_under_another_casing_are_folded_on_open() {
+        let (tmp, db) = db_receiving();
+        let old = Source { base_url: "https://EPIKU.example.com".into(), project: "sample-project".into() };
+        // As the release before kept them: the URL as saved, in the key.
+        let keep = |db: &Db, base: &str, id: &str, state: &str| {
+            db.conn_ref()
+                .execute(
+                    "INSERT INTO epiku_handoffs (base_url, epiku_project, handoff_id, state, title, brief, received_at)
+                     VALUES (?1, 'sample-project', ?2, ?3, 't', 'b', '2026-12-15T10:00:00Z')",
+                    rusqlite::params![base, id, state],
+                )
+                .unwrap();
+        };
+        keep(&db, &old.base_url, FIRST, "waiting");
+        keep(&db, &old.base_url, SECOND, "waiting");
+        keep(&db, BASE, SECOND, "waiting");
+        keep(&db, &old.base_url, "ho-opened", "opened");
+        keep(&db, BASE, "ho-opened", "dismissed");
+        // Opened (or dismissed) under the old casing, then landed again once
+        // the URL was re-saved: the person's answer stands.
+        keep(&db, &old.base_url, "ho-relanded", "opened");
+        keep(&db, BASE, "ho-relanded", "waiting");
+        keep(&db, &old.base_url, "ho-relanded-2", "dismissed");
+        keep(&db, BASE, "ho-relanded-2", "refused");
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(waiting_ids(&db), [FIRST, SECOND], "each kept once, under the folded key");
+        assert_eq!(db.get_epiku_handoff(&key(FIRST)).unwrap().unwrap().state, "waiting");
+        let opened = HandoffKey { base_url: old.base_url.clone(), ..key("ho-opened") };
+        assert_eq!(db.get_epiku_handoff(&opened).unwrap().unwrap().state, "opened", "an opened one stays");
+        assert_eq!(db.get_epiku_handoff(&key("ho-relanded")).unwrap().unwrap().state, "opened", "not waiting again");
+        assert_eq!(db.get_epiku_handoff(&key("ho-relanded-2")).unwrap().unwrap().state, "dismissed");
+        let relanded = HandoffKey { base_url: old.base_url.clone(), ..key("ho-relanded") };
+        assert!(db.get_epiku_handoff(&relanded).unwrap().is_none(), "kept once, under the folded key");
+        assert_eq!(ingest(&db, &old, &recorded(), "2026-12-15T10:05:00Z").unwrap(), Ingested::default());
+        assert_eq!(ingest(&db, &source(), &recorded(), "2026-12-15T10:05:00Z").unwrap(), Ingested::default());
     }
 
     /// The brief meets `clean_brief`'s rules: one that Talk would run as a

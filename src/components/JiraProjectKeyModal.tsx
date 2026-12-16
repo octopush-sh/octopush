@@ -38,6 +38,10 @@ interface Props {
 export const RECEIVE_HANDOFFS_LABEL = "Receive hand-offs from Epiku";
 export const RECEIVE_HANDOFFS_HELP =
   "Octopush asks Epiku for hand-offs addressed to you, sending only your token and the project id, and nothing is started for you.";
+/** The limits that follow from reading only (#1710): Epiku never hears a
+ *  hand-off arrived, and each Mac with the token reads it. */
+export const RECEIVE_HANDOFFS_LIMITS =
+  "Octopush never tells Epiku it received one, so a hand-off stays queued there until it expires and counts toward your limit in Epiku; if that fills, withdraw one from the assistant. Two Macs with the same token both receive it.";
 
 function clock(iso: string): string {
   const d = new Date(iso);
@@ -113,8 +117,10 @@ export function JiraProjectKeyModal({ initialValue, projectName, projectId, trac
     onSave(jiraKey, {
       choice: unchanged ? null : choice,
       epikuProject: choice === "epiku" && epikuProject.trim() !== "" ? epikuProject.trim() : null,
-      // The switch is offered only under Epiku; elsewhere it keeps its value.
-      receiveHandoffs: choice === "epiku" ? receiveHandoffs : tracker.receiveHandoffs,
+      // The switch as it was last shown (offered only under Epiku): turned
+      // off, then the tracker changed away, it saves off; never touched, it
+      // keeps the saved value.
+      receiveHandoffs,
     });
   }
 
@@ -184,6 +190,9 @@ export function JiraProjectKeyModal({ initialValue, projectName, projectId, trac
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium leading-[1.35] text-octo-ivory">{RECEIVE_HANDOFFS_LABEL}</div>
                     <p className="mt-0.5 text-[12px] leading-[1.5] text-octo-sage">{RECEIVE_HANDOFFS_HELP}</p>
+                    <p data-tour="project-epiku-handoffs-limits" className="mt-1 text-[12px] leading-[1.5] text-octo-mute">
+                      {RECEIVE_HANDOFFS_LIMITS}
+                    </p>
                     <Reveal open={receiveHandoffs && statusLine !== null}>
                       <p
                         role="status"

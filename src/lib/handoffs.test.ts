@@ -232,6 +232,14 @@ describe("Epiku hand-offs in the waiting list", () => {
     expect(items.map((i) => i.key)).toEqual([epikuKey(b), "workspace:w1@2026-12-14T10:00:00Z", epikuKey(a)]);
     expect(items.map((i) => (i.kind === "epiku" ? i.aside : null))).toEqual([false, null, true]);
   });
+
+  it("keeps the backend's order for hand-offs from one read, whatever their ids", () => {
+    // One read, one receivedAt: the backend lists them in Epiku's created_at order.
+    const first = epiku("ho-z", "2026-12-14T08:00:00Z");
+    const second = epiku("ho-a", "2026-12-14T08:00:00Z");
+    const items = waitingItems({ workspaces: [], runs: [], epiku: [first, second] }, () => undefined);
+    expect(items.map((i) => i.key)).toEqual([epikuKey(first), epikuKey(second)]);
+  });
 });
 
 describe("Epiku hand-off notifications", () => {

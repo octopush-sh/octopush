@@ -48,7 +48,9 @@ function stamp(iso: string): number {
 /** The waiting hand-offs, oldest first (FIFO, as Needs you orders). A staged
  *  run the app already knows has left `draft` (begun, discarded) is gone,
  *  even before the backend's next look. Epiku hand-offs set aside this
- *  session (`aside`, by key) come after the rest, oldest first too. */
+ *  session (`aside`, by key) come after the rest, oldest first too. Epiku
+ *  hand-offs from one read share their `receivedAt`: they keep the backend's
+ *  order (Epiku's `created_at`), not their random ids'. */
 export function waitingItems(
   handoffs: Handoffs,
   runStatus: (runId: string) => string | undefined,
@@ -73,7 +75,10 @@ export function waitingItems(
     }),
   ];
   const later = (i: WaitingItem) => (i.kind === "epiku" && i.aside ? 1 : 0);
-  return items.sort((a, b) => later(a) - later(b) || a.at - b.at || a.key.localeCompare(b.key));
+  const listed = new Map((handoffs.epiku ?? []).map((e, i) => [epikuKey(e), i]));
+  const asListed = (a: WaitingItem, b: WaitingItem) =>
+    a.kind === "epiku" && b.kind === "epiku" ? (listed.get(a.key) ?? 0) - (listed.get(b.key) ?? 0) : 0;
+  return items.sort((a, b) => later(a) - later(b) || a.at - b.at || asListed(a, b) || a.key.localeCompare(b.key));
 }
 
 /** Where an Epiku hand-off is said to be from in a notification: the one
