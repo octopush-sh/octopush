@@ -193,6 +193,8 @@ Current anchors:
 | `talk-attach` · `talk-send` · `talk-stop` | Talk composer bar: Attach an image · Send (the ink button; while no turn runs) · Stop (a ghost; while a turn runs) | `chat/Composer.tsx` |
 | `talk-offline` | Talk composer: the line above the card while the Mac is offline ("You're offline. Cloud models can't answer; a local model still can.") | `chat/Composer.tsx` |
 | `talk-handoff-note` | Talk composer: the line above the card while its draft holds a brief an outside agent handed over ("Written by an agent through Octopush's MCP server. Nothing is sent until you send it."; only then) | `chat/Composer.tsx` |
+| `talk-composer-resize` · `talk-composer-expand` | Talk composer: the card's top edge, the draft's resize handle ("Resize the draft"; drag, ↑ / ↓ while focused, double-click to fit the draft) · the bar's Expand the draft (`Maximize2`, ⌘⌥E) | `chat/Composer.tsx` |
+| `talk-draft-sheet` | Talk, while the draft is expanded (⌘⌥E or the bar's Maximize2): its sheet, the draft with Done and Send | `chat/DraftSheet.tsx` |
 | `talk-budget-cap` | Talk composer: the budget line above the box (only while a cap covering the conversation is reached): the cap's scope and amount, "Raise the cap", "Send this turn anyway" | `chat/BudgetCapLine.tsx` via `chat/Composer.tsx` |
 | `talk-permission-mode` | Talk composer bar: the permission-mode selector (Plan only · Ask first · Edit freely; a lock while a read-only mission forces Plan only) | `chat/PermissionModeControl.tsx` |
 | `talk-empty-starters` | Talk, in a conversation with no messages yet: the row of starters ("Review what changed" · "Ask about a file" · "Explain this workspace"), each filling the draft without sending | `chat/ChatCanvas.tsx` |

@@ -673,6 +673,9 @@ interface ChatState {
   continueErrorByCall: Record<string, string>;
   /** Text the composer takes once as its draft (a fork's turn), per workspace. */
   composerSeedByWs: Record<string, string | null>;
+  /** Workspaces whose seed not yet taken holds a brief (Test this ticket, a
+   *  hand-off, #1714): the composer opens it to be read from its start. */
+  composerBriefByWs: Record<string, boolean>;
   /** The director's live retry / pause notice, per thread (see `TurnNotice`).
    *  Per thread, so a background thread's notice is still there when the
    *  user switches back to it. */
@@ -873,12 +876,14 @@ interface ChatState {
   /** Fork from a user turn (#958): open a new thread holding the history
    *  before it, with the turn's text as the composer's draft. */
   forkThread: (workspaceId: string, threadId: string, messageId: number) => Promise<void>;
-  /** Hand the composer its seeded draft once (null when there is none). */
+  /** Hand the composer its seeded draft once (null when there is none).
+   *  Read `composerBriefByWs` first: taking the seed clears it. */
   takeComposerSeed: (workspaceId: string) => string | null;
   /** Give a workspace's composer a draft to take (after any seed it hasn't
    *  taken yet): a Talk message the secret guard held when its workspace
-   *  was left. */
-  seedComposer: (workspaceId: string, draft: string) => void;
+   *  was left. `brief` marks a brief to read before sending (Test this
+   *  ticket, a hand-off): the composer opens it at its start (#1714). */
+  seedComposer: (workspaceId: string, draft: string, opts?: { brief?: boolean }) => void;
 }
 
 /** A turn parked on a turn-limit card outlives a webview reload; when a
@@ -1609,6 +1614,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     continuingCalls: {},
     continueErrorByCall: {},
     composerSeedByWs: {},
+    composerBriefByWs: {},
     turnNoticeByThread: {},
     toolDraftByThread: {},
     model: helperModelNow("review"),
@@ -2466,17 +2472,22 @@ export const useChatStore = create<ChatState>((set, get) => {
     takeComposerSeed: (workspaceId) => {
       const seed = get().composerSeedByWs[workspaceId] ?? null;
       if (seed !== null) {
-        set((s) => ({ composerSeedByWs: { ...s.composerSeedByWs, [workspaceId]: null } }));
+        set((s) => {
+          const { [workspaceId]: _brief, ...briefs } = s.composerBriefByWs ?? {};
+          return { composerSeedByWs: { ...s.composerSeedByWs, [workspaceId]: null }, composerBriefByWs: briefs };
+        });
       }
       return seed;
     },
 
-    seedComposer: (workspaceId, draft) =>
+    seedComposer: (workspaceId, draft, opts) =>
       set((s) => ({
         composerSeedByWs: {
           ...s.composerSeedByWs,
           [workspaceId]: s.composerSeedByWs[workspaceId] ? `${s.composerSeedByWs[workspaceId]}\n\n${draft}` : draft,
         },
+        // A brief stays marked until the composer takes the seed holding it.
+        ...(opts?.brief ? { composerBriefByWs: { ...(s.composerBriefByWs ?? {}), [workspaceId]: true } } : {}),
       })),
   };
 });

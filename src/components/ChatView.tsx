@@ -40,7 +40,8 @@ export function ChatView({
   const rootRef = useRef<HTMLDivElement>(null);
   useEscStopsTurn(rootRef, workspaceId, active);
   return (
-    <div ref={rootRef} className="flex h-full min-h-0 flex-col">
+    // The canvas the composer measures its room against (#1714).
+    <div ref={rootRef} data-talk-canvas="" className="flex h-full min-h-0 flex-col">
       <ChatCanvas
         workspaceId={workspaceId}
         workspacePath={workspacePath}
