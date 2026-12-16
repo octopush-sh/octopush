@@ -340,19 +340,29 @@ test("main's fix: past the daily cap, never past the busy check, and only for ni
 
 test("chain.mjs dispatch: --main-red is refused for any other workflow, and any other flag, before gh is called", () => {
   const dir = mkdtempSync(join(tmpdir(), "chain-cli-"));
-  writeFileSync(join(dir, "gh"), `#!/bin/sh\necho "$@" >> "${join(dir, "calls")}"\necho '{"workflow_runs":[]}'\n`, { mode: 0o755 });
+  const calls = join(dir, "calls");
+  // The fake logs each call, then reads a body (gh.mjs send(): `--input -`) to its end before it answers.
+  // A fake that exits first races Node's write of the body, which then fails with EPIPE under load (#1676).
+  // Reads pass no `--input -`: they skip the read and never block.
+  writeFileSync(join(dir, "gh"), `#!/bin/sh\necho "$@" >> "${calls}"\ncase " $* " in *" --input - "*) { cat; echo; } >> "${calls}" ;; esac\necho '{"workflow_runs":[]}'\n`, { mode: 0o755 });
   const cli = (...args) => spawnSync(process.execPath, [new URL("./chain.mjs", import.meta.url).pathname, "dispatch", ...args], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, OCTOPUSH_ROUTINE_REPO: "o/r", HOME: dir } });
   for (const args of [["nightly-review.yml", "--main-red"], ["web-build.yml", "--main-red"], ["epiku-build.yml", "--main-red"], ["nightly-build.yml", "--uncapped"], ["nightly-build.yml", "--main-red", "x"], ["nightly-build.yml", "main-red"], ["ci.yml", "--main-red"]]) {
     const r = cli(...args);
     assert.equal(r.status, 64, `${args.join(" ")}: ${r.stderr}`);
     assert.match(r.stderr, /usage: /);
   }
-  assert.ok(!existsSync(join(dir, "calls")), "gh was never called");
-  // The right call reads the runs and starts the build.
+  assert.ok(!existsSync(calls), "gh was never called");
+  // The right call reads the runs and starts the build: exactly these calls, in this order, with this body.
   const ok = cli("nightly-build.yml", "--main-red");
   assert.equal(ok.status, 0, ok.stderr);
+  assert.doesNotMatch(ok.stdout, /could not start/, "the dispatch's gh call failed (chain.mjs only warns about it)");
   assert.match(ok.stdout, /^started nightly-build\.yml \(chained run 1 of at most 20 today\)$/m);
-  assert.match(readFileSync(join(dir, "calls"), "utf8"), /actions\/workflows\/nightly-build\.yml\/dispatches/);
+  const log = readFileSync(calls, "utf8").trimEnd().split("\n");
+  assert.equal(log.length, 4, log.join("\n"));
+  assert.match(log[0], /^api repos\/o\/r\/actions\/workflows\/nightly-build\.yml\/runs\?created=%3E%3D\d{4}-\d{2}-\d{2}&per_page=100&page=1$/);
+  assert.equal(log[1], "api repos/o/r/actions/workflows/nightly-build.yml/runs?per_page=30");
+  assert.equal(log[2], "api -X POST repos/o/r/actions/workflows/nightly-build.yml/dispatches --input -");
+  assert.deepEqual(JSON.parse(log[3]), { ref: "main" });
   rmSync(dir, { recursive: true, force: true });
 });
 
