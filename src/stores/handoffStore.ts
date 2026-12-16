@@ -157,7 +157,7 @@ export const useHandoffStore = create<HandoffState>((set, get) => ({
       seeded.add(key);
       // The hold first: the composer reads it as it takes the seed.
       set((s) => ({ provenanceByWs: { ...s.provenanceByWs, [workspaceId]: held } }));
-      useChatStore.getState().seedComposer(workspaceId, brief);
+      useChatStore.getState().seedComposer(workspaceId, brief, { brief: true });
       return true;
     } catch {
       // Still listed: the next open (or the card) asks again.
@@ -179,7 +179,7 @@ export const useHandoffStore = create<HandoffState>((set, get) => ({
 
   giveBack: (held, draft) => {
     get().holdFor(held);
-    useChatStore.getState().seedComposer(held.workspaceId, draft);
+    useChatStore.getState().seedComposer(held.workspaceId, draft, { brief: true });
   },
 
   holdFor: (held) => set((s) => ({ provenanceByWs: { ...s.provenanceByWs, [held.workspaceId]: held } })),

@@ -26,8 +26,9 @@ export function SkillHighlights({
       ref={scrollRef}
       aria-hidden
       data-testid="skill-highlights"
+      // As tall as the draft it sits behind (its height is the composer's
+      // room, #1714): `inset-0` sizes it, so nothing caps it here.
       className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-4 pt-3.5 pb-2 text-[14px] leading-[1.5] text-transparent"
-      style={{ maxHeight: "calc(8 * 1.25rem + 1.5rem)" }}
     >
       {any
         ? parts.map((p, i) =>

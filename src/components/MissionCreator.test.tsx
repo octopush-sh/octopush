@@ -483,7 +483,7 @@ describe("MissionCreator", () => {
       expect([call[4], call[5], call[7], call[8]]).toEqual(["test/ENG-42", "origin/ENG-42-sign-in", "test", "ephemeral"]);
       // The brief waits in the composer, unsent, read from the project's tracker.
       expect(ipcModule.ipc.getIssue).toHaveBeenCalledWith("ENG-42", "proj-1");
-      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("Open /login?next=/billing and sign in."));
+      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("Open /login?next=/billing and sign in."), { brief: true });
     });
 
     it("tests an Epiku story: from its dotted branch onto `test/ST-1.1`, with the story's text in the brief", async () => {
@@ -517,6 +517,7 @@ describe("MissionCreator", () => {
       expect(mockSeedComposer).toHaveBeenCalledWith(
         mockWorkspace.id,
         expect.stringContaining("Test ST-1.1: Sample story title\nhttps://epiku.example.com/?proyecto=sample-project\n\nDescription:\nSample story markdown"),
+        { brief: true },
       );
     });
 
@@ -544,7 +545,7 @@ describe("MissionCreator", () => {
       await gotoTask();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
-      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("couldn't be read"));
+      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("couldn't be read"), { brief: true });
     });
   });
 
