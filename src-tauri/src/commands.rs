@@ -2331,9 +2331,7 @@ fn ensure_worktree_is_idle(state: &AppState, thread_id: &str, worktree: &std::pa
         return Err(AppError::Other(crate::chat_engine::TURN_UNWINDING.into()));
     }
     if state.chat.any_unwinding(&threads) {
-        return Err(AppError::Other(
-            "A stopped turn in another conversation of this workspace is still finishing. Try again in a moment.".into(),
-        ));
+        return Err(AppError::Other(crate::chat_engine::WORKTREE_TURN_UNWINDING.into()));
     }
     if run {
         return Err(AppError::Other(

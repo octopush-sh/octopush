@@ -739,12 +739,18 @@ type CallTarget = Arc<Mutex<Target>>;
 #[derive(Default)]
 struct Target {
     /// Set once the call holds its connection's lock, just before it sends
-    /// its request; cleared once the request ended.
+    /// its request; cleared once the request ended, before the lock is let go.
     child: Option<ChildHandle>,
+    /// Set with `child` and never cleared: the request went out, so a late
+    /// abort that finds no `child` must not call it unsent.
+    sent: bool,
     /// The call is starting its server itself (the handshake runs on its
     /// thread), so an abort may stop that start. A call waiting on a start
     /// another caller began never has it.
     starting: bool,
+    /// The process this call's own start spawned, once it was registered
+    /// (`connect`): an abort kills that one and no other.
+    start: Option<ChildHandle>,
     /// The bound passed: a call that gets its connection only now never
     /// sends its request.
     aborted: bool,
@@ -757,8 +763,12 @@ enum Aborted {
     Request,
     /// The start the call itself began.
     Start,
+    /// Nothing: the call had already sent its request and it had ended, so
+    /// the request may have landed.
+    Sent,
     /// Nothing: the call hadn't sent its request (it was queued behind
-    /// another caller's, or waiting on another's start). It never will.
+    /// another caller's, waiting on another's start, or its own start had
+    /// just ended). It never will.
     Unsent,
 }
 
@@ -1147,6 +1157,10 @@ const STOPPED_CALL_TAIL: &str = "The server was stopped, so this call cannot com
 const UNSENT_CALL_TAIL: &str = "It was still waiting for the server, which another call was using, so it was never sent \
      and the server keeps running.";
 
+/// What a call ended after its request had gone out and come back says
+/// last: nothing was stopped, and the request may have landed.
+const SENT_CALL_TAIL: &str = "It had already sent its request, so the change may exist — check before retrying.";
+
 /// The reason a call aborted before it was sent returns with, on its thread.
 const STOPPED_BEFORE_SENT: &str = "the call was stopped before it was sent";
 
@@ -1213,7 +1227,11 @@ pub async fn call_bounded_until(
             aborted = what;
         }
     }
-    let tail = if aborted == Aborted::Unsent { UNSENT_CALL_TAIL } else { STOPPED_CALL_TAIL };
+    let tail = match aborted {
+        Aborted::Request | Aborted::Start => STOPPED_CALL_TAIL,
+        Aborted::Sent => SENT_CALL_TAIL,
+        Aborted::Unsent => UNSENT_CALL_TAIL,
+    };
     if by_stop {
         return Err(format!("Stopped: `{namespaced}` hadn't answered when the turn was stopped. {tail}"));
     }
@@ -1366,36 +1384,41 @@ impl McpRegistry {
     }
 
     /// Stop a server's start in progress (its handshake), for a call that
-    /// timed out while it was starting the server itself. A live connection
-    /// is left alone: it isn't the one that call was waiting on.
-    fn abort_start(&self, name: &str) {
-        let pending = self.pending.lock().get(name).cloned();
-        if let Some(child) = pending {
-            tracing::warn!(server = %name, reason = "a call timed out while it started", "stopping MCP server");
-            kill_and_reap(&child);
-        }
+    /// timed out while it was starting the server itself: `child`, the
+    /// process that start spawned, while it is still pending. A live
+    /// connection is left alone: it isn't the one that call was waiting on.
+    /// Says whether it stopped anything; a start whose handshake already
+    /// ended has nothing left to stop.
+    fn abort_start(&self, name: &str, child: &ChildHandle) -> bool {
+        let pending = self.pending.lock().get(name).filter(|p| Arc::ptr_eq(p, child)).cloned();
+        let Some(child) = pending else { return false };
+        tracing::warn!(server = %name, reason = "a call timed out while it started", "stopping MCP server");
+        kill_and_reap(&child);
+        true
     }
 
     /// After `call_bounded`'s bound: stop what the call was using, and make
     /// sure it never sends its request if it hadn't yet. Only what is the
     /// call's own: the process it sent its request to, or the start it
     /// began. A call that was queued behind another caller's request, or
-    /// waiting on another's start, stops nothing; it just never sends.
+    /// waiting on another's start, stops nothing; it just never sends. What
+    /// it returns says what happened, so the error the model reads is true.
     fn abort_call(&self, name: &str, target: &CallTarget) -> Aborted {
-        let (child, starting) = {
+        let (child, sent, starting, start) = {
             let mut t = target.lock();
             t.aborted = true;
-            (t.child.take(), t.starting)
+            (t.child.take(), t.sent, t.starting, t.start.clone())
         };
         match child {
             Some(child) => {
                 self.abort_connection(name, &child);
                 Aborted::Request
             }
-            None if starting => {
-                self.abort_start(name);
-                Aborted::Start
-            }
+            // Its request went out and ended: there is nothing to stop.
+            None if sent => Aborted::Sent,
+            // Not registered yet: `connect` sees `aborted` and stops it.
+            None if starting && start.is_none() => Aborted::Start,
+            None if starting && start.as_ref().is_some_and(|c| self.abort_start(name, c)) => Aborted::Start,
             None => {
                 tracing::info!(server = %name, "an MCP call ended before it was sent; its server keeps running");
                 Aborted::Unsent
@@ -1474,8 +1497,17 @@ impl McpRegistry {
     /// its process was registered stops it here: its abort found nothing.
     fn connect(&self, name: &str, cfg: &McpServerConfig, target: Option<&CallTarget>) -> Result<Connection, String> {
         let (child, values) = Self::spawn(name, cfg, &*self.secrets)?;
-        self.pending.lock().insert(name.to_string(), Arc::clone(&child));
-        if target.is_some_and(|t| t.lock().aborted) {
+        // Registered under the call's lock: its abort either finds this
+        // process or has already marked the call aborted for the check here.
+        let aborted = {
+            let call = target.map(|t| t.lock());
+            self.pending.lock().insert(name.to_string(), Arc::clone(&child));
+            call.map(|mut t| {
+                t.start = Some(Arc::clone(&child));
+                t.aborted
+            })
+        };
+        if aborted == Some(true) {
             kill_and_reap(&child);
         }
         // A server that echoes its own env or Keychain values can't show
@@ -1664,7 +1696,9 @@ impl McpRegistry {
         let finished = self.finish_start(name, cfg, resets, started);
         // Still under the per-server lock: no other start can have begun.
         if let Some(target) = target {
-            target.lock().starting = false;
+            let mut t = target.lock();
+            t.starting = false;
+            t.start = None;
         }
         finished
     }
@@ -1850,13 +1884,16 @@ impl McpRegistry {
                 return Err(McpCallError::Connection { server, reason: STOPPED_BEFORE_SENT.into() });
             }
             t.child = Some(child);
+            t.sent = true;
         }
         let answer = wire.request("tools/call", json!({ "name": tool, "arguments": input }));
-        drop(wire);
-        // Answered (or failed): a late abort has nothing of this call's to stop.
+        // Answered (or failed): a late abort has nothing of this call's to
+        // stop. Let go of the process before the connection, so a late abort
+        // never kills it under the next caller's request (#1684).
         if let Some(target) = target {
             target.lock().child = None;
         }
+        drop(wire);
         let result = match answer {
             Ok(r) => r,
             // The server answered: it is alive, so its connection stays.
@@ -2760,6 +2797,44 @@ done
         let err = waiting.join().unwrap().unwrap_err().to_string();
         assert!(err.contains(STOPPED_BEFORE_SENT), "{err}");
         assert_eq!(log_lines(&log, "start"), 1, "no second process for the aborted call");
+    }
+
+    /// A stop or a bound that wins the race just after the call answered:
+    /// nothing is stopped, and the call is never said to be unsent, since
+    /// its request reached the server.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_abort_of_a_call_that_answered_says_it_was_sent() {
+        let (_dir, _log, servers) = echo_worktree("pong");
+        let reg = McpRegistry::trusting_projects();
+        let target = CallTarget::default();
+        assert_eq!(reg.call_on(&servers, "mcp__fix__echo", &json!({}), Some(&target)).unwrap().text, "pong");
+        assert!(target.lock().child.is_none(), "let go of once it answered");
+        let child = Arc::clone(&reg.conns.lock()["fix"].child);
+        assert_eq!(reg.abort_call("fix", &target), Aborted::Sent);
+        assert!(!reaped(&child) && reg.conns.lock().contains_key("fix"), "the server keeps running");
+    }
+
+    /// An abort after the call's own start ended (its handshake done, the
+    /// call not yet past `ensure_for`) has no start left to stop: it says
+    /// unsent, and the live server stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_abort_after_the_calls_own_start_ended_stops_nothing() {
+        let (_dir, _log, servers) = echo_worktree("pong");
+        let reg = McpRegistry::trusting_projects();
+        let (_, child) = reg.ensure("fix", &servers["fix"]).unwrap();
+        let target = CallTarget::default();
+        {
+            let mut t = target.lock();
+            t.starting = true;
+            t.start = Some(Arc::clone(&child));
+        }
+        assert_eq!(reg.abort_call("fix", &target), Aborted::Unsent);
+        assert!(!reaped(&child) && reg.conns.lock().contains_key("fix"), "nothing was stopped");
+        // And the call never sends.
+        let err = reg.call_on(&servers, "mcp__fix__echo", &json!({}), Some(&target)).unwrap_err().to_string();
+        assert!(err.contains(STOPPED_BEFORE_SENT), "{err}");
     }
 
     #[cfg(unix)]

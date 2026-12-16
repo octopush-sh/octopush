@@ -377,9 +377,11 @@ tokio::task_local! {
 /// already ended (#1684): a turn ended from outside that came back from
 /// where it was blocked. Its writes are dropped: the conversation, the
 /// next turn's rows included, has moved on without it. `false` outside a
-/// turn (a note written from outside, a blocking thread).
+/// turn (a note written from outside, a blocking thread). Asks how it
+/// ended, not whether: a turn that ends itself while its code still runs
+/// keeps writing.
 pub fn ended_here() -> bool {
-    TURN.try_with(|turn| turn.ended()).unwrap_or(false)
+    TURN.try_with(|turn| turn.ended_from_outside()).unwrap_or(false)
 }
 
 /// Settles a turn's backstop as it drops ([`Backstop::settle`]): hold one

@@ -4430,8 +4430,15 @@ pub const TURN_BUSY: &str = "A turn is already running in this conversation.";
 
 /// Why a rewind or a cut of a conversation waits (#1684): Stop ended a turn
 /// there from outside, and its code hasn't come back from where it was
-/// blocked yet.
-pub const TURN_UNWINDING: &str = "A stopped turn in this conversation is still finishing. Try again in a moment.";
+/// blocked yet. That may take long, or never happen (#1681), so the copy
+/// promises no moment: it names what holds it back and what clears it.
+pub const TURN_UNWINDING: &str = "A stopped turn in this conversation is still finishing what it was blocked on. \
+     This works again once it has, or after Octopush restarts.";
+
+/// [`TURN_UNWINDING`] for a file rewind held back by another conversation
+/// sharing the worktree.
+pub const WORKTREE_TURN_UNWINDING: &str = "A stopped turn in another conversation of this workspace is still \
+     finishing what it was blocked on. Rewinding files works again once it has, or after Octopush restarts.";
 
 /// Why a write of a turn Stop already ended is dropped (#1684); logged only.
 const ENDED_TURN_WRITE: &str = "the turn was already ended by Stop; its write was dropped";
@@ -11259,6 +11266,16 @@ mod tests {
         let turn = src.find("async fn run_agentic_turn(").unwrap();
         let loop_body = &src[turn..turn + src[turn..].find("\nfn git_status_files").unwrap()];
         assert!(!loop_body.contains(".insert_chat_message("), "the director writes rows only through the writers");
+    }
+
+    /// A turn ended from outside may never come back (#1681), so a refusal
+    /// it holds up promises no moment: it says what clears it.
+    #[test]
+    fn an_unwinding_refusal_says_what_clears_it() {
+        for copy in [TURN_UNWINDING, WORKTREE_TURN_UNWINDING] {
+            assert!(!copy.contains("in a moment"), "{copy}");
+            assert!(copy.contains("once it has, or after Octopush restarts."), "{copy}");
+        }
     }
 
     #[test]
