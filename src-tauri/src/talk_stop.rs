@@ -12,14 +12,17 @@
 //!    `AbortHandle`). It stops at its next await and ends there as a stop
 //!    between rounds ends it: the stopped note, its checkpoint, the thread
 //!    released, then `done`. Every row its earlier rounds wrote stays; the
-//!    round it was in leaves what it had already saved. Right before the
-//!    abort, the cards the turn may have raised since Stop are denied and,
-//!    when it waits on the shared shell, the shell is interrupted.
+//!    round it was in leaves what it had already saved. The cards the turn
+//!    may have raised since Stop are denied as soon as the watch finds it
+//!    still running, and again right before the abort; then, when it waits
+//!    on the shared shell, the shell is interrupted.
 //!    A turn that is **winding down** on its own ([`Backstop::set_winding`]:
 //!    a command exiting after Ctrl-C, a fan-out whose sub-agents are
 //!    stopping) is given up to [`Grace::winding`] from Stop first, so the
 //!    rows it finishes land as after any stop; the watch says so once
-//!    ([`Backstop::on_wait`]).
+//!    ([`Backstop::on_wait`]). The first denial lets a card raised in the
+//!    race just after Stop (a sub-agent's) end its wait at once; a turn
+//!    that isn't winding then has [`AFTER_DENIAL`] to end on its own.
 //! 2. [`Grace::abort`] after that, a turn still running is blocked outside
 //!    any await, where no abort lands. It is **ended from outside**: the
 //!    thread is released and `done` sent, so the composer unlocks and the
@@ -27,6 +30,13 @@
 //!
 //! Each ending happens once, whoever gets there first: the release with
 //! `done` ([`Backstop::finish`]), and the stopped note ([`Backstop::claim_note`]).
+//!
+//! A turn ended from outside may still run until its next await (#1684).
+//! From then on it writes nothing: its rows are dropped ([`ended_here`],
+//! which the engine's row writers ask), its after-turn checkpoint isn't
+//! taken, and until its code is done ([`Backstop::settle`]) it counts as
+//! unwinding ([`Backstop::unwinding`]), which a rewind or a cut of the
+//! conversation waits for.
 //! The turn also says which phase it is in ([`Backstop::enter`]): each
 //! phase's time is logged (at debug, a warning past [`SLOW_PHASE`]), and a
 //! turn Stop has to abort names the phase it was stuck in.
@@ -40,6 +50,11 @@ use std::time::{Duration, Instant};
 
 /// A phase that took longer than this is logged as a warning.
 pub const SLOW_PHASE: Duration = Duration::from_secs(30);
+
+/// After the watch denies the cards, how long a turn that isn't winding
+/// down has to end on its own before the abort: a denied card may be what
+/// it waited on, and it then ends as any stop does, not aborted.
+pub const AFTER_DENIAL: Duration = Duration::from_millis(500);
 
 /// How long Stop waits for a turn to end on its own before each step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +70,8 @@ pub struct Grace {
 }
 
 impl Default for Grace {
-    /// 3 s, then 1 s: inside the 5 s after which the composer unlocks
-    /// itself (`chatStore`'s `STOP_FALLBACK_MS`). A turn winding down gets
+    /// 3 s, then [`AFTER_DENIAL`] and 1 s: inside the 5 s after which the
+    /// composer unlocks itself (`chatStore`'s `STOP_FALLBACK_MS`). A turn winding down gets
     /// up to 20 s, which the watch announces so the composer waits too.
     fn default() -> Self {
         Grace { stop: Duration::from_secs(3), abort: Duration::from_secs(1), winding: Duration::from_secs(20) }
@@ -85,6 +100,10 @@ pub struct Backstop {
     watched: AtomicBool,
     /// The turn's end (the thread released, `done` sent) has happened.
     ended: AtomicBool,
+    /// That end came from outside (step 2), while the turn's code still ran.
+    outside: AtomicBool,
+    /// The turn's code is done: its future returned or was dropped.
+    settled: AtomicBool,
     /// The stopped note is written, or being written.
     noted: AtomicBool,
     /// The turn waits on its conversation's shared shell, which an abort
@@ -116,6 +135,8 @@ impl Backstop {
             abort,
             watched: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            outside: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
             noted: AtomicBool::new(false),
             in_shell: AtomicBool::new(false),
             winding: Mutex::new(None),
@@ -193,12 +214,43 @@ impl Backstop {
         self.ended.load(Ordering::Acquire)
     }
 
+    /// The conversation this turn runs on.
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    /// Whether Stop's backstop ended the turn from outside.
+    pub fn ended_from_outside(&self) -> bool {
+        self.outside.load(Ordering::Acquire)
+    }
+
+    /// The turn's code is done (its future returned or was dropped).
+    pub fn settle(&self) {
+        self.settled.store(true, Ordering::Release);
+    }
+
+    /// Ended from outside while its code may still run and write: a rewind
+    /// or a cut of the conversation waits until it settles (#1684).
+    pub fn unwinding(&self) -> bool {
+        self.ended_from_outside() && !self.settled.load(Ordering::Acquire)
+    }
+
     /// End the turn, once: its thread is released, then `done` is sent, so
     /// a view that reads the running threads when `done` lands never finds
     /// it listed. `false` when it had already ended.
     pub fn finish(&self) -> bool {
+        self.end(false)
+    }
+
+    /// [`Self::finish`]; `outside` when Stop's backstop ends it while its
+    /// code still runs, which is marked before the release so the release
+    /// sees it.
+    fn end(&self, outside: bool) -> bool {
         if self.ended.swap(true, Ordering::AcqRel) {
             return false;
+        }
+        if outside {
+            self.outside.store(true, Ordering::Release);
         }
         let (phase, took) = self.phase();
         self.log_phase(&phase, took);
@@ -233,28 +285,38 @@ impl Backstop {
     /// Stop was pressed: watch the turn on a plain thread (independent of
     /// the async runtime, which a blocked turn may be starving), aborting
     /// it and then ending it from outside if it doesn't end on its own
-    /// within `grace`. `at_abort` runs right before the abort, with whether
-    /// the turn waits on the shared shell: it denies the cards the turn
-    /// raised since Stop and interrupts the shell. A turn already watched
-    /// gets no second watch.
-    pub fn watch(self: &Arc<Self>, grace: Grace, at_abort: impl FnOnce(&str, bool) + Send + 'static) {
+    /// within `grace`. `deny` denies the cards the turn raised since Stop:
+    /// it runs once the turn is still running after [`Grace::stop`], and
+    /// again right before the abort. `interrupt` interrupts the shared
+    /// shell right before the abort, when the turn waits there. A turn
+    /// already watched gets no second watch.
+    pub fn watch(
+        self: &Arc<Self>,
+        grace: Grace,
+        deny: impl Fn(&str) + Send + 'static,
+        interrupt: impl FnOnce(&str) + Send + 'static,
+    ) {
         if self.watched.swap(true, Ordering::AcqRel) || self.ended() {
             return;
         }
         let backstop = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("talk-stop-watch".into())
-            .spawn(move || backstop.run_watch(grace, at_abort));
+            .spawn(move || backstop.run_watch(grace, deny, interrupt));
         if let Err(e) = spawned {
             tracing::error!(error = %e, "could not watch a stopped Talk turn");
         }
     }
 
-    fn run_watch(&self, grace: Grace, at_abort: impl FnOnce(&str, bool)) {
+    fn run_watch(&self, grace: Grace, deny: impl Fn(&str), interrupt: impl FnOnce(&str)) {
         let stopped = Instant::now();
         if self.wait_for_end(grace.stop) {
             return;
         }
+        // Still running: a card raised in the race just after Stop (a
+        // sub-agent's, say) would hold a fan-out winding down until the
+        // cap, and the abort would then drop its finished reports (#1685).
+        deny(&self.thread_id);
         if self.wait_while_winding(stopped + grace.winding, grace.abort) {
             return;
         }
@@ -265,7 +327,12 @@ impl Backstop {
             in_phase_ms = took.as_millis() as u64,
             "Stop: the Talk turn didn't end in time; aborting it"
         );
-        at_abort(&self.thread_id, self.in_shell.load(Ordering::Relaxed));
+        // A card raised while it wound down is denied too: a wait the abort
+        // doesn't reach at once (a sub-agent's task) never outlives it.
+        deny(&self.thread_id);
+        if self.in_shell.load(Ordering::Relaxed) {
+            interrupt(&self.thread_id);
+        }
         self.abort.abort();
         if self.wait_for_end(grace.abort) {
             return;
@@ -277,13 +344,15 @@ impl Backstop {
             in_phase_ms = took.as_millis() as u64,
             "Stop: the Talk turn is blocked outside an await; ending it from outside"
         );
-        self.finish();
+        self.end(true);
         self.write_note();
     }
 
     /// While the turn winds down on its own, wait for it, until `until` at
     /// the latest, then `tail` more once it is no longer winding (the rows
-    /// it finished are saved; its own ending is next). Whether it ended.
+    /// it finished are saved; its own ending is next). A turn that isn't
+    /// winding gets [`AFTER_DENIAL`]: the card just denied may be what it
+    /// waited on. Whether it ended.
     fn wait_while_winding(&self, until: Instant, tail: Duration) -> bool {
         let mut waited = false;
         loop {
@@ -306,7 +375,7 @@ impl Backstop {
                 }
                 Some(_) => return self.ended(),
                 None if waited => return self.wait_for_end(tail),
-                None => return self.ended(),
+                None => return self.wait_for_end(AFTER_DENIAL),
             }
         }
     }
@@ -324,17 +393,45 @@ impl Backstop {
     }
 }
 
+tokio::task_local! {
+    /// The backstop of the turn whose future runs here (`run_under`).
+    static TURN: Arc<Backstop>;
+}
+
+/// Whether the code running now is a Talk turn's that Stop's backstop has
+/// already ended (#1684): a turn ended from outside that came back from
+/// where it was blocked. Its writes are dropped: the conversation, the
+/// next turn's rows included, has moved on without it. `false` outside a
+/// turn (a note written from outside, a blocking thread). Asks how it
+/// ended, not whether: a turn that ends itself while its code still runs
+/// keeps writing.
+pub fn ended_here() -> bool {
+    TURN.try_with(|turn| turn.ended_from_outside()).unwrap_or(false)
+}
+
+/// Settles a turn's backstop as it drops ([`Backstop::settle`]): hold one
+/// for as long as the turn's code may run, whatever way it ends.
+pub struct Settled(pub Arc<Backstop>);
+
+impl Drop for Settled {
+    fn drop(&mut self) {
+        self.0.settle();
+    }
+}
+
 /// Run a turn's (or a continuation's) future under its backstop. `None`
 /// when Stop's backstop aborted it: it then ends as a stop between rounds
 /// ends it, with its stopped note written once. The note is written on a
 /// blocking thread and not waited for: it may wait on the database, which
 /// must not hold back the turn's `done`. Every row its earlier rounds wrote
-/// stays; the round it was in keeps what it had saved.
+/// stays; the round it was in keeps what it had saved. Inside it,
+/// [`ended_here`] says whether the turn was ended from outside.
 pub async fn run_under<T>(
     backstop: &Arc<Backstop>,
     registration: AbortRegistration,
     turn: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    let turn = TURN.scope(Arc::clone(backstop), turn);
     match futures_util::future::Abortable::new(turn, registration).await {
         Ok(out) => Some(out),
         Err(futures_util::future::Aborted) => {
@@ -381,15 +478,14 @@ mod tests {
         }
     }
 
-    /// Each call the watch made right before its abort: the thread, and
-    /// whether the turn waited on the shared shell.
-    type AbortLog = Arc<Mutex<Vec<(String, bool)>>>;
+    /// What the watch did, in order: `deny t1`, `interrupt t1`.
+    type StepLog = Arc<Mutex<Vec<String>>>;
 
-    /// What the watch did right before its abort.
-    fn at_abort_log() -> (AbortLog, impl FnOnce(&str, bool) + Send + 'static) {
+    /// A watch's `deny` and `interrupt`, logged.
+    fn step_log() -> (StepLog, impl Fn(&str) + Send + 'static, impl FnOnce(&str) + Send + 'static) {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let l = Arc::clone(&log);
-        (log, move |thread: &str, in_shell: bool| l.lock().push((thread.to_string(), in_shell)))
+        let (d, i) = (Arc::clone(&log), Arc::clone(&log));
+        (log, move |thread: &str| d.lock().push(format!("deny {thread}")), move |thread: &str| i.lock().push(format!("interrupt {thread}")))
     }
 
     #[test]
@@ -406,13 +502,13 @@ mod tests {
     #[test]
     fn a_turn_that_ends_within_the_grace_is_left_alone() {
         let (b, _reg, seen) = counted("t1");
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         b.set_in_shell(true);
-        b.watch(QUICK, at_abort);
+        b.watch(QUICK, deny, interrupt);
         b.finish();
         std::thread::sleep(QUICK.stop + QUICK.abort + Duration::from_millis(200));
         assert_eq!(*seen.lock(), ["release", "done"], "no note, no second done");
-        assert!(aborts.lock().is_empty(), "nothing was denied, interrupted or aborted");
+        assert!(steps.lock().is_empty(), "nothing was denied, interrupted or aborted");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,12 +518,13 @@ mod tests {
         let turn = Abortable::new(std::future::pending::<()>(), reg);
         let started = Instant::now();
         let grace = Grace { stop: Duration::from_millis(200), abort: Duration::from_secs(10), ..QUICK };
-        let (aborts, at_abort) = at_abort_log();
-        b.watch(grace, at_abort);
+        let (steps, deny, interrupt) = step_log();
+        b.watch(grace, deny, interrupt);
         assert!(tokio::time::timeout(Duration::from_secs(5), turn).await.expect("aborted in time").is_err(), "the abort lands at the await");
         assert!(started.elapsed() >= grace.stop);
-        // Cards raised since Stop are denied right before the abort, shell or not.
-        assert_eq!(*aborts.lock(), [("t1".to_string(), false)]);
+        // Cards raised since Stop are denied once the turn is found still
+        // running and again right before the abort; no shell, no interrupt.
+        assert_eq!(*steps.lock(), ["deny t1", "deny t1"]);
         assert!(seen.lock().is_empty(), "the turn's own ending runs next, not the watch's");
         assert_eq!(b.phase().0, "round 3: tool mcp__tracker__activity", "the log names where it was stuck");
         // That ending: the watch sees it and does nothing more.
@@ -439,18 +536,58 @@ mod tests {
     fn a_turn_blocked_outside_an_await_is_ended_from_outside_once() {
         let (b, _reg, seen) = counted("t1");
         b.set_usage(TurnUsage { input: 7, ..TurnUsage::default() });
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         b.set_in_shell(true);
-        b.watch(QUICK, at_abort);
-        b.watch(QUICK, |_, _| panic!("a second Stop starts no second watch"));
+        b.watch(QUICK, deny, interrupt);
+        b.watch(QUICK, |_| panic!("a second Stop starts no second watch"), |_| panic!("nor interrupts twice"));
         wait_until("the turn ends from outside", || b.ended());
         wait_until("its note is written", || seen.lock().len() == 3);
         assert_eq!(*seen.lock(), ["release", "done", "note"]);
-        assert_eq!(*aborts.lock(), [("t1".to_string(), true)], "a turn in the shared shell has it interrupted");
+        assert_eq!(*steps.lock(), ["deny t1", "deny t1", "interrupt t1"], "a turn in the shared shell has it interrupted");
         // The blocked turn comes back later: its own ending finds both taken.
         assert!(!b.finish());
         assert!(!b.claim_note());
         assert_eq!(seen.lock().len(), 3);
+        // Ended from outside, it unwinds until its code is done.
+        assert!(b.ended_from_outside() && b.unwinding());
+        drop(Settled(Arc::clone(&b)));
+        assert!(!b.unwinding());
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_its_own_never_unwinds() {
+        let (b, _reg, _seen) = counted("t1");
+        assert!(b.finish());
+        assert!(!b.ended_from_outside() && !b.unwinding());
+        assert_eq!(b.thread_id(), "t1");
+    }
+
+    /// A turn ended from outside comes back from where it was blocked: from
+    /// then on its own code knows (`ended_here`), so its writes are dropped
+    /// (#1684). Before the end, and outside any turn, it reads `false`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_ended_from_outside_knows_it_when_it_comes_back() {
+        let (b, reg, seen) = counted("t1");
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let turn = async move {
+            let before = ended_here();
+            // Blocked outside any await: no abort lands here.
+            blocked.recv().unwrap();
+            (before, ended_here())
+        };
+        let runs = Arc::clone(&b);
+        let running = tokio::spawn(async move { run_under(&runs, reg, turn).await });
+        let (_steps, deny, interrupt) = step_log();
+        b.watch(QUICK, deny, interrupt);
+        let ended = Arc::clone(&b);
+        tokio::task::spawn_blocking(move || wait_until("the turn ends from outside", || ended.ended())).await.unwrap();
+        assert!(b.unwinding());
+        unblock.send(()).unwrap();
+        let (before, after) = running.await.unwrap().expect("it never reached an await, so no abort landed");
+        assert!(!before, "a running turn may write");
+        assert!(after, "once ended from outside, it may not");
+        assert!(!ended_here(), "outside a turn");
+        wait_until("its note is written", || seen.lock().len() == 3);
     }
 
     /// A command exiting after Ctrl-C, or a fan-out stopping, is waited for
@@ -463,16 +600,17 @@ mod tests {
         let w = Arc::clone(&waits);
         b.on_wait(move |why, left| w.lock().push((why, left)));
         b.set_winding(Some(Winding::Command));
-        let (aborts, at_abort) = at_abort_log();
+        b.set_in_shell(true);
+        let (steps, deny, interrupt) = step_log();
         let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(300), winding: Duration::from_secs(5) };
-        b.watch(grace, at_abort);
+        b.watch(grace, deny, interrupt);
         // The command exits 1 s after Stop; the turn saves its row and ends.
         std::thread::sleep(Duration::from_secs(1));
         b.set_winding(None);
         std::thread::sleep(Duration::from_millis(100));
         assert!(b.finish());
         std::thread::sleep(grace.abort + Duration::from_millis(200));
-        assert!(aborts.lock().is_empty(), "not aborted: {:?}", aborts.lock());
+        assert_eq!(*steps.lock(), ["deny t1"], "denied once it was found running, never aborted");
         assert_eq!(*seen.lock(), ["release", "done"]);
         let waits = waits.lock();
         assert_eq!(waits.len(), 1, "said once");
@@ -484,14 +622,54 @@ mod tests {
     fn a_turn_winding_down_past_its_cap_is_aborted() {
         let (b, _reg, seen) = counted("t1");
         b.set_winding(Some(Winding::SubAgents));
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(100), winding: Duration::from_millis(700) };
         let started = Instant::now();
-        b.watch(grace, at_abort);
+        b.watch(grace, deny, interrupt);
         wait_until("the turn ends from outside", || b.ended());
         assert!(started.elapsed() >= grace.winding, "{:?}", started.elapsed());
-        assert_eq!(aborts.lock().len(), 1);
+        assert_eq!(*steps.lock(), ["deny t1", "deny t1"], "denied at the grace and again before the abort");
         wait_until("its note is written", || seen.lock().len() == 3);
+    }
+
+    /// A card raised in the race just after Stop is denied as soon as the
+    /// watch finds the turn still running, not only at the abort: a fan-out
+    /// it held can then wind down well before the cap (#1685).
+    #[test]
+    fn a_turn_still_running_at_the_grace_has_its_cards_denied_then() {
+        let (b, _reg, _seen) = counted("t1");
+        b.set_winding(Some(Winding::SubAgents));
+        let (steps, deny, interrupt) = step_log();
+        let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(100), winding: Duration::from_secs(10) };
+        let started = Instant::now();
+        b.watch(grace, deny, interrupt);
+        wait_until("the first denial", || !steps.lock().is_empty());
+        let took = started.elapsed();
+        assert!(took >= grace.stop && took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(*steps.lock(), ["deny t1"]);
+        // The fan-out, freed, saves its rows and the turn ends on its own.
+        b.set_winding(None);
+        assert!(b.finish());
+        std::thread::sleep(grace.abort + Duration::from_millis(200));
+        assert_eq!(*steps.lock(), ["deny t1"], "no abort");
+    }
+
+    /// A turn that isn't winding down but waits on a card ends on its own
+    /// once the watch denies it: it is given [`AFTER_DENIAL`], not aborted
+    /// the moment after the denial.
+    #[test]
+    fn a_turn_freed_by_the_denial_ends_on_its_own() {
+        let (b, _reg, seen) = counted("t1");
+        let (steps, deny, interrupt) = step_log();
+        let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(100), winding: Duration::from_secs(10) };
+        b.watch(grace, deny, interrupt);
+        wait_until("the denial", || !steps.lock().is_empty());
+        // The card's wait ends; the turn writes its rows and ends.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(b.finish());
+        std::thread::sleep(AFTER_DENIAL + grace.abort);
+        assert_eq!(*steps.lock(), ["deny t1"], "not aborted");
+        assert_eq!(*seen.lock(), ["release", "done"]);
     }
 
     /// Once it is no longer winding, the turn has a moment to end on its
@@ -500,16 +678,16 @@ mod tests {
     fn a_turn_done_winding_gets_a_moment_to_end() {
         let (b, _reg, seen) = counted("t1");
         b.set_winding(Some(Winding::Command));
-        let (aborts, at_abort) = at_abort_log();
+        let (steps, deny, interrupt) = step_log();
         let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(600), winding: Duration::from_secs(5) };
-        b.watch(grace, at_abort);
+        b.watch(grace, deny, interrupt);
         std::thread::sleep(Duration::from_millis(400));
         b.set_winding(None);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(aborts.lock().is_empty(), "no abort while it can still end on its own");
+        assert_eq!(*steps.lock(), ["deny t1"], "no abort while it can still end on its own");
         assert!(b.finish());
         std::thread::sleep(Duration::from_millis(600));
-        assert!(aborts.lock().is_empty());
+        assert_eq!(*steps.lock(), ["deny t1"]);
         assert_eq!(*seen.lock(), ["release", "done"]);
     }
 
