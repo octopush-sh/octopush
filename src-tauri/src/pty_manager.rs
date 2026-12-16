@@ -149,6 +149,10 @@ pub struct PtyManager {
     /// is no longer the current one belongs to a shell that was replaced
     /// ([`Self::restart_or_attach`]), so its exit is not the terminal's.
     generations: Generations,
+    /// The shells this manager put behind a ship-nothing barrier and the
+    /// terminals it restarted behind one (#1713): what keeps a restart from
+    /// feeding on itself when the OS can't say how a shell started.
+    ledger: crate::ship_barrier::Ledger,
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -162,7 +166,16 @@ impl PtyManager {
             client,
             active: HashMap::new(),
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            ledger: crate::ship_barrier::Ledger::default(),
         }
+    }
+
+    /// Whether terminal `id`, whose process the daemon names `pid`, must be
+    /// restarted behind the ship-nothing barrier whose shims are in `bin`
+    /// (#1275): never the shell this manager spawned behind it, and at most
+    /// once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
+    pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str) -> bool {
+        self.ledger.must_restart(id, pid, bin, crate::ship_barrier::read_shell)
     }
 
     /// A new reader generation for `id`: every reader started before it is
@@ -181,15 +194,18 @@ impl PtyManager {
     /// removed, and a fresh shell starts behind the barrier where the OS says
     /// the old one sat (`ship_barrier::unheld_cwd`), attached here, and
     /// `pty://restarted` tells the pane. The old reader's exit is not
-    /// forwarded.
+    /// forwarded. The new shell is noted as this manager's, behind the
+    /// barrier, so neither this path nor the sweep restarts it again for
+    /// the same posture (#1713).
     pub fn restart_or_attach(&mut self, app: AppHandle, opts: SpawnOptions) -> AppResult<SpawnMode> {
-        let here = crate::ship_barrier::unheld_cwd(&self.client, &opts.id, &opts.env, &opts.cwd)
+        let here = crate::ship_barrier::unheld_cwd(&self.client, &self.ledger, &opts.id, &opts.env, &opts.cwd, crate::ship_barrier::read_shell)
             .map_err(crate::error::AppError::Other)?;
         let Some(here) = here else { return self.spawn_or_attach(app, opts) };
         let id = opts.id.clone();
         let generation = self.next_generation(&id);
         self.client.remove(&id)?;
         let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
+        self.ledger.restarted(&id, &opts.env, pid);
         let rx = self.client.attach(&id, 0)?;
         start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
@@ -207,7 +223,7 @@ impl PtyManager {
         let id = opts.id.clone();
 
         // Ask the daemon to start the shell.
-        client.spawn(
+        let pid = client.spawn(
             &id,
             &opts.cwd,
             &opts.env,
@@ -215,6 +231,7 @@ impl PtyManager {
             opts.rows,
             opts.cols,
         )?;
+        self.ledger.spawned(&id, &opts.env, pid);
 
         // Attach: get an event receiver for live output.
         let rx = client.attach(&id, 0)?;
@@ -266,6 +283,7 @@ impl PtyManager {
                 opts.rows,
                 opts.cols,
             )?;
+            self.ledger.spawned(&id, &opts.env, pid);
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
@@ -294,6 +312,7 @@ impl PtyManager {
     /// Used when the user deletes a terminal (vs. merely closing the pane).
     pub fn remove(&mut self, id: &str) -> AppResult<()> {
         self.active.remove(id);
+        self.ledger.forget(id);
         self.client.remove(id)
     }
 
