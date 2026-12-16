@@ -27,6 +27,13 @@
 //!
 //! Each ending happens once, whoever gets there first: the release with
 //! `done` ([`Backstop::finish`]), and the stopped note ([`Backstop::claim_note`]).
+//!
+//! A turn ended from outside may still run until its next await (#1684).
+//! From then on it writes nothing: its rows are dropped ([`ended_here`],
+//! which the engine's row writers ask), its after-turn checkpoint isn't
+//! taken, and until its code is done ([`Backstop::settle`]) it counts as
+//! unwinding ([`Backstop::unwinding`]), which a rewind or a cut of the
+//! conversation waits for.
 //! The turn also says which phase it is in ([`Backstop::enter`]): each
 //! phase's time is logged (at debug, a warning past [`SLOW_PHASE`]), and a
 //! turn Stop has to abort names the phase it was stuck in.
@@ -85,6 +92,10 @@ pub struct Backstop {
     watched: AtomicBool,
     /// The turn's end (the thread released, `done` sent) has happened.
     ended: AtomicBool,
+    /// That end came from outside (step 2), while the turn's code still ran.
+    outside: AtomicBool,
+    /// The turn's code is done: its future returned or was dropped.
+    settled: AtomicBool,
     /// The stopped note is written, or being written.
     noted: AtomicBool,
     /// The turn waits on its conversation's shared shell, which an abort
@@ -116,6 +127,8 @@ impl Backstop {
             abort,
             watched: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            outside: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
             noted: AtomicBool::new(false),
             in_shell: AtomicBool::new(false),
             winding: Mutex::new(None),
@@ -193,12 +206,43 @@ impl Backstop {
         self.ended.load(Ordering::Acquire)
     }
 
+    /// The conversation this turn runs on.
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    /// Whether Stop's backstop ended the turn from outside.
+    pub fn ended_from_outside(&self) -> bool {
+        self.outside.load(Ordering::Acquire)
+    }
+
+    /// The turn's code is done (its future returned or was dropped).
+    pub fn settle(&self) {
+        self.settled.store(true, Ordering::Release);
+    }
+
+    /// Ended from outside while its code may still run and write: a rewind
+    /// or a cut of the conversation waits until it settles (#1684).
+    pub fn unwinding(&self) -> bool {
+        self.ended_from_outside() && !self.settled.load(Ordering::Acquire)
+    }
+
     /// End the turn, once: its thread is released, then `done` is sent, so
     /// a view that reads the running threads when `done` lands never finds
     /// it listed. `false` when it had already ended.
     pub fn finish(&self) -> bool {
+        self.end(false)
+    }
+
+    /// [`Self::finish`]; `outside` when Stop's backstop ends it while its
+    /// code still runs, which is marked before the release so the release
+    /// sees it.
+    fn end(&self, outside: bool) -> bool {
         if self.ended.swap(true, Ordering::AcqRel) {
             return false;
+        }
+        if outside {
+            self.outside.store(true, Ordering::Release);
         }
         let (phase, took) = self.phase();
         self.log_phase(&phase, took);
@@ -277,7 +321,7 @@ impl Backstop {
             in_phase_ms = took.as_millis() as u64,
             "Stop: the Talk turn is blocked outside an await; ending it from outside"
         );
-        self.finish();
+        self.end(true);
         self.write_note();
     }
 
@@ -324,17 +368,45 @@ impl Backstop {
     }
 }
 
+tokio::task_local! {
+    /// The backstop of the turn whose future runs here (`run_under`).
+    static TURN: Arc<Backstop>;
+}
+
+/// Whether the code running now is a Talk turn's that Stop's backstop has
+/// already ended (#1684): a turn ended from outside that came back from
+/// where it was blocked. Its writes are dropped: the conversation, the
+/// next turn's rows included, has moved on without it. `false` outside a
+/// turn (a note written from outside, a blocking thread). Asks how it
+/// ended, not whether: a turn that ends itself while its code still runs
+/// keeps writing.
+pub fn ended_here() -> bool {
+    TURN.try_with(|turn| turn.ended_from_outside()).unwrap_or(false)
+}
+
+/// Settles a turn's backstop as it drops ([`Backstop::settle`]): hold one
+/// for as long as the turn's code may run, whatever way it ends.
+pub struct Settled(pub Arc<Backstop>);
+
+impl Drop for Settled {
+    fn drop(&mut self) {
+        self.0.settle();
+    }
+}
+
 /// Run a turn's (or a continuation's) future under its backstop. `None`
 /// when Stop's backstop aborted it: it then ends as a stop between rounds
 /// ends it, with its stopped note written once. The note is written on a
 /// blocking thread and not waited for: it may wait on the database, which
 /// must not hold back the turn's `done`. Every row its earlier rounds wrote
-/// stays; the round it was in keeps what it had saved.
+/// stays; the round it was in keeps what it had saved. Inside it,
+/// [`ended_here`] says whether the turn was ended from outside.
 pub async fn run_under<T>(
     backstop: &Arc<Backstop>,
     registration: AbortRegistration,
     turn: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    let turn = TURN.scope(Arc::clone(backstop), turn);
     match futures_util::future::Abortable::new(turn, registration).await {
         Ok(out) => Some(out),
         Err(futures_util::future::Aborted) => {
@@ -451,6 +523,46 @@ mod tests {
         assert!(!b.finish());
         assert!(!b.claim_note());
         assert_eq!(seen.lock().len(), 3);
+        // Ended from outside, it unwinds until its code is done.
+        assert!(b.ended_from_outside() && b.unwinding());
+        drop(Settled(Arc::clone(&b)));
+        assert!(!b.unwinding());
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_its_own_never_unwinds() {
+        let (b, _reg, _seen) = counted("t1");
+        assert!(b.finish());
+        assert!(!b.ended_from_outside() && !b.unwinding());
+        assert_eq!(b.thread_id(), "t1");
+    }
+
+    /// A turn ended from outside comes back from where it was blocked: from
+    /// then on its own code knows (`ended_here`), so its writes are dropped
+    /// (#1684). Before the end, and outside any turn, it reads `false`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_ended_from_outside_knows_it_when_it_comes_back() {
+        let (b, reg, seen) = counted("t1");
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let turn = async move {
+            let before = ended_here();
+            // Blocked outside any await: no abort lands here.
+            blocked.recv().unwrap();
+            (before, ended_here())
+        };
+        let runs = Arc::clone(&b);
+        let running = tokio::spawn(async move { run_under(&runs, reg, turn).await });
+        let (_aborts, at_abort) = at_abort_log();
+        b.watch(QUICK, at_abort);
+        let ended = Arc::clone(&b);
+        tokio::task::spawn_blocking(move || wait_until("the turn ends from outside", || ended.ended())).await.unwrap();
+        assert!(b.unwinding());
+        unblock.send(()).unwrap();
+        let (before, after) = running.await.unwrap().expect("it never reached an await, so no abort landed");
+        assert!(!before, "a running turn may write");
+        assert!(after, "once ended from outside, it may not");
+        assert!(!ended_here(), "outside a turn");
+        wait_until("its note is written", || seen.lock().len() == 3);
     }
 
     /// A command exiting after Ctrl-C, or a fan-out stopping, is waited for

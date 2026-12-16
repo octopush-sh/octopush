@@ -732,13 +732,44 @@ type ChildHandle = Arc<Mutex<Child>>;
 /// stops that process and no other.
 type CallTarget = Arc<Mutex<Target>>;
 
+/// What one bounded call holds of its server, so its abort stops only what
+/// is this call's own (#1684): a server is shared by every conversation, and
+/// a call queued behind another's request, or waiting on another's start,
+/// must not kill the process that other call is using.
 #[derive(Default)]
 struct Target {
-    /// Set once the call has its connection, before it sends its request.
+    /// Set once the call holds its connection's lock, just before it sends
+    /// its request; cleared once the request ended, before the lock is let go.
     child: Option<ChildHandle>,
+    /// Set with `child` and never cleared: the request went out, so a late
+    /// abort that finds no `child` must not call it unsent.
+    sent: bool,
+    /// The call is starting its server itself (the handshake runs on its
+    /// thread), so an abort may stop that start. A call waiting on a start
+    /// another caller began never has it.
+    starting: bool,
+    /// The process this call's own start spawned, once it was registered
+    /// (`connect`): an abort kills that one and no other.
+    start: Option<ChildHandle>,
     /// The bound passed: a call that gets its connection only now never
     /// sends its request.
     aborted: bool,
+}
+
+/// What an abort stopped (`abort_call`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aborted {
+    /// The process the call had sent its request to.
+    Request,
+    /// The start the call itself began.
+    Start,
+    /// Nothing: the call had already sent its request and it had ended, so
+    /// the request may have landed.
+    Sent,
+    /// Nothing: the call hadn't sent its request (it was queued behind
+    /// another caller's, waiting on another's start, or its own start had
+    /// just ended). It never will.
+    Unsent,
 }
 
 struct Connection {
@@ -1120,12 +1151,28 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 const STOPPED_CALL_TAIL: &str = "The server was stopped, so this call cannot complete later; if it had already \
      sent its request, the change may exist — check before retrying.";
 
+/// What a call ended before it was sent says last: it waited on another
+/// call's request or start, its server keeps running for that call, and
+/// this request never reaches it (#1684).
+const UNSENT_CALL_TAIL: &str = "It was still waiting for the server, which another call was using, so it was never sent \
+     and the server keeps running.";
+
+/// What a call ended after its request had gone out and come back says
+/// last: nothing was stopped, and the request may have landed.
+const SENT_CALL_TAIL: &str = "It had already sent its request, so the change may exist — check before retrying.";
+
+/// The reason a call aborted before it was sent returns with, on its thread.
+const STOPPED_BEFORE_SENT: &str = "the call was stopped before it was sent";
+
 /// [`call_bounded_from`], also ended by `stop` when one is given (Talk's
 /// Stop and a sub-agent's, #1681). The flag is looked at every
 /// [`STOP_POLL`]; a raised one ends the call exactly as its bound does: the
 /// server process it was using is stopped (`abort_call`), so the call can
 /// never complete later in the background, and the error says so, with
 /// the same warning that a request already sent may have landed. A call
+/// still queued behind another caller's request, or waiting on a start
+/// another caller began, stops nothing: it is never sent, and the server
+/// keeps serving the other conversation (#1684). A call
 /// whose future is dropped before it ended (its turn was aborted) stops
 /// its server the same way, on a plain thread, so an abandoned call never
 /// keeps its server busy or completes unseen.
@@ -1172,16 +1219,24 @@ pub async fn call_bounded_until(
     // From here the stop below runs to its end even if this future is
     // dropped: a blocking task isn't cancelled.
     abandoned.armed = false;
+    let mut aborted = Aborted::Request;
     if let Some(server) = server.clone() {
         // Kill + reap off the runtime thread.
         let reg = Arc::clone(&registry);
-        let _ = tokio::task::spawn_blocking(move || reg.abort_call(&server, &target)).await;
+        if let Ok(what) = tokio::task::spawn_blocking(move || reg.abort_call(&server, &target)).await {
+            aborted = what;
+        }
     }
+    let tail = match aborted {
+        Aborted::Request | Aborted::Start => STOPPED_CALL_TAIL,
+        Aborted::Sent => SENT_CALL_TAIL,
+        Aborted::Unsent => UNSENT_CALL_TAIL,
+    };
     if by_stop {
-        return Err(format!("Stopped: `{namespaced}` hadn't answered when the turn was stopped. {STOPPED_CALL_TAIL}"));
+        return Err(format!("Stopped: `{namespaced}` hadn't answered when the turn was stopped. {tail}"));
     }
     Err(format!(
-        "{} {STOPPED_CALL_TAIL}",
+        "{} {tail}",
         connection_failure_text(
             server.as_deref().unwrap_or(&namespaced),
             &format!("`{namespaced}` timed out after {}s", bound.as_secs()),
@@ -1329,27 +1384,45 @@ impl McpRegistry {
     }
 
     /// Stop a server's start in progress (its handshake), for a call that
-    /// timed out before it had a connection. A live connection is left alone:
-    /// it isn't the one that call was waiting on.
-    fn abort_start(&self, name: &str) {
-        let pending = self.pending.lock().get(name).cloned();
-        if let Some(child) = pending {
-            tracing::warn!(server = %name, reason = "a call timed out while it started", "stopping MCP server");
-            kill_and_reap(&child);
-        }
+    /// timed out while it was starting the server itself: `child`, the
+    /// process that start spawned, while it is still pending. A live
+    /// connection is left alone: it isn't the one that call was waiting on.
+    /// Says whether it stopped anything; a start whose handshake already
+    /// ended has nothing left to stop.
+    fn abort_start(&self, name: &str, child: &ChildHandle) -> bool {
+        let pending = self.pending.lock().get(name).filter(|p| Arc::ptr_eq(p, child)).cloned();
+        let Some(child) = pending else { return false };
+        tracing::warn!(server = %name, reason = "a call timed out while it started", "stopping MCP server");
+        kill_and_reap(&child);
+        true
     }
 
     /// After `call_bounded`'s bound: stop what the call was using, and make
-    /// sure it never sends its request if it hadn't yet.
-    fn abort_call(&self, name: &str, target: &CallTarget) {
-        let child = {
+    /// sure it never sends its request if it hadn't yet. Only what is the
+    /// call's own: the process it sent its request to, or the start it
+    /// began. A call that was queued behind another caller's request, or
+    /// waiting on another's start, stops nothing; it just never sends. What
+    /// it returns says what happened, so the error the model reads is true.
+    fn abort_call(&self, name: &str, target: &CallTarget) -> Aborted {
+        let (child, sent, starting, start) = {
             let mut t = target.lock();
             t.aborted = true;
-            t.child.take()
+            (t.child.take(), t.sent, t.starting, t.start.clone())
         };
         match child {
-            Some(child) => self.abort_connection(name, &child),
-            None => self.abort_start(name),
+            Some(child) => {
+                self.abort_connection(name, &child);
+                Aborted::Request
+            }
+            // Its request went out and ended: there is nothing to stop.
+            None if sent => Aborted::Sent,
+            // Not registered yet: `connect` sees `aborted` and stops it.
+            None if starting && start.is_none() => Aborted::Start,
+            None if starting && start.as_ref().is_some_and(|c| self.abort_start(name, c)) => Aborted::Start,
+            None => {
+                tracing::info!(server = %name, "an MCP call ended before it was sent; its server keeps running");
+                Aborted::Unsent
+            }
         }
     }
 
@@ -1420,10 +1493,23 @@ impl McpRegistry {
 
     /// Spawn a server, run the MCP initialize handshake, and fetch its tools.
     /// The process is registered as `pending` for the length of the
-    /// handshake so an abort can reach it.
-    fn connect(&self, name: &str, cfg: &McpServerConfig) -> Result<Connection, String> {
+    /// handshake so an abort can reach it. A call (`target`) aborted before
+    /// its process was registered stops it here: its abort found nothing.
+    fn connect(&self, name: &str, cfg: &McpServerConfig, target: Option<&CallTarget>) -> Result<Connection, String> {
         let (child, values) = Self::spawn(name, cfg, &*self.secrets)?;
-        self.pending.lock().insert(name.to_string(), Arc::clone(&child));
+        // Registered under the call's lock: its abort either finds this
+        // process or has already marked the call aborted for the check here.
+        let aborted = {
+            let call = target.map(|t| t.lock());
+            self.pending.lock().insert(name.to_string(), Arc::clone(&child));
+            call.map(|mut t| {
+                t.start = Some(Arc::clone(&child));
+                t.aborted
+            })
+        };
+        if aborted == Some(true) {
+            kill_and_reap(&child);
+        }
         // A server that echoes its own env or Keychain values can't show
         // them in the failure.
         let result = Self::handshake(name, child)
@@ -1570,6 +1656,19 @@ impl McpRegistry {
     /// run under a per-server lock: concurrent first callers (a sub-agent
     /// fan-out) wait for one connection instead of each spawning their own.
     fn ensure(&self, name: &str, cfg: &McpServerConfig) -> Result<(Arc<Mutex<Connection>>, ChildHandle), String> {
+        self.ensure_for(name, cfg, None)
+    }
+
+    /// [`Self::ensure`] for a bounded call (`target`): the call is marked
+    /// `starting` only while it runs the start itself, so its abort can stop
+    /// that start and never one another caller began. A call aborted while
+    /// it waited for the per-server lock starts nothing.
+    fn ensure_for(
+        &self,
+        name: &str,
+        cfg: &McpServerConfig,
+        target: Option<&CallTarget>,
+    ) -> Result<(Arc<Mutex<Connection>>, ChildHandle), String> {
         if let Some(live) = self.cached(name, cfg) {
             return Ok(live);
         }
@@ -1585,9 +1684,23 @@ impl McpRegistry {
             let cause = f.reason.trim().lines().next().unwrap_or("").trim();
             return Err(format!("it failed to start earlier in this session: {cause}"));
         }
+        if let Some(target) = target {
+            let mut t = target.lock();
+            if t.aborted {
+                return Err(STOPPED_BEFORE_SENT.into());
+            }
+            t.starting = true;
+        }
         let resets = self.reset_count(name);
-        let started = self.connect(name, cfg);
-        self.finish_start(name, cfg, resets, started)
+        let started = self.connect(name, cfg, target);
+        let finished = self.finish_start(name, cfg, resets, started);
+        // Still under the per-server lock: no other start can have begun.
+        if let Some(target) = target {
+            let mut t = target.lock();
+            t.starting = false;
+            t.start = None;
+        }
+        finished
     }
 
     /// Cache a start's connection, or remember its failure — unless the
@@ -1743,8 +1856,9 @@ impl McpRegistry {
     }
 
     /// [`Self::call`] with the server's config looked up in `cfgs`,
-    /// recording the process it uses in `target` before the request goes out
-    /// (`call_bounded`'s abort stops that one).
+    /// recording the process it uses in `target` once it holds the
+    /// connection, before the request goes out (`call_bounded`'s abort stops
+    /// that one, and only while the request is out).
     fn call_on(
         &self,
         cfgs: &HashMap<String, McpServerConfig>,
@@ -1758,16 +1872,28 @@ impl McpRegistry {
             return Err(McpCallError::NotConfigured { server });
         };
         let (conn, child) = self
-            .ensure(&server, cfg)
+            .ensure_for(&server, cfg, target)
             .map_err(|reason| McpCallError::Connection { server: server.clone(), reason })?;
+        // The process is this call's only once it holds the connection: one
+        // queued behind another caller's request that is aborted must not
+        // kill the process that request is using (#1684).
+        let mut wire = conn.lock();
         if let Some(target) = target {
             let mut t = target.lock();
             if t.aborted {
-                return Err(McpCallError::Connection { server, reason: "the call was stopped before it was sent".into() });
+                return Err(McpCallError::Connection { server, reason: STOPPED_BEFORE_SENT.into() });
             }
             t.child = Some(child);
+            t.sent = true;
         }
-        let answer = conn.lock().request("tools/call", json!({ "name": tool, "arguments": input }));
+        let answer = wire.request("tools/call", json!({ "name": tool, "arguments": input }));
+        // Answered (or failed): a late abort has nothing of this call's to
+        // stop. Let go of the process before the connection, so a late abort
+        // never kills it under the next caller's request (#1684).
+        if let Some(target) = target {
+            target.lock().child = None;
+        }
+        drop(wire);
         let result = match answer {
             Ok(r) => r,
             // The server answered: it is alive, so its connection stays.
@@ -2626,21 +2752,126 @@ done
     fn abort_reaches_a_server_stuck_in_its_handshake() {
         let (dir, log) = fixture_worktree(MUTE_FIXTURE);
         let reg = Arc::new(McpRegistry::trusting_projects());
-        let (r2, wt) = (Arc::clone(&reg), dir.path().to_path_buf());
-        let worker = std::thread::spawn(move || r2.list_tools(&wt).len());
+        let target = CallTarget::default();
+        let (r2, wt, t2) = (Arc::clone(&reg), dir.path().to_path_buf(), Arc::clone(&target));
+        let worker = std::thread::spawn(move || r2.call_on(&r2.configs(&wt), "mcp__hang__slow", &json!({}), Some(&t2)));
         wait_for(&log, "start", 1);
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!worker.is_finished(), "the handshake is hung");
         let started = std::time::Instant::now();
-        // A call with no connection yet: its abort reaches the start.
-        reg.abort_call("hang", &CallTarget::default());
-        assert_eq!(worker.join().unwrap(), 0, "the hung connect fails instead of blocking forever");
+        // A call with no connection yet, starting the server itself: its
+        // abort reaches that start.
+        assert_eq!(reg.abort_call("hang", &target), Aborted::Start);
+        assert!(worker.join().unwrap().is_err(), "the hung connect fails instead of blocking forever");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(reg.pending.lock().is_empty() && reg.conns.lock().is_empty());
         // A second caller is not blocked behind the dead handshake.
         let started = std::time::Instant::now();
         let _ = reg.list_tools(dir.path());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aborting_a_call_that_waits_on_another_callers_start_leaves_that_start_alone() {
+        let (dir, log) = fixture_worktree(MUTE_FIXTURE);
+        let reg = Arc::new(McpRegistry::trusting_projects());
+        let _reset = ResetOnDrop(Arc::clone(&reg), "hang");
+        // Another conversation starts the server (its handshake hangs).
+        let (r1, wt1) = (Arc::clone(&reg), dir.path().to_path_buf());
+        let first = std::thread::spawn(move || r1.list_tools(&wt1).len());
+        wait_for(&log, "start", 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let theirs = Arc::clone(&reg.pending.lock()["hang"]);
+        // This call waits behind that start for the per-server lock.
+        let target = CallTarget::default();
+        let (r2, wt2, t2) = (Arc::clone(&reg), dir.path().to_path_buf(), Arc::clone(&target));
+        let waiting = std::thread::spawn(move || r2.call_on(&r2.configs(&wt2), "mcp__hang__slow", &json!({}), Some(&t2)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(reg.abort_call("hang", &target), Aborted::Unsent, "the start isn't this call's");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!reaped(&theirs) && !first.is_finished(), "the other caller's start runs on");
+        // Once that start ends, the aborted call starts nothing of its own.
+        reg.reset_server("hang");
+        assert_eq!(first.join().unwrap(), 0);
+        let err = waiting.join().unwrap().unwrap_err().to_string();
+        assert!(err.contains(STOPPED_BEFORE_SENT), "{err}");
+        assert_eq!(log_lines(&log, "start"), 1, "no second process for the aborted call");
+    }
+
+    /// A stop or a bound that wins the race just after the call answered:
+    /// nothing is stopped, and the call is never said to be unsent, since
+    /// its request reached the server.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_abort_of_a_call_that_answered_says_it_was_sent() {
+        let (_dir, _log, servers) = echo_worktree("pong");
+        let reg = McpRegistry::trusting_projects();
+        let target = CallTarget::default();
+        assert_eq!(reg.call_on(&servers, "mcp__fix__echo", &json!({}), Some(&target)).unwrap().text, "pong");
+        assert!(target.lock().child.is_none(), "let go of once it answered");
+        let child = Arc::clone(&reg.conns.lock()["fix"].child);
+        assert_eq!(reg.abort_call("fix", &target), Aborted::Sent);
+        assert!(!reaped(&child) && reg.conns.lock().contains_key("fix"), "the server keeps running");
+    }
+
+    /// An abort after the call's own start ended (its handshake done, the
+    /// call not yet past `ensure_for`) has no start left to stop: it says
+    /// unsent, and the live server stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_abort_after_the_calls_own_start_ended_stops_nothing() {
+        let (_dir, _log, servers) = echo_worktree("pong");
+        let reg = McpRegistry::trusting_projects();
+        let (_, child) = reg.ensure("fix", &servers["fix"]).unwrap();
+        let target = CallTarget::default();
+        {
+            let mut t = target.lock();
+            t.starting = true;
+            t.start = Some(Arc::clone(&child));
+        }
+        assert_eq!(reg.abort_call("fix", &target), Aborted::Unsent);
+        assert!(!reaped(&child) && reg.conns.lock().contains_key("fix"), "nothing was stopped");
+        // And the call never sends.
+        let err = reg.call_on(&servers, "mcp__fix__echo", &json!({}), Some(&target)).unwrap_err().to_string();
+        assert!(err.contains(STOPPED_BEFORE_SENT), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_a_call_queued_behind_another_conversations_keeps_the_server() {
+        let (dir, log) = hanging_worktree();
+        let reg = Arc::new(McpRegistry::trusting_projects());
+        let _reset = ResetOnDrop(Arc::clone(&reg), "hang");
+        // Another conversation's call holds the connection (the server is slow).
+        let theirs = tokio::spawn(call_bounded(Arc::clone(&reg), dir.path().to_path_buf(), "mcp__hang__slow".into(), json!({}), CALL_TIMEOUT));
+        let (r2, l2) = (Arc::clone(&reg), log.clone());
+        let child = tokio::task::spawn_blocking(move || {
+            wait_for(&l2, "call", 1);
+            Arc::clone(&r2.conns.lock()["hang"].child)
+        })
+        .await
+        .unwrap();
+        // This conversation's call queues behind it, then is stopped.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, wt, flag) = (Arc::clone(&reg), dir.path().to_path_buf(), Arc::clone(&stop));
+        let ours = tokio::spawn(async move {
+            call_bounded_until(r, CallConfigs::Worktree(wt), "mcp__hang__slow".into(), json!({}), CALL_TIMEOUT, Some(&flag)).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), ours).await.expect("the stop ends it").unwrap().unwrap_err();
+        assert!(err.starts_with("Stopped: `mcp__hang__slow` hadn't answered"), "{err}");
+        assert!(err.contains("never sent") && !err.contains("server was stopped"), "{err}");
+        // The other conversation's call is still on the same, live process.
+        assert!(!reaped(&child), "the shared server keeps running");
+        assert!(Arc::ptr_eq(&reg.conns.lock()["hang"].child, &child), "and stays cached");
+        assert!(!theirs.is_finished());
+        // When that call ends, the stopped one never sends its request.
+        reg.reset_server("hang");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), theirs).await.expect("the reset ends it");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(log_lines(&log, "call"), 1, "the stopped call never reached the server");
     }
 
     #[cfg(unix)]
@@ -2797,7 +3028,7 @@ done
         let cfg = &servers["fix"];
         let resets = reg.reset_count("fix");
         // The handshake finished, and the reset lands before it is cached.
-        let started = reg.connect("fix", cfg);
+        let started = reg.connect("fix", cfg, None);
         let child = Arc::clone(&started.as_ref().unwrap().child);
         reg.reset_server("fix");
         let err = reg.finish_start("fix", cfg, resets, started).err().unwrap();
