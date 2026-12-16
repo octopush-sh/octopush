@@ -1,29 +1,44 @@
 import { sendNotification } from "@tauri-apps/plugin-notification";
-import type { HandoffChanged, HandoffRun, HandoffWorkspace, Handoffs } from "./ipc";
+import type { EpikuHandoff, EpikuHandoffKey, HandoffChanged, HandoffRun, HandoffVia, HandoffWorkspace, Handoffs } from "./ipc";
 import { useNotifyPrefs } from "../stores/notifyPrefsStore";
 
 /** Hand-offs from outside agents (#1686): a workspace an agent created
  *  through octopush-mcp with a brief for the person, or a run it staged with
- *  `create_run`. Both wait for the person to begin them; nothing here sends,
- *  starts or approves anything.
+ *  `create_run`; and a hand-off read from Epiku, addressed to the person by an
+ *  assistant elsewhere (#1698), which has no workspace until it is opened.
+ *  All wait for the person to begin them; nothing here sends, starts or
+ *  approves anything.
  *
  *  The backend watches the store and emits `handoff://changed` with the list
  *  and the keys that are new (`handoff::Watcher`). Each new hand-off gets one
  *  native notification, through the same path and the same preference as a
  *  crew that needs you (Settings › General). */
 
+/** An Epiku hand-off's key, as the backend makes it (`HandoffKey::notification_key`). */
+export function epikuKey(key: EpikuHandoffKey): string {
+  return `epiku:${key.baseUrl}|${key.epikuProject}|${key.handoffId}`;
+}
+
 /** One key per hand-off, as the backend makes them (`Handoffs::keys`): a
  *  newer brief on the same workspace is a new hand-off. */
-export function handoffKey(item: { kind: "brief"; workspace: HandoffWorkspace } | { kind: "run"; run: HandoffRun }): string {
+export function handoffKey(
+  item:
+    | { kind: "brief"; workspace: HandoffWorkspace }
+    | { kind: "run"; run: HandoffRun }
+    | { kind: "epiku"; epiku: EpikuHandoffKey },
+): string {
+  if (item.kind === "epiku") return epikuKey(item.epiku);
   return item.kind === "brief"
     ? `workspace:${item.workspace.workspaceId}@${item.workspace.handoffAt}`
     : `run:${item.run.runId}`;
 }
 
-/** A card in Mission Control's "Waiting to begin". */
+/** A card in Mission Control's "Waiting to begin". An Epiku hand-off the
+ *  person set aside this session ("Not now") is `aside`. */
 export type WaitingItem =
   | { kind: "brief"; key: string; at: number; workspace: HandoffWorkspace }
-  | { kind: "run"; key: string; at: number; run: HandoffRun };
+  | { kind: "run"; key: string; at: number; run: HandoffRun }
+  | { kind: "epiku"; key: string; at: number; epiku: EpikuHandoff; aside: boolean };
 
 function stamp(iso: string): number {
   const t = Date.parse(iso);
@@ -32,8 +47,13 @@ function stamp(iso: string): number {
 
 /** The waiting hand-offs, oldest first (FIFO, as Needs you orders). A staged
  *  run the app already knows has left `draft` (begun, discarded) is gone,
- *  even before the backend's next look. */
-export function waitingItems(handoffs: Handoffs, runStatus: (runId: string) => string | undefined): WaitingItem[] {
+ *  even before the backend's next look. Epiku hand-offs set aside this
+ *  session (`aside`, by key) come after the rest, oldest first too. */
+export function waitingItems(
+  handoffs: Handoffs,
+  runStatus: (runId: string) => string | undefined,
+  aside: ReadonlySet<string> = new Set(),
+): WaitingItem[] {
   const items: WaitingItem[] = [
     ...handoffs.workspaces.map((w) => ({
       kind: "brief" as const,
@@ -47,8 +67,30 @@ export function waitingItems(handoffs: Handoffs, runStatus: (runId: string) => s
         return status === undefined || status === "draft";
       })
       .map((r) => ({ kind: "run" as const, key: handoffKey({ kind: "run", run: r }), at: stamp(r.handoffAt), run: r })),
+    ...(handoffs.epiku ?? []).map((e) => {
+      const key = epikuKey(e);
+      return { kind: "epiku" as const, key, at: stamp(e.receivedAt), epiku: e, aside: aside.has(key) };
+    }),
   ];
-  return items.sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
+  const later = (i: WaitingItem) => (i.kind === "epiku" && i.aside ? 1 : 0);
+  return items.sort((a, b) => later(a) - later(b) || a.at - b.at || a.key.localeCompare(b.key));
+}
+
+/** Where an Epiku hand-off is said to be from in a notification: the one
+ *  project that receives it, else its Epiku project. */
+export function epikuPlace(e: EpikuHandoff): string {
+  return e.projects.length === 1 ? e.projects[0].projectName : e.epikuProject;
+}
+
+/** The line above Talk's composer while its draft holds a hand-off: where
+ *  it came from, and that nothing has gone anywhere yet. */
+export function handoffProvenance(via: HandoffVia | null | undefined): string {
+  if (via?.source === "epiku") {
+    return via.by
+      ? `Handed off through Epiku by ${via.by}. Nothing is sent until you send it.`
+      : "Handed off through Epiku. Nothing is sent until you send it.";
+  }
+  return "Written by an agent through Octopush's MCP server. Nothing is sent until you send it.";
 }
 
 /** A run's status as the app knows it, from the runs store's lists. */
@@ -102,7 +144,7 @@ export function decideHandoffNotifications(
   sentAt: readonly number[] = [],
 ): HandoffAnnouncement {
   const fresh = new Set(changed.added.filter((k) => !announced.has(k)));
-  const arrived: { key: string; workspaceId: string; name: string; kind: "brief" | "run" }[] = [];
+  const arrived: { key: string; workspaceId: string; name: string; kind: "brief" | "run" | "epiku" }[] = [];
   for (const w of changed.handoffs.workspaces) {
     const key = handoffKey({ kind: "brief", workspace: w });
     if (fresh.delete(key)) arrived.push({ key, workspaceId: w.workspaceId, name: w.name, kind: "brief" });
@@ -110,6 +152,13 @@ export function decideHandoffNotifications(
   for (const r of changed.handoffs.runs) {
     const key = handoffKey({ kind: "run", run: r });
     if (fresh.delete(key)) arrived.push({ key, workspaceId: r.workspaceId, name: r.workspaceName, kind: "run" });
+  }
+  // A hand-off through Epiku has no workspace yet: its Epiku project stands
+  // in for one, so several arriving in one read are one notification.
+  for (const e of changed.handoffs.epiku ?? []) {
+    const key = epikuKey(e);
+    const scope = `epiku:${e.baseUrl}|${e.epikuProject}`;
+    if (fresh.delete(key)) arrived.push({ key, workspaceId: scope, name: epikuPlace(e), kind: "epiku" });
   }
   const due: typeof arrived = [];
   for (const a of arrived) {
@@ -124,15 +173,20 @@ export function decideHandoffNotifications(
   const workspaceIds = due.map((d) => d.workspaceId);
   if (due.length === 1) {
     const [one] = due;
+    const count = one.kind === "epiku" ? arrived.filter((a) => a.workspaceId === one.workspaceId).length : 1;
     return {
       keys,
       workspaceIds,
       notification: {
-        title: "A mission is waiting to begin",
+        title: count === 1 ? "A mission is waiting to begin" : `${count} missions are waiting to begin`,
         body:
-          one.kind === "brief"
-            ? `${one.name} — An agent handed over a brief. It waits in Talk, unsent.`
-            : `${one.name} — An agent staged a run. It waits in Direct for you to begin it.`,
+          one.kind === "epiku"
+            ? count === 1
+              ? `${one.name} — A hand-off arrived through Epiku. It waits in Mission Control.`
+              : `${one.name} — ${count} hand-offs arrived through Epiku. They wait in Mission Control.`
+            : one.kind === "brief"
+              ? `${one.name} — An agent handed over a brief. It waits in Talk, unsent.`
+              : `${one.name} — An agent staged a run. It waits in Direct for you to begin it.`,
       },
     };
   }

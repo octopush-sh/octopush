@@ -1,0 +1,35 @@
+{
+  "proyecto": "sample-project",
+  "limite": 50,
+  "handoffs": [
+    {
+      "id": "ho-0123456789abcdef0123456789abcdef",
+      "target": "octopush",
+      "story": "ST-1.1",
+      "title": "Fix the sample header layout",
+      "brief": "The sample header wraps on narrow windows.\nKeep the title on one line and add a test.",
+      "intent": "fix",
+      "state": "queued",
+      "for": "sample-person",
+      "created_by": "sample-person",
+      "created_at": "2026-12-14T09:00:00.000Z",
+      "expires_at": "2026-12-28T09:00:00.000Z",
+      "credential": "token",
+      "client": "Sample assistant",
+      "agent": "sample-agent"
+    },
+    {
+      "id": "ho-fedcba9876543210fedcba9876543210",
+      "target": "octopush",
+      "story": null,
+      "title": "Add a sample settings page",
+      "brief": "Add a settings page with one sample switch.",
+      "intent": "build",
+      "state": "queued",
+      "for": "sample-person",
+      "created_by": "sample-person",
+      "created_at": "2026-12-14T10:30:00.000Z",
+      "expires_at": "2026-12-28T10:30:00.000Z"
+    }
+  ]
+}

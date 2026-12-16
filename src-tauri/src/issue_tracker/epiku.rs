@@ -4,12 +4,12 @@
 //! Epiku answers for its bundled default project) and carries nothing else
 //! but the token and, where the call needs one, a story id (in the path) or
 //! an epic id (`epica`). No code, diffs, prompts or agent output ever go to
-//! Epiku, and Octopush never writes to it.
+//! Epiku, and Octopush never writes to it: every request is a `GET`.
 //!
 //! The paths, bodies and error codes are Epiku's read API; its field names
 //! are Spanish because they are that contract, not UI copy. Everything shown
 //! to the user is English. Recorded synthetic responses (`sample-project`,
-//! `ST-1.1`) live in `tests/fixtures/epiku/`.
+//! `ST-1.1`, `sample-person`) live in `tests/fixtures/epiku/`.
 
 use super::{Issue, IssueTracker, LinkedIssueRef, StatusCategory};
 use crate::error::{AppError, AppResult};
@@ -20,6 +20,12 @@ use std::time::Duration;
 
 /// How long one Epiku read may take.
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most one read of hand-offs may weigh, in bytes. Epiku keeps at most
+/// 50 queued hand-offs per person and project, each brief at most 24,000
+/// bytes, so a real answer is far below this; a bigger one is refused
+/// before it is parsed.
+pub const HANDOFFS_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Stories have no type field; every Epiku ticket is a story.
 const STORY: &str = "Story";
@@ -163,6 +169,53 @@ fn open_stories(v: &serde_json::Value, board: &str) -> AppResult<Vec<Issue>> {
         .iter()
         .filter_map(|s| issue_from_story(s, board))
         .filter(|i| i.status_category != StatusCategory::Done)
+        .collect())
+}
+
+/// One hand-off as Epiku lists it (`GET /api/handoffs`, #1698): a piece of
+/// work addressed to the token's person, for their own Octopush. Read as
+/// sent, untrusted: a field that is missing or isn't a string reads `None`,
+/// and the reader checks and cleans every one before keeping it
+/// (`epiku_handoffs::ingest`). The record's other fields (who it is for,
+/// who made it, the credential) are not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteHandoff {
+    pub id: Option<String>,
+    pub target: Option<String>,
+    pub story: Option<String>,
+    pub title: Option<String>,
+    pub brief: Option<String>,
+    pub intent: Option<String>,
+    pub state: Option<String>,
+    /// The client and the agent that asked for it, as they named
+    /// themselves (never verified).
+    pub client: Option<String>,
+    pub agent: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+/// The hand-offs of a list answer (`{ proyecto, limite, handoffs }`), in
+/// Epiku's order (oldest first). An answer without the list isn't Epiku's.
+fn remote_handoffs(v: &serde_json::Value) -> AppResult<Vec<RemoteHandoff>> {
+    let arr = v["handoffs"].as_array().ok_or_else(|| AppError::Other(NOT_EPIKU.into()))?;
+    let text = |h: &serde_json::Value, k: &str| h[k].as_str().map(str::to_string);
+    Ok(arr
+        .iter()
+        .filter(|h| h.is_object())
+        .map(|h| RemoteHandoff {
+            id: text(h, "id"),
+            target: text(h, "target"),
+            story: text(h, "story"),
+            title: text(h, "title"),
+            brief: text(h, "brief"),
+            intent: text(h, "intent"),
+            state: text(h, "state"),
+            client: text(h, "client"),
+            agent: text(h, "agent"),
+            created_at: text(h, "created_at"),
+            expires_at: text(h, "expires_at"),
+        })
         .collect())
 }
 
@@ -317,24 +370,49 @@ impl EpikuClient {
         format!("{}/?proyecto={}", self.base_url, self.project)
     }
 
-    /// `GET <base><path>?proyecto=<id>&<query>` with the bearer token.
-    async fn get(&self, path: &str, query: &[(&str, &str)]) -> AppResult<serde_json::Value> {
+    /// `GET <base><path>?proyecto=<id>&<query>` with the bearer token: the
+    /// only request this client makes.
+    async fn send(&self, path: &str, query: &[(&str, &str)]) -> AppResult<reqwest::Response> {
         let mut params: Vec<(&str, &str)> = vec![("proyecto", self.project.as_str())];
         params.extend_from_slice(query);
         let request = self.http.get(format!("{}{}", self.base_url, path)).query(&params);
-        let resp = request
+        request
             .bearer_auth(&self.token)
             .header("Accept", "application/json")
             .timeout(TIMEOUT)
             .send()
             .await
-            .map_err(|e| AppError::Other(format!("Couldn't reach Epiku: {}", crate::tls::describe_request_error(&e))))?;
+            .map_err(|e| AppError::Other(format!("Couldn't reach Epiku: {}", crate::tls::describe_request_error(&e))))
+    }
+
+    /// One read ([`Self::send`]) as JSON, or why it failed.
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> AppResult<serde_json::Value> {
+        let resp = self.send(path, query).await?;
         let status = resp.status().as_u16();
         let body = resp.text().await.map_err(|e| AppError::Other(format!("Couldn't read Epiku's answer: {e}")))?;
-        if !(200..300).contains(&status) {
-            return Err(AppError::Other(describe_failure(status, &body)));
+        json_answer(status, &body)
+    }
+
+    /// One read as JSON, refused once the body passes `max_bytes` (read in
+    /// chunks, so a runaway answer is never held whole).
+    async fn get_capped(&self, path: &str, query: &[(&str, &str)], max_bytes: usize) -> AppResult<serde_json::Value> {
+        let mut resp = self.send(path, query).await?;
+        let status = resp.status().as_u16();
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| AppError::Other(format!("Couldn't read Epiku's answer: {e}")))?
+        {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(AppError::Other(format!(
+                    "Epiku's answer is over {} MB, more than Octopush reads.",
+                    max_bytes / (1024 * 1024)
+                )));
+            }
+            body.extend_from_slice(&chunk);
         }
-        serde_json::from_str(&body).map_err(|_| AppError::Other(NOT_EPIKU.into()))
+        json_answer(status, &String::from_utf8_lossy(&body))
     }
 
     /// The Settings "Connected" gate: one read of the project's stories
@@ -347,6 +425,24 @@ impl EpikuClient {
             .map(Vec::len)
             .ok_or_else(|| AppError::Other(NOT_EPIKU.into()))
     }
+
+    /// The hand-offs addressed to the token's person in this client's
+    /// project, still queued, oldest first (#1698):
+    /// `GET /api/handoffs?proyecto=<id>`. The request carries the token and
+    /// the project id, nothing else; an answer over
+    /// [`HANDOFFS_MAX_BYTES`] is refused.
+    pub async fn list_handoffs(&self) -> AppResult<Vec<RemoteHandoff>> {
+        let v = self.get_capped("/api/handoffs", &[], HANDOFFS_MAX_BYTES).await?;
+        remote_handoffs(&v)
+    }
+}
+
+/// A read's status and body as JSON, or what went wrong in words.
+fn json_answer(status: u16, body: &str) -> AppResult<serde_json::Value> {
+    if !(200..300).contains(&status) {
+        return Err(AppError::Other(describe_failure(status, body)));
+    }
+    serde_json::from_str(body).map_err(|_| AppError::Other(NOT_EPIKU.into()))
 }
 
 /// A story's markdown as plain text, like Jira's description: headings,
@@ -453,7 +549,7 @@ impl IssueTracker for EpikuClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -466,15 +562,17 @@ mod tests {
     const PROYECTO_NO_ENCONTRADO: &str =
         include_str!("../../tests/fixtures/epiku/error-proyecto-no-encontrado.json");
     const NO_ENCONTRADA: &str = include_str!("../../tests/fixtures/epiku/error-no-encontrada.json");
+    const HANDOFFS: &str = include_str!("../../tests/fixtures/epiku/handoffs.json");
+    const HANDOFFS_EMPTY: &str = include_str!("../../tests/fixtures/epiku/handoffs-empty.json");
 
     const TOKEN: &str = "epk_sample";
 
-    type Seen = Arc<parking_lot::Mutex<Vec<String>>>;
+    pub(crate) type Seen = Arc<parking_lot::Mutex<Vec<String>>>;
 
     /// A recorded Epiku on this Mac. It answers each request target from
     /// `routes` (anything else: a bare 404 page, like a missing route) and
     /// keeps every request head it read.
-    async fn serve(routes: Vec<(&'static str, u16, &'static str)>) -> (String, Seen) {
+    pub(crate) async fn serve(routes: Vec<(&'static str, u16, &'static str)>) -> (String, Seen) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen: Seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -644,6 +742,82 @@ mod tests {
         let (base, seen) = serve(vec![(target, 200, EPICA)]).await;
         assert_eq!(client(&base).check_connection().await.unwrap(), 2);
         assert_sent_only(&seen, &[target]);
+    }
+
+    /// #1698: one read of the caller's hand-offs carries the token and the
+    /// project id, nothing else (`assert_sent_only`: a `GET`, no body, no
+    /// other header), and keeps each field as sent for the reader to check.
+    #[tokio::test]
+    async fn list_handoffs_sends_only_the_token_and_the_project_id() {
+        let target = "/api/handoffs?proyecto=sample-project";
+        let (base, seen) = serve(vec![(target, 200, HANDOFFS)]).await;
+        let handoffs = client(&base).list_handoffs().await.unwrap();
+        assert_sent_only(&seen, &[target]);
+        let head = seen.lock()[0].clone();
+        assert!(!head.contains("sample-person"), "nobody's id goes out: Epiku knows the person from the token");
+
+        assert_eq!(handoffs.len(), 2);
+        let first = &handoffs[0];
+        assert_eq!(first.id.as_deref(), Some("ho-0123456789abcdef0123456789abcdef"));
+        assert_eq!(first.target.as_deref(), Some("octopush"));
+        assert_eq!(first.story.as_deref(), Some("ST-1.1"));
+        assert_eq!(first.title.as_deref(), Some("Fix the sample header layout"));
+        assert!(first.brief.as_deref().unwrap().starts_with("The sample header wraps"));
+        assert_eq!((first.intent.as_deref(), first.state.as_deref()), (Some("fix"), Some("queued")));
+        assert_eq!((first.client.as_deref(), first.agent.as_deref()), (Some("Sample assistant"), Some("sample-agent")));
+        assert_eq!(first.created_at.as_deref(), Some("2026-12-14T09:00:00.000Z"));
+        // No story (null) and no labels: none.
+        let second = &handoffs[1];
+        assert_eq!((second.story.as_deref(), second.client.as_deref(), second.agent.as_deref()), (None, None, None));
+        assert_eq!(second.intent.as_deref(), Some("build"));
+
+        let (base, _) = serve(vec![(target, 200, HANDOFFS_EMPTY)]).await;
+        assert!(client(&base).list_handoffs().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_handoffs_refuses_what_isnt_a_handoff_list() {
+        let target = "/api/handoffs?proyecto=sample-project";
+        // An Epiku without the route: a 404 that isn't Epiku JSON.
+        let (base, _) = serve(vec![]).await;
+        let err = client(&base).list_handoffs().await.unwrap_err().to_string();
+        assert!(err.contains("doesn't have that endpoint"), "{err}");
+        // A story list where a hand-off list should be.
+        let (base, _) = serve(vec![(target, 200, EPICA)]).await;
+        let err = client(&base).list_handoffs().await.unwrap_err().to_string();
+        assert!(err.contains("didn't answer like Epiku"), "{err}");
+        let (base, _) = serve(vec![(target, 401, NO_AUTORIZADO)]).await;
+        let err = client(&base).list_handoffs().await.unwrap_err().to_string();
+        assert!(err.contains("rejected the token"), "{err}");
+        // A redirect is not followed with the token.
+        let (base, seen) = serve(vec![(target, 302, ""), ("/elsewhere", 200, HANDOFFS)]).await;
+        let err = client(&base).list_handoffs().await.unwrap_err().to_string();
+        assert!(err.contains("redirect"), "{err}");
+        assert_sent_only(&seen, &[target]);
+    }
+
+    #[tokio::test]
+    async fn an_oversize_handoff_answer_is_refused_unread() {
+        let target = "/api/handoffs?proyecto=sample-project";
+        let pad = "x".repeat(HANDOFFS_MAX_BYTES);
+        let huge: &'static str = Box::leak(format!("{{\"handoffs\":[],\"pad\":\"{pad}\"}}").into_boxed_str());
+        let (base, _) = serve(vec![(target, 200, huge)]).await;
+        let err = client(&base).list_handoffs().await.unwrap_err().to_string();
+        assert!(err.contains("more than Octopush reads"), "{err}");
+    }
+
+    /// Octopush never writes to Epiku (#1698 keeps that true): the client's
+    /// one request is the `GET` in `send`, and the adapter builds no other
+    /// method. A write added here fails this test.
+    #[test]
+    fn the_client_has_no_write_call() {
+        let src = include_str!("epiku.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        for write in ["http.post(", "http.put(", "http.patch(", "http.delete(", "http.request(", "Method::"] {
+            assert!(!code.contains(write), "the Epiku adapter must not write: found `{write}`");
+        }
+        assert_eq!(code.matches("self.http.").count(), 1, "the client's one use of its HTTP client");
+        assert_eq!(code.matches("self.http.get(").count(), 1, "and it is a GET");
     }
 
     #[tokio::test]

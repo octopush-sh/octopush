@@ -1485,6 +1485,8 @@ export interface ProjectIssueTracker {
   /** The Epiku project it reads; null = the one in Settings. */
   epikuProject: string | null;
   active: TrackerKind | null;
+  /** "Receive hand-offs from Epiku" (#1698); absent from an older core. */
+  epikuHandoffs?: boolean;
 }
 
 /** Settings' view of the Epiku connection. The token never comes back. */

@@ -153,6 +153,21 @@ pub fn unique_branch(base: &str, is_taken: impl Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| format!("{base}-{}", chrono::Utc::now().timestamp()))
 }
 
+/// The branch a workspace gets when the caller names none: the same short
+/// name the wizard would derive ([`branch_from_task`], with the project's
+/// Jira key), `new-workspace` when nothing is left, and never another
+/// workspace's or an existing git branch ([`unique_branch`]). Shared by
+/// `octopush-mcp`'s `create_workspace` and an Epiku hand-off's Open.
+pub fn derived_branch(db: &Mutex<Db>, project_id: &str, project_path: &Path, task: &str) -> String {
+    let jira_key = db.lock().get_project(project_id).ok().flatten().and_then(|p| p.jira_project_key);
+    let base = branch_from_task(task, None, jira_key.as_deref());
+    let base = if base.is_empty() { "new-workspace".to_string() } else { base };
+    let git_branches = crate::git_ops::list_branches(project_path).unwrap_or_default();
+    unique_branch(&base, |b| {
+        git_branches.iter().any(|g| g == b) || db.lock().find_workspace_by_branch(project_id, b).ok().flatten().is_some()
+    })
+}
+
 /// What `create` did, so callers can tell the user (and the MCP can report it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateOutcome {

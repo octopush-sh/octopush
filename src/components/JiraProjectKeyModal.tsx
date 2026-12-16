@@ -4,25 +4,67 @@ import { ModalShell } from "./ModalShell";
 import { Button } from "./controls/Button";
 import { SegmentedControl } from "./controls/SegmentedControl";
 import { SheetHead } from "./controls/Sheet";
+import { Switch } from "./controls/Switch";
+import { Reveal } from "./primitives/Reveal";
 import { DIALOG_ACTIONS, FIELD, SHEET_FRAME } from "../lib/sheetStyles";
+import { ipc, type EpikuHandoffStatus } from "../lib/ipc";
 
 type Choice = "jira" | "epiku" | "none";
 
 /** The project's tracker choice (#1127): which tracker it reads and, for
- *  Epiku, which Epiku project (empty = the one in Settings). */
+ *  Epiku, which Epiku project (empty = the one in Settings), and whether it
+ *  receives hand-offs from Epiku (#1698, off unless turned on). */
 export interface TrackerChoice {
   choice: Choice | null;
   epikuProject: string | null;
+  receiveHandoffs: boolean;
 }
 
 interface Props {
   initialValue: string;
   projectName: string;
+  /** The project, so the dialog can say how its hand-offs from Epiku are
+   *  being read. */
+  projectId?: string;
   /** With it, the modal also offers Jira / Epiku / None; `epikuDefault` is
    *  the project set in Settings, `epikuConnected` whether Epiku is set up. */
   tracker?: TrackerChoice & { epikuDefault: string | null; epikuConnected: boolean };
   onSave: (value: string | null, tracker?: TrackerChoice) => void;
   onClose: () => void;
+}
+
+/** The switch's label and the sentence under it (#1698), as the issue
+ *  words them: what is asked, what is sent, and that nothing starts. */
+export const RECEIVE_HANDOFFS_LABEL = "Receive hand-offs from Epiku";
+export const RECEIVE_HANDOFFS_HELP =
+  "Octopush asks Epiku for hand-offs addressed to you, sending only your token and the project id, and nothing is started for you.";
+
+function clock(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+/** The quiet status line under the switch: when hand-offs were last read,
+ *  or why the last read failed and when it is tried again; and how many
+ *  were kept out, and why. Empty while nothing is known. */
+export function handoffStatusLine(status: EpikuHandoffStatus | null): { text: string; failed: boolean } | null {
+  if (!status?.receiving) return null;
+  const parts: string[] = [];
+  let failed = false;
+  if (status.error) {
+    failed = true;
+    const retry = status.retryAt ? clock(status.retryAt) : "";
+    parts.push(`Couldn't read hand-offs: ${status.error.replace(/\.$/, "")}.${retry ? ` Trying again at ${retry}.` : ""}`);
+  } else if (status.readAt) {
+    parts.push(`Hand-offs read at ${clock(status.readAt)}.`);
+  } else {
+    parts.push("Hand-offs are read once a minute while Octopush is open.");
+  }
+  if (status.refused > 0) {
+    const n = status.refused;
+    parts.push(`${n} hand-off${n === 1 ? "" : "s"} kept out${status.refusedWhy ? `: the latest because ${status.refusedWhy}` : ""}.`);
+  }
+  return { text: parts.join(" "), failed };
 }
 
 const CHOICES: { id: Choice; label: string }[] = [
@@ -31,13 +73,32 @@ const CHOICES: { id: Choice; label: string }[] = [
   { id: "none", label: "None" },
 ];
 
-export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave, onClose }: Props) {
+export function JiraProjectKeyModal({ initialValue, projectName, projectId, tracker, onSave, onClose }: Props) {
   const [value, setValue] = useState(initialValue);
   // No choice yet reads as Jira, the default; it stays unset unless changed.
   const [choice, setChoice] = useState<Choice>(tracker?.choice ?? "jira");
   const [epikuProject, setEpikuProject] = useState(tracker?.epikuProject ?? "");
+  const [receiveHandoffs, setReceiveHandoffs] = useState(tracker?.receiveHandoffs ?? false);
+  const [handoffStatus, setHandoffStatus] = useState<EpikuHandoffStatus | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const showJira = !tracker || choice === "jira";
+
+  // How this project's hand-offs are read now (saved settings, not the
+  // dialog's unsaved ones).
+  useEffect(() => {
+    if (!tracker || !projectId || typeof ipc.getEpikuHandoffStatus !== "function") return;
+    let live = true;
+    ipc
+      .getEpikuHandoffStatus(projectId)
+      .then((st) => {
+        if (live) setHandoffStatus(st);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [tracker, projectId]);
+  const statusLine = handoffStatusLine(handoffStatus);
 
   // Focus input on mount
   useEffect(() => {
@@ -52,6 +113,8 @@ export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave
     onSave(jiraKey, {
       choice: unchanged ? null : choice,
       epikuProject: choice === "epiku" && epikuProject.trim() !== "" ? epikuProject.trim() : null,
+      // The switch is offered only under Epiku; elsewhere it keeps its value.
+      receiveHandoffs: choice === "epiku" ? receiveHandoffs : tracker.receiveHandoffs,
     });
   }
 
@@ -116,6 +179,29 @@ export function JiraProjectKeyModal({ initialValue, projectName, tracker, onSave
                 aria-label="Epiku project"
                 className={`${FIELD} h-8 font-mono text-[12.5px]`}
               />
+              {tracker.epikuConnected && (
+                <div data-tour="project-epiku-handoffs" className="mt-4 flex items-start gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium leading-[1.35] text-octo-ivory">{RECEIVE_HANDOFFS_LABEL}</div>
+                    <p className="mt-0.5 text-[12px] leading-[1.5] text-octo-sage">{RECEIVE_HANDOFFS_HELP}</p>
+                    <Reveal open={receiveHandoffs && statusLine !== null}>
+                      <p
+                        role="status"
+                        data-tour="project-epiku-handoffs-status"
+                        className={`pt-1.5 text-[12px] leading-[1.5] ${statusLine?.failed ? "text-octo-rouge" : "text-octo-mute"}`}
+                      >
+                        {statusLine?.text}
+                      </p>
+                    </Reveal>
+                  </div>
+                  <Switch
+                    checked={receiveHandoffs}
+                    onChange={setReceiveHandoffs}
+                    ariaLabel={RECEIVE_HANDOFFS_LABEL}
+                    testId="project-epiku-handoffs-switch"
+                  />
+                </div>
+              )}
             </div>
           )}
           {tracker && choice === "none" && (

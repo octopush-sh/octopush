@@ -259,6 +259,7 @@ Current anchors:
 | `settings-integrations-project-link` | Settings › Integrations › Jira, Project links: the first project's name (only with a project opened) | `settings/IssueTrackingSection.tsx` |
 | `settings-integrations-epiku` · `settings-epiku-status` | Settings › Integrations › Issue tracking: the Epiku entry in the tracker list · its connection status line ("Connected · 2 stories", only once Epiku is selected) | `settings/IssueTrackingSection.tsx` |
 | `project-issue-tracker` | Project menu › Issue tracking…, while open: the Jira · Epiku · None choice | `JiraProjectKeyModal.tsx` |
+| `project-epiku-handoffs` · `project-epiku-handoffs-status` | Project menu › Issue tracking…, with Epiku chosen and connected: the "Receive hand-offs from Epiku" switch and its sentence · its quiet status line (when hand-offs were read, why a read failed, how many were kept out; only while the saved switch is on and something is known) | `JiraProjectKeyModal.tsx` |
 | `settings-mcp-servers` · `settings-mcp-trust` | Settings › Integrations › MCP Servers: the whole section · a server's trust lines with their revoke buttons (only with something trusted) | `settings/McpServersSection.tsx` |
 | `settings-mcp-project-approvals` | Settings › Integrations, under MCP Servers: "Approved project servers", each with its revoke button (only while one is approved) | `settings/ProjectMcpApprovals.tsx` |
 | `settings-mcp-reconnect` | Settings › Integrations › MCP Servers: the first server's Reconnect icon button (only with a server configured) | `settings/McpServersSection.tsx` |
@@ -327,6 +328,7 @@ Current anchors:
 | `mission-control-card-size` · `mission-control-settled-order` | Mission Control crew card (settled and needs-you): the `+N −M · K files` diff size in its ledger foot (only once measured) · the Settled band's Oldest first / Smallest first toggle | `MissionControl.tsx` |
 | `mission-control-ask-toggle` · `mission-control-ask-accept` | Mission Control `?` card (an `ask_director` block): the questions disclosure · "Accept recommended" | `MissionControl.tsx` |
 | `mission-control-waiting` · `mission-control-waiting-card` | Mission Control: the "Waiting to begin" band · a card in it (a brief waiting in Talk, or a run staged in Direct; only while an outside agent's hand-off waits) | `MissionControl.tsx` |
+| `mission-control-epiku-card` · `mission-control-epiku-open` · `mission-control-epiku-project` | Mission Control, "Waiting to begin": a hand-off through Epiku waiting to be opened (only while one waits and a project receives it) · its **Open** · its "Open in" project choice (only when two or more projects read its Epiku project) | `MissionControl.tsx` |
 
 A target only counts as found when it is visible; the tour waits up to 2s for it after
 opening the step's surface, then skips the step.

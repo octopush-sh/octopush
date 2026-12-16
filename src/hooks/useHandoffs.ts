@@ -7,15 +7,21 @@ import { useHandoffStore } from "../stores/handoffStore";
  * Hand-offs from outside agents (#1686), app side. Mount once, in the main
  * window: reads the list now and on window focus, and follows the backend's
  * `handoff://changed` (it watches the store for octopush-mcp's writes, which
- * need no focus): the list is replaced, each new hand-off is announced once,
- * and `refresh` reloads what the new ones touch (the rail, missions, runs).
+ * need no focus, and for what the Epiku reader kept): the list is replaced,
+ * each new hand-off is announced once, and `refresh` reloads what the new
+ * ones touch (the rail, missions, runs). Window focus also asks Epiku for
+ * hand-offs at once (#1698; the backend reads a project at most once in
+ * 15 seconds that way).
  */
 export function useHandoffWatch(refresh: (changed: HandoffChanged) => void): void {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   useEffect(() => {
     void useHandoffStore.getState().load();
-    const onFocus = () => void useHandoffStore.getState().load();
+    const onFocus = () => {
+      void useHandoffStore.getState().load();
+      if (typeof ipc.pokeEpikuHandoffs === "function") void ipc.pokeEpikuHandoffs().catch(() => {});
+    };
     window.addEventListener("focus", onFocus);
     const unlisten =
       typeof ipc.onHandoffsChanged === "function"

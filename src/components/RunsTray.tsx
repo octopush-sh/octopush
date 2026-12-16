@@ -36,13 +36,15 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
       return [needsYou, inFlight, done, ended];
     }),
   );
-  // Hand-offs waiting to begin (#1686), counted as Mission Control lists them.
+  // Hand-offs waiting to begin (#1686, and through Epiku, #1698), counted as
+  // Mission Control lists them.
   const handoffWorkspaces = useHandoffStore((s) => s.workspaces);
   const handoffRuns = useHandoffStore((s) => s.runs);
+  const handoffEpiku = useHandoffStore((s) => s.epiku);
   const runsByWs = useRunsStore((s) => s.runsByWs);
   const waitingCount = useMemo(
-    () => waitingItems({ workspaces: handoffWorkspaces, runs: handoffRuns }, runStatusOf(runsByWs)).length,
-    [handoffWorkspaces, handoffRuns, runsByWs],
+    () => waitingItems({ workspaces: handoffWorkspaces, runs: handoffRuns, epiku: handoffEpiku }, runStatusOf(runsByWs)).length,
+    [handoffWorkspaces, handoffRuns, handoffEpiku, runsByWs],
   );
 
   if (needsYouCount === 0 && waitingCount === 0 && inFlightCount === 0 && doneCount === 0 && endedCount === 0) return null;

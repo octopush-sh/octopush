@@ -3476,10 +3476,46 @@ pub async fn list_runs_settled_since(
 }
 
 /// What outside agents handed over through `octopush-mcp` that nobody has
-/// begun (#1686): Mission Control's "Waiting to begin". Read-only.
+/// begun (#1686), and the hand-offs from Epiku a project receives (#1698):
+/// Mission Control's "Waiting to begin". Read-only.
 #[tauri::command]
 pub async fn list_handoffs(state: State<'_, AppState>) -> AppResult<crate::handoff::Handoffs> {
-    state.db.lock().list_handoffs()
+    let settings = crate::epiku_handoffs::ReaderSettings::load();
+    crate::handoff::list_all(&state.db.lock(), &settings)
+}
+
+/// Open a hand-off from Epiku in `projectId` (#1698): the workspace is
+/// created the way `create_workspace` with a brief does, and the brief
+/// waits in its Talk composer, unsent. Nothing is sent, started or approved,
+/// and nothing is written to Epiku.
+#[tauri::command]
+pub async fn open_epiku_handoff(
+    state: State<'_, AppState>,
+    key: crate::epiku_handoffs::HandoffKey,
+    project_id: String,
+) -> AppResult<crate::epiku_handoffs::OpenedHandoff> {
+    let settings = crate::epiku_handoffs::ReaderSettings::load();
+    let (opened, ws) = crate::epiku_handoffs::open(&state.db, &settings, &key, &project_id)?;
+    install_claude_hooks_later(state.inner(), ws);
+    Ok(opened)
+}
+
+/// Dismiss a hand-off from Epiku (#1698): its text leaves this Mac and only
+/// its key stays, so it never lands again. Epiku is not told. True when one
+/// waited.
+#[tauri::command]
+pub async fn dismiss_epiku_handoff(
+    state: State<'_, AppState>,
+    key: crate::epiku_handoffs::HandoffKey,
+) -> AppResult<bool> {
+    state.db.lock().dismiss_epiku_handoff(&key)
+}
+
+/// The window got focus: read hand-offs from Epiku now (#1698), at most once
+/// in `FOCUS_GAP` per Epiku project.
+#[tauri::command]
+pub fn poke_epiku_handoffs() {
+    crate::epiku_handoffs::poke(true);
 }
 
 /// The brief an outside agent left on a workspace and its stamp (#1686),
@@ -3491,11 +3527,13 @@ pub async fn get_workspace_handoff(
     state: State<'_, AppState>,
     workspace_id: String,
 ) -> AppResult<Option<crate::handoff::WorkspaceBrief>> {
-    Ok(state
-        .db
-        .lock()
-        .workspace_handoff(&workspace_id)?
-        .map(|(brief, handoff_at)| crate::handoff::WorkspaceBrief { brief, handoff_at }))
+    let db = state.db.lock();
+    let Some((brief, handoff_at)) = db.workspace_handoff(&workspace_id)? else {
+        return Ok(None);
+    };
+    // An Epiku hand-off opened into it says so (#1698).
+    let via = db.workspace_handoff_via(&workspace_id, &handoff_at)?;
+    Ok(Some(crate::handoff::WorkspaceBrief { brief, handoff_at, via }))
 }
 
 /// Clear the brief stamped `handoffAt` (#1686): the draft holding it was
@@ -6933,15 +6971,10 @@ enum ProjectTracker {
     Epiku(crate::issue_tracker::epiku::EpikuClient),
 }
 
-/// Whether Jira and Epiku each have a saved connection. Epiku's token is
-/// looked up only when its client is built (a Keychain read).
+/// Whether Jira and Epiku each have a saved connection
+/// (`issue_tracker::configured`).
 fn trackers_configured(settings: &crate::settings::AppSettings) -> (bool, bool) {
-    let jira = settings.issue_tracker.as_ref().is_some_and(|j| j.is_complete());
-    let epiku = settings
-        .epiku
-        .as_ref()
-        .is_some_and(|e| !e.base_url.trim().is_empty() && !e.project.trim().is_empty());
-    (jira, epiku)
+    crate::issue_tracker::configured(settings)
 }
 
 /// The client for `project_id`'s tracker (`resolve_tracker`). Without a
@@ -7021,6 +7054,8 @@ pub struct ProjectIssueTracker {
     pub epiku_project: Option<String>,
     /// The choice resolved against what is configured; `None` = no tracker.
     pub active: Option<crate::issue_tracker::TrackerKind>,
+    /// "Receive hand-offs from Epiku" (#1698): off unless turned on.
+    pub epiku_handoffs: bool,
 }
 
 #[tauri::command]
@@ -7028,10 +7063,14 @@ pub async fn get_project_issue_tracker(
     state: State<'_, AppState>,
     project_id: String,
 ) -> AppResult<ProjectIssueTracker> {
-    let (choice, epiku_project) = state.db.lock().project_issue_tracker(&project_id)?;
+    let (choice, epiku_project, epiku_handoffs) = {
+        let db = state.db.lock();
+        let (choice, epiku_project) = db.project_issue_tracker(&project_id)?;
+        (choice, epiku_project, db.project_epiku_handoffs(&project_id)?)
+    };
     let (jira, epiku) = trackers_configured(&crate::settings::load_settings()?);
     let active = crate::issue_tracker::resolve_tracker(choice.as_deref(), jira, epiku);
-    Ok(ProjectIssueTracker { choice, epiku_project, active })
+    Ok(ProjectIssueTracker { choice, epiku_project, active, epiku_handoffs })
 }
 
 #[tauri::command]
@@ -7047,7 +7086,35 @@ pub async fn set_project_issue_tracker(
     state
         .db
         .lock()
-        .update_project_issue_tracker(&project_id, choice.as_deref(), epiku_project.as_deref())
+        .update_project_issue_tracker(&project_id, choice.as_deref(), epiku_project.as_deref())?;
+    // A new tracker or Epiku project is a new route for hand-offs.
+    crate::epiku_handoffs::poke(false);
+    Ok(())
+}
+
+/// Turn a project's "Receive hand-offs from Epiku" on or off (#1698). On, the
+/// reader asks Epiku at once.
+#[tauri::command]
+pub async fn set_project_epiku_handoffs(
+    state: State<'_, AppState>,
+    project_id: String,
+    on: bool,
+) -> AppResult<()> {
+    state.db.lock().set_project_epiku_handoffs(&project_id, on)?;
+    crate::epiku_handoffs::poke(false);
+    Ok(())
+}
+
+/// The quiet status line of a project's hand-offs from Epiku (#1698): when
+/// they were last read, why a read failed and when it is tried again, and
+/// how many were kept out and why.
+#[tauri::command]
+pub async fn get_epiku_handoff_status(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<crate::epiku_handoffs::ReadStatus> {
+    let settings = crate::epiku_handoffs::ReaderSettings::load();
+    crate::epiku_handoffs::status_for(&state.db.lock(), &settings, &project_id)
 }
 
 /// Settings' view of the Epiku connection: base URL, project, and whether a

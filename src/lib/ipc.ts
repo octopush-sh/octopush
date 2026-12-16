@@ -665,6 +665,14 @@ export interface OpenRunPayload {
   projectPath: string;
 }
 
+/** Where a brief came from when it wasn't octopush-mcp (#1698,
+ *  `handoff::HandoffVia`): an Epiku hand-off opened into the workspace, with
+ *  the client (else the agent) it named, self-reported and never verified. */
+export interface HandoffVia {
+  source: "epiku";
+  by: string | null;
+}
+
 /** A workspace an outside agent handed over with a brief that still waits
  *  (#1686, `handoff::HandoffWorkspace`). The brief itself comes out only
  *  through `getWorkspaceHandoff`. */
@@ -678,6 +686,59 @@ export interface HandoffWorkspace {
   /** The brief's first line, cut at 120 characters. */
   preview: string;
   handoffAt: string;
+  /** Null (or absent, from an older core) for a brief octopush-mcp left. */
+  via?: HandoffVia | null;
+}
+
+/** Which hand-off from Epiku (#1698): the connection's base URL, the Epiku
+ *  project and its id. */
+export interface EpikuHandoffKey {
+  baseUrl: string;
+  epikuProject: string;
+  handoffId: string;
+}
+
+/** A project an Epiku hand-off can be opened in. */
+export interface HandoffProject {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+}
+
+/** A hand-off read from Epiku that waits to be opened (#1698,
+ *  `epiku_handoffs::WaitingHandoff`): no workspace yet. */
+export interface EpikuHandoff extends EpikuHandoffKey {
+  title: string;
+  /** The brief's first line, cut at 120 characters. */
+  preview: string;
+  intent: "build" | "fix";
+  story: string | null;
+  /** The client it named, else the agent; self-reported. */
+  by: string | null;
+  receivedAt: string;
+  /** The projects that receive from its Epiku project now; two or more and
+   *  the card asks which. */
+  projects: HandoffProject[];
+}
+
+/** What `openEpikuHandoff` made: the workspace whose Talk holds the brief. */
+export interface OpenedHandoff {
+  workspaceId: string;
+  projectId: string;
+  projectPath: string;
+  handoffAt: string;
+}
+
+/** The quiet status line of a project's hand-offs from Epiku
+ *  (`get_epiku_handoff_status`). */
+export interface EpikuHandoffStatus {
+  /** Its tracker is Epiku and its switch is on. */
+  receiving: boolean;
+  readAt: string | null;
+  error: string | null;
+  retryAt: string | null;
+  refused: number;
+  refusedWhy: string | null;
 }
 
 /** A draft an outside agent staged with `create_run`, never started (#1686). */
@@ -698,17 +759,20 @@ export interface HandoffRun {
 export interface WorkspaceBrief {
   brief: string;
   handoffAt: string;
+  via?: HandoffVia | null;
 }
 
 /** What waits to begin (`list_handoffs`). */
 export interface Handoffs {
   workspaces: HandoffWorkspace[];
   runs: HandoffRun[];
+  /** Absent from an older core. */
+  epiku?: EpikuHandoff[];
 }
 
 /** Payload of `handoff://changed`: the list, and the keys of the hand-offs
  *  that arrived since the app last looked (`workspace:<id>@<handoffAt>`,
- *  `run:<id>`). */
+ *  `run:<id>`, `epiku:<baseUrl>|<project>|<id>`). */
 export interface HandoffChanged {
   handoffs: Handoffs;
   added: string[];
@@ -2086,6 +2150,11 @@ export const ipc = {
     invoke<ProjectIssueTracker>("get_project_issue_tracker", { projectId }),
   setProjectIssueTracker: (projectId: string, choice: string | null, epikuProject: string | null) =>
     invoke<void>("set_project_issue_tracker", { projectId, choice, epikuProject }),
+  /** "Receive hand-offs from Epiku" for one project (#1698). */
+  setProjectEpikuHandoffs: (projectId: string, on: boolean) =>
+    invoke<void>("set_project_epiku_handoffs", { projectId, on }),
+  getEpikuHandoffStatus: (projectId: string) =>
+    invoke<EpikuHandoffStatus>("get_epiku_handoff_status", { projectId }),
   getEpikuConfig: () => invoke<EpikuConfigView | null>("get_epiku_config"),
   /** `token` null keeps the saved one (same base URL only). */
   saveEpikuConfig: (baseUrl: string, project: string, token: string | null) =>
@@ -2216,6 +2285,19 @@ export const ipc = {
    *  it, or the draft was emptied. A newer brief stays. */
   clearWorkspaceHandoff: (workspaceId: string, handoffAt: string) =>
     invoke<boolean>("clear_workspace_handoff", { workspaceId, handoffAt }),
+
+  /** Open a hand-off from Epiku in `projectId` (#1698): the workspace is
+   *  created as `create_workspace` with a brief does, and the brief waits in
+   *  its Talk composer, unsent. Nothing is written to Epiku. */
+  openEpikuHandoff: (key: EpikuHandoffKey, projectId: string) =>
+    invoke<OpenedHandoff>("open_epiku_handoff", { key, projectId }),
+
+  /** Dismiss a hand-off from Epiku: its text leaves this Mac, its key stays
+   *  so it never lands again. Epiku is not told. */
+  dismissEpikuHandoff: (key: EpikuHandoffKey) => invoke<boolean>("dismiss_epiku_handoff", { key }),
+
+  /** The window got focus: read hand-offs from Epiku now. */
+  pokeEpikuHandoffs: () => invoke<void>("poke_epiku_handoffs"),
 
   /** The app noticed hand-offs change under it (octopush-mcp wrote). */
   onHandoffsChanged: (handler: (changed: HandoffChanged) => void) =>

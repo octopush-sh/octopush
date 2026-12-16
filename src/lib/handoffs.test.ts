@@ -7,13 +7,16 @@ vi.mock("@tauri-apps/plugin-notification", () => notify);
 
 import {
   decideHandoffNotifications,
+  epikuKey,
+  epikuPlace,
   handoffKey,
+  handoffProvenance,
   notifyHandoffs,
   resetAnnouncedForTests,
   runStatusOf,
   waitingItems,
 } from "./handoffs";
-import type { HandoffChanged, HandoffRun, HandoffWorkspace, Handoffs } from "./ipc";
+import type { EpikuHandoff, HandoffChanged, HandoffRun, HandoffWorkspace, Handoffs } from "./ipc";
 import { useNotifyPrefs } from "../stores/notifyPrefsStore";
 
 const ws = (id: string, at: string, over: Partial<HandoffWorkspace> = {}): HandoffWorkspace => ({
@@ -189,5 +192,109 @@ describe("notifyHandoffs", () => {
     const r = run("r1", "2026-12-14T10:00:00Z");
     notifyHandoffs({ handoffs: list([], [r]), added: ["run:r1"] });
     expect(notify.sendNotification).not.toHaveBeenCalled();
+  });
+});
+
+// ── Hand-offs through Epiku (#1698) ─────────────────────────────────────────
+
+const epiku = (id: string, at: string, over: Partial<EpikuHandoff> = {}): EpikuHandoff => ({
+  baseUrl: "https://epiku.example.com",
+  epikuProject: "sample-project",
+  handoffId: id,
+  title: `Sample hand-off ${id}`,
+  preview: "Keep the title on one line.",
+  intent: "fix",
+  story: "ST-1.1",
+  by: "Sample assistant",
+  receivedAt: at,
+  projects: [{ projectId: "p1", projectName: "sample-app", projectPath: "/tmp/sample-app" }],
+  ...over,
+});
+
+describe("Epiku hand-offs in the waiting list", () => {
+  it("keys them as the backend does and lists them with the rest, oldest first", () => {
+    const e = epiku("ho-1", "2026-12-14T09:30:00Z");
+    expect(handoffKey({ kind: "epiku", epiku: e })).toBe("epiku:https://epiku.example.com|sample-project|ho-1");
+    const items = waitingItems(
+      { workspaces: [ws("w1", "2026-12-14T10:00:00Z")], runs: [], epiku: [e] },
+      () => undefined,
+    );
+    expect(items.map((i) => i.kind)).toEqual(["epiku", "brief"]);
+    // An older core sends no `epiku` list: nothing breaks.
+    expect(waitingItems(list([ws("w1", "2026-12-14T10:00:00Z")], []), () => undefined)).toHaveLength(1);
+  });
+
+  it("puts the ones set aside (Not now) after the others, still waiting", () => {
+    const a = epiku("ho-a", "2026-12-14T08:00:00Z");
+    const b = epiku("ho-b", "2026-12-14T09:00:00Z");
+    const aside = new Set([epikuKey(a)]);
+    const items = waitingItems({ workspaces: [ws("w1", "2026-12-14T10:00:00Z")], runs: [], epiku: [a, b] }, () => undefined, aside);
+    expect(items.map((i) => i.key)).toEqual([epikuKey(b), "workspace:w1@2026-12-14T10:00:00Z", epikuKey(a)]);
+    expect(items.map((i) => (i.kind === "epiku" ? i.aside : null))).toEqual([false, null, true]);
+  });
+});
+
+describe("Epiku hand-off notifications", () => {
+  const changedWith = (hs: EpikuHandoff[], added: string[]): HandoffChanged => ({
+    handoffs: { workspaces: [], runs: [], epiku: hs },
+    added,
+  });
+
+  it("says where it waits, never the title or the brief", () => {
+    const e = epiku("ho-1", "2026-12-14T09:30:00Z");
+    const out = decideHandoffNotifications(changedWith([e], [epikuKey(e)]), new Set(), new Map(), 1_000);
+    expect(out.notification).toEqual({
+      title: "A mission is waiting to begin",
+      body: "sample-app — A hand-off arrived through Epiku. It waits in Mission Control.",
+    });
+    expect(JSON.stringify(out.notification)).not.toContain("Sample hand-off");
+    expect(JSON.stringify(out.notification)).not.toContain("title on one line");
+  });
+
+  it("coalesces one read's arrivals into one notification with the count", () => {
+    const hs = [epiku("ho-1", "2026-12-14T09:30:00Z"), epiku("ho-2", "2026-12-14T09:31:00Z"), epiku("ho-3", "2026-12-14T09:32:00Z")];
+    const out = decideHandoffNotifications(changedWith(hs, hs.map(epikuKey)), new Set(), new Map(), 1_000);
+    expect(out.keys).toHaveLength(3);
+    expect(out.notification).toEqual({
+      title: "3 missions are waiting to begin",
+      body: "sample-app — 3 hand-offs arrived through Epiku. They wait in Mission Control.",
+    });
+  });
+
+  it("names the Epiku project when two projects read it", () => {
+    const e = epiku("ho-1", "2026-12-14T09:30:00Z", {
+      projects: [
+        { projectId: "p1", projectName: "sample-app", projectPath: "/tmp/sample-app" },
+        { projectId: "p2", projectName: "sample-api", projectPath: "/tmp/sample-api" },
+      ],
+    });
+    expect(epikuPlace(e)).toBe("sample-project");
+  });
+
+  it("announces each once, at most once a minute per Epiku project, through the same setting", () => {
+    const first = epiku("ho-1", "2026-12-14T09:30:00Z");
+    notifyHandoffs(changedWith([first], [epikuKey(first)]), 1_000);
+    notifyHandoffs(changedWith([first], [epikuKey(first)]), 2_000);
+    expect(notify.sendNotification).toHaveBeenCalledTimes(1);
+    // Another one a few seconds later from the same Epiku project waits in
+    // Mission Control, unannounced; a minute later it would ping.
+    const second = epiku("ho-2", "2026-12-14T09:31:00Z");
+    notifyHandoffs(changedWith([first, second], [epikuKey(second)]), 5_000);
+    expect(notify.sendNotification).toHaveBeenCalledTimes(1);
+    useNotifyPrefs.setState({ crewNotifications: false });
+    const third = epiku("ho-3", "2026-12-14T09:32:00Z");
+    notifyHandoffs(changedWith([first, second, third], [epikuKey(third)]), 70_000);
+    expect(notify.sendNotification).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("handoffProvenance", () => {
+  it("says the brief came through Epiku, by whom, and that nothing is sent until you send it", () => {
+    expect(handoffProvenance({ source: "epiku", by: "Sample assistant" })).toBe(
+      "Handed off through Epiku by Sample assistant. Nothing is sent until you send it.",
+    );
+    expect(handoffProvenance({ source: "epiku", by: null })).toBe("Handed off through Epiku. Nothing is sent until you send it.");
+    expect(handoffProvenance(null)).toBe("Written by an agent through Octopush's MCP server. Nothing is sent until you send it.");
+    expect(handoffProvenance(undefined)).toBe(handoffProvenance(null));
   });
 });

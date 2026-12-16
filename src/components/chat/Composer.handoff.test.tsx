@@ -151,6 +151,42 @@ describe("Composer — a hand-off's brief", () => {
     expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
   });
 
+  // #1698: a brief opened from an Epiku hand-off says it came through Epiku,
+  // and from which client.
+  it("says a brief came through Epiku, by its client, and that nothing is sent until you send it", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    storedBrief = "Keep the sample header on one line.";
+    ipcMock.getWorkspaceHandoff.mockImplementation(async () => ({
+      brief: storedBrief,
+      handoffAt: AT,
+      via: { source: "epiku", by: "Sample assistant" },
+    }));
+    useHandoffStore.getState().apply({
+      workspaces: [
+        {
+          workspaceId: "w1",
+          projectId: "p1",
+          projectName: "sample-project",
+          projectPath: "/tmp/sample-project",
+          name: "sample-mission",
+          branch: "sample-branch",
+          preview: "Keep the sample header on one line.",
+          handoffAt: AT,
+          via: { source: "epiku", by: "Sample assistant" },
+        },
+      ],
+      runs: [],
+    });
+    await act(async () => {
+      await useHandoffStore.getState().take("w1");
+    });
+    expect(textarea().value).toBe("Keep the sample header on one line.");
+    expect(shown()).toBe(true);
+    expect(note()).toHaveTextContent("Handed off through Epiku by Sample assistant. Nothing is sent until you send it.");
+    expect(note()).not.toHaveTextContent(NOTE);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("goes after a half-typed message instead of replacing it", async () => {
     render(<Composer workspaceId="w1" workspacePath="/ws" />);
     fireEvent.change(textarea(), { target: { value: "my own words " } });

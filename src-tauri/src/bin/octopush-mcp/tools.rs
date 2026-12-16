@@ -846,33 +846,9 @@ fn plain_line_ends(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// Whether `a` and `b` name the same folder (as the filesystem resolves
-/// them, or as written when one can't be resolved).
-fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
-}
-
-/// Why a brief can't go with this call (#1686): a brief only lands on a
-/// workspace the call creates (a fresh worktree, or an outside checkout it
-/// adopts), never on one that already exists or on the project's main
-/// checkout, where it would slip into a workspace the person may be using.
-const BRIEF_NEEDS_A_NEW_WORKSPACE: &str = "a brief only goes with a workspace this call creates";
-
-/// The rule above, read again after `create` answered: another caller may
-/// have made the workspace (or the main checkout's) between the check before
-/// it and this call's own create, so `create` returned one this call didn't make.
-fn brief_lands_elsewhere(
-    outcome: octopush_lib::workspace::CreateOutcome,
-    worktree_path: Option<&str>,
-    project_path: &str,
-) -> bool {
-    use octopush_lib::workspace::CreateOutcome;
-    let on_main = worktree_path.is_some_and(|p| same_dir(std::path::Path::new(p), std::path::Path::new(project_path)));
-    matches!(outcome, CreateOutcome::Existed | CreateOutcome::Restored) || on_main
-}
+// Why a brief can't go with this call (#1686), and the same rule read after
+// `create` answered: shared with an Epiku hand-off's Open (#1698).
+use octopush_lib::handoff::{brief_lands_elsewhere, BRIEF_NEEDS_A_NEW_WORKSPACE};
 
 fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     let project_id = req_str(args, "projectId")?;
@@ -906,26 +882,11 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
             }
             b
         }
-        None => {
-            // The same short name the wizard would derive: the project's
-            // ticket key found in the task first, then up to four words, never
-            // long — and never another workspace's branch: a name already
-            // taken (as a git branch or by a workspace) gets `-2`, `-3`.
-            let jira_key = db
-                .lock()
-                .get_project(&project_id)
-                .ok()
-                .flatten()
-                .and_then(|p| p.jira_project_key);
-            let base = octopush_lib::workspace::branch_from_task(&task, None, jira_key.as_deref());
-            let base = if base.is_empty() { "new-workspace".to_string() } else { base };
-            let git_branches =
-                octopush_lib::git_ops::list_branches(std::path::Path::new(&project_path)).unwrap_or_default();
-            octopush_lib::workspace::unique_branch(&base, |b| {
-                git_branches.iter().any(|g| g == b)
-                    || db.lock().find_workspace_by_branch(&project_id, b).ok().flatten().is_some()
-            })
-        }
+        // The same short name the wizard would derive: the project's ticket
+        // key found in the task first, then up to four words, never long —
+        // and never another workspace's branch: a name already taken (as a
+        // git branch or by a workspace) gets `-2`, `-3`.
+        None => octopush_lib::workspace::derived_branch(db, &project_id, std::path::Path::new(&project_path), &task),
     };
     let name = opt_str(args, "name")
         .filter(|s| !s.trim().is_empty())
