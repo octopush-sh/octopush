@@ -4,8 +4,8 @@ kind: improvement
 area: app
 steps:
   - open: mode/talk
-    target: talk-composer-resize
-    caption: Drag this edge, or use ↑ and ↓ on it, to choose the draft's height. Double-click to let it fit the draft again.
+    target: talk-composer
+    caption: Drag the card's top edge, or use ↑ and ↓ on it, to choose the draft's height. Double-click it to let it fit the draft again.
     action: none
   - target: talk-composer-expand
     caption: Expand the draft (⌘⌥E) to read and edit it whole. Your edits come back with you; nothing is sent until you press Send.

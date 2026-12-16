@@ -4,6 +4,7 @@ import { Button } from "../controls/Button";
 import { SheetFoot, SheetHead } from "../controls/Sheet";
 import { SHEET_FRAME } from "../../lib/sheetStyles";
 import { isExpandChord } from "../../lib/composerRoom";
+import { scrollCaretIntoView } from "../../lib/caretScroll";
 
 /** Where the caret (and the selection) sits in the draft. */
 export interface DraftCaret {
@@ -30,6 +31,12 @@ interface Props {
    *  Send ran nothing), shown here too. */
   note: ReactNode | null;
   onPaste?: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
+  /** The images that go with the draft (the composer's attachment tray), so
+   *  Send here never sends what can't be seen. */
+  attachments?: ReactNode;
+  /** A brief seeded while the sheet is open: the caret goes to its start and
+   *  the focus stays here (`seq` tells one request from the next). */
+  caretRequest?: { pos: number; seq: number } | null;
   /** The sheet's size: the canvas's width and most of its height. */
   size: { w: number; h: number };
 }
@@ -37,24 +44,51 @@ interface Props {
 /**
  * The draft, expanded to read and edit (#1714): the composer's text in a
  * sheet at the canvas's width and most of its height, the caret where it
- * was. Return (Esc, Done, a click outside, ⌘⌥E) keeps every edit, since it
+ * was, and the images that go with it. Return (Esc, Done, a click outside,
+ * ⌘⌥E anywhere on the sheet) keeps every edit, since it
  * is the composer's own draft. Here ↵ is a new line, as in any editor this
  * size; ⌘↵ or Send uses the composer's Send, with its rules (a draft holding
  * an agent's brief never runs as a shell command, a held key's repeats never
  * send). Nothing is sent from here otherwise.
  */
-export function DraftSheet({ value, onChange, caret, onDone, onSend, canSend, readOnly, note, onPaste, size }: Props) {
+export function DraftSheet({
+  value,
+  onChange,
+  caret,
+  onDone,
+  onSend,
+  canSend,
+  readOnly,
+  note,
+  onPaste,
+  attachments,
+  caretRequest,
+  size,
+}: Props) {
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
 
-  // The caret where it was in the composer, and in view.
+  // The caret where it was in the composer, and in view (WebKit doesn't
+  // scroll to it on its own).
   useEffect(() => {
     const ta = taRef.current;
     if (!ta) return;
     ta.focus({ preventScroll: true });
     ta.setSelectionRange(caret.start, caret.end);
-    if (caret.start === 0) ta.scrollTop = 0;
+    scrollCaretIntoView(ta, caret.end);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A brief seeded while open is read from its start, here.
+  useEffect(() => {
+    const ta = taRef.current;
+    if (!ta || !caretRequest) return;
+    const pos = Math.min(caretRequest.pos, ta.value.length);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(pos, pos);
+    scrollCaretIntoView(ta, pos);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [caretRequest?.seq]);
 
   const done = () => {
     const ta = taRef.current;
@@ -64,9 +98,19 @@ export function DraftSheet({ value, onChange, caret, onDone, onSend, canSend, re
   return (
     <ModalShell onClose={done} ariaLabel="The draft, expanded" initialFocus={taRef}>
       <div
+        ref={frameRef}
         data-tour="talk-draft-sheet"
         className={`${SHEET_FRAME} flex max-w-[calc(100vw-48px)] flex-col`}
         style={{ width: size.w, height: size.h }}
+        // ⌘⌥E returns from anywhere on the sheet (the draft, Done, Send),
+        // never from a dialog opened over it (an image's preview, portaled
+        // outside this frame).
+        onKeyDown={(e) => {
+          if (!isExpandChord(e) || !frameRef.current?.contains(e.target as Node)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          done();
+        }}
       >
         <SheetHead>
           <span className="octo-label">Draft</span>
@@ -76,6 +120,7 @@ export function DraftSheet({ value, onChange, caret, onDone, onSend, canSend, re
             {note}
           </div>
         )}
+        {attachments}
         <textarea
           ref={taRef}
           aria-label="Message"
@@ -84,12 +129,6 @@ export function DraftSheet({ value, onChange, caret, onDone, onSend, canSend, re
           onChange={(e) => onChange(e.target.value)}
           onPaste={onPaste}
           onKeyDown={(e) => {
-            if (isExpandChord(e)) {
-              e.preventDefault();
-              e.stopPropagation();
-              done();
-              return;
-            }
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
               e.preventDefault();
               e.stopPropagation();

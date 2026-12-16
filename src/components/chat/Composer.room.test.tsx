@@ -22,7 +22,21 @@ vi.mock("../../lib/ipc", () => ({
   }),
 }));
 
+// The caret is brought into view explicitly (#1717): the real helper, watched.
+const caretScroll = vi.hoisted(() => ({ calls: [] as { el: HTMLTextAreaElement; pos: number | undefined }[] }));
+vi.mock("../../lib/caretScroll", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/caretScroll")>();
+  return {
+    ...real,
+    scrollCaretIntoView: (el: HTMLTextAreaElement, pos?: number) => {
+      caretScroll.calls.push({ el, pos });
+      real.scrollCaretIntoView(el, pos);
+    },
+  };
+});
+
 import { Composer } from "./Composer";
+import { ModalShell } from "../ModalShell";
 import { useChatStore } from "../../stores/chatStore";
 import { useHandoffStore, resetHandoffStoreForTests } from "../../stores/handoffStore";
 import { usePermissionModeStore } from "../../stores/permissionModeStore";
@@ -105,6 +119,7 @@ beforeEach(() => {
   useComposerPrefs.setState({ heightByWindow: {} });
   send.mockClear();
   runShell.mockClear();
+  caretScroll.calls.length = 0;
   ipcMock.getWorkspaceHandoff.mockReset();
   ipcMock.clearWorkspaceHandoff.mockClear();
   resetHandoffStoreForTests();
@@ -114,6 +129,7 @@ beforeEach(() => {
     streamingByWs: {},
     composerSeedByWs: {},
     composerBriefByWs: {},
+    attachmentsByWs: {},
     send,
     runShell,
   } as never);
@@ -164,6 +180,21 @@ describe("Composer room — fitting the draft", () => {
     expect(textarea()).toHaveClass("octo-glide-height");
     fireEvent.change(textarea(), { target: { value: lines(2) } });
     expect(textarea()).not.toHaveClass("octo-glide-height");
+  });
+
+  it("takes its shares of the canvas left after the composer's own chrome, so the bar stays in view", () => {
+    const { container } = render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    // The lines above the card, the images, the chips and the bar: 400px.
+    const root = container.firstElementChild as HTMLElement;
+    Object.defineProperty(root, "offsetHeight", { configurable: true, get: () => textarea().offsetHeight + 400 });
+    fireEvent.change(textarea(), { target: { value: lines(40) } });
+    expect(height()).toBe(270); // 45% of 600, not of 1000
+    fireEvent.pointerDown(handle(), { button: 0, pointerId: 1, clientY: 600 });
+    fireEvent.pointerMove(handle(), { pointerId: 1, clientY: -2000 });
+    fireEvent.pointerUp(handle(), { pointerId: 1 });
+    expect(height()).toBe(420); // 70% of 600
+    expect(height() + 400).toBeLessThanOrEqual(1000);
+    expect(handle()).toHaveAttribute("aria-valuemax", "42");
   });
 });
 
@@ -412,6 +443,83 @@ describe("Composer room — the draft expanded", () => {
     await waitFor(() => expect(sheet()).toHaveTextContent("Nothing ran: this draft holds an agent's brief"));
     expect(ipcMock.clearWorkspaceHandoff).not.toHaveBeenCalled();
   });
+
+  it("shows the images going with the draft, and closes on an image-only send", async () => {
+    useChatStore.setState({ attachmentsByWs: { w1: [{ mediaType: "image/png", data: "aGVsbG8=", name: "shot.png" }] } } as never);
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.click(screen.getByRole("button", { name: "Expand the draft ⌘⌥E" }));
+    const s = sheet() as HTMLElement;
+    expect(within(s).getByRole("button", { name: "Preview shot.png" })).toBeInTheDocument();
+    expect(within(s).getByRole("button", { name: "Remove shot.png" })).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(within(s).getByRole("button", { name: "Send (⌘↵)" }));
+    });
+    expect(send).toHaveBeenCalledWith("w1", "/ws", "", undefined, expect.anything());
+    expect(sheet()).toBeNull();
+    expect(document.activeElement).toBe(textarea());
+  });
+
+  it("⌘⌥E returns from anywhere on the sheet: its Done and Send too", () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: "a draft" } });
+    for (const name of ["Done", "Send (⌘↵)"]) {
+      fireEvent.click(screen.getByRole("button", { name: "Expand the draft ⌘⌥E" }));
+      const button = within(sheet() as HTMLElement).getByRole("button", { name });
+      button.focus();
+      fireEvent.keyDown(button, { key: "Dead", code: "KeyE", metaKey: true, altKey: true });
+      expect(sheet()).toBeNull();
+      expect(textarea().value).toBe("a draft");
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("⌘⌥E does nothing while another dialog is open", () => {
+    render(
+      <>
+        <Composer workspaceId="w1" workspacePath="/ws" />
+        <ModalShell onClose={() => {}} ariaLabel="Another dialog">
+          <p>Something else</p>
+        </ModalShell>
+      </>,
+    );
+    fireEvent.keyDown(textarea(), { key: "Dead", code: "KeyE", metaKey: true, altKey: true });
+    expect(sheet()).toBeNull();
+  });
+
+  it("closes on a workspace switch", () => {
+    const { rerender } = render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: "a draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Expand the draft ⌘⌥E" }));
+    expect(sheet()).not.toBeNull();
+    rerender(<Composer workspaceId="w2" workspacePath="/ws2" />);
+    expect(sheet()).toBeNull();
+  });
+
+  it("brings the caret into view when it opens and when the focus comes back", () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: lines(40) } });
+    textarea().setSelectionRange(200, 200);
+    fireEvent.click(screen.getByRole("button", { name: "Expand the draft ⌘⌥E" }));
+    expect(caretScroll.calls).toEqual([{ el: sheetInput(), pos: 200 }]);
+    sheetInput().setSelectionRange(120, 120);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(caretScroll.calls[1]).toEqual({ el: textarea(), pos: 120 });
+  });
+
+  it("a brief seeded while it is open is read there: the focus stays in the sheet", async () => {
+    render(<Composer workspaceId="w1" workspacePath="/ws" />);
+    fireEvent.change(textarea(), { target: { value: "my words" } });
+    fireEvent.click(screen.getByRole("button", { name: "Expand the draft ⌘⌥E" }));
+    await act(async () => {
+      useChatStore.getState().seedComposer("w1", "The brief", { brief: true });
+    });
+    expect(sheet()).not.toBeNull();
+    expect(sheetInput().value).toBe("my words\n\nThe brief");
+    expect(document.activeElement).toBe(sheetInput());
+    expect(sheetInput().selectionStart).toBe("my words\n\n".length);
+    expect(caretScroll.calls.at(-1)).toEqual({ el: sheetInput(), pos: "my words\n\n".length });
+    expect(send).not.toHaveBeenCalled();
+  });
 });
 
 describe("Composer room — a seeded brief opens readable", () => {
@@ -465,6 +573,8 @@ describe("Composer room — a seeded brief opens readable", () => {
     });
     expect(textarea().value).toBe("my words\n\nThe brief");
     expect(textarea().selectionStart).toBe("my words\n\n".length);
+    // Brought into view explicitly: WebKit doesn't scroll to it by itself.
+    expect(caretScroll.calls).toEqual([{ el: textarea(), pos: "my words\n\n".length }]);
   });
 
   it("a seed that isn't a brief (a fork) keeps the caret at its end and the draft's own height", async () => {
