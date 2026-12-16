@@ -989,6 +989,25 @@ mod tests {
         assert_eq!(mode, 0, "secure_delete is only on for that write");
     }
 
+    /// Dismiss's checkpoint never waits on another process's reader (the run
+    /// worker, the MCP server): it gives up at once, under the app-wide lock,
+    /// and the busy timeout is back afterwards.
+    #[test]
+    fn dismissing_does_not_wait_for_another_reader() {
+        let (tmp, db) = db_receiving();
+        ingest(&db, &source(), &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        let reader = rusqlite::Connection::open(tmp.path()).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM epiku_handoffs", [], |r| r.get(0)).unwrap();
+        let before: i64 = db.conn_ref().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(db.dismiss_epiku_handoff(&key(FIRST)).unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+        let after: i64 = db.conn_ref().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, before, "the busy timeout is put back");
+        reader.execute_batch("COMMIT").unwrap();
+    }
+
     /// Hand-offs kept in the same read wait in Epiku's `created_at` order,
     /// not by their random ids; one without a stamp comes after (#1710).
     #[test]
@@ -1055,12 +1074,22 @@ mod tests {
         keep(&db, BASE, SECOND, "waiting");
         keep(&db, &old.base_url, "ho-opened", "opened");
         keep(&db, BASE, "ho-opened", "dismissed");
+        // Opened (or dismissed) under the old casing, then landed again once
+        // the URL was re-saved: the person's answer stands.
+        keep(&db, &old.base_url, "ho-relanded", "opened");
+        keep(&db, BASE, "ho-relanded", "waiting");
+        keep(&db, &old.base_url, "ho-relanded-2", "dismissed");
+        keep(&db, BASE, "ho-relanded-2", "refused");
         drop(db);
         let db = Db::open(tmp.path()).unwrap();
         assert_eq!(waiting_ids(&db), [FIRST, SECOND], "each kept once, under the folded key");
         assert_eq!(db.get_epiku_handoff(&key(FIRST)).unwrap().unwrap().state, "waiting");
         let opened = HandoffKey { base_url: old.base_url.clone(), ..key("ho-opened") };
         assert_eq!(db.get_epiku_handoff(&opened).unwrap().unwrap().state, "opened", "an opened one stays");
+        assert_eq!(db.get_epiku_handoff(&key("ho-relanded")).unwrap().unwrap().state, "opened", "not waiting again");
+        assert_eq!(db.get_epiku_handoff(&key("ho-relanded-2")).unwrap().unwrap().state, "dismissed");
+        let relanded = HandoffKey { base_url: old.base_url.clone(), ..key("ho-relanded") };
+        assert!(db.get_epiku_handoff(&relanded).unwrap().is_none(), "kept once, under the folded key");
         assert_eq!(ingest(&db, &old, &recorded(), "2026-12-15T10:05:00Z").unwrap(), Ingested::default());
         assert_eq!(ingest(&db, &source(), &recorded(), "2026-12-15T10:05:00Z").unwrap(), Ingested::default());
     }

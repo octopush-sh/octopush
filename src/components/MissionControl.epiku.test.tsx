@@ -172,6 +172,26 @@ describe("Mission Control — hand-offs through Epiku", () => {
     expect(screen.getByRole("button", { name: "Open" })).toHaveAttribute("aria-disabled", "true");
   });
 
+  it("a dropped choice doesn't come back when its project receives it again", () => {
+    const both = () => setHandoffs({ workspaces: [], runs: [], epiku: [handoff("ho-1", "2026-12-14T09:00:00Z", { projects: [P1, P2] })] });
+    both();
+    renderRoom(vi.fn(async () => {}));
+    fireEvent.click(screen.getByRole("radio", { name: "sample-api" }));
+    act(() => setHandoffs({ workspaces: [], runs: [], epiku: [handoff("ho-1", "2026-12-14T09:00:00Z", { projects: [P1] })] }));
+    act(() => both());
+    expect(screen.getByRole("button", { name: "Open" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("radio", { name: "sample-api" })).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("a choice that stays among the projects is kept", () => {
+    setHandoffs({ workspaces: [], runs: [], epiku: [handoff("ho-1", "2026-12-14T09:00:00Z", { projects: [P1, P2] })] });
+    renderRoom(vi.fn(async () => {}));
+    fireEvent.click(screen.getByRole("radio", { name: "sample-api" }));
+    const P3 = { projectId: "p3", projectName: "sample-web", projectPath: "/tmp/sample-web" };
+    act(() => setHandoffs({ workspaces: [], runs: [], epiku: [handoff("ho-1", "2026-12-14T09:00:00Z", { projects: [P1, P2, P3] })] }));
+    expect(screen.getByRole("radio", { name: "sample-api" })).toHaveAttribute("aria-checked", "true");
+  });
+
   it("says quietly why Open failed, on the card", async () => {
     setHandoffs({ workspaces: [], runs: [], epiku: [handoff("ho-1", "2026-12-14T09:00:00Z")] });
     renderRoom(vi.fn(async () => {

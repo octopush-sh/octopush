@@ -3869,9 +3869,12 @@ impl Db {
     /// (#1710) into key form (`epiku_handoffs::key_base_url`: scheme and host
     /// lower-cased), so a hand-off kept under another host casing is still
     /// known and never lands again. Where the folded key is already kept
-    /// (the same hand-off landed twice under two casings), the copy under
-    /// the old casing goes when it only waits or was kept out; one that was
-    /// opened or dismissed stays as it is, out of sight. Idempotent.
+    /// (the same hand-off landed twice under two casings), the person's
+    /// answer wins: a folded copy that only waits or was kept out goes when
+    /// the old-casing copy was opened or dismissed (it landed again after
+    /// the URL was re-saved), and then takes its key; otherwise the copy
+    /// under the old casing goes when it only waits or was kept out, and one
+    /// that was opened or dismissed stays as it is, out of sight. Idempotent.
     fn canonicalize_epiku_handoff_keys(&self) -> AppResult<()> {
         let urls: Vec<String> = {
             let mut stmt = self.conn.prepare("SELECT DISTINCT base_url FROM epiku_handoffs")?;
@@ -3883,6 +3886,16 @@ impl Db {
             if new == old {
                 continue;
             }
+            self.conn.execute(
+                "DELETE FROM epiku_handoffs
+                  WHERE base_url = ?2 AND state IN ('waiting', 'refused')
+                    AND EXISTS (SELECT 1 FROM epiku_handoffs o
+                                 WHERE o.base_url = ?1
+                                   AND o.epiku_project = epiku_handoffs.epiku_project
+                                   AND o.handoff_id = epiku_handoffs.handoff_id
+                                   AND o.state IN ('opened', 'dismissed'))",
+                params![old, new],
+            )?;
             self.conn.execute(
                 "UPDATE OR IGNORE epiku_handoffs SET base_url = ?2 WHERE base_url = ?1",
                 params![old, new],
@@ -3960,9 +3973,11 @@ impl Db {
     /// brief, story and labels are cleared) and only its key stays, so it
     /// never lands again. The write runs under `secure_delete`, so SQLite
     /// overwrites the cleared bytes instead of leaving them in free pages,
-    /// then the WAL is checkpointed and truncated (best effort: a reader
-    /// that holds it keeps the frames until the next checkpoint). True when
-    /// one waited.
+    /// then the WAL is checkpointed and truncated (best effort, and without
+    /// waiting: the run worker and the MCP server open this file too, so a
+    /// reader that holds the WAL keeps its frames until a later checkpoint,
+    /// rather than stalling the app behind the busy timeout). True when one
+    /// waited.
     pub fn dismiss_epiku_handoff(&self, key: &crate::epiku_handoffs::HandoffKey) -> AppResult<bool> {
         let was: i64 = self.conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
         self.conn.pragma_update(None, "secure_delete", 1)?;
@@ -3975,7 +3990,12 @@ impl Db {
         self.conn.pragma_update(None, "secure_delete", was)?;
         let n = n?;
         if n == 1 {
+            // TRUNCATE waits on the busy handler for every reader; with no
+            // handler it gives up at once. The app-wide lock is held here.
+            let wait: i64 = self.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            self.conn.busy_timeout(std::time::Duration::ZERO)?;
             let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.conn.busy_timeout(std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(0)))?;
         }
         Ok(n == 1)
     }

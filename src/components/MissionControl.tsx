@@ -603,6 +603,8 @@ function EpikuHandoffCard({
   // The choice is read against the projects that receive it now: with one,
   // it is that one; with two or more, the one chosen while it is still
   // among them, else none (the list can change while the card is open).
+  // A choice whose project left, or made while only one received it, is
+  // dropped for good: the card asks again once two or more receive it.
   const [chosen, setChosen] = useState("");
   const projectId =
     handoff.projects.length === 1
@@ -610,6 +612,11 @@ function EpikuHandoffCard({
       : handoff.projects.some((p) => p.projectId === chosen)
         ? chosen
         : "";
+  const projectIds = handoff.projects.map((p) => p.projectId).join("\n");
+  useEffect(() => {
+    const ids = projectIds.split("\n");
+    setChosen((c) => (ids.length < 2 || !ids.includes(c) ? "" : c));
+  }, [projectIds]);
   const [busy, setBusy] = useState<"open" | "dismiss" | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [arming, setArming] = useState(false);
